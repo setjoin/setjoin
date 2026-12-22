@@ -693,4 +693,226 @@ describe('TasksApp behavior', () => {
 		expect(h.deleteTask).not.toHaveBeenCalled();
 		expect(h.deleteListTask).not.toHaveBeenCalled();
 	});
+
+	it('keeps exactly one compact scope wired to the task shell', async () => {
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		h.taskLists.set([{ id: 'list-scope-fixture', name: 'Scope Board', role: 'owner', members: [] }]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const shell = document.querySelector<HTMLElement>('[data-pim-shell]');
+		if (!shell) throw new Error('Expected PimShell');
+		const topbar = shell.querySelector<HTMLElement>('.pim-topbar');
+		if (!topbar) throw new Error('Expected PimShell topbar');
+		const scopeQuery = { name: /(scope|view|task lists?|^tasks$|^lists?$)/i };
+		const scopes = within(topbar).getAllByRole('combobox', scopeQuery);
+		expect(scopes).toHaveLength(1);
+		const scope = scopes[0];
+		expect(scope.closest('[data-pim-shell]')).toBe(shell);
+		expect(scope.closest('[style*="container-type"]')).toBe(shell);
+		const assigned = within(scope).getByRole('option', { name: 'Assigned to me' });
+		const assignedValue = assigned.getAttribute('value');
+		expect(assignedValue).not.toBeNull();
+		await fireEvent.change(scope, { target: { value: assignedValue ?? '' } });
+		expect(h.setActiveView).toHaveBeenCalledWith({ kind: 'assigned' });
+		const board = within(scope).getByRole('option', { name: 'Scope Board' });
+		const boardValue = board.getAttribute('value');
+		expect(boardValue).not.toBeNull();
+		await fireEvent.change(scope, { target: { value: boardValue ?? '' } });
+		expect(h.setActiveView).toHaveBeenCalledWith({ kind: 'list', listId: 'list-scope-fixture' });
+	});
+
+	it('wires the compact owner action and omits it for non-owners', async () => {
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		h.taskLists.set([{ id: 'list-owner-fixture', name: 'Owner Board', role: 'owner', members: [] }]);
+		h.activeView.set({ kind: 'list', listId: 'list-owner-fixture' });
+		h.listTasks.set([{ ...parent, id: 'owner-task-fixture', title: 'Owner task fixture' }]);
+		h.renameTaskList.mockResolvedValue(undefined);
+		const view = render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByText('Owner task fixture')).toBeTruthy());
+		const shell = document.querySelector<HTMLElement>('[data-pim-shell]');
+		if (!shell) throw new Error('Expected PimShell');
+		const topbar = shell.querySelector<HTMLElement>('.pim-topbar');
+		if (!topbar) throw new Error('Expected PimShell topbar');
+		const manageQuery = { name: /manage.*Owner Board/i };
+		expect(within(topbar).getAllByRole('button', manageQuery)).toHaveLength(1);
+		await fireEvent.click(within(topbar).getByRole('button', manageQuery));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+		const rename = screen.getByRole('dialog', { name: 'Rename' });
+		const renameInput = rename.querySelector<HTMLInputElement>('input');
+		if (!renameInput) throw new Error('Expected rename input');
+		await fireEvent.input(renameInput, { target: { value: 'Renamed Board' } });
+		await fireEvent.click(within(rename).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.renameTaskList).toHaveBeenCalledWith('list-owner-fixture', 'Renamed Board'));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Rename' })).toBeNull());
+		view.unmount();
+
+		h.taskLists.set([{ id: 'list-member-fixture', name: 'Member Board', role: 'member', members: [] }]);
+		h.activeView.set({ kind: 'list', listId: 'list-member-fixture' });
+		h.listTasks.set([{ ...parent, id: 'member-task-fixture', title: 'Member task fixture' }]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByText('Member task fixture')).toBeTruthy());
+		const memberTopbar = document.querySelector<HTMLElement>('[data-pim-shell] .pim-topbar');
+		if (!memberTopbar) throw new Error('Expected PimShell topbar');
+		expect(within(memberTopbar).queryByRole('button', { name: /manage.*Member Board/i })).toBeNull();
+	});
+
+	it('keeps compact scope available while assigned view remains status-only', async () => {
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		h.activeView.set({ kind: 'assigned' });
+		h.taskLists.set([{ id: 'list-assigned-fixture', name: 'Assigned Board', role: 'owner', members: [] }]);
+		h.assignedTasks.set([{ id: 'assigned-fixture', title: 'Assigned fixture', status: 'needs-action', ownerEmail: 'owner@example.test', ownerName: 'Owner', listName: 'Assigned Board', dueAt: '2026-07-30T09:00:00Z' }]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByLabelText('Assigned to me: Assigned fixture')).toBeTruthy());
+		const topbar = document.querySelector<HTMLElement>('[data-pim-shell] .pim-topbar');
+		if (!topbar) throw new Error('Expected PimShell topbar');
+		const scopeQuery = { name: /(scope|view|task lists?|^tasks$|^lists?$)/i };
+		expect(within(topbar).getAllByRole('combobox', scopeQuery)).toHaveLength(1);
+		expect(within(topbar).queryByRole('button', { name: 'New task' })).toBeNull();
+		expect(within(topbar).queryByRole('button', { name: 'Kanban view' })).toBeNull();
+		expect(within(topbar).queryByRole('button', { name: /manage.*Assigned Board/i })).toBeNull();
+	});
+
+	it('supports keyboard selection and dismissal in the assignee combobox', async () => {
+		h.galSearch.mockResolvedValue([
+			{ id: 'contact-assignee-alpha', displayName: 'Mira Vale', email: 'mira.vale@example.test' },
+			{ id: 'contact-assignee-beta', displayName: 'Nico Hale', email: 'nico.hale@example.test' },
+		]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+		const dialog = screen.getByRole('dialog', { name: 'New task' });
+		const assignee = within(dialog).getByRole('combobox', { name: 'Assignee' });
+		expect(assignee).toHaveAttribute('aria-expanded', 'false');
+		await fireEvent.input(assignee, { target: { value: 'Ni' } });
+		await vi.waitFor(() => expect(h.galSearch).toHaveBeenCalledWith('Ni', 8));
+		await vi.waitFor(() => expect(within(dialog).getByRole('option', { name: /Nico Hale/ })).toBeTruthy());
+		expect(assignee).toHaveAttribute('aria-expanded', 'true');
+		const listbox = within(dialog).getByRole('listbox');
+		expect(listbox.id).not.toBe('');
+		expect(assignee).toHaveAttribute('aria-controls', listbox.id);
+		const options = within(listbox).getAllByRole('option');
+		expect(options).toHaveLength(2);
+		expect(new Set(options.map((option) => option.id)).size).toBe(2);
+		expect(options.every((option) => option.id !== '')).toBe(true);
+		assignee.focus();
+		if (!assignee.getAttribute('aria-activedescendant')) {
+			await fireEvent.keyDown(assignee, { key: 'ArrowDown' });
+		}
+		expect(assignee).toHaveAttribute('aria-activedescendant', options[0].id);
+		expect(options[0]).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.keyDown(assignee, { key: 'ArrowDown' });
+		expect(assignee).toHaveAttribute('aria-activedescendant', options[1].id);
+		expect(options[1]).toHaveAttribute('aria-selected', 'true');
+		const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+		await fireEvent(assignee, escape);
+		expect(escape.defaultPrevented).toBe(true);
+		expect(within(dialog).queryByRole('listbox')).toBeNull();
+		expect(assignee).toHaveAttribute('aria-expanded', 'false');
+		expect(assignee.getAttribute('aria-activedescendant')).not.toBe(options[1].id);
+		expect(dialog).toBeVisible();
+		await fireEvent.input(assignee, { target: { value: 'Ni' } });
+		await vi.waitFor(() => expect(within(dialog).getByRole('option', { name: /Nico Hale/ })).toBeTruthy());
+		const reopened = within(dialog).getByRole('listbox');
+		expect(reopened.id).toBe(listbox.id);
+		expect(within(reopened).getAllByRole('option').map((option) => option.id)).toEqual(options.map((option) => option.id));
+		assignee.focus();
+		if (!assignee.getAttribute('aria-activedescendant')) await fireEvent.keyDown(assignee, { key: 'ArrowDown' });
+		await fireEvent.keyDown(assignee, { key: 'ArrowDown' });
+		await fireEvent.keyDown(assignee, { key: 'Enter' });
+		expect(within(dialog).queryByRole('listbox')).toBeNull();
+		expect(assignee).toHaveValue('nico.hale@example.test');
+		expect(assignee).toHaveAttribute('aria-expanded', 'false');
+		expect(within(dialog).getByText('Nico Hale')).toBeVisible();
+		await fireEvent.input(within(dialog).getByLabelText('Title'), { target: { value: 'Keyboard assignee task' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.createTask).toHaveBeenCalledWith(expect.objectContaining({
+			title: 'Keyboard assignee task', assigneeEmail: 'nico.hale@example.test',
+		})));
+	});
+
+	it('supports mention suggestions by keyboard and keeps the comment payload linked', async () => {
+		h.galSearch.mockResolvedValue([
+			{ id: 'contact-mention-alpha', displayName: 'Kai Mercer', email: 'kai.mercer@example.test' },
+			{ id: 'contact-mention-beta', displayName: 'Lena Ortiz', email: 'lena.ortiz@example.test' },
+		]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'View task — Prepare launch' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Prepare launch' });
+		await vi.waitFor(() => expect(h.taskActivityList).toHaveBeenCalledWith('11'));
+		await settled();
+		const editor = within(dialog).getByRole('textbox', { name: 'Comment' });
+		expect(editor.tagName).toBe('TEXTAREA');
+		expect(editor).toHaveAttribute('rows', '2');
+		expect(editor).toHaveAttribute('maxlength', '5000');
+		expect(editor.getAttribute('placeholder')).toBeTruthy();
+		const mentionToggle = within(dialog).getByRole('button', { name: /mention/i });
+		expect(mentionToggle).toHaveAttribute('aria-expanded', 'false');
+		const describedIds = editor.getAttribute('aria-describedby')?.split(/\s+/) ?? [];
+		const liveStatus = Array.from(dialog.querySelectorAll<HTMLElement>('[id]')).find((node) =>
+			describedIds.includes(node.id) && (node.getAttribute('role') === 'status' || node.hasAttribute('aria-live')),
+		);
+		if (!liveStatus) throw new Error('Expected a described mention live status');
+		await fireEvent.input(editor, { target: { value: 'Ping @Ka', selectionStart: 8 } });
+		await vi.waitFor(() => expect(within(dialog).getByRole('option', { name: /Kai Mercer/ })).toBeTruthy());
+		const listbox = within(dialog).getByRole('listbox');
+		expect(listbox.id).not.toBe('');
+		expect(editor).toHaveAttribute('aria-controls', listbox.id);
+		expect(mentionToggle).toHaveAttribute('aria-expanded', 'true');
+		expect(mentionToggle).toHaveAttribute('aria-controls', listbox.id);
+		const options = within(listbox).getAllByRole('option');
+		expect(options).toHaveLength(2);
+		expect(new Set(options.map((option) => option.id)).size).toBe(2);
+		editor.focus();
+		if (!editor.getAttribute('aria-activedescendant')) {
+			await fireEvent.keyDown(editor, { key: 'ArrowDown' });
+		}
+		expect(editor).toHaveAttribute('aria-activedescendant', options[0].id);
+		expect(options[0]).toHaveAttribute('aria-selected', 'true');
+		await fireEvent.keyDown(editor, { key: 'ArrowDown' });
+		expect(editor).toHaveAttribute('aria-activedescendant', options[1].id);
+		expect(options[1]).toHaveAttribute('aria-selected', 'true');
+		expect(liveStatus).toHaveTextContent('Lena Ortiz');
+		const openStatus = liveStatus.textContent;
+		const composing = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true });
+		await fireEvent(editor, composing);
+		expect(within(dialog).getByRole('listbox')).toBeInTheDocument();
+		expect(editor).toHaveValue('Ping @Ka');
+		await fireEvent.keyDown(editor, { key: 'Enter' });
+		expect(editor).toHaveValue('Ping @Lena Ortiz ');
+		expect(within(dialog).queryByRole('listbox')).toBeNull();
+		expect(mentionToggle).toHaveAttribute('aria-expanded', 'false');
+		expect(editor.getAttribute('aria-activedescendant')).not.toBe(options[1].id);
+		expect(liveStatus.textContent).not.toBe(openStatus);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Comment' }));
+		await vi.waitFor(() => expect(h.taskCommentCreate).toHaveBeenCalledWith('11', 'Ping @Lena Ortiz', ['lena.ortiz@example.test']));
+	});
+
+	it('dismisses mention suggestions on Escape before the detail dialog', async () => {
+		h.galSearch.mockResolvedValue([
+			{ id: 'contact-dismiss-alpha', displayName: 'Rhea Stone', email: 'rhea.stone@example.test' },
+		]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'View task — Prepare launch' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Prepare launch' });
+		await vi.waitFor(() => expect(h.taskActivityList).toHaveBeenCalledWith('11'));
+		await settled();
+		const editor = within(dialog).getByRole('textbox', { name: 'Comment' });
+		const mentionToggle = within(dialog).getByRole('button', { name: /mention/i });
+		await fireEvent.input(editor, { target: { value: 'Check @Rh', selectionStart: 9 } });
+		await vi.waitFor(() => expect(within(dialog).getByRole('option', { name: /Rhea Stone/ })).toBeTruthy());
+		const listbox = within(dialog).getByRole('listbox');
+		expect(mentionToggle).toHaveAttribute('aria-expanded', 'true');
+		expect(mentionToggle).toHaveAttribute('aria-controls', listbox.id);
+		editor.focus();
+		const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+		await fireEvent(editor, escape);
+		expect(escape.defaultPrevented).toBe(true);
+		expect(within(dialog).queryByRole('listbox')).toBeNull();
+		expect(mentionToggle).toHaveAttribute('aria-expanded', 'false');
+		expect(editor).toHaveValue('Check @Rh');
+		expect(document.activeElement).toBe(editor);
+		expect(screen.getByRole('dialog', { name: 'Prepare launch' })).toBeVisible();
+	});
 });
