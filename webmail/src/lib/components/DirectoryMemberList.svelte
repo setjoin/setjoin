@@ -251,6 +251,7 @@
 	.member-list :global(.sj-pagination) {
 		flex-wrap: wrap;
 	}
+
 	@media (max-width: 767px), (pointer: coarse) {
 		.member-list :global(button),
 		.member-list :global(select),
@@ -258,6 +259,7 @@
 			min-height: var(--touch-target-min);
 			min-width: var(--touch-target-min);
 		}
+
 		.member-list a {
 			display: inline-flex;
 			align-items: center;

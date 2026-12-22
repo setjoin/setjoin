@@ -18,8 +18,8 @@
 	let loading = $state(true);
 	let failed = $state(false);
 	let request = 0;
-	let search: HTMLDivElement;
-	let heading: HTMLHeadingElement;
+	let search = $state<HTMLDivElement>();
+	let heading = $state<HTMLHeadingElement>();
 
 	const selected = $derived(nodes.find((node) => node.id === selectedId));
 	const visible = $derived(nodes.filter((node) => node.name.toLowerCase().includes(query.trim().toLowerCase())));

@@ -36,16 +36,17 @@
 	import { normalizeAddresses, addressKindKey } from '$lib/utils/directoryAddresses';
 	import { t } from '$lib/i18n';
 
-	let directoryMode = $state(localStorage.getItem('directoryMode') !== 'false');
+	const startInDirectory = localStorage.getItem('directoryMode') !== 'false';
+	let directoryMode = $state(startInDirectory);
 	let dirNodes = $state<DirectoryNode[]>([]);
 	let dirError = $state(false);
 	let dirLoading = $state(true);
 	let treeRequest = 0;
 	let selectedDeptId = $state<string | null>(null);
 	const selectedDepartment = $derived(dirNodes.find((node) => node.id === selectedDeptId));
-	let navigating = $state(directoryMode);
-	let navigation: HTMLElement;
-	let content: HTMLElement;
+	let navigating = $state(startInDirectory);
+	let navigation = $state<HTMLElement>();
+	let content = $state<HTMLElement>();
 	let groupRequest = 0;
 	let groupLoading = $state(false);
 	let groupsFailed = $state(false);
@@ -90,7 +91,8 @@
 	let modalMode = $state<'create' | 'edit' | 'detail'>('create');
 	let editingContact = $state.raw<ContactCard | null>(null);
 	let editorBook = $state<string | null>(null);
-	let editor: HTMLFormElement;
+	const editorId = $props.id();
+	let editor = $state<HTMLFormElement>();
 	let savedDraft = '';
 	let validated = $state(false);
 	let discardOpen = $state(false);
@@ -758,6 +760,7 @@
 				refreshFailed = !!refreshError;
 			}
 			review = null;
+			navigating = false;
 			if (refreshFailed) {
 				recovery = { kind: target.kind, confirmed: true };
 			} else {
@@ -1088,7 +1091,7 @@
 		wide
 	>
 		{#snippet children()}
-			<form bind:this={editor} class="contacts-form" novalidate onsubmit={(e) => { e.preventDefault(); void saveContact(); }}>
+			<form id={editorId} bind:this={editor} class="contacts-form" novalidate onsubmit={(e) => { e.preventDefault(); void saveContact(); }}>
 				{#if contactError}<div role="alert" class="contacts-error">{contactError}</div>{/if}
 				<div class="form-group">
 					<label for="contact-photo">{t('contacts.editor.photo')}</label>
@@ -1172,7 +1175,7 @@
 		{/snippet}
 		{#snippet footer()}
 			<div class="form-actions">
-				<Button variant="primary" type="submit" disabled={busy || uploading} onclick={saveContact}>
+				<Button variant="primary" type="submit" form={editorId} disabled={busy || uploading}>
 					{saving ? t('contacts.editor.saving') : (modalMode === 'create' ? t('contacts.editor.create') : t('common.save'))}
 				</Button>
 				{#if modalMode === 'edit'}
@@ -1503,7 +1506,6 @@
 		display: flex;
 		gap: var(--space-0-5);
 	}
-	}
 	.search-bar {
 		flex: 1 1 24ch;
 		min-width: 0;
@@ -1667,7 +1669,7 @@
 		flex: 1;
 		min-width: 0;
 	}
-	.multi-row :global(.sj-icon-btn) {
+	.multi-row :global(.sj-iconbtn) {
 		align-self: center;
 	}
 	.preview {

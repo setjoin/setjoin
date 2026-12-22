@@ -177,6 +177,7 @@
 		font-size: var(--text-xs);
 		color: var(--text-caption);
 	}
+
 	@media (max-width: 767px), (pointer: coarse) {
 		.tree-label,
 		.chevron {
@@ -184,6 +185,7 @@
 			min-height: var(--touch-target-min);
 		}
 	}
+
 	@media (forced-colors: active) {
 		.tree-row.selected .tree-label,
 		.tree-row.selected .dept-icon,
