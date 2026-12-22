@@ -6,7 +6,7 @@
 	import { authenticated, authIdentity, impersonating, registerAuthSessionTeardown, user } from '$lib/stores/auth';
 	import { jmapSession, loadSessionStore } from '$lib/stores/session';
 	import { captureMailLogin, personalPrimary } from '$lib/offline/personalSession';
-	import { formatNumber, locale, t } from '$lib/i18n';
+	import { formatNumber, locale, localeCode, t } from '$lib/i18n';
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { authedBootstrap } from '$lib/composables/authed-bootstrap.svelte';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
@@ -39,7 +39,10 @@
 	const mailbox = $derived($jmapSession && !$jmapSession.isGuest && $jmapSession.username === $user?.email &&
 		$jmapSession.effectiveCapabilities?.apps?.mail !== false ? personalPrimary($jmapSession) : null);
 	const readOnly = $derived(mailbox && $jmapSession?.accounts[mailbox]?.isReadOnly === true);
-	const date = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium', timeStyle: 'short', hour12: false }));
+	const date = $derived.by(() => {
+		void $locale;
+		return new Intl.DateTimeFormat(localeCode(), { dateStyle: 'medium', timeStyle: 'short', hour12: false });
+	});
 	const columns: TableColumn[] = $derived([
 		{ key: 'message', label: t('quarantine.message') },
 		{ key: 'reason', label: t('quarantine.reason') },

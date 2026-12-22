@@ -21,7 +21,7 @@
 		accepted, decisionFailure, quarantineCounts, quarantineItems, LAST_QUARANTINE_OFFSET,
 		QUARANTINE_WINDOW, type Counts, type Decision, type DecisionFailure, type QuarantineItem
 	} from '$lib/mail/quarantine';
-	import { formatNumber, locale, t } from '$lib/i18n';
+	import { formatNumber, locale, localeCode, t } from '$lib/i18n';
 
 	type Status = QuarantineItem['status'];
 	type Filter = { status: Status; query: string; offset: number };
@@ -33,7 +33,10 @@
 		? JSON.stringify([$mailLoginGeneration, authIdentity($user), $user.email, $impersonating]) : '');
 	const canPreview = $derived(hasPermission($adminPermissions, 'mail.export'));
 	const canDecide = $derived(hasPermission($adminPermissions, 'security.write'));
-	const date = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium', timeStyle: 'short', hour12: false }));
+	const date = $derived.by(() => {
+		void $locale;
+		return new Intl.DateTimeFormat(localeCode(), { dateStyle: 'medium', timeStyle: 'short', hour12: false });
+	});
 	const columns: TableColumn[] = $derived([
 		{ key: 'message', label: t('quarantine.message') },
 		{ key: 'recipient', label: t('quarantine.recipient') },
@@ -450,7 +453,7 @@
 
 	@media (forced-colors: active) {
 		[role="alert"] { color: CanvasText; }
-		.filters :global(.sj-input:focus-visible), .filters :global(.sj-select:focus-visible) {
+		.notice:focus-visible, .filters :global(.sj-input:focus-visible), .filters :global(.sj-select:focus-visible) {
 			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 		}

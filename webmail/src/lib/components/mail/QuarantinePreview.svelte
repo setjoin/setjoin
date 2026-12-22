@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { onMount, type Snippet } from 'svelte';
 	import { Button, Drawer, Spinner } from '$lib/components/ui';
-	import { t, locale } from '$lib/i18n';
+	import { t, locale, localeCode } from '$lib/i18n';
 	import { sanitizeHTML } from '$lib/sanitize';
 	import { previewContent, responseStatus, type QuarantineItem } from '$lib/mail/quarantine';
 
@@ -19,7 +19,10 @@
 	// DOMPurify removes meta tags, so prepend the CSP only after sanitizing.
 	const PREVIEW_CSP =
 		'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">';
-	const date = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium', timeStyle: 'short', hour12: false }));
+	const date = $derived.by(() => {
+		void $locale;
+		return new Intl.DateTimeFormat(localeCode(), { dateStyle: 'medium', timeStyle: 'short', hour12: false });
+	});
 	let source = $state(false);
 	let raw = $state('');
 	let html = $state('');

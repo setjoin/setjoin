@@ -10,7 +10,7 @@
 	import { jmapSession } from '$lib/stores/session';
 	import { captureMailLogin, mailLoginGeneration, personalPrimary } from '$lib/offline/personalSession';
 	import { emailDeletedQuery, emailPurge, emailRecover, isJmapMethodError, loadSession } from '$lib/jmap/client';
-	import { formatNumber, locale, t } from '$lib/i18n';
+	import { formatNumber, locale, localeCode, t } from '$lib/i18n';
 	import { Badge, Button, Card, Dialog, EmptyState, ListSkeleton, Table, type TableColumn } from '$lib/components/ui';
 	import type { Email, JmapMethodResponse } from '$lib/types/jmap';
 
@@ -45,7 +45,10 @@
 		{ key: 'remaining', label: t('deletedMail.remaining') },
 		{ key: 'actions', label: t('deletedMail.actions') }
 	]);
-	const dates = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium', timeStyle: 'short', hour12: false }));
+	const dates = $derived.by(() => {
+		void $locale;
+		return new Intl.DateTimeFormat(localeCode(), { dateStyle: 'medium', timeStyle: 'short', hour12: false });
+	});
 	const identity = $derived(
 		!$authInitializing && $authenticated && $user && $user.accountType !== 'guest' && !$jmapSession?.isGuest
 			? JSON.stringify([$mailLoginGeneration, authIdentity($user), $user.email, $impersonating, $user.hasMailbox])
@@ -456,6 +459,6 @@
 	}
 
 	@media (forced-colors: active) {
-		section:focus-visible { outline: 1px solid Highlight; }
+		section:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 	}
 </style>
