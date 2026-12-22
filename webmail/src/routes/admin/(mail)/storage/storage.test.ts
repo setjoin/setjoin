@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'svelte';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
@@ -27,7 +28,7 @@ const completed = {
 };
 
 function grant() {
-	jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['system.config'] } } } } as never);
+	jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['reports.read', 'system.config'] } } } } as never);
 }
 async function renderPage() {
 	const r = await renderAsUser(Page, {}, { isAdmin: true }); grant();
@@ -38,6 +39,7 @@ async function renderPage() {
 describe('admin storage workflows', () => {
 	beforeEach(() => {
 		resetStores(); vi.clearAllMocks();
+		api.get.mockReset(); api.list.mockReset();
 		api.status.mockResolvedValue(status); api.list.mockResolvedValue([completed]);
 		api.start.mockResolvedValue({ id: 9 }); api.get.mockResolvedValue({ ...completed, id: 9, status: 'running', orphanedCount: 0, missingCount: 0, details: [] });
 		api.reconcile.mockResolvedValue({ reimported: 2 });
@@ -179,6 +181,211 @@ describe('admin storage workflows', () => {
 			expect(await screen.findByRole('alert')).toHaveTextContent(/scan|poll|refresh|update/i);
 			expect(screen.getByText(/40 objects/)).toBeInTheDocument();
 			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	function deferred<T>() {
+		let resolve!: (value: T) => void;
+		const promise = new Promise<T>((res) => {
+			resolve = res;
+		});
+		return { promise, resolve };
+	}
+
+	function getScanRow(id: number): HTMLElement {
+		const row = screen.getByText(`#${id}`).closest('tr');
+		if (!row) throw new Error(`expected scan row #${id}`);
+		return row as HTMLElement;
+	}
+
+	function setMailPermissions(permissions: string[]) {
+		jmapSession.set({
+			accounts: {},
+			primaryAccounts: {},
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['mail'], permissions }
+				}
+			}
+		} as never);
+	}
+
+	it('loads omitted scan details by id and ignores stale responses after switching or closing', async () => {
+		const first4 = deferred<typeof completed>();
+		const second4 = deferred<typeof completed>();
+		const fifth = deferred<typeof completed>();
+		let fourthRequests = 0;
+		const scan4 = {
+			id: 4, status: 'completed', totalScanned: 11, orphanedCount: 2,
+			missingCount: 1, reimportedCount: 0, startedAt: '2026-08-01T00:00:00Z'
+		};
+		const scan5 = {
+			id: 5, status: 'completed', totalScanned: 13, orphanedCount: 1,
+			missingCount: 0, reimportedCount: 2, startedAt: '2026-08-02T00:00:00Z'
+		};
+		const detail4 = '4'.repeat(64);
+		const detail5 = '5'.repeat(64);
+		const lateDetail4 = 'a'.repeat(64);
+		api.list.mockResolvedValue([scan4, scan5]);
+		api.get.mockImplementation((id: number) => {
+			if (id === 4) {
+				fourthRequests += 1;
+				return fourthRequests === 1 ? first4.promise : second4.promise;
+			}
+			if (id === 5) return fifth.promise;
+			return Promise.reject(new Error(`unexpected scan id ${id}`));
+		});
+
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+		await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Details' }));
+		await waitFor(() => expect(api.get).toHaveBeenNthCalledWith(1, 4));
+		expect(screen.getByText('Scan #4 details')).toBeInTheDocument();
+
+		await fireEvent.click(within(getScanRow(5)).getByRole('button', { name: 'Details' }));
+		await waitFor(() => expect(api.get).toHaveBeenNthCalledWith(2, 5));
+		fifth.resolve({ ...scan5, details: [{ sha256: detail5, issue: 'orphaned', size: 18 }] });
+		expect(await screen.findByText(detail5)).toBeInTheDocument();
+
+		first4.resolve({ ...scan4, details: [{ sha256: detail4, issue: 'orphaned', size: 12 }] });
+		await tick();
+		expect(screen.getByText('Scan #5 details')).toBeInTheDocument();
+		expect(screen.getByText(detail5)).toBeInTheDocument();
+		expect(screen.queryByText(detail4)).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+		expect(screen.queryByText('Scan #5 details')).not.toBeInTheDocument();
+		await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Details' }));
+		await waitFor(() => expect(api.get).toHaveBeenNthCalledWith(3, 4));
+		await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+		second4.resolve({ ...scan4, details: [{ sha256: lateDetail4, issue: 'missing', size: 9 }] });
+		await tick();
+		expect(screen.queryByText('Scan #4 details')).not.toBeInTheDocument();
+		expect(screen.queryByText(lateDetail4)).not.toBeInTheDocument();
+	});
+
+	it('lets reports.read inspect completed scan history while scan start remains tied to system.config', async () => {
+		const historyDetail = deferred<typeof completed>();
+		const scan4 = {
+			id: 4, status: 'completed', totalScanned: 11, orphanedCount: 2,
+			missingCount: 1, reimportedCount: 0, startedAt: '2026-08-01T00:00:00Z'
+		};
+		const detail4 = 'd'.repeat(64);
+		api.list.mockResolvedValue([scan4]);
+		api.get.mockReturnValue(historyDetail.promise);
+		const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
+		setMailPermissions(['reports.read']);
+		await waitFor(() => expect(screen.queryByText('Loading cluster status…')).not.toBeInTheDocument());
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+		const start = screen.getByRole('button', { name: 'Start DR scan' });
+		expect(start).toBeDisabled();
+		await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Details' }));
+		await waitFor(() => expect(api.get).toHaveBeenCalledWith(4));
+		historyDetail.resolve({ ...scan4, details: [{ sha256: detail4, issue: 'missing', size: 7 }] });
+		expect(await screen.findByText(detail4)).toBeInTheDocument();
+		expect(start).toBeDisabled();
+
+		setMailPermissions(['reports.read', 'system.config']);
+		await waitFor(() => expect(start).toBeEnabled());
+		unmount();
+	});
+
+	it('recovers tracking of running scan 9 after a failed poll and manual retry without starting a scan', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const history = {
+				id: 4, status: 'completed', totalScanned: 11, orphanedCount: 2,
+				missingCount: 1, reimportedCount: 0, startedAt: '2026-08-01T00:00:00Z'
+			};
+			const running = {
+				id: 9, status: 'running', totalScanned: 40, orphanedCount: 0,
+				missingCount: 0, reimportedCount: 0, startedAt: '2026-08-03T00:00:00Z'
+			};
+			api.list.mockResolvedValue([history, running]);
+			api.get
+				.mockRejectedValueOnce(new Error('scan poll interrupted'))
+				.mockResolvedValueOnce({ ...running, totalScanned: 55 })
+				.mockResolvedValueOnce({ ...running, totalScanned: 70 });
+			const rendered = await renderPage();
+			unmount = rendered.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			const start = screen.getByRole('button', { name: 'Start DR scan' });
+			expect(screen.getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
+			expect(start).toBeDisabled();
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+			const alert = await screen.findByRole('alert');
+			expect(alert).toHaveTextContent(/running/i);
+			expect(alert).toHaveTextContent(/updated|confirmed/i);
+			expect(screen.getByText(/40 objects/)).toBeInTheDocument();
+			expect(start).toBeDisabled();
+
+			await fireEvent.click(within(alert).getByRole('button', { name: /retry/i }));
+			await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+			expect(api.get).toHaveBeenNthCalledWith(2, 9);
+			expect(await screen.findByText(/55 objects/)).toBeInTheDocument();
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+			expect(start).toBeDisabled();
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledTimes(3));
+			expect(api.get).toHaveBeenNthCalledWith(3, 9);
+			expect(await screen.findByText(/70 objects/)).toBeInTheDocument();
+			expect(api.start).not.toHaveBeenCalled();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(['completed', 'failed'] as const)('stops polling when scan 9 reaches %s and keeps the final result consistent', async (terminalStatus) => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const history = {
+				id: 4, status: 'completed', totalScanned: 11, orphanedCount: 2,
+				missingCount: 1, reimportedCount: 0, startedAt: '2026-08-01T00:00:00Z'
+			};
+			const running = {
+				id: 9, status: 'running', totalScanned: 21, orphanedCount: 0,
+				missingCount: 0, reimportedCount: 0, startedAt: '2026-08-03T00:00:00Z'
+			};
+			const finalListRow = {
+				id: 9, status: terminalStatus, totalScanned: 37, orphanedCount: 3,
+				missingCount: 1, reimportedCount: 0, startedAt: running.startedAt
+			};
+			const finalDetail = {
+				...finalListRow,
+				details: [{ sha256: '9'.repeat(64), issue: 'orphaned', size: 42 }]
+			};
+			api.list.mockResolvedValueOnce([history, running]).mockResolvedValue([history, finalListRow]);
+			api.get.mockResolvedValue(finalDetail);
+			const rendered = await renderPage();
+			unmount = rendered.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			expect(screen.getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+			await waitFor(() => expect(screen.getByText('Scan #9 details')).toBeInTheDocument());
+			await waitFor(() => {
+				const row9 = getScanRow(9);
+				expect(within(row9).getByText(terminalStatus)).toBeInTheDocument();
+				expect(within(row9).getByText('37')).toBeInTheDocument();
+			});
+			expect(screen.getByText('9'.repeat(64))).toBeInTheDocument();
+			const callsAtTerminal = api.get.mock.calls.length;
+
+			await vi.advanceTimersByTimeAsync(9000);
+			expect(api.get).toHaveBeenCalledTimes(callsAtTerminal);
 		} finally {
 			unmount?.();
 			vi.useRealTimers();
