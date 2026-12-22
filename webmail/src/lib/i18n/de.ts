@@ -19,6 +19,8 @@ const de: Record<string, string> = {
   "login.email": "E-Mail",
   "login.email_placeholder": "you@example.com",
   "login.password": "Passwort",
+  "login.session_revoked_notice":
+    "Sie wurden abgemeldet. Melden Sie sich erneut an, um fortzufahren.",
   "login.password_placeholder": "Passwort eingeben",
   "login.submit": "Anmelden",
   "login.loading": "Anmeldung läuft...",
@@ -1005,6 +1007,36 @@ const de: Record<string, string> = {
   "settings.change_password": "Passwort ändern",
   "settings.totp_enrolled": "Authenticator-App, registriert am {date}",
   "settings.passkey_added": "Hinzugefügt am {date} · {device}",
+  "settings.passkeys.loading": "Passkeys werden geladen…",
+  "settings.passkeys.empty": "Keine Passkeys registriert.",
+  "settings.passkeys.failed": "Die Passkeys konnten nicht geladen werden.",
+  "settings.passkeys.unnamed": "Unbenanntes Gerät",
+  "settings.passkeys.adding": "Passkey wird hinzugefügt…",
+  "settings.passkeys.success": "Passkey hinzugefügt",
+  "settings.passkeys.add_failed":
+    "Der Passkey konnte nicht hinzugefügt werden. Versuchen Sie es erneut.",
+  "settings.authenticator.review": "Kontosicherheit prüfen",
+  "settings.authenticator.unknown":
+    "Der Status Ihrer Authenticator-App ist unklar. Prüfen Sie Ihre Kontosicherheit.",
+  "settings.authenticator.manual":
+    "Geben Sie diesen Schlüssel manuell in Ihrer Authenticator-App ein. Geben Sie dann den erzeugten Code ein.",
+  "settings.authenticator.setup": "Authenticator-App einrichten",
+  "settings.authenticator.setup_failed":
+    "Die Authenticator-App konnte nicht eingerichtet werden. Versuchen Sie es erneut.",
+  "settings.authenticator.verify": "Prüfen und aktivieren",
+  "settings.authenticator.verify_failed":
+    "Der Code konnte nicht überprüft werden. Versuchen Sie es erneut.",
+  "settings.authenticator.enabled": "Authenticator-App aktiviert",
+  "settings.authenticator.disable": "Authenticator-App deaktivieren",
+  "settings.authenticator.removing": "Wird entfernt…",
+  "settings.authenticator.disabled": "Authenticator-App deaktiviert",
+  "settings.authenticator.code":
+    "Code aus der Authenticator-App oder Wiederherstellungscode",
+  "settings.authenticator.confirm": "Zur Bestätigung {word} eingeben",
+  "settings.authenticator.support":
+    "Wenn Sie die Authenticator-App verloren haben und keine Wiederherstellungscodes mehr besitzen, wenden Sie sich an den Support.",
+  "settings.authenticator.remove_failed":
+    "Die Authenticator-App konnte nicht deaktiviert werden. Versuchen Sie es erneut.",
   "settings.saved": "Gespeichert",
   "settings.subtitle":
     "Ihre Einstellungen. Die Serververwaltung befindet sich in den Admin-Konsolen.",
@@ -1057,6 +1089,13 @@ const de: Record<string, string> = {
   "login.checking": "Prüfen…",
   "login.passkey_instead": "Stattdessen Passkey verwenden",
   "login.forgot_password": "Passwort vergessen?",
+  "login.identity": "Anmeldung bei {site} als {email}.",
+  "login.directory_hint": "Geben Sie im E-Mail-Feld Ihren vollständigen Anmeldenamen einschließlich Domäne ein.",
+  "login.password_help": "Wenden Sie sich über Ihren üblichen Supportkanal an die IT-Administration, um Ihr Passwort zurückzusetzen. Bei zentraler Anmeldung nutzen Sie die Kontowiederherstellung Ihrer Organisation.",
+  "login.threat.restricted": "Die Anmeldung ist eingeschränkt.",
+  "login.threat.support": "Wenden Sie sich über Ihren üblichen Supportkanal an die IT-Administration.",
+  "login.threat.retry_ready": "Sie können es jetzt erneut versuchen.",
+  "mfa.enter_six_digits": "Geben Sie genau sechs Ziffern ein.",
   "login.footer_self_hosted": "selbst gehostet mit setjoin",
   "login.footer_data_local": "Alle Daten verbleiben auf Ihrer Hardware.",
 
@@ -1094,7 +1133,30 @@ const de: Record<string, string> = {
   "mfa.verifying": "Wird geprüft…",
   "mfa.sign_in": "Anmelden",
 
+  // ── Local setup ──
+  "setup.title": "Setjoin einrichten",
+  "setup.local_admin": "Einrichtung durch einen lokalen Administrator erforderlich",
+  "setup.read_only":
+    "Diese Seite zeigt nur den Einrichtungsstatus an. Geben Sie Passwörter und Sicherungsschlüssel auf dem Server ein.",
+  "setup.status.checking": "Serverstatus wird geprüft…",
+  "setup.status.waiting": "Warten auf den Abschluss der lokalen Einrichtung",
+  "setup.status.unavailable": "Der Serverstatus ist vorübergehend nicht verfügbar.",
+  "setup.status.complete": "Einrichtung abgeschlossen. Zurück zur Anmeldung…",
+  "setup.new": "Neuinstallation",
+  "setup.command_help":
+    "Verbinden Sie sich über SSH mit dem Server und führen Sie diesen Befehl aus. Geben Sie das Passwort auf Aufforderung ein.",
+  "setup.replace_address":
+    "Ersetzen Sie admin@example.com durch die E-Mail-Adresse des Administrators.",
+  "setup.restore": "Sicherung wiederherstellen",
+  "setup.restore_help":
+    "Führen Sie diesen Befehl auf dem Server aus. Wählen Sie dort die Sicherung aus und geben Sie die erforderlichen Schlüssel ein.",
+  "setup.next":
+    "Diese Seite prüft den Status alle zwei Sekunden und kehrt nach der Einrichtung zur Anmeldung zurück.",
+
   // ── Apps ──
+  "apps.loading": "Apps werden geladen…",
+  "apps.load_failed": "Ihre Apps konnten nicht geladen werden.",
+  "apps.tagline": "Arbeitsbereich",
   "apps.title": "Apps",
   "apps.mail.desc": "Posteingang, Verfassen und E-Mail-Verwaltung",
   "apps.calendar.desc": "Ereignisse, Terminplanung und Frei/Gebucht",
@@ -3185,6 +3247,55 @@ const de: Record<string, string> = {
   "security.authMethod.kerberos": "Kerberos",
   "security.authMethod.app_password": "App-Passwort",
   "security.not_me": "Das war nicht ich",
+  "security.session_unavailable":
+    "Die Sitzung konnte nicht überprüft werden. Laden Sie die Seite erneut.",
+  "security.tabs.devices": "Anmeldegeräte",
+  "security.tabs.history": "Anmeldeverlauf",
+  "security.tabs.authenticator": "Authenticator",
+  "security.score.title": "Sicherheitsbewertung",
+  "security.score.failed": "Die Sicherheitsbewertung konnte nicht geladen werden.",
+  "security.score.loading": "Sicherheitsbewertung wird geladen…",
+  "security.score.authenticator": "Authenticator-App",
+  "security.score.recovery": "Verfügbare Wiederherstellungscodes",
+  "security.score.history": "Letzte Anmeldeversuche",
+  "security.score.devices": "Anzahl der Geräte (bis zu 5)",
+  "security.score.review_authenticator": "Einrichtung der Authenticator-App prüfen",
+  "security.score.review_recovery": "Wiederherstellungscodes prüfen",
+  "security.score.review_history": "Anmeldeverlauf prüfen",
+  "security.score.review_devices": "Geräte prüfen",
+  "security.devices.heading": "Geräte dieses Kontos",
+  "security.devices.loading": "Geräte werden geladen…",
+  "security.devices.failed": "Die Anmeldegeräte konnten nicht geladen werden.",
+  "security.devices.empty": "Keine Geräte gefunden.",
+  "security.devices.current": "Dieses Gerät",
+  "security.devices.platform": "Plattform",
+  "security.devices.seen": "Zuletzt aktiv",
+  "security.devices.trust": "Vertrauensstatus",
+  "security.devices.managed": "Verwaltet",
+  "security.devices.known": "Bekannt",
+  "security.devices.risky": "Riskant",
+  "security.devices.trusted": "Vertrauenswürdig",
+  "security.devices.quarantined": "In Quarantäne",
+  "security.devices.unknown": "Unbekannt",
+  "security.devices.full": "{summary}… Vollständige Clientbezeichnung",
+  "security.certs.failed": "Zertifikate konnten nicht geladen werden.",
+  "security.authenticator.heading":
+    "Authenticator-App und zeitbasierte Einmalcodes (TOTP)",
+  "security.authenticator.active": "Aktiv",
+  "security.authenticator.inactive":
+    "Für dieses Konto ist keine Authenticator-App eingerichtet.",
+  "security.authenticator.failed":
+    "Der Status der Authenticator-App konnte nicht geprüft werden.",
+  "security.authenticator.replace": "Neu einrichten",
+  "security.authenticator.remove": "Deaktivieren",
+  "security.authenticator.invalid": "Ungültiger Code. Bitte erneut versuchen.",
+  "security.authenticator.remove_failed":
+    "Die Authenticator-App konnte nicht entfernt werden. Bitte erneut versuchen.",
+  "security.sessions.failed": "Aktive Sitzungen konnten nicht geladen werden.",
+  "security.sessions.none": "Keine aktiven Sitzungen aufgeführt.",
+  "security.sessions.revokeAllUnknown":
+    "Die Anzahl der Sitzungen ist unbekannt. Alle Sitzungen, auch diese, werden beendet. Sie werden abgemeldet.",
+  "security.secure_account.no_others": "Keine weiteren Sitzungen aufgeführt.",
 
   "security.sessions.heading": "Aktive Sitzungen",
   "security.sessions.empty": "Nur auf diesem Gerät angemeldet.",
@@ -4142,15 +4253,32 @@ const de: Record<string, string> = {
 
   // ── Device lockdown — end-user blocked screen (CA-2 T15b / shared-widget §7) ──
   "device_lockdown.blocked.title": "Dieses Gerät benötigt eine Genehmigung",
+  "device_lockdown.blocked.native_body":
+    "Ihre Organisation muss dieses Gerät genehmigen. In dieser App können Sie keine Genehmigung anfordern.",
+  "device_lockdown.blocked.copied": "Gerätereferenz kopiert.",
+  "device_lockdown.blocked.checking": "Zugriff wird geprüft…",
+  "device_lockdown.blocked.check_waiting":
+    "Der Zugriff ist weiterhin gesperrt. Prüfen Sie ihn erneut, sobald Ihr Administrator das Gerät genehmigt hat.",
+  "device_lockdown.blocked.check_expired":
+    "Ihre Sitzung ist abgelaufen. Melden Sie sich zur Prüfung erneut an.",
+  "device_lockdown.blocked.check_failed":
+    "Der Zugriff konnte nicht geprüft werden. Versuchen Sie es später erneut.",
+  "device_lockdown.blocked.choose_platform":
+    "Betriebssystem und Installationspaket auswählen",
+  "device_lockdown.blocked.loading_packages": "Installationspakete werden geladen…",
+  "device_lockdown.blocked.packages_failed":
+    "Die Installationspakete konnten nicht geladen werden.",
+  "device_lockdown.blocked.no_packages":
+    "Keine passenden Installationspakete gefunden. Fragen Sie beim Support nach der App.",
   "device_lockdown.blocked.body":
     "Ihre Organisation erlaubt Mail nur auf genehmigten Geräten. Dieses Gerät ist noch nicht genehmigt.",
   "device_lockdown.blocked.request": "Genehmigung anfordern",
   "device_lockdown.blocked.install": "setjoin-App installieren",
   "device_lockdown.blocked.contact": "Administrator kontaktieren",
   "device_lockdown.blocked.requested":
-    "Genehmigung beantragt — Ihr Administrator wird benachrichtigt.",
+    "Genehmigung beantragt. Die Entscheidung Ihres Administrators steht noch aus.",
   "device_lockdown.blocked.requested_ack":
-    "Wir haben Ihren Administrator benachrichtigt — Sie erhalten Zugang, sobald die Genehmigung erteilt wurde.",
+    "Prüfen Sie den Zugriff hier, ohne eine weitere Anfrage zu senden.",
   "device_lockdown.blocked.requesting": "Wird beantragt…",
   "device_lockdown.blocked.request_error":
     "Anfrage konnte nicht gesendet werden. Erneut versuchen.",
@@ -4309,6 +4437,10 @@ const de: Record<string, string> = {
   "blocked.contact_it": "IT kontaktieren",
   "blocked.copy_id": "Korrelations-ID kopieren",
   "blocked.copied": "Korrelations-ID kopiert",
+  "blocked.offline_contact":
+    "Wenden Sie sich telefonisch oder über den üblichen Supportkanal an Ihren Administrator.",
+  "blocked.copy_manual":
+    "Kopieren fehlgeschlagen. Markieren Sie die Referenz und kopieren Sie sie manuell.",
   "blocked.quote_to_it": "Diese ID an IT weitergeben",
   "blocked.switch_user": "Als anderer Benutzer anmelden",
   "blocked.generic": "Wenden Sie sich an Ihren Administrator.",

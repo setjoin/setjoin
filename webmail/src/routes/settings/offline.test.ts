@@ -19,15 +19,16 @@ function deviceCaps(allowed: boolean, optIn: boolean) {
 
 // Minimal stubs so the settings page's other onMount calls don't throw
 beforeEach(() => {
-	user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
+	user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true, totp_enabled: false });
 	jmapSession.set({ username: 'alice@example.com', effectiveCapabilities: { offline: deviceCaps(true, true) } } as unknown as JmapSession);
 	Object.defineProperty(window, 'setjoinNative', { configurable: true, value: {
 		version: 2, capabilities: ['secureStore'], secureStore: { get: async () => '4242' }
 	} });
-	vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-		ok: false, status: 404,
-		json: async () => ({}),
-		text: async () => '',
+	vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+		if (url === '/auth/webauthn/credentials' && (init?.method ?? 'GET') === 'GET') {
+			return Response.json({ credentials: [] });
+		}
+		return Response.json({}, { status: 404 });
 	}));
 	vi.stubGlobal('localStorage', {
 		getItem: vi.fn().mockReturnValue(null),
@@ -88,6 +89,17 @@ describe('settings offline storage card', () => {
 		expect(queryByRole('alert')).toBeNull(); // pending is hopeful, not an error
 	});
 
+	it('keeps a passkey read failure visible independently of pending offline approval', async () => {
+		vi.stubGlobal('fetch', vi.fn(async () => Response.json({}, { status: 404 })));
+		const page = render(SettingsPage, {
+			__offlineCaps: caps({ approvalState: 'pending' }),
+			__bridgePresent: true,
+		} as never);
+		expect(await page.findByRole('alert')).toHaveTextContent(/could not load passkeys/i);
+		expect(page.getByText(/awaiting administrator approval/i)).toBeVisible();
+		expect(page.queryByText(/no passkeys/i)).toBeNull();
+	});
+
 	it('DENIED: neutral "Not available" + ask-admin helper, no danger styling', () => {
 		const { getByText } = render(SettingsPage, {
 			__offlineCaps: caps({ approvalState: 'denied' }),
@@ -119,6 +131,9 @@ describe('settings offline storage card', () => {
 		jmapSession.set({ username: 'alice@example.com', effectiveCapabilities: { offline: deviceCaps(false, false) } } as unknown as JmapSession);
 		const writes: unknown[] = [];
 		vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+			if (url === '/auth/webauthn/credentials' && (init?.method ?? 'GET') === 'GET') {
+				return Response.json({ credentials: [] });
+			}
 			if (url === '/api/user/offline/sync-preferences') {
 				writes.push(JSON.parse(String(init.body)));
 				return Response.json({ effectiveCapabilities: { offline: deviceCaps(true, true) } });

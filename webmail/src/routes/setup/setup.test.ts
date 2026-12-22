@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
+import { setLocale } from '$lib/i18n';
 import SetupPage from './+page.svelte';
 
 describe('setup readiness page', () => {
@@ -17,6 +18,32 @@ describe('setup readiness page', () => {
 			writable: true,
 			configurable: true,
 		});
+	});
+
+	it('keeps local instructions and readiness in the active language without resubmitting setup', async () => {
+		const read = vi.fn(async () => Response.json({ initialized: false }));
+		vi.stubGlobal('fetch', read);
+		const { container } = render(SetupPage);
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			const commands = () => Array.from(container.querySelectorAll('code'), (el) => el.textContent);
+			const original = commands();
+			expect(original).toHaveLength(2);
+			expect(original[0]).toMatch(/^mailctl bootstrap-admin --email /);
+			expect(original[1]).toBe('mailctl restore');
+			expect(screen.getByText(/replace.*address/i)).toBeVisible();
+			for (const [lang, waiting, replace] of [['zh', /等待/, /替换/], ['de', /wart/i, /ersetzen/i]] as const) {
+				setLocale(lang);
+				await vi.advanceTimersByTimeAsync(0);
+				expect(screen.getByRole('status')).toHaveTextContent(waiting);
+				expect(screen.getByText(replace)).toBeVisible();
+				expect(commands()).toEqual(original);
+				expect(container.querySelector('button,input,form')).toBeNull();
+			}
+			expect(read).toHaveBeenCalledTimes(1);
+		} finally {
+			setLocale('en');
+		}
 	});
 
 	it('renders waiting state when initialized is false and polls again', async () => {
