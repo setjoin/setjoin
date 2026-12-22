@@ -21,6 +21,8 @@ vi.mock('$lib/jmap/client', () => ({
 	calendarEventSetOccurrence: vi.fn(async () => ({ ok: true })),
 	calendarEventResourceList: vi.fn(async () => ({ list: [{ id: 'r1', name: 'Room', resourceType: 'room', capacity: 8, bookingPolicy: 'auto-accept' }] })),
 	calendarEventSendUpdate: vi.fn(async () => ({ sequence: 1 })),
+	calendarEventQueryAvailability: vi.fn(async () => ({})),
+	calendarDirectorySearch: vi.fn(async () => []),
 	calendarEventRsvpOnBehalf: vi.fn(async () => ({}))
 }));
 
@@ -33,6 +35,8 @@ import {
 	listDelegations,
 	rsvpOnBehalf,
 	proposeNewTime,
+	findFreeSlots,
+	readCalendarEvent,
 	updateOccurrence,
 	listResources,
 	sendMeetingUpdate,
@@ -100,6 +104,40 @@ describe('calendar store — A3 actions', () => {
 		);
 	});
 
+	it('returns ranked calendar slots from the JMAP array response (#899)', async () => {
+		// CalendarEvent/queryFreeSlots returns its ranked list directly.
+		const slots = [{
+			start: '2020-06-15T09:45:00+00:00',
+			end: '2020-06-15T10:15:00+00:00',
+			score: 70, conflictCount: 0, contiguousFreeMinutes: 480
+		}];
+		vi.mocked(client.calendarEventQueryFreeSlots).mockResolvedValueOnce(
+			slots as unknown as Awaited<ReturnType<typeof client.calendarEventQueryFreeSlots>>
+		);
+		await expect(findFreeSlots({
+			userIds: ['901'], start: '2020-06-15T00:00:00Z', end: '2020-06-16T00:00:00Z',
+			durationMinutes: 30, maxSlots: 5
+		})).resolves.toEqual(slots);
+	});
+
+	it('distinguishes empty slots from a method error (#899)', async () => {
+		const query = { userIds: ['901'], start: '2026-06-15T00:00:00Z', end: '2026-06-16T00:00:00Z' };
+		await expect(findFreeSlots(query)).resolves.toEqual([]);
+		vi.mocked(client.calendarEventQueryFreeSlots).mockResolvedValueOnce({
+			type: 'invalidArguments', description: 'Invalid work hours'
+		});
+		await expect(findFreeSlots(query)).rejects.toThrow('Invalid work hours');
+	});
+
+	it('verifies a meeting only against the intended calendar event (#899)', async () => {
+		const other = { id: '31', calendarId: '1', start: '2026-06-15T10:00:00Z', isMeeting: true };
+		const target = { ...other, id: '32', isMeeting: false };
+		vi.mocked(client.calendarEventGet).mockResolvedValueOnce([other, target]).mockResolvedValueOnce([other]);
+		await expect(readCalendarEvent('32')).resolves.toEqual(target);
+		await expect(readCalendarEvent('32')).resolves.toBeUndefined();
+		expect(client.calendarEventGet).toHaveBeenCalledWith(['32']);
+	});
+
 	it('updateOccurrence passes the scope through', async () => {
 		await updateOccurrence('master1', '2026-06-22T09:00:00Z', 'this', { title: 'Moved' });
 		expect(client.calendarEventSetOccurrence).toHaveBeenCalledWith(
@@ -152,5 +190,209 @@ describe('calendar store — A3 actions', () => {
 		releaseIdents([{ id: 'id-stale', email: 'stale@x.test', name: 'Stale' }]);
 		await identLoad;
 		expect(get(identities)).toEqual([]);
+	});
+	type Session = Awaited<ReturnType<typeof client.loadSession>>;
+	type AvailabilityQuery = Parameters<typeof client.calendarEventQueryAvailability>[1];
+	type AvailabilityResult = Awaited<ReturnType<typeof client.calendarEventQueryAvailability>>;
+	type DirectoryPeople = Awaited<ReturnType<typeof client.calendarDirectorySearch>>;
+
+	const primaryAccountId = '9231';
+	const delegatedAccountId = '9232';
+	const organizerEmail = 'organizer-923@example.test';
+	const mailboxCapabilities = () => ({
+		'urn:ietf:params:jmap:mail': {},
+		'urn:ietf:params:jmap:calendars': {},
+		'urn:ietf:params:jmap:contacts': {}
+	});
+	const makeSession = (options?: {
+		accounts?: Session['accounts'];
+		primaryAccounts?: Record<string, string>;
+	}): Session => ({
+		apiUrl: 'https://jmap.example.test/api',
+		downloadUrl: 'https://jmap.example.test/download/{accountId}/{blobId}/{name}',
+		uploadUrl: 'https://jmap.example.test/upload/{accountId}',
+		eventSourceUrl: 'https://jmap.example.test/eventsource',
+		state: 'state-923',
+		accounts: options?.accounts ?? {
+			[delegatedAccountId]: {
+				name: 'Delegated mailbox 923',
+				isPersonal: false,
+				isReadOnly: false,
+				accountCapabilities: mailboxCapabilities()
+			},
+			[primaryAccountId]: {
+				name: 'Primary mailbox 923',
+				isPersonal: true,
+				isReadOnly: false,
+				accountCapabilities: mailboxCapabilities()
+			}
+		},
+		primaryAccounts: options?.primaryAccounts ?? {
+			'urn:ietf:params:jmap:mail': primaryAccountId,
+			'urn:ietf:params:jmap:calendars': primaryAccountId,
+			'urn:ietf:params:jmap:contacts': primaryAccountId
+		},
+		username: organizerEmail,
+		capabilities: {
+			'urn:ietf:params:jmap:core': {},
+			'urn:ietf:params:jmap:mail': {},
+			'urn:ietf:params:jmap:calendars': {},
+			'urn:ietf:params:jmap:contacts': {}
+		}
+	});
+	const availabilityQuery: AvailabilityQuery = {
+		personIds: ['9007199254740993123', null],
+		windows: [{ start: '2026-06-15T09:00:00-07:00', end: '2026-06-15T17:00:00-07:00' }],
+		timeZone: 'America/Los_Angeles',
+		durationMinutes: 30
+	};
+
+	it('readCalendarAvailability uses the primary calendar account and delegates with signal and guard', async () => {
+		const calendar = await import('./calendar');
+		const session = makeSession();
+		const controller = new AbortController();
+		const stillCurrent = vi.fn(() => true);
+		const availability: AvailabilityResult = {
+			accountId: primaryAccountId,
+			durationMinutes: 30,
+			windows: [{
+				...availabilityQuery.windows[0],
+				people: [
+					{ index: 0, state: 'known', busy: [] },
+					{
+						index: 1,
+						state: 'known',
+						busy: [{ start: '2026-06-15T16:00:00-07:00', end: '2026-06-15T17:00:00-07:00' }]
+					},
+					{ index: 2, state: 'unknown' }
+				]
+			}],
+			slots: []
+		};
+		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
+		vi.mocked(client.calendarEventQueryAvailability).mockResolvedValueOnce(availability);
+
+		await expect(
+			calendar.readCalendarAvailability(availabilityQuery, controller.signal, stillCurrent)
+		).resolves.toEqual(availability);
+
+		expect(client.loadSession).toHaveBeenCalledWith({ fresh: true, stillCurrent });
+		expect(client.calendarEventQueryAvailability).toHaveBeenCalledWith(
+			primaryAccountId,
+			availabilityQuery,
+			controller.signal,
+			stillCurrent
+		);
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
+	});
+
+	it('readCalendarAvailability rejects an unavailable primary calendar account', async () => {
+		const calendar = await import('./calendar');
+		const session = makeSession({
+			primaryAccounts: {
+				'urn:ietf:params:jmap:mail': primaryAccountId,
+				'urn:ietf:params:jmap:contacts': primaryAccountId
+			}
+		});
+		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
+
+		await expect(calendar.readCalendarAvailability(availabilityQuery)).rejects.toThrow();
+
+		expect(client.calendarEventQueryAvailability).not.toHaveBeenCalled();
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
+	});
+
+	it('readCalendarAvailability rejects a session that becomes stale while loading', async () => {
+		const calendar = await import('./calendar');
+		let releaseSession!: (session: Session) => void;
+		vi.mocked(client.loadSession).mockImplementationOnce(
+			() => new Promise<Session>((resolve) => { releaseSession = resolve; })
+		);
+		let current = true;
+		const stillCurrent = vi.fn(() => current);
+		const pending = calendar.readCalendarAvailability(availabilityQuery, undefined, stillCurrent);
+		await vi.waitFor(() => expect(client.loadSession).toHaveBeenCalledTimes(1));
+		current = false;
+		releaseSession(makeSession());
+
+		await expect(pending).rejects.toThrow();
+
+		expect(client.calendarEventQueryAvailability).not.toHaveBeenCalled();
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
+	});
+
+	it('searchCalendarPeople uses matching primary accounts and delegates explicit GAL search with signal and guard', async () => {
+		const calendar = await import('./calendar');
+		const session = makeSession();
+		const controller = new AbortController();
+		const stillCurrent = vi.fn(() => true);
+		const people: DirectoryPeople = [];
+		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
+		vi.mocked(client.calendarDirectorySearch).mockResolvedValueOnce(people);
+
+		await expect(
+			calendar.searchCalendarPeople('Peer 923', controller.signal, stillCurrent)
+		).resolves.toEqual(people);
+
+		expect(client.loadSession).toHaveBeenCalledWith({ fresh: true, stillCurrent });
+		expect(client.calendarDirectorySearch).toHaveBeenCalledWith(
+			primaryAccountId,
+			'Peer 923',
+			controller.signal,
+			stillCurrent
+		);
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
+	});
+
+	it('searchCalendarPeople rejects an unavailable contacts primary account', async () => {
+		const calendar = await import('./calendar');
+		const session = makeSession({
+			primaryAccounts: {
+				'urn:ietf:params:jmap:mail': primaryAccountId,
+				'urn:ietf:params:jmap:calendars': primaryAccountId
+			}
+		});
+		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
+
+		await expect(calendar.searchCalendarPeople('Peer 923')).rejects.toThrow();
+
+		expect(client.calendarDirectorySearch).not.toHaveBeenCalled();
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
+	});
+
+	it('searchCalendarPeople rejects mismatched primary calendar and contacts accounts', async () => {
+		const calendar = await import('./calendar');
+		const session = makeSession({
+			primaryAccounts: {
+				'urn:ietf:params:jmap:mail': primaryAccountId,
+				'urn:ietf:params:jmap:calendars': primaryAccountId,
+				'urn:ietf:params:jmap:contacts': delegatedAccountId
+			}
+		});
+		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
+
+		await expect(calendar.searchCalendarPeople('Peer 923')).rejects.toThrow();
+
+		expect(client.calendarDirectorySearch).not.toHaveBeenCalled();
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
+	});
+
+	it('searchCalendarPeople rejects a session that becomes stale while loading', async () => {
+		const calendar = await import('./calendar');
+		let releaseSession!: (session: Session) => void;
+		vi.mocked(client.loadSession).mockImplementationOnce(
+			() => new Promise<Session>((resolve) => { releaseSession = resolve; })
+		);
+		let current = true;
+		const stillCurrent = vi.fn(() => current);
+		const pending = calendar.searchCalendarPeople('Peer 923', undefined, stillCurrent);
+		await vi.waitFor(() => expect(client.loadSession).toHaveBeenCalledTimes(1));
+		current = false;
+		releaseSession(makeSession());
+
+		await expect(pending).rejects.toThrow();
+
+		expect(client.calendarDirectorySearch).not.toHaveBeenCalled();
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
 	});
 });

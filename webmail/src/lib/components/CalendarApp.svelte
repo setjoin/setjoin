@@ -1,36 +1,40 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
+	import { derived } from 'svelte/store';
+	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
+	import { checkedAvailability } from '$lib/jmap/calendarAvailability';
 	import { goto } from '$app/navigation';
 
-	import { user } from '$lib/stores/auth';
+	import { user, authGeneration, impersonating } from '$lib/stores/auth';
 	import PimShell from '$lib/components/PimShell.svelte';
-	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, ListSkeleton, EmptyState, Tooltip } from '$lib/components/ui';
+	import { Dialog, Drawer, Button, IconButton, Input, Select, Textarea, Checkbox, ListSkeleton, EmptyState, Tooltip } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import RecurrenceEditor from '$lib/components/calendar/RecurrenceEditor.svelte';
 	import RoomFinder from '$lib/components/calendar/RoomFinder.svelte';
 	import ShareCalendarDialog from '$lib/components/calendar/ShareCalendarDialog.svelte';
+	import AvailabilityResults from '$lib/components/calendar/AvailabilityResults.svelte';
 	import { buildRrule, parseRrule, type RecurrenceParts } from '$lib/calendar/rrule';
-	import { safeColor, localDayKey } from '$lib/calendar/format';
+	import { safeColor, localDayKey, localMinute, readLocalMinute } from '$lib/calendar/format';
 	import { printAgenda } from '$lib/calendar/printAgenda';
-	import { t, localeCode } from '$lib/i18n';
+	import { t, locale, localeCode } from '$lib/i18n';
 	import {
 		calendars, selectedDate, selectedCalendarIds, viewMode,
 		visibleCalendarIds, loadCalendars, toggleCalendarVisibility,
 		getViewRange, findFreeSlots, identities, loadIdentities,
 		openSharedCalendar, listDelegations, rsvpOnBehalf,
-		sendMeetingUpdate, proposeNewTime, importEvents
+		sendMeetingUpdate, proposeNewTime, importEvents, readCalendarEvent, readCalendarAvailability, searchCalendarPeople
 	} from '$lib/stores/calendar';
 	import { calendarEvents as eventsStore } from '$lib/stores/calendarEvents.svelte';
 	import { CalendarActionStore, type CalendarActionHost } from '$lib/stores/calendarActionStore.svelte';
-	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
+	import { getWebmailSyncCoordinator, subscribeMailboxInvalidated } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { calendarSubscriptions, formatSyncedAgo } from '$lib/stores/calendarSubscriptions.svelte';
 	import { fetchTasks, priorityColor } from '$lib/stores/tasks';
 	import { parseError } from '$lib/errors';
-	import type { CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task } from '$lib/types/jmap';
-	import { effectiveCaps } from '$lib/stores/session';
+	import type { JmapSession, CalendarEvent, FreeSlot, EventAttendee, Delegation, EventAlarm, Task, AvailabilityResult, AvailabilityQuery, AvailabilityInterval, AvailabilitySlot, ContactCard } from '$lib/types/jmap';
+	import { effectiveCaps, jmapSession } from '$lib/stores/session';
 	import * as meetApi from '$lib/meet/api';
 	import { updateEvent } from '$lib/stores/calendar';
 
@@ -83,6 +87,19 @@
 		}
 	};
 	const actionStore = new CalendarActionStore(actionHost);
+	// Validation and write errors belong to the dialog that initiated the operation.
+	const editorId = $props.id();
+	let draftAtOpen = '';
+	let discardOpen = $state(false);
+	let dialogError = $state('');
+	let dialogAlert = $state<HTMLElement>();
+	let invalidField = $state<keyof typeof form | null>(null);
+	let savingMeeting = $state(false);
+	type MeetingChange = { id: string; title: string; start?: string; end?: string; attach: boolean };
+	let savedChange = $state<MeetingChange | null>(null);
+	let meetingUnconfirmed = $state(false);
+	let writeBusy = $derived(actionStore.saving || actionStore.deleting || savingMeeting);
+
 	// Propose-new-time (iTIP COUNTER) dialog
 	let showProposeModal = $state(false);
 	let proposing = $state(false);
@@ -152,8 +169,7 @@
 	})();
 	function validTz(tz: string): boolean {
 		if (!tz) return false;
-		// ponytail: locale literal is fine here — output is discarded, this only probes tz validity.
-		try { new Date().toLocaleString('en-US', { timeZone: tz }); return true; }
+		try { new Date().toLocaleString(localeCode(), { timeZone: tz }); return true; }
 		catch { return false; }
 	}
 	let tz2 = $state((() => {
@@ -168,7 +184,7 @@
 	function formatHourTz(day: Date, h: number, tz: string): string {
 		try {
 			return new Date(day.getFullYear(), day.getMonth(), day.getDate(), h)
-				.toLocaleString(localeCode(), { timeZone: tz, hour: 'numeric', hour12: true });
+				.toLocaleString(localeCode(), { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 		} catch {
 			return '';
 		}
@@ -236,11 +252,23 @@
 	// Delegations the user may respond on behalf of.
 	let delegations = $state<Delegation[]>([]);
 
-	const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-	const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+	const dateLocale = $derived.by(() => {
+		void $locale;
+		return localeCode();
+	});
+	const days = $derived(Array.from({ length: 7 }, (_, i) =>
+		new Date(2024, 0, 7 + i).toLocaleDateString(dateLocale, { weekday: 'short' })
+	));
+	const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 	const HOURS = Array.from({length: 24}, (_, i) => i);
 
 	// Scheduling assistant state
+	const SEARCH_DAYS = 7;
+	const SLOT_LIMIT = 20;
+	const ROSTER_MAX = 32;
+	const ROSTER_SUGGESTION_LIMIT = 20;
+	const ROSTER_SEARCH_DEBOUNCE_MS = 250;
+	const ROSTER_RESULT_TTL_MS = 60_000;
 	let showSchedulingModal = $state(false);
 	let schedulingLoading = $state(false);
 	let schedulingError = $state('');
@@ -251,6 +279,82 @@
 	let freeSlots = $state<FreeSlot[]>([]);
 	let schedulingStartDate = $state('');
 	let schedulingEndDate = $state('');
+	let checkedDates = $state<{ from: number; through: number; next: number | null } | null>(null);
+	let schedulingSeq = 0;
+	let schedulingAbort: AbortController | null = null;
+	let schedulingIdentityKey = '';
+	let schedulingDirectoryAvailable = false;
+	function personalCalendarAccount(session: JmapSession | null) {
+		const accountId = session?.primaryAccounts?.['urn:ietf:params:jmap:calendars'];
+		if (typeof accountId !== 'string' || !/^[1-9]\d*$/.test(accountId)) return '';
+		const account = session?.accounts?.[accountId];
+		if (!account || account.isPersonal !== true) return '';
+		const capabilities = account.accountCapabilities;
+		if (!capabilities || !Object.prototype.hasOwnProperty.call(capabilities, 'urn:ietf:params:jmap:calendars')) return '';
+		return accountId;
+	}
+	const schedulingAccountId = $derived(personalCalendarAccount($jmapSession));
+	function canUseDirectory(session: JmapSession | null, accountId: string) {
+		const apps = session?.effectiveCapabilities?.apps;
+		if (!accountId || apps?.contacts !== true || apps.calendar !== true) return false;
+		if (session?.primaryAccounts?.['urn:ietf:params:jmap:contacts'] !== accountId) return false;
+		const account = session?.accounts?.[accountId];
+		const capabilities = account?.accountCapabilities;
+		return !!capabilities && Object.prototype.hasOwnProperty.call(capabilities, 'urn:ietf:params:jmap:contacts');
+	}
+	const directoryAvailable = $derived(canUseDirectory($jmapSession, schedulingAccountId));
+	let directoryQuery = $state('');
+	let directorySuggestions = $state<ContactCard[]>([]);
+	let directorySearching = $state(false);
+	let directorySearchError = $state('');
+	let directoryAbort: AbortController | null = null;
+	let directoryTimer: ReturnType<typeof setTimeout> | null = null;
+	let directorySeq = 0;
+	let selectedContacts = $state<ContactCard[]>([]);
+	let requiredEntries = $state<{ address: string; contactId: string | null }[]>([]);
+	let rosterLabels = $state<string[]>([]);
+	let availabilityResult = $state<AvailabilityResult | null>(null);
+	let availabilityCheckedAt = $state<number | null>(null);
+	let availabilityExpired = $state(false);
+	let availabilityVerifySeq = 0;
+	let pickingSlotKey = $state('');
+	let availabilityExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+	let rosterUnsupported = $state(false);
+	let pickedStartInstant = $state('');
+	let pickedEndInstant = $state('');
+	let optionsOpen = $state(false);
+	let dayList = $state<Date | null>(null);
+	let selectedTask = $state<Task | null>(null);
+	let selectedCell = $state<Date | null>(null);
+	const visibleDay = $derived(dayList && getMonthGrid().find((day) => day.date.getTime() === dayList?.getTime()));
+	const views = $derived([
+		{ value: 'month', label: t('calendar.month') },
+		{ value: 'week', label: t('calendar.week') },
+		{ value: 'workweek', label: t('calendar.workweek') },
+		{ value: 'day', label: t('calendar.day') },
+		{ value: 'agenda', label: t('calendar.agenda') },
+	] as const);
+
+	function openDay(date: Date) {
+		selectedCell = date;
+		openCreateModal(date, null);
+	}
+
+	function switchView(mode: (typeof views)[number]['value']) {
+		if (selectedCell && $viewMode === 'month') {
+			selectedDate.set(selectedCell);
+			selectedCell = null;
+		}
+		viewMode.set(mode);
+	}
+
+	function dateLabel(date: Date) {
+		return date.toLocaleDateString(dateLocale, { dateStyle: 'full' });
+	}
+
+	function hourLabel(hour: number) {
+		return t('calendar.create_at', { time: `${String(hour).padStart(2, '0')}:00` });
+	}
 
 	let mounted = $state(false);
 	let calendarListReady = $state(false);
@@ -260,6 +364,7 @@
 	let refreshError = $state('');
 	let alive = true;
 	let refreshSeq = 0;
+	let offAvailability: (() => void) | null = null;
 	let offCalendarSync: (() => void) | null = null;
 
 	// A cached list or an out-of-order completion must not unlock import.
@@ -286,6 +391,14 @@
 			// Wave 2.8 (#555): route Calendar wakeups, reconnect catch-up, and
 			// session fencing through SyncCoordinator (handles both canonical
 			// SyncWakeup frames and legacy StateChange pushes).
+			offAvailability = subscribeMailboxInvalidated(() => {
+				if (alive && showSchedulingModal) {
+					resetScheduleResults();
+					resetSchedulingRoster('');
+					schedulingAttendees = '';
+					schedulingError = t('calendar.roster.changed');
+				}
+			});
 			offCalendarSync = getWebmailSyncCoordinator('member').register(
 				createJmapRefreshAdapter({
 					consumerId: 'pim:calendar',
@@ -294,6 +407,7 @@
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async () => {
 						if (!alive) return;
+						if (showSchedulingModal) resetScheduleResults();
 						await refreshEvents();
 						if (!alive) return;
 						// Re-fetch subscription status too — a webcal sync (async first
@@ -317,6 +431,8 @@
 	onDestroy(() => {
 		alive = false;
 		refreshSeq += 1;
+		offAvailability?.();
+		offAvailability = null;
 		offCalendarSync?.();
 		offCalendarSync = null;
 		// Drop any in-flight drag listeners if we unmount mid-gesture.
@@ -367,40 +483,38 @@
 		refreshEvents();
 	});
 
-	function prevPeriod() {
+	function shiftPeriod(direction: number) {
+		selectedCell = null;
 		const d = new Date($selectedDate);
-		if ($viewMode === 'month') d.setMonth(d.getMonth() - 1);
-		else if ($viewMode === 'week' || $viewMode === 'workweek') d.setDate(d.getDate() - 7);
-		else if ($viewMode === 'day') d.setDate(d.getDate() - 1);
-		else if ($viewMode === 'agenda') d.setDate(d.getDate() - 30);
-		selectedDate.set(d);
-	}
-
-	function nextPeriod() {
-		const d = new Date($selectedDate);
-		if ($viewMode === 'month') d.setMonth(d.getMonth() + 1);
-		else if ($viewMode === 'week' || $viewMode === 'workweek') d.setDate(d.getDate() + 7);
-		else if ($viewMode === 'day') d.setDate(d.getDate() + 1);
-		else if ($viewMode === 'agenda') d.setDate(d.getDate() + 30);
+		if ($viewMode === 'month') {
+			// Moving from the 31st into a shorter month must not skip that month.
+			const day = d.getDate();
+			d.setMonth(d.getMonth() + direction, 1);
+			d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+		} else {
+			const step = $viewMode === 'day' ? 1 : $viewMode === 'agenda' ? 30 : 7;
+			d.setDate(d.getDate() + direction * step);
+		}
 		selectedDate.set(d);
 	}
 
 	function goToday() {
+		selectedCell = null;
 		selectedDate.set(new Date());
 	}
 
 	function formatMonthYear(date: Date) {
-		return `${MONTHS[date.getMonth()]} ${date.getFullYear()}`;
+		return date.toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
 	}
 
 	function formatDateShort(iso: string | undefined) {
 		if (!iso) return '';
-		return new Date(iso).toLocaleDateString(localeCode(), { month: 'short', day: 'numeric' });
+		return new Date(iso).toLocaleDateString(dateLocale, { month: 'short', day: 'numeric' });
 	}
 
 	function formatTime(iso: string | undefined) {
 		if (!iso) return '';
-		return new Date(iso).toLocaleTimeString(localeCode(), { hour: 'numeric', minute: '2-digit', hour12: true });
+		return new Date(iso).toLocaleTimeString(dateLocale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 	}
 
 	function getMonthGrid() {
@@ -557,8 +671,16 @@
 		return onWhite >= onBlack ? '#fff' : '#000';
 	}
 
-	// Display label for an attendee's role in the detail list. 'required'/undefined is the
-	// implicit default and gets no chip; optional/resource/organizer are surfaced.
+
+	function participationLabel(status: string | undefined) {
+		switch (status) {
+			case 'accepted': return t('calendar.rsvp_accepted');
+			case 'declined': return t('calendar.rsvp_declined');
+			case 'tentative': return t('calendar.rsvp_tentative');
+			default: return t('calendar.roster.no_response');
+		}
+	}
+	// Required attendees are implicit. Label other participation roles.
 	function attendeeRoleLabel(role: string | undefined): string {
 		switch (role) {
 			case 'optional': return t('calendar.role_optional');
@@ -568,59 +690,50 @@
 		}
 	}
 
+	function draftValue() {
+		return JSON.stringify([form, recurrenceParts, resourceAttendees]);
+	}
+
+	function beginEditor() {
+		meetingUnconfirmed = false;
+		draftAtOpen = draftValue();
+		dialogError = '';
+		invalidField = null;
+		showModal = true;
+	}
+
 	function openCreateModal(date: Date | null, hour: number | null) {
 		modalMode = 'create';
 		editingEvent = null;
-		const d = date ? new Date(date) : new Date($selectedDate);
-		if (hour !== null && hour !== undefined) {
-			d.setHours(hour, 0, 0, 0);
-			const end = new Date(d);
-			end.setHours(hour + 1, 0, 0, 0);
-			form = {
-				title: '',
-				calendarId: $calendars[0]?.id || '',
-				startDate: d.toISOString().slice(0, 10),
-				startTime: d.toTimeString().slice(0, 5),
-				endDate: end.toISOString().slice(0, 10),
-				endTime: end.toTimeString().slice(0, 5),
-				allDay: false,
-				location: '',
-				description: '',
-				recurrence: 'none',
-				attendees: '',
-				optionalAttendees: '',
-				delegatedFrom: '',
-				color: '',
-				freeBusyStatus: 'busy',
-				privacy: 'public',
-				reminder: 'none',
-				addMeet: false
-			};
-		} else {
-			form = {
-				title: '',
-				calendarId: $calendars[0]?.id || '',
-				startDate: d.toISOString().slice(0, 10),
-				startTime: '09:00',
-				endDate: d.toISOString().slice(0, 10),
-				endTime: '10:00',
-				allDay: false,
-				location: '',
-				description: '',
-				recurrence: 'none',
-				attendees: '',
-				optionalAttendees: '',
-				delegatedFrom: '',
-				color: '',
-				freeBusyStatus: 'busy',
-				privacy: 'public',
-				reminder: 'none',
-				addMeet: false
-			};
-		}
+		pickedStartInstant = '';
+		pickedEndInstant = '';
+		const start = new SvelteDate((date ?? selectedCell ?? $selectedDate).getTime());
+		start.setHours(hour ?? 9, 0, 0, 0);
+		const end = new SvelteDate(start.getTime());
+		end.setHours(start.getHours() + 1);
+		form = {
+			title: '',
+			calendarId: writableCalendars[0]?.id || '',
+			startDate: localDayKey(start),
+			startTime: start.toTimeString().slice(0, 5),
+			endDate: localDayKey(end),
+			endTime: end.toTimeString().slice(0, 5),
+			allDay: false,
+			location: '',
+			description: '',
+			recurrence: 'none',
+			attendees: '',
+			optionalAttendees: '',
+			delegatedFrom: '',
+			color: '',
+			freeBusyStatus: 'busy',
+			privacy: 'public',
+			reminder: 'none',
+			addMeet: false
+		};
 		recurrenceParts = null;
 		resourceAttendees = [];
-		showModal = true;
+		beginEditor();
 	}
 
 	function openEditModal(event: CalendarEvent) {
@@ -631,9 +744,9 @@
 		form = {
 			title: event.title || '',
 			calendarId: event.calendarId || '',
-			startDate: start.toISOString().slice(0, 10),
+			startDate: localDayKey(start),
 			startTime: event.isAllDay ? '09:00' : start.toTimeString().slice(0, 5),
-			endDate: end.toISOString().slice(0, 10),
+			endDate: localDayKey(end),
 			endTime: event.isAllDay ? '10:00' : end.toTimeString().slice(0, 5),
 			allDay: event.isAllDay || false,
 			location: event.location || '',
@@ -650,18 +763,47 @@
 		};
 		recurrenceParts = parseRrule(event.recurrenceRule);
 		resourceAttendees = (event.attendees || []).filter((a) => a.role === 'resource');
-		showModal = true;
+		beginEditor();
 	}
 
 	function openDetailModal(event: CalendarEvent) {
 		modalMode = 'detail';
 		editingEvent = event;
+		dialogError = '';
 		showModal = true;
 	}
 
+	function requestClose() {
+		if (writeBusy) return;
+		if (modalMode !== 'detail' && !savedChange && draftAtOpen !== draftValue()) {
+			discardOpen = true;
+			return;
+		}
+		closeModal();
+	}
+
 	function closeModal() {
+		discardOpen = false;
 		showModal = false;
 		editingEvent = null;
+		dialogError = '';
+		invalidField = null;
+		savedChange = null;
+		meetingUnconfirmed = false;
+	}
+
+	async function showDialogError(message: string, field: keyof typeof form | null = null) {
+		if (!showModal) {
+			error = message;
+			return;
+		}
+		dialogError = message;
+		invalidField = field;
+		await tick();
+		if (!alive) return;
+		const invalid = field && document.getElementById(editorId)?.querySelector<HTMLElement>('[aria-invalid="true"]');
+		if (invalid) invalid.focus();
+		else dialogAlert?.focus();
 	}
 
 	// ── Drag-to-reschedule + resize-to-change-duration ──────────────────────────
@@ -837,17 +979,30 @@
 		void actionStore.dispatch({ type: 'cancelScope' });
 	}
 
+	function invalid(field: keyof typeof form, key: string): never {
+		invalidField = field;
+		throw new Error(t(key));
+	}
+
 	function buildEventData(): Partial<CalendarEvent> {
-		const start = form.allDay
-			? new Date(form.startDate)
-			: new Date(`${form.startDate}T${form.startTime}`);
-		const end = form.allDay
-			? new Date(form.endDate)
-			: new Date(`${form.endDate}T${form.endTime}`);
+		if (!form.title.trim()) invalid('title', 'calendar.editor.title_required');
+		if (!form.startDate) invalid('startDate', 'calendar.editor.start_required');
+		if (!form.endDate) invalid('endDate', 'calendar.editor.end_required');
+		const original = !!editingEvent?.isAllDay === form.allDay ? editingEvent : null;
+		const start = readLocalMinute(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`, pickedStartInstant || original?.start);
+		const end = readLocalMinute(`${form.endDate}T${form.allDay ? '00:00' : form.endTime}`, pickedEndInstant || original?.end);
+		if (!start) invalid(form.allDay ? 'startDate' : 'startTime', 'calendar.editor.start_invalid');
+		if (!end) invalid(form.allDay ? 'endDate' : 'endTime', 'calendar.editor.end_invalid');
+		if (end < start) {
+			invalid(form.endDate < form.startDate ? 'endDate' : 'endTime', 'calendar.editor.end_before_start');
+		}
+		if (!writableCalendars.some((cal) => cal.id === (form.calendarId || writableCalendars[0]?.id))) {
+			invalid('calendarId', 'calendar.editor.no_calendar');
+		}
 		const eventData: Partial<CalendarEvent> = {
 			// The editor can open before $calendars loads, leaving the select empty —
 			// an empty calendarId is server-rejected (notCreated: invalidArguments).
-			calendarId: form.calendarId || $calendars[0]?.id || '',
+			calendarId: form.calendarId || writableCalendars[0]?.id || '',
 			title: form.title,
 			start: start.toISOString(),
 			end: end.toISOString(),
@@ -878,44 +1033,76 @@
 		return eventData;
 	}
 
-	async function saveEvent() {
-		if (actionStore.saving) return;
-		// Editing a recurring event must first ask occurrence-vs-series.
-		if (modalMode === 'edit' && editingEvent?.recurrenceRule) {
-			actionStore.requestScope(editingEvent);
-			showScopePrompt = true;
+	// The event is already committed by this point. Retrying must never replay its write.
+	async function finishMeeting(change: MeetingChange) {
+		if (savingMeeting || !$effectiveCaps.enabledApps.includes('meet')) return;
+		savingMeeting = true;
+		dialogError = '';
+		try {
+			if (meetingUnconfirmed) {
+				const event = await readCalendarEvent(change.id);
+				if (!alive) return;
+				if (event?.isMeeting !== change.attach) {
+					await showDialogError(t('calendar.meet.unconfirmed'));
+					return;
+				}
+			} else if (change.attach) {
+				await meetApi.createMeeting({
+					title: change.title, calendarEventId: Number(change.id),
+					scheduledStart: change.start, scheduledEnd: change.end
+				});
+			} else {
+				await updateEvent(change.id, { isMeeting: false });
+			}
+		} catch (e) {
+			if (!alive) return;
+			const refused = e instanceof meetApi.MeetError && e.status >= 400 && e.status < 500 &&
+				e.status !== 408 && e.status !== 409;
+			// A read failure can never turn an uncertain write into a safe retry.
+			meetingUnconfirmed = meetingUnconfirmed || !refused;
+			const message = meetingUnconfirmed ? 'calendar.meet.unconfirmed' : 'calendar.meet.refused';
+			await showDialogError(`${t(message)} ${parseError(e).message}`);
 			return;
+		} finally {
+			savingMeeting = false;
 		}
-		error = '';
+		if (!alive) return;
+		closeModal();
+		// The meeting receipt is final. Refresh failures belong to the calendar list.
+		await refreshEvents();
+	}
+
+	async function saveEvent() {
+		if (writeBusy || savedChange || showScopePrompt || discardOpen) return;
+		dialogError = '';
+		invalidField = null;
 		try {
 			const eventData = buildEventData();
-			const wasCreate = modalMode === 'create';
-			const res = await actionStore.dispatch(
-				wasCreate
-					? { type: 'create', eventData }
-					: { type: 'update', id: editingEvent!.id, eventData }
-			);
-			// Meet B1 Task 16 calendar hook (spec §3.2) — fires only on the actual
-			// TOGGLE edge, never re-creates/re-clears on every unrelated save:
-			// create+checked → bind a fresh meeting to the just-created event;
-			// update+checked-but-wasn't → same, bound to the existing event;
-			// update+unchecked-but-was → the {isMeeting:false} clear-only patch
-			// (design #15 — the meeting row itself survives, no delete route).
-			if (wasCreate && form.addMeet && typeof res === 'string') {
-				await meetApi.createMeeting({ title: form.title, scheduledStart: eventData.start, scheduledEnd: eventData.end, calendarEventId: Number(res) });
-			} else if (!wasCreate && editingEvent) {
-				if (form.addMeet && !editingEvent.isMeeting) {
-					await meetApi.createMeeting({ title: form.title, scheduledStart: eventData.start, scheduledEnd: eventData.end, calendarEventId: Number(editingEvent.id) });
-				} else if (!form.addMeet && editingEvent.isMeeting) {
-					await updateEvent(editingEvent.id, { isMeeting: false } as Partial<CalendarEvent>);
-				}
+			if (modalMode === 'edit' && editingEvent?.recurrenceRule) {
+				actionStore.requestScope(editingEvent);
+				showScopePrompt = true;
+				return;
 			}
-			if (alive) closeModal();
+			const original = editingEvent;
+			const attach = form.addMeet;
+			const result = await actionStore.dispatch(original
+				? { type: 'update', id: original.id, eventData }
+				: { type: 'create', eventData });
+			if (!alive) return;
+			if (attach !== !!original?.isMeeting && $effectiveCaps.enabledApps.includes('meet')) {
+				const id = original?.id ?? (typeof result === 'string' ? result : '');
+				savedChange = { id, attach, title: eventData.title ?? '', start: eventData.start, end: eventData.end };
+				if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+					savedChange.id = '';
+					await showDialogError(t('calendar.meet.missing_event'));
+					return;
+				}
+				await finishMeeting(savedChange);
+				return;
+			}
+			closeModal();
 		} catch (e) {
-			// INVARIANT (e): a notCreated/notUpdated item-level rejection throws in
-			// stores/calendar.ts (assertSetApplied) and lands here — the banner shows
-			// and the editor stays open. Never a silent close over rejected data.
-			if (alive) error = parseError(e).message;
+			if (alive) await showDialogError(parseError(e).message, invalidField);
 		}
 	}
 
@@ -930,20 +1117,20 @@
 			await actionStore.dispatch({ type: 'applyScope', scope, eventData: buildEventData });
 			if (alive) closeModal();
 		} catch (e) {
-			if (alive) error = parseError(e).message;
+			if (alive) await showDialogError(parseError(e).message);
 		}
 	}
 
 	async function handleDelete() {
-		if (!editingEvent || actionStore.deleting) return;
-		error = '';
+		if (!editingEvent || writeBusy || savedChange) return;
+		dialogError = '';
+		invalidField = null;
 		try {
 			const res = await actionStore.dispatch({ type: 'delete', event: editingEvent });
 			if (alive && res && typeof res === 'object' && res.scopeRequired) { showScopePrompt = true; return; }
 			if (alive) closeModal();
 		} catch (e) {
-			// INVARIANT (e): notDestroyed → throw → banner, dialog stays open.
-			if (alive) error = parseError(e).message;
+			if (alive) await showDialogError(parseError(e).message);
 		}
 	}
 
@@ -955,34 +1142,31 @@
 			const updated = eventsStore.events.find((e) => e.id === editingEvent!.id);
 			if (updated) editingEvent = updated;
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) await showDialogError(parseError(e).message);
 		}
 	}
 
-	// Prefill the proposed times from the event's current times (same datetime-local
-	// convention as the scheduling modal: ISO → slice(0,16), submit → new Date().toISOString()).
 	function openProposeModal() {
 		if (!editingEvent) return;
 		proposeError = '';
-		proposeStart = editingEvent.start ? new Date(editingEvent.start).toISOString().slice(0, 16) : '';
-		proposeEnd = editingEvent.end ? new Date(editingEvent.end).toISOString().slice(0, 16) : '';
+		proposeStart = localMinute(new Date(editingEvent.start));
+		proposeEnd = editingEvent.end ? localMinute(new Date(editingEvent.end)) : '';
 		showProposeModal = true;
 	}
 
 	async function handlePropose() {
 		if (!editingEvent || proposing) return;
-		if (!proposeStart || !proposeEnd) {
-			proposeError = t('calendar.propose.start');
+		const start = readLocalMinute(proposeStart, editingEvent.start);
+		const end = readLocalMinute(proposeEnd, editingEvent.end);
+		if (!start || !end || end < start) {
+			proposeError = t(!start ? 'calendar.editor.start_invalid'
+				: !end ? 'calendar.editor.end_invalid' : 'calendar.editor.end_before_start');
 			return;
 		}
 		proposeError = '';
 		proposing = true;
 		try {
-			await proposeNewTime(
-				editingEvent.id,
-				new Date(proposeStart).toISOString(),
-				new Date(proposeEnd).toISOString()
-			);
+			await proposeNewTime(editingEvent.id, start.toISOString(), end.toISOString());
 			showProposeModal = false;
 		} catch (e) {
 			proposeError = parseError(e).message;
@@ -992,34 +1176,33 @@
 	}
 
 	function openSchedulingModal() {
-		const range = getViewRange($selectedDate, $viewMode);
-		schedulingStartDate = range.start.toISOString().slice(0, 16);
-		schedulingEndDate = range.end.toISOString().slice(0, 16);
-		schedulingAttendees = '';
-		schedulingDuration = 30;
-		schedulingWorkStart = workStart;
-		schedulingWorkEnd = workEnd;
-		freeSlots = [];
-		schedulingError = '';
-		showSchedulingModal = true;
+		const from = new SvelteDate((selectedCell ?? $selectedDate).getTime());
+		from.setHours(0, 0, 0, 0);
+		const to = new SvelteDate(from.getTime());
+		to.setDate(to.getDate() + 1);
+		openSchedule(from, to, $user?.email ?? '');
 	}
 
-	// In-editor "Add Scheduling Assistant": reuse the existing scheduling dialog (does NOT
-	// rebuild free/busy), prefilled from the open event's attendees + start.
 	function openSchedulingFromEditor() {
-		const startBase = form.startDate
-			? new Date(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`)
-			: new Date($selectedDate);
-		const endBase = new Date(startBase);
-		endBase.setDate(endBase.getDate() + 7);
-		schedulingStartDate = startBase.toISOString().slice(0, 16);
-		schedulingEndDate = endBase.toISOString().slice(0, 16);
-		schedulingAttendees = form.attendees;
+		const from = readLocalMinute(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`, pickedStartInstant || undefined);
+		if (!from) {
+			void showDialogError(t('calendar.editor.start_invalid'), form.startDate ? 'startTime' : 'startDate');
+			return;
+		}
+		const to = new SvelteDate(from.getTime());
+		to.setDate(to.getDate() + SEARCH_DAYS);
+		openSchedule(from, to, form.attendees || $user?.email || '', form.attendees);
+	}
+
+	function openSchedule(from: Date, to: Date, attendees: string, requiredText = '') {
+		schedulingStartDate = localMinute(from);
+		schedulingEndDate = localMinute(to);
+		schedulingAttendees = attendees;
 		schedulingDuration = 30;
 		schedulingWorkStart = workStart;
 		schedulingWorkEnd = workEnd;
-		freeSlots = [];
-		schedulingError = '';
+		resetScheduleResults();
+		resetSchedulingRoster(requiredText);
 		showSchedulingModal = true;
 	}
 
@@ -1164,12 +1347,12 @@
 	let sendingUpdate = $state(false);
 	async function handleSendUpdate() {
 		if (!editingEvent || sendingUpdate) return;
-		error = '';
+		dialogError = '';
 		sendingUpdate = true;
 		try {
 			await sendMeetingUpdate(editingEvent.id);
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) await showDialogError(parseError(e).message);
 		} finally {
 			sendingUpdate = false;
 		}
@@ -1178,13 +1361,13 @@
 	let respondingOnBehalf = $state(false);
 	async function handleRespondOnBehalf(status: string, managerEmail: string) {
 		if (!editingEvent || respondingOnBehalf) return;
-		error = '';
+		dialogError = '';
 		respondingOnBehalf = true;
 		try {
 			await rsvpOnBehalf(editingEvent.id, status, managerEmail);
 			await refreshEvents();
 		} catch (e) {
-			error = parseError(e).message;
+			if (alive) await showDialogError(parseError(e).message);
 		} finally {
 			respondingOnBehalf = false;
 		}
@@ -1225,74 +1408,708 @@
 		return [...list].sort((a, b) => Number(responded(a.participationStatus)) - Number(responded(b.participationStatus)));
 	});
 
-	function closeSchedulingModal() {
-		showSchedulingModal = false;
-		schedulingError = '';
-		freeSlots = [];
+	function parseRequiredAddresses(text: string): { address: string; contactId: string | null }[] {
+		const entries: { address: string; contactId: string | null }[] = [];
+		for (const raw of text.split(',')) {
+			const address = raw.trim();
+			if (address && address.toLowerCase() !== $user?.email.trim().toLowerCase()) entries.push({ address, contactId: null });
+		}
+		return entries;
 	}
 
-	async function handleFindFreeSlots() {
-		schedulingLoading = true;
+	function isCanonicalPersonId(value: string): boolean {
+		if (!/^[1-9]\d*$/.test(value)) return false;
+		const max = '9223372036854775807';
+		return value.length < max.length || (value.length === max.length && value <= max);
+	}
+
+	function validContactCard(card: ContactCard): boolean {
+		return !!card && typeof card.id === 'string' && isCanonicalPersonId(card.id);
+	}
+
+	function contactAddressSet(card: ContactCard): Set<string> {
+		const addresses = new SvelteSet<string>();
+		const add = (value: string | undefined) => {
+			if (typeof value === 'string' && value.trim()) addresses.add(value.trim().toLowerCase());
+		};
+		add(card.email);
+		for (const address of card.addresses ?? []) add(address.email);
+		for (const email of card.emails ?? []) add(email.address);
+		return addresses;
+	}
+
+	function displayNameForCard(card: ContactCard): string {
+		return card.displayName?.trim() || card.email?.trim() || card.emails?.[0]?.address?.trim() || t('calendar.roster.unnamed_person');
+	}
+
+	function sameAddressSet(left: Set<string>, right: Set<string>): boolean {
+		return left.size === right.size && [...left].every((value) => right.has(value));
+	}
+
+	function rosterSnapshot(
+		entries = requiredEntries,
+		contacts = selectedContacts
+	): { ids: AvailabilityQuery['personIds']; labels: string[] } {
+		const ids: AvailabilityQuery['personIds'] = [];
+		const labels: string[] = [($user?.email?.trim()) || t('calendar.roster.organizer')];
+		const seen = new SvelteSet<string>();
+		const used = new SvelteSet<string>();
+		for (const entry of entries) {
+			if (entry.contactId !== null) {
+				if (seen.has(entry.contactId)) continue;
+				seen.add(entry.contactId);
+				used.add(entry.contactId);
+				const contact = contacts.find((item) => item.id === entry.contactId);
+				ids.push(entry.contactId);
+				labels.push(contact ? displayNameForCard(contact) : entry.address);
+			} else {
+				ids.push(null);
+				labels.push(entry.address);
+			}
+		}
+		for (const contact of contacts) {
+			if (used.has(contact.id) || seen.has(contact.id)) continue;
+			seen.add(contact.id);
+			used.add(contact.id);
+			ids.push(contact.id);
+			labels.push(displayNameForCard(contact));
+		}
+		return { ids, labels };
+	}
+
+	function errorText(error: unknown): string {
+		if (error instanceof Error) return error.message;
+		if (typeof error === 'object' && error !== null) {
+			const record = error as Record<string, unknown>;
+			return ['code', 'name', 'message', 'type']
+				.map((key) => record[key])
+				.filter((value): value is string => typeof value === 'string')
+				.join(' ');
+		}
+		return typeof error === 'string' ? error : '';
+	}
+
+	function isUnknownMethod(error: unknown): boolean {
+		return /unknown[\s_-]*method/i.test(errorText(error));
+	}
+
+	function isAbortError(error: unknown): boolean {
+		return error instanceof Error && error.name === 'AbortError';
+	}
+
+	function abortSchedulingRequests() {
+		schedulingAbort?.abort();
+		schedulingAbort = null;
+		if (availabilityExpiryTimer !== null) {
+			clearTimeout(availabilityExpiryTimer);
+			availabilityExpiryTimer = null;
+		}
+	}
+
+	function clearAvailabilityResult() {
+		availabilityResult = null;
+		availabilityCheckedAt = null;
+		availabilityExpired = false;
+		pickingSlotKey = '';
+		availabilityVerifySeq++;
+		rosterUnsupported = false;
+		if (availabilityExpiryTimer !== null) {
+			clearTimeout(availabilityExpiryTimer);
+			availabilityExpiryTimer = null;
+		}
+	}
+
+	function abortDirectorySearch(clearText: boolean) {
+		if (directoryTimer !== null) {
+			clearTimeout(directoryTimer);
+			directoryTimer = null;
+		}
+		directoryAbort?.abort();
+		directoryAbort = null;
+		directorySeq++;
+		directorySearching = false;
+		directorySuggestions = [];
+		directorySearchError = '';
+		if (clearText) directoryQuery = '';
+	}
+
+	function invalidateAvailability() {
+		schedulingSeq++;
+		abortSchedulingRequests();
+		schedulingLoading = false;
 		schedulingError = '';
+		checkedDates = null;
+		freeSlots = [];
+		clearAvailabilityResult();
+		rosterLabels = [];
+	}
+
+	function resetScheduleResults() {
+		schedulingSeq++;
+		abortSchedulingRequests();
+		abortDirectorySearch(false);
+		schedulingError = '';
+		schedulingLoading = false;
+		checkedDates = null;
+		freeSlots = [];
+		clearAvailabilityResult();
+		rosterLabels = [];
+	}
+
+	function resetSchedulingRoster(requiredText: string) {
+		abortDirectorySearch(true);
+		selectedContacts = [];
+		requiredEntries = parseRequiredAddresses(requiredText);
+		rosterLabels = [];
+		if (requiredEntries.length > ROSTER_MAX) {
+			schedulingError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+		}
+	}
+
+	function formatLastChecked(timestamp: number): string {
+		return new Intl.DateTimeFormat(dateLocale, {
+			timeZone: localZone,
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			hourCycle: 'h23'
+		}).format(new SvelteDate(timestamp));
+	}
+
+	function scheduleAvailabilityExpiry(seq: number) {
+		if (availabilityExpiryTimer !== null) clearTimeout(availabilityExpiryTimer);
+		availabilityExpiryTimer = setTimeout(() => {
+			availabilityExpiryTimer = null;
+			if (!alive || !showSchedulingModal || seq !== schedulingSeq) return;
+			availabilityExpired = true;
+			availabilityResult = null;
+			pickingSlotKey = '';
+			availabilityVerifySeq++;
+		}, ROSTER_RESULT_TTL_MS);
+	}
+
+	function onDirectoryQueryChanged() {
+		abortDirectorySearch(false);
+		directorySearchError = '';
+		if (!showSchedulingModal || !directoryAvailable) return;
+		const text = directoryQuery.trim();
+		if (!text) return;
+		const seq = directorySeq;
+		const accountId = schedulingAccountId;
+		const session = $jmapSession;
+		const self = $user?.email?.toLowerCase() ?? '';
+		const controller = new AbortController();
+		directoryAbort = controller;
+		const currentSearch = () => alive && showSchedulingModal && directoryAvailable &&
+			seq === directorySeq && accountId === schedulingAccountId &&
+			session === $jmapSession && self === ($user?.email?.toLowerCase() ?? '') &&
+			!controller.signal.aborted;
+		directoryTimer = setTimeout(() => {
+			directoryTimer = null;
+			if (!currentSearch()) return;
+			directorySearching = true;
+			void (async () => {
+				try {
+					const cards = await searchCalendarPeople(text, controller.signal, currentSearch);
+					if (!currentSearch()) return;
+					if (Array.isArray(cards)) {
+						const seenCards = new SvelteSet<string>();
+						directorySuggestions = cards
+							.filter((card) => validContactCard(card))
+							.filter((card) => {
+								if (seenCards.has(card.id)) return false;
+								seenCards.add(card.id);
+								return true;
+							})
+							.slice(0, ROSTER_SUGGESTION_LIMIT);
+					} else {
+						directorySuggestions = [];
+					}
+				} catch (e) {
+					if (!currentSearch() || isAbortError(e) || controller.signal.aborted) return;
+					directorySearchError = parseError(e).message;
+				} finally {
+					if (currentSearch()) directorySearching = false;
+				}
+			})();
+		}, ROSTER_SEARCH_DEBOUNCE_MS);
+	}
+
+	function selectDirectoryCard(card: ContactCard) {
+		if (!showSchedulingModal || !directoryAvailable || !validContactCard(card)) return;
+		const self = $user?.email.trim().toLowerCase();
+		if (self && contactAddressSet(card).has(self)) {
+			const addresses = contactAddressSet(card);
+			requiredEntries = requiredEntries.filter((entry) => !addresses.has(entry.address.toLowerCase()));
+			abortDirectorySearch(true);
+			invalidateAvailability();
+			return;
+		}
+		const existingIndex = selectedContacts.findIndex((item) => item.id === card.id);
+		if (existingIndex >= 0) {
+			const existing = selectedContacts[existingIndex];
+			const oldAddresses = contactAddressSet(existing);
+			const newAddresses = contactAddressSet(card);
+			if (!sameAddressSet(oldAddresses, newAddresses)) {
+				selectedContacts = selectedContacts.map((item, index) => index === existingIndex ? card : item);
+				requiredEntries = requiredEntries.map((entry) => {
+					if (entry.contactId === card.id && !newAddresses.has(entry.address.toLowerCase())) {
+						return { ...entry, contactId: null };
+					}
+					if (entry.contactId === null && newAddresses.has(entry.address.toLowerCase())) {
+						return { ...entry, contactId: card.id };
+					}
+					return entry;
+				});
+				abortDirectorySearch(true);
+				invalidateAvailability();
+			} else {
+				abortDirectorySearch(true);
+			}
+			return;
+		}
+		const addresses = contactAddressSet(card);
+		const nextEntries = requiredEntries.map((entry) =>
+			entry.contactId === null && addresses.has(entry.address.toLowerCase())
+				? { ...entry, contactId: card.id }
+				: entry
+		);
+		const nextContacts = [...selectedContacts, card];
+		const snapshot = rosterSnapshot(nextEntries, nextContacts);
+		if (snapshot.ids.length > ROSTER_MAX) {
+			abortDirectorySearch(false);
+			directorySearchError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+			return;
+		}
+		requiredEntries = nextEntries;
+		selectedContacts = nextContacts;
+		abortDirectorySearch(true);
+		invalidateAvailability();
+	}
+
+	function removeRequiredEntry(index: number) {
+		requiredEntries = requiredEntries.filter((_, itemIndex) => itemIndex !== index);
+		abortDirectorySearch(false);
+		invalidateAvailability();
+	}
+
+	function removeSelectedContact(id: string) {
+		selectedContacts = selectedContacts.filter((contact) => contact.id !== id);
+		requiredEntries = requiredEntries.map((entry) =>
+			entry.contactId === id ? { ...entry, contactId: null } : entry
+		);
+		abortDirectorySearch(false);
+		invalidateAvailability();
+	}
+
+	// Reuse the wire contract at the store boundary, including for a recheck.
+	function validateAvailabilityResult(
+		value: unknown, query: AvailabilityQuery, accountId: string
+	): AvailabilityResult | null {
 		try {
-			const attendeeIds = schedulingAttendees
-				.split(',')
-				.map((s) => s.trim())
-				.filter(Boolean);
-			if (attendeeIds.length === 0) {
-				schedulingError = 'Enter at least one attendee email';
-				freeSlots = [];
+			return checkedAvailability(accountId, query, value);
+		} catch {
+			return null;
+		}
+	}
+
+	function retrySchedulingSearch() {
+		if (checkedDates?.next != null) {
+			void handleFindFreeSlots(true);
+		} else {
+			void handleFindFreeSlots(false);
+		}
+	}
+
+	// Store notifications are synchronous. A switch away and back in the
+	// same render must still retire selected people and pending rechecks.
+	onMount(() => derived(
+		[jmapSession, user, authGeneration, impersonating],
+		([session, actor, generation, delegated]) => {
+			const accountId = personalCalendarAccount(session);
+			const key = JSON.stringify([
+				generation, delegated, actor?.userId, actor?.email?.toLowerCase(),
+				session?.username, accountId, session?.effectiveCapabilities?.apps?.calendar === true
+			]);
+			return { key, directory: canUseDirectory(session, accountId) };
+		}
+	).subscribe(({ key, directory }) => {
+		const scopeChanged = key !== schedulingIdentityKey;
+		const directoryChanged = directory !== schedulingDirectoryAvailable;
+		schedulingIdentityKey = key;
+		schedulingDirectoryAvailable = directory;
+		resetScheduleResults();
+		if (!scopeChanged && !directoryChanged) return;
+		pickedStartInstant = '';
+		pickedEndInstant = '';
+		if (scopeChanged) {
+			schedulingAttendees = '';
+			resetSchedulingRoster('');
+		} else {
+			// Only text deliberately entered in this draft survives a
+			// directory availability change. Cards require a fresh selection.
+			abortDirectorySearch(true);
+			selectedContacts = [];
+			requiredEntries = requiredEntries.map(({ address }) => ({ address, contactId: null }));
+		}
+	}));
+
+	$effect(() => {
+		const recheck = () => {
+			if (document.visibilityState !== 'visible') return;
+			if (!showSchedulingModal || !availabilityExpired || schedulingLoading) return;
+			void handleFindFreeSlots(false);
+		};
+		document.addEventListener('visibilitychange', recheck);
+		window.addEventListener('focus', recheck);
+		return () => {
+			document.removeEventListener('visibilitychange', recheck);
+			window.removeEventListener('focus', recheck);
+		};
+	});
+
+	$effect(() => {
+		return () => {
+			schedulingSeq++;
+			availabilityVerifySeq++;
+			abortSchedulingRequests();
+			abortDirectorySearch(true);
+		};
+	});
+
+	function closeSchedulingModal() {
+		showSchedulingModal = false;
+		resetScheduleResults();
+		resetSchedulingRoster('');
+	}
+
+	function minutesSinceMidnight(time: string) {
+		const [hours, minutes] = time.split(':').map(Number);
+		return hours * 60 + minutes;
+	}
+
+	async function handleFindFreeSlots(continueSearch = false) {
+		if (directoryAvailable) {
+			await handleRosterFindFreeSlots(continueSearch);
+			return;
+		}
+		const next = continueSearch ? checkedDates?.next : null;
+		if (schedulingLoading || (continueSearch && next == null)) return;
+		// Keep the previous page until its replacement succeeds, so a failed
+		// continuation can be retried without reloading the preceding dates.
+		if (continueSearch) schedulingError = '';
+		else resetScheduleResults();
+		const attendees = schedulingAttendees.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+		if (!attendees.length) {
+			schedulingError = t('calendar.scheduling.email_required');
+			return;
+		}
+		// Despite its wire name, userIds is a list of calendar *mailbox* IDs.
+		// Directory person IDs and delegated mail accounts cannot establish
+		// availability. Never present a partial lookup as a group result.
+		const session = $jmapSession;
+		const mailbox = session?.primaryAccounts?.['urn:ietf:params:jmap:calendars'];
+		const account = mailbox && session?.accounts?.[mailbox];
+		const self = $user?.email.toLowerCase();
+		if (!self || !mailbox || !/^[1-9]\d*$/.test(mailbox) || !account || !account.isPersonal ||
+			account.name.toLowerCase() !== self || attendees.some((email) => email !== self)) {
+			schedulingError = t('calendar.scheduling.unavailable');
+			return;
+		}
+		const start = readLocalMinute(schedulingStartDate);
+		const end = readLocalMinute(schedulingEndDate);
+		if (!start || !end || end <= start || !schedulingWorkStart || !schedulingWorkEnd || schedulingWorkStart >= schedulingWorkEnd) {
+			schedulingError = t('calendar.scheduling.invalid');
+			return;
+		}
+		if (minutesSinceMidnight(schedulingWorkEnd) - minutesSinceMidnight(schedulingWorkStart) < schedulingDuration) {
+			schedulingError = t('calendar.scheduling.short_workday', { n: String(schedulingDuration) });
+			return;
+		}
+		const seq = schedulingSeq;
+		const current = () => alive && seq === schedulingSeq && session === $jmapSession && self === $user?.email.toLowerCase();
+		schedulingLoading = true;
+		try {
+			// The wire working-hour fields have no zone. Clip each local day
+			// to exact instants, including offset changes, before asking the
+			// server for its ranked slots within the window.
+			const slots: FreeSlot[] = [];
+			let freeCount = 0;
+			const day = new SvelteDate(next ?? start.getTime());
+			day.setHours(0, 0, 0, 0);
+			const first = day.getTime();
+			let through = first;
+			// Count even dates with no usable interval. Keep work bounded for
+			// arbitrarily long ranges and advance by local dates across DST.
+			for (let i = 0; i < SEARCH_DAYS && day < end && freeCount < SLOT_LIMIT; i++) {
+				through = day.getTime();
+				const key = localDayKey(day);
+				const opens = readLocalMinute(`${key}T${schedulingWorkStart}`);
+				const closes = readLocalMinute(`${key}T${schedulingWorkEnd}`);
+				if (!opens || !closes) {
+					schedulingError = t('calendar.scheduling.invalid');
+					return;
+				}
+				const from = opens > start ? opens : start;
+				const to = closes < end ? closes : end;
+				if (to.getTime() - from.getTime() >= schedulingDuration * 60000) {
+					const result = await findFreeSlots({
+						userIds: [mailbox], start: from.toISOString(), end: to.toISOString(),
+						durationMinutes: schedulingDuration, workingStartTime: '00:00',
+						workingEndTime: '24:00', maxSlots: SLOT_LIMIT
+					});
+					if (!current()) return;
+					// Conflicts are fallback suggestions. They must not displace a free
+					// time later in this page or exhaust the search on a busy day.
+					for (const slot of result) {
+						slots.push(slot);
+						if (slot.conflictCount === 0) freeCount++;
+					}
+				}
+				day.setDate(day.getDate() + 1);
+			}
+			// The editor's default range can end exactly at the next workday's
+			// opening time. Don't offer a page that cannot fit any meeting.
+			const nextOpen = readLocalMinute(`${localDayKey(day)}T${schedulingWorkStart}`);
+			const hasMore = day < end && (!nextOpen || end.getTime() - nextOpen.getTime() >= schedulingDuration * 60000);
+			checkedDates = { from: first, through, next: hasMore ? day.getTime() : null };
+			freeSlots = slots.sort((a, b) =>
+				a.conflictCount - b.conflictCount || b.score - a.score || Date.parse(a.start) - Date.parse(b.start)
+			).slice(0, SLOT_LIMIT);
+			if (!slots.length) schedulingError = t('calendar.scheduling.none');
+		} catch (e) {
+			if (current()) schedulingError = parseError(e).message;
+		} finally {
+			if (seq === schedulingSeq) schedulingLoading = false;
+		}
+	}
+
+	async function handleRosterFindFreeSlots(continueSearch: boolean) {
+		const next = continueSearch ? checkedDates?.next : null;
+		if (schedulingLoading || (continueSearch && next == null)) return;
+		if (!continueSearch) {
+			resetScheduleResults();
+		} else {
+			schedulingSeq++;
+			availabilityVerifySeq++;
+			abortSchedulingRequests();
+			clearAvailabilityResult();
+			schedulingError = '';
+		}
+		const seq = schedulingSeq;
+		const snapshot = rosterSnapshot();
+		if (snapshot.ids.length > ROSTER_MAX) {
+			schedulingError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+			return;
+		}
+		const start = readLocalMinute(schedulingStartDate);
+		const end = readLocalMinute(schedulingEndDate);
+		if (!start || !end || end <= start || !schedulingWorkStart || !schedulingWorkEnd || schedulingWorkStart >= schedulingWorkEnd) {
+			schedulingError = t('calendar.scheduling.invalid');
+			return;
+		}
+		if (minutesSinceMidnight(schedulingWorkEnd) - minutesSinceMidnight(schedulingWorkStart) < schedulingDuration) {
+			schedulingError = t('calendar.scheduling.short_workday', { n: String(schedulingDuration) });
+			return;
+		}
+		const accountId = schedulingAccountId;
+		const session = $jmapSession;
+		const self = $user?.email?.toLowerCase() ?? '';
+		if (!accountId || !directoryAvailable || !self) {
+			schedulingError = t('calendar.scheduling.unavailable');
+			return;
+		}
+		const day = new SvelteDate(next ?? start.getTime());
+		day.setHours(0, 0, 0, 0);
+		const first = day.getTime();
+		let through = first;
+		const pageWindows: AvailabilityInterval[] = [];
+		for (let i = 0; i < SEARCH_DAYS && day < end; i++) {
+			through = day.getTime();
+			const key = localDayKey(day);
+			const opens = readLocalMinute(`${key}T${schedulingWorkStart}`);
+			const closes = readLocalMinute(`${key}T${schedulingWorkEnd}`);
+			if (!opens || !closes) {
+				schedulingError = t('calendar.scheduling.invalid');
 				return;
 			}
-			const result = await findFreeSlots({
-				userIds: attendeeIds,
-				start: new Date(schedulingStartDate).toISOString(),
-				end: new Date(schedulingEndDate).toISOString(),
-				durationMinutes: schedulingDuration,
-				workingStartTime: schedulingWorkStart,
-				workingEndTime: schedulingWorkEnd
-			});
-			freeSlots = result;
-			if (result.length === 0) {
-				schedulingError = 'No free slots found in this range';
+			const from = opens > start ? opens : start;
+			const to = closes < end ? closes : end;
+			if (to.getTime() - from.getTime() >= schedulingDuration * 60000) {
+				pageWindows.push({ start: from.toISOString(), end: to.toISOString() });
 			}
+			day.setDate(day.getDate() + 1);
+		}
+		if (pageWindows.length === 0) {
+			const nextOpen = readLocalMinute(`${localDayKey(day)}T${schedulingWorkStart}`);
+			const hasMore = day < end && (!nextOpen || end.getTime() - nextOpen.getTime() >= schedulingDuration * 60000);
+			checkedDates = { from: first, through, next: hasMore ? day.getTime() : null };
+			schedulingError = t('calendar.scheduling.short_workday', { n: String(schedulingDuration) });
+			return;
+		}
+		const controller = new AbortController();
+		schedulingAbort = controller;
+		schedulingLoading = true;
+		rosterLabels = snapshot.labels;
+		const current = () => alive && showSchedulingModal && seq === schedulingSeq &&
+			accountId === schedulingAccountId && session === $jmapSession &&
+			self === ($user?.email?.toLowerCase() ?? '') && !controller.signal.aborted;
+		const query: AvailabilityQuery = {
+			personIds: snapshot.ids,
+			windows: pageWindows,
+			durationMinutes: schedulingDuration,
+			timeZone: localZone
+		};
+		try {
+			if (!current()) return;
+			const response = await readCalendarAvailability(query, controller.signal, current);
+			if (!current()) return;
+			const result = validateAvailabilityResult(response, query, accountId);
+			if (!result) {
+				clearAvailabilityResult();
+				schedulingError = t('calendar.roster.invalid_result');
+				return;
+			}
+			let checkedThrough = through;
+			let nextDay = day;
+			if (result.windows.length < pageWindows.length) {
+				const lastWindow = result.windows[result.windows.length - 1];
+				const lastDay = new SvelteDate(Date.parse(lastWindow.start));
+				lastDay.setHours(0, 0, 0, 0);
+				checkedThrough = lastDay.getTime();
+				lastDay.setDate(lastDay.getDate() + 1);
+				nextDay = lastDay;
+			}
+			const nextOpen = readLocalMinute(`${localDayKey(nextDay)}T${schedulingWorkStart}`);
+			const hasMore = nextDay < end && (!nextOpen || end.getTime() - nextOpen.getTime() >= schedulingDuration * 60000);
+			checkedDates = { from: first, through: checkedThrough, next: hasMore ? nextDay.getTime() : null };
+			availabilityResult = result;
+			availabilityCheckedAt = Date.now();
+			availabilityExpired = false;
+			rosterLabels = snapshot.labels;
+			if (result.slots.length === 0 && !result.windows.some((window) => window.people.some((person) => person.state === 'unknown'))) {
+				schedulingError = t('calendar.scheduling.none');
+			}
+			scheduleAvailabilityExpiry(seq);
 		} catch (e) {
-			schedulingError = parseError(e).message;
+			if (!current()) return;
+			clearAvailabilityResult();
+			if (!continueSearch) checkedDates = null;
+			if (isUnknownMethod(e)) {
+				rosterUnsupported = true;
+				schedulingError = t('calendar.roster.unsupported');
+			} else {
+				schedulingError = t('calendar.roster.load_failed');
+			}
 		} finally {
-			schedulingLoading = false;
+			if (seq === schedulingSeq) schedulingLoading = false;
+			if (schedulingAbort === controller) schedulingAbort = null;
+		}
+	}
+
+	async function pickRosterSlot(slot: AvailabilitySlot) {
+		if (!availabilityResult || schedulingLoading || availabilityExpired || !showSchedulingModal) return;
+		const selectedWindow = availabilityResult.windows[slot.windowIndex];
+		if (!selectedWindow || selectedWindow.people.some((person) => person.state !== 'known')) return;
+		const startMs = Date.parse(slot.start);
+		const endMs = Date.parse(slot.end);
+		if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return;
+		const snapshot = rosterSnapshot();
+		if (snapshot.ids.length > ROSTER_MAX) {
+			schedulingError = t('calendar.roster.too_many', { n: String(ROSTER_MAX) });
+			return;
+		}
+		const accountId = schedulingAccountId;
+		const session = $jmapSession;
+		const self = $user?.email?.toLowerCase() ?? '';
+		if (!accountId || !directoryAvailable || !self) return;
+		const verifySeq = ++availabilityVerifySeq;
+		const seq = schedulingSeq;
+		const controller = new AbortController();
+		schedulingAbort?.abort();
+		schedulingAbort = controller;
+		schedulingLoading = true;
+		pickingSlotKey = `${slot.windowIndex}-${slot.start}-${slot.end}`;
+		const current = () => alive && showSchedulingModal && seq === schedulingSeq &&
+			verifySeq === availabilityVerifySeq && accountId === schedulingAccountId &&
+			session === $jmapSession && self === ($user?.email?.toLowerCase() ?? '') &&
+			!controller.signal.aborted;
+		const query: AvailabilityQuery = {
+			personIds: snapshot.ids,
+			windows: [{ start: slot.start, end: slot.end }],
+			durationMinutes: schedulingDuration,
+			timeZone: localZone
+		};
+		try {
+			if (!current()) return;
+			const response = await readCalendarAvailability(query, controller.signal, current);
+			if (!current()) return;
+			const result = validateAvailabilityResult(response, query, accountId);
+			if (!result) {
+				clearAvailabilityResult();
+				checkedDates = null;
+				schedulingError = t('calendar.roster.invalid_result');
+				return;
+			}
+			const exactWindow = result.windows[0];
+			if (!exactWindow || exactWindow.people.some((person) => person.state !== 'known' || person.busy.length > 0)) {
+				availabilityResult = result;
+				availabilityCheckedAt = Date.now();
+				availabilityExpired = false;
+				rosterLabels = snapshot.labels;
+				checkedDates = null;
+				schedulingError = t('calendar.roster.changed');
+				scheduleAvailabilityExpiry(seq);
+				return;
+			}
+			const fromEditor = showModal;
+			const participants = selectedContacts.map((card) => card.email?.trim())
+				.filter((address): address is string => !!address);
+			closeSchedulingModal();
+			if (!fromEditor) openCreateModal(new SvelteDate(slot.start), new SvelteDate(slot.start).getHours());
+			pickedStartInstant = slot.start;
+			pickedEndInstant = slot.end;
+			const start = new SvelteDate(slot.start);
+			const end = new SvelteDate(slot.end);
+			form.startDate = localDayKey(start);
+			form.startTime = start.toTimeString().slice(0, 5);
+			form.endDate = localDayKey(end);
+			form.endTime = end.toTimeString().slice(0, 5);
+			form.allDay = false;
+			if (!fromEditor) form.attendees = participants.join(', ');
+		} catch (e) {
+			if (!current()) return;
+			clearAvailabilityResult();
+			checkedDates = null;
+			if (isUnknownMethod(e)) {
+				rosterUnsupported = true;
+				schedulingError = t('calendar.roster.unsupported');
+			} else {
+				schedulingError = t('calendar.roster.changed');
+			}
+		} finally {
+			if (schedulingAbort === controller) schedulingAbort = null;
+			if (showSchedulingModal && seq === schedulingSeq && verifySeq === availabilityVerifySeq) {
+				schedulingLoading = false;
+				pickingSlotKey = '';
+			}
 		}
 	}
 
 	function createFromSlot(slot: FreeSlot) {
 		closeSchedulingModal();
-		const slotStart = new Date(slot.start);
-		const slotEnd = new Date(slot.end);
-		form = {
-			title: '',
-			calendarId: $visibleCalendarIds[0] || ($calendars[0]?.id || ''),
-			startDate: slotStart.toISOString().slice(0, 10),
-			startTime: slotStart.toTimeString().slice(0, 5),
-			endDate: slotEnd.toISOString().slice(0, 10),
-			endTime: slotEnd.toTimeString().slice(0, 5),
-			allDay: false,
-			location: '',
-			description: '',
-			recurrence: 'none',
-			attendees: schedulingAttendees,
-			optionalAttendees: '',
-			delegatedFrom: '',
-			color: '',
-			freeBusyStatus: 'busy',
-			privacy: 'public',
-			reminder: 'none',
-			addMeet: false
-		};
-		recurrenceParts = null;
-		resourceAttendees = [];
-		modalMode = 'create';
-		editingEvent = null;
-		showModal = true;
+		const start = new SvelteDate(slot.start);
+		const end = new SvelteDate(slot.end);
+		const fromEditor = showModal;
+		if (!fromEditor) openCreateModal(start, start.getHours());
+		form.startDate = localDayKey(start);
+		form.startTime = start.toTimeString().slice(0, 5);
+		form.endDate = localDayKey(end);
+		form.endTime = end.toTimeString().slice(0, 5);
+		form.allDay = false;
+		if (!fromEditor) form.attendees = schedulingAttendees;
 	}
+
 
 	let agendaEvents = $derived(eventsStore.events
 		.filter((ev) => $visibleCalendarIds.includes(ev.calendarId))
@@ -1314,133 +2131,165 @@
 	<div class="cal-error">{error || refreshError}</div>
 {/if}
 
-<PimShell title="Calendar">
+{#snippet calendarActions()}
+	<Button variant="secondary" size="sm" onclick={openSchedulingModal}>{t('calendar.find_time')}</Button>
+	<Button variant="secondary" size="sm" onclick={() => { openSharedError = ''; showOpenSharedDialog = true; }}>{t('calendar.open_shared.title')}</Button>
+	<Button variant="secondary" size="sm" disabled={!canOpenImport} onclick={openImportDialog}>{t('calendar.import')}</Button>
+	<Button variant="secondary" size="sm" onclick={openSubscribeDialog}>{t('calendar.subscribe.button')}</Button>
+	<Button variant="secondary" size="sm" onclick={printCurrentView}>{t('calendar.print')}</Button>
+{/snippet}
+
+{#snippet calendarSettings(zoneId: string)}
+	<h3 class="sidebar-title">{t('calendar.calendars')}</h3>
+	<ul class="calendar-list">
+		{#each $calendars as cal (cal.id)}
+			{@const sub = calendarSubscriptions.forCalendar(cal.id)}
+			<li>
+				<div class="cal-item">
+					<span class="cal-dot" style="background:{safeColor(cal.color)}"></span>
+					<Checkbox
+						checked={$selectedCalendarIds.includes(cal.id)}
+						onchange={() => toggleCalendarVisibility(cal.id)}
+						label={cal.name}
+					/>
+					{#if sub}
+						<Tooltip text={t('calendar.subscribe.subscribed_title')}>
+							<span class="cal-sub-icon">
+								<Icon name="Globe" size={14} />
+							</span>
+						</Tooltip>
+						<span class="cal-sub-synced">{formatSyncedAgo(sub.lastFetchAt)}</span>
+						<IconButton label={t('calendar.subscribe.unsubscribe')} variant="ghost" size="sm" onclick={() => unsubscribeCalendar(sub.id, cal.name)}>
+							<Icon name="X" size={14} />
+						</IconButton>
+					{:else if cal.isShared || cal.isReadOnly}
+						<Tooltip text={t('calendar.open_shared.readonly')}>
+							<span class="cal-badge">{t('calendar.open_shared.shared_badge')}</span>
+						</Tooltip>
+					{:else}
+						<IconButton label={t('calendar.share.open')} variant="ghost" size="sm" onclick={() => openShareFor(cal.id, cal.name)}>
+							<Icon name="Users" size={14} />
+						</IconButton>
+					{/if}
+				</div>
+				{#if sub?.lastStatus === 'error' || sub?.lastStatus === 'partial'}
+					{@const failed = sub.lastStatus === 'error'}
+					<p class="sync-issue">
+						<span class="cal-sub-dot" class:cal-sub-dot--error={failed} class:cal-sub-dot--partial={!failed}></span>
+						<strong>{t(failed ? 'calendar.subscribe.failed' : 'calendar.subscribe.partial')}</strong>
+						{sub.lastError || t(failed ? 'calendar.subscribe.status_error' : 'calendar.subscribe.status_partial')}
+					</p>
+				{/if}
+			</li>
+		{/each}
+	</ul>
+
+	<h3 class="sidebar-title">{t('calendar.view_options')}</h3>
+	<div class="view-opts">
+		<div class="opt-group">
+			<span class="field-sublabel">{t('calendar.scheduling.working_hours')}</span>
+			<div class="time-row">
+				<Input type="time" aria-label={t('calendar.scheduling.work_start')} bind:value={workStart} onchange={persistWorkHours} />
+				<span class="time-sep">&ndash;</span>
+				<Input type="time" aria-label={t('calendar.scheduling.work_end')} bind:value={workEnd} onchange={persistWorkHours} />
+			</div>
+		</div>
+		<div class="opt-group">
+			<label class="field-sublabel" for={zoneId}>{t('calendar.second_timezone')}</label>
+			<select id={zoneId} class="tz2-select" bind:value={tz2} onchange={persistTz2}>
+				<option value="">{t('calendar.second_timezone_none')}</option>
+				{#each TIMEZONES as tz (tz)}
+					<option value={tz}>{tz}</option>
+				{/each}
+			</select>
+		</div>
+	</div>
+{/snippet}
+
+<div class="calendar-shell">
+<PimShell title={t('calendar.title')}>
 	{#snippet topbarActions()}
-		<div class="toolbar">
-			<div class="nav">
-				<IconButton label="Previous period" variant="ghost" size="sm" onclick={prevPeriod}>
-					<Icon name="ChevronLeft" size={16} />
-				</IconButton>
-				<Button variant="secondary" size="sm" onclick={goToday}>Today</Button>
-				<IconButton label="Next period" variant="ghost" size="sm" onclick={nextPeriod}>
-					<Icon name="ChevronRight" size={16} />
-				</IconButton>
-				<span class="nav-title">{formatMonthYear($selectedDate)}</span>
-			</div>
-			<div class="view-toggle">
-				<Button variant={$viewMode === 'month' ? 'primary' : 'ghost'} size="sm" onclick={() => viewMode.set('month')}>Month</Button>
-				<Button variant={$viewMode === 'week' ? 'primary' : 'ghost'} size="sm" onclick={() => viewMode.set('week')}>Week</Button>
-				<Button variant={$viewMode === 'workweek' ? 'primary' : 'ghost'} size="sm" onclick={() => viewMode.set('workweek')}>Work Week</Button>
-				<Button variant={$viewMode === 'day' ? 'primary' : 'ghost'} size="sm" onclick={() => viewMode.set('day')}>Day</Button>
-				<Button variant={$viewMode === 'agenda' ? 'primary' : 'ghost'} size="sm" onclick={() => viewMode.set('agenda')}>Agenda</Button>
-			</div>
-			<Button variant="primary" size="md" onclick={() => openCreateModal(null, null)}>New event</Button>
-			<Button variant="secondary" size="sm" onclick={openSchedulingModal}>Find a time</Button>
-			<Button variant="secondary" size="sm" onclick={() => { openSharedError = ''; showOpenSharedDialog = true; }}>{t('calendar.open_shared.title')}</Button>
-			<Button variant="secondary" size="sm" disabled={!canOpenImport} onclick={openImportDialog}>{t('calendar.import')}</Button>
-			<Button variant="secondary" size="sm" onclick={openSubscribeDialog}>{t('calendar.subscribe.button')}</Button>
-			<Button variant="secondary" size="sm" onclick={printCurrentView}>{t('calendar.print')}</Button>
+		<div class="wide-tools">{@render calendarActions()}</div>
+		<Button variant="primary" onclick={() => openCreateModal(null, null)}>
+			{t('calendar.new_event')}
+		</Button>
+		<div class="compact-tools">
+			<IconButton label={t('calendar.options')} aria-haspopup="dialog" aria-expanded={optionsOpen} onclick={() => (optionsOpen = true)}>
+				<Icon name="MoreHorizontal" size={18} />
+			</IconButton>
 		</div>
 	{/snippet}
 
 	{#snippet sidebar()}
-		<h3 class="sidebar-title">Calendars</h3>
-		<ul class="calendar-list">
-			{#each $calendars as cal (cal.id)}
-				{@const sub = calendarSubscriptions.forCalendar(cal.id)}
-				<li>
-					<div class="cal-item">
-						<span class="cal-dot" style="background:{safeColor(cal.color)}"></span>
-						<Checkbox
-							checked={$selectedCalendarIds.includes(cal.id)}
-							onchange={() => toggleCalendarVisibility(cal.id)}
-							label={cal.name}
-						/>
-						{#if sub}
-							<Tooltip text={t('calendar.subscribe.subscribed_title')}>
-								<span class="cal-sub-icon">
-									<Icon name="Globe" size={14} />
-								</span>
-							</Tooltip>
-							{#if sub.lastStatus === 'error'}
-								<Tooltip text={sub.lastError || t('calendar.subscribe.status_error')}>
-									<span class="cal-sub-dot cal-sub-dot--error"></span>
-								</Tooltip>
-							{:else if sub.lastStatus === 'partial'}
-								<Tooltip text={sub.lastError || t('calendar.subscribe.status_partial')}>
-									<span class="cal-sub-dot cal-sub-dot--partial"></span>
-								</Tooltip>
-							{/if}
-							<span class="cal-sub-synced">{formatSyncedAgo(sub.lastFetchAt)}</span>
-							<IconButton label={t('calendar.subscribe.unsubscribe')} variant="ghost" size="sm" onclick={() => unsubscribeCalendar(sub.id, cal.name)}>
-								<Icon name="X" size={14} />
-							</IconButton>
-						{:else if cal.isShared || cal.isReadOnly}
-							<Tooltip text={t('calendar.open_shared.readonly')}>
-								<span class="cal-badge">{t('calendar.open_shared.shared_badge')}</span>
-							</Tooltip>
-						{:else}
-							<IconButton label={t('calendar.share.open')} variant="ghost" size="sm" onclick={() => openShareFor(cal.id, cal.name)}>
-								<Icon name="Users" size={14} />
-							</IconButton>
-						{/if}
-					</div>
-				</li>
-			{/each}
-		</ul>
-
-		<h3 class="sidebar-title">{t('calendar.view_options')}</h3>
-		<div class="view-opts">
-			<div class="opt-group">
-				<span class="field-sublabel">{t('calendar.scheduling.working_hours')}</span>
-				<div class="time-row">
-					<Input type="time" aria-label={t('calendar.scheduling.work_start')} bind:value={workStart} onchange={persistWorkHours} />
-					<span class="time-sep">&ndash;</span>
-					<Input type="time" aria-label={t('calendar.scheduling.work_end')} bind:value={workEnd} onchange={persistWorkHours} />
-				</div>
-			</div>
-			<div class="opt-group">
-				<label class="field-sublabel" for="cal-tz2">{t('calendar.second_timezone')}</label>
-				<select id="cal-tz2" class="tz2-select" bind:value={tz2} onchange={persistTz2}>
-					<option value="">{t('calendar.second_timezone_none')}</option>
-					{#each TIMEZONES as tz (tz)}
-						<option value={tz}>{tz}</option>
-					{/each}
-				</select>
-			</div>
-		</div>
+		{@render calendarSettings('cal-tz2')}
 	{/snippet}
 
 	{#snippet main()}
 		<div class="calendar-app">
+			<div class="toolbar">
+				<div class="nav">
+					<IconButton label={t('calendar.previous')} onclick={() => shiftPeriod(-1)}>
+						<Icon name="ChevronLeft" size={16} />
+					</IconButton>
+					<Button variant="secondary" onclick={goToday}>{t('calendar.today')}</Button>
+					<IconButton label={t('calendar.next')} onclick={() => shiftPeriod(1)}>
+						<Icon name="ChevronRight" size={16} />
+					</IconButton>
+					<span class="nav-title" aria-live="polite">{formatMonthYear($selectedDate)}</span>
+				</div>
+				<div class="view-toggle">
+					{#each views as view (view.value)}
+						<Button variant={$viewMode === view.value ? 'primary' : 'ghost'} size="sm"
+							aria-pressed={$viewMode === view.value} onclick={() => switchView(view.value)}>{view.label}</Button>
+					{/each}
+				</div>
+				<div class="compact-view">
+					<Select aria-label={t('calendar.view')} value={$viewMode} options={[...views]}
+						onchange={(e) => {
+							const value = e.currentTarget.value;
+							const view = views.find((entry) => entry.value === value);
+							if (view) switchView(view.value);
+						}} />
+				</div>
+			</div>
 			{#if eventsStore.loading}
 				<div class="cal-loading">
 					<ListSkeleton rows={6} variant="grid" label={t('loading.calendar')} />
 				</div>
 			{:else if $viewMode === 'month'}
 				<div class="month-grid">
-					{#each DAYS as day (day)}
+					{#each days as day (day)}
 						<div class="day-header">{day}</div>
 					{/each}
 					{#each getMonthGrid() as cell (cell.date.getTime())}
-						<div
-							class="month-cell"
-							class:other-month={!cell.isCurrentMonth}
-							class:today={cell.isToday}
-							role="button"
-							tabindex="0"
-							onclick={() => openCreateModal(cell.date, null)}
-							onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openCreateModal(cell.date, null); } }}
-						>
-							<span class="day-num">{cell.dayNum}</span>
+						{@const selected = localDayKey(selectedCell ?? $selectedDate) === localDayKey(cell.date)}
+						{@const remaining = cell.events.length + cell.tasks.length - 3}
+						<div class="month-day" class:other-month={!cell.isCurrentMonth} class:today={cell.isToday} class:selected>
+							<div
+								class="month-cell"
+								role="button"
+								tabindex="0"
+								aria-label={t('calendar.create_on', { date: dateLabel(cell.date) })}
+								aria-current={cell.isToday ? 'date' : undefined}
+								aria-pressed={selected}
+								onclick={() => openDay(cell.date)}
+								onkeydown={(e) => {
+									if (e.key === 'Enter' || e.key === ' ') {
+										e.preventDefault();
+										openDay(cell.date);
+									}
+								}}
+							>
+								<span class="day-num">{cell.dayNum}</span>
+							</div>
 							{#each cell.events.slice(0, 3) as ev, i (`${ev.id}-${i}`)}
 								<button
 									type="button"
 									class="event-pill"
 									style="background:{eventColor(ev)};color:{contrastColor(eventColor(ev))}"
-									onclick={(e) => { e.stopPropagation(); openDetailModal(ev); }}
+									onclick={() => { selectedCell = cell.date; openDetailModal(ev); }}
 								>
-									{#if !ev.isAllDay}{formatTime(ev.start)}{/if} {ev.title}
+									{ev.title || t('calendar.untitled')}{#if !ev.isAllDay}{` ${formatTime(ev.start)}`}{/if}
 								</button>
 							{/each}
 							{#each cell.tasks.slice(0, Math.max(0, 3 - cell.events.length)) as task (task.id)}
@@ -1448,14 +2297,17 @@
 									type="button"
 									class="event-pill task-pill"
 									style="color:{priorityColor(task.priority)}"
-									onclick={(e) => { e.stopPropagation(); goto('/tasks'); }}
+									onclick={() => { selectedCell = cell.date; selectedTask = task; }}
 								>
 									<Icon name="CheckSquare" size={12} />
-									{task.title}
+									<span>{task.title}</span>
 								</button>
 							{/each}
-							{#if cell.events.length + cell.tasks.length > 3}
-								<span class="more-events">+{cell.events.length + cell.tasks.length - 3} more</span>
+							{#if remaining > 0}
+								<button type="button" class="more-events" aria-haspopup="dialog"
+									onclick={() => { selectedCell = cell.date; dayList = cell.date; }}>
+									{t('calendar.more_events', { n: String(remaining) })}
+								</button>
 							{/if}
 						</div>
 					{/each}
@@ -1464,7 +2316,7 @@
 				<div class="time-grid week-grid">
 					<div class="time-gutter">
 						{#each HOURS as h (h)}
-							<div class="time-label">{h === 0 ? '' : new Date(0, 0, 0, h).toLocaleString(localeCode(), {hour:'numeric', hour12:true})}</div>
+							<div class="time-label">{String(h).padStart(2, '0')}:00</div>
 						{/each}
 					</div>
 					{#if tz2}
@@ -1477,7 +2329,7 @@
 					{#each getWeekDays() as day (day.date.getTime())}
 						<div class="day-column" class:today={day.isToday} data-day={localDayKey(day.date)}>
 							<div class="day-column-header">
-								<span class="day-name">{DAYS[day.date.getDay()]}</span>
+								<span class="day-name">{days[day.date.getDay()]}</span>
 								<span class="day-number" class:highlight={day.isToday}>{day.date.getDate()}</span>
 							</div>
 							{#each HOURS as h (h)}
@@ -1485,7 +2337,7 @@
 									type="button"
 									class="hour-slot"
 									class:off-hours={isOffHours(h)}
-									aria-label="Create event at {h}:00"
+									aria-label={hourLabel(h)}
 									onclick={() => openCreateModal(day.date, h)}
 								></button>
 							{/each}
@@ -1529,7 +2381,7 @@
 				<div class="time-grid day-grid">
 					<div class="time-gutter">
 						{#each HOURS as h (h)}
-							<div class="time-label">{h === 0 ? '' : new Date(0, 0, 0, h).toLocaleString(localeCode(), {hour:'numeric', hour12:true})}</div>
+							<div class="time-label">{String(h).padStart(2, '0')}:00</div>
 						{/each}
 					</div>
 					{#if tz2}
@@ -1545,7 +2397,7 @@
 								type="button"
 								class="hour-slot"
 								class:off-hours={isOffHours(h)}
-								aria-label="Create event at {h}:00"
+								aria-label={hourLabel(h)}
 								onclick={() => openCreateModal($selectedDate, h)}
 							></button>
 						{/each}
@@ -1589,7 +2441,7 @@
 			{:else}
 				<div class="agenda-view">
 					{#if agendaEvents.length === 0 && agendaTasks.length === 0}
-						<EmptyState title="No upcoming events" />
+						<EmptyState title={t('calendar.no_events')} />
 					{:else}
 						{#each agendaEvents as ev, i (`${ev.id}-${i}`)}
 							<button
@@ -1602,7 +2454,7 @@
 									<div class="agenda-title">{ev.title}</div>
 									<div class="agenda-time">
 										{#if ev.isAllDay}
-											{formatDateShort(ev.start)} (All day)
+											{formatDateShort(ev.start)} ({t('calendar.all_day')})
 										{:else}
 											{formatDateShort(ev.start)}, {formatTime(ev.start)} – {formatTime(ev.end)}
 										{/if}
@@ -1615,7 +2467,7 @@
 							<button
 								type="button"
 								class="agenda-item task-agenda-item"
-								onclick={(e) => { e.stopPropagation(); goto('/tasks'); }}
+								onclick={() => (selectedTask = task)}
 							>
 								<span class="color-bar" style="background:{priorityColor(task.priority)}"></span>
 								<div class="agenda-info">
@@ -1631,156 +2483,215 @@
 	{/snippet}
 </PimShell>
 
-<!-- Event create/edit dialog -->
+<Drawer mode="overlay" open={optionsOpen} title={t('calendar.options')} onClose={() => (optionsOpen = false)}>
+	<div class="drawer-actions">{@render calendarActions()}</div>
+	{@render calendarSettings(editorId + '-drawer-zone')}
+</Drawer>
+
+<Drawer mode="overlay" open={!!dayList} title={dayList ? t('calendar.day_items', { date: dateLabel(dayList) }) : ''}
+	onClose={() => (dayList = null)}>
+	{#if visibleDay}
+		{#each visibleDay.events as event, i (`${event.id}-${i}`)}
+			<button type="button" class="agenda-item" onclick={() => openDetailModal(event)}>
+				<span>{event.isAllDay ? t('calendar.all_day') : formatTime(event.start)}</span>
+				<strong>{event.title || t('calendar.untitled')}</strong>
+			</button>
+		{/each}
+		{#each visibleDay.tasks as task (task.id)}
+			<button type="button" class="agenda-item" onclick={() => (selectedTask = task)}>
+				<Icon name="CheckSquare" size={16} />
+				<strong>{task.title}</strong>
+			</button>
+		{/each}
+	{/if}
+</Drawer>
+
+<Drawer mode="overlay" open={!!selectedTask} title={selectedTask?.title ?? t('calendar.task_title')}
+	onClose={() => (selectedTask = null)}>
+	{#if selectedTask}
+		<p>{t('calendar.task_number', { id: selectedTask.id })}</p>
+		<p>{t('calendar.task_due')} {formatDateShort(selectedTask.dueAt)} {formatTime(selectedTask.dueAt)}</p>
+		{#if selectedTask.description}<p class="detail-desc">{selectedTask.description}</p>{/if}
+	{/if}
+</Drawer>
+
+{#snippet saveFeedback()}
+	{#if dialogError}
+		<div class="cal-error" role="alert" tabindex="-1" bind:this={dialogAlert}>{dialogError}</div>
+	{/if}
+{/snippet}
+
 <Dialog
 	open={showModal && modalMode !== 'detail'}
-	title={modalMode === 'create' ? 'New event' : 'Edit event'}
-	onClose={closeModal}
+	title={savedChange ? savedChange.title : t(modalMode === 'create' ? 'calendar.new_event' : 'calendar.edit_event')}
+	onClose={requestClose}
 	wide
 >
-	<form onsubmit={(e) => { e.preventDefault(); saveEvent(); }}>
-		<div class="form-group">
-			<Input label="Title" bind:value={form.title} placeholder="Event title" required />
-		</div>
-		<div class="form-group">
-			<Select label="Calendar" bind:value={form.calendarId} options={$calendars.map((cal) => ({ value: cal.id, label: cal.name }))} />
-		</div>
-		<div class="form-row">
+	{@render saveFeedback()}
+	{#if savedChange}
+		{#if savingMeeting}
+			<p role="status">{t('calendar.meet.working')}</p>
+		{/if}
+	{:else}
+		<form id={editorId} novalidate onsubmit={(e) => { e.preventDefault(); void saveEvent(); }}>
+			<fieldset class="editor-fields" disabled={writeBusy}>
 			<div class="form-group">
-				<Input label="Start date" type="date" bind:value={form.startDate} required />
+				<Input label={t('calendar.event_title')} bind:value={form.title} error={invalidField === 'title' ? dialogError : undefined} placeholder={t('calendar.event_title_placeholder')} required />
 			</div>
-			{#if !form.allDay}
-				<div class="form-group">
-					<Input label="Time" type="time" bind:value={form.startTime} />
-				</div>
-			{/if}
-		</div>
-		<div class="form-row">
 			<div class="form-group">
-				<Input label="End date" type="date" bind:value={form.endDate} required />
+				<Select label={t('calendar.calendar')} bind:value={form.calendarId} options={writableCalendars.map((cal) => ({ value: cal.id, label: cal.name }))} />
 			</div>
-			{#if !form.allDay}
+			<div class="form-row">
 				<div class="form-group">
-					<Input label="Time" type="time" bind:value={form.endTime} />
+					<Input label={t('calendar.start_date')} type="date" bind:value={form.startDate} error={invalidField === 'startDate' ? dialogError : undefined} required />
 				</div>
-			{/if}
-		</div>
-		<div class="form-group">
-			<Checkbox checked={form.allDay} onchange={(e) => form.allDay = e.currentTarget.checked} label="All day" />
-		</div>
-		<div class="form-group">
-			<Input label="Location" bind:value={form.location} placeholder="Add location" />
-		</div>
-		<div class="form-group">
-			<Textarea label="Description" bind:value={form.description} placeholder="Add notes" rows={3} />
-		</div>
-		<div class="form-group">
-			<span class="field-sublabel">{t('calendar.event_color')}</span>
-			<div class="event-color-controls">
-				<input
-					type="color"
-					class="event-color-input"
-					aria-label={t('calendar.event_color')}
-					value={editorColor}
-					oninput={(e) => (form.color = (e.currentTarget as HTMLInputElement).value)}
-				/>
-				{#if form.color}
-					<Button type="button" variant="ghost" size="sm" onclick={() => (form.color = '')}>
-						{t('calendar.event_color_inherit')}
-					</Button>
+				{#if !form.allDay}
+					<div class="form-group">
+						<Input label={t('calendar.start_time')} type="time" bind:value={form.startTime} error={invalidField === 'startTime' ? dialogError : undefined} />
+					</div>
 				{/if}
 			</div>
-		</div>
-		<div class="form-group">
-			<Select label={t('calendar.show_as')} bind:value={form.freeBusyStatus} options={[
-				{ value: 'free', label: t('calendar.show_as_free') },
-				{ value: 'busy', label: t('calendar.show_as_busy') },
-				{ value: 'tentative', label: t('calendar.show_as_tentative') }
-			]} />
-		</div>
-		<div class="form-group">
-			<Select label={t('calendar.reminder')} bind:value={form.reminder}
-				options={REMINDER_OPTIONS.map((v) => ({ value: v, label: reminderLabel(v) }))} />
-		</div>
-		<div class="form-group">
-			<Checkbox
-				checked={form.privacy === 'private'}
-				onchange={(e) => (form.privacy = e.currentTarget.checked ? 'private' : 'public')}
-				label={t('calendar.private')}
-			/>
-		</div>
-		<div class="form-group">
-			<RecurrenceEditor value={recurrenceParts} onChange={(p) => (recurrenceParts = p)} />
-		</div>
-		{#if $effectiveCaps.enabledApps.includes('meet')}
-			<div class="form-group">
-				<Checkbox checked={form.addMeet} onchange={(e) => (form.addMeet = e.currentTarget.checked)} label={t('meet.calendar.addMeet')} />
+			<div class="form-row">
+				<div class="form-group">
+					<Input label={t('calendar.end_date')} type="date" bind:value={form.endDate} error={invalidField === 'endDate' ? dialogError : undefined} required />
+				</div>
+				{#if !form.allDay}
+					<div class="form-group">
+						<Input label={t('calendar.end_time')} type="time" bind:value={form.endTime} error={invalidField === 'endTime' ? dialogError : undefined} />
+					</div>
+				{/if}
 			</div>
-		{/if}
-		<div class="form-group">
-			<Input label="Attendees (comma-separated emails)" bind:value={form.attendees} placeholder="alice@example.com, bob@example.com" />
-		</div>
-		<div class="form-group">
-			<Input label={t('calendar.optional_attendees')} bind:value={form.optionalAttendees} placeholder="alice@example.com, bob@example.com" />
-		</div>
-		<div class="form-group editor-actions">
-			<Button type="button" variant="secondary" size="sm" onclick={() => (showRoomFinder = true)}>{t('calendar.rooms.add')}</Button>
-			<Button type="button" variant="secondary" size="sm" onclick={openSchedulingFromEditor}>{t('calendar.scheduling.add')}</Button>
-		</div>
-		{#if resourceAttendees.length > 0}
 			<div class="form-group">
-				<span class="field-sublabel">{t('calendar.rooms.title')}</span>
-				<ul class="resource-chips">
-					{#each resourceAttendees as room (room.email)}
-						<li class="resource-chip">
-							<Icon name="DoorOpen" size={14} />
-							<span>{room.name || room.email}</span>
-							<button type="button" class="chip-remove" aria-label={t('calendar.share.revoke')}
-								onclick={() => (resourceAttendees = resourceAttendees.filter((r) => r.email !== room.email))}>×</button>
-						</li>
-					{/each}
-				</ul>
+				<Checkbox checked={form.allDay} onchange={(e) => form.allDay = e.currentTarget.checked} label={t('calendar.all_day')} />
 			</div>
-		{/if}
-		{#if $identities.length > 0}
 			<div class="form-group">
-				<Select label="Send on behalf of" bind:value={form.delegatedFrom} options={[
-					{ value: '', label: 'Myself' },
-					...$identities.map((ident) => ({ value: ident.email, label: `${ident.name} (${ident.email})` }))
+				<Input label={t('calendar.location')} bind:value={form.location} placeholder={t('calendar.location_placeholder')} />
+			</div>
+			<div class="form-group">
+				<Textarea label={t('calendar.description')} bind:value={form.description} placeholder={t('calendar.description_placeholder')} rows={3} />
+			</div>
+			<div class="form-group">
+				<span class="field-sublabel">{t('calendar.event_color')}</span>
+				<div class="event-color-controls">
+					<input
+						type="color"
+						class="event-color-input"
+						aria-label={t('calendar.event_color')}
+						value={editorColor}
+						oninput={(e) => (form.color = (e.currentTarget as HTMLInputElement).value)}
+					/>
+					{#if form.color}
+						<Button type="button" variant="ghost" size="sm" onclick={() => (form.color = '')}>
+							{t('calendar.event_color_inherit')}
+						</Button>
+					{/if}
+				</div>
+			</div>
+			<div class="form-group">
+				<Select label={t('calendar.show_as')} bind:value={form.freeBusyStatus} options={[
+					{ value: 'free', label: t('calendar.show_as_free') },
+					{ value: 'busy', label: t('calendar.show_as_busy') },
+					{ value: 'tentative', label: t('calendar.show_as_tentative') }
 				]} />
 			</div>
-		{/if}
-	</form>
+			<div class="form-group">
+				<Select label={t('calendar.reminder')} bind:value={form.reminder}
+					options={REMINDER_OPTIONS.map((v) => ({ value: v, label: reminderLabel(v) }))} />
+			</div>
+			<div class="form-group">
+				<Checkbox
+					checked={form.privacy === 'private'}
+					onchange={(e) => (form.privacy = e.currentTarget.checked ? 'private' : 'public')}
+					label={t('calendar.private')}
+				/>
+			</div>
+			<div class="form-group">
+				<RecurrenceEditor value={recurrenceParts} onChange={(p) => (recurrenceParts = p)} />
+			</div>
+			{#if $effectiveCaps.enabledApps.includes('meet')}
+				<div class="form-group">
+					<Checkbox checked={form.addMeet} onchange={(e) => (form.addMeet = e.currentTarget.checked)} label={t('meet.calendar.addMeet')} />
+				</div>
+			{/if}
+			<div class="form-group">
+				<Input label={t('calendar.attendees')} bind:value={form.attendees} placeholder={t('calendar.attendees_placeholder')} />
+			</div>
+			<div class="form-group">
+				<Input label={t('calendar.optional_attendees')} bind:value={form.optionalAttendees} placeholder={t('calendar.attendees_placeholder')} />
+			</div>
+			<div class="form-group editor-actions">
+				<Button type="button" variant="secondary" size="sm" onclick={() => (showRoomFinder = true)}>{t('calendar.rooms.add')}</Button>
+				<Button type="button" variant="secondary" size="sm" onclick={openSchedulingFromEditor}>{t('calendar.scheduling.add')}</Button>
+			</div>
+			{#if resourceAttendees.length > 0}
+				<div class="form-group">
+					<span class="field-sublabel">{t('calendar.rooms.title')}</span>
+					<ul class="resource-chips">
+						{#each resourceAttendees as room (room.email)}
+							<li class="resource-chip">
+								<Icon name="DoorOpen" size={14} />
+								<span>{room.name || room.email}</span>
+								<button type="button" class="chip-remove" aria-label={t('calendar.share.revoke')}
+									onclick={() => (resourceAttendees = resourceAttendees.filter((r) => r.email !== room.email))}>×</button>
+							</li>
+						{/each}
+					</ul>
+				</div>
+			{/if}
+			{#if $identities.length > 0}
+				<div class="form-group">
+					<Select label={t('calendar.send_on_behalf')} bind:value={form.delegatedFrom} options={[
+						{ value: '', label: t('calendar.send_on_behalf_default') },
+						...$identities.map((ident) => ({ value: ident.email, label: `${ident.name} (${ident.email})` }))
+					]} />
+				</div>
+			{/if}
+			</fieldset>
+		</form>
+	{/if}
 
 	{#snippet footer()}
-			{#if modalMode === 'edit'}
-				<Button type="button" variant="primary" size="md" disabled={actionStore.saving} onclick={saveEvent}>
-					{actionStore.saving ? 'Saving...' : 'Save changes'}
+		{#if savedChange}
+			{#if $effectiveCaps.enabledApps.includes('meet') && Number.isSafeInteger(Number(savedChange.id)) && Number(savedChange.id) > 0}
+				<Button disabled={writeBusy} onclick={() => savedChange && finishMeeting(savedChange)}>
+					{t(meetingUnconfirmed ? 'calendar.meet.verify' : 'calendar.meet.retry')}
 				</Button>
-				<Button type="button" variant="danger" size="md" disabled={actionStore.deleting} onclick={handleDelete}>
-					{actionStore.deleting ? 'Deleting...' : 'Delete'}
-				</Button>
-				<Button type="button" variant="secondary" size="md" onclick={closeModal}>Cancel</Button>
-			{:else}
-				<Button type="button" variant="primary" size="md" disabled={actionStore.saving} onclick={saveEvent}>
-					{actionStore.saving ? 'Saving...' : 'Create'}
-				</Button>
-				<Button type="button" variant="secondary" size="md" onclick={closeModal}>Cancel</Button>
 			{/if}
-		{/snippet}
+			<Button variant="secondary" disabled={writeBusy} onclick={requestClose}>{t('common.close')}</Button>
+		{:else}
+			<Button type="submit" form={editorId} disabled={writeBusy}>
+				{actionStore.saving ? t('calendar.saving') : t(modalMode === 'edit' ? 'calendar.save' : 'calendar.create')}
+			</Button>
+			{#if modalMode === 'edit'}
+				<Button variant="danger" disabled={writeBusy} onclick={handleDelete}>
+					{actionStore.deleting ? t('calendar.deleting') : t('calendar.delete')}
+				</Button>
+			{/if}
+			<Button variant="secondary" disabled={writeBusy} onclick={requestClose}>{t('common.cancel')}</Button>
+		{/if}
+	{/snippet}
+</Dialog>
+
+<Dialog open={discardOpen} title={t('common.unsaved_title')} onClose={() => (discardOpen = false)}>
+	<p>{t('calendar.editor.discard')}</p>
+	{#snippet footer()}
+		<Button variant="secondary" onclick={() => (discardOpen = false)}>{t('calendar.editor.keep')}</Button>
+		<Button variant="danger" onclick={closeModal}>{t('common.unsaved_leave')}</Button>
+	{/snippet}
 </Dialog>
 
 <!-- Event detail dialog -->
 <Dialog
 	open={showModal && modalMode === 'detail'}
-	title={editingEvent?.title || 'Untitled'}
-	onClose={closeModal}
+	title={editingEvent?.title || t('calendar.untitled')}
+	onClose={requestClose}
 	wide
 >
+	{@render saveFeedback()}
 	<div class="detail-content">
 		<div class="detail-row">
-			<span class="detail-label">When:</span>
-			<span>{#if editingEvent?.isAllDay}{formatDateShort(editingEvent?.start)} (All day){:else}{formatDateShort(editingEvent?.start)}, {formatTime(editingEvent?.start)} – {formatTime(editingEvent?.end)}{/if}</span>
+			<span class="detail-label">{t('calendar.when')}</span>
+			<span>{#if editingEvent?.isAllDay}{formatDateShort(editingEvent?.start)} ({t('calendar.all_day')}){:else}{formatDateShort(editingEvent?.start)}, {formatTime(editingEvent?.start)} – {#if editingEvent?.start && editingEvent.end && localDayKey(new Date(editingEvent.start)) !== localDayKey(new Date(editingEvent.end))}{formatDateShort(editingEvent.end)}, {/if}{formatTime(editingEvent?.end)}{/if}</span>
 		</div>
 		{#if editingEvent?.isMeeting && editingEvent?.meetingUrl && $effectiveCaps.enabledApps.includes('meet')}
 			<div class="detail-row">
@@ -1792,25 +2703,25 @@
 		{/if}
 		{#if editingEvent?.location}
 			<div class="detail-row">
-				<span class="detail-label">Where:</span>
+				<span class="detail-label">{t('calendar.where')}</span>
 				<span>{editingEvent.location}</span>
 			</div>
 		{/if}
 		{#if editingEvent?.description}
 			<div class="detail-row">
-				<span class="detail-label">Notes:</span>
+				<span class="detail-label">{t('calendar.description')}</span>
 				<span class="detail-desc">{editingEvent.description}</span>
 			</div>
 		{/if}
 		{#if editingEvent?.organizer}
 			<div class="detail-row">
-				<span class="detail-label">Organizer:</span>
+				<span class="detail-label">{t('calendar.organizer')}</span>
 				<span>{editingEvent.organizer.name || editingEvent.organizer.email}</span>
 			</div>
 		{/if}
 		{#if editingEvent?.attendees?.length}
 			<div class="detail-row">
-				<span class="detail-label">Attendees:</span>
+				<span class="detail-label">{t('calendar.participants')}</span>
 				{#if isOrganizedMeeting}
 					<div class="rsvp-roster" data-testid="rsvp-roster">
 						<span class="rsvp-count accepted">{t('calendar.roster.accepted')}: {rsvpCounts.accepted}</span>
@@ -1825,7 +2736,7 @@
 							{a.name || a.email}
 							<span class="attendee-meta">
 								{#if attendeeRoleLabel(a.role)}<span class="attendee-role">{attendeeRoleLabel(a.role)}</span>{/if}
-								<span class="rsvp-status {a.participationStatus}">{a.participationStatus}</span>
+								<span class="rsvp-status {a.participationStatus}">{participationLabel(a.participationStatus)}</span>
 							</span>
 						</div>
 					{/each}
@@ -1834,7 +2745,7 @@
 		{/if}
 		{#if editingEvent?.recurrenceRule}
 			<div class="detail-row">
-				<span class="detail-label">Repeats:</span>
+				<span class="detail-label">{t('calendar.repeats')}</span>
 				<span>{editingEvent.recurrenceRule}</span>
 			</div>
 		{/if}
@@ -1843,13 +2754,13 @@
 	{#snippet footer()}
 		{#if userIsAttendee}
 			<Button variant="secondary" size="sm" disabled={actionStore.responding !== null} onclick={() => handleRsvp('accepted')}>
-				{actionStore.responding === 'accepted' ? 'Responding...' : 'Accept'}
+				{actionStore.responding === 'accepted' ? t('calendar.responding') : t('calendar.rsvp_accept')}
 			</Button>
 			<Button variant="secondary" size="sm" disabled={actionStore.responding !== null} onclick={() => handleRsvp('tentative')}>
-				{actionStore.responding === 'tentative' ? 'Responding...' : 'Tentative'}
+				{actionStore.responding === 'tentative' ? t('calendar.responding') : t('calendar.rsvp_tentative_btn')}
 			</Button>
 			<Button variant="secondary" size="sm" disabled={actionStore.responding !== null} onclick={() => handleRsvp('declined')}>
-				{actionStore.responding === 'declined' ? 'Responding...' : 'Decline'}
+				{actionStore.responding === 'declined' ? t('calendar.responding') : t('calendar.rsvp_decline')}
 			</Button>
 			<Button variant="secondary" size="sm" disabled={actionStore.responding !== null} onclick={openProposeModal}>
 				{t('calendar.propose_new_time')}
@@ -1866,43 +2777,116 @@
 				{sendingUpdate ? '…' : t('calendar.send_update')}
 			</Button>
 		{/if}
-		<Button variant="secondary" size="sm" disabled={actionStore.deleting} onclick={() => { modalMode = 'edit'; openEditModal(editingEvent!); }}>
-			Edit
-		</Button>
-		<Button variant="danger" size="sm" disabled={actionStore.deleting} onclick={handleDelete}>
-			{actionStore.deleting ? 'Deleting...' : 'Delete'}
-		</Button>
+		{#if editingEvent && !isEventReadOnly(editingEvent)}
+			<Button variant="secondary" size="sm" disabled={writeBusy} onclick={() => openEditModal(editingEvent!)}>
+				{t('common.edit')}
+			</Button>
+			<Button variant="danger" size="sm" disabled={writeBusy} onclick={handleDelete}>
+				{actionStore.deleting ? t('calendar.deleting') : t('calendar.delete')}
+			</Button>
+		{/if}
 	{/snippet}
 </Dialog>
 
 <!-- Scheduling assistant dialog -->
 <Dialog
 	open={showSchedulingModal}
-	title="Find a meeting time"
+	title={t('calendar.scheduling.title')}
 	onClose={closeSchedulingModal}
 	wide
 >
-	<form onsubmit={(e) => { e.preventDefault(); handleFindFreeSlots(); }}>
-		<div class="form-group">
-			<Input label="Attendees (emails)" bind:value={schedulingAttendees} placeholder="alice@example.com, bob@example.com" />
+	<p class="schedule-zone">{t('calendar.scheduling.zone', { zone: localZone })}</p>
+	{#if directoryAvailable}
+		<div class="roster-picker">
+			<div class="roster-search-row">
+				<label class="roster-label" for={`${editorId}-directory-search`}>{t('calendar.roster.search')}</label>
+				<input
+					id={`${editorId}-directory-search`}
+					class="roster-search"
+					type="search"
+					value={directoryQuery}
+					placeholder={t('calendar.roster.search_placeholder')}
+					autocomplete="off"
+					oninput={(event) => {
+						const target = event.currentTarget;
+						if (target instanceof HTMLInputElement) {
+							directoryQuery = target.value;
+							onDirectoryQueryChanged();
+						}
+					}}
+				/>
+			</div>
+			{#if directorySearching}
+				<p class="roster-hint" role="status">{t('calendar.roster.searching')}</p>
+			{/if}
+			{#if directorySearchError}
+				<div class="sched-error" role="alert">{directorySearchError}</div>
+			{/if}
+			{#if selectedContacts.length > 0 || requiredEntries.some((entry) => entry.contactId === null)}
+				<ul class="roster-chips" aria-label={t('calendar.roster.required')}>
+					{#each requiredEntries as entry, index (`${entry.address}-${index}`)}
+						{#if entry.contactId === null}
+							<li class="roster-chip unresolved">
+								<span>{entry.address}</span>
+								<span class="roster-chip-state">{t('calendar.roster.unresolved')}</span>
+								<button
+									type="button"
+									class="roster-chip-remove"
+									aria-label={t('calendar.roster.remove', { name: entry.address })}
+									onclick={() => removeRequiredEntry(index)}
+								>{t('calendar.roster.remove_short')}</button>
+							</li>
+						{/if}
+					{/each}
+					{#each selectedContacts as contact (contact.id)}
+						<li class="roster-chip">
+							<span>{displayNameForCard(contact)}</span>
+							<button
+								type="button"
+								class="roster-chip-remove"
+								aria-label={t('calendar.roster.remove', { name: displayNameForCard(contact) })}
+								onclick={() => removeSelectedContact(contact.id)}
+							>{t('calendar.roster.remove_short')}</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			{#if directorySuggestions.length > 0}
+				<ul class="roster-suggestions" aria-label={t('calendar.roster.suggestions')}>
+					{#each directorySuggestions as card (card.id)}
+						<li>
+							<button type="button" class="roster-suggestion" onclick={() => selectDirectoryCard(card)}>
+								<span class="roster-suggestion-name">{displayNameForCard(card)}</span>
+								{#if card.email}
+									<span class="roster-suggestion-email">{card.email}</span>
+								{/if}
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</div>
+	{/if}
+	<form oninput={resetScheduleResults} onsubmit={(e) => { e.preventDefault(); handleFindFreeSlots(); }}>
+		{#if !directoryAvailable}
+			<div class="form-group">
+				<Input label={t('calendar.scheduling.attendees')} hint={t('calendar.scheduling.scope')}
+					bind:value={schedulingAttendees} placeholder={t('calendar.attendees_placeholder')} />
+			</div>
+		{/if}
+		<div class="form-row">
+			<div class="form-group">
+				<Input label={t('calendar.scheduling.from')} type="datetime-local" bind:value={schedulingStartDate} />
+			</div>
+			<div class="form-group">
+				<Input label={t('calendar.scheduling.to')} type="datetime-local" bind:value={schedulingEndDate} />
+			</div>
 		</div>
 		<div class="form-row">
 			<div class="form-group">
-				<Input label="From" type="datetime-local" bind:value={schedulingStartDate} />
-			</div>
-			<div class="form-group">
-				<Input label="To" type="datetime-local" bind:value={schedulingEndDate} />
-			</div>
-		</div>
-		<div class="form-row">
-			<div class="form-group">
-				<Select label="Duration (min)" value={String(schedulingDuration)} onchange={(e) => schedulingDuration = parseInt((e.currentTarget as HTMLSelectElement).value)} options={[
-					{ value: '15', label: '15 min' },
-					{ value: '30', label: '30 min' },
-					{ value: '45', label: '45 min' },
-					{ value: '60', label: '1 hour' },
-					{ value: '90', label: '1.5 hours' }
-				]} />
+				<Select label={t('calendar.scheduling.duration')} value={String(schedulingDuration)} onchange={(e) => schedulingDuration = parseInt((e.currentTarget as HTMLSelectElement).value)} options={['15', '30', '45', '60', '90'].map((n) => ({
+					value: n, label: t('calendar.scheduling.minutes', { n })
+				}))} />
 			</div>
 			<div class="form-group">
 				<span class="field-sublabel">{t('calendar.scheduling.working_hours')}</span>
@@ -1916,34 +2900,72 @@
 	</form>
 
 	{#snippet footer()}
-		<Button type="button" variant="primary" size="md" disabled={schedulingLoading} onclick={handleFindFreeSlots}>
-			{schedulingLoading ? 'Searching...' : 'Find slots'}
+		<Button type="button" variant="primary" size="md" disabled={schedulingLoading} onclick={() => handleFindFreeSlots()}>
+			{schedulingLoading ? t('calendar.scheduling.searching') : t('calendar.scheduling.find')}
 		</Button>
-		<Button type="button" variant="secondary" size="md" onclick={closeSchedulingModal}>Cancel</Button>
+		{#if checkedDates?.next != null}
+			<Button variant="secondary" disabled={schedulingLoading} onclick={() => handleFindFreeSlots(true)}>
+				{t('calendar.scheduling.next')}
+			</Button>
+		{/if}
+		<Button type="button" variant="secondary" size="md" onclick={closeSchedulingModal}>{t('common.cancel')}</Button>
 	{/snippet}
 
-	{#if schedulingError}
-		<div class="sched-error">{schedulingError}</div>
+	{#if checkedDates}
+		{@const dates = new Intl.DateTimeFormat(dateLocale, { dateStyle: 'medium' })}
+		{@const from = dates.format(checkedDates.from)}
+		<p role="status" class="schedule-zone">
+			{t('calendar.scheduling.checked', { dates: checkedDates.from === checkedDates.through ? from : from + ' – ' + dates.format(checkedDates.through) })}
+			{#if freeSlots.length === SLOT_LIMIT}
+				{t('calendar.scheduling.limit', { n: String(SLOT_LIMIT) })}
+			{/if}
+		</p>
 	{/if}
-	{#if freeSlots.length > 0}
+	{#if schedulingError}
+		<div class="sched-error" role="alert">
+			<span>{schedulingError}</span>
+			{#if directoryAvailable && !rosterUnsupported && !schedulingLoading}
+				<Button type="button" variant="secondary" size="md" onclick={retrySchedulingSearch}>{t('calendar.roster.retry')}</Button>
+			{/if}
+		</div>
+	{/if}
+	{#if directoryAvailable}
+		{#if availabilityExpired && availabilityCheckedAt != null}
+			<p class="roster-hint" role="status">{t('calendar.roster.expired', { time: formatLastChecked(availabilityCheckedAt) })}</p>
+		{/if}
+		{#if availabilityResult}
+			<AvailabilityResults
+				result={availabilityResult}
+				labels={rosterLabels}
+				checkedAt={availabilityCheckedAt}
+				zone={localZone}
+				loading={schedulingLoading}
+				pickingKey={pickingSlotKey}
+				onPick={pickRosterSlot}
+			/>
+		{:else if schedulingLoading}
+			<p class="roster-hint" role="status">{t('calendar.roster.checking')}</p>
+		{/if}
+	{:else if freeSlots.length > 0}
 		<div class="slots-list">
-			<h3>Available slots ({freeSlots.length})</h3>
+			<h3>{t('calendar.scheduling.available', { n: String(freeSlots.length) })}</h3>
 			{#each freeSlots as slot, i (`${slot.start}-${slot.end}-${i}`)}
 				<button
 					type="button"
 					class="slot-item"
+					disabled={schedulingLoading}
 					onclick={() => createFromSlot(slot)}
 				>
 					<div class="slot-time">
-						{new Date(slot.start).toLocaleDateString(localeCode(), { weekday: 'short', month: 'short', day: 'numeric' })}
+						{new Date(slot.start).toLocaleDateString(dateLocale, { weekday: 'short', month: 'short', day: 'numeric' })}
 						<br />
-						{new Date(slot.start).toLocaleTimeString(localeCode(), { hour: 'numeric', minute: '2-digit' })}
+						{formatTime(slot.start)}
 						&ndash;
-						{new Date(slot.end).toLocaleTimeString(localeCode(), { hour: 'numeric', minute: '2-digit' })}
+						{formatTime(slot.end)}
 					</div>
 					<div class="slot-meta">
-						<span class="slot-score" class:best={slot.score >= 90}>Score: {slot.score}</span>
-						<span class="slot-free-block">{slot.contiguousFreeMinutes} min free block</span>
+						<span class="slot-score" class:best={slot.score >= 90}>{t('calendar.scheduling.score')} {slot.score}</span>
+						<span class="slot-free-block">{t('calendar.scheduling.free_block', { n: String(slot.contiguousFreeMinutes) })}</span>
 						{#if slot.conflictCount > 0}
 							<span class="slot-conflict">{t('calendar.scheduling.conflicts', { n: String(slot.conflictCount) })}</span>
 						{/if}
@@ -1971,7 +2993,7 @@
 			</div>
 		</div>
 		{#if proposeError}
-			<div class="sched-error">{proposeError}</div>
+			<div class="sched-error" role="alert">{proposeError}</div>
 		{/if}
 	</form>
 
@@ -1979,7 +3001,7 @@
 		<Button type="button" variant="primary" size="md" disabled={proposing} onclick={handlePropose}>
 			{proposing ? '…' : t('calendar.propose.send')}
 		</Button>
-		<Button type="button" variant="secondary" size="md" onclick={() => (showProposeModal = false)}>Cancel</Button>
+		<Button type="button" variant="secondary" size="md" onclick={() => (showProposeModal = false)}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
 
@@ -2112,15 +3134,67 @@
 		</Button>
 	{/snippet}
 </Dialog>
+</div>
 
 <style>
-	/* — Layout — */
+	.calendar-shell {
+		height: 100%;
+		min-width: 0;
+	}
+	.calendar-shell :global(.pim-topbar) {
+		height: auto;
+		min-height: calc(var(--space-12) + var(--space-1));
+		padding: var(--space-1) var(--space-3);
+		flex-wrap: wrap;
+	}
+	.calendar-shell :global(.pim-topbar__actions),
+	.calendar-shell :global(.sj-dialog__footer) {
+		flex-wrap: wrap;
+	}
+	.calendar-shell :global(.sj-dialog__footer .sj-btn),
+	.drawer-actions :global(.sj-btn) {
+		white-space: normal;
+		height: auto;
+		min-height: var(--control-height);
+		overflow-wrap: anywhere;
+	}
 	.calendar-app {
+		container-type: inline-size;
 		display: flex;
 		flex-direction: column;
-		flex: 1;
-		overflow: hidden;
+		min-height: 100%;
+		min-width: 0;
 		background: var(--surface-card);
+	}
+	.editor-fields {
+		padding: 0;
+		border: 0;
+		margin: 0;
+		min-inline-size: 0;
+	}
+	.schedule-zone {
+		margin: 0 0 var(--space-3);
+		color: var(--text-secondary);
+	}
+	.calendar-shell :global(.sj-dialog__title),
+	.calendar-shell :global(.sj-drawer__title),
+	.agenda-item,
+	.detail-desc {
+		overflow-wrap: anywhere;
+	}
+	.calendar-shell :global(.sj-field),
+	.calendar-shell :global(.sj-input),
+	.calendar-shell :global(.sj-select-wrap) {
+		min-width: 0;
+		max-width: 100%;
+	}
+	.calendar-shell :global(.sj-input::placeholder),
+	.calendar-shell :global(.sj-textarea::placeholder) {
+		color: var(--text-caption);
+	}
+	.calendar-shell :global(.sj-dialog__footer) {
+		max-height: 40vh;
+		overflow-y: auto;
 	}
 
 	/* — Sidebar — */
@@ -2142,12 +3216,14 @@
 	.cal-item {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: var(--space-2);
-		padding: 2px var(--space-4);
+		padding: var(--space-1) var(--space-4);
+		overflow-wrap: anywhere;
 	}
 	.cal-dot {
-		width: 10px;
-		height: 10px;
+		width: calc(var(--space-2) + var(--space-0-5));
+		height: calc(var(--space-2) + var(--space-0-5));
 		border-radius: var(--radius-full);
 		flex-shrink: 0;
 	}
@@ -2158,9 +3234,9 @@
 		flex-shrink: 0;
 	}
 	.cal-sub-dot {
-		width: 6px;
-		height: 6px;
-		border-radius: var(--radius-full);
+		display: inline-block;
+		width: var(--space-2);
+		height: var(--space-2);
 		flex-shrink: 0;
 	}
 	.cal-sub-dot--error {
@@ -2186,11 +3262,11 @@
 	.opt-group {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: var(--space-1);
 	}
 	.tz2-select {
 		height: var(--control-height);
-		padding: 0 8px;
+		padding: 0 var(--space-2);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		color: var(--text-primary);
@@ -2200,30 +3276,59 @@
 		width: 100%;
 	}
 
-	/* — Toolbar — */
-	.toolbar {
+	.sync-issue {
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		margin: 0 var(--space-4) var(--space-2);
+		overflow-wrap: anywhere;
+	}
+	.wide-tools, .drawer-actions, .toolbar, .nav, .view-toggle {
 		display: flex;
-		gap: var(--space-2);
-		padding: 0;
 		align-items: center;
 		flex-wrap: wrap;
+		gap: var(--space-1);
 	}
-	.nav {
-		display: flex;
-		gap: 4px;
-		align-items: center;
+	.drawer-actions {
+		align-items: stretch;
+		flex-direction: column;
+		gap: var(--space-2);
+	}
+	.toolbar {
+		justify-content: space-between;
+		padding: var(--space-2) var(--space-3);
+		gap: var(--space-2);
+		border-bottom: 1px solid var(--border-default);
 	}
 	.nav-title {
 		font-weight: var(--weight-semibold);
-		margin-left: var(--space-2);
+		margin-inline-start: var(--space-2);
 		font-size: var(--text-md);
 		color: var(--text-primary);
-		white-space: nowrap;
 	}
-	.view-toggle {
-		display: flex;
-		gap: 4px;
-		margin-left: auto;
+	.compact-view, .compact-tools {
+		display: none;
+	}
+
+	@container (max-width: 1050px) {
+		.wide-tools { display: none; }
+		.compact-tools { display: flex; }
+	}
+
+	@container (max-width: 640px) {
+		.view-toggle { display: none; }
+		.compact-view { display: block; }
+		.toolbar { padding-inline: var(--space-2); }
+	}
+
+	@container (max-width: 460px) {
+		.nav { display: contents; }
+		.toolbar {
+			display: grid;
+			grid-template-columns: auto 1fr auto;
+			gap: var(--space-1);
+		}
+		.nav-title { grid-area: 1 / 1 / 2 / 4; max-width: 50%; margin-inline-start: 0; overflow-wrap: anywhere; }
+		.compact-view { grid-area: 1 / 1 / 2 / 4; justify-self: end; max-width: 50%; }
 	}
 
 	/* — Error / Loading — */
@@ -2241,67 +3346,149 @@
 		padding: var(--space-8);
 	}
 
-	/* — Month view — */
 	.month-grid {
 		display: grid;
-		grid-template-columns: repeat(7, 1fr);
+		grid-template-columns: repeat(7, minmax(0, 1fr));
+		grid-template-rows: max-content repeat(6, minmax(min-content, auto));
 		flex: 1;
-		overflow: auto;
+		min-width: 0;
 	}
 	.day-header {
-		padding: var(--space-2);
+		padding: var(--space-2) 0;
 		text-align: center;
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
 		color: var(--text-caption);
 		border-bottom: 1px solid var(--border-default);
 	}
-	.month-cell {
-		border-right: 1px solid var(--border-default);
+	.month-day {
+		position: relative;
+		min-width: 0;
+		min-height: calc(var(--space-10) * 2);
+		padding: var(--space-1);
+		border-inline-end: 1px solid var(--border-default);
 		border-bottom: 1px solid var(--border-default);
-		padding: 6px;
-		min-height: 80px;
-		cursor: pointer;
 	}
-	.month-cell.other-month {
+	.month-day.other-month {
 		background: var(--surface-sunken);
 		color: var(--text-secondary);
 	}
-	.month-cell.today {
-		background: var(--surface-selected);
+	.month-cell {
+		display: flex;
+		align-items: center;
+		min-height: var(--control-height-sm);
+		cursor: pointer;
+	}
+	/* Let a blank area open the day. Event and task buttons are siblings,
+	   so keyboard activation can never bubble into the create action. */
+	.month-cell::before {
+		content: '';
+		position: absolute;
+		inset: 0;
+	}
+	.month-day:has(.month-cell:hover) {
+		background: var(--surface-hover);
 	}
 	.day-num {
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		display: block;
-		margin-bottom: 4px;
+		line-height: var(--space-6);
+		min-width: var(--space-6);
+		text-align: center;
+		font-variant-numeric: tabular-nums;
 	}
-	.event-pill {
+	.other-month .day-num { font-style: italic; }
+	.today .day-num {
+		background: var(--accent);
+		color: var(--text-inverse);
+		border-radius: var(--radius-full);
+		font-weight: var(--weight-semibold);
+	}
+	.month-day.selected { background: var(--surface-selected); }
+	.selected .day-num { text-decoration: underline; text-underline-offset: var(--space-0-5); }
+	.event-pill, .more-events {
 		display: block;
+		position: relative;
 		width: 100%;
-		padding: 2px 4px;
-		margin-bottom: 2px;
+		padding: var(--space-0-5) var(--space-1);
+		margin-top: var(--space-0-5);
 		border-radius: var(--radius-xs);
-		font-size: var(--text-2xs);
+		font-size: var(--text-xs);
+		border: none;
+		cursor: pointer;
+		text-align: start;
+	}
+	.event-pill, .task-pill span {
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
-		border: none;
-		cursor: pointer;
-		text-align: left;
 	}
-	.event-pill:hover {
-		opacity: 0.85;
+	.more-events {
+		color: var(--accent-fg-on-subtle);
+		background: var(--accent-subtle);
+		overflow-wrap: anywhere;
 	}
+	.event-pill:hover, .more-events:hover { text-decoration: underline; }
 	.task-pill {
 		background: var(--surface-sunken);
 		display: flex;
 		align-items: center;
-		gap: 3px;
+		gap: var(--space-1);
 	}
-	.more-events {
-		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+	.month-cell:focus-visible, .calendar-app button:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
+	@container (max-width: 640px) {
+		.month-day { padding: 0; }
+		.month-cell { justify-content: center; }
+		.more-events { text-align: center; }
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		/* Include the visible checkbox label and the file picker's native button. */
+		.month-cell,
+		.calendar-shell :global(button),
+		.calendar-shell :global(.sj-dialog__footer .sj-btn),
+		.drawer-actions :global(.sj-btn),
+		.calendar-shell :global(.sj-check),
+		.calendar-shell :global(select),
+		.calendar-shell :global(textarea),
+		.calendar-shell :global(input:not([type="checkbox"])),
+		.calendar-shell :global(input[type="file"]::file-selector-button) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+		.calendar-shell :global(input[type="file"]) {
+			max-width: 100%;
+		}
+		/* Give adjacent half-hour events independent targets. Keep a separate
+		   corner for resizing so the event body still moves on touch. */
+		.calendar-shell .hour-slot, .time-label {
+			min-height: calc(2 * var(--touch-target-min));
+		}
+		.calendar-shell .resize-handle {
+			left: auto;
+			width: var(--touch-target-min);
+			height: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.month-day, .day-header, .toolbar { border-color: ButtonBorder; }
+		.today .day-num { border: 2px solid CanvasText; }
+		.other-month .day-num { border-inline-start: 1px dashed CanvasText; }
+		.selected .day-num {
+			color: HighlightText;
+			background: Highlight;
+			text-decoration: underline double;
+		}
+		.event-pill, .more-events { border: 1px solid ButtonBorder; }
+		.month-cell:focus-visible, .calendar-app button:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
 	}
 
 	/* — Week / Day time grid — */
@@ -2311,30 +3498,31 @@
 		overflow: auto;
 	}
 	.time-gutter {
-		width: 50px;
+		width: calc(var(--space-12) + var(--space-0-5));
 		flex-shrink: 0;
 		border-right: 1px solid var(--border-default);
-		padding-top: 40px;
+		padding-top: var(--space-10);
 	}
+	.day-grid .time-gutter { padding-top: 0; }
 	.time-label {
-		height: 40px;
+		height: var(--space-10);
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-align: right;
-		padding-right: 6px;
+		padding-right: var(--space-1);
 		border-bottom: 1px solid var(--border-subtle);
 	}
 	.day-column {
 		flex: 1;
 		position: relative;
 		border-right: 1px solid var(--border-default);
-		min-width: 100px;
+		min-width: calc(var(--space-12) * 2 + var(--space-1));
 	}
 	.day-column.today {
 		background: var(--surface-selected);
 	}
 	.day-column-header {
-		height: 40px;
+		height: var(--space-10);
 		display: flex;
 		flex-direction: column;
 		align-items: center;
@@ -2344,7 +3532,7 @@
 	}
 	.day-name {
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.day-number {
 		font-weight: var(--weight-semibold);
@@ -2352,8 +3540,8 @@
 	.day-number.highlight {
 		background: var(--accent);
 		color: var(--text-inverse);
-		width: 24px;
-		height: 24px;
+		width: var(--space-6);
+		height: var(--space-6);
 		border-radius: var(--radius-full);
 		display: flex;
 		align-items: center;
@@ -2362,7 +3550,7 @@
 	.hour-slot {
 		display: block;
 		width: 100%;
-		height: 40px;
+		height: var(--space-10);
 		border: none;
 		border-bottom: 1px solid var(--border-subtle);
 		background: none;
@@ -2378,9 +3566,9 @@
 	}
 	.timed-event {
 		position: absolute;
-		left: 2px;
-		right: 2px;
-		padding: 2px 6px;
+		left: var(--space-0-5);
+		right: var(--space-0-5);
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-xs);
 		font-size: var(--text-2xs);
 		overflow: hidden;
@@ -2404,16 +3592,16 @@
 		bottom: 0;
 		left: 0;
 		right: 0;
-		height: 6px;
+		height: calc(var(--space-1) + var(--space-0-5));
 		cursor: ns-resize;
 		touch-action: none;
 	}
 	.allday-event {
 		position: absolute;
-		left: 2px;
-		right: 2px;
-		top: 42px;
-		padding: 2px 6px;
+		left: var(--space-0-5);
+		right: var(--space-0-5);
+		top: calc(var(--space-10) + var(--space-0-5));
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-xs);
 		font-size: var(--text-2xs);
 		border: none;
@@ -2457,8 +3645,8 @@
 		background: var(--surface-hover);
 	}
 	.color-bar {
-		width: 4px;
-		border-radius: 2px;
+		width: var(--space-1);
+		border-radius: var(--radius-xs);
 		flex-shrink: 0;
 	}
 	.agenda-info {
@@ -2474,7 +3662,7 @@
 	}
 	.agenda-loc {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	/* — Dialog form inputs — */
@@ -2494,11 +3682,11 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--space-2);
-		margin-top: 4px;
+		margin-top: var(--space-1);
 	}
 	.rsvp-count {
 		font-size: var(--text-xs);
-		padding: 2px 6px;
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-sm);
 		background: var(--surface-sunken);
 		color: var(--text-caption);
@@ -2507,12 +3695,13 @@
 	.rsvp-count.tentative { background: var(--warning-bg); color: var(--warning-fg); }
 	.rsvp-count.declined { background: var(--danger-bg); color: var(--danger-fg); }
 	.attendee-list {
-		margin-top: 4px;
+		margin-top: var(--space-1);
 	}
 	.attendee {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: space-between;
-		padding: 4px 0;
+		padding: var(--space-1) 0;
 		border-bottom: 1px solid var(--border-subtle);
 	}
 	.attendee-meta {
@@ -2522,12 +3711,12 @@
 	}
 	.attendee-role {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-transform: capitalize;
 	}
 	.rsvp-status {
 		font-size: var(--text-xs);
-		padding: 2px 6px;
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-sm);
 		text-transform: capitalize;
 	}
@@ -2540,10 +3729,10 @@
 	}
 	.field-sublabel {
 		display: block;
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
-		margin-bottom: 4px;
+		margin-bottom: var(--space-1);
 	}
 	.event-color-controls {
 		display: flex;
@@ -2551,8 +3740,8 @@
 		gap: var(--space-2);
 	}
 	.event-color-input {
-		width: 40px;
-		height: 32px;
+		width: var(--space-10);
+		height: var(--control-height);
 		padding: 0;
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-xs);
@@ -2561,10 +3750,12 @@
 	}
 	.form-row {
 		display: flex;
+		flex-wrap: wrap;
 		gap: var(--space-2);
 	}
 	.form-row .form-group {
-		flex: 1;
+		min-width: 0;
+		flex: 1 1 13rem;
 	}
 
 	/* — A3: badges, editor actions, resource chips, scope prompt — */
@@ -2579,6 +3770,7 @@
 	}
 	.editor-actions {
 		display: flex;
+		flex-wrap: wrap;
 		gap: var(--space-2);
 	}
 	.resource-chips {
@@ -2593,7 +3785,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1);
-		padding: 2px var(--space-2);
+		padding: var(--space-0-5) var(--space-2);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-pill, var(--radius-sm));
 		font-size: var(--text-sm);
@@ -2621,7 +3813,12 @@
 	.time-row {
 		display: flex;
 		align-items: center;
-		gap: 4px;
+		gap: var(--space-1);
+		min-width: 0;
+	}
+	.time-row :global(.sj-field) {
+		flex: 1;
+		min-width: 0;
 	}
 	.time-sep {
 		color: var(--text-tertiary);
@@ -2629,14 +3826,14 @@
 	}
 	.sched-error {
 		color: var(--danger-fg);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		margin: var(--space-2) 0;
 		padding: var(--space-2);
 		background: var(--danger-bg);
 		border-radius: var(--radius-sm);
 	}
 	.propose-help {
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-sm);
 		margin: 0 0 var(--space-3);
 	}
@@ -2644,17 +3841,18 @@
 		margin-top: var(--space-3);
 		border-top: 1px solid var(--border-default);
 		padding-top: var(--space-3);
-		max-height: 350px;
+		max-height: min(50vh, var(--drawer-width-compact));
 		overflow-y: auto;
 	}
 	.slots-list h3 {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin: 0 0 var(--space-2) 0;
 		font-weight: var(--weight-medium);
 	}
 	.slot-item {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-3);
@@ -2664,7 +3862,7 @@
 		border-radius: var(--radius-md);
 		background: var(--surface-card);
 		cursor: pointer;
-		margin-bottom: 6px;
+		margin-bottom: calc(var(--space-1) + var(--space-0-5));
 		text-align: left;
 		font-size: var(--text-xs);
 		transition: border-color var(--duration-fast);
@@ -2682,12 +3880,12 @@
 		display: flex;
 		flex-direction: column;
 		align-items: flex-end;
-		gap: 2px;
+		gap: var(--space-0-5);
 		flex-shrink: 0;
 	}
 	.slot-score {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.slot-score.best {
 		color: var(--success-fg);
@@ -2695,13 +3893,143 @@
 	}
 	.slot-free-block {
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.slot-conflict {
 		font-size: var(--text-2xs);
 		color: var(--warning-fg);
 		background: var(--warning-bg);
-		border-radius: 3px;
-		padding: 0 4px;
+		border-radius: var(--radius-xs);
+		padding: 0 var(--space-1);
+	}
+	/* — Directory roster picker — */
+	.roster-picker {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		margin-bottom: var(--space-3);
+		min-width: 0;
+	}
+	.roster-search-row {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		min-width: 0;
+	}
+	.roster-label {
+		font-size: var(--text-xs);
+		color: var(--text-caption);
+		font-weight: var(--weight-medium);
+	}
+	.roster-search {
+		width: 100%;
+		min-width: 0;
+		min-height: var(--touch-target-min);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+	}
+	.roster-hint {
+		color: var(--text-caption);
+		font-size: var(--text-xs);
+		margin: 0;
+		overflow-wrap: anywhere;
+	}
+	.roster-chips {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+	}
+	.roster-chip {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-1) var(--space-2);
+		max-width: 100%;
+		padding: var(--space-1) var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		font-size: var(--text-xs);
+	}
+	.roster-chip.unresolved {
+		border-color: var(--warning-fg);
+		background: var(--warning-bg);
+		color: var(--warning-fg);
+	}
+	.roster-chip-state {
+		color: var(--warning-fg);
+	}
+	.roster-chip-remove {
+		min-height: var(--touch-target-min);
+		padding: var(--space-1) var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		cursor: pointer;
+		font-size: var(--text-xs);
+	}
+	.roster-suggestions {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		max-height: min(40vh, var(--drawer-width-compact));
+		overflow-y: auto;
+	}
+	.roster-suggestion {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-0-5);
+		width: 100%;
+		min-height: var(--touch-target-min);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		cursor: pointer;
+		text-align: left;
+		overflow-wrap: anywhere;
+	}
+	.roster-suggestion:hover,
+	.roster-suggestion:focus-visible {
+		border-color: var(--success-solid);
+		background: var(--success-bg);
+	}
+	.roster-suggestion-name {
+		font-weight: var(--weight-medium);
+		font-size: var(--text-sm);
+	}
+	.roster-suggestion-email {
+		font-size: var(--text-xs);
+		color: var(--text-caption);
+		overflow-wrap: anywhere;
+	}
+
+	@media (pointer: coarse) {
+		.roster-search,
+		.roster-chip-remove,
+		.roster-suggestion {
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.roster-search:focus-visible,
+		.roster-chip-remove:focus-visible,
+		.roster-suggestion:focus-visible {
+			outline: 2px solid Highlight;
+		}
 	}
 </style>

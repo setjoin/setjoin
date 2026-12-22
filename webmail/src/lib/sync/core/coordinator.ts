@@ -176,6 +176,7 @@ export class SyncCoordinator {
 	readonly #revocationEpochs = new Map<string, number>();
 	readonly #purgeMutexByScope = new Map<string, Promise<void>>();
 	readonly #scopeRevokedListeners = new Set<(event: ScopeRevokedEvent) => Promise<void> | void>();
+	readonly #mailboxInvalidatedListeners = new Set<() => void>();
 	readonly #unsubscribers: Array<() => void> = [];
 	readonly #concurrencyWaitQueue: ConsumerEntry[] = [];
 	readonly #queuedForConcurrency = new Set<ConsumerEntry>();
@@ -391,6 +392,17 @@ export class SyncCoordinator {
 	}
 
 	/**
+	 * Subscribes to synchronous notification that a validated mailbox scope was
+	 * revoked. The callback receives no mailbox identifier or event fields.
+	 * Invalidations fire after the revocation write barrier and before async purge.
+	 */
+	onMailboxInvalidated(listener: () => void): () => void {
+		if (this.#disposed) return () => {};
+		this.#mailboxInvalidatedListeners.add(listener);
+		return () => this.#mailboxInvalidatedListeners.delete(listener);
+	}
+
+	/**
 	 * Security-lane `scope_revoked` handler. NEVER blocked by `criticalActivity > 0`,
 	 * debounce timers, or rollout flags.
 	 *
@@ -430,6 +442,15 @@ export class SyncCoordinator {
 		}
 		if (shouldDetach) {
 			this.#syncAttachedScopes();
+		}
+		if (event.scopeKind === 'mailbox') {
+			for (const listener of [...this.#mailboxInvalidatedListeners]) {
+				try {
+					listener();
+				} catch {
+					this.#onWarning('mailbox_invalidated: observer failed', {});
+				}
+			}
 		}
 
 		// Serialize purge through the per-scope purge mutex so concurrent revokes
@@ -642,6 +663,7 @@ export class SyncCoordinator {
 			}
 		}
 		this.#unsubscribers.length = 0;
+		this.#mailboxInvalidatedListeners.clear();
 		for (const entry of this.#entries.values()) {
 			entry.disposed = true;
 			this.#clearTimers(entry);

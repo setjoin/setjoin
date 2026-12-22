@@ -506,7 +506,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/components/CalendarApp.svelte": {
 		"occurrences": [
 			"new Date($selectedDate)",
-			"new Date($selectedDate)",
 			"new Date(d.getFullYear(), d.getMonth(), 1)",
 			"new Date(start)",
 			"new Date(date)",
@@ -515,11 +514,8 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date(start)",
 			"new Date(date)",
 			"new Date(date)",
-			"new Date(date)",
-			"new Date(d)",
 			"new Date(ms)",
 			"new Date(d.evStart)",
-			"new Date(startBase)",
 			"new Map<string, any[]>()",
 			"new Map<string, Task[]>()"
 		],
