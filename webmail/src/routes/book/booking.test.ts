@@ -4,6 +4,7 @@ import {
   screen,
   fireEvent,
   waitFor,
+  within,
 } from "@testing-library/svelte/svelte5";
 import { page } from "$app/state";
 import PublicBookingPage from "./[slug]/+page.svelte";
@@ -205,14 +206,53 @@ describe("/book/confirm (email-verification + cancel landing)", () => {
     );
   });
 
-  it("cancels via ?cancel= and shows the cancelled state", async () => {
-    (page as { url: { searchParams: URLSearchParams } }).url.searchParams =
-      new URLSearchParams("cancel=cxl1");
-    cancelBooking.mockResolvedValue(undefined);
-    render(ConfirmPage);
-    await waitFor(() =>
-      expect(screen.getByText(/has been cancelled/i)).toBeTruthy(),
-    );
-    expect(cancelBooking).toHaveBeenCalledWith("cxl1");
-  });
+  it.each(["email link", "confirmed page"])(
+    "reviews cancellation from the %s and sends it only after explicit confirmation",
+    async (entry) => {
+      const fromEmail = entry === "email link";
+      (page as { url: { searchParams: URLSearchParams } }).url.searchParams =
+        new URLSearchParams(fromEmail ? "cancel=cxl1" : "token=tok1");
+      confirmBooking.mockResolvedValue({ ok: true, cancelToken: "cxl1" });
+      const pending = Promise.withResolvers<void>();
+      cancelBooking.mockReset().mockReturnValueOnce(pending.promise);
+      render(ConfirmPage);
+      const openReview = async () => {
+        const button = await screen.findByRole("button", {
+          name: "Cancel this booking",
+        });
+        await fireEvent.click(button);
+      };
+      if (!fromEmail) await openReview();
+      expect(confirmBooking).toHaveBeenCalledTimes(fromEmail ? 0 : 1);
+      expect(cancelBooking).not.toHaveBeenCalled();
+
+      const review = () => screen.getByRole("dialog", { name: "Cancel this booking?" });
+      expect(review()).toHaveTextContent(/booking email/i);
+      expect(review()).toHaveTextContent(/cannot be undone/i);
+      expect(document.body).not.toHaveTextContent("cxl1");
+      await fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(cancelBooking).not.toHaveBeenCalled();
+
+      await openReview();
+      await fireEvent.click(within(review()).getByRole("button", { name: "Go back" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(cancelBooking).not.toHaveBeenCalled();
+
+      await openReview();
+      const commit = within(review()).getByRole("button", {
+        name: "Confirm cancellation",
+      });
+      await Promise.all([fireEvent.click(commit), fireEvent.click(commit)]);
+      expect(cancelBooking).toHaveBeenCalledTimes(1);
+      expect(cancelBooking).toHaveBeenCalledWith("cxl1");
+      expect(screen.getByRole("status")).toHaveTextContent(/cancelling/i);
+      expect(screen.queryByText(/has been cancelled/i)).toBeNull();
+      pending.resolve();
+      await waitFor(() =>
+        expect(screen.getByText(/has been cancelled/i)).toBeTruthy(),
+      );
+      expect(cancelBooking).toHaveBeenCalledTimes(1);
+    },
+  );
 });
