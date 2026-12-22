@@ -22,6 +22,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
   - [e2e suite](DOX.md#e2e-suite), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api)
+  - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
   - [i18n](DOX.md#i18n)
   - [App/feature gating](DOX.md#appfeature-gating)
   - [Native bridge (C0)](DOX.md#native-bridge-c0)

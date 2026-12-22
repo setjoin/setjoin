@@ -1,51 +1,76 @@
 <svelte:options runes={true} />
 
-<!--
-	/book/confirm — the PUBLIC email-verification + cancel landing (feature #6).
-	?token=<verify token> completes the double opt-in (creates the calendar
-	event + sends the iTIP invite server-side). A cancellation link opens a
-	review step before any cancellation. Standalone: no app shell, no session/JMAP
-	fetch. The raw cancel token is only ever seen here (from the confirm
-	response) or via a link the booker saved — nothing else on this surface
-	exposes it (see internal/booking/public.go's handleConfirm).
--->
+<!-- A verification link completes the double opt-in. A cancellation link
+     opens review only. Neither landing has a booking-details read API. -->
 
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import { Card, Button, Dialog } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { confirmBooking, cancelBooking } from '$lib/api/publicBooking';
+	import type { TransportError } from '$lib/errors';
+	import {
+		confirmBooking, cancelBooking, BookingSlotGoneError, BookingTokenInvalidError, BookingNotFoundError
+	} from '$lib/api/publicBooking';
 
-	type Status = 'confirming' | 'confirmed' | 'cancelReady' | 'cancelling' | 'cancelled' | 'invalid';
+	const phases = {
+		confirming: ['booking.public.confirmTitle', 'booking.public.confirming'],
+		confirmed: ['booking.public.confirmedTitle', 'booking.public.confirmed'],
+		cancelReady: ['booking.public.reviewTitle', 'booking.public.notCancelled'],
+		cancelling: ['booking.public.cancellingTitle', 'booking.public.cancelling'],
+		cancelled: ['booking.public.cancelledTitle', 'booking.public.cancelled'],
+		invalid: ['booking.public.invalidTitle', 'booking.public.tokenInvalid'],
+		unavailable: ['booking.public.unavailableTitle', 'booking.public.unavailable'],
+		slotGone: ['booking.public.slotUnavailableTitle', 'booking.public.slotUnavailable'],
+		unknown: ['booking.public.unknownTitle', 'booking.public.linkUnknown']
+	} as const;
+	type Status = keyof typeof phases;
 	let status = $state<Status>('confirming');
 	let cancelToken = $state('');
 	let reviewing = $state(false);
 	const cancelButtonId = $props.id();
+	const title = $derived(t(reviewing ? 'booking.public.reviewTitle' : phases[status][0]));
+	let active = true;
 
-	onMount(async () => {
-		const verifyToken = page.url.searchParams.get('token');
-		const cancelParam = page.url.searchParams.get('cancel');
+	function failure(error: unknown): Status {
+		if (error instanceof BookingTokenInvalidError) return 'invalid';
+		if (error instanceof BookingSlotGoneError) return 'slotGone';
+		if (error instanceof BookingNotFoundError) return 'unavailable';
+		const code = (error as TransportError | null)?.status;
+		return code && code >= 400 && code < 500 && code !== 408 ? 'unavailable' : 'unknown';
+	}
 
-		if (cancelParam) {
-			cancelToken = cancelParam;
+	onMount(() => {
+		const verify = page.url.searchParams.getAll('token');
+		const cancel = page.url.searchParams.getAll('cancel');
+		// Capture once before any action. A reload must not replay a write.
+		if (verify.length || cancel.length) history.replaceState(history.state, '', location.pathname);
+		if (verify.length + cancel.length !== 1 || !(verify[0] ?? cancel[0])?.trim()) {
+			status = 'invalid';
+		} else if (cancel.length) {
+			cancelToken = cancel[0];
 			status = 'cancelReady';
 			reviewing = true;
-			return;
-		}
-
-		if (!verifyToken) {
-			status = 'invalid';
-			return;
-		}
-		try {
-			const result = await confirmBooking(verifyToken);
-			cancelToken = result.cancelToken ?? '';
-			status = 'confirmed';
-		} catch {
-			status = 'invalid';
+		} else {
+			void verifyBooking(verify[0]);
 		}
 	});
+
+	onDestroy(() => {
+		active = false;
+		cancelToken = '';
+	});
+
+	async function verifyBooking(token: string) {
+		try {
+			const result = await confirmBooking(token);
+			if (!active) return;
+			cancelToken = result.cancelToken ?? '';
+			status = 'confirmed';
+		} catch (error) {
+			if (active) status = failure(error);
+		}
+	}
 
 	async function dismissReview() {
 		reviewing = false;
@@ -62,36 +87,35 @@
 		status = 'cancelling';
 		try {
 			await cancelBooking(target);
-			status = 'cancelled';
-		} catch {
-			status = 'invalid';
+			if (active) status = 'cancelled';
+		} catch (error) {
+			if (active) status = failure(error);
 		}
 	}
 </script>
 
-<svelte:head><title>{t('booking.public.pickSlot')} · setjoin</title></svelte:head>
+<svelte:head>
+	<title>{title} · setjoin</title>
+	<meta name="referrer" content="no-referrer" />
+</svelte:head>
 
 <div class="sj-confirm-page">
 	<div class="sj-confirm-inner">
 		<Card>
-			<div role="status" aria-live="polite">
-				{#if status === 'confirming'}
-					<p>{t('booking.public.confirming')}</p>
-				{:else if status === 'cancelling'}
-					<p>{t('booking.public.cancelling')}</p>
-				{:else if status === 'confirmed' || status === 'cancelReady'}
-					<p class="sj-confirm-ok">{t(status === 'confirmed' ? 'booking.public.confirmed' : 'booking.public.notCancelled')}</p>
-					{#if cancelToken}
-						<Button id={cancelButtonId} variant="secondary" aria-haspopup="dialog" onclick={() => (reviewing = true)}>
-							{t('booking.public.cancelBooking')}
-						</Button>
-					{/if}
-				{:else if status === 'cancelled'}
-					<p>{t('booking.public.cancelled')}</p>
-				{:else}
-					<p class="sj-confirm-error">{t('booking.public.tokenInvalid')}</p>
+			<h1>{title}</h1>
+			<div role="status" aria-live="polite" aria-atomic="true">
+				<p>{t(phases[status][1])}</p>
+				{#if status === 'invalid'}
+					<p>{t('booking.public.invalidHelp')}</p>
+				{:else if status === 'confirmed' && !cancelToken}
+					<p>{t('booking.public.noCancel')}</p>
 				{/if}
 			</div>
+			{#if cancelToken}
+				<Button id={cancelButtonId} variant="secondary" aria-haspopup="dialog" onclick={() => (reviewing = true)}>
+					{t('booking.public.cancelBooking')}
+				</Button>
+			{/if}
 		</Card>
 	</div>
 	<Dialog open={reviewing} title={t('booking.public.reviewTitle')} onClose={dismissReview}>
@@ -113,16 +137,18 @@
 		background: var(--surface-page);
 	}
 	.sj-confirm-inner {
-		max-width: 420px;
+		max-width: var(--dialog-width);
 		width: 100%;
-		padding: 16px;
+		padding: var(--space-4);
+		color: var(--text-secondary);
+		line-height: var(--leading-normal);
+		overflow-wrap: anywhere;
 	}
-	.sj-confirm-ok {
+	.sj-confirm-inner h1 {
+		margin: 0;
+		font-size: var(--text-xl);
+		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
-		font-weight: 500;
-	}
-	.sj-confirm-error {
-		color: var(--danger-fg);
 	}
 	.sj-confirm-page :global(.sj-dialog__footer) {
 		flex-wrap: wrap;
