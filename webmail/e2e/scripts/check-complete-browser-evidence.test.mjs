@@ -140,6 +140,7 @@ test('complete-browser evidence accepts the exact source/project inventory', () 
 // #707 requires a single initial result for every selected case, including
 // main skips discharged by another phase. Keep the source inventory intact.
 for (const [name, phase, results] of [
+  ['missing first attempt', 'meet', []],
   ['missing retry number', 'meet', [{ status: 'passed' }]],
   ['only the passing retry', 'meet', [{ status: 'passed', retry: 1 }]],
   ['duplicate initial passes', 'ca', [{ status: 'passed', retry: 0 }, { status: 'passed', retry: 0 }]],

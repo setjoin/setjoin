@@ -132,6 +132,16 @@ for (const [name, index, results] of [
 		writeJSON(file, report);
 		const summary = summarizeBrowserComplete({ resultsDir: dir, requireVerdict: true });
 		assert.equal(summary.status, 'FAIL');
+		const main = summary.phases.find((item) => item.phase === 'main');
+		if (results.length <= 1) {
+			assert.equal(main.invalidAttempts, 1);
+			assert.equal(summary.totals.failed, 1);
+			assert.equal(summary.totals.retryFlakes, 0);
+			assert.match(summary.markdown, /`main`.*missing or invalid first attempt/);
+		} else {
+			assert.equal(main.invalidAttempts, 0);
+			assert.equal(summary.totals.retryFlakes, 1);
+		}
 		assert.equal(summary.graduation.zeroRetryFlakes, false);
 		assert.match(summary.markdown, /- \[ \] Zero retry-flakes across all 6 phases/);
 	});
@@ -227,11 +237,12 @@ test('marks FAIL when a dedicated non-main phase skips a test without verdict', 
 	}
 });
 
-for (const [source, timing, wallClockSeconds, expectedMs] of [
-	['matrix at the limit', { wallClockSeconds: 2100 }, undefined, 2_100_000],
-	['matrix milliseconds', { wallClockMs: 800_000 }, undefined, 800_000],
-	['explicit duration', undefined, 60, 60_000],
-	['sum of phase durations', undefined, undefined, 77_300],
+for (const [source, timing, wallClockSeconds, expectedMs, label] of [
+	['matrix at the limit', { wallClockSeconds: 2100 }, undefined, 2_100_000, /matrix duration/i],
+	['matrix milliseconds', { wallClockMs: 800_000 }, undefined, 800_000, /matrix duration/i],
+	['explicit duration', undefined, 60, 60_000, /matrix estimate/i],
+	['over-budget estimate with invalid timing', { wallClockSeconds: -1 }, 2101, 2_101_000, /matrix estimate/i],
+	['sum of phase durations', undefined, undefined, 77_300, /matrix estimate/i],
 ]) {
 	test(source + ' cannot certify the full workflow runtime', (t) => {
 		const dir = createFullFixture();
@@ -242,6 +253,7 @@ for (const [source, timing, wallClockSeconds, expectedMs] of [
 		const summary = summarizeBrowserComplete({ resultsDir: dir, wallClockSeconds });
 		assert.equal(summary.status, 'PASS');
 		assert.equal(summary.totals.wallClockMs, expectedMs);
+		assert.match(summary.markdown, label);
 		assert.equal(summary.graduation.runtimeWithinBudget, false);
 		assertWorkflowPending(summary.markdown);
 	});
@@ -254,7 +266,7 @@ test('a matrix over 35m already exceeds the workflow budget and retains timing.j
 			wallClockSeconds: 2225,
 			phasesMs: { onboarding: 95_000 },
 		});
-		const summary = summarizeBrowserComplete({ resultsDir: dir });
+		const summary = summarizeBrowserComplete({ resultsDir: dir, wallClockSeconds: 1 });
 		assert.equal(summary.status, 'PASS');
 		assert.equal(summary.graduation.runtimeWithinBudget, false);
 		assert.equal(summary.graduation.zeroRetryFlakes, true);
@@ -280,6 +292,7 @@ test('a local timing override cannot certify a workflow in the hosted step summa
 	});
 	assert.equal(result.status, 0, result.stderr);
 	assert.match(result.stdout, /\*\*PASS\*\*/);
+	assert.match(result.stdout, /matrix estimate.*1\.0s/i);
 	assert.equal(fs.readFileSync(file, 'utf8'), result.stdout);
 	assertWorkflowPending(result.stdout);
 });
