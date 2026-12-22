@@ -96,14 +96,14 @@ impl SourceItem {
         fields: Option<&'a setjoin_mailboxes::mimeutil::ImportFields>,
     ) -> MailPayload<'a> {
         match fields {
-            Some(f) => MailPayload {
+            Some(f) if self.change != Change::Delete => MailPayload {
                 to: &f.to_json,
                 cc: &f.cc_json,
                 bcc: &f.bcc_json,
                 size: self.raw.len() as i64,
                 flags: self.flags,
             },
-            None => MailPayload {
+            _ => MailPayload {
                 to: "[]",
                 cc: "[]",
                 bcc: "[]",
