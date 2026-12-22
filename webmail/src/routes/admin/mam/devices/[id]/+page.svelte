@@ -314,7 +314,8 @@
 					{#if history.items.length === 0}
 						<p class="muted">{t('admin.device_review.detail_history_empty')}</p>
 					{:else}
-						<!-- svelte-ignore a11y_no_noninteractive_tabindex -- The event history can be wider than the panel and needs keyboard scrolling. -->
+						<!-- The event history can be wider than the panel and needs keyboard scrolling. -->
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 						<div class="table-scroll" role="region" aria-labelledby="history-heading" tabindex="0">
 							<table>
 								<thead>
