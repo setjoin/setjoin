@@ -193,6 +193,8 @@ describe('user-risk dashboard', () => {
 		await findByRole('checkbox', { name: /u26@corp/i });
 		expect(container.querySelector('[data-batch-toolbar="true"]')).toBeNull();
 		expect(container.querySelector('[data-selection-live="true"]')?.textContent?.trim()).toBe('');
+	});
+
 	it('keeps the last applied level result when two filtered reads resolve out of order', async () => {
 		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
 		type MockResponse = { ok: true; status: number; headers: Headers; json: () => Promise<Row[]> };
@@ -405,6 +407,5 @@ describe('user-risk dashboard', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 1 user/i }));
 		await waitFor(() => expect(resetIds.filter((id) => id === '90922')).toHaveLength(2));
 		expect(resetIds.filter((id) => id === '90921')).toHaveLength(1);
-	});
 	});
 });
