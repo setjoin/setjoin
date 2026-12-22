@@ -50,7 +50,9 @@ import {
 	identityGet,
 	usingFor,
 	resetJmapAuthContext,
-	JmapMethodError
+	JmapMethodError,
+	taskListGet,
+	taskListTasks
 } from './client';
 
 describe('jmap client', () => {
@@ -1308,6 +1310,77 @@ describe('jmap client', () => {
 			envelopeMock('CalendarEvent/setOccurrence', { type: 'invalidArguments', description: 'scope must be this, following, or series' });
 			const bogusScope = 'bogus' as unknown as 'this' | 'following' | 'series';
 			await expect(calendarEventSetOccurrence('1', '2026-09-11T10:00:00Z', bogusScope, {})).rejects.toThrow('scope must be');
+		});
+	});
+
+	describe('task list read response validation', () => {
+		const reply = (method: string, args: unknown) => ({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				sessionState: 's1',
+				methodResponses: [[method, args, '0']],
+			}),
+		});
+
+		const stubReply = (method: string, args: unknown) => {
+			const fetchMock = vi.fn().mockResolvedValue(reply(method, args));
+			vi.stubGlobal('fetch', fetchMock);
+			return fetchMock;
+		};
+
+		const invalidLists: Array<[string, Record<string, unknown>]> = [
+			['null', { lists: null }],
+			['absent', {}],
+			['non-array', { lists: { id: 'active-list' } }],
+		];
+
+		const invalidTaskLists: Array<[string, Record<string, unknown>]> = [
+			['null', { state: 'state-1', list: null }],
+			['absent', { state: 'state-1' }],
+			['non-array', { state: 'state-1', list: { id: 'active-task' } }],
+		];
+
+		it('taskListGet returns a verified empty list summary', async () => {
+			stubReply('TaskList/get', { lists: [] });
+			await expect(taskListGet()).resolves.toEqual([]);
+		});
+
+		it('taskListGet returns a single active list reply', async () => {
+			const lists = [{ id: 'active-list', name: 'Active projects' }];
+			stubReply('TaskList/get', { lists });
+			await expect(taskListGet()).resolves.toEqual(lists);
+		});
+
+		it.each(invalidLists)('taskListGet rejects a 200 success response with %s lists', async (_case, args) => {
+			stubReply('TaskList/get', args);
+			await expect(taskListGet()).rejects.toThrow();
+		});
+
+		it('taskListGet rejects an unsupported method response', async () => {
+			stubReply('error', { type: 'unknownMethod', description: 'TaskList/get is not supported' });
+			await expect(taskListGet()).rejects.toThrow();
+		});
+
+		it('taskListTasks returns a verified empty task list', async () => {
+			stubReply('TaskList/tasks', { state: 'state-1', list: [] });
+			await expect(taskListTasks('active-list')).resolves.toEqual({ state: 'state-1', list: [] });
+		});
+
+		it('taskListTasks returns a single active task reply', async () => {
+			const list = [{ id: 'active-task', title: 'Active task' }];
+			stubReply('TaskList/tasks', { state: 'state-1', list });
+			await expect(taskListTasks('active-list')).resolves.toEqual({ state: 'state-1', list });
+		});
+
+		it.each(invalidTaskLists)('taskListTasks rejects a 200 success response with %s list', async (_case, args) => {
+			stubReply('TaskList/tasks', args);
+			await expect(taskListTasks('active-list')).rejects.toThrow();
+		});
+
+		it('taskListTasks rejects an unsupported method response', async () => {
+			stubReply('error', { type: 'unknownMethod', description: 'TaskList/tasks is not supported' });
+			await expect(taskListTasks('active-list')).rejects.toThrow();
 		});
 	});
 });
