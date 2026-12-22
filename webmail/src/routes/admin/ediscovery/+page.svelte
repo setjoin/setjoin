@@ -6,6 +6,7 @@
     import { adminFetch } from '$lib/admin/client';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
     import { t } from '$lib/i18n';
+    import { SvelteSet } from 'svelte/reactivity';
 
     let keywords = $state('');
     let fromAddr = $state('');
@@ -16,12 +17,14 @@
     let results = $state<any[]>([]);
     let searchID = $state<number | null>(null);
     let searchStatus = $state('');
-    let selected = $state<Set<number>>(new Set());
+    const selected = new SvelteSet<number>();
     let confirmHoldOpen = $state(false);
     let holding = $state(false);
 
     async function startSearch() {
         if (!keywords && !fromAddr) return;
+        selected.clear();
+        confirmHoldOpen = false;
         loading = true; results = []; error = '';
         try {
             const body: Record<string, unknown> = {
@@ -64,9 +67,8 @@
     }
 
     function toggleSelect(id: number) {
-        const s = new Set(selected);
-        if (s.has(id)) s.delete(id); else s.add(id);
-        selected = s;
+        if (selected.has(id)) selected.delete(id);
+        else selected.add(id);
     }
 
     function holdSelected() {
