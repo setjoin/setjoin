@@ -432,7 +432,7 @@
 			<p class="applied">{tr('confirm_scope', { filters: summary(snapshot.job.scope) })}</p>
 			<ul>
 				{#each snapshot.rows as row (row.id)}
-					<li>{row.subject || t('admin.result_review.untitled')} · {row.mailbox} · {row.from}</li>
+					<li>{row.subject.trim() || t('admin.result_review.untitled')} · {row.mailbox} · {row.from}</li>
 				{/each}
 			</ul>
 		{/snippet}
