@@ -541,7 +541,7 @@
 	}
 
 	function loadPreview() {
-		if (!showSecure || secureCommitting || initSecureListError) return;
+		if (!showSecure || secureCommitting || initSecureListError || reading('preview')) return;
 		return readSection('preview', signal => secureListRes.load({ signal }), data => {
 			if (!validSessions(data.sessions)) return false;
 			revocableSessions = data.sessions.filter(s => !s.current);
@@ -592,6 +592,7 @@
 	// ── Legacy async ──
 
 	function loadCertStatus() {
+		if (reading('certificate')) return;
 		return readSection('certificate', signal => certRes.load({ signal }), data => {
 			if (!['valid', 'expiring', 'expired', 'none'].includes(data.status)) return false;
 			certStatus = data;
@@ -837,6 +838,7 @@
 	}
 
 	function loadAccount() {
+		if (reading('account')) return;
 		return readSection('account', signal => meRes.load({ signal }), data => {
 			if (typeof data.totp_enabled !== 'boolean' ||
 				($user && data.email !== undefined && data.email !== $user.email)) return false;
@@ -846,6 +848,7 @@
 	}
 
 	function loadPasskeys() {
+		if (reading('passkeys')) return;
 		return readSection('passkeys', () => fetchPasskeyCredentials({ requireList: true }), data => {
 			if (!Array.isArray(data)) return false;
 			uvPasskeyEnrolled = data.some(c => c.uv_capable === true);
@@ -1268,7 +1271,7 @@
 		{#if smimeLoading}
 			<p class="sj-loading">{t('common.loading')}</p>
 		{:else if smimeError}
-		{@render unavailableRead(smimeError, loadSmimeCerts)}
+		{@render unavailableRead(smimeError, () => { if (!reading('smime')) void loadSmimeCerts(); })}
 		{:else if smimeCerts.length === 0}
 			<p class="sj-card-desc">{t('settings.smime.no_certs')}</p>
 			<p class="sj-smime-hint">{t('settings.smime.empty_hint')}</p>
@@ -1461,7 +1464,7 @@
 	{#if contactCertsLoading}
 		<p class="sj-loading">{t('common.loading')}</p>
 	{:else if contactCertsError}
-	{@render unavailableRead(contactCertsError, loadContactCerts)}
+	{@render unavailableRead(contactCertsError, () => { if (!reading('contacts')) void loadContactCerts(); })}
 	{:else if contactCerts.length === 0}
 		<p class="sj-contacts-cert-empty-title">{t('settings.contacts_certs.empty_title')}</p>
 		<p class="sj-card-desc">{t('settings.contacts_certs.empty_body')}</p>

@@ -8,7 +8,9 @@ import LoginPage from './+page.svelte';
 const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
 
 describe('Login Page — Task 3 step-1 (password)', () => {
+	let savedLocation: PropertyDescriptor | undefined;
 	beforeEach(() => {
+		savedLocation = Object.getOwnPropertyDescriptor(window, 'location');
 		vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}), text: async () => '' }));
 		// Mock window.location.hostname for footer
 		Object.defineProperty(window, 'location', {
@@ -19,6 +21,7 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
+		if (savedLocation) Object.defineProperty(window, 'location', savedLocation);
 	});
 
 	describe('server discovery', () => {

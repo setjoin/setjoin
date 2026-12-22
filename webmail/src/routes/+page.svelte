@@ -147,6 +147,7 @@
 	// result for a superseded attempt never lands. UX fence only; the
 	// server's mfa_pending JTI binding is the enforcement.
 	let enrollGeneration = 0;
+	let authAttempt = 0;
 	function retireBootstrap(): void {
 		enrollGeneration += 1;
 		bootstrapUvRequired = false;
@@ -241,6 +242,7 @@
 		if (threatState && (!challenge || !captchaAnswer.trim())) return;
 		error = '';
 		retryReady = false;
+		const attempt = ++authAttempt;
 		loading = true;
 		retireBootstrap();
 		try {
@@ -261,7 +263,7 @@
 			}
 			await finishLoginNavigation();
 		} catch (err) {
-			if (!alive) return;
+			if (!alive || attempt !== authAttempt) return;
 			if (err instanceof ThreatBlockedError) {
 				showChallenge(err);
 			} else if (err instanceof ForcePasswordChangeError) {
@@ -280,7 +282,7 @@
 				error = (err as Error).message;
 			}
 		} finally {
-			loading = false;
+			if (alive && attempt === authAttempt) loading = false;
 		}
 	}
 
@@ -315,9 +317,10 @@
 			}
 			await finishLoginNavigation();
 		} catch (err) {
+			if (!alive) return;
 			error = (err as Error).message;
 		} finally {
-			loading = false;
+			if (alive) loading = false;
 		}
 	}
 
@@ -459,7 +462,7 @@
 						</Button>
 					{/if}
 
-					<button type="button" class="sj-login-link" disabled={loading && !!totpEnrollmentSecret} onclick={() => { retireBootstrap(); mfaEnrollmentRequired = false; mfaToken = ''; totpCode = ''; error = ''; }}>
+					<button type="button" class="sj-login-link" disabled={loading && !!totpEnrollmentSecret} onclick={() => { authAttempt += 1; retireBootstrap(); mfaEnrollmentRequired = false; mfaToken = ''; totpCode = ''; error = ''; loading = false; }}>
 						{t('mfa.back')}
 					</button>
 

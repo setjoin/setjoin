@@ -3225,7 +3225,7 @@ const en: Record<string, string> = {
   "security.devices.managed": "Managed",
   "security.devices.known": "Known",
   "security.devices.risky": "At risk",
-  "security.devices.trusted": "trusted",
+  "security.devices.trusted": "Trusted",
   "security.devices.quarantined": "Quarantined",
   "security.devices.unknown": "Unknown",
   "security.devices.full": "{summary}… Full client label",
