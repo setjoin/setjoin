@@ -227,30 +227,30 @@ describe('authenticated my-roles entry', () => {
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(trigger).toHaveFocus();
 	});
-	it('marks only the most specific sidebar link current for system paths and follows a path change into the mail console', async () => {
+	it('marks only the most specific sidebar item current for system paths and follows a path change into the mail console', async () => {
 		jmapSession.set(session(['system', 'mail']));
 		open('/admin/system');
 
 		let nav = await screen.findByRole('navigation');
-		let systemLink = await within(nav).findByRole('link', { name: /^system$/i });
-		const welcomeLink = await within(nav).findByRole('link', { name: /welcome email/i });
-		expect(systemLink).toHaveAttribute('aria-current', 'page');
+		let systemLink = await within(nav).findByRole('button', { name: /^system$/i });
+		const welcomeLink = await within(nav).findByRole('button', { name: /welcome email/i });
+		expect(systemLink).toHaveAttribute('aria-current', 'true');
 		expect(welcomeLink).not.toHaveAttribute('aria-current');
 		expect(
-			within(nav).getAllByRole('link').filter((link) => link.getAttribute('aria-current') === 'page')
+			within(nav).getAllByRole('button').filter((link) => link.getAttribute('aria-current') === 'true')
 		).toHaveLength(1);
 
 		page.url.pathname = '/admin/system/welcome-email';
 		await waitFor(() => {
 			nav = screen.getByRole('navigation');
-			expect(within(nav).getByRole('link', { name: /welcome email/i })).toHaveAttribute('aria-current', 'page');
+			expect(within(nav).getByRole('button', { name: /welcome email/i })).toHaveAttribute('aria-current', 'true');
 		});
 
 		nav = screen.getByRole('navigation');
-		systemLink = within(nav).getByRole('link', { name: /^system$/i });
+		systemLink = within(nav).getByRole('button', { name: /^system$/i });
 		expect(systemLink).not.toHaveAttribute('aria-current');
 		expect(
-			within(nav).getAllByRole('link').filter((link) => link.getAttribute('aria-current') === 'page')
+			within(nav).getAllByRole('button').filter((link) => link.getAttribute('aria-current') === 'true')
 		).toHaveLength(1);
 
 		page.url.pathname = '/admin/queue';
@@ -259,10 +259,10 @@ describe('authenticated my-roles entry', () => {
 		});
 
 		nav = screen.getByRole('navigation');
-		const queueLink = within(nav).getByRole('link', { name: /^queue$/i });
-		expect(queueLink).toHaveAttribute('aria-current', 'page');
+		const queueLink = within(nav).getByRole('button', { name: /^queue$/i });
+		expect(queueLink).toHaveAttribute('aria-current', 'true');
 		expect(
-			within(nav).getAllByRole('link').filter((link) => link.getAttribute('aria-current') === 'page')
+			within(nav).getAllByRole('button').filter((link) => link.getAttribute('aria-current') === 'true')
 		).toHaveLength(1);
 	});
 });
