@@ -107,6 +107,11 @@ describe('TasksApp behavior', () => {
 		const deleteButton = screen.getByRole('button', { name: 'Delete task — Prepare launch' });
 		await vi.waitFor(() => expect(deleteButton).toBeEnabled());
 		await fireEvent.click(deleteButton);
+		const confirmDialog = screen.getByRole('dialog', { name: 'Delete task — Prepare launch' });
+		expect(within(confirmDialog).getByText(/Prepare launch/)).toBeVisible();
+		expect(within(confirmDialog).queryByText(/Notify support/)).toBeNull();
+		expect(h.deleteTask).not.toHaveBeenCalled();
+		await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete' }));
 		await vi.waitFor(() => expect(h.deleteTask).toHaveBeenCalledWith('11'));
 		await vi.waitFor(() => expect(h.showToast).toHaveBeenCalledWith('Task deleted', expect.objectContaining({ actionLabel: 'Restore copy', onAction: expect.any(Function) })));
 		await h.showToast.mock.calls.at(-1)?.[1].onAction();
@@ -665,5 +670,27 @@ describe('TasksApp behavior', () => {
 		await vi.waitFor(() => expect(deleteButton).toHaveFocus());
 		expect(h.deleteTask).not.toHaveBeenCalled();
 		expect(h.showToast).not.toHaveBeenCalled();
+	});
+	it('retires a task delete confirmation when its task or view scope changes', async () => {
+		render(TasksApp);
+		const deleteButton = await screen.findByRole('button', { name: 'Delete task — Prepare launch' });
+		await fireEvent.click(deleteButton);
+		expect(screen.getByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeVisible();
+
+		h.tasks.set([{ ...parent, title: 'Changed elsewhere' }]);
+		await settled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(h.deleteTask).not.toHaveBeenCalled();
+
+		const changedDeleteButton = await screen.findByRole('button', { name: 'Delete task — Changed elsewhere' });
+		await fireEvent.click(changedDeleteButton);
+		expect(screen.getByRole('dialog', { name: 'Delete task — Changed elsewhere' })).toBeVisible();
+		h.taskLists.set([{ id: 'team', name: 'Team Plan', role: 'owner', members: [] }]);
+		h.listTasks.set([{ ...parent, id: '21', title: 'Team item' }]);
+		h.activeView.set({ kind: 'list', listId: 'team' });
+		await settled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(h.deleteTask).not.toHaveBeenCalled();
+		expect(h.deleteListTask).not.toHaveBeenCalled();
 	});
 });

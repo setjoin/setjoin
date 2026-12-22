@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
-	import { user } from '$lib/stores/auth';
+	import { onMount, onDestroy, tick } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { user, authIdentity, registerAuthSessionTeardown } from '$lib/stores/auth';
 	import { ProblemError, problemFromResponse, typedFetch } from '$lib/http';
 	import { parseError } from '$lib/errors';
 	import { approvalsCount, countPendingApprovals } from '$lib/stores/approvals.svelte';
@@ -25,59 +26,189 @@
 	let error = $state('');
 	let tab = $state<'pending' | 'my_requests'>('pending');
 	let selectedId = $state<number | null>(null);
-	let deciding = $state<ApprovalAction | null>(null);
-	let decideError = $state('');
-	let queueNotice = $state('');
-	let comment = $state('');
+	let pendingById = $state<Record<string, ApprovalAction>>({});
+	let decideErrorsById = $state<Record<string, string>>({});
+	let draftsById = $state<Record<string, string>>({});
+	let notices = $state<DecisionNotice[]>([]);
 	let showDetail = $state(false); // mobile: true when a row is selected
 
+	interface DecisionNotice {
+		id: number;
+		message: string;
+	}
+
 	const session = approvalsCount.generation;
+	let activeOwner = $derived($user ? authIdentity($user) : '');
+	let localOwner = $state($user ? authIdentity($user) : '');
+	let queueEl: HTMLDivElement | null = $state(null);
 	let loadVersion = 0;
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	let unregisterTeardown: (() => void) | null = null;
 
 	let selectedRequest = $derived.by(() => {
 		if (selectedId === null) return null;
 		const all = [...pendingItems, ...myRequests];
 		return all.find(r => r.id === selectedId) ?? null;
 	});
+	let selectedKey = $derived(selectedId === null ? null : String(selectedId));
+	let selectedDraft = $derived(selectedKey === null ? '' : draftsById[selectedKey] ?? '');
+	let selectedDeciding = $derived(selectedKey === null ? null : pendingById[selectedKey] ?? null);
+	let selectedDecideError = $derived(selectedKey === null ? '' : decideErrorsById[selectedKey] ?? '');
+
+	function isCurrentOwner(owner: string): boolean {
+		return session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
+	}
+
+	function omitKey<T>(source: Record<string, T>, key: string): Record<string, T> {
+		if (!Object.hasOwn(source, key)) return source;
+		const next = { ...source };
+		delete next[key];
+		return next;
+	}
+
+	function setDecisionError(id: number, message: string) {
+		decideErrorsById = { ...decideErrorsById, [String(id)]: message };
+	}
+
+	function clearDraftState(id: number) {
+		const key = String(id);
+		draftsById = omitKey(draftsById, key);
+		decideErrorsById = omitKey(decideErrorsById, key);
+	}
+
+	function showNotice(id: number, message: string) {
+		notices = [...notices.filter((notice) => notice.id !== id), { id, message }];
+	}
+
+	function decisionReceipt(action: ApprovalAction, subject: string): string {
+		return `${t(decisions[action].message)}: ${subject}`;
+	}
+
+	function staleReceipt(subject: string): string {
+		return `${t('approvals.decision.race')}: ${subject}`;
+	}
+
+	function selectionLostReceipt(subject: string): string {
+		const key = 'approvals.detail.selection_lost';
+		const translated = t(key);
+		const base = translated === key
+			? 'The list changed; this request is no longer available'
+			: translated;
+		return subject ? `${base}: ${subject}` : base;
+	}
 
 	function updateCount() {
 		approvalsCount.setForGeneration(session, countPendingApprovals(pendingItems, $user?.email ?? ''));
 	}
 
+	function clearLocalState(clearCount: boolean) {
+		loadVersion++;
+		pendingItems = [];
+		myRequests = [];
+		loading = false;
+		error = '';
+		tab = 'pending';
+		selectedId = null;
+		showDetail = false;
+		pendingById = {};
+		decideErrorsById = {};
+		draftsById = {};
+		notices = [];
+		if (clearCount) approvalsCount.setForGeneration(session, 0);
+	}
+
+	$effect(() => {
+		if (activeOwner === localOwner) return;
+		localOwner = activeOwner;
+		clearLocalState(true);
+	});
+
+	function pruneMissingState(nextPending: ApprovalRequest[], nextMy: ApprovalRequest[]) {
+		const present = new SvelteSet<number>();
+		for (const item of nextPending) present.add(item.id);
+		for (const item of nextMy) present.add(item.id);
+		const prune = <T>(source: Record<string, T>): Record<string, T> => {
+			let changed = false;
+			const next: Record<string, T> = {};
+			for (const [key, value] of Object.entries(source)) {
+				if (present.has(Number(key)) || Object.hasOwn(pendingById, key)) {
+					next[key] = value;
+				} else {
+					changed = true;
+				}
+			}
+			return changed ? next : source;
+		};
+		draftsById = prune(draftsById);
+		decideErrorsById = prune(decideErrorsById);
+	}
+
+	async function focusQueueAfterLoss(index: number) {
+		await tick();
+		if (!queueEl) return;
+		const options = Array.from(queueEl.querySelectorAll<HTMLElement>('[role="option"]'));
+		const target = options[Math.min(index, options.length - 1)] ??
+			queueEl.querySelector<HTMLElement>('[role="tab"]');
+		target?.focus();
+	}
+
 	async function load() {
-		if (session !== approvalsCount.generation) return;
+		if (!isCurrentOwner(localOwner)) return;
 		const version = ++loadVersion;
 		loading = true;
 		error = '';
 		try {
 			const data = await typedFetch<ApprovalsResponse>('/api/me/approvals');
-			if (version !== loadVersion || session !== approvalsCount.generation) return;
-			pendingItems = (data.pendingForMe ?? []).filter(isPersonalApproval);
-			myRequests = (data.myRequests ?? []).filter(isPersonalApproval);
+			if (version !== loadVersion || !isCurrentOwner(localOwner)) return;
+			const nextPending = (data.pendingForMe ?? []).filter(isPersonalApproval);
+			const nextMy = (data.myRequests ?? []).filter(isPersonalApproval);
+			const previousSelectedId = selectedId;
+			const previousSelected = selectedId === null ? null : selectedRequest;
+			const previousTabItems = tab === 'pending' ? pendingItems : myRequests;
+			const previousIndex = previousSelectedId === null
+				? 0
+				: Math.max(0, previousTabItems.findIndex((item) => item.id === previousSelectedId));
+			pendingItems = nextPending;
+			myRequests = nextMy;
+			pruneMissingState(nextPending, nextMy);
 			updateCount();
+			if (previousSelectedId !== null &&
+				!nextPending.some((item) => item.id === previousSelectedId) &&
+				!nextMy.some((item) => item.id === previousSelectedId) &&
+				!Object.hasOwn(pendingById, String(previousSelectedId))) {
+				selectedId = null;
+				showDetail = false;
+				showNotice(previousSelectedId, selectionLostReceipt(previousSelected?.subject ?? ''));
+				void focusQueueAfterLoss(previousIndex);
+			}
 		} catch (e) {
-			if (version === loadVersion) error = parseError(e).message;
+			if (version === loadVersion && isCurrentOwner(localOwner)) error = parseError(e).message;
 		} finally {
-			if (version === loadVersion) loading = false;
+			if (version === loadVersion && isCurrentOwner(localOwner)) loading = false;
 		}
 	}
 
 	onMount(() => {
+		unregisterTeardown = registerAuthSessionTeardown(() => {
+			if (pollTimer !== null) {
+				clearInterval(pollTimer);
+				pollTimer = null;
+			}
+			clearLocalState(false);
+		});
 		load();
 		pollTimer = setInterval(load, POLL_MS);
 	});
 
 	onDestroy(() => {
 		loadVersion++;
+		unregisterTeardown?.();
+		unregisterTeardown = null;
 		if (pollTimer !== null) clearInterval(pollTimer);
 	});
 
 	function selectRequest(id: number) {
 		selectedId = id;
-		decideError = '';
-		queueNotice = '';
-		comment = '';
 		showDetail = true;
 	}
 
@@ -86,10 +217,11 @@
 		selectedId = null;
 	}
 
-	function finishDecision(id: number, action: ApprovalAction, notice: string, stale = false) {
+	function finishDecision(id: number, action: ApprovalAction, subject: string, stale = false) {
 		// A poll started before the decision may still contain this pending row.
 		loadVersion++;
 		loading = false;
+		clearDraftState(id);
 		if (action === 'cancel') {
 			myRequests = stale ? myRequests.filter(r => r.id !== id)
 				: myRequests.map(r => r.id === id ? { ...r, status: 'cancelled' } : r);
@@ -97,28 +229,30 @@
 			pendingItems = pendingItems.filter(r => r.id !== id);
 			updateCount();
 		}
-		if (selectedId !== id) return;
-		queueNotice = notice;
-		handleBack();
+		showNotice(id, stale ? staleReceipt(subject) : decisionReceipt(action, subject));
+		if (selectedId === id) handleBack();
 	}
 
 	async function handleDecide(action: ApprovalAction, narrowing?: DriveAccessDecisionInput) {
-		if (!selectedRequest || deciding !== null) return;
-		const { id, consumerType } = selectedRequest;
+		if (!selectedRequest) return;
+		const { id, consumerType, subject } = selectedRequest;
+		const key = String(id);
+		if (Object.hasOwn(pendingById, key)) return;
+		const requestOwner = activeOwner;
+		const draftComment = draftsById[key] ?? '';
 		const releasingMail = action === 'approve' &&
 			(consumerType === 'mail.external_send' || consumerType === 'mail.group_moderation');
 		const cancel = action === 'cancel';
 		const path = cancel ? `/api/me/approvals/${id}/cancel` : `/api/me/approvals/${id}/decide`;
 		let reference = '';
-		deciding = action;
-		decideError = '';
-		queueNotice = '';
+		pendingById = { ...pendingById, [key]: action };
+		decideErrorsById = omitKey(decideErrorsById, key);
 		try {
 			const result = await typedFetch<{ status: string }>(path, {
 				method: 'POST',
 				...(cancel ? {} : {
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ decision: action, comment, ...(action === 'approve' ? narrowing : undefined) }),
+					body: JSON.stringify({ decision: action, comment: draftComment, ...(action === 'approve' ? narrowing : undefined) }),
 				}),
 				onError: async (response) => {
 					if (releasingMail && response.status === 503) {
@@ -128,32 +262,39 @@
 					return problemFromResponse(response);
 				},
 			});
+			if (!isCurrentOwner(requestOwner)) return;
 			if (result?.status === decisions[action].status) {
-				finishDecision(id, action, t(decisions[action].message));
-			} else if (selectedId === id) {
-				decideError = t('approvals.decision.unconfirmed');
+				finishDecision(id, action, subject);
+			} else {
+				setDecisionError(id, t('approvals.decision.unconfirmed'));
 			}
 		} catch (e) {
+			if (!isCurrentOwner(requestOwner)) return;
 			const code = e instanceof ProblemError ? e.code : '';
 			if (code === (cancel ? 'BZ125' : 'BZ108')) {
-				finishDecision(id, action, t('approvals.decision.race'), true);
-			} else if (selectedId === id) {
-				if (code === 'BZ107') decideError = t('approvals.decision.not_yours');
-				else if (releasingMail && code === 'BZ005') decideError = t('approvals.decision.blocked');
-				else if (reference) decideError = t('approvals.decision.delivery_unknown', { reference });
-				else decideError = t('approvals.decision.unconfirmed');
+				finishDecision(id, action, subject, true);
+			} else if (code === 'BZ107') {
+				setDecisionError(id, t('approvals.decision.not_yours'));
+			} else if (releasingMail && code === 'BZ005') {
+				setDecisionError(id, t('approvals.decision.blocked'));
+			} else if (reference) {
+				setDecisionError(id, t('approvals.decision.delivery_unknown', { reference }));
+			} else {
+				setDecisionError(id, t('approvals.decision.unconfirmed'));
 			}
 		} finally {
-			deciding = null;
+			if (isCurrentOwner(requestOwner) && pendingById[key] === action) {
+				pendingById = omitKey(pendingById, key);
+			}
 		}
 	}
 </script>
 
 <div class="aa-shell" class:aa-shell--detail={showDetail}>
-	<div class="aa-queue" class:aa-queue--hidden={showDetail}>
-		{#if queueNotice}
-			<p class="aa-notice" role="status">{queueNotice}</p>
-		{/if}
+	<div class="aa-queue" class:aa-queue--hidden={showDetail} bind:this={queueEl}>
+		{#each notices as notice (notice.id)}
+			<p class="aa-notice" role="status">{notice.message}</p>
+		{/each}
 		<ApprovalQueue
 			{pendingItems}
 			{myRequests}
@@ -163,7 +304,7 @@
 			{error}
 			currentUserEmail={$user?.email ?? ''}
 			onSelect={selectRequest}
-			onTabChange={(newTab) => { tab = newTab; queueNotice = ''; handleBack(); }}
+			onTabChange={(newTab) => { tab = newTab; handleBack(); }}
 			onRetry={load}
 		/>
 	</div>
@@ -171,11 +312,14 @@
 	<div class="aa-detail" class:aa-detail--visible={showDetail || selectedRequest !== null}>
 		<ApprovalDetail
 			request={selectedRequest}
-			{deciding}
-			{decideError}
-			{comment}
+			deciding={selectedDeciding}
+			decideError={selectedDecideError}
+			comment={selectedDraft}
 			{tab}
-			onCommentChange={(v) => { comment = v; }}
+			onCommentChange={(v) => {
+				if (selectedKey === null) return;
+				draftsById = v === '' ? omitKey(draftsById, selectedKey) : { ...draftsById, [selectedKey]: v };
+			}}
 			onApprove={(narrowing) => handleDecide('approve', narrowing)}
 			onDeny={() => handleDecide('deny')}
 			onCancel={() => handleDecide('cancel')}

@@ -466,6 +466,15 @@
 
 	let pendingDeleteList = $state<TaskList | null>(null);
 	let deletingList = $state(false);
+	type PendingTaskDelete = {
+		task: Task;
+		target: ActionTarget;
+		scopeKey: string;
+		sessionGeneration: number;
+		returnFocus: HTMLElement | null;
+	};
+	let pendingDeleteTask = $state.raw<PendingTaskDelete | null>(null);
+	let deletingTask = $state(false);
 
 	function confirmDeleteList(list: TaskList) {
 		// Dialog-gated (not act-then-undo): deleting a shared list removes
@@ -638,9 +647,72 @@
 		}
 	}
 
-	async function removeTask(task: Task) {
+	function taskDeleteScopeKey(task: Task): string {
+		return JSON.stringify(task) ?? '';
+	}
+
+	function taskDeleteScopeLabel(target: ActionTarget): string {
+		if (target.kind === 'list') {
+			const listId = target.listId;
+			const list = $taskLists.find((candidate) => candidate.id === listId);
+			return list?.name || t('tasks.lists.title');
+		}
+		return t('tasks.assigned.personalTask');
+	}
+
+	function taskDeleteScopeIsCurrent(pending: PendingTaskDelete): boolean {
+		if (!alive) return false;
+		const coordinator = getWebmailSyncCoordinator('member');
+		if (coordinator.disposed || coordinator.sessionGeneration !== pending.sessionGeneration) return false;
 		const target = currentActionTarget();
-		if (!target || taskActions.isTaskBusy(target, task.id)) return;
+		if (!target || !actionTargetEquals(pending.target, target)) return false;
+		const current = boardTasks.find((task) => task.id === pending.task.id);
+		return !!current && taskDeleteScopeKey(current) === pending.scopeKey;
+	}
+
+	function requestTaskDelete(task: Task, returnFocus: HTMLElement | null) {
+		const target = currentActionTarget();
+		if (!target || pendingDeleteTask || deletingTask || taskActions.isTaskBusy(target, task.id)) return;
+		const current = boardTasks.find((candidate) => candidate.id === task.id);
+		if (!current) return;
+		const scopeKey = taskDeleteScopeKey(task);
+		if (taskDeleteScopeKey(current) !== scopeKey) return;
+		const coordinator = getWebmailSyncCoordinator('member');
+		pendingDeleteTask = {
+			task,
+			target,
+			scopeKey,
+			sessionGeneration: coordinator.sessionGeneration,
+			returnFocus: returnFocus && returnFocus.isConnected ? returnFocus : null,
+		};
+	}
+
+	function cancelTaskDelete() {
+		const pending = pendingDeleteTask;
+		if (!pending || deletingTask) return;
+		const restoreFocus = taskDeleteScopeIsCurrent(pending)
+			? pending.returnFocus?.isConnected
+				? pending.returnFocus
+				: null
+			: null;
+		pendingDeleteTask = null;
+		if (restoreFocus) {
+			void tick().then(() => {
+				if (alive && restoreFocus.isConnected) restoreFocus.focus();
+			});
+		}
+	}
+
+	async function executeTaskDelete() {
+		const pending = pendingDeleteTask;
+		if (!pending || deletingTask) return;
+		if (!taskDeleteScopeIsCurrent(pending) || taskActions.isTaskBusy(pending.target, pending.task.id)) {
+			pendingDeleteTask = null;
+			return;
+		}
+		deletingTask = true;
+		const target = pending.target;
+		const task = pending.task;
 		// The restore action belongs to this session, even after leaving Tasks.
 		const coordinator = getWebmailSyncCoordinator('member');
 		const generation = coordinator.sessionGeneration;
@@ -669,8 +741,17 @@
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
 			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+		} finally {
+			if (pendingDeleteTask === pending) pendingDeleteTask = null;
+			deletingTask = false;
 		}
 	}
+
+	$effect(() => {
+		const pending = pendingDeleteTask;
+		if (!pending || deletingTask) return;
+		if (!taskDeleteScopeIsCurrent(pending)) pendingDeleteTask = null;
+	});
 
 	async function moveStatus(task: Task, newStatus: Task['status']) {
 		const target = currentActionTarget();
@@ -1149,7 +1230,7 @@
 												<Icon name="Pencil" size={16} />
 											</IconButton>
 											<IconButton label={taskLabel(t('tasks.board.delete'), task)} variant="ghost" size="md"
-												disabled={isTaskBusy(task.id)} onclick={() => removeTask(task)}>
+												disabled={isTaskBusy(task.id)} onclick={(e) => requestTaskDelete(task, e.currentTarget instanceof HTMLElement ? e.currentTarget : null)}>
 												<Icon name="Trash2" size={16} />
 											</IconButton>
 										</div>
@@ -1435,7 +1516,7 @@
 		{#snippet footer()}
 			<div class="detail-actions">
 				<Button variant="secondary" size="sm" onclick={() => editingTask && openEditModal(editingTask)}>Edit</Button>
-				<Button variant="danger" size="sm" disabled={editingTask ? isTaskBusy(editingTask.id) : false} onclick={() => { if (editingTask) { removeTask(editingTask); closeModal(); } }}>
+				<Button variant="danger" size="sm" disabled={editingTask ? isTaskBusy(editingTask.id) : false} onclick={() => { if (editingTask) { const task = editingTask; requestTaskDelete(task, null); closeModal(); } }}>
 					{editingTask && isTaskBusy(editingTask.id) ? 'Deleting...' : 'Delete'}
 				</Button>
 			</div>
@@ -1488,6 +1569,27 @@
 				{t('common.cancel')}
 			</Button>
 			<Button variant="danger" disabled={deletingList} onclick={executeDeleteList}>
+				{t('common.delete')}
+			</Button>
+		{/snippet}
+	</Dialog>
+	<!-- Task delete confirmation -->
+	<Dialog
+		open={pendingDeleteTask !== null}
+		title={pendingDeleteTask ? taskLabel(t('tasks.board.delete'), pendingDeleteTask.task) : ''}
+		onClose={cancelTaskDelete}
+	>
+		{#snippet children()}
+			{#if pendingDeleteTask}
+				<p>{t('tasks.deleteConfirmBody')}</p>
+				<p>{taskDeleteScopeLabel(pendingDeleteTask.target)}</p>
+			{/if}
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={deletingTask} onclick={cancelTaskDelete}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant="danger" disabled={deletingTask} onclick={executeTaskDelete}>
 				{t('common.delete')}
 			</Button>
 		{/snippet}

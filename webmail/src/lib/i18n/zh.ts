@@ -705,6 +705,8 @@ const zh: Record<string, string> = {
   // ── Tasks ──
   "tasks.board.view": "查看任务",
   "tasks.board.edit": "编辑任务",
+  "tasks.deleteConfirmBody": "确认删除此任务？恢复时会创建一个副本。",
+  "approvals.detail.selection_lost": "该申请已不在列表中，清单已更新。",
   "tasks.board.delete": "删除任务",
   "tasks.board.complete": "完成任务",
   "tasks.board.reopenTask": "重新打开任务",

@@ -744,6 +744,8 @@ const en: Record<string, string> = {
   // ── Tasks ──
   "tasks.board.view": "View task",
   "tasks.board.edit": "Edit task",
+  "tasks.deleteConfirmBody": "Delete this task? Restoring it creates a copy.",
+  "approvals.detail.selection_lost": "This request is no longer available. The list has been updated.",
   "tasks.board.delete": "Delete task",
   "tasks.board.complete": "Mark task done",
   "tasks.board.reopenTask": "Reopen task",

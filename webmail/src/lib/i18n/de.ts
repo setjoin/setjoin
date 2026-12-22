@@ -769,6 +769,8 @@ const de: Record<string, string> = {
   // ── Tasks ──
   "tasks.board.view": "Aufgabe ansehen",
   "tasks.board.edit": "Aufgabe bearbeiten",
+  "tasks.deleteConfirmBody": "Diese Aufgabe löschen? Beim Wiederherstellen wird eine Kopie erstellt.",
+  "approvals.detail.selection_lost": "Diese Anfrage ist nicht mehr verfügbar. Die Liste wurde aktualisiert.",
   "tasks.board.delete": "Aufgabe löschen",
   "tasks.board.complete": "Aufgabe abschließen",
   "tasks.board.reopenTask": "Aufgabe wieder öffnen",

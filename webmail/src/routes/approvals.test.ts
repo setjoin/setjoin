@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ApprovalsPage from './approvals/+page.svelte';
 import { t } from '$lib/i18n';
 import { approvalsCount } from '$lib/stores/approvals.svelte';
@@ -203,10 +203,17 @@ describe('Approvals App', () => {
 		await fireEvent.click(screen.getByText(next.subject));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'For billing' } });
 		finish(Response.json({ status: 'applied' }));
-		await waitFor(() => expect(screen.queryByText(PENDING_ROW.subject)).not.toBeInTheDocument());
+		await waitFor(() => expect(screen.queryByRole('option', { name: new RegExp(PENDING_ROW.subject) })).not.toBeInTheDocument());
+		const receipt = await screen.findByRole('status');
+		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
+		expect(receipt).toHaveTextContent('Request approved');
+		expect(approvalsCount.count).toBe(1);
+		const detail = screen.getByRole('button', { name: 'Approve: Review billing' }).closest('.ad-root');
+		expect(detail).not.toBeNull();
+		expect(within(detail as HTMLElement).queryByText(/Request approved/)).not.toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Approve: Review billing' })).toBeEnabled();
 		expect(screen.getByLabelText('Comment')).toHaveValue('For billing');
-		expect(screen.queryByText('Request approved')).not.toBeInTheDocument();
+		expect(onDecision).toHaveBeenCalledOnce();
 		expect(onDecision.mock.calls[0][0]).toMatch(/\/api\/me\/approvals\/1\/decide$/);
 		expect(JSON.parse(String(onDecision.mock.calls[0][1].body))).toEqual({ decision: 'approve', comment: '' });
 	});
@@ -268,7 +275,9 @@ describe('Approvals App', () => {
 		expect(onDecision).not.toHaveBeenCalled();
 		await fireEvent.input(expires, { target: { value: initial } });
 		await fireEvent.click(submit);
-		expect(await screen.findByText('Request approved')).toHaveAttribute('role', 'status');
+		const receipt = await screen.findByRole('status');
+		expect(receipt).toHaveTextContent('Request approved');
+		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
 		expect(onDecision).toHaveBeenCalledOnce();
 		expect(JSON.parse(String(onDecision.mock.calls[0][1].body))).toEqual({
 			decision: 'approve', capabilities: ['download'], propagation: 'self',
@@ -289,7 +298,9 @@ describe('Approvals App', () => {
 		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeDisabled();
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'No access' } });
 		await fireEvent.click(screen.getByRole('button', { name: /^Deny:/ }));
-		expect(await screen.findByText('Request denied')).toHaveAttribute('role', 'status');
+		const receipt = await screen.findByRole('status');
+		expect(receipt).toHaveTextContent('Request denied');
+		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
 		expect(onDecision).toHaveBeenCalledOnce();
 		expect(JSON.parse(String(onDecision.mock.calls[0][1].body))).toEqual({ decision: 'deny', comment: 'No access' });
 	});
@@ -314,7 +325,9 @@ describe('Approvals App', () => {
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(reads).toBe(2);
 		await fireEvent.click(screen.getByRole('button', { name: /^Approve:/ }));
-		expect(await screen.findByText('Request approved')).toBeInTheDocument();
+		const receipt = await screen.findByRole('status');
+		expect(receipt).toHaveTextContent('Request approved');
+		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
 		reply(Response.json(rows));
 		await vi.advanceTimersByTimeAsync(0);
 		expect(screen.queryByRole('option')).not.toBeInTheDocument();
@@ -335,11 +348,13 @@ describe('Approvals App', () => {
 		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeEnabled();
 		expect(screen.getByRole('button', { name: /^Deny:/ })).toBeEnabled();
 		await vi.advanceTimersByTimeAsync(2_000);
-		expect(screen.getByText('Expired')).toBeInTheDocument();
+		const pendingDetail = screen.getByRole('button', { name: /^Approve:/ }).closest('.ad-root');
+		expect(pendingDetail).not.toBeNull();
+		expect(within(pendingDetail as HTMLElement).getByText('Expired')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeDisabled();
 		expect(screen.getByRole('button', { name: /^Deny:/ })).toBeDisabled();
 		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
-		await fireEvent.click(screen.getByText(SELF_ROW.subject));
+		await fireEvent.click(within(screen.getByRole('listbox')).getByText(SELF_ROW.subject));
 		expect(screen.getByRole('button', { name: 'Cancel request' })).toBeDisabled();
 		expect(onDecision).not.toHaveBeenCalled();
 	});
@@ -351,8 +366,10 @@ describe('Approvals App', () => {
 		await fireEvent.click(screen.getByText('Bob Smith'));
 		await waitFor(() => expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument());
 		await fireEvent.click(screen.getByRole('button', { name: /Approve/ }));
-		await waitFor(() => expect(screen.queryByText('Bob Smith')).toBeNull());
-		expect(await screen.findByText(t('approvals.decision.race'))).toHaveAttribute('role', 'status');
+		await waitFor(() => expect(screen.queryByRole('option', { name: /Bob Smith/ })).not.toBeInTheDocument());
+		const receipt = await screen.findByRole('status');
+		expect(receipt).toHaveTextContent(t('approvals.decision.race'));
+		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
 		expect(approvalsCount.count).toBe(0);
 	});
 
@@ -367,9 +384,11 @@ describe('Approvals App', () => {
 		await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
 		expect(cancel.mock.calls[0][0]).toMatch(/\/api\/me\/approvals\/2\/cancel$/);
 		expect(cancel.mock.calls[0][1].body).toBeUndefined();
-		expect(await screen.findByText(t('approvals.decision.race'))).toHaveAttribute('role', 'status');
+		const receipt = await screen.findByRole('status');
+		expect(receipt).toHaveTextContent(t('approvals.decision.race'));
+		expect(receipt).toHaveTextContent(SELF_ROW.subject);
 		expect(screen.queryByRole('button', { name: 'Cancel request' })).not.toBeInTheDocument();
-		expect(screen.queryByText(SELF_ROW.subject)).not.toBeInTheDocument();
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
 		expect(approvalsCount.count).toBe(1);
 	});
 
@@ -408,7 +427,9 @@ describe('Approvals App', () => {
 
 		await waitFor(() => expect(calledUrl).toContain('/cancel'));
 		expect(calledUrl).not.toContain('/decide');
-		expect(await screen.findByText('Request cancelled')).toHaveAttribute('role', 'status');
+		const receipt = await screen.findByRole('status');
+		expect(receipt).toHaveTextContent('Request cancelled');
+		expect(receipt).toHaveTextContent(myPendingRow.subject);
 		expect(screen.getByRole('option')).toHaveTextContent('Cancelled');
 	});
 

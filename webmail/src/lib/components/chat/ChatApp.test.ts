@@ -297,6 +297,7 @@ describe('ChatApp', () => {
 	});
 
 	it('browse-channels dialog lists public channels and joins one', async () => {
+		user.set({ email: 'viewer@example.test', userId: 8, isAdmin: false, hasMailbox: true, accountType: 'member' });
 		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
 		browseChannels.mockResolvedValue([{ channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false }]);
 		joinChannel.mockResolvedValue(undefined);
@@ -309,6 +310,7 @@ describe('ChatApp', () => {
 	});
 
 	it('clears stale browse rows and offers local retry after reopening with a failed load', async () => {
+		user.set({ email: 'viewer@example.test', userId: 8, isAdmin: false, hasMailbox: true, accountType: 'member' });
 		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
 		browseChannels
 			.mockResolvedValueOnce([{ channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false }])

@@ -501,27 +501,79 @@
 	let showBrowse = $state(false);
 	let browseList = $state<BrowseChannel[]>([]);
 	let browseLoading = $state(false);
+	let browseError = $state('');
+	let browseRequestId = 0;
+	let browseDialogAccountKey: string | null = null;
 
-	async function openBrowse() {
-		if (guestSession) return;
-		showBrowse = true;
+	function browseAccountKey(): string | null {
+		if (guestSession) return null;
+		if ($user?.userId != null) return `id:${$user.userId}`;
+		if ($user?.email) return `email:${$user.email}`;
+		return null;
+	}
+
+	function closeBrowse(): void {
+		browseRequestId += 1;
+		showBrowse = false;
+		browseList = [];
+		browseLoading = false;
+		browseError = '';
+		browseDialogAccountKey = null;
+	}
+
+	function isCurrentBrowseRequest(requestId: number, accountKey: string): boolean {
+		return showBrowse && browseRequestId === requestId && browseAccountKey() === accountKey;
+	}
+
+	async function loadBrowse(): Promise<void> {
+		const accountKey = browseAccountKey();
+		if (accountKey === null) return;
+		browseDialogAccountKey = accountKey;
+		const requestId = ++browseRequestId;
+		browseList = [];
+		browseError = '';
 		browseLoading = true;
 		try {
-			browseList = await chatApi.browseChannels();
+			const channels = await chatApi.browseChannels();
+			if (!isCurrentBrowseRequest(requestId, accountKey)) return;
+			browseList = channels;
 		} catch (e) {
-			bannerError = errorMessage(e);
+			if (!isCurrentBrowseRequest(requestId, accountKey)) return;
+			browseList = [];
+			browseError = errorMessage(e);
 		} finally {
-			browseLoading = false;
+			if (isCurrentBrowseRequest(requestId, accountKey)) browseLoading = false;
 		}
 	}
 
+	function openBrowse(): void {
+		if (guestSession) return;
+		showBrowse = true;
+		void loadBrowse();
+	}
+
+	function retryBrowse(): void {
+		if (browseLoading) return;
+		void loadBrowse();
+	}
+
+	$effect(() => {
+		if (!showBrowse) return;
+		if (browseAccountKey() !== browseDialogAccountKey) closeBrowse();
+	});
+
 	async function joinBrowsed(channel: BrowseChannel) {
+		const accountKey = browseAccountKey();
+		if (accountKey === null) return;
+		const requestId = browseRequestId;
 		try {
 			await chatApi.joinChannel(channel.channelId);
-			browseList = browseList.map((c) => (c.channelId === channel.channelId ? { ...c, joined: true } : c));
-			await loadConversations();
+			if (isCurrentBrowseRequest(requestId, accountKey)) {
+				browseList = browseList.map((c) => (c.channelId === channel.channelId ? { ...c, joined: true } : c));
+			}
+			if (browseAccountKey() === accountKey) await loadConversations();
 		} catch (e) {
-			bannerError = errorMessage(e);
+			if (browseAccountKey() === accountKey) bannerError = errorMessage(e);
 		}
 	}
 
@@ -856,9 +908,15 @@
 	{/snippet}
 </Dialog>
 
-<Dialog open={showBrowse && !guestSession} title={t('chat.browse.title')} onClose={() => (showBrowse = false)} wide>
+<Dialog open={showBrowse && !guestSession} title={t('chat.browse.title')} onClose={closeBrowse} wide>
 	{#if browseLoading}
 		<div class="chat-app__loading"><Spinner /></div>
+	{:else if browseError}
+		<div class="chat-app__browse-error" role="alert">
+			<Icon name="AlertTriangle" size={14} />
+			<span>{browseError}</span>
+			<Button variant="secondary" size="sm" onclick={retryBrowse}>{t('common.retry')}</Button>
+		</div>
 	{:else if browseList.length === 0}
 		<p class="chat-app__browse-empty">{t('chat.browse.empty')}</p>
 	{:else}
@@ -880,7 +938,7 @@
 		</ul>
 	{/if}
 	{#snippet footer()}
-		<Button variant="secondary" onclick={() => (showBrowse = false)}>{t('common.close')}</Button>
+		<Button variant="secondary" onclick={closeBrowse}>{t('common.close')}</Button>
 	{/snippet}
 </Dialog>
 
@@ -1028,6 +1086,18 @@
 	.chat-app__browse-empty {
 		padding: var(--space-3);
 		color: var(--text-caption);
+	}
+	.chat-app__browse-error {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		padding: var(--space-3);
+		background: var(--danger-bg);
+		color: var(--danger-fg);
+		font-size: var(--text-sm);
+	}
+	.chat-app__browse-error span {
+		flex: 1;
 	}
 	.chat-app__browse-list {
 		list-style: none;
