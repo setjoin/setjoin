@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
+import { contacts, deleteContact, reset } from '$lib/stores/contacts';
 import * as jmap from './client';
 
 type Contract = [name: keyof typeof jmap, args: unknown[], method: string];
@@ -110,6 +112,51 @@ describe('JMAP helper method contracts', () => {
 		expect(request, `${String(name)} did not emit ${expectedMethod}`).toBeTruthy();
 		const body = JSON.parse(String((request![1] as RequestInit).body));
 		expect(body.using).toEqual(expect.arrayContaining(jmap.usingFor([expectedMethod])));
+	});
+
+	it('removes only the requested contact after an exact numeric or string deletion receipt', async () => {
+		await jmap.loadSession();
+		const existing = [{ id: '41', displayName: 'Selected' }, { id: '42', displayName: 'Untouched' }];
+		try {
+			for (const id of [41, '41']) {
+				contacts.set(existing);
+				fetchMock.mockClear();
+				fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [[
+					'ContactCard/set', { accountId: 'a1', destroyed: [id], notDestroyed: {} }, '0'
+				]] }));
+				await deleteContact('41');
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+				const request = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+				expect(request.methodCalls).toEqual([['ContactCard/set', { accountId: 'a1', destroy: ['41'] }, '0']]);
+				expect(get(contacts)).toEqual([existing[1]]);
+			}
+		} finally {
+			reset();
+		}
+	});
+
+	it.each([
+		{ kind: 'missing receipt', reply: ['ContactCard/set', {}, '0'] },
+		{ kind: 'different item', reply: ['ContactCard/set', { destroyed: [42] }, '0'] },
+		{ kind: 'explicit refusal', reply: ['ContactCard/set', {
+			destroyed: [41], notDestroyed: { '41': { type: 'notFound', description: 'contact not found' } }
+		}, '0'] },
+		{ kind: 'wrong method', reply: ['ContactGroup/set', { destroyed: [41] }, '0'] },
+		{ kind: 'unrelated call', reply: ['ContactCard/set', { destroyed: [41] }, 'other'] },
+		{ kind: 'other account', reply: ['ContactCard/set', { accountId: 'a2', destroyed: [41] }, '0'] }
+	])('keeps the contact visible on a $kind deletion response', async ({ reply }) => {
+		await jmap.loadSession();
+		const existing = [{ id: '41', displayName: 'Selected' }, { id: '42', displayName: 'Untouched' }];
+		contacts.set(existing);
+		try {
+			fetchMock.mockClear();
+			fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [reply] }));
+			await expect(deleteContact('41')).rejects.toThrow();
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(get(contacts)).toEqual(existing);
+		} finally {
+			reset();
+		}
 	});
 
 	it('accepts only the exact keeper receipt for a distinct pair of contacts', async () => {

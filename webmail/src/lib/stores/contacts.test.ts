@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
+import { endMailLogin, rotateMailCredentials } from '$lib/offline/personalSession';
 
 vi.mock('$lib/jmap/client', () => ({
 	addressBookGet: vi.fn().mockResolvedValue([]),
@@ -23,6 +24,8 @@ import {
 	addressBooks,
 	contacts,
 	galResults,
+	isGAL,
+	searchText,
 	duplicates,
 	duplicateContacts,
 	selectedAddressBookId,
@@ -126,6 +129,46 @@ describe('contacts store — find & merge duplicates', () => {
 		query.resolve({ ids: ['1'] });
 		await loading;
 		expect(client.contactGet).not.toHaveBeenCalled();
+	});
+
+	it('clears shared contact data on a login change without ever mounting the contacts route', async () => {
+		addressBooks.set([{ id: '41', name: 'Private book' }]);
+		selectedAddressBookId.set('41');
+		contacts.set([{ id: '7', displayName: 'First owner' }]);
+		galResults.set([{ id: '11', displayName: 'First directory' }]);
+		isGAL.set(true);
+		searchText.set('First');
+		await findDuplicates();
+		rotateMailCredentials();
+		expect(get(contacts)[0].displayName).toBe('First owner');
+		expect(get(duplicates)).toHaveLength(1);
+
+		endMailLogin();
+		expect(get(contacts)).toEqual([]);
+		expect(get(addressBooks)).toEqual([]);
+		expect(get(selectedAddressBookId)).toBeNull();
+		expect(get(galResults)).toEqual([]);
+		expect(get(isGAL)).toBe(false);
+		expect(get(searchText)).toBe('');
+		expect(get(duplicates)).toEqual([]);
+		expect(get(duplicateContacts)).toEqual({});
+	});
+
+	it('does not follow up a retired contact query or republish a retired deletion for the next owner', async () => {
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		const receipt = Promise.withResolvers<Awaited<ReturnType<typeof client.contactSet>>>();
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		vi.mocked(client.contactSet).mockReturnValueOnce(receipt.promise);
+		const listing = loadContacts('41');
+		const deleting = deleteContact('7');
+		endMailLogin();
+		contacts.set([{ id: '7', displayName: 'Second owner' }]);
+		query.resolve({ ids: ['7'] });
+		await listing;
+		receipt.resolve({ destroyed: ['7'] });
+		await deleting;
+		expect(client.contactGet).not.toHaveBeenCalled();
+		expect(get(contacts)).toEqual([{ id: '7', displayName: 'Second owner' }]);
 	});
 
 	it('does not let an older duplicate search replace the new selection', async () => {

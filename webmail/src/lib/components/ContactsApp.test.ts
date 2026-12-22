@@ -13,7 +13,7 @@ function mockStore<T>(initial: T) {
 	let val = initial;
 	const subs = new Set<(v: T) => void>();
 	return {
-		subscribe: vi.fn((cb: (v: T) => void) => { cb(val); return () => subs.delete(cb); }),
+		subscribe: vi.fn((cb: (v: T) => void) => { subs.add(cb); cb(val); return () => subs.delete(cb); }),
 		set: vi.fn((v: T) => { val = v; for (const cb of subs) cb(v); }),
 		update: vi.fn((change: (v: T) => T) => {
 			val = change(val);
@@ -321,10 +321,14 @@ describe('ContactsApp', () => {
 		it('does not expose personal edits, deletion or forwarding for an expanded group recipient', async () => {
 			vi.mocked(expandGroup).mockResolvedValueOnce([{ name: 'Recipient', email: 'member@example.test' }]);
 			render(ContactsApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Global address list' }));
+			expect(screen.getByRole('button', { name: 'Global address list' })).toHaveAttribute('aria-pressed', 'true');
 			await fireEvent.click(await screen.findByText('Marketing'));
 			await fireEvent.click(await screen.findByText('Recipient'));
 			const detail = within(screen.getByRole('dialog'));
 			expect(detail.queryByRole('button', { name: /Edit|Delete|Forward as vCard/ })).toBeNull();
+			expect(detail.queryByRole('button', { name: 'Add to Contacts' })).toBeNull();
+			expect(createContact).not.toHaveBeenCalled();
 			expect(updateContact).not.toHaveBeenCalled();
 			expect(deleteContact).not.toHaveBeenCalled();
 		});
@@ -490,6 +494,68 @@ describe('ContactsApp', () => {
 			expect(screen.queryByText('Contacts merged')).toBeNull();
 		});
 
+		it.each(['Directory', 'Global address list', 'Marketing'])('rechecks the original duplicate results after switching to %s', async (destination) => {
+			const review = await reviewPair();
+			vi.mocked(merge).mockRejectedValueOnce(new Error('Pair not confirmed'));
+			await fireEvent.click(within(review).getByRole('button', { name: 'Merge contacts' }));
+			await within(review).findByRole('alert');
+			await fireEvent.click(within(review).getByRole('button', { name: 'Cancel' }));
+			await fireEvent.click(destination === 'Marketing' ? screen.getByText(destination) :
+				screen.getByRole('button', { name: destination }));
+			const alert = screen.getByRole('alert');
+			expect(alert).toHaveTextContent(/result is not confirmed/i);
+			const scan = Promise.withResolvers<void>();
+			vi.mocked(findDuplicates).mockReturnValueOnce(scan.promise);
+			try {
+				await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+				await waitFor(() => expect(findDuplicates).toHaveBeenCalledTimes(2));
+				expect(alert).toBeInTheDocument();
+				expect(within(alert).getByRole('button', { name: 'Retry' })).toBeDisabled();
+				scan.reject(new Error('Temporary duplicate read failure'));
+				await waitFor(() => expect(within(alert).getByRole('button', { name: 'Retry' })).toBeEnabled());
+				expect(alert).toHaveTextContent(/could not refresh|could not verify/i);
+				await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+				await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+				expect(findDuplicates).toHaveBeenCalledTimes(3);
+				expect(merge).toHaveBeenCalledTimes(1);
+				expect(screen.queryByRole('button', { name: 'Merge' })).toBeNull();
+				const selected = destination === 'Marketing' ? screen.getByRole('button', { name: /^Marketing/ })
+					: screen.getByRole('button', { name: destination });
+				expect(selected).toHaveAttribute('aria-pressed', 'true');
+			} finally {
+				scan.resolve();
+				vi.mocked(findDuplicates).mockReset().mockResolvedValue(undefined);
+			}
+		});
+
+		it.each(['detail', 'edit'])('keeps unconfirmed deletion visible inside the %s dialog after canceling review', async (mode) => {
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByText('Ida'));
+			if (mode === 'edit') {
+				await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+				await fireEvent.input(screen.getByLabelText('Display Name'), { target: { value: 'Ida draft' } });
+			}
+			const original = screen.getByRole('dialog');
+			await fireEvent.click(within(original).getByRole('button', { name: 'Delete' }));
+			const review = screen.getByRole('dialog', { name: 'Delete contact' });
+			vi.mocked(deleteContact).mockRejectedValueOnce(new Error('Deletion was not confirmed'));
+			await fireEvent.click(within(review).getByRole('button', { name: 'Delete contact' }));
+			await within(review).findByRole('alert');
+			await fireEvent.click(within(review).getByRole('button', { name: 'Cancel' }));
+			expect(screen.getByRole('dialog')).toBe(original);
+			expect(within(original).getByRole('button', { name: 'Delete' })).toBeDisabled();
+			expect(screen.queryByText(/Could not refresh the list/i)).toBeNull();
+			const notice = within(original).getByRole('alert');
+			expect(notice).toHaveTextContent(/result is not confirmed/i);
+			vi.mocked(loadContacts).mockClear();
+			await fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }));
+			await waitFor(() => expect(within(original).queryByRole('alert')).toBeNull());
+			expect(loadContacts).toHaveBeenCalledTimes(1);
+			expect(deleteContact).toHaveBeenCalledTimes(1);
+			expect(within(original).getByRole('button', { name: 'Delete' })).toBeEnabled();
+			if (mode === 'edit') expect(screen.getByLabelText('Display Name')).toHaveValue('Ida draft');
+		});
+
 		it('reconciles a confirmed merge with a failed read without repeating the write', async () => {
 			const review = await reviewPair();
 			vi.mocked(merge).mockResolvedValueOnce({ refreshFailed: true } as never);
@@ -597,6 +663,7 @@ describe('ContactsApp', () => {
 			expect(kinds).toContain('Primary');
 			expect(kinds).toContain('Alias');
 			expect(kinds).toContain('UPN');
+			expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Add to Contacts' })).toBeEnabled();
 		});
 	});
 
