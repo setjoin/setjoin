@@ -624,6 +624,119 @@ describe('personal offline mutations', () => {
 		}
 	});
 
+	// #756, Webmail DOX: a historical null override identifies no owner.
+	// Neither reconnect nor a newly approved primary can give it one.
+	it('preserves all four unowned primary commands and their diagnostics across repeated A → B → A reconnects', async () => {
+		const { getStore } = await import('$lib/offline/store');
+		const store = getStore()!;
+		const commands = [
+			{ type: 'emailSetUpdate', payload: { id: 'tmp_old', patch: { subject: '旧稿' }, acct: null } },
+			{ type: 'emailSetDestroy', payload: { id: 'old-message', acct: null } },
+			{ type: 'emailSetCreate', payload: { key: 'draft', msg: { subject: 'old draft' }, acct: null } },
+			{ type: 'emailSubmissionSet', payload: {
+				key: 'send', sub: { emailId: 'old-draft' }, idempotencyKey: 'old-send', acct: null
+			} }
+		];
+		for (const [index, command] of commands.entries()) {
+			db.seed({
+				id: index + 1, type: command.type, payload: JSON.stringify(command.payload),
+				status: 'pending', attempts: index % 3
+			});
+		}
+		await store.setMeta('idmap:tmp_old', 'mapped-old');
+		await store.recordSyncIssue({
+			kind: 'stale', actionType: commands[0].type, payload: commands[0].payload, error: 'stateMismatch'
+		});
+		const original = db._actionQueue;
+		const diagnostics = db._issues;
+		expect(original).toHaveLength(4);
+		expect(diagnostics).toHaveLength(1);
+		db.exec.mockClear();
+		const lookup = vi.spyOn(store, 'getMeta');
+		const reconnect = vi.mocked(network.onNetworkChange).mock.calls[0][0];
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		for (const current of [owner, { ...owner, userId: 42, mailboxId: '83' }, { ...owner }]) {
+			admission.set(null);
+			(lifecycle.mailLoginGeneration as Writable<number>).update(n => n + 1);
+			vi.mocked(online.loadSession).mockResolvedValue({ primary: current.mailboxId } as never);
+			admission.set(current);
+			for (let pass = 0; pass < 2; pass++) {
+				reconnect(true);
+				await offline.replayPendingActions();
+				expect(db._actionQueue).toEqual(original);
+				expect(db._issues).toEqual(diagnostics);
+				expect(await store.personalQueue!.issues(current)).toEqual({ rows: [], incomplete: false });
+				expect(await store.pendingMessageIds(current)).toEqual(new Set(['tmp_old', 'mapped-old', 'old-message']));
+			}
+		}
+		expect(online.loadSession).toHaveBeenCalledTimes(6);
+		expect(lookup).not.toHaveBeenCalled();
+		expect(online.emailSet).not.toHaveBeenCalled();
+		expect(online.emailSubmissionSet).not.toHaveBeenCalled();
+		expect(lifecycle.notifyIssueChange).not.toHaveBeenCalled();
+		expect(db.exec).not.toHaveBeenCalled();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
+	it('drains only verified personal and delegated neighbors beside unowned, foreign and damaged primary rows', async () => {
+		const old = { id: 'old', patch: { subject: 'retain' }, acct: null };
+		for (const [index, data] of [
+			old, { ...old, _sjOwner: { v: 1, origin: owner.origin, userId: 31, mailboxId: '71' } },
+			{ ...old, _sjOwner: null }
+		].entries()) {
+			db.seed({ id: index + 1, type: 'emailSetUpdate', payload: JSON.stringify(data), status: 'pending', attempts: 0 });
+		}
+		const retained = db._actionQueue;
+		await offline.emailSet(null, { mine: { subject: 'personal' } }, null);
+		await offline.emailSet(null, { shared: { subject: 'delegate' } }, null, '22');
+		vi.mocked(online.emailSet)
+			.mockResolvedValueOnce({ accountId: '71', updated: { mine: null } })
+			.mockResolvedValueOnce({ accountId: '22', updated: { shared: null } });
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		await offline.replayPendingActions();
+		await offline.replayPendingActions();
+		expect(vi.mocked(online.emailSet).mock.calls).toEqual([
+			[null, { mine: { subject: 'personal' } }, null, '71', expect.any(Function)],
+			[null, { shared: { subject: 'delegate' } }, null, '22', expect.any(Function)]
+		]);
+		expect(online.emailSubmissionSet).not.toHaveBeenCalled();
+		expect(db._actionQueue).toEqual(retained);
+		expect(db._issues).toEqual([]);
+	});
+
+	it.each([
+		{ acct: null }, { acct: undefined }, { acct: '' }, { acct: '  \t' }, { acct: 71 }
+	])('skips an invalid account supplied by an adapter before ID resolution and drains the next row, case %#', async ({ acct }) => {
+		const { getStore } = await import('$lib/offline/store');
+		const store = getStore()!;
+		const queue = store.personalQueue!;
+		await offline.emailSet({ valid: { subject: 'delegate' } }, null, null, '22');
+		const batch = await queue.pending(owner);
+		expect(batch.rows).toHaveLength(1);
+		const invalid = {
+			id: 90, type: 'emailSetUpdate', personal: false, payload: { id: 'tmp_unowned', patch: {}, acct }
+		};
+		vi.spyOn(queue, 'pending').mockResolvedValueOnce({ ...batch, rows: [invalid, ...batch.rows] });
+		const lookup = vi.spyOn(store, 'getMeta');
+		const clear = vi.spyOn(store, 'clearDirty');
+		const ack = vi.spyOn(store, 'ackOp');
+		const fail = vi.spyOn(store, 'failOp');
+		vi.mocked(online.emailSet).mockResolvedValue({ accountId: '22', created: { valid: { id: 'sent' } } });
+		vi.mocked(network.isOnline).mockReturnValue(true);
+		await offline.replayPendingActions();
+		expect(lookup).not.toHaveBeenCalled();
+		expect(clear).not.toHaveBeenCalled();
+		expect(fail).not.toHaveBeenCalled();
+		expect(ack).toHaveBeenCalledTimes(1);
+		expect(ack).toHaveBeenCalledWith(batch.rows[0].id, batch.rows[0]);
+		expect(vi.mocked(online.emailSet).mock.calls).toEqual([
+			[{ valid: { subject: 'delegate' } }, null, null, '22', expect.any(Function)]
+		]);
+		expect(online.emailSubmissionSet).not.toHaveBeenCalled();
+		expect(db._issues).toEqual([]);
+		expect(db._actionQueue).toEqual([]);
+	});
+
 	it('will not settle corrupted or mismatched claims through the legacy reader', async () => {
 		await offline.emailSet(null, { a: { subject: 'A' } }, null);
 		const raw = JSON.parse(db._actionQueue[0].payload);
