@@ -508,11 +508,12 @@ export class InboxStore {
 
 	// ── Saved-search folders ──
 	/** Load the account's saved searches. Optional chrome — a failure clears the list. */
-	async loadSavedSearches(): Promise<void> {
+	async loadSavedSearches(current: () => boolean = () => true): Promise<void> {
 		try {
-			this.savedSearches = await savedSearchList();
+			const saved = await savedSearchList();
+			if (current()) this.savedSearches = saved;
 		} catch {
-			this.savedSearches = [];
+			if (current()) this.savedSearches = [];
 		}
 	}
 
@@ -528,9 +529,10 @@ export class InboxStore {
 	}
 
 	/** Save the current raw search under `name`, then reload the saved-search list. */
-	async saveSearch(name: string): Promise<void> {
-		await savedSearchSet(name, this.rawSearch);
-		await this.loadSavedSearches();
+	async saveSearch(name: string, query = this.rawSearch, current: () => boolean = () => true): Promise<void> {
+		if (this.accountOverride || !current()) return;
+		await savedSearchSet(name, query);
+		if (current()) await this.loadSavedSearches(current);
 	}
 
 	/** Delete a saved search, then reload the list. */

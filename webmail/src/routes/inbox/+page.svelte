@@ -33,7 +33,7 @@
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
-	import { Input, IconButton, Button, Tabs, Badge, Select, Toast, showToast, EmptyState } from '$lib/components/ui';
+	import { Input, IconButton, Button, Dialog, Tabs, Badge, Select, Toast, showToast, EmptyState } from '$lib/components/ui';
 	import { t, locale } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 	import SearchIntentRail from '$lib/components/mail/SearchIntentRail.svelte';
@@ -199,6 +199,7 @@
 	 *  in shared context. */
 	async function switchContext(mbx: string | null) {
 		workspaceEpoch++;
+		resetSearchDraft();
 		store.applyingQuickStep = null;
 		store.mutating = new SvelteSet<string>();
 		store.accountOverride = mbx;
@@ -1011,16 +1012,40 @@
 		handleSearch();
 	}
 
-	// Inline "Save search" affordance in the topbar (mirrors MailSidebar's new-tag input).
-	let showSaveSearch = $state(false);
+	// A named search belongs to the query and personal mailbox that opened it.
+	let saveSearchDraft = $state.raw<{ query: string; current: () => boolean } | null>(null);
 	let saveSearchName = $state('');
+	let saveSearchPending = $state(false);
+	let saveSearchError = $state('');
 
-	function saveCurrentSearch() {
-		const name = saveSearchName.trim();
-		if (!name) return;
-		store.saveSearch(name).catch((e) => { store.error = parseError(e).message; });
+	function resetSearchDraft() {
+		saveSearchDraft = null;
 		saveSearchName = '';
-		showSaveSearch = false;
+		saveSearchError = '';
+		saveSearchPending = false;
+	}
+
+	function nameSearch() {
+		if (inSharedContext || !store.rawSearch.trim()) return;
+		const current = workspace();
+		if (current()) saveSearchDraft = { query: store.rawSearch, current };
+	}
+
+	async function saveCurrentSearch() {
+		const draft = saveSearchDraft;
+		const name = saveSearchName.trim();
+		if (!draft || !name || saveSearchPending || !draft.current()) return;
+		const active = () => saveSearchDraft === draft && draft.current();
+		saveSearchPending = true;
+		saveSearchError = '';
+		try {
+			await store.saveSearch(name, draft.query, active);
+			if (active()) resetSearchDraft();
+		} catch (e) {
+			if (active()) saveSearchError = parseError(e).message || t('inbox.search_not_saved');
+		} finally {
+			if (active()) saveSearchPending = false;
+		}
 	}
 
 	function deleteSaved(id: string) {
@@ -1150,6 +1175,33 @@
 	</div>
 {/if}
 
+{#if saveSearchDraft && !store.accessRevoked && !inSharedContext}
+	<Dialog open title={t('inbox.save_search')} onClose={saveSearchPending ? undefined : resetSearchDraft}>
+		<p class="sj-inbox__saved-query">{saveSearchDraft.query}</p>
+		<Input
+			label={t('inbox.saved_search_name')}
+			bind:value={saveSearchName}
+			disabled={saveSearchPending}
+			oninput={() => (saveSearchError = '')}
+			onkeydown={(event: KeyboardEvent) => {
+				if (event.key === 'Enter' && !event.isComposing) {
+					event.preventDefault();
+					void saveCurrentSearch();
+				}
+			}}
+		/>
+		{#if saveSearchError}
+			<p role="alert" class="sj-inbox__save-failed">{saveSearchError}</p>
+		{/if}
+		{#snippet footer()}
+			<Button variant="secondary" onclick={resetSearchDraft} disabled={saveSearchPending}>{t('common.cancel')}</Button>
+			<Button variant="primary" onclick={saveCurrentSearch} disabled={!saveSearchName.trim() || saveSearchPending}>
+				{saveSearchPending ? t('inbox.saving_search') : saveSearchError ? t('common.retry') : t('common.save')}
+			</Button>
+		{/snippet}
+	</Dialog>
+{/if}
+
 <div class="sj-inbox">
 	<!-- Topbar (52px) -->
 	<div class="sj-inbox__topbar">
@@ -1184,24 +1236,10 @@
 			</button>
 		{/if}
 		<div class="sj-inbox__topbar-actions">
-			{#if store.rawSearch.trim()}
-				{#if showSaveSearch}
-					<Input
-						class="sj-inbox__save-input"
-						size="md"
-						aria-label="Name this saved search"
-						placeholder="Name this search"
-						bind:value={saveSearchName}
-						onkeydown={(e: KeyboardEvent) => {
-							if (e.key === 'Enter') saveCurrentSearch();
-							else if (e.key === 'Escape') { showSaveSearch = false; saveSearchName = ''; }
-						}}
-					/>
-				{:else}
-					<IconButton label="Save search" size="md" onclick={() => (showSaveSearch = true)}>
-						<Icon name="FileSearch" size={16} strokeWidth={1.75} />
-					</IconButton>
-				{/if}
+			{#if store.rawSearch.trim() && !inSharedContext}
+				<IconButton label={t('inbox.save_search')} size="md" onclick={nameSearch}>
+					<Icon name="FileSearch" size={16} strokeWidth={1.75} />
+				</IconButton>
 			{/if}
 			<Select
 				class="sj-inbox__sort"
@@ -1514,8 +1552,14 @@
 		max-width: 168px;
 	}
 
-	:global(.sj-inbox__save-input) {
-		width: 180px;
+	.sj-inbox__saved-query, .sj-inbox__save-failed {
+		margin: 0 0 var(--space-3);
+		overflow-wrap: anywhere;
+	}
+	.sj-inbox__saved-query { font-family: var(--font-mono); }
+	.sj-inbox__save-failed {
+		margin: var(--space-3) 0 0;
+		color: var(--danger-fg);
 	}
 
 	/* ── Quick-filter chips (#15) ── */

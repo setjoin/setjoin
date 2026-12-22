@@ -362,6 +362,10 @@ const en: Record<string, string> = {
   "inbox.trackers_blocked":
     "{count, plural, one{# tracker blocked} other{# trackers blocked}}",
   "inbox.load_all_images": "Load all images anyway",
+  "inbox.save_search": "Save search",
+  "inbox.saved_search_name": "Name this saved search",
+  "inbox.search_not_saved": "Could not save the search.",
+  "inbox.saving_search": "Saving search…",
   "inbox.sort_by": "Sort by",
   "inbox.sort_date_received": "Date received",
   "inbox.sort_date_sent": "Date sent",

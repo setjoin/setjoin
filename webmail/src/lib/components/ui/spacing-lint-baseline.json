@@ -2655,7 +2655,6 @@
 		"padding: 6px 12px",
 		"padding: 8px 12px",
 		"padding: 8px 16px",
-		"width: 180px",
 		"width: clamp(280px, 40vw, 390px)"
 	],
 	"routes/meet/join/[slug]/+page.svelte": [
