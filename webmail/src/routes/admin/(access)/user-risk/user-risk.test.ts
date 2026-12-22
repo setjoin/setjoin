@@ -193,5 +193,218 @@ describe('user-risk dashboard', () => {
 		await findByRole('checkbox', { name: /u26@corp/i });
 		expect(container.querySelector('[data-batch-toolbar="true"]')).toBeNull();
 		expect(container.querySelector('[data-selection-live="true"]')?.textContent?.trim()).toBe('');
+	it('keeps the last applied level result when two filtered reads resolve out of order', async () => {
+		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
+		type MockResponse = { ok: true; status: number; headers: Headers; json: () => Promise<Row[]> };
+		const seed: Row = {
+			user_id: 90901,
+			email: 'risk-race-seed-909@example.test',
+			score: 50,
+			level: 'medium',
+			signals: [],
+			updated_at: '2026-06-23T00:00:00Z',
+		};
+		const high: Row = {
+			user_id: 90902,
+			email: 'risk-race-high-909@example.test',
+			score: 95,
+			level: 'high',
+			signals: ['impossible_travel'],
+			updated_at: '2026-06-23T00:01:00Z',
+		};
+		const low: Row = {
+			user_id: 90903,
+			email: 'risk-race-low-909@example.test',
+			score: 20,
+			level: 'low',
+			signals: [],
+			updated_at: '2026-06-23T00:02:00Z',
+		};
+		const response = (rows: Row[], onRead?: () => void): MockResponse => ({
+			ok: true,
+			status: 200,
+			headers: new Headers(),
+			json: async () => {
+				onRead?.();
+				return rows;
+			},
+		});
+		let resolveHigh: ((value: MockResponse) => void) | undefined;
+		let resolveLow: ((value: MockResponse) => void) | undefined;
+		let highSettled = false;
+		mockFetch((url: string, init?: { signal?: AbortSignal }) => {
+			const level = new URL(url, 'https://example.test').searchParams.get('level');
+			if (level === 'high') {
+				return new Promise<MockResponse>((resolve, reject) => {
+					const signal = init?.signal;
+					const onAbort = () => {
+						highSettled = true;
+						reject(new Error('aborted synthetic read'));
+					};
+					if (signal?.aborted) {
+						onAbort();
+						return;
+					}
+					signal?.addEventListener('abort', onAbort, { once: true });
+					resolveHigh = (value) => {
+						signal?.removeEventListener('abort', onAbort);
+						resolve(value);
+					};
+				});
+			}
+			if (level === 'low') {
+				return new Promise<MockResponse>((resolve) => {
+					resolveLow = resolve;
+				});
+			}
+			return response([seed]);
+		});
+
+		const { findByText, getByRole, queryByText } = render(Risk);
+		await findByText(seed.email);
+		const filter = getByRole('combobox', { name: /filter by level/i }) as HTMLSelectElement;
+		const apply = getByRole('button', { name: /^(apply|search|query|filter|run|go)/i });
+
+		await fireEvent.change(filter, { target: { value: 'high' } });
+		await fireEvent.click(apply);
+		await waitFor(() => expect(typeof resolveHigh).toBe('function'));
+
+		await fireEvent.change(filter, { target: { value: 'low' } });
+		await fireEvent.click(apply);
+		await waitFor(() => expect(typeof resolveLow).toBe('function'));
+
+		resolveLow!(response([low]));
+		expect(await findByText(low.email)).toBeTruthy();
+
+		resolveHigh!(response([high], () => {
+			highSettled = true;
+		}));
+		await waitFor(() => expect(highSettled).toBe(true));
+		expect(queryByText(low.email)).not.toBeNull();
+		expect(queryByText(high.email)).toBeNull();
+		expect(filter.value).toBe('low');
+	});
+
+	it('keeps the last applied result while the level draft changes before the next query runs', async () => {
+		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
+		const high: Row = {
+			user_id: 90911,
+			email: 'risk-draft-high-909@example.test',
+			score: 95,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:03:00Z',
+		};
+		const low: Row = {
+			user_id: 90912,
+			email: 'risk-draft-low-909@example.test',
+			score: 20,
+			level: 'low',
+			signals: [],
+			updated_at: '2026-06-23T00:04:00Z',
+		};
+		const requestedLevels: Array<string | null> = [];
+		const response = (rows: Row[]) => ({
+			ok: true,
+			status: 200,
+			headers: new Headers(),
+			json: async () => rows,
+		});
+		mockFetch((url: string) => {
+			const level = new URL(url, 'https://example.test').searchParams.get('level');
+			requestedLevels.push(level);
+			if (level === 'high') return response([high]);
+			if (level === 'low') return response([low]);
+			return response([high, low]);
+		});
+
+		const { findByText, getByRole, queryByText } = render(Risk);
+		await findByText(high.email);
+		await findByText(low.email);
+		const filter = getByRole('combobox', { name: /filter by level/i }) as HTMLSelectElement;
+		const apply = getByRole('button', { name: /^(apply|search|query|filter|run|go)/i });
+
+		await fireEvent.change(filter, { target: { value: 'high' } });
+		await fireEvent.click(apply);
+		await waitFor(() => expect(requestedLevels).toContain('high'));
+		await waitFor(() => expect(queryByText(low.email)).toBeNull());
+		expect(await findByText(high.email)).toBeTruthy();
+
+		const callsBeforeDraft = requestedLevels.length;
+		await fireEvent.change(filter, { target: { value: 'low' } });
+		expect(filter.value).toBe('low');
+		expect(queryByText(low.email)).toBeNull();
+		expect(queryByText(high.email)).not.toBeNull();
+		expect(requestedLevels.length).toBe(callsBeforeDraft);
+	});
+
+	it('removes a succeeded user from selection after a partially failed bulk reset and retries only the failed user', async () => {
+		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
+		const okRow: Row = {
+			user_id: 90921,
+			email: 'risk-bulk-ok-909@example.test',
+			score: 90,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:05:00Z',
+		};
+		const failedRow: Row = {
+			user_id: 90922,
+			email: 'risk-bulk-fail-909@example.test',
+			score: 85,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:06:00Z',
+		};
+		const resetIds: string[] = [];
+		let failOnce = true;
+		const resetIdFor = (url: string): string | null => {
+			const parts = new URL(url, 'https://example.test').pathname.split('/');
+			const resetAt = parts.lastIndexOf('reset');
+			return resetAt > 0 ? parts[resetAt - 1] : null;
+		};
+		const response = (rows: Row[]) => ({
+			ok: true,
+			status: 200,
+			headers: new Headers(),
+			json: async () => rows,
+		});
+		mockFetch((url: string) => {
+			const resetId = resetIdFor(url);
+			if (resetId) {
+				resetIds.push(resetId);
+				if (resetId === '90922' && failOnce) {
+					failOnce = false;
+					return Promise.reject(new Error('synthetic reset failure'));
+				}
+				return { ok: true, status: 204 };
+			}
+			return response([okRow, failedRow]);
+		});
+
+		const { findByRole, getByRole, container } = render(Risk);
+		const okBox = (await findByRole('checkbox', { name: /risk-bulk-ok-909@example.test/i })) as HTMLInputElement;
+		const failBox = (await findByRole('checkbox', { name: /risk-bulk-fail-909@example.test/i })) as HTMLInputElement;
+		await fireEvent.click(okBox);
+		await fireEvent.click(failBox);
+		expect(container.querySelector('[data-batch-toolbar="true"]')?.textContent).toContain('2 selected');
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		let dialog = await findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 2 users/i }));
+		await waitFor(() => expect(resetIds).toHaveLength(2));
+
+		await waitFor(() => {
+			expect((getByRole('checkbox', { name: /risk-bulk-ok-909@example.test/i }) as HTMLInputElement).checked).toBe(false);
+		});
+		expect((getByRole('checkbox', { name: /risk-bulk-fail-909@example.test/i }) as HTMLInputElement).checked).toBe(true);
+		expect(container.querySelector('[data-batch-toolbar="true"]')?.textContent).toContain('1 selected');
+
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		dialog = await findByRole('dialog');
+		expect(dialog.textContent).toContain('1 selected user');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 1 user/i }));
+		await waitFor(() => expect(resetIds.filter((id) => id === '90922')).toHaveLength(2));
+		expect(resetIds.filter((id) => id === '90921')).toHaveLength(1);
+	});
 	});
 });
