@@ -425,4 +425,45 @@ describe('Approvals App', () => {
 			expect(zh[key], `zh key falls back: ${key}`).not.toBe(key);
 		}
 	});
+
+	it('shows one task-specific H1 while personal approvals load', async () => {
+		mockFetch({ pendingForMe: [] });
+		const baseFetch = fetch;
+		let approvalsReads = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				approvalsReads++;
+				return new Promise<Response>(() => {});
+			}
+			return baseFetch(input, init);
+		}));
+		await renderAsUser(ApprovalsPage);
+		await waitFor(() => expect(approvalsReads).toBe(1));
+		expect(screen.getByRole('heading', { level: 1, name: t('app.approvals') })).toBeInTheDocument();
+	});
+
+	it('shows one task-specific H1 for empty personal approvals', async () => {
+		mockFetch({ pendingForMe: [] });
+		await renderAsUser(ApprovalsPage);
+		await waitFor(() => expect(screen.getByText(t('approvals.empty.pending_title'))).toBeInTheDocument());
+		expect(screen.getByRole('heading', { level: 1, name: t('app.approvals') })).toBeInTheDocument();
+	});
+
+	it('keeps one task-specific H1 when personal approvals fail to load', async () => {
+		mockFetch({ pendingForMe: [] });
+		const baseFetch = fetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				return Response.json({ code: 'BZ500', detail: 'Synthetic approvals service failure' }, { status: 500 });
+			}
+			return baseFetch(input, init);
+		}));
+		await renderAsUser(ApprovalsPage);
+		expect(await screen.findByText(t('approvals.error.load'))).toBeInTheDocument();
+		expect(screen.getByRole('heading', { level: 1, name: t('app.approvals') })).toBeInTheDocument();
+	});
 });

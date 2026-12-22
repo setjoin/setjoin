@@ -5,6 +5,8 @@ import { invalidateAll } from '$app/navigation';
 import { authenticated, user } from '$lib/stores/auth';
 import { setLocale } from '$lib/i18n';
 import ErrorPage from './+error.svelte';
+import { jmapSession } from '$lib/stores/session';
+import type { JmapSession } from '$lib/types/jmap';
 
 const mockPage = page as {
 	url: { pathname: string; searchParams: URLSearchParams; hash: string };
@@ -30,6 +32,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	jmapSession.set(null);
 	setLocale('en');
 	mockPage.url.pathname = '/inbox';
 	mockPage.status = 200;
@@ -38,9 +41,10 @@ afterEach(() => {
 
 describe('+error.svelte', () => {
 	it('renders localized 404 page with Go to Inbox link when authenticated and Retry', async () => {
+		setEnabledApps({ mail: true });
 		render(ErrorPage);
 
-		expect(screen.getByText('Page not found')).toBeInTheDocument();
+		expect(screen.getByRole('heading', { level: 1, name: 'Page not found' })).toBeInTheDocument();
 		expect(screen.getByText('404')).toBeInTheDocument();
 		const link = screen.getByRole('link', { name: 'Go to Inbox' });
 		expect(link).toHaveAttribute('href', '/inbox');
@@ -103,5 +107,90 @@ describe('+error.svelte', () => {
 		setLocale('de');
 		render(ErrorPage);
 		expect(screen.getByText('Diese Seite konnte nicht geladen werden')).toBeInTheDocument();
+	});
+
+	type SessionApps = NonNullable<NonNullable<JmapSession['effectiveCapabilities']>['apps']>;
+
+	function setEnabledApps(apps: SessionApps, isGuest = false) {
+		const session: JmapSession = {
+			username: 'page.fixture@example.test', state: 'test', accounts: {}, primaryAccounts: {}, capabilities: {},
+			apiUrl: '/jmap', downloadUrl: '/download', uploadUrl: '/upload', eventSourceUrl: '/events',
+			isGuest,
+			effectiveCapabilities: { apps, features: {}, guest: {} },
+		};
+		jmapSession.set(session);
+	}
+
+	it('returns a guest with only Meet enabled to Meet with a matching label', () => {
+		authenticated.set(true);
+		user.set({ email: 'guest-meet@example.test', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		setEnabledApps({ meet: true }, true);
+		try {
+			render(ErrorPage);
+			const link = screen.getByRole('link', { name: /meet/i });
+			expect(link).toHaveAttribute('href', '/meet');
+			expect(link).not.toHaveAccessibleName(/inbox|mail/i);
+			expect(screen.queryByRole('link', { name: /inbox|mail/i })).toBeNull();
+		} finally {
+			jmapSession.set(null);
+		}
+	});
+
+	it('returns a member without Inbox to Calendar with a matching label', () => {
+		user.set({ email: 'calendar-member@example.test', isAdmin: false, hasMailbox: false });
+		setEnabledApps({ calendar: true });
+		try {
+			const expectedHref = '/calendar';
+			render(ErrorPage);
+			const link = screen.getByRole('link', { name: /calendar/i });
+			expect(link).toHaveAttribute('href', expectedHref);
+			expect(link).not.toHaveAttribute('href', '/inbox');
+			expect(link).not.toHaveAccessibleName(/inbox|mail/i);
+		} finally {
+			jmapSession.set(null);
+		}
+	});
+
+	it('returns a member with no entitled apps to the app launcher with a matching label', () => {
+		user.set({ email: 'no-apps-member@example.test', isAdmin: false, hasMailbox: false });
+		setEnabledApps({});
+		try {
+			render(ErrorPage);
+			const link = screen.getByRole('link', { name: /app/i });
+			expect(link).toHaveAttribute('href', '/apps');
+			expect(link).not.toHaveAttribute('href', '/inbox');
+			expect(link).not.toHaveAccessibleName(/inbox|mail/i);
+		} finally {
+			jmapSession.set(null);
+		}
+	});
+
+	it('shows corrective return guidance on 404 and keeps a working Retry for temporary failures', async () => {
+		user.set({ email: 'calendar-error@example.test', isAdmin: false, hasMailbox: false });
+		setEnabledApps({ calendar: true });
+		const expectedHref = '/calendar';
+		try {
+			mockPage.status = 404;
+			mockPage.error = { message: 'Not Found' };
+			const notFound = render(ErrorPage);
+			expect(screen.getByRole('heading', { level: 1, name: 'Page not found' })).toBeInTheDocument();
+			const notFoundLink = screen.getByRole('link', { name: /calendar/i });
+			expect(notFoundLink).toHaveAttribute('href', expectedHref);
+			expect(notFoundLink).not.toHaveAttribute('href', '/inbox');
+			notFound.unmount();
+
+			mockPage.status = 503;
+			mockPage.error = { message: 'Temporarily unavailable' };
+			render(ErrorPage);
+			expect(screen.getByText('Unable to load this page')).toBeInTheDocument();
+			const failureLink = screen.getByRole('link', { name: /calendar/i });
+			expect(failureLink).toHaveAttribute('href', expectedHref);
+			const retry = screen.getByRole('button', { name: 'Retry' });
+			expect(retry).toBeEnabled();
+			await fireEvent.click(retry);
+			expect(invalidateAll).toHaveBeenCalledTimes(1);
+		} finally {
+			jmapSession.set(null);
+		}
 	});
 });

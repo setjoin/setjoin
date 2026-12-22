@@ -665,6 +665,119 @@ describe('appTitle / activeApp topbar label', () => {
 		});
 		expect(mailLink.getAttribute('aria-current')).toBeNull();
 	});
+
+	it('gives each route a meaningful member title and responds to locale changes without exposing message data', async () => {
+		document.title = '';
+		setPathname('/inbox');
+		setSearch('subject=synthetic-mail-content-893&from=synthetic-person-name-893');
+		setHash('#synthetic-mail-fragment-893');
+		setAuthenticated();
+
+		const current = render(Layout);
+
+		await waitFor(() => {
+			expect(document.title).toContain('Mail');
+		});
+		expect(document.title).not.toContain('synthetic-mail-content-893');
+		expect(document.title).not.toContain('synthetic-person-name-893');
+		expect(document.title).not.toContain('synthetic-mail-fragment-893');
+
+		current.unmount();
+		setPathname('/calendar');
+		setSearch('summary=synthetic-event-summary-893');
+		setHash('#synthetic-event-fragment-893');
+		render(Layout);
+
+		await waitFor(() => {
+			expect(document.title).toContain('Calendar');
+		});
+		expect(document.title).not.toContain('synthetic-event-summary-893');
+		expect(document.title).not.toContain('synthetic-event-fragment-893');
+
+		setLocale('zh');
+
+		await waitFor(() => {
+			expect(document.title.trim()).not.toBe('');
+			expect(document.title).not.toContain('Calendar');
+		});
+		expect(document.title).not.toContain('synthetic-event-summary-893');
+		expect(document.title).not.toContain('synthetic-event-fragment-893');
+	});
+
+	it('gives distinct safe public titles for public route changes without leaking parameters, query or hash', async () => {
+		document.title = '';
+		setPathname('/book/synthetic-private-booking-893');
+		setSearch('name=synthetic-person-name-893&note=synthetic-private-note-893');
+		setHash('#synthetic-booking-fragment-893');
+		setUnauthenticated();
+
+		const current = render(Layout);
+
+		let bookingTitle = '';
+		await waitFor(() => {
+			bookingTitle = document.title.trim();
+			expect(bookingTitle).not.toBe('');
+		});
+		expect(bookingTitle).not.toContain('synthetic-private-booking-893');
+		expect(bookingTitle).not.toContain('synthetic-person-name-893');
+		expect(bookingTitle).not.toContain('synthetic-private-note-893');
+		expect(bookingTitle).not.toContain('synthetic-booking-fragment-893');
+
+		current.unmount();
+		setPathname('/recover');
+		setSearch('contact=synthetic-person-name-893');
+		setHash('#synthetic-recovery-fragment-893');
+		render(Layout);
+
+		await waitFor(() => {
+			const recoveryTitle = document.title.trim();
+			expect(recoveryTitle).not.toBe('');
+			expect(recoveryTitle).not.toBe(bookingTitle);
+		});
+		expect(document.title).not.toContain('synthetic-person-name-893');
+		expect(document.title).not.toContain('synthetic-recovery-fragment-893');
+	});
+
+	it('localizes and updates the admin document title without exposing admin query or hash', async () => {
+		document.title = '';
+		setPathname('/admin');
+		setSearch('query=synthetic-admin-query-893');
+		setHash('#synthetic-admin-fragment-893');
+		setAuthenticated(true);
+
+		const current = render(Layout);
+
+		await waitFor(() => {
+			expect(document.title).toContain('Admin');
+		});
+		expect(document.title).not.toContain('synthetic-admin-query-893');
+		expect(document.title).not.toContain('synthetic-admin-fragment-893');
+
+		setLocale('zh');
+
+		await waitFor(() => {
+			expect(document.title).toContain('管理');
+		});
+		expect(document.title).not.toContain('Admin');
+		expect(document.title).not.toContain('synthetic-admin-query-893');
+		expect(document.title).not.toContain('synthetic-admin-fragment-893');
+
+		current.unmount();
+		setPathname('/inbox');
+		setSearch('subject=synthetic-mail-content-893');
+		setHash('#synthetic-member-fragment-893');
+		render(Layout);
+
+		await waitFor(() => {
+			const memberTitle = document.title.trim();
+			expect(memberTitle).not.toBe('');
+			expect(memberTitle).not.toContain('管理');
+		});
+		expect(document.title).not.toContain('synthetic-admin-query-893');
+		expect(document.title).not.toContain('synthetic-admin-fragment-893');
+		expect(document.title).not.toContain('synthetic-mail-content-893');
+		expect(document.title).not.toContain('synthetic-member-fragment-893');
+	});
 });
 
 // ── Theme toggle persistence & sync (#693) ───────────────────────────────────
