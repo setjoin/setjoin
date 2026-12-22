@@ -248,11 +248,15 @@
             const title = item.getAttribute('aria-label') || heading.textContent.trim();
             // An operationId can replace the path in a fragment. Use the actual
             // endpoint button and the operation's own description, not its examples.
-            const path = Array.from(section.querySelectorAll('button > span'))
-              .find(node => node.textContent.startsWith('/'))?.textContent || '';
-            const description = path
-              ? heading.nextElementSibling?.querySelector(':scope > .redoc-markdown')
-              : section.querySelector('.redoc-markdown');
+            const own = node => node.closest('[data-section-id]') === section;
+            const path = Array.from(section.querySelectorAll('button span'))
+              .find(node => own(node) && node.textContent.trim().startsWith('/'))?.textContent.trim() || '';
+            // The description may be wrapped. Stop before the fields and
+            // responses so unrelated examples cannot become search hits.
+            const firstField = Array.from(section.querySelectorAll('h3, h4, h5, table')).find(own);
+            const description = Array.from(section.querySelectorAll('.redoc-markdown'))
+              .find(node => own(node) && (!firstField ||
+                (node.compareDocumentPosition(firstField) & Node.DOCUMENT_POSITION_FOLLOWING)));
             const text = [title, description?.textContent, path].join(' ').toLowerCase();
             entries.push({ title, path, text, heading, anchor });
           }
