@@ -76,7 +76,7 @@
 			auditInventory: 'Audit inventory',
 			auditDescription: 'Who decided what, on which redacted evidence, and under which correlation or transition ID.',
 			auditFilters: 'Identity audit filters', personId: 'Person ID', sourceKey: 'Source key',
-			transitionId: 'Transition ID', actorId: 'Actor ID', outcome: 'Outcome',
+			transitionId: 'Transition ID', actorId: 'Actor ID', action: 'Action',
 			fromDate: 'From date', toDate: 'To date', serverFilter: 'Server filter',
 			refreshInventory: 'Refresh inventory', exportCsv: 'Export redacted CSV',
 			noAuditMatches: 'No identity events match this filter',
@@ -95,7 +95,7 @@
 			auditInventory: '审计清单',
 			auditDescription: '按脱敏证据、相关 ID 或转换 ID 追溯由谁、基于什么原因作出了何种决定。',
 			auditFilters: '身份审计筛选条件', personId: '人员 ID', sourceKey: '身份源键',
-			transitionId: '转换 ID', actorId: '操作人 ID', outcome: '结果',
+			transitionId: '转换 ID', actorId: '操作人 ID', action: '动作',
 			fromDate: '开始日期', toDate: '结束日期', serverFilter: '服务端筛选',
 			refreshInventory: '刷新清单', exportCsv: '导出脱敏 CSV',
 			noAuditMatches: '没有符合当前筛选条件的身份事件',
@@ -1249,7 +1249,7 @@
 			<Input label={copy.sourceKey} id="identity-audit-source" bind:value={auditSource} maxlength={256} />
 			<Input label={copy.transitionId} id="identity-audit-transition" bind:value={auditTransition} maxlength={64} />
 			<Input label={copy.actorId} id="identity-audit-actor" bind:value={auditActor} maxlength={64} />
-			<Input label={copy.outcome} id="identity-audit-outcome" bind:value={auditOutcome} maxlength={128} />
+			<Input label={copy.action} id="identity-audit-outcome" bind:value={auditOutcome} maxlength={128} />
 			<Input label={copy.fromDate} id="identity-audit-from" type="date" bind:value={auditFrom} />
 			<Input label={copy.toDate} id="identity-audit-to" type="date" bind:value={auditTo} />
 			<Input label={copy.serverFilter} id="identity-audit-filter" bind:value={filter} maxlength={256} placeholder="Action or source key" />
@@ -1263,12 +1263,12 @@
 			<div class="table-wrap">
 				<table>
 					<caption>Identity link, authority, conflict, transition, and notice events</caption>
-					<thead><tr><th scope="col">When</th><th scope="col">Outcome</th><th scope="col">Scope</th><th scope="col">Actor</th><th scope="col">Reason</th><th scope="col">Correlation</th></tr></thead>
+					<thead><tr><th scope="col">When</th><th scope="col">{copy.action}</th><th scope="col">Scope</th><th scope="col">Actor</th><th scope="col">Reason</th><th scope="col">Correlation</th></tr></thead>
 					<tbody>
 						{#each filteredEvents as event, i (`${event.occurredAt}-${event.correlationId}-${i}`)}
 							<tr tabindex="0">
 								<td data-label="When">{formatWhen(event.occurredAt)}</td>
-								<td data-label="Outcome"><Badge variant="neutral" label={event.action} /></td>
+								<td data-label={copy.action}><Badge variant="neutral" label={event.action} /></td>
 								<td data-label="Scope">{event.sourceKey ?? 'Local'}{event.userId ? ` · person ${event.userId}` : ''}{event.transitionId ? ` · transition ${event.transitionId}` : ''}</td>
 								<td data-label="Actor">{eventActor(event) || 'Not recorded'}</td>
 								<td data-label="Reason">{event.reason}</td>
@@ -1402,6 +1402,7 @@
 
 	@media (forced-colors: active) {
 		.identity-tabs a.active, .wizard-progress .current { border-color: Highlight; }
+		.master-list > a[aria-current="page"]:focus-visible { outline: 2px solid HighlightText; outline-offset: -2px; }
 	}
 
 	@media (prefers-reduced-motion: reduce) {
