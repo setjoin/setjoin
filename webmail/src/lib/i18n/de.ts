@@ -4122,6 +4122,22 @@ const de: Record<string, string> = {
   "tou_admin.deleted_toast": "Dokument gelöscht.",
 
   // ── User risk dashboard (CA-3b T13) ──
+  "risk.review.receipts_label": "Ergebnisse des Zurücksetzens und verbleibender Prüfbereich",
+  "risk.review.receipts_heading": "Ergebnisse des Zurücksetzens",
+  "risk.review.scope_page": "Bestätigter Umfang: {count} ausgewählte Benutzer auf Seite {page} zum Bestätigungszeitpunkt.",
+  "risk.review.scope_all": "Bestätigter Umfang: alle {count} passenden Benutzer zum Bestätigungszeitpunkt.",
+  "risk.review.summary": "{succeeded} von {total} Zurücksetzungen bestätigt; {notConfirmed} nicht bestätigt; {retained} für eine neue Bestätigung ausgewählt geblieben.",
+  "risk.review.target_success": "{email}: Zurücksetzen bestätigt (HTTP 204).",
+  "risk.review.target_failed": "{email}: Zurücksetzen fehlgeschlagen (HTTP {status}).",
+  "risk.review.target_denied": "{email}: Berechtigung verweigert (HTTP {status}); von diesem Stapel nicht zurückgesetzt.",
+  "risk.review.target_not_found": "{email}: Benutzerrisikodatensatz nicht gefunden (HTTP 404).",
+  "risk.review.target_nonstandard": "{email}: unerwartete HTTP-Antwort {status} statt 204; Zurücksetzen unbestätigt.",
+  "risk.review.target_unknown": "{email}: Ergebnis des Zurücksetzens unbestätigt (Netzwerkfehler, Zeitüberschreitung oder Gateway-Unsicherheit).",
+  "risk.review.target_skipped": "{email}: nach verweigerter Berechtigung nicht versucht.",
+  "risk.review.limitation_absence": "Ein frisch gelesenes Listenlimit kann begrenzt sein und ausgeblendete behobene Einträge enthalten; ein fehlendes Ziel ist daher kein Erfolgsnachweis. Nur weiterhin unverändert gelistete und berechtigte Ziele bleiben für eine neue Bestätigung ausgewählt.",
+  "risk.review.announce": "Stapel-Zurücksetzen abgeschlossen: {succeeded} von {total} bestätigt; {notConfirmed} unbestätigt.",
+  "risk.review.toast_success": "{count} Zurücksetzung(en) bestätigt.",
+  "risk.review.toast_partial": "Stapel mit unbestätigten Zielen abgeschlossen.",
   "risk.title": "Benutzerrisiko",
   "risk.honesty":
     "Deterministische lokale Heuristik (Geschwindigkeit fehlgeschlagener Authentifizierungen + Länder-Paar-Unmöglichkeitsreise über die Anmeldeverlauf). Ländergranular, kein GPS; kein Microsoft Entra ML.",

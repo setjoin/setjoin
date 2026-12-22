@@ -3997,6 +3997,22 @@ const en: Record<string, string> = {
   "tou_admin.deleted_toast": "Document deleted.",
 
   // ── User risk dashboard (CA-3b T13) ──
+  "risk.review.receipts_label": "Reset results and remaining review scope",
+  "risk.review.receipts_heading": "Reset results",
+  "risk.review.scope_page": "Confirmed scope: {count} selected users on page {page} at confirmation time.",
+  "risk.review.scope_all": "Confirmed scope: all {count} matching users at confirmation time.",
+  "risk.review.summary": "{succeeded} of {total} reset confirmed; {notConfirmed} not confirmed; {retained} kept selected for a new confirmation.",
+  "risk.review.target_success": "{email}: reset confirmed (HTTP 204).",
+  "risk.review.target_failed": "{email}: reset failed (HTTP {status}).",
+  "risk.review.target_denied": "{email}: permission denied (HTTP {status}); not reset by this batch.",
+  "risk.review.target_not_found": "{email}: user risk record not found (HTTP 404).",
+  "risk.review.target_nonstandard": "{email}: unexpected HTTP {status} instead of 204; reset unconfirmed.",
+  "risk.review.target_unknown": "{email}: reset outcome unconfirmed (network error, timeout, or gateway uncertainty).",
+  "risk.review.target_skipped": "{email}: not attempted after permission was denied.",
+  "risk.review.limitation_absence": "A fresh list read can be capped and hides remediated entries, so an absent target is not proof of success. Only targets still listed unchanged and authorized remain selected for a new confirmation.",
+  "risk.review.announce": "Batch reset finished: {succeeded} of {total} confirmed; {notConfirmed} unconfirmed.",
+  "risk.review.toast_success": "{count} reset(s) confirmed.",
+  "risk.review.toast_partial": "Batch finished with unconfirmed targets.",
   "risk.title": "User risk",
   "risk.honesty":
     "Deterministic local heuristic (failed-auth velocity + country-pair impossible-travel over sign-in history). Country-granular, not GPS; not Microsoft Entra ML.",

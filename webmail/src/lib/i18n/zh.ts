@@ -3769,6 +3769,22 @@ const zh: Record<string, string> = {
   "tou_admin.deleted_toast": "文档已删除。",
 
   // ── User risk dashboard (CA-3b T13) ──
+  "risk.review.receipts_label": "重置结果与仍需审核的范围",
+  "risk.review.receipts_heading": "重置结果",
+  "risk.review.scope_page": "确认范围：确认时第 {page} 页上已选的 {count} 位用户。",
+  "risk.review.scope_all": "确认范围：确认时匹配的全部 {count} 位用户。",
+  "risk.review.summary": "{total} 个目标中 {succeeded} 个重置已确认；{notConfirmed} 个未确认；{retained} 个保留选中以等待新的确认。",
+  "risk.review.target_success": "{email}：重置已确认（HTTP 204）。",
+  "risk.review.target_failed": "{email}：重置失败（HTTP {status}）。",
+  "risk.review.target_denied": "{email}：权限被拒绝（HTTP {status}）；本批次未重置。",
+  "risk.review.target_not_found": "{email}：未找到用户风险记录（HTTP 404）。",
+  "risk.review.target_nonstandard": "{email}：返回意外 HTTP {status} 而非 204；重置未确认。",
+  "risk.review.target_unknown": "{email}：重置结果未确认（网络错误、超时或网关不确定）。",
+  "risk.review.target_skipped": "{email}：权限被拒绝后未尝试。",
+  "risk.review.limitation_absence": "新读取的列表可能有读取上限并隐藏已修复的条目，因此目标未出现并不能证明成功。只有仍以未变状态列出且已获授权的目标才会保留选中，等待新的确认。",
+  "risk.review.announce": "批量重置完成：{total} 个中已确认 {succeeded} 个；未确认 {notConfirmed} 个。",
+  "risk.review.toast_success": "已确认 {count} 次重置。",
+  "risk.review.toast_partial": "批次完成，但存在未确认目标。",
   "risk.title": "用户风险",
   "risk.honesty":
     '确定性本地启发式（登录失败频率 + 基于登录历史的国家配对"不可能旅行"）。按国家粒度，非 GPS；非 Microsoft Entra ML。',
