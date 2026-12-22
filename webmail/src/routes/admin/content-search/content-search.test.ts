@@ -276,4 +276,68 @@ describe('admin content search', () => {
 		expect(screen.queryByDisplayValue('authorized cleanup')).toBeNull();
 		expect(screen.queryByRole('button', { name: /Delete selected/ })).toBeNull();
 	});
+
+	it('disables selected actions when filters change without presenting stale results as the new scope', async () => {
+		await renderSearch();
+		await runSearch('initial-scope');
+		await screen.findByText('Phishing notice');
+		await fireEvent.click(rowCheckbox('Phishing notice', 'alice@test'));
+		expect(screen.getByRole('button', { name: 'Delete selected (1)' })).toBeEnabled();
+		const keywords = screen.getByLabelText(/keywords/i);
+		await fireEvent.input(keywords, { target: { value: 'draft-scope' } });
+		expect(screen.getByText(/keywords?.*initial-scope/i)).toBeInTheDocument();
+		expect(screen.getByText('Phishing notice')).toBeInTheDocument();
+		expect(screen.queryByText(/draft-scope/)).toBeNull();
+		expect(screen.getByRole('button', { name: /Delete selected/ })).toBeDisabled();
+		expect(rowCheckbox('Phishing notice', 'alice@test')).toBeDisabled();
+		expect(rowCheckbox('Phishing notice', 'alice@test')).not.toBeChecked();
+	});
+
+	it('ignores an earlier in-flight search after permission is lost and restored', async () => {
+		let resolveEarlier!: (value: Response) => void;
+		const earlier = new Promise<Response>((resolve) => { resolveEarlier = resolve; });
+		api.fetch.mockReturnValueOnce(earlier);
+		await renderSearch();
+		await fireEvent.input(screen.getByLabelText(/keywords/i), { target: { value: 'earlier-scope' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		expect(screen.getByText('Searching…')).toBeInTheDocument();
+		jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: [] } } } } as never);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeDisabled());
+		expect(screen.getByRole('alert')).toBeInTheDocument();
+		grant();
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled());
+		resolveEarlier(res(searchBody(results)));
+		await earlier;
+		await Promise.resolve();
+		expect(screen.queryByText('Phishing notice')).toBeNull();
+		expect(screen.queryByText(/keywords?.*earlier-scope/i)).toBeNull();
+		expect(screen.queryByRole('button', { name: /Delete selected/ })).toBeNull();
+	});
+
+	it('does not publish private rows when permission is lost while deletion is pending', async () => {
+		let resolveDelete!: (value: Response) => void;
+		const deletion = new Promise<Response>((resolve) => { resolveDelete = resolve; });
+		api.fetch.mockResolvedValueOnce(res(searchBody(results))).mockReturnValueOnce(deletion);
+		await renderSearch();
+		await runSearch('private-scope');
+		await screen.findByText('Phishing notice');
+		await fireEvent.click(rowCheckbox('Phishing notice', 'alice@test'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.input(within(dialog).getByLabelText(reasonLabel), { target: { value: 'private cleanup attempt' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm delete' }));
+		await waitFor(() => expect(deleteCalls()).toHaveLength(1));
+		jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: [] } } } } as never);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.queryByText('Phishing notice')).toBeNull();
+		grant();
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled());
+		resolveDelete(res({ deleted: 1, held: 0, notFound: 0 }));
+		await deletion;
+		await Promise.resolve();
+		expect(api.fetch).toHaveBeenCalledTimes(2);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText(/Deleted 1 message/)).toBeNull();
+		expect(screen.queryByText('Phishing notice')).toBeNull();
+	});
 });

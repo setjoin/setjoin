@@ -276,4 +276,95 @@ describe('admin eDiscovery', () => {
 		expect(open).not.toHaveBeenCalled();
 		expect(toasts.some((item) => item.variant === 'success')).toBe(false);
 	});
+
+	it('offers manual retry of only the interrupted status GET without replaying the search', async () => {
+		await renderPage(); await chooseCase();
+		await fireEvent.input(screen.getByPlaceholderText('Keywords (body/subject search)'), { target: { value: 'evidence' } });
+		api.fetch.mockResolvedValueOnce(accepted(12)).mockRejectedValueOnce(failure(503)).mockResolvedValueOnce(job());
+		await startSearch();
+		expect(await screen.findByRole('alert')).toBeVisible();
+		const retry = await screen.findByRole('button', { name: /retry/i });
+		expect(retry).toBeEnabled();
+		expect(api.fetch).toHaveBeenCalledTimes(3);
+		await fireEvent.click(retry);
+		expect(await screen.findByText('Evidence')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(api.fetch).toHaveBeenCalledTimes(4);
+		expect(api.fetch.mock.calls[2][0]).toBe('/admin/ediscovery/12');
+		expect(api.fetch.mock.calls[3][0]).toBe('/admin/ediscovery/12');
+		expect(api.fetch.mock.calls[3][1]).not.toEqual(expect.objectContaining({ method: 'POST' }));
+		expect(api.fetch.mock.calls.filter((call) => call[0] === '/admin/ediscovery/search')).toHaveLength(1);
+	});
+
+	it('surfaces failed, cancelled and unavailable terminal reads without retrying', async () => {
+		await renderPage(); await chooseCase();
+		const input = screen.getByPlaceholderText('Keywords (body/subject search)');
+		await fireEvent.input(input, { target: { value: 'evidence' } });
+		api.fetch.mockResolvedValueOnce(accepted(12)).mockResolvedValueOnce(job({ status: 'failed' }, null))
+			.mockResolvedValueOnce(accepted(13)).mockResolvedValueOnce(job({ id: 13, status: 'cancelled' }, null))
+			.mockResolvedValueOnce(accepted(14)).mockResolvedValueOnce(job({ id: 14, status: 'complete', resultCount: undefined }, rows));
+		const messages: string[] = [];
+		for (let attempt = 0; attempt < 3; attempt += 1) {
+			await startSearch();
+			let message = '';
+			await waitFor(() => {
+				const alert = screen.getByRole('alert');
+				message = alert.textContent ?? '';
+				expect(message.trim()).not.toBe('');
+				if (messages.length) expect(message).not.toBe(messages[messages.length - 1]);
+			});
+			messages.push(message);
+			expect(screen.queryByText('Evidence')).not.toBeInTheDocument();
+			expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+			expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled();
+		}
+		expect(new Set(messages).size).toBe(3);
+		expect(api.fetch.mock.calls.filter((call) => call[0] === '/admin/ediscovery/search')).toHaveLength(3);
+		expect(api.fetch).toHaveBeenCalledTimes(7);
+	});
+
+	it('ignores an earlier status response after switching away and back to the same case', async () => {
+		await renderPage(); await chooseCase();
+		const input = screen.getByPlaceholderText('Keywords (body/subject search)');
+		await fireEvent.input(input, { target: { value: 'evidence' } });
+		let release!: (response: Response) => void;
+		const pending = new Promise<Response>((resolve) => { release = resolve; });
+		api.fetch.mockResolvedValueOnce(accepted()).mockReturnValueOnce(pending);
+		const search = startSearch();
+		await waitFor(() => expect(api.fetch).toHaveBeenCalledTimes(3));
+		await chooseCase('Case Beta');
+		await chooseCase('Case Alpha');
+		release(job());
+		await search;
+		expect(screen.queryByText('Evidence')).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(api.fetch).toHaveBeenCalledTimes(3);
+		expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled();
+	});
+
+	it('ignores an earlier status response after revocation and restoring the same case', async () => {
+		await renderPage(); await chooseCase();
+		const input = screen.getByPlaceholderText('Keywords (body/subject search)');
+		await fireEvent.input(input, { target: { value: 'evidence' } });
+		let release!: (response: Response) => void;
+		const pending = new Promise<Response>((resolve) => { release = resolve; });
+		api.fetch.mockResolvedValueOnce(accepted()).mockReturnValueOnce(pending);
+		const search = startSearch();
+		await waitFor(() => expect(api.fetch).toHaveBeenCalledTimes(3));
+		grant(['compliance.write', 'mail.export']);
+		await waitFor(() => expect(screen.queryByRole('combobox', { name: 'Case' })).not.toBeInTheDocument());
+		api.fetch.mockResolvedValueOnce(json(cases));
+		grant();
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled());
+		await chooseCase('Case Alpha');
+		release(job());
+		await search;
+		expect(screen.queryByText('Evidence')).not.toBeInTheDocument();
+		expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(api.fetch).toHaveBeenCalledTimes(4);
+		expect(api.fetch.mock.calls[3][0]).toBe('/admin/ediscovery/cases');
+	});
 });
