@@ -1,7 +1,7 @@
 //! Public rules HTTP contracts, using committed fixtures for identifiers and clocks.
 use super::{fixture, REQUEST_ID};
-use crate::calendar_mail_checks::{denied, increment, row, Reply, Window};
-use crate::common::BoxError;
+use crate::calendar_mail_checks::{increment, row, Reply, Window};
+use crate::common::{rule_audit, BoxError};
 use serde_json::{json, Value};
 use setjoin_conformance::check::{self, row_mut};
 use tokio_postgres::Client;
@@ -10,7 +10,6 @@ pub(super) struct Call<'a> {
     pub action: &'a str,
     pub label: &'a str,
     pub owner: &'a fixture::Account,
-    pub other: &'a fixture::Account,
     pub path: &'a str,
     pub body: &'a str,
     pub attempt: i64,
@@ -125,22 +124,27 @@ impl Call<'_> {
         let path = setjoin_http_wire::query::segment_path(self.path);
         let admin = self.path.starts_with("/admin/");
         if admin
-            && matches!(
-                self.label,
-                "denied" | "expired" | "revoked" | "scoped" | "foreign" | "read-console"
-            )
+            && (self.label.starts_with("denied")
+                || matches!(
+                    self.label,
+                    "expired" | "revoked" | "scoped" | "foreign" | "read-console"
+                ))
         {
-            let perm = if self.action.starts_with("admin-") && self.label == "foreign" {
-                format!(
-                    "org-wide-only surface (domain-scoped principal; domain={})",
-                    self.other.domain
-                )
-            } else if super::route(self.action).0 == "GET" {
-                "domains.read|queue.read|reports.read|mail.pipeline|mail.security".into()
-            } else {
-                "mail.pipeline".into()
+            let (method, registration) = super::route(self.action);
+            let &(_, _, surface, default) = rule_audit::ADMIN
+                .iter()
+                .find(|&&(m, p, _, _)| (m, p) == (method, registration))
+                .ok_or("unclassified admin rules registration")?;
+            let operation = match self.label {
+                "denied-forwarding" => "forwarding_create",
+                "denied-copy" => "instantiate",
+                _ => default,
             };
-            changes.audit.push(denied(&path, &perm));
+            if self.fault != Some("denial-insert") || self.attempt != 0 {
+                changes
+                    .audit
+                    .push(rule_audit::denied(self.owner.user, surface, operation));
+            }
             Problem(403, "forbidden", "Forbidden").check(reply, &path)?;
             return Ok(changes);
         }

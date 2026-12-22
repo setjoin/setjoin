@@ -1,4 +1,5 @@
 //! Unsaved policy replay through a real HTTP session and disposable PostgreSQL.
+use crate::common::rule_audit;
 use crate::host_fixture as common;
 use serde_json::{json, Value};
 use std::{
@@ -173,7 +174,18 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
         ]},
         "actions":[{"type":"discard"}]
     });
+    let transport_access = rule_audit::access(actor, "rules.admin_replay");
+    let dlp_access = rule_audit::access(actor, "dlp.admin_replay");
+    let transport_denied = rule_audit::denied(actor, "transport_policy", "replay");
+    let dlp_denied = rule_audit::denied(actor, "dlp_policy", "replay");
+    let mut checks = Vec::new();
+    let initial = rule_audit::Window::open(&db).await.unwrap();
     let response = session.post(TRANSPORT, &draft, 200).await;
+    checks.push(
+        initial
+            .check(&db, std::slice::from_ref(&transport_access))
+            .await,
+    );
     assert_eq!(response["matchCount"], 1);
     assert_eq!(response["hurtCount"], 1);
     assert_eq!(response["hurtBreakdown"]["marked"], 1);
@@ -214,6 +226,7 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
         "regexPatterns":[format!("{subject} private-body")], "keywords":[], "minConfidence":0.7,
         "blockedFileTypes":[], "maxAttachmentSize":0,"action":"block"
     });
+    let switched = rule_audit::Window::open(&db).await.unwrap();
     session.post(DLP, &dlp, 403).await;
     db.execute(
         "UPDATE admin_role_groups SET permissions=ARRAY['mail.security'] WHERE id=$1",
@@ -223,6 +236,14 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     .unwrap();
     session.post(TRANSPORT, &draft, 403).await;
     let counts = session.post(DLP, &dlp, 200).await;
+    checks.push(
+        switched
+            .check(
+                &db,
+                &[dlp_denied.clone(), transport_denied.clone(), dlp_access.clone()],
+            )
+            .await,
+    );
     assert_eq!(counts["matchCount"], 1);
     assert_eq!(counts["hurtCount"], 1);
     assert_eq!(
@@ -241,6 +262,7 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
         .unwrap()
         .get(0);
     assert!(!audit.contains("private-") && !audit.contains(&subject));
+    let limited = rule_audit::Window::open(&db).await.unwrap();
     db.execute(
         "UPDATE admin_role_groups SET permissions=ARRAY['domains.read'] WHERE id=$1",
         &[&role],
@@ -257,6 +279,19 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     ).await.unwrap();
     session.post(TRANSPORT, &draft, 403).await;
     session.post(DLP, &dlp, 403).await;
+    checks.push(
+        limited
+            .check(
+                &db,
+                &[
+                    transport_denied.clone(),
+                    dlp_denied.clone(),
+                    transport_denied.clone(),
+                    dlp_denied.clone(),
+                ],
+            )
+            .await,
+    );
     db.execute(
         "UPDATE admin_role_assignments SET domain_override=NULL WHERE user_id=$1 AND role_group_id=$2",
         &[&actor,&role]
@@ -306,8 +341,10 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
             EXECUTE FUNCTION replay_769_fail_audit(); COMMIT;
          BEGIN; LOCK TABLE public.rule_applications IN ACCESS EXCLUSIVE MODE;"
     )).await.unwrap();
+    let failed = rule_audit::Window::open(&db).await.unwrap();
     session.post(TRANSPORT, &draft, 500).await;
     session.post(DLP, &dlp, 500).await;
+    checks.push(failed.check(&db, &[]).await);
     db.batch_execute(
         "ROLLBACK;
          BEGIN;
@@ -320,6 +357,7 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     let audit_count = "SELECT count(*) FROM public.admin_audit_log WHERE user_id=$1
         AND action IN ('rules.admin_replay','dlp.admin_replay')";
     let before: i64 = db.query_one(audit_count, &[&actor]).await.unwrap().get(0);
+    let timeout = rule_audit::Window::open(&db).await.unwrap();
     for (path, body) in [(TRANSPORT, &draft), (DLP, &dlp)] {
         let started = Instant::now();
         let problem = session.post(path, body, 503).await;
@@ -332,21 +370,28 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     let after: i64 = db.query_one(audit_count, &[&actor]).await.unwrap().get(0);
     assert_eq!(after, before + 2);
     db.batch_execute("ROLLBACK").await.unwrap();
+    let accesses = [transport_access, dlp_access];
+    checks.push(timeout.check(&db, &accesses).await);
+    let recovered = rule_audit::Window::open(&db).await.unwrap();
     session.post(TRANSPORT, &draft, 200).await;
     session.post(DLP, &dlp, 200).await;
+    checks.push(recovered.check(&db, &accesses).await);
     db.execute(
         "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
         &[&actor, &role],
     )
     .await
     .unwrap();
+    let revoked = rule_audit::Window::open(&db).await.unwrap();
     session.post(TRANSPORT, &draft, 403).await;
     session.post(DLP, &dlp, 403).await;
+    checks.push(revoked.check(&db, &[transport_denied, dlp_denied]).await);
     let raw: bool = db
         .query_one(
-            "SELECT EXISTS(SELECT 1 FROM public.admin_audit_log a WHERE user_id=$1 AND
+            "SELECT EXISTS(SELECT 1 FROM public.admin_audit_log a
+          WHERE (user_id=$1 OR (id>$3 AND action='console.denied')) AND
           (to_jsonb(a)::text LIKE '%private-%' OR strpos(to_jsonb(a)::text, $2)>0))",
-            &[&actor, &subject],
+            &[&actor, &subject, &initial.last],
         )
         .await
         .unwrap()
@@ -362,6 +407,11 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     .await
     .map(|n| assert_eq!(n, 2, "replay must not discard"))
     .unwrap();
+    // Exercise the original transport limits, recovery and cleanup even when
+    // reviewing an older server with the legacy refusal shape.
+    for check in checks {
+        check.expect("unexpected policy access or denial metadata");
+    }
 }
 
 const PATTERNS: &str = "/api/admin/dlp/patterns";

@@ -4,7 +4,8 @@ use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
 
 pub fn persona(action: &str, label: &str) -> (Vec<&'static str>, bool) {
-    let denied = label == "denied" || (label == "foreign" && action.starts_with("template-"));
+    let denied =
+        label.starts_with("denied") || (label == "foreign" && action.starts_with("template-"));
     let scoped = label == "scoped" || (label == "foreign" && action.starts_with("admin-"));
     (
         if denied {
@@ -147,6 +148,28 @@ pub fn request(
         }
     }
     match label {
+        "denied-forwarding" | "denied-mixed" => {
+            query = "?forwarding=1".into();
+            if label == "denied-mixed" {
+                query.push_str("&from_template=961011");
+            }
+            body = r#"{"address":"fixture@example.test","keepOriginal":false}"#.into();
+        }
+        "denied-copy" => {
+            query = "?from_template=961011".into();
+            body = r#"{"word":"synthetic-binding"}"#.into();
+        }
+        "denied-encoded" => {
+            path = path.replace(target, "synthetic%2Dsegment");
+            query = "?ignored=synthetic-value".into();
+        }
+        "denied" if action == "admin-forwarding-edit" => {
+            body = r#"{"address":"fixture@example.test","keepOriginal":true,"observedActions":[]}"#
+                .into();
+        }
+        "denied" if action == "admin-dlp" => {
+            body = r#"{"regexPatterns":[],"keywords":["synthetic"],"minConfidence":0.5,"blockedFileTypes":[],"maxAttachmentSize":0,"action":"block"}"#.into();
+        }
         "invalid" => {
             if action == "retro-status" {
                 path = path.replace("96100000-0000-4000-8000-000000000001", "bad");

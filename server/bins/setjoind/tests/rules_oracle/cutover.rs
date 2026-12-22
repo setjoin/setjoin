@@ -1,4 +1,4 @@
-use crate::common::{self, BoxError, TestBody};
+use crate::common::{self, rule_audit, BoxError, TestBody};
 use bytes::Bytes;
 use futures_util::{stream, FutureExt as _};
 use http_body_util::{BodyExt as _, StreamBody};
@@ -252,12 +252,9 @@ pub async fn run() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("rules833-cutover") else {
         return Ok(());
     };
-    let owner = db.connect().await?;
+    let mut owner = db.connect().await?;
     let receipts = crate::common::operation_receipts(&owner).await?;
-    let started: String = owner
-        .query_one("SELECT clock_timestamp()::text", &[])
-        .await?
-        .get(0);
+    let started = rule_audit::Window::open(&owner).await?;
     let account = fixture::account(&owner, "rules833-owner").await?;
     let scoped = fixture::account(&owner, "rules833-scoped").await?;
     let roles = [
@@ -478,7 +475,11 @@ pub async fn run() -> Result<(), BoxError> {
             "actions":[{"type":"mark_read"}]
         });
         let templates = "/api/admin/rule-templates";
+        let create_window = rule_audit::Window::open(&owner).await?;
         scoped_admin.json("POST", templates, template.clone()).await?.problem(403)?;
+        let create_denial = create_window.check(&owner, &[
+            rule_audit::denied(scoped.user, "rule_template", "create"),
+        ]).await;
         let created = admin.bounded_admin_write(
             &owner, account.user, &template_name, "POST", templates, &template,
         ).await?;
@@ -517,7 +518,11 @@ pub async fn run() -> Result<(), BoxError> {
         let list = personal.send("GET", "/api/settings/rule-templates", common::full("")).await?;
         assert_eq!(list.status, StatusCode::OK);
         assert!(visible(&list.body), "per-user visibility takes precedence over the global override");
+        let visibility_window = rule_audit::Window::open(&owner).await?;
         scoped_admin.json("POST", &format!("{target}/visibility"), json!({"hidden":true})).await?.problem(403)?;
+        let visibility_denial = visibility_window.check(&owner, &[
+            rule_audit::denied(scoped.user, "rule_template", "visibility_set"),
+        ]).await;
         let toggle = admin.bounded_admin_write(
             &owner, account.user, &template_name, "PUT", &target,
             &json!({"enabled":false,"sortOrder":0}),
@@ -552,7 +557,17 @@ pub async fn run() -> Result<(), BoxError> {
             "UPDATE public.admin_role_groups SET permissions=ARRAY['mail.pipeline','mail.security']
              WHERE name IN ($1,$2)", &[&roles[0], &roles[1]],
         ).await?;
+        let previews = rule_audit::Window::open(&owner).await?;
         check_unsaved_previews(&owner, account.mailbox, &personal, &admin, &scoped_admin).await?;
+        let preview_events = previews.check(&owner, &[
+            rule_audit::denied(scoped.user, "transport_policy", "replay"),
+            rule_audit::access(account.user, "rules.admin_replay"),
+            rule_audit::denied(scoped.user, "dlp_policy", "replay"),
+            rule_audit::access(account.user, "dlp.admin_replay"),
+        ]).await;
+        create_denial?;
+        visibility_denial?;
+        preview_events?;
         Ok::<(), BoxError>(())
     }).catch_unwind().await;
 
@@ -595,16 +610,7 @@ pub async fn run() -> Result<(), BoxError> {
             &[&roles[0], &roles[1]],
         )
         .await?;
-    owner
-        .batch_execute(&format!(
-            "BEGIN; SET LOCAL session_replication_role=replica;
-        DELETE FROM public.admin_audit_log WHERE user_id IN ({},{})
-          OR (action='console.denied' AND occurred_at >= '{}'::timestamptz
-              AND before_state->>'actor'='x@test' AND notes LIKE '/admin/rule-templates%');
-        COMMIT;",
-            account.user, scoped.user, started
-        ))
-        .await?;
+    rule_audit::remove(&mut owner, started.last, &[account.user, scoped.user], "x@test").await?;
     assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     for account in [&account, &scoped] {
         fixture::remove(&owner, account).await?;
