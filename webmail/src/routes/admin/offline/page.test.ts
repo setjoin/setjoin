@@ -15,4 +15,14 @@ describe('/admin/offline', () => {
 		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
 		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
 	});
+
+	it('does not present an empty pending-device queue as first-time use', async () => {
+		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = render(Page);
+		await page.findByRole('button', { name: /new policy/i });
+		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
+		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
+		expect(page.queryByText(/offline mail is enabled/i)).toBeNull();
+	});
 });
