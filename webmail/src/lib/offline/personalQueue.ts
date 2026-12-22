@@ -13,7 +13,9 @@ export type PersonalLease = Readonly<{
 }>;
 export type QueuedMail = { type: string; payload: Record<string, unknown> };
 export type LegacyOp = QueuedMail & { id: number };
-export type PendingMail = LegacyOp & { personal: boolean };
+// personal identifies a protected claim under the initiating personal lease.
+// Only a validated v2 record carries a separate destination.
+export type PendingMail = LegacyOp & { personal: boolean; delegatedTarget?: string };
 export type QueueResult = 'committed' | 'stale' | 'unknown';
 export type PersonalIssue = Readonly<{
 	id: number; kind: 'stale' | 'rejected'; actionType: string; at: number;
@@ -22,6 +24,7 @@ export type PersonalIssue = Readonly<{
 type Outcome = 'ack' | 'transport' | sql.Rejection;
 export interface PersonalQueue {
 	enqueue(lease: PersonalLease, actions: readonly QueuedMail[]): Promise<QueueResult>;
+	enqueueDelegated?(lease: PersonalLease, targetId: string, actions: readonly QueuedMail[]): Promise<QueueResult>;
 	issues(lease: PersonalLease): Promise<{ rows: PersonalIssue[]; incomplete: boolean }>;
 	pending(lease: PersonalLease): Promise<{ rows: PendingMail[]; incomplete: boolean; unsettled: number }>;
 	claim(lease: PersonalLease, row: PendingMail): Promise<PendingMail | 'stale' | 'unknown'>;
@@ -44,10 +47,10 @@ type Ticket = ReturnType<typeof capture>;
 type Evidence = { ticket: Ticket; serial: symbol; source: Issue | Operation };
 type Columns = Record<string, unknown>;
 
-// Historical null overrides have no known primary. Withhold replay handles
-// in both scans while keeping these edits in the inbound deletion barrier.
-function unownedPrimary(owner: Owner | undefined, payload: Record<string, unknown>): boolean {
-	return !owner && Object.hasOwn(payload, 'acct') && payload.acct === null;
+// Even a still-accessible target cannot identify who staged an old edit.
+// Only missing-account rows retain the legacy quarantine path.
+function unownedOverride(owner: Owner | undefined, payload: Record<string, unknown>): boolean {
+	return !owner && Object.hasOwn(payload, 'acct');
 }
 
 function timestamp() {
@@ -111,6 +114,13 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 		versions.set(id, serial);
 		evidence.set(handle, { ticket, serial, source });
 		return Object.freeze(handle);
+	}
+
+	function protectedHandle(source: Operation, payload: Columns, owner: Owner, ticket: Ticket): PendingMail {
+		return bind({
+			id: source.id, type: source.type, payload, personal: true,
+			...(owner.v === 2 && { delegatedTarget: owner.targetId })
+		}, source, ticket);
 	}
 
 	async function ready(ticket: Ticket) {
@@ -202,8 +212,7 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 				const expected = sql.queueParams({ ...source, status: 'awaiting_receipt' });
 				if (!observed.owner || !sameOwner(observed.owner, lease) ||
 					sql.queueParams(observed.source).some((v, i) => v !== expected[i])) return 'unknown';
-				return bind({ id: source.id, type: source.type, payload: observed.data, personal: true },
-					observed.source, ticket);
+				return protectedHandle(observed.source, observed.data, observed.owner, ticket);
 			} catch {
 				return 'unknown';
 			}
@@ -238,19 +247,29 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 		if (changed !== 1) unavailable();
 	}
 
+	function enqueueBatch(ticket: Ticket, owner: Owner, actions: readonly QueuedMail[]) {
+		if (!Array.isArray(actions) || !actions.length ||
+			actions.length > DEFAULT_BATCH_BUDGET.maxStatements) unavailable();
+		assertQueueInput(actions);
+		const now = timestamp();
+		const batch = actions.map((action) => {
+			const raw = encodeAction(action, owner);
+			sql.reserve(action.type, raw);
+			return sql.insert(action.type, raw, now);
+		});
+		return commit(ticket, batch, true);
+	}
+
 	const personalQueue: PersonalQueue = {
 		async enqueue(lease, actions) {
 			const ticket = capture(lease);
-			if (!Array.isArray(actions) || !actions.length ||
-				actions.length > DEFAULT_BATCH_BUDGET.maxStatements) unavailable();
-			assertQueueInput(actions);
-			const now = timestamp();
-			const batch = actions.map((action) => {
-				const raw = encodeAction(action, ticket.owner);
-				sql.reserve(action.type, raw);
-				return sql.insert(action.type, raw, now);
-			});
-			return commit(ticket, batch, true);
+			return enqueueBatch(ticket, ticket.owner, actions);
+		},
+		async enqueueDelegated(lease, targetId, actions) {
+			const ticket = capture(lease);
+			const owner = { ...ticket.owner, v: 2, targetId };
+			if (!validOwner(owner)) unavailable();
+			return enqueueBatch(ticket, owner, actions);
 		},
 		async issues(lease) {
 			const ticket = capture(lease);
@@ -290,14 +309,20 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 				try {
 					const { source, owner, data } = operation(record);
 					if (source.status === 'failed' || (owner && !sameOwner(owner, lease))) continue;
-					if (unownedPrimary(owner, data)) continue;
+					if (unownedOverride(owner, data)) continue;
 					const id = key(source, ticket);
+					// Preserve the winner's settlement right during another scan,
+					// even when its claim is excluded from personal counters.
 					if (owner) seen.add(id);
-					if (source.status === 'awaiting_receipt') { unsettled++; continue; }
-					if (owner && busy.has(id)) { incomplete = true; continue; }
-					rows.push(owner ? bind({
-						id: source.id, type: source.type, payload: data, personal: true
-					}, source, ticket) : oldHandle(source, data, ticket));
+					if (source.status === 'awaiting_receipt') {
+						if (owner?.v === 1) unsettled++;
+						continue;
+					}
+					if (owner && busy.has(id)) {
+						if (owner.v === 1) incomplete = true;
+						continue;
+					}
+					rows.push(owner ? protectedHandle(source, data, owner, ticket) : oldHandle(source, data, ticket));
 				} catch {
 					incomplete = true;
 				}
@@ -331,7 +356,9 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 					const { source, owner, data } = operation(record, true);
 					if (source.status === 'failed') continue;
 					if (owner && !lease) unavailable();
-					if (owner && lease && !sameOwner(owner, lease)) continue;
+					// The native commit barrier protects delegated IDs across
+					// logins. Staging must retain the raw and mapped IDs too.
+					if (owner?.v === 1 && lease && !sameOwner(owner, lease)) continue;
 					if (typeof data.id === 'string') ids.add(data.id);
 				} catch {
 					// A partial barrier cannot authorize applying the inbound page.
@@ -366,7 +393,7 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 			for (const record of await read(sql.pendingSql)) {
 				try {
 					const { source, owner, data } = operation(record);
-					if (unownedPrimary(owner, data)) continue;
+					if (unownedOverride(owner, data)) continue;
 					if (!owner && source.status === 'pending') rows.push(oldHandle(source, data));
 				} catch {
 					// Ambiguous rows cannot be handed to the compatibility dispatcher.

@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { NativeBatchStatement, OfflineDbBridge } from '$lib/native/types';
+import { MAIL_MIGRATION_MANIFEST } from './migrations';
 import { makeNativeStore } from './store-native';
 import { assertQueueInput, type PersonalLease, type QueuedMail } from './personalQueue';
 
@@ -307,7 +308,7 @@ describe('personal routing and reconciliation',()=>{
 		expect(db.exec).not.toHaveBeenCalled();
 	});
 
-	it('skips only the unowned primary row in a mixed scan and preserves the order of valid neighbors', async () => {
+	it('withholds both unowned account forms in a mixed scan without blocking a later quarantine', async () => {
 		const { queue, lease, store, api } = setup();
 		queue.push(
 			{ ...pending, id: 2, payload: text(JSON.stringify(action.payload)) },
@@ -317,24 +318,25 @@ describe('personal routing and reconciliation',()=>{
 		const mixed = await api.pending(lease);
 		expect(mixed.incomplete).toBe(false);
 		expect(mixed.unsettled).toBe(0);
-		expect(mixed.rows.map(row => [row.id, row.personal])).toEqual([[1, true], [3, false], [4, false]]);
-		expect((await store.listPendingOps()).map(row => row.id)).toEqual([3, 4]);
+		expect(mixed.rows.map(row => [row.id, row.personal])).toEqual([[1, true], [4, false]]);
+		expect((await store.listPendingOps()).map(row => row.id)).toEqual([4]);
 	});
 
-	it('keeps explicit and missing-acct legacy disposition isolated; only the original object can settle',async()=>{
+	it('limits unmarked settlement to the original missing-account quarantine handle',async()=>{
 		const { queue, db, lease, store, api } = setup();
 		queue.push({...pending,id:2,payload:text(JSON.stringify({...action.payload,id:'msg-1',acct:'acct-delegate'}))},
 			{...pending,id:3,payload:text(JSON.stringify({id:'old',patch:{}}))});
 		const mixed = await api.pending(lease);
-		expect(mixed.rows.map(r=>r.personal)).toEqual([true,false,false]);
+		expect(mixed.rows.map(r=>r.personal)).toEqual([true,false]);
 		const rows = await store.listPendingOps();
-		expect(rows.map(r=>r.id)).toEqual([2,3]);
-		await expect(store.ackOp(2,{...rows[0]})).rejects.toThrow();
+		expect(rows.map(r=>r.id)).toEqual([3]);
+		await expect(store.ackOp(2,rows[0])).rejects.toThrow();
+		await expect(store.ackOp(3,{...rows[0]})).rejects.toThrow();
 		await expect(store.failOp(1,'error',mixed.rows[0])).rejects.toThrow();
 		expect(db.exec).not.toHaveBeenCalled();
-		await store.ackOp(2,rows[0]);
+		await store.ackOp(3,rows[0]);
 		expect(db.exec.mock.calls[0]).toEqual(['mail',expect.stringContaining('COLLATE BINARY'),
-			[2,action.type,JSON.stringify({...action.payload,id:'msg-1',acct:'acct-delegate'}),'pending',0,'',100]]);
+			[3,action.type,JSON.stringify({id:'old',patch:{}}),'pending',0,'',100]]);
 	});
 	it('retains temporary and resolved IDs across unsettled work and a second edit', async()=>{
 		const { queue, api, lease, store }=setup();
@@ -362,6 +364,257 @@ describe('personal routing and reconciliation',()=>{
 		}
 		expect(access).not.toHaveBeenCalled();
 		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+});
+
+// #756.9: two members may share one target without sharing its queued intent.
+// Exercise production queue and page transactions against the managed schema.
+function delegatedStore() {
+	const sqlite = new DatabaseSync(':memory:');
+	onTestFinished(() => sqlite.close());
+	for (const step of MAIL_MIGRATION_MANIFEST.steps) {
+		for (const statement of step.statements) sqlite.exec(statement);
+	}
+	const transactionBatch = vi.fn(async (_app: string, statements: readonly NativeBatchStatement[]) => {
+		sqlite.exec('BEGIN IMMEDIATE');
+		try {
+			let changed = 0;
+			for (const { sql, params } of statements) {
+				changed += Number(sqlite.prepare(sql).run(...(params ?? []) as SQLInputValue[]).changes);
+			}
+			sqlite.exec('COMMIT');
+			return changed;
+		} catch (error) {
+			sqlite.exec('ROLLBACK');
+			throw error;
+		}
+	});
+	const bridge = {
+		isOpen: async () => true,
+		query: async (_app: string, sql: string, params: SQLInputValue[]) => sqlite.prepare(sql).all(...params),
+		exec: async (_app: string, sql: string, params: SQLInputValue[]) => Number(sqlite.prepare(sql).run(...params).changes),
+		transactionBatch,
+	} as unknown as OfflineDbBridge;
+	const store = makeNativeStore(bridge);
+	const lease = { ...owner, isCurrent: () => true };
+	const bob = { ...lease, userId: 8, mailboxId: '12' };
+	const stored = () => sqlite.prepare('SELECT * FROM action_queue ORDER BY id').all();
+	return { sqlite, bridge, transactionBatch, store, api: store.personalQueue!, lease, bob, stored };
+}
+
+describe('delegated queue ownership', () => {
+	const target = '22';
+	const marker = { v: 2, ...owner, targetId: target };
+	const update = { type: action.type, payload: { ...action.payload, acct: target } };
+	const encoded = text(JSON.stringify({ ...update.payload, _sjOwner: marker }));
+	const silent = { rows: [], incomplete: false, unsettled: 0 };
+
+	it('keeps old explicit targets inert and binds all four new commands to A even when B uses the same target', async () => {
+		const { sqlite, bridge, store, api, lease, bob, stored, transactionBatch } = delegatedStore();
+		for (const acct of [target, owner.mailboxId, 'shared']) {
+			sqlite.prepare('INSERT INTO action_queue(type,payload) VALUES (?,?)')
+				.run(action.type, JSON.stringify({ id: 'old', patch: {}, acct }));
+		}
+		const legacy = stored();
+		expect(await api.pending(bob)).toEqual(silent);
+		expect(await store.listPendingOps()).toEqual([]);
+		const commands = [
+			update,
+			{ type: 'emailSetDestroy', payload: { id: 'old-copy', acct: target } },
+			{ type: 'emailSetCreate', payload: { key: 'draft', msg: { subject: 'private' }, acct: target } },
+			{ type: 'emailSubmissionSet', payload: { key: 'send', sub: { emailId: 'draft-71' }, idempotencyKey: 'once', acct: target } }
+		];
+		expect(await api.enqueueDelegated!(lease, target, commands)).toBe('committed');
+		expect(transactionBatch).toHaveBeenCalledOnce();
+		const before = stored();
+		expect(before.slice(0, 3)).toEqual(legacy);
+		expect(before.slice(3).map(row => JSON.parse(String(row.payload))))
+			.toEqual(commands.map(command => ({ ...command.payload, _sjOwner: marker })));
+		const reopened = makeNativeStore(bridge).personalQueue!;
+		for (const other of [bob, { ...lease, userId: 8 }, { ...lease, mailboxId: '12' },
+			{ ...lease, origin: 'https://other.example.test' }]) {
+			expect(await reopened.pending(other)).toEqual(silent);
+		}
+		const mine = await reopened.pending(lease);
+		expect(mine.rows).toEqual(commands.map((command, index) => ({
+			...command, id: index + 4, personal: true, delegatedTarget: target
+		})));
+		expect(await reopened.claim(bob, mine.rows[0])).toBe('stale');
+		expect(await reopened.claim(lease, { ...mine.rows[0] })).toBe('stale');
+		await expect(store.ackOp(4, mine.rows[0])).rejects.toThrow();
+		await expect(store.failOp(4, 'error', mine.rows[0])).rejects.toThrow();
+		expect(await store.listPendingOps()).toEqual([]);
+		expect(stored()).toEqual(before);
+	});
+
+	it('keeps an exclusive claim alive across a scan without publishing unsettled or rejected work', async () => {
+		const { sqlite, bridge, api, store, lease, bob, stored } = delegatedStore();
+		expect(await api.enqueueDelegated!(lease, target, [update])).toBe('committed');
+		const original = stored()[0].payload;
+		const row = (await api.pending(lease)).rows[0];
+		const [claim, loser] = await Promise.all([api.claim(lease, row), api.claim(lease, row)]);
+		expect(loser).toBe('stale');
+		if (typeof claim === 'string') throw new Error('expected a delegated claim');
+		expect(claim).toEqual({ ...update, id: 1, personal: true, delegatedTarget: target });
+		expect(Object.isFrozen(claim)).toBe(true);
+		expect(Object.isFrozen(claim.payload.patch)).toBe(true);
+		expect(await api.pending(lease)).toEqual(silent);
+		expect(await makeNativeStore(bridge).personalQueue!.pending(lease)).toEqual(silent);
+		expect(await api.settle(bob, claim, 'ack')).toBe('stale');
+		expect(await api.settle(lease, claim, 'forbidden')).toBe('committed');
+		expect(await api.settle(lease, claim, 'ack')).toBe('stale');
+		expect(stored()).toEqual([]);
+		const diagnostics = () => sqlite.prepare('SELECT * FROM sync_issues ORDER BY id').all();
+		const before = diagnostics();
+		expect(before).toEqual([expect.objectContaining({ id: 1, error: 'forbidden', payload: original })]);
+		for (const current of [lease, bob]) {
+			expect(await api.issues(current)).toEqual({ rows: [], incomplete: false });
+			const fake = { id: 1, kind: 'rejected' as const, at: 100, actionType: update.type };
+			expect(await api.retry(current, fake)).toBe('stale');
+			expect(await api.discard(current, fake)).toBe('stale');
+		}
+		expect(await store.listSyncIssues()).toEqual([]);
+		await expect(store.clearSyncIssue(1)).rejects.toThrow();
+		expect(diagnostics()).toEqual(before);
+	});
+
+	it('protects both raw and mapped IDs at staging and commit for another delegate without giving B a handle', async () => {
+		const { sqlite, store, api, lease, bob, stored } = delegatedStore();
+		await store.setMeta('idmap:tmp_draft', 'mapped');
+		await store.setMeta('idmap:tmp_old', 'mapped-old');
+		await store.enqueueOptimisticEdit('tmp_old', {}, {
+			type: 'emailSetDestroy', payload: { id: 'tmp_old', acct: target }
+		});
+		expect(await api.enqueueDelegated!(lease, target, [update])).toBe('committed');
+		const ids = ['tmp_draft', 'mapped', 'tmp_old', 'mapped-old'];
+		// Stage all five rows at the same version. A deletion without an
+		// observed version must leave any subsequently inserted row alone.
+		const version = 7;
+		const insert = sqlite.prepare('INSERT INTO messages(id,version) VALUES (?,?)');
+		for (const id of [...ids, 'neighbor']) insert.run(id, version);
+		sqlite.exec("INSERT INTO optional_jobs(job_id,account_id,work_class,state,trigger_generation,coalescing_key,deadline_utc,lease_owner,lease_expires_at_ms) VALUES ('j','12','background','running',1,'job','2099-01-01','holder',200)");
+		const remove = (id: string) => store.commitMailPage!([{ kind: 'delete', id, expectedVersion: version, postImage: null }], {
+			jobId: 'j', accountId: bob.mailboxId, generation: 1, fence: { owner: 'holder', leaseExpiresAtMs: 200 }, nowUtcMs: 100
+		}, { version: 1, cursor: 'after' });
+		for (const status of ['pending', 'awaiting_receipt']) {
+			const before = stored();
+			expect(before[1].status).toBe(status);
+			expect(await api.pending(bob)).toEqual(silent);
+			await expect(store.pendingMessageIds()).rejects.toThrow();
+			for (const actor of [lease, bob]) expect(await store.pendingMessageIds(actor)).toEqual(new Set(ids));
+			for (const id of ids) expect((await remove(id)).kind).toBe('stale-generation');
+			expect(sqlite.prepare('SELECT checkpoint_cursor FROM optional_jobs').get()?.checkpoint_cursor).toBeNull();
+			expect(stored()).toEqual(before);
+			if (status === 'pending') await api.claim(lease, (await api.pending(lease)).rows[0]);
+		}
+		expect((await remove('neighbor')).kind).toBe('committed');
+		expect(sqlite.prepare('SELECT checkpoint_cursor FROM optional_jobs').get()?.checkpoint_cursor).toBe('after');
+		expect(sqlite.prepare('SELECT id FROM messages').all().map(row => row.id).sort()).toEqual([...ids].sort());
+	});
+
+	it('hides a busy delegated claim and refuses readback redirected to a different target', async () => {
+		const { queue, api, lease, db } = setup();
+		queue[0].payload = encoded;
+		const row = (await api.pending(lease)).rows[0];
+		expect(row).toMatchObject({ id: 1, personal: true, delegatedTarget: target });
+		let during: Awaited<ReturnType<typeof api.pending>> | undefined;
+		db.transactionBatch.mockImplementationOnce(async () => {
+			during = await api.pending(lease);
+			queue[0].status = text('awaiting_receipt');
+			queue[0].payload = text(JSON.stringify({
+				...update.payload, acct: '23', _sjOwner: { ...marker, targetId: '23' }
+			}));
+			return 1;
+		});
+		expect(await api.claim(lease, row)).toBe('unknown');
+		expect(during).toEqual(silent);
+		expect(await api.pending(lease)).toEqual(silent);
+		expect(await api.settle(lease, row, 'ack')).toBe('stale');
+	});
+
+	it('validates each delegated diagnostic before hiding it and leaves personal and quarantine neighbors intact', async () => {
+		const { api, store, db, lease, issues } = setup();
+		const delegated = { ...issue, id: 2, payload: encoded };
+		issues.push(delegated, { ...issue, id: 3, payload: text(JSON.stringify(update.payload)) },
+			{ ...issue, id: 4, payload: text(JSON.stringify({ id: 'missing', patch: {} })) });
+		const before = structuredClone(issues);
+		expect(await api.issues(lease)).toEqual({ rows: [expect.objectContaining({ id: 1 })], incomplete: false });
+		expect((await store.listSyncIssues()).map(row => row.id)).toEqual([4]);
+		for (const id of [1, 2, 3]) await expect(store.clearSyncIssue(id)).rejects.toThrow();
+		expect(issues).toEqual(before);
+		expect(db.exec).not.toHaveBeenCalled();
+		for (const damaged of [
+			{ kind: text('wrong') }, { error: text('private') }, { id: 0 }, { created_at: null },
+			{ action_type: text('emailSetDestroy') }, { action_type: text('other') }
+		]) {
+			issues[1] = { ...delegated, ...damaged };
+			expect(await api.issues(lease)).toEqual({ rows: [expect.objectContaining({ id: 1 })], incomplete: true });
+		}
+		await store.clearSyncIssue(4);
+		expect(db.exec).toHaveBeenCalledOnce();
+	});
+
+	it('requires an exact, distinct target and canonical owner on enqueue and on disk', async () => {
+		const { api, store, lease, db, queue } = setup();
+		const rejected = async (payload: Record<string, unknown>, storedOwner: unknown, targetId = target) => {
+			await expect(api.enqueueDelegated!(lease, targetId, [{ ...update, payload }])).rejects.toThrow('Mail queue unavailable');
+			queue[0].payload = text(JSON.stringify({ ...payload, _sjOwner: storedOwner }));
+			expect(await api.pending(lease)).toEqual({ ...silent, incomplete: true });
+			expect(await store.listPendingOps()).toEqual([]);
+		};
+		for (const id of [owner.mailboxId, '0', '022', ' 22', '22 ', '-1', '9223372036854775808', 22, null]) {
+			await rejected({ ...update.payload, acct: id }, { ...marker, targetId: id }, id as string);
+		}
+		for (const payload of [{ ...update.payload, acct: null }, { ...update.payload, acct: '23' },
+			{ id: 'a', patch: {} }, { ...update.payload, patch: { _sjOwner: marker } }]) {
+			await rejected(payload, marker);
+		}
+		for (const bad of [{ ...marker, v: 1 }, { ...marker, grants: [] }, { v: 2, ...owner },
+			{ ...marker, userId: 0 }, { ...marker, origin: 'https://mail.example.test/path' }]) {
+			queue[0].payload = text(JSON.stringify({ ...update.payload, _sjOwner: bad }));
+			expect(await api.pending(lease)).toEqual({ ...silent, incomplete: true });
+		}
+		await expect(api.enqueueDelegated!(lease, target, [{
+			...update, payload: { ...update.payload, _sjOwner: marker }
+		}])).rejects.toThrow();
+		await expect(api.enqueue(lease, [update])).rejects.toThrow();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		const maximum = '9223372036854775807';
+		expect(await api.enqueueDelegated!(lease, maximum, [{
+			...update, payload: { ...update.payload, acct: maximum }
+		}])).toBe('committed');
+	});
+
+	it('rejects unresolved submission references before enqueue and when decoding stored operations and issues', async () => {
+		const { api, queue, db, issues, lease } = setup();
+		const type = 'emailSubmissionSet';
+		for (const emailId of [undefined, null, 17, '', '   ', 'tmp_1', '#draft', ' tmp_1', ' draft', 'draft ']) {
+			const sub = emailId === undefined ? {} : { emailId };
+			const payload = { key: 'send', sub, idempotencyKey: 'once', acct: target };
+			await expect(api.enqueueDelegated!(lease, target, [update, { type, payload }])).rejects.toThrow('Mail queue unavailable');
+			const body = text(JSON.stringify({ ...payload, _sjOwner: marker }));
+			queue[0] = { ...pending, type: text(type), payload: body };
+			issues[0] = { ...issue, action_type: text(type), payload: body };
+			expect(await api.pending(lease)).toEqual({ ...silent, incomplete: true });
+			expect(await api.issues(lease)).toEqual({ rows: [], incomplete: true });
+		}
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+	});
+
+	it('preflights the complete delegated batch and rolls back every insert on a second-row failure', async () => {
+		const { sqlite, lease, api, transactionBatch, stored } = delegatedStore();
+		const many = Array.from({ length: 65 }, () => update);
+		const large = { ...update, payload: { ...update.payload, patch: { subject: 'a'.repeat(524_288) } } };
+		for (const commands of [[], many, [large], [update, action]]) {
+			await expect(api.enqueueDelegated!(lease, target, commands)).rejects.toThrow('Mail queue unavailable');
+		}
+		expect(transactionBatch).not.toHaveBeenCalled();
+		sqlite.exec("CREATE TRIGGER refuse BEFORE INSERT ON action_queue WHEN NEW.type = 'emailSetDestroy' BEGIN SELECT RAISE(ABORT, 'quota'); END");
+		expect(await api.enqueueDelegated!(lease, target, [
+			update, { type: 'emailSetDestroy', payload: { id: 'delete', acct: target } }
+		])).toBe('unknown');
+		expect(transactionBatch).toHaveBeenCalledOnce();
+		expect(stored()).toEqual([]);
 	});
 });
 
