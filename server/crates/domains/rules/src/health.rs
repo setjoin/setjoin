@@ -78,38 +78,43 @@ pub fn diagnose(
                 findings.push(Finding::Dead { rule_id });
             }
         }
-        let Some(terms) = stable_conjunction(rule.conditions) else {
+        let Some(terms) = conjunction(rule.conditions) else {
             continue;
         };
         if !rule.dismissed {
             if let Some((by, _)) = stops
                 .iter()
-                .find(|(_, required)| required.iter().all(|leaf| terms.contains(leaf)))
+                .find(|(_, required)| required.iter().all(|leaf| terms.equalities.contains(leaf)))
             {
                 findings.push(Finding::Shadowed { rule_id, by: *by });
             }
         }
-        if rule.stop_processing {
-            stops.push((rule_id, terms));
+        if rule.stop_processing && !terms.excludes_protected {
+            stops.push((rule_id, terms.equalities));
         }
     }
     Ok(findings)
 }
 
-// Prove only implication between positive conjunctions of stable literal
-// comparisons. Earlier actions can change "protected". PostgreSQL alone
-// validates regexes and numeric casts. Unknown expressions supply no proof.
-fn stable_conjunction(program: &RuleConditionProgram) -> Option<Vec<&RuleConditionLeaf>> {
+// The replay exception narrows a later rule without relaxing its required
+// equalities. It cannot prove an earlier stop because protection can change.
+#[derive(Default)]
+struct Conjunction<'a> {
+    equalities: Vec<&'a RuleConditionLeaf>,
+    excludes_protected: bool,
+}
+
+fn conjunction(program: &RuleConditionProgram) -> Option<Conjunction<'_>> {
     input::validate_programs(Some(program), None, true).ok()?;
-    let mut leaves = Vec::new();
+    let mut terms = Conjunction::default();
     match program {
-        RuleConditionProgram::RuleConditionNodeArray(nodes) => collect(nodes, &mut leaves)?,
+        RuleConditionProgram::RuleConditionNodeArray(nodes) => collect(nodes, &mut terms)?,
         RuleConditionProgram::RuleConditionGroup(group) => {
-            collect(and_children(group)?, &mut leaves)?
+            collect(and_children(group)?, &mut terms)?
         }
-        RuleConditionProgram::RuleConditionLeaf(leaf) => leaves.push(leaf),
+        RuleConditionProgram::RuleConditionLeaf(leaf) => terms.equalities.push(leaf),
     }
-    let stable = leaves.iter().all(|leaf| {
+    let stable = terms.equalities.iter().all(|leaf| {
         leaf.op == "equals"
             && matches!(
                 leaf.field.as_str(),
@@ -117,21 +122,30 @@ fn stable_conjunction(program: &RuleConditionProgram) -> Option<Vec<&RuleConditi
             )
             && matches!(&leaf.value, Some(RuleConditionValue::String(s)) if !s.trim().is_empty())
     });
-    stable.then_some(leaves)
+    stable.then_some(terms)
 }
 
 fn and_children(group: &RuleConditionGroup) -> Option<&[RuleConditionNode]> {
     matches!(group.operator, None | Some(RuleConditionOperator::AND)).then_some(&group.conditions)
 }
 
-fn collect<'a>(
-    nodes: &'a [RuleConditionNode],
-    leaves: &mut Vec<&'a RuleConditionLeaf>,
-) -> Option<()> {
+fn replay_exception(group: &RuleConditionGroup) -> bool {
+    group.operator == Some(RuleConditionOperator::NOT)
+        && matches!(
+            group.conditions.as_slice(),
+            [RuleConditionNode::RuleConditionLeaf(leaf)]
+                if leaf.field == "protected" && leaf.op == "is_true" && leaf.value.is_none()
+        )
+}
+
+fn collect<'a>(nodes: &'a [RuleConditionNode], terms: &mut Conjunction<'a>) -> Option<()> {
     for node in nodes {
         match node {
-            RuleConditionNode::RuleConditionLeaf(leaf) => leaves.push(leaf),
-            RuleConditionNode::RuleConditionGroup(group) => collect(and_children(group)?, leaves)?,
+            RuleConditionNode::RuleConditionLeaf(leaf) => terms.equalities.push(leaf),
+            RuleConditionNode::RuleConditionGroup(group) if replay_exception(group) => {
+                terms.excludes_protected = true;
+            }
+            RuleConditionNode::RuleConditionGroup(group) => collect(and_children(group)?, terms)?,
         }
     }
     Some(())

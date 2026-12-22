@@ -208,10 +208,16 @@ fn every_probe_must_scan_the_same_population_even_after_a_safe_prefix() {
         let domain = report(&inputs[2], &hit);
         assert_eq!(probes.suggestion(&[list]), None);
         assert_eq!(probes.suggestion(&[list, address]), Some(&inputs[1]));
-        assert_eq!(probes.suggestion(&[list, address, domain]), Some(&inputs[1]));
+        assert_eq!(
+            probes.suggestion(&[list, address, domain]),
+            Some(&inputs[1])
+        );
         assert_eq!(probes.suggestion(&[address, list]), None);
         assert_eq!(probes.suggestion(&[list, address, domain, domain]), None);
-        assert_eq!(probes.suggestion(&[list, report(&inputs[1], &changed)]), None);
+        assert_eq!(
+            probes.suggestion(&[list, report(&inputs[1], &changed)]),
+            None
+        );
         assert_eq!(
             probes.suggestion(&[list, address, report(&inputs[2], &changed)]),
             None
