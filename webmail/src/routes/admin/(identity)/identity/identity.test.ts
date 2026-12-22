@@ -754,4 +754,11 @@ describe('admin identity workflows', () => {
 		await fireEvent.keyDown(tabs.at(-1)!, { key: 'Home' });
 		expect(tabs[0]).toHaveFocus();
 	});
+
+	it('labels audit event actions as actions when no result is supplied', async () => {
+		await renderIdentityConsole({ initialSection: 'audit' });
+		expect(await screen.findByText('1 of 1 loaded events match the current filters.')).toBeInTheDocument();
+		expect(screen.getByRole('columnheader', { name: 'Action' })).toBeInTheDocument();
+		expect(screen.queryByRole('columnheader', { name: 'Outcome' })).not.toBeInTheDocument();
+	});
 });
