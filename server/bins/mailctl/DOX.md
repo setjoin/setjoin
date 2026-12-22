@@ -189,6 +189,12 @@ channel and time. Keep canonical signed JSON separate from console rendering.
 Replacement checks the displaced inode before deletion and restores an
 intervening target on a race. Preserve that entry on rollback failure.
 
+Exchange HTML reports are self-contained. A0 uses English or Simplified
+Chinese and V1 uses Simplified Chinese. Keep one main region and a device
+viewport. Wrap long fields and confine horizontal scrolling to the named,
+keyboard-focusable results area. Preserve row order, displayed values,
+assessment decisions and the digest of the input evidence.
+
 Exchange A0 reports cannot be imported. V1 validates registry, catalog,
 support cell, collector, artifact digests and probe denominator before
 explicit authenticated import. A0 raw JSON facts retain lexical order and

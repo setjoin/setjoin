@@ -13,6 +13,12 @@ and HTTP headers through [surface](../../http-adapters/src/surface.rs),
   `/api/redoc.standalone.js`, `/api/logo.svg`, two `/api/fonts/` files,
   `/favicon.ico` and `/downloads/asset/{asset}`. `/downloads` and
   `/downloads/{platform}` accept GET and return 405 for HEAD.
+- The English [API reader](src/redoc.html) renders the public YAML with
+  the bundled Redoc script, logo and fonts. Keep vendor attribution local
+  until the reader chooses to follow its link. Preserve operation anchors,
+  examples and parameters. Name each format selector in its operation.
+  Keyboard users can close mobile navigation with Escape and retain focus
+  in the same selector when Redoc replaces it during a format change.
 - Update both formats and both audiences when retiring paths and schemas.
   [Asset tests](tests/units.rs) check the embedded documents. Run the
   `suite_static_misc` OpenAPI cases against the mounted listener as well.
