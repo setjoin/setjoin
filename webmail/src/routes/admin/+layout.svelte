@@ -117,6 +117,7 @@
 	}
 
 	function switchConsole(id: ConsoleId) {
+		mobileOpen = false;
 		activeConsole = id;
 		const def = CONSOLES.find((c) => c.id === id);
 		if (def && def.items.length > 0) {
