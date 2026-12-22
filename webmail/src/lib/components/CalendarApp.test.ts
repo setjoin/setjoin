@@ -793,7 +793,7 @@ describe('CalendarApp', () => {
 			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-06-15T17:00' } });
 			for (const [query, name] of [['Riley', 'Riley Chen'], ['Morgan', 'Morgan Diaz']] as const) {
 				await fireEvent.input(lookup.getByLabelText(/search/i), { target: { value: query } });
-				await waitFor(() => expect(search).toHaveBeenCalledWith(query));
+				await waitFor(() => expect(search).toHaveBeenCalledWith(query, expect.any(AbortSignal), expect.any(Function)));
 				await fireEvent.click(await lookup.findByText(name));
 			}
 			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
