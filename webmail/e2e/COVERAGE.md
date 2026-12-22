@@ -23,7 +23,7 @@ Cartesian product.
 | `main`          | Seeded gateway, authserver, PostgreSQL, SeaweedFS | Serial user/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health |
 | `user-parallel` | Disposable stack, three workers by default | Four isolated worker identities (`e2e-w0`..`e2e-w3`), self-seeding CRUD and network resilience |
 | `ca`            | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
-| `csp`           | Production static build                           | Hash-only script CSP and bootability                                                               |
+| `csp`           | Production static build                           | Hash-only script CSP, boot and isolated POST continuation                                                               |
 | `onboarding`    | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
 | `meet`          | Pinned real LiveKit SFU                           | Two members/media, lock/unlock, kick/BZ186, re-admit, guest lobby/kick/re-knock, end/terminal view |
 
