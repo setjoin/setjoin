@@ -351,4 +351,115 @@ describe('message trace page', () => {
 		expect(api.exportCSV).not.toHaveBeenCalled();
 		expect(api.download).not.toHaveBeenCalled();
 	});
+	it('ignores an older timeline completion after A-B-A reselection', async () => {
+		const staleTimeline = {
+			messageId: records[0].messageId,
+			events: [{ event: 'bounced', rcptAddr: 'stale-recipient@example.test', fromAddr: 'stale-sender@example.test', remoteHost: null, details: null, occurredAt: '2026-07-22T09:00:00Z' }],
+			queue: null,
+			multiRecipient: false,
+		};
+		const freshTimeline = {
+			messageId: records[0].messageId,
+			events: [{ event: 'delivered', rcptAddr: 'fresh-recipient@example.test', fromAddr: 'fresh-sender@example.test', remoteHost: null, details: null, occurredAt: '2026-07-22T10:05:00Z' }],
+			queue: null,
+			multiRecipient: false,
+		};
+		let resolveOldTimeline!: (value: typeof staleTimeline) => void;
+		api.timeline
+			.mockImplementationOnce(() => new Promise((resolve) => { resolveOldTimeline = resolve; }))
+			.mockResolvedValueOnce({ messageId: records[1].messageId, events: [], queue: null, multiRecipient: false })
+			.mockResolvedValueOnce(freshTimeline);
+		render(Page);
+		const first = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
+		const second = screen.getByLabelText(`Show delivery timeline for ${records[1].messageId}`);
+
+		await fireEvent.click(first);
+		await fireEvent.click(second);
+		await waitFor(() => expect(screen.getByText('No delivery events recorded for this message.')).toBeInTheDocument());
+		await fireEvent.click(first);
+		await waitFor(() => expect(api.timeline).toHaveBeenCalledTimes(3));
+		expect(api.timeline).toHaveBeenNthCalledWith(1, records[0].messageId);
+		expect(api.timeline).toHaveBeenNthCalledWith(2, records[1].messageId);
+		expect(api.timeline).toHaveBeenNthCalledWith(3, records[0].messageId);
+		expect(await screen.findByText('fresh-recipient@example.test')).toBeInTheDocument();
+		expect(screen.getAllByRole('list', { name: 'Delivery timeline' })).toHaveLength(1);
+
+		resolveOldTimeline(staleTimeline);
+		await Promise.resolve();
+		await tick();
+
+		expect(screen.queryByText('stale-recipient@example.test')).toBeNull();
+		expect(screen.queryByText('stale-sender@example.test')).toBeNull();
+		expect(screen.getByText('fresh-recipient@example.test')).toBeVisible();
+		expect(screen.getAllByRole('list', { name: 'Delivery timeline' })).toHaveLength(1);
+		expect(first).toHaveAttribute('aria-expanded', 'true');
+		expect(second).toHaveAttribute('aria-expanded', 'false');
+	});
+
+	it('rejects a mismatched timeline message ID without displaying unrelated content', async () => {
+		const mismatchedMessageId = 'mismatched-message-abcdefghijklmnopqrstuvwxyz';
+		api.timeline.mockResolvedValueOnce({
+			messageId: mismatchedMessageId,
+			events: [{ event: 'delivered', rcptAddr: 'unrelated-recipient@example.test', fromAddr: 'unrelated-sender@example.test', remoteHost: null, details: null, occurredAt: '2026-07-22T10:00:00Z' }],
+			queue: null,
+			multiRecipient: false,
+		});
+		render(Page);
+		const trigger = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
+		await fireEvent.click(trigger);
+		await waitFor(() => expect(api.timeline).toHaveBeenCalledWith(records[0].messageId));
+		await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+
+		expect(screen.queryByText('unrelated-recipient@example.test')).toBeNull();
+		expect(screen.queryByText('unrelated-sender@example.test')).toBeNull();
+		expect(screen.queryByText(mismatchedMessageId)).toBeNull();
+		expect(screen.queryByRole('list', { name: 'Delivery timeline' })).toBeNull();
+		expect(screen.queryByText('Loading delivery timeline…')).toBeNull();
+		expect(trigger).toHaveAttribute('aria-expanded', 'true');
+	});
+
+	it('does not download a stale CSV preparation after the draft changes', async () => {
+		let resolveExport!: (value: Blob) => void;
+		api.exportCSV.mockImplementationOnce(() => new Promise<Blob>((resolve) => { resolveExport = resolve; }));
+		render(Page);
+		const table = await screen.findByRole('table');
+		expect(within(table).getByText('delivered')).toBeVisible();
+
+		const exportButton = screen.getByRole('button', { name: /export csv/i });
+		await fireEvent.click(exportButton);
+		await waitFor(() => expect(api.exportCSV).toHaveBeenCalledTimes(1));
+		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'draft-filter@example.test' } });
+		expect(exportButton).toBeDisabled();
+
+		resolveExport(new Blob(['stale csv']));
+		await Promise.resolve();
+		await tick();
+
+		expect(api.download).not.toHaveBeenCalled();
+		expect(within(screen.getByRole('table')).getByText('delivered')).toBeVisible();
+		expect(exportButton).toBeDisabled();
+	});
+
+	it('keeps the committed table and ignores a stale export rejection after the draft changes', async () => {
+		let rejectExport!: (reason: Error) => void;
+		api.exportCSV.mockImplementationOnce(() => new Promise<Blob>((_resolve, reject) => { rejectExport = reject; }));
+		render(Page);
+		const table = await screen.findByRole('table');
+		expect(within(table).getByText('delivered')).toBeVisible();
+
+		const exportButton = screen.getByRole('button', { name: /export csv/i });
+		await fireEvent.click(exportButton);
+		await waitFor(() => expect(api.exportCSV).toHaveBeenCalledTimes(1));
+		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'draft-filter@example.test' } });
+		expect(exportButton).toBeDisabled();
+
+		rejectExport(new Error('stale export failed'));
+		await Promise.resolve();
+		await tick();
+
+		expect(screen.queryByText('stale export failed')).toBeNull();
+		expect(api.download).not.toHaveBeenCalled();
+		expect(within(screen.getByRole('table')).getByText('delivered')).toBeVisible();
+		expect(exportButton).toBeDisabled();
+	});
 });
