@@ -440,11 +440,11 @@ describe('/settings/rules', () => {
 		expect((screen.getAllByLabelText('Action') as HTMLSelectElement[]).map((select) => select.value)).toEqual([
 			'categorize', 'categorize', 'archive', 'move_to'
 		]);
-		const categories = screen.getAllByLabelText('Category') as HTMLInputElement[];
+		const categories = screen.getAllByLabelText('Label') as HTMLInputElement[];
 		expect(categories).toHaveLength(2);
 		expect(categories[0]).toHaveValue('');
 		expect(categories[1]).toHaveValue('Receipts');
-		expect(screen.getByLabelText('Folder')).toHaveValue('  Keep  ');
+		expect(screen.getByLabelText('Folder or tag name')).toHaveValue('  Keep  ');
 
 		await fireEvent.input(categories[0], { target: { value: 'Triaged' } });
 		const expectedProgram = { conditions, actions: savedActions };
@@ -462,6 +462,6 @@ describe('/settings/rules', () => {
 			actions: savedActions,
 		};
 		await waitFor(() => expect(api.updateRule).toHaveBeenCalledExactlyOnceWith(71, expectedInput));
-		await waitFor(() => expect(toasts.find((item) => item.message === 'Rule updated')).toBeDefined());
+		await waitFor(() => expect(toasts.find((item) => item.message === 'Rule saved')).toBeDefined());
 	});
 });
