@@ -85,6 +85,21 @@ describe('JMAP helper boundary fallbacks', () => {
 		expect(await emailDeletedQuery()).toEqual({ list: [] });
 	});
 
+	it('preserves missing collections for unguarded metadata reads outside All Mail', async () => {
+		const send = vi.fn()
+			.mockResolvedValueOnce(ok('Email/query', { accountId: '42' }))
+			.mockResolvedValueOnce(ok('Email/get', { accountId: '42' }))
+			.mockResolvedValueOnce(ok('SearchSnippet/get', { accountId: '42' }));
+		vi.stubGlobal('fetch', send);
+		const options = { accountId: '42', errorPolicy: 'throw' as const };
+		await expect(emailQuery({}, null, 12, 0, undefined, options))
+			.resolves.toEqual({ ids: [], total: undefined, position: undefined });
+		await expect(emailGet(['7'], ['id'], undefined, options)).resolves.toEqual([]);
+		await expect(searchSnippetGet({ text: 'Harbor' }, ['7'], options)).resolves.toEqual([]);
+		const args = JSON.parse(send.mock.calls[0][1].body).methodCalls[0][1];
+		expect(args.filter).toEqual({});
+	});
+
 	it('preserves explicit optional query, paging, and date-range arguments', async () => {
 		const fetchMock = vi.fn().mockResolvedValue(ok());
 		vi.stubGlobal('fetch', fetchMock);

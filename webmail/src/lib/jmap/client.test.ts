@@ -17,6 +17,8 @@ import {
 	emailQuery,
 	emailChanges,
 	emailGetWithState,
+	mailboxState,
+	searchSnippetGet,
 	type MailReadOptions,
 	emailGet,
 	calendarGet,
@@ -362,6 +364,14 @@ describe('jmap client', () => {
 				args: { ids: ['7'], properties: ['id', 'subject'] },
 				result: messages,
 			},
+			{
+				method: 'SearchSnippet/get',
+				read: async (options: MailReadOptions) => ({
+					list: await searchSnippetGet({ inAllMail: true, text: 'Harbor' }, ['7'], options),
+				}),
+				args: { filter: { inAllMail: true, text: 'Harbor' }, emailIds: ['7'] },
+				result: { list: [{ emailId: '7', subject: 'Harbor', preview: '<mark>Harbor</mark>' }] },
+			},
 		];
 		const live: MailReadOptions = { accountId: '42', errorPolicy: 'throw', stillCurrent: () => true };
 		const reply = (methodResponses: unknown[]) => ({
@@ -491,6 +501,119 @@ describe('jmap client', () => {
 				.rejects.toMatchObject({ name: 'AbortError' });
 			expect(recover).toHaveBeenCalledTimes(phase === 'recovery' ? 1 : 0);
 			expect(fetch).toHaveBeenCalledTimes(phase === 'recovery' ? 1 : 0);
+		});
+	});
+
+	describe('guarded All Mail pages', () => {
+		const live: MailReadOptions = { accountId: '42', errorPolicy: 'throw', stillCurrent: () => true };
+		const filter = { inAllMail: true, inMailbox: '13', text: 'Harbor' };
+		const page = (position = 2) => emailQuery(filter, null, 2, position, undefined, live);
+		const response = (name: string, fields: object, call = '0') => ({
+			ok: true, status: 200,
+			json: async () => ({ methodResponses: [[name, { accountId: '42', ...fields }, call]] }),
+		});
+
+		it('preserves the server page position, total and state across label and text narrowing', async () => {
+			const fetch = vi.fn()
+				.mockResolvedValueOnce(response('Email/query', { ids: ['8', '7'], position: 2, total: 4, state: '16' }))
+				.mockResolvedValueOnce(response('Email/query', { ids: [], position: 0, total: 0, queryState: '17' }));
+			vi.stubGlobal('fetch', fetch);
+			await expect(page()).resolves.toEqual({ ids: ['8', '7'], position: 2, total: 4, queryState: '16' });
+			await expect(page(0)).resolves.toEqual({ ids: [], position: 0, total: 0, queryState: '17' });
+			expect(JSON.parse(fetch.mock.calls[0][1].body).methodCalls).toEqual([['Email/query', {
+				accountId: '42', filter: { inAllMail: true, inMailbox: '13', text: 'Harbor' },
+				position: 2, limit: 2, sort: [{ property: 'receivedAt', isAscending: false }],
+			}, '0']]);
+		});
+
+		it.each([
+			['missing IDs', { total: 2, position: 2 }],
+			['null IDs', { ids: null, total: 2, position: 2 }],
+			['scalar IDs', { ids: '7', total: 3, position: 2 }],
+			['non-string ID', { ids: [7], total: 3, position: 2 }],
+			['blank ID', { ids: ['  '], total: 3, position: 2 }],
+			['duplicate ID', { ids: ['7', '7'], total: 4, position: 2 }],
+			['too many IDs', { ids: ['7', '8', '9'], total: 5, position: 2 }],
+			['missing total', { ids: ['7'], position: 2 }],
+			['negative total', { ids: [], total: -1, position: 2 }],
+			['fractional total', { ids: ['7'], total: 3.5, position: 2 }],
+			['unsafe total', { ids: ['7'], total: Number.MAX_SAFE_INTEGER + 1, position: 2 }],
+			['text total', { ids: ['7'], total: '3', position: 2 }],
+			['missing position', { ids: ['7'], total: 3 }],
+			['different position', { ids: ['7'], total: 3, position: 0 }],
+			['text position', { ids: ['7'], total: 3, position: '2' }],
+			['page beyond its total', { ids: ['7'], total: 2, position: 2 }],
+			['empty page before its total', { ids: [], total: 3, position: 2 }],
+		] as const)('rejects %s without manufacturing an empty page', async (_case, fields) => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Email/query', fields)));
+			await expect(page()).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('accepts partial, reordered hydration with an explicitly vanished message', async () => {
+			const list = [{ id: '9', subject: 'Later' }, { id: '7', subject: 'Earlier' }];
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Email/get', { list, state: '18', notFound: ['8'] })));
+			await expect(emailGetWithState(['7', '8', '9'], undefined, undefined, live))
+				.resolves.toEqual({ list, state: '18' });
+		});
+
+		it.each([
+			['missing list', {}],
+			['null list', { list: null }],
+			['non-list response', { list: {} }],
+			['null message', { list: [null] }],
+			['unidentified message', { list: [{}] }],
+			['numeric message ID', { list: [{ id: 7 }] }],
+			['extra message', { list: [{ id: '7' }, { id: '11' }] }],
+			['repeated message', { list: [{ id: '7' }, { id: '7' }] }],
+		] as const)('rejects Email/get with %s', async (_case, fields) => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Email/get', { state: '18', ...fields })));
+			await expect(emailGetWithState(['7'], undefined, undefined, live)).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		const snippet = { emailId: '7', subject: 'Harbor', preview: 'Harbor preview' };
+		it.each([
+			['missing list', {}],
+			['unrelated message', { list: [{ ...snippet, emailId: '8' }] }],
+			['duplicate highlight', { list: [snippet, snippet] }],
+			['invalid subject', { list: [{ ...snippet, subject: null }] }],
+			['invalid preview', { list: [{ ...snippet, preview: [] }] }],
+		] as const)('rejects an optional SearchSnippet/get with %s', async (_case, fields) => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('SearchSnippet/get', fields)));
+			await expect(searchSnippetGet(filter, ['7'], live)).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('cancels highlights before dispatch and while decoding the body', async () => {
+			const cancelled = new AbortController();
+			cancelled.abort();
+			const active = new AbortController();
+			const fetch = vi.fn().mockResolvedValue({
+				ok: true, status: 200,
+				json: async () => {
+					active.abort();
+					return { methodResponses: [['SearchSnippet/get', { accountId: '42', list: [snippet] }, '0']] };
+				},
+			});
+			vi.stubGlobal('fetch', fetch);
+			await expect(searchSnippetGet(filter, ['7'], live, cancelled.signal)).rejects.toMatchObject({ name: 'AbortError' });
+			expect(fetch).not.toHaveBeenCalled();
+			await expect(searchSnippetGet(filter, ['7'], live, active.signal)).rejects.toMatchObject({ name: 'AbortError' });
+			expect(fetch).toHaveBeenCalledOnce();
+		});
+
+		it('only anchors a mailbox state from the selected live mailbox and matching call', async () => {
+			const fetch = vi.fn()
+				.mockResolvedValueOnce(response('Mailbox/get', { state: '20', accountId: '3' }))
+				.mockResolvedValueOnce(response('Mailbox/get', { state: '20' }, 'other'))
+				.mockResolvedValueOnce(response('Email/get', { state: '20' }))
+				.mockResolvedValueOnce(response('Mailbox/get', { state: '21', list: [{ id: '13' }] }));
+			vi.stubGlobal('fetch', fetch);
+			await expect(mailboxState(live)).rejects.toThrow('Unconfirmed mail response');
+			await expect(mailboxState(live)).rejects.toThrow('Unconfirmed mail response');
+			await expect(mailboxState(live)).rejects.toThrow('Unconfirmed mail response');
+			await expect(mailboxState(live)).resolves.toBe('21');
+			expect(JSON.parse(fetch.mock.calls[3][1].body).methodCalls).toEqual([
+				['Mailbox/get', { accountId: '42', properties: ['id'] }, '0'],
+			]);
 		});
 	});
 

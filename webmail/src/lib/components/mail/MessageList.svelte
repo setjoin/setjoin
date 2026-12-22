@@ -788,6 +788,13 @@
 		.sj-msglist__thread-header {
 			min-height: var(--touch-target-min);
 		}
+
+		.sj-msglist__load-more-wrap :global(.sj-msglist__load-more) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+			height: auto;
+			white-space: normal;
+		}
 	}
 
 	.sj-msglist__thread-header:focus-visible {

@@ -1754,6 +1754,14 @@
 	}
 
 	/* ── Responsive ── */
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-inbox__shared-strip :global(.sj-iconbtn) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+			flex-shrink: 0;
+		}
+	}
+
 	@media (max-width: 767px) {
 		.sj-inbox__topbar {
 			padding-inline: 8px;
