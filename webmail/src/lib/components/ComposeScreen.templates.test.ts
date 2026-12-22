@@ -13,7 +13,10 @@ const CLEAN = '<p>CLEAN_SENTINEL</p>';
 // (1) it is called with the RAW template body, and (2) its return — not the raw
 // body — is what lands in the editor.
 const sanitizeMock = vi.fn((_h: string) => CLEAN);
-vi.mock('$lib/sanitize', () => ({ sanitizeHTML: (h: string) => sanitizeMock(h) }));
+vi.mock('$lib/sanitize', async (importOriginal) => ({
+	...await importOriginal<typeof import('$lib/sanitize')>(),
+	sanitizeHTML: (h: string) => sanitizeMock(h),
+}));
 
 vi.mock('$lib/jmap/emailTemplates', () => ({
 	emailTemplateList: vi.fn(async () => [
@@ -174,6 +177,171 @@ describe('ComposeScreen — Insert Template (Quick Parts) sanitizes on insert', 
 		await waitFor(() => {
 			const pm = document.querySelector('.ProseMirror');
 			expect(pm?.textContent ?? '').not.toContain('EXCLUDED_REPLY_ONLY_SIGNATURE_TEXT');
+		});
+	});
+	it('selects a matching reply signature arriving after the quoted reply context and preserves the quote', async () => {
+		const { emailGet } = await import('$lib/jmap/client');
+		const replyEmail = {
+			id: 'reply-905.test',
+			from: [{ name: 'Quoted Sender', email: 'quoted-905@example.test' }],
+			bodyText: 'ORIGINAL_QUOTED_REPLY_CONTEXT_905',
+		} as Awaited<ReturnType<typeof emailGet>>[number];
+		let releaseReply: (() => void) | undefined;
+		const replyGate = new Promise<void>((resolve) => {
+			releaseReply = resolve;
+		});
+		vi.mocked(emailGet).mockImplementationOnce(async () => {
+			await replyGate;
+			return [replyEmail];
+		});
+
+		let releaseSignatures: (() => void) | undefined;
+		const signaturesGate = new Promise<void>((resolve) => {
+			releaseSignatures = resolve;
+		});
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url.includes('/api/settings/signatures-list')) {
+				await signaturesGate;
+				return {
+					ok: true, status: 200, text: async () => '',
+					json: async () => [{
+						id: 9053,
+						alias_email: 'sender-905@example.test',
+						signature_text: 'LATE_REPLY_SIGNATURE_905',
+						signature_html: '',
+						default_for: 'reply',
+						is_default: false,
+					}],
+				};
+			}
+			return {
+				ok: true, status: 200, text: async () => '',
+				json: async () => ({ delegates: [], email: 'sender-905@example.test' }),
+			};
+		}));
+
+		composeStore.open({ replyTo: 'reply-905.test', from: 'sender-905@example.test' });
+		render(ComposeScreen);
+		await waitFor(() => screen.getByTestId('compose-screen'));
+		await waitFor(() => expect(document.querySelector('.ProseMirror')).toBeTruthy());
+
+		releaseReply?.();
+		await waitFor(() => {
+			const pm = document.querySelector('.ProseMirror');
+			expect(pm?.textContent ?? '').toContain('ORIGINAL_QUOTED_REPLY_CONTEXT_905');
+		});
+
+		releaseSignatures?.();
+		await fireEvent.click(screen.getByTestId('insert-signature-btn'));
+		await waitFor(() => screen.getByRole('menuitem', { name: 'sender-905@example.test' }));
+
+		const item = screen.getByRole('menuitem', { name: 'sender-905@example.test' });
+		expect(item.getAttribute('aria-current')).toBe('true');
+		await waitFor(() => {
+			const pm = document.querySelector('.ProseMirror');
+			expect(pm?.textContent ?? '').toContain('ORIGINAL_QUOTED_REPLY_CONTEXT_905');
+			expect(pm?.textContent ?? '').toContain('LATE_REPLY_SIGNATURE_905');
+		});
+	});
+
+	it('prefers the reply signature matching the current From alias while ignoring stale legacy flags on explicit roles', async () => {
+		let releaseSignatures: (() => void) | undefined;
+		const signaturesGate = new Promise<void>((resolve) => {
+			releaseSignatures = resolve;
+		});
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url.includes('/api/settings/signatures-list')) {
+				await signaturesGate;
+				return {
+					ok: true, status: 200, text: async () => '',
+					json: async () => [
+						{
+							id: 9054,
+							alias_email: 'other-905@example.test',
+							signature_text: 'OTHER_REPLY_SIGNATURE_905',
+							signature_html: '',
+							default_for: 'reply',
+							is_default: true,
+						},
+						{
+							id: 9055,
+							alias_email: 'sender-905@example.test',
+							signature_text: 'MATCHED_REPLY_SIGNATURE_905',
+							signature_html: '',
+							default_for: 'reply',
+							is_default: false,
+						},
+					],
+				};
+			}
+			return {
+				ok: true, status: 200, text: async () => '',
+				json: async () => ({ delegates: [], email: 'sender-905@example.test' }),
+			};
+		}));
+
+		composeStore.open({ replyTo: 'reply-905.test', from: 'sender-905@example.test' });
+		render(ComposeScreen);
+		await waitFor(() => screen.getByTestId('compose-screen'));
+		await waitFor(() => expect(document.querySelector('.ProseMirror')).toBeTruthy());
+
+		releaseSignatures?.();
+		await fireEvent.click(screen.getByTestId('insert-signature-btn'));
+		await waitFor(() => screen.getByRole('menuitem', { name: 'sender-905@example.test' }));
+		await waitFor(() => screen.getByRole('menuitem', { name: 'other-905@example.test' }));
+
+		expect(screen.getByRole('menuitem', { name: 'sender-905@example.test' }).getAttribute('aria-current')).toBe('true');
+		expect(screen.getByRole('menuitem', { name: 'other-905@example.test' }).getAttribute('aria-current')).toBeNull();
+		await waitFor(() => {
+			const pm = document.querySelector('.ProseMirror');
+			expect(pm?.textContent ?? '').toContain('MATCHED_REPLY_SIGNATURE_905');
+			expect(pm?.textContent ?? '').not.toContain('OTHER_REPLY_SIGNATURE_905');
+		});
+	});
+
+	it('does not auto-select a new-only signature in reply mode despite a matching alias and stale legacy flag, but allows manual insertion', async () => {
+		let releaseSignatures: (() => void) | undefined;
+		const signaturesGate = new Promise<void>((resolve) => {
+			releaseSignatures = resolve;
+		});
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url.includes('/api/settings/signatures-list')) {
+				await signaturesGate;
+				return {
+					ok: true, status: 200, text: async () => '',
+					json: async () => [{
+						id: 9056,
+						alias_email: 'sender-905@example.test',
+						signature_text: 'NEW_ONLY_SIGNATURE_905',
+						signature_html: '',
+						default_for: 'new',
+						is_default: true,
+					}],
+				};
+			}
+			return {
+				ok: true, status: 200, text: async () => '',
+				json: async () => ({ delegates: [], email: 'sender-905@example.test' }),
+			};
+		}));
+
+		composeStore.open({ replyTo: 'reply-905.test', from: 'sender-905@example.test' });
+		render(ComposeScreen);
+		await waitFor(() => screen.getByTestId('compose-screen'));
+		await waitFor(() => expect(document.querySelector('.ProseMirror')).toBeTruthy());
+
+		releaseSignatures?.();
+		await fireEvent.click(screen.getByTestId('insert-signature-btn'));
+		await waitFor(() => screen.getByRole('menuitem', { name: 'sender-905@example.test' }));
+
+		const item = screen.getByRole('menuitem', { name: 'sender-905@example.test' });
+		expect(item.getAttribute('aria-current')).toBeNull();
+		expect(document.querySelector('.ProseMirror')?.textContent ?? '').not.toContain('NEW_ONLY_SIGNATURE_905');
+
+		await fireEvent.click(item);
+		await waitFor(() => {
+			const pm = document.querySelector('.ProseMirror');
+			expect(pm?.textContent ?? '').toContain('NEW_ONLY_SIGNATURE_905');
 		});
 	});
 });
