@@ -303,8 +303,8 @@ describe('security settings — mutation workflows', () => {
 		await screen.findByText('Office laptop');
 		setLocale('zh');
 		expect(await screen.findByText('安全评分')).toBeVisible();
-		expect(screen.getAllByText('通过')).toHaveLength(2);
-		expect(screen.getAllByText('需要关注')).toHaveLength(2);
+		expect(screen.getAllByText('已通过')).toHaveLength(2);
+		expect(screen.getAllByText('需处理')).toHaveLength(2);
 		await fireEvent.click(screen.getByRole('button', { name: '查看登录历史' }));
 		await waitFor(() => expect(screen.getByTestId('signins-empty').parentElement?.querySelector('h2')).toHaveFocus());
 		setLocale('de');
