@@ -178,6 +178,12 @@ from `webmail/` after installing dependencies, building the SPA and provisioning
 Chromium. The new namespace has its own loopback device. Use the normal
 supported runner for live stack checks and qualification.
 
+## Evidence review
+
+[Two admin cases](admin-evidence.spec.ts) run against the local SPA with empty storage and intercepted requests. Test selection, cancellation, a partial hold and the exact downloaded bytes at 390 pixels. At 320 pixels check the three purge outcomes and the refreshed held row. The cases use synthetic data, block live actions and leave server policy unchanged. The PR browser project runs both cases without a seeded login.
+
+Webmail owns the release check for these two routes. On an isolated GitHub-hosted Ubuntu 24.04 Chromium build with empty storage and local fixtures, repeat the actions on /admin/content-search and /admin/ediscovery at 320, 390, 768, 1024 and 1440 pixels and at 640 by 360. Check keyboard, touch, dark and forced colors. Include a long case name, no active cases, a failed read followed by retry, denied search, empty results and a partial action. Confirm the filter gets focus after Adjust search, no action button is obscured, and no result survives a lost grant. Compare the selected IDs and the entire synthetic download. Keep revision, test script, component and browser reports, screenshots and accessibility findings with the review. Missing evidence blocks release.
+
 ## Seeded fixtures (fixtures/seed.sql)
 
 The ordinary stack compares the switch map before and after seeding.
@@ -226,12 +232,6 @@ mailboxes retain their manual refresh contract.
 - `approvals-app.spec.ts` exercises decisions, keyboard access and the required denial reason. The group cases assert a consumed hold, the new revision and exactly one or zero recipient deliveries.
 - `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
 - `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
-
-## Evidence review
-
-[Two admin cases](admin-evidence.spec.ts) run against the local SPA with empty storage and intercepted requests. Test selection, cancellation, a partial hold and the exact downloaded bytes at 390 pixels. At 320 pixels check the three purge outcomes and the refreshed held row. The cases use synthetic data, block live actions and leave server policy unchanged. The PR browser project runs both cases without a seeded login.
-
-Webmail owns the release check for these two routes. On an isolated GitHub-hosted Ubuntu 24.04 Chromium build with empty storage and local fixtures, repeat the actions on /admin/content-search and /admin/ediscovery at 320, 390, 768, 1024 and 1440 pixels and at 640 by 360. Check keyboard, touch, dark and forced colors. Include a long case name, no active cases, a failed read followed by retry, denied search, empty results and a partial action. Confirm the filter gets focus after Adjust search, no action button is obscured, and no result survives a lost grant. Compare the selected IDs and the entire synthetic download. Keep revision, test script, component and browser reports, screenshots and accessibility findings with the review. Missing evidence blocks release.
 
 ## Calendar import receipts
 
