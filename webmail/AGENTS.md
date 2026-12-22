@@ -16,7 +16,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - [3. Local Contracts](DOX.md#3-local-contracts)
   - [Svelte 5 runes (all files)](DOX.md#svelte-5-runes-all-files)
   - [TypeScript](DOX.md#typescript)
-  - [Accessibility](DOX.md#accessibility)
+  - [Accessibility](DOX.md#accessibility) covers visible filter labels, status text and forced colors.
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
@@ -46,7 +46,9 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Apps launcher (`src/routes/apps/+page.svelte`)](DOX.md#apps-launcher-srcroutesappspagesvelte)
   - [Downloads (`src/routes/downloads/+page.svelte`)](DOX.md#downloads-srcroutesdownloadspagesvelte)
   - [User settings and live personal rule previews](DOX.md#user-settings)
+  - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
+    - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
     - [Personal sync issues](DOX.md#personal-sync-issues-and-retries-756), [delegated mail writes](DOX.md#delegated-offline-writes), [device cleanup](DOX.md#device-cleanup-and-sign-in) and [draft ownership](DOX.md#draft-and-message-ownership)
 - [5. Work Guidance](DOX.md#5-work-guidance)
