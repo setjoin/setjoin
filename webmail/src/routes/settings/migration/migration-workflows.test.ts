@@ -145,4 +145,45 @@ describe('migration settings workflows', () => {
 		render(Page);
 		expect(await screen.findByRole('alert')).toHaveTextContent('status offline');
 	});
+	it('invalidates a successful IMAP connection test when the host changes', async () => {
+		vi.mocked(fetch).mockImplementation(async (input) => {
+			if (String(input).endsWith('/test-imap')) return response({ success: true });
+			return response({ status: 'none' });
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await vi.waitFor(() => expect(screen.getByLabelText('IMAP server')).toHaveValue('imap.default.test'));
+		const host = screen.getByLabelText('IMAP server');
+		await fireEvent.input(host, { target: { value: 'imap.original.test' } });
+		await fireEvent.input(screen.getByLabelText('Username / Email'), { target: { value: 'newcomer@example.test' } });
+		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'synthetic-value' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+		expect(await screen.findByText('Connection successful')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Next: Upload data' })).toBeEnabled();
+
+		await fireEvent.input(host, { target: { value: 'imap.updated.test' } });
+		expect(screen.queryByText('Connection successful')).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Next: Upload data' })).toBeDisabled();
+	});
+
+	it('ignores an older pending connection test after the host changes', async () => {
+		let resolveTest: (value: Response) => void = () => {};
+		const pendingTest = new Promise<Response>((resolve) => { resolveTest = resolve; });
+		vi.mocked(fetch).mockImplementation(async (input) => {
+			if (String(input).endsWith('/test-imap')) return pendingTest;
+			return response({ status: 'none' });
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await vi.waitFor(() => expect(screen.getByLabelText('IMAP server')).toHaveValue('imap.default.test'));
+		await fireEvent.input(screen.getByLabelText('IMAP server'), { target: { value: 'imap.before.test' } });
+		await fireEvent.input(screen.getByLabelText('Username / Email'), { target: { value: 'newcomer@example.test' } });
+		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'synthetic-value' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
+		await vi.waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/test-imap'))).toBe(true));
+		await fireEvent.input(screen.getByLabelText('IMAP server'), { target: { value: 'imap.after.test' } });
+		resolveTest(response({ success: true }));
+		await pendingTest;
+		await screen.findByRole('button', { name: 'Test connection' });
+		expect(screen.queryByText('Connection successful')).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Next: Upload data' })).toBeDisabled();
+	});
 });
