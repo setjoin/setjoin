@@ -514,8 +514,8 @@ describe('CalendarApp', () => {
 			expect(screen.getByLabelText('Title')).toHaveValue('Retain this title');
 			expect(screen.getByLabelText('Location')).toHaveValue('Studio');
 			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-21');
-			expect(screen.getAllByLabelText('Time')[0]).toHaveValue('14:15');
-			expect(screen.getAllByLabelText('Time')[1]).toHaveValue('14:45');
+			expect(screen.getByLabelText('Start time')).toHaveValue('14:15');
+			expect(screen.getByLabelText('End time')).toHaveValue('14:45');
 			expect(createEvent).not.toHaveBeenCalled();
 		});
 
@@ -610,6 +610,30 @@ describe('CalendarApp', () => {
 			expect(lookup.getByLabelText('End of working hours')).toHaveValue('09:15');
 			expect(lookup.queryByRole('button', { name: /next dates/i })).toBeNull();
 			expect(findFreeSlots).not.toHaveBeenCalled();
+		});
+
+		it('checks later dates when the first day has only conflicts and ranks free times before conflicts', async () => {
+			const slot = (day: number, minute: number, score: number, conflictCount: number) => ({
+				start: new Date(2026, 5, day, 9, minute).toISOString(),
+				end: new Date(2026, 5, day, 9, minute + 30).toISOString(),
+				score, conflictCount, contiguousFreeMinutes: 30,
+			});
+			vi.mocked(findFreeSlots)
+				.mockResolvedValueOnce(Array.from({ length: 20 }, (_, i) => slot(15, i * 15, 90 - i, 1)))
+				.mockResolvedValueOnce([slot(16, 75, 52, 0)])
+				.mockResolvedValueOnce([slot(17, 150, 81, 0)]);
+			const lookup = await searchThrough('2026-06-18T00:00');
+			await lookup.findByText(/available slots \(20\)/i);
+			expect(findFreeSlots).toHaveBeenCalledTimes(3);
+			for (const args of vi.mocked(findFreeSlots).mock.calls) {
+				expect(args[0].maxSlots).toBe(20);
+			}
+			const results = lookup.getAllByRole('button', { name: /score/i });
+			expect(results).toHaveLength(20);
+			expect(results[0]).toHaveTextContent(/11:30.*12:00/);
+			expect(results[1]).toHaveTextContent(/10:15.*10:45/);
+			expect(results[2]).toHaveTextContent(/09:00.*09:30/);
+			expect(lookup.queryByRole('button', { name: /next dates/i })).toBeNull();
 		});
 
 		it('discloses the first 20 slots and continues on the first unchecked date', async () => {
@@ -771,7 +795,7 @@ describe('CalendarApp', () => {
 
 		it.each([
 			['Title', 0, /title/i], ['Start date', 0, /start date/i],
-			['End date', 0, /end date/i], ['Time', 0, /start time/i], ['Time', 1, /end time/i],
+			['End date', 0, /end date/i], ['Start time', 0, /start time/i], ['End time', 0, /end time/i],
 		] as const)('identifies missing %s input %s while keeping the other fields', async (label, index, message) => {
 			render(CalendarApp);
 			await fireEvent.click(screen.getByText('15'));
@@ -1004,7 +1028,7 @@ describe('CalendarApp', () => {
 			await fireEvent.click(screen.getByRole('button', { name: 'Day' }));
 			await fireEvent.click(screen.getByRole('button', { name: 'Create event at 12:00' }));
 			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-19');
-			expect(screen.getAllByLabelText('Time')[0]).toHaveValue('12:00');
+			expect(screen.getByLabelText('Start time')).toHaveValue('12:00');
 		});
 
 		it('shows midnight and noon on a 24-hour clock', async () => {
@@ -1362,7 +1386,7 @@ describe('CalendarApp', () => {
 		expect(screen.getByText('Room 4')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Create event at 14:00' }));
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeInTheDocument());
-		expect(screen.getAllByLabelText('Time')[0]).toHaveValue('14:00');
+		expect(screen.getByLabelText('Start time')).toHaveValue('14:00');
 	});
 
 	it('renders agenda event/task variants and follows empty agenda state', async () => {
