@@ -70,6 +70,8 @@ describe('Tasks Page - Loading States', () => {
 					responses.push([name, { ids, total: ids.length, position: ids.length }, callId]);
 				} else if (name === 'Task/get') {
 					responses.push([name, { list: tasksList, state: 's1' }, callId]);
+				} else if (name === 'TaskList/get') {
+					responses.push([name, { lists: [] }, callId]);
 				} else if (name === 'Session') {
 					responses.push([name, {
 						accounts: { a1: { name: 'alice@test.local', isPrimary: true } },
