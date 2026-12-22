@@ -1,6 +1,6 @@
 -- pgTAP: SCIM provisioning reducers
 BEGIN;
-SELECT plan(36);
+SELECT plan(38);
 
 -- Directory-sync (scim) provisions ONLY into an already-local domain — it no longer
 -- auto-mints one from the IdP-supplied email (trust-escalation fix). Pre-create it.
@@ -55,6 +55,11 @@ SELECT is((SELECT jsonb_build_array(display_name,job_title,phone,enabled) FROM _
 UPDATE identity_attribute_authority SET local_override_state='active'
 WHERE user_id=(SELECT user_id FROM _original) AND source_id=(SELECT id FROM _scim_source)
   AND link_id=(SELECT link_id FROM _original) AND field='phone';
+SELECT is((SELECT count(*) FROM identity_attribute_authority
+           WHERE user_id=(SELECT user_id FROM _original) AND source_id=(SELECT id FROM _scim_source)
+             AND link_id=(SELECT link_id FROM _original) AND field='phone'
+             AND local_override_state='active'), 1::bigint,
+  'the original source link has exactly one active local phone override');
 CREATE TEMP TABLE _updated AS
 SELECT identity_source_scim_apply(s.id,s.generation,s.update_request,'scim-test-001',
   jsonb_build_object('operation','upsert','email','scimtest@example.com',
@@ -68,6 +73,9 @@ SELECT ok((SELECT u.receipt @> jsonb_build_object(
     'cursorAdvanced',true)
   FROM _updated u CROSS JOIN _original o CROSS JOIN _scim_source s),
   'a later write to the same subject returns the same user and link');
+SELECT is((SELECT ARRAY[user_id,link_id,mailbox_id] FROM _scim_account),
+  (SELECT ARRAY[user_id,link_id,mailbox_id] FROM _original),
+  'the stored user, original source link and primary mailbox survive the update');
 SELECT is((SELECT display_name FROM _scim_account), 'Test User Updated',
   'the source updates the display name');
 SELECT is((SELECT job_title FROM _scim_account), 'Senior Engineer',
