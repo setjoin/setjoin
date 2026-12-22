@@ -237,6 +237,11 @@ export interface JmapMethodResponse {
   >;
   notUpdated?: Record<string, { type: string; description: string }>;
   notDestroyed?: Record<string, { type: string; description: string }>;
+  /** Email/recover and Email/purge report successes and refusals per message. */
+  recovered?: string[];
+  notRecovered?: Record<string, { type: string }>;
+  purged?: string[];
+  notPurged?: Record<string, { type: string }>;
   total?: number;
   position?: number;
   /** Method-level error envelope (the gateway returns name "error" with these). */

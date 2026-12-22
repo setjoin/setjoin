@@ -1,336 +1,443 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
-	import { user } from '$lib/stores/auth';
-	import { loadSession, emailDeletedQuery, emailRecover, emailPurge } from '$lib/jmap/client';
-	import { parseError } from '$lib/errors';
-	import { typedFetch } from '$lib/http';
-	import Icon from '$lib/components/Icon.svelte';
 	import {
-		Card,
-		Table,
-		Button,
-		Checkbox,
-		Badge,
-		Dialog,
-		EmptyState,
-		Spinner,
-		type TableColumn
-	} from '$lib/components/ui';
-	import type { Email } from '$lib/types/jmap';
+		authenticated, authIdentity, authInitializing, impersonating, registerAuthSessionTeardown, user
+	} from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
+	import { captureMailLogin, mailLoginGeneration, personalPrimary } from '$lib/offline/personalSession';
+	import { emailDeletedQuery, emailPurge, emailRecover, isJmapMethodError, loadSession } from '$lib/jmap/client';
+	import { formatNumber, locale, t } from '$lib/i18n';
+	import { Badge, Button, Card, Dialog, EmptyState, ListSkeleton, Table, type TableColumn } from '$lib/components/ui';
+	import type { Email, JmapMethodResponse } from '$lib/types/jmap';
 
-	let emails = $state<Email[]>([]);
-	let loading = $state(false);
-	let error = $state('');
-	let selectedIds = $state<Set<string>>(new Set());
-	let processing = $state<Set<string>>(new Set());
-	let purgeDays = $state(30);
-	let purgeDialog = $state<{ ids: string[] } | null>(null);
+	const PAGE_SIZE = 100;
+	const DAY = 86_400_000;
+	type Row = { id: string; subject: string; sender: string; deleted: number; held: boolean };
+	type Owner = { key: string; email: string; accountId: string; sameLogin: () => boolean };
+	type Action = 'recover' | 'purge';
+	type Outcome = 'recovered' | 'notRecovered' | 'purged' | 'notPurged' | 'unconfirmed';
 
-	const columns: TableColumn[] = [
-		{ key: 'select', label: '' },
-		{ key: 'subject', label: 'Subject' },
-		{ key: 'from', label: 'From' },
-		{ key: 'deleted', label: 'Deleted' },
-		{ key: 'autopurge', label: 'Auto-purge' },
-		{ key: 'actions', label: 'Actions' }
-	];
+	let rows = $state.raw<Row[]>([]);
+	let selected = $state.raw<ReadonlySet<string>>(new SvelteSet<string>());
+	let review = $state.raw<Row[] | null>(null);
+	let receipt = $state.raw<Array<{ row: Row; outcome: Outcome }>>([]);
+	let busy = $state(false);
+	let loading = $state(true);
+	let failure = $state<'discovery' | 'list' | null>(null);
+	let days = $state<number | null>(null);
+	let readOnly = $state(false);
+	let position = $state(0);
+	let total = $state(0);
+	let resultNode = $state<HTMLElement>();
+	let owner: Owner | null = null;
+	let read: AbortController | undefined;
 
-	const rows = $derived(emails as unknown as Array<Record<string, unknown>>);
-	const allSelected = $derived(emails.length > 0 && selectedIds.size === emails.length);
-	const someSelected = $derived(selectedIds.size > 0 && selectedIds.size < emails.length);
+	const selectedRows = $derived(rows.filter((row) => selected.has(row.id)));
+	const containsHold = $derived(selectedRows.some((row) => row.held));
+	const columns: TableColumn[] = $derived([
+		{ key: 'message', label: t('deletedMail.message') },
+		{ key: 'deleted', label: t('deletedMail.deleted') },
+		{ key: 'remaining', label: t('deletedMail.remaining') },
+		{ key: 'actions', label: t('deletedMail.actions') }
+	]);
+	const dates = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium', timeStyle: 'short', hour12: false }));
+	const identity = $derived(
+		!$authInitializing && $authenticated && $user && $user.accountType !== 'guest' && !$jmapSession?.isGuest
+			? JSON.stringify([$mailLoginGeneration, authIdentity($user), $user.email, $impersonating, $user.hasMailbox])
+			: ''
+	);
+	// A fresh discovery supplies the primary. A concurrent shell discovery may
+	// confirm it or supersede it, but cannot substitute a delegated account.
+	const declared = $derived($jmapSession ? personalPrimary($jmapSession) : null);
+	const disabled = $derived($jmapSession?.effectiveCapabilities?.apps?.mail === false);
 
-	onMount(async () => {
-		if (!$user?.hasMailbox) {
-			goto('/apps');
-			return;
-		}
-		try {
-			const session = await typedFetch<{ purgeConfig?: { deletedPurgeDays?: number } }>('/jmap/session', {
-				loginRedirect: null
-			});
-			purgeDays = session.purgeConfig?.deletedPurgeDays ?? 30;
-		} catch {
-			// keep default purgeDays on failure
-		}
-		// Load the JMAP session once on mount (the account id is cached for all
-		// subsequent recover/purge calls), then the deleted list. Guard the
-		// session load: a transient /.well-known/jmap failure must surface as an
-		// error, not reject the async onMount with an unhandled rejection (every
-		// other page that calls loadSession() in onMount guards it the same way).
-		try {
-			await loadSession();
-		} catch (e) {
-			error = parseError(e).message;
-			return;
-		}
-		await loadDeleted();
+	function current(scope: Owner) {
+		return owner === scope && scope.sameLogin() && identity === scope.key &&
+			(!scope.accountId || !declared || declared === scope.accountId) && !disabled;
+	}
+
+	function clearPage() {
+		selected = new SvelteSet<string>();
+		rows = [];
+		review = null;
+	}
+
+	function retire() {
+		owner = null;
+		read?.abort();
+		clearPage();
+		busy = false;
+		loading = true;
+		receipt = [];
+		failure = null;
+		readOnly = false;
+		days = null;
+		total = 0;
+		position = 0;
+	}
+
+	onMount(() => {
+		const unregister = registerAuthSessionTeardown(retire);
+		return () => { unregister(); retire(); };
 	});
 
-	async function loadDeleted() {
-		loading = true;
-		error = '';
+	$effect(() => {
+		const key = identity;
+		const member = $user;
+		const mailbox = declared;
+		const unavailable = disabled;
+		untrack(() => {
+			if (key && member?.hasMailbox && owner?.key === key && !unavailable &&
+				(!mailbox || !owner.accountId || mailbox === owner.accountId)) return;
+			retire();
+			if (!key || !member) return;
+			if (!member.hasMailbox || unavailable) {
+				void goto('/apps');
+				return;
+			}
+			void discover(key, member.email);
+		});
+	});
+
+	async function discover(key: string, email: string) {
+		retire();
+		const scope: Owner = { key, email, accountId: '', sameLogin: captureMailLogin() };
+		owner = scope;
 		try {
-			const res = await emailDeletedQuery(100, 0);
-			emails = (res.list as Email[]) ?? [];
-		} catch (e) {
-			error = parseError(e).message;
-		} finally {
+			// A fresh response bypasses the stale discovery fallback and does
+			// not change the global client account. Bind each call explicitly.
+			const session = await loadSession({ fresh: true, stillCurrent: () => current(scope) });
+			if (!current(scope)) return;
+			const account = personalPrimary(session);
+			if (!account || (declared && account !== declared) || session.username !== scope.email ||
+				session.isGuest || session.effectiveCapabilities?.apps?.mail === false) {
+				failure = 'discovery';
+				loading = false;
+				return;
+			}
+			scope.accountId = account;
+			readOnly = session.accounts[account].isReadOnly === true;
+			const value = session.purgeConfig?.deletedPurgeDays;
+			days = typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2147483647 ? value : null;
+			await loadPage(0);
+		} catch {
+			if (!current(scope)) return;
+			failure = 'discovery';
 			loading = false;
 		}
 	}
 
-	function daysUntilPurge(deletedAt?: string): number {
-		if (!deletedAt) return purgeDays;
-		const deleted = new Date(deletedAt);
-		const purge = new Date(deleted.getTime() + purgeDays * 24 * 60 * 60 * 1000);
-		const now = new Date();
-		const diff = Math.ceil((purge.getTime() - now.getTime()) / (24 * 60 * 60 * 1000));
-		return Math.max(0, diff);
+	function message(value: unknown): Row {
+		const item = value as Partial<Email>;
+		// The guarded query checked each canonical id against the ordered ids.
+		// Retain just the fields used for review, never the message body.
+		if (!item?.id || (item.subject != null && typeof item.subject !== 'string') ||
+			(item.held !== undefined && typeof item.held !== 'boolean') ||
+			(item.from != null && !Array.isArray(item.from))) throw new Error('Invalid deleted message');
+		const sender = item.from?.[0]?.email;
+		return {
+			id: item.id, subject: item.subject ?? '', sender: typeof sender === 'string' ? sender : '',
+			deleted: typeof item.deletedAt === 'string' ? Date.parse(item.deletedAt) : NaN, held: item.held === true
+		};
 	}
 
-	async function recoverOne(id: string) {
-		processing = new Set(processing).add(id);
+	async function loadPage(start: number) {
+		const scope = owner;
+		if (!scope?.accountId || !current(scope) || busy || review) return;
+		read?.abort();
+		const controller = new AbortController();
+		read = controller;
+		const stillCurrent = () => current(scope) && !controller.signal.aborted;
+		loading = true;
+		failure = null;
+		clearPage();
+		position = start;
 		try {
-			await emailRecover([id]);
-			emails = emails.filter((e) => e.id !== id);
-			const next = new Set(selectedIds);
-			next.delete(id);
-			selectedIds = next;
-		} catch (e) {
-			error = parseError(e).message;
+			const query = (at: number) => emailDeletedQuery(PAGE_SIZE, at, controller.signal, {
+				accountId: scope.accountId, stillCurrent, errorPolicy: 'throw'
+			});
+			let page = await query(start);
+			if (!stillCurrent()) return;
+			if (start > 0 && !page.list.length) {
+				// The last item on this page may just have been restored.
+				position = Math.floor(Math.max(0, (page.total ?? 0) - 1) / PAGE_SIZE) * PAGE_SIZE;
+				page = await query(position);
+				if (!stillCurrent()) return;
+			}
+			if (page.total === undefined || (page.total > 0 && !page.list.length)) throw new Error('Page changed');
+			total = page.total;
+			rows = page.list.map(message);
+		} catch {
+			if (stillCurrent()) failure = 'list';
 		} finally {
-			const next = new Set(processing);
-			next.delete(id);
-			processing = next;
+			if (stillCurrent()) loading = false;
 		}
 	}
 
-	async function recoverSelected() {
-		if (selectedIds.size === 0) return;
-		const ids = Array.from(selectedIds);
-		processing = new Set(ids);
+	function estimate(row: Row) {
+		if (days == null || !Number.isFinite(row.deleted)) return t('deletedMail.unknown');
+		if (days === 0) return t('deletedMail.off');
+		const left = Math.max(0, Math.ceil((row.deleted - Date.now()) / DAY + days));
+		return t(left === 1 ? 'deletedMail.day' : 'deletedMail.days', { days: formatNumber(left) });
+	}
+
+	function eligible(target: Row[], action: Action) {
+		return !loading && !busy && !readOnly && !failure && target.length > 0 &&
+			target.every((row) => rows.includes(row) && (action !== 'purge' || !row.held));
+	}
+
+	function askPurge(target: Row[]) {
+		if (owner && current(owner) && !review && eligible(target, 'purge')) review = [...target];
+	}
+
+	function outcome(result: JmapMethodResponse, action: Action, id: string): Outcome {
+		const accepted = action === 'recover' ? result.recovered : result.purged;
+		const rejected = action === 'recover' ? result.notRecovered : result.notPurged;
+		if (!Array.isArray(accepted) || !rejected || typeof rejected !== 'object' || Array.isArray(rejected)) return 'unconfirmed';
+		const matches = accepted.filter((value) => value === id).length;
+		if (Object.hasOwn(rejected, id)) {
+			if (matches || !rejected[id]?.type) return 'unconfirmed';
+			return action === 'recover' ? 'notRecovered' : 'notPurged';
+		}
+		return matches === 1 ? (action === 'recover' ? 'recovered' : 'purged') : 'unconfirmed';
+	}
+
+	async function submit(action: Action, target: Row[]) {
+		const scope = owner;
+		if (!scope?.accountId || !current(scope) || !eligible(target, action) ||
+			(action === 'purge' ? review !== target : !!review)) return;
+		const snapshot = [...target];
+		const ids = snapshot.map((row) => row.id);
+		const stillCurrent = () => current(scope);
+		busy = true;
+		receipt = [];
 		try {
-			await emailRecover(ids);
-			emails = emails.filter((e) => !selectedIds.has(e.id));
-			selectedIds = new Set();
-		} catch (e) {
-			error = parseError(e).message;
-		} finally {
-			processing = new Set();
+			const change = action === 'recover' ? emailRecover : emailPurge;
+			const response = await change(ids, { accountId: scope.accountId, stillCurrent });
+			if (!stillCurrent()) return;
+			receipt = snapshot.map((row) => ({ row, outcome: outcome(response, action, row.id) }));
+		} catch (error) {
+			if (!stillCurrent()) return;
+			const refused = isJmapMethodError(error) && ['forbidden', 'invalidArguments', 'notFound', 'overQuota'].includes(error.jmapType);
+			receipt = snapshot.map((row) => ({
+				row, outcome: refused ? (action === 'recover' ? 'notRecovered' : 'notPurged') : 'unconfirmed'
+			}));
 		}
-	}
-
-	function askPurge(ids: string[]) {
-		if (ids.length === 0) return;
-		purgeDialog = { ids };
-	}
-
-	async function confirmPurge() {
-		const ids = purgeDialog?.ids ?? [];
-		purgeDialog = null;
-		if (ids.length === 0) return;
-		processing = new Set(ids);
-		try {
-			await emailPurge(ids);
-			const removed = new Set(ids);
-			emails = emails.filter((e) => !removed.has(e.id));
-			const nextSel = new Set(selectedIds);
-			for (const id of ids) nextSel.delete(id);
-			selectedIds = nextSel;
-		} catch (e) {
-			error = parseError(e).message;
-		} finally {
-			processing = new Set();
-		}
-	}
-
-	function toggleSelect(id: string) {
-		const next = new Set(selectedIds);
-		if (next.has(id)) next.delete(id);
-		else next.add(id);
-		selectedIds = next;
-	}
-
-	function selectAll() {
-		if (selectedIds.size === emails.length) {
-			selectedIds = new Set();
-		} else {
-			selectedIds = new Set(emails.map((e) => e.id));
-		}
+		review = null;
+		busy = false;
+		// Never replay a mutation. Separate its durable receipt from verification.
+		void loadPage(position);
+		await tick();
+		if (stillCurrent()) resultNode?.focus();
 	}
 </script>
 
 <div class="recover-page">
 	<header>
-		<h1>Recover deleted items</h1>
-		<p class="subtitle">
-			Deleted items are automatically purged after {purgeDays} days. Emails here do not count against
-			your quota.
-		</p>
+		<h1>{t('deletedMail.title')}</h1>
+		{#if days !== null}
+			<p>{days === 0 ? t('deletedMail.disabled') : t(days === 1 ? 'deletedMail.periodOne' : 'deletedMail.period', { days: formatNumber(days) })}</p>
+		{/if}
+		{#if readOnly}<p>{t('deletedMail.readOnly')}</p>{/if}
 	</header>
 
-	{#if error}
-		<div class="alert">{error}</div>
+	{#if receipt.length}
+		<section role="status" aria-label={t('deletedMail.result')} tabindex="-1" bind:this={resultNode}>
+			<ul>
+				{#each receipt as entry (entry.row.id)}
+					<li>
+						<strong>{t('deletedMail.' + entry.outcome)}</strong>
+						<bdi>{entry.row.subject || t('deletedMail.noSubject')}</bdi>
+						<span>#{entry.row.id}</span>
+					</li>
+				{/each}
+			</ul>
+			{#if receipt.some((item) => item.outcome === 'unconfirmed')}
+				<p>{t('deletedMail.recheck')}</p>
+			{/if}
+		</section>
 	{/if}
 
-	<div class="toolbar">
-		<Button variant="secondary" onclick={loadDeleted} disabled={loading}>
-			{loading ? 'Loading…' : 'Refresh'}
-		</Button>
-		{#if emails.length > 0}
-			<Checkbox
-				checked={allSelected}
-				indeterminate={someSelected}
-				label="Select all"
-				onchange={selectAll}
-			/>
-		{/if}
-		{#if selectedIds.size > 0}
-			<Button variant="ghost" onclick={recoverSelected}>
-				Recover selected ({selectedIds.size})
-			</Button>
-			<Button variant="danger" onclick={() => askPurge(Array.from(selectedIds))}>
-				Purge selected ({selectedIds.size})
-			</Button>
-		{/if}
-	</div>
+	{#if !loading && (days === null || failure)}
+		<div class="alert" role="alert">
+			{#if days === null}
+				<p>{t('deletedMail.unknownPeriod')}</p>
+				<Button variant="secondary" disabled={busy || !!review} onclick={() => {
+					if (owner && current(owner)) void discover(owner.key, owner.email);
+				}}>{t('deletedMail.retryPeriod')}</Button>
+			{/if}
+			{#if failure === 'list'}
+				<p>{t('deletedMail.readFailed')}</p>
+				<Button variant="secondary" onclick={() => loadPage(position)}>{t('common.retry')}</Button>
+			{/if}
+		</div>
+	{/if}
 
-	{#if loading && emails.length === 0}
-		<div class="loading"><Spinner size={20} /></div>
-	{:else if emails.length === 0}
-		<Card flush={true}>
-			<EmptyState title="No deleted items to recover." />
-		</Card>
-	{:else}
-		<Card flush={true}>
-			<Table {columns} {rows}>
-				{#snippet cell(row, col)}
-					{@const email = row as unknown as Email}
-					{#if col.key === 'select'}
-						<Checkbox
-							checked={selectedIds.has(email.id)}
-							label={`Select ${email.subject || '(no subject)'}`}
-							onchange={() => toggleSelect(email.id)}
-						/>
-					{:else if col.key === 'subject'}
-						{email.subject || '(no subject)'}
-					{:else if col.key === 'from'}
-						{email.from?.[0]?.email || 'Unknown'}
-					{:else if col.key === 'deleted'}
-						{new Date(email.deletedAt || '').toLocaleString()}
-					{:else if col.key === 'autopurge'}
-						{#if email.held}
-							<span class="held-badge" title="Protected by litigation hold">
-								<Icon name="Lock" size={12} />
-								<Badge variant="warning" label="Hold" />
-							</span>
-						{:else}
-							{daysUntilPurge(email.deletedAt)} days
-						{/if}
-					{:else if col.key === 'actions'}
-						<span class="row-actions">
-							<Button
-								variant="ghost"
-								size="sm"
-								onclick={() => recoverOne(email.id)}
-								disabled={processing.has(email.id)}
-							>
-								{processing.has(email.id) ? '…' : 'Recover'}
+	{#if loading}
+		<ListSkeleton rows={5} variant="table" label={t('deletedMail.loading')} />
+	{:else if !failure}
+		<nav aria-label={t('deletedMail.pages')}>
+			<Button variant="secondary" onclick={() => loadPage(position)} disabled={busy || !!review}>{t('deletedMail.refresh')}</Button>
+			{#if total > 0}
+				<span aria-live="polite">{t('deletedMail.range', {
+					start: formatNumber(position + 1), end: formatNumber(position + rows.length), total: formatNumber(total)
+				})}</span>
+			{/if}
+			{#if total > PAGE_SIZE}
+				<div class="actions">
+					<Button variant="secondary" disabled={busy || !!review || position === 0} onclick={() => loadPage(position - PAGE_SIZE)}>
+						{t('deletedMail.previous')}
+					</Button>
+					<Button variant="secondary" disabled={busy || !!review || position + rows.length >= total} onclick={() => loadPage(position + PAGE_SIZE)}>
+						{t('deletedMail.next')}
+					</Button>
+				</div>
+			{/if}
+		</nav>
+
+		{#if rows.length === 0}
+			<EmptyState title={t('deletedMail.empty')} />
+		{:else}
+			{#if containsHold}<p role="status">{t('deletedMail.heldNotice')}</p>{/if}
+			<Card flush>
+				<fieldset disabled={busy || !!review} aria-busy={busy}>
+					<legend class="sr-only">{t('deletedMail.title')}</legend>
+					<Table {columns} {rows} selectable={!readOnly}
+						scrollLabel={t('deletedMail.table')} rowKey={(row) => row.id}
+						rowLabel={(row) => '#' + row.id + ' ' + (row.subject || t('deletedMail.noSubject'))}
+						selectedKeys={selected}
+						onSelectionChange={(keys) => { if (!busy && !review) selected = keys; }}
+					>
+						{#snippet toolbar()}<span>{t('deletedMail.selectPage')}</span>{/snippet}
+						{#snippet batchActions()}
+							<Button disabled={busy} onclick={() => submit('recover', selectedRows)}>{t('deletedMail.recoverSelected')}</Button>
+							<Button variant="danger" disabled={busy || containsHold} onclick={() => askPurge(selectedRows)}>
+								{t('deletedMail.purgeSelected')}
 							</Button>
-							<Button
-								variant="ghost"
-								size="sm"
-								onclick={() => askPurge([email.id])}
-								disabled={processing.has(email.id)}
-							>
-								{processing.has(email.id) ? '…' : 'Purge'}
-							</Button>
-						</span>
-					{/if}
-				{/snippet}
-			</Table>
-		</Card>
+						{/snippet}
+						{#snippet cell(row, col)}
+							{#if col.key === 'message'}
+								<bdi class="subject">{row.subject || t('deletedMail.noSubject')}</bdi>
+								<bdi>{row.sender || t('deletedMail.unknownSender')}</bdi>
+							{:else if col.key === 'deleted'}
+								<span class="compact-label" aria-hidden="true">{t('deletedMail.deleted')} </span>
+								{Number.isFinite(row.deleted) ? dates.format(row.deleted) : t('deletedMail.unknown')}
+							{:else if col.key === 'remaining'}
+								{#if row.held}
+									<Badge variant="warning" label={t('deletedMail.held')} />
+								{:else}
+									<span class="compact-label" aria-hidden="true">{t('deletedMail.remaining')} </span>
+									{estimate(row)}
+								{/if}
+							{:else if col.key === 'actions'}
+								<div class="actions">
+									<Button variant="secondary" disabled={busy || readOnly} onclick={() => submit('recover', [row])}>
+										{t('deletedMail.recover')}
+									</Button>
+									<Button variant="ghost" disabled={busy || readOnly || row.held} onclick={() => askPurge([row])}>
+										{t('deletedMail.purge')}
+									</Button>
+								</div>
+							{/if}
+						{/snippet}
+					</Table>
+				</fieldset>
+			</Card>
+		{/if}
 	{/if}
 </div>
 
-{#if purgeDialog}
-	{@const count = purgeDialog.ids.length}
-	<Dialog open={true} title="Purge deleted items" onClose={() => (purgeDialog = null)}>
+{#if review}
+	{@const targets = review}
+	<Dialog open title={t('deletedMail.purgeTitle')} focusableBody onClose={busy ? undefined : () => { review = null; }}>
 		{#snippet children()}
-			<p>
-				Permanently delete {count}
-				{count === 1 ? 'email' : 'emails'}? This cannot be undone.
-			</p>
+			<p>{t(targets.length === 1 ? 'deletedMail.purgeOne' : 'deletedMail.purgeMany', { count: formatNumber(targets.length) })}</p>
+			<ol>
+				{#each targets as row (row.id)}
+					<li>
+						<bdi class="subject">{row.subject || t('deletedMail.noSubject')}</bdi>
+						<bdi>{row.sender || t('deletedMail.unknownSender')}</bdi>
+						<span>#{row.id} · {Number.isFinite(row.deleted) ? dates.format(row.deleted) : t('deletedMail.unknown')}</span>
+					</li>
+				{/each}
+			</ol>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="ghost" onclick={() => (purgeDialog = null)}>Cancel</Button>
-			<Button variant="danger" onclick={confirmPurge}>Purge</Button>
+			<Button variant="secondary" disabled={busy} onclick={() => { if (!busy) review = null; }}>{t('common.cancel')}</Button>
+			<Button variant="danger" disabled={busy} onclick={() => submit('purge', targets)}>
+				{busy ? t('deletedMail.purging') : t('deletedMail.purge')}
+			</Button>
 		{/snippet}
 	</Dialog>
 {/if}
 
 <style>
 	.recover-page {
-		padding: var(--space-6);
-		font-family: var(--font-sans);
-		max-width: 1200px;
-		margin: 0 auto;
+		display: grid;
+		gap: var(--space-4);
+		grid-template-columns: minmax(0, 1fr);
+		padding: var(--space-5);
+		min-width: 0;
+		font-size: var(--text-md);
 		color: var(--text-primary);
+		overflow-wrap: anywhere;
 	}
-
-	header {
-		margin-bottom: var(--space-5);
-	}
-
-	h1 {
-		font-size: var(--text-2xl);
-		font-weight: var(--weight-bold);
-		letter-spacing: var(--tracking-display);
-		margin: 0 0 var(--space-1);
-		color: var(--text-primary);
-	}
-
-	.subtitle {
-		color: var(--text-tertiary);
-		font-size: var(--text-sm);
-		margin: 0;
-	}
-
-	.toolbar {
-		display: flex;
-		gap: var(--space-2);
-		margin-bottom: var(--space-4);
-		align-items: center;
-		flex-wrap: wrap;
-	}
-
-	.alert {
-		padding: var(--space-3) var(--space-4);
+	h1 { margin: 0 0 var(--space-2); font-size: var(--text-xl); font-weight: var(--weight-semibold); }
+	p { margin: 0; max-inline-size: 72ch; line-height: 1.5; }
+	header p, li span { color: var(--text-secondary); }
+	nav, .actions, .alert { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+	nav { justify-content: space-between; font-variant-numeric: tabular-nums; }
+	.alert, section {
+		padding: var(--space-3);
+		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
-		margin-bottom: var(--space-4);
-		font-size: var(--text-sm);
-		background: var(--danger-bg);
-		color: var(--danger-fg);
+		background: var(--surface-card);
 	}
-
-	.loading {
-		display: flex;
-		justify-content: center;
-		padding: var(--space-12) 0;
+	.alert { border-color: var(--danger-fg); }
+	section:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+	section ul { margin: 0; padding-inline-start: var(--space-4); }
+	ol { padding-inline-start: var(--space-6); margin: var(--space-4) 0 0; }
+	li { line-height: 1.5; overflow-wrap: anywhere; }
+	li + li { margin-block-start: var(--space-2); }
+	li strong, li span { margin-inline-end: var(--space-1); }
+	ol bdi, .subject { display: block; }
+	.subject { font-weight: var(--weight-semibold); }
+	.compact-label { display: none; color: var(--text-secondary); }
+	fieldset { min-inline-size: 0; margin: 0; border: 0; padding: 0; }
+	fieldset :global(.sj-table td) { white-space: normal; overflow-wrap: anywhere; }
+	fieldset :global(.sj-table__toolbar-slot) { min-height: var(--table-toolbar-height); height: auto; margin: var(--space-2); }
+	fieldset :global(.sj-table__batch-bar), fieldset :global(.sj-table__batch-actions) {
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		padding-block: var(--space-1);
 	}
+	fieldset :global(.sj-table__utility-bar) { color: var(--text-secondary); }
+	fieldset :global(.sj-check) { min-height: var(--space-6); min-width: var(--space-6); justify-content: center; }
+	fieldset :global(.sj-btn) { white-space: normal; height: auto; min-height: var(--row-height); overflow-wrap: anywhere; }
 
-	.held-badge {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--space-1);
-		color: var(--warning-fg);
+	@media (pointer: coarse), (max-width: 767px) {
+		.recover-page { padding: var(--space-3); }
+		fieldset :global(.sj-check), fieldset :global(.sj-btn) {
+			min-height: var(--table-toolbar-height);
+			min-width: var(--table-toolbar-height);
+		}
 	}
-
-	.row-actions {
-		display: inline-flex;
-		gap: var(--space-1);
+	@media (max-width: 767px) {
+		.compact-label { display: inline; }
+		fieldset :global(.sj-table) { display: block; }
+		fieldset :global(.sj-table tbody tr) { display: grid; grid-template-columns: auto minmax(0, 1fr); border-bottom: 1px solid var(--border-default); }
+		fieldset :global(.sj-table thead tr) { display: flex; align-items: center; }
+		fieldset :global(.sj-table th:not(:first-child)) { position: absolute; clip-path: inset(50%); }
+		fieldset :global(.sj-table td) { grid-column: 2; height: auto; border: 0; padding: var(--space-1) var(--space-2); }
+		fieldset :global(.sj-table td.sj-table__select-col) { grid-column: 1; grid-row: 1; padding: 0; }
+		fieldset :global(.sj-table td:last-child) { grid-column: 1 / -1; padding-block-end: var(--space-3); }
+		fieldset :global(.sj-table tbody), fieldset :global(.sj-table thead) { display: block; }
+	}
+	@media (forced-colors: active) {
+		section:focus-visible { outline: 1px solid Highlight; }
 	}
 </style>

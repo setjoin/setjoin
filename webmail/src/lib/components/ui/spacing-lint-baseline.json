@@ -2697,9 +2697,6 @@
 		"height: 400px",
 		"max-width: 900px"
 	],
-	"routes/recover/+page.svelte": [
-		"max-width: 1200px"
-	],
 	"routes/security-event/+page.svelte": [
 		"gap: 10px",
 		"gap: 16px",

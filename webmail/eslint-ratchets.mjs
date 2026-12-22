@@ -978,16 +978,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/recover/+page.svelte": {
-		"occurrences": [
-			"new Set(processing)",
-			"new Set(selectedIds)",
-			"new Set(processing)",
-			"new Set(selectedIds)",
-			"new Set(selectedIds)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/settings/security/+page.svelte": {
 		"occurrences": [
 			"new URLSearchParams({ limit: '200', offset: String(offset) })"
@@ -1276,12 +1266,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 	"src/routes/admin/+page.svelte": {
 		"occurrences": [
 			"<span title={r.details ?? ''}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/recover/+page.svelte": {
-		"occurrences": [
-			"<span title=\"Protected by litigation hold\">"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	}
