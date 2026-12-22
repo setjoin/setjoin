@@ -77,6 +77,53 @@ describe('admin welcome email page', () => {
 		expect(screen.getByLabelText('Subject')).toHaveValue('');
 	});
 
+	// #905 T65: moving to the chip toolbar must preserve the field and its
+	// selection, including when editing a non-default language.
+	it.each([
+		['Subject', 'Hello ', '!'],
+		['Body (plain text)', 'Hello\n', ' from the team'],
+		['Body (HTML, optional)', '<p>Hello ', '!</p>'],
+	])('replaces only the selected text in %s and restores the caret', async (label, before, after) => {
+		await renderPage();
+		const german = screen.getByRole('tab', { name: /^German/ });
+		await fireEvent.click(german);
+		const field = screen.getByLabelText(label) as HTMLInputElement | HTMLTextAreaElement;
+		field.focus();
+		await fireEvent.input(field, { target: { value: before + 'guest' + after } });
+		field.setSelectionRange(before.length, before.length + 5);
+
+		const chip = screen.getByRole('button', { name: /\{\{Email\}\}/ });
+		chip.focus();
+		await fireEvent.click(chip);
+		expect(field).toHaveValue(before + '{{Email}}' + after);
+		expect(field).toHaveFocus();
+		const caret = before.length + '{{Email}}'.length;
+		expect(field.selectionStart).toBe(caret);
+		expect(field.selectionEnd).toBe(caret);
+
+		await fireEvent.click(screen.getByRole('button', { name: /\{\{OrgName\}\}/ }));
+		const updated = before + '{{Email}}{{OrgName}}' + after;
+		expect(field).toHaveValue(updated);
+		expect(field).toHaveFocus();
+		expect(field.selectionStart).toBe(caret + '{{OrgName}}'.length);
+		expect(field.selectionEnd).toBe(field.selectionStart);
+
+		await fireEvent.click(screen.getByRole('tab', { name: /^English/ }));
+		expect(screen.getByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(config.locales.en.body_text);
+		expect(screen.getByLabelText('Body (HTML, optional)')).toHaveValue(config.locales.en.body_html);
+		await fireEvent.click(german);
+		expect(screen.getByLabelText('Subject')).toHaveValue(label === 'Subject' ? updated : 'Willkommen');
+		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(
+			label === 'Body (plain text)' ? updated : 'Hallo'
+		);
+		expect(screen.getByLabelText('Body (HTML, optional)')).toHaveValue(
+			label === 'Body (HTML, optional)' ? updated : ''
+		);
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+	});
+
 	it('validates, saves with Ctrl+S, sends a test, and confirms disablement', async () => {
 		await renderPage();
 		const subject = screen.getByLabelText('Subject');
