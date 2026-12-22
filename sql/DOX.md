@@ -620,6 +620,9 @@ at the candidate start bounds the free block without creating a conflict.
 The block is measured in whole minutes, capped at the signed integer maximum.
 Other working hours, including the default `09:00`–`17:00`, apply per day in
 the database session time zone. The ranked array can include conflicts.
+[V008](dbschema/V008__continuous_calendar_windows.sql) replaces this invoker in
+place for an existing installation. Its signature, defaults and grants stay
+independent of the directory reader.
 
 [pgTAP](tests/calendar_find_free_slots.pg) covers working hours, time zones,
 daylight saving transitions and interval boundaries. The [JMAP cases](../server/bins/setjoind/tests/jmap_family_369.rs)
@@ -664,8 +667,13 @@ suggestions by score descending and start ascending and return at most 20.
 The read books nothing and changes no calendar state.
 [Isolated pgTAP](tests/calendar_query_availability.pg) exercises the app role,
 scope settings, directory and sharing transitions, recurrence and limits.
-Keep the older slot tests and compare the installed definition with the
-canonical reducer during upgrade verification.
+[V009](dbschema/V009__calendar_availability.sql) installs the same reader
+under the worker role. The direct owner grants schema creation only for
+the ownership transfer and revokes it in the same transaction. The
+[calendar upgrade tests](../server/bins/mailctl/tests/calendar_schedule_upgrade.py)
+compare the catalog, exact bodies, stable routine IDs, grants and settings
+at the V007 and V008 boundaries. They include a refused ledger write and
+repeated application. No release action is part of this fixture.
 
 
 ### Self-service booking pages (feature #6; `reducers/booking_pages.sql`, `dbschema/V113__booking_pages.sql`)
