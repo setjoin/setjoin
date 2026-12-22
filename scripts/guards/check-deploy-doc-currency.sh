@@ -28,7 +28,7 @@
 #      and socket catalog, template paths and documented dependencies below.
 #
 # Usage: scripts/guards/check-deploy-doc-currency.sh
-#   DOCS_DIR=<dir>            guide tree (selftest)
+#   DOCS_DIR=<dir>            isolated fixture guide tree (replaces the default guides and OCI README)
 #   DEPLOY_SCRIPTS_DIR=<dir>  script tree (selftest)
 #   CONFIG_ENV_SAMPLE=<file>  override config.env.sample (selftest)
 #   SERVICE_FILE=<file>       override setjoind.service.template (selftest)
@@ -58,8 +58,7 @@ CONFIG_RUST_FILES=(
 )
 
 echo "==> Deploy-doc currency guard"
-OCI_README="$ROOT/deploy/oci/README.md"
-echo "    docs: $DOCS_DIR/**/*.md and $OCI_README"
+echo "    docs: $DOCS_DIR/**/*.md"
 echo "    deploy scripts: $DEPLOY_SCRIPTS_DIR/**/*.sh"
 
 # Do not descend through directory links. A final empty record distinguishes
@@ -84,8 +83,7 @@ collect_inputs() {
   return 1
 }
 
-if [[ -L "$ROOT/docs" || -L "$ROOT/deploy" || -L "$ROOT/deploy/oci" ||
-  -L "$OCI_README" || ! -f "$OCI_README" || ! -r "$OCI_README" ]]; then
+if [[ -L "$ROOT/docs" || -L "$ROOT/deploy" ]]; then
   echo "  [DEPLOY-DOC] missing or unsafe operator input under $ROOT" >&2
   exit 1
 fi
@@ -93,7 +91,18 @@ if ! collect_inputs "$DOCS_DIR" '*.md' || [[ ${#INPUTS[@]} -eq 0 ]]; then
   echo "  [DEPLOY-DOC] could not collect *.md guides under $DOCS_DIR" >&2
   exit 1
 fi
-DOC_FILES=("${INPUTS[@]}" "$OCI_README")
+DOC_FILES=("${INPUTS[@]}")
+# The real operator guide tree also owns the OCI README. Keep custom test
+# inputs independent of ambient documentation and its sample configuration.
+if [[ "$DOCS_DIR" -ef "$ROOT/docs/guides" ]]; then
+  OCI_README="$ROOT/deploy/oci/README.md"
+  if [[ -L "$ROOT/deploy/oci" || -L "$OCI_README" || ! -f "$OCI_README" || ! -r "$OCI_README" ]]; then
+    echo "  [DEPLOY-DOC] missing or unsafe OCI README under $ROOT" >&2
+    exit 1
+  fi
+  echo "    OCI: $OCI_README"
+  DOC_FILES+=("$OCI_README")
+fi
 if ! collect_inputs "$DEPLOY_SCRIPTS_DIR" '*.sh'; then
   echo "  [DEPLOY-DOC] could not collect *.sh scripts under $DEPLOY_SCRIPTS_DIR" >&2
   exit 1
