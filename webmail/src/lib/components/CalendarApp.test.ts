@@ -1041,6 +1041,124 @@ describe('CalendarApp', () => {
 				resetWebmailSyncRuntimeForTests();
 			}
 		});
+
+		it('drops selected contacts and ignores a stale pick across an A-B-A personal calendar account change', async () => {
+			resetWebmailSyncRuntimeForTests();
+			const { availability, search } = await enabledDirectoryMocks();
+			type AvailabilityResult = Awaited<ReturnType<DirectoryMocks['availability']>>;
+			let resolveLate: ((value: AvailabilityResult) => void) | undefined;
+			try {
+				const prior = get(jmapSession);
+				if (!prior) throw new Error('Missing calendar login');
+				const alternate = {
+					...prior,
+					primaryAccounts: {
+						...prior.primaryAccounts,
+						'urn:ietf:params:jmap:calendars': '94',
+						'urn:ietf:params:jmap:contacts': '94'
+					},
+					accounts: {
+						...prior.accounts,
+						'94': {
+							name: 'other@example.test',
+							isPersonal: true,
+							accountCapabilities: {
+								'urn:ietf:params:jmap:calendars': {},
+								'urn:ietf:params:jmap:contacts': {}
+							}
+						}
+					}
+				};
+				const lookup = await openMultiPersonEditor(availability, search);
+				const slot = lookup.getByRole('button', { name: /10:00.*10:30/ });
+				const before = draftDetails();
+				availability.mockImplementationOnce(() => new Promise<AvailabilityResult>((resolve) => {
+					resolveLate = resolve;
+				}));
+				await fireEvent.click(slot);
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(2));
+				jmapSession.set(alternate);
+				jmapSession.set(prior);
+				await tick();
+				expect(lookup.queryByText('Riley Chen')).toBeNull();
+				expect(lookup.queryByText('Morgan Diaz')).toBeNull();
+				const release = resolveLate;
+				if (!release) throw new Error('expected a pending directory pick verification');
+				release({
+					accountId: '93',
+					durationMinutes: 30,
+					windows: [{
+						start: rosterSlotStart,
+						end: rosterSlotEnd,
+						people: [
+							{ index: 0, state: 'known', busy: [] },
+							{ index: 1, state: 'known', busy: [] },
+							{ index: 2, state: 'known', busy: [] }
+						]
+					}],
+					slots: [{
+						windowIndex: 0,
+						start: rosterSlotStart,
+						end: rosterSlotEnd,
+						score: 80,
+						contiguousFreeMinutes: 120,
+						conflictCount: 0
+					}]
+				});
+				await tick();
+				expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
+				expect(draftDetails()).toEqual(before);
+				expect(createEvent).not.toHaveBeenCalled();
+				expect(updateEvent).not.toHaveBeenCalled();
+			} finally {
+				resetWebmailSyncRuntimeForTests();
+			}
+		});
+
+		it('does not restore personally entered aliases after a mailbox revocation and later activation', async () => {
+			resetWebmailSyncRuntimeForTests();
+			const coordinator = getWebmailSyncCoordinator('member');
+			await enabledDirectoryMocks();
+			try {
+				const prior = get(jmapSession);
+				if (!prior) throw new Error('Missing calendar login');
+				render(CalendarApp);
+				await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+				await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
+				await fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), {
+					target: { value: 'revoked.gamma@example.test, revoked.delta@example.test' }
+				});
+				const before = draftDetails();
+				await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
+				const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
+				await tick();
+				expect(lookup.getByText('revoked.gamma@example.test')).toBeVisible();
+				await coordinator.handleScopeRevoked({
+					type: 'scope_revoked',
+					scopeKind: 'mailbox',
+					scopeId: '93'
+				});
+				await tick();
+				jmapSession.set({
+					...prior,
+					effectiveCapabilities: {
+						apps: { calendar: true, meet: true, contacts: false },
+						features: {}
+					}
+				});
+				await tick();
+				jmapSession.set(prior);
+				await tick();
+				expect(lookup.queryByText('revoked.gamma@example.test')).toBeNull();
+				expect(lookup.queryByText('revoked.delta@example.test')).toBeNull();
+				expect(lookup.queryByText(/unresolved/i)).toBeNull();
+				expect(draftDetails()).toEqual(before);
+				expect(createEvent).not.toHaveBeenCalled();
+				expect(updateEvent).not.toHaveBeenCalled();
+			} finally {
+				resetWebmailSyncRuntimeForTests();
+			}
+		});
 	});
 	describe('scheduling availability (#899)', () => {
 		it('uses the chosen local date and work window and preserves the editor when a slot is picked', async () => {
