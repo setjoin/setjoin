@@ -1087,6 +1087,17 @@ const zh: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.assist_review.pending": "等待回复",
+  "admin.assist_review.confirmed": "已收到回复",
+  "admin.assist_review.failed": "回复失败",
+  "shell.view_main": "主导航",
+  "shell.view_menu": "导航菜单",
+  "shell.view_pending": "{label}，{count} 条待处理",
+  "shell.view_apps": "应用启动器",
+  "shell.view_directory": "目录",
+  "shell.view_agent_confirm": "代理确认",
+  "shell.view_agent_oauth": "授权预览",
+  "shell.view_unknown": "Setjoin",
   "admin.sidebar.title": "管理后台",
   "admin.sidebar.dashboard": "仪表盘",
   "admin.sidebar.system": "系统",

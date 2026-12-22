@@ -29,6 +29,7 @@
     type RecoveredDraft,
   } from '$lib/stores/draftRecovery';
   import { t } from '$lib/i18n';
+  import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
   import { Toast, Button } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
@@ -234,21 +235,32 @@
     };
   });
 
-  // Active app detection from current route
-  let activeApp = $derived.by((): string => {
-    const p = page.url.pathname;
-    const app = appForPath(p);
-    if (app) return app;
-    if (p.startsWith('/settings'))  return 'settings';
-    if (p.startsWith('/admin'))     return 'admin';
-    return 'mail';
-  });
-
   // Admin consoles — guard by isAdmin first (UX only; real enforcement is 403),
   // then derive from the session's admin.consoles (Go admin.ConsolesForPerms).
   let adminConsoleIds = $derived<AdminConsoleId[]>(
     $user?.isAdmin ? $adminConsoles : []
   );
+
+  // Active app detection from current route. Admin ids are prefixed so a
+  // console never collides with the capability app that shares its name.
+  let activeApp = $derived.by((): string => {
+    const p = page.url.pathname;
+    const app = appForPath(p);
+    if (app) return app;
+    if (p === '/settings' || p.startsWith('/settings/')) return 'settings';
+    if (p === '/admin' || p.startsWith('/admin/')) {
+      const consoleId = adminConsoleForPath(p);
+      if (consoleId && adminConsoleIds.includes(consoleId)) {
+        return `admin:${consoleId}`;
+      }
+      return 'admin';
+    }
+    if (p === '/apps' || p.startsWith('/apps/')) return 'view:apps';
+    if (p === '/directory' || p.startsWith('/directory/')) return 'view:directory';
+    if (p === '/agent/confirm' || p.startsWith('/agent/confirm/')) return 'view:agent_confirm';
+    if (p === '/agent/oauth/authorize' || p.startsWith('/agent/oauth/authorize/')) return 'view:agent_oauth';
+    return 'view:unknown';
+  });
   let publicRoute = $derived(
     page.url.pathname === '/' ||
     page.url.pathname === '/setup' ||
@@ -529,12 +541,20 @@
     if (activeApp === 'meet')      return t('app.meet') || 'Meet';
     if (activeApp === 'drive')     return t('app.drive') || 'Drive';
     if (activeApp === 'settings')  return t('app.settings') || 'Settings';
-    return t('app.admin') || 'Admin';
+    if (activeApp === 'admin' || activeApp.startsWith('admin:')) {
+      return t('app.admin') || 'Admin';
+    }
+    if (activeApp === 'view:apps') return t('shell.view_apps');
+    if (activeApp === 'view:directory') return t('shell.view_directory');
+    if (activeApp === 'view:agent_confirm') return t('shell.view_agent_confirm');
+    if (activeApp === 'view:agent_oauth') return t('shell.view_agent_oauth');
+    return t('shell.view_unknown');
   }
 
   function focusMainContent(e: Event) {
     e.preventDefault();
-    document.getElementById('main-content')?.focus();
+    const main = document.getElementById('main-content');
+    (main?.querySelector<HTMLElement>('.admin-content') ?? main)?.focus();
   }
 
   let showAuthenticatedShell = $derived(
@@ -655,6 +675,7 @@
     <GlobalDrawer
       open={drawerOpen}
       enabledApps={shellEnabledApps}
+      appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
       activeApp={activeApp}
       adminConsoles={adminConsoleIds}
       theme={theme}
@@ -742,7 +763,7 @@
                   onRetry={reset}
                   showInboxLink={true}
                   inboxHref={guestSession ? (shellEnabledApps.includes('chat') ? '/chat' : '/meet') : '/inbox'}
-                  surface={activeApp === 'admin' ? 'admin' : 'user'}
+                  surface={activeApp === 'admin' || activeApp.startsWith('admin:') ? 'admin' : 'user'}
                 />
               {/snippet}
             </svelte:boundary>

@@ -1173,6 +1173,17 @@ const en: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.assist_review.pending": "Waiting for a reply",
+  "admin.assist_review.confirmed": "Reply received",
+  "admin.assist_review.failed": "Reply failed",
+  "shell.view_main": "Main navigation",
+  "shell.view_menu": "Navigation menu",
+  "shell.view_pending": "{label}, {count} pending",
+  "shell.view_apps": "App launcher",
+  "shell.view_directory": "Directory",
+  "shell.view_agent_confirm": "Agent confirmation",
+  "shell.view_agent_oauth": "Grant preview",
+  "shell.view_unknown": "Setjoin",
   "admin.sidebar.title": "Admin",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",

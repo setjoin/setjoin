@@ -187,16 +187,6 @@
 	</div>
 {:else if $authenticated && (!selfService || member) && $adminConsoles.length > 0 && canRenderRoute}
 	<div class="admin-layout">
-		<!-- ── Mobile hamburger ── -->
-		<button
-			class="hamburger"
-			bind:this={hamburgerEl}
-			onclick={() => (mobileOpen = !mobileOpen)}
-			aria-label={mobileOpen ? t('admin.sidebar.close_menu') : t('admin.sidebar.open_menu')}
-		>
-			<Icon name={mobileOpen ? 'X' : 'Menu'} size={20} strokeWidth={1.75} />
-		</button>
-
 		{#if mobileOpen}
 			<div
 				class="overlay"
@@ -235,7 +225,7 @@
 				{/each}
 			</div>
 
-			<nav class="console-nav">
+			<nav class="console-nav" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')}>
 				{#each sidebarItems as item (item.path)}
 					{#snippet sideIcon()}<Icon name={item.icon} size={16} strokeWidth={1.75} />{/snippet}
 					<SidebarItem
@@ -264,26 +254,46 @@
 			</div>
 		</aside>
 
-		<!-- ── Main content ── -->
-		<main class="admin-content">
-			<div class="sj-admin-main">
-				{#if selfService}
-					{@render personalRoles()}
-				{:else}
-					{@render children()}
-				{/if}
-			</div>
-		</main>
+		<!-- Keep both controls outside the scroll region. -->
+		<div class="admin-main">
+			<div class="admin-controls">
+				<button
+					class="hamburger"
+					bind:this={hamburgerEl}
+					onclick={() => (mobileOpen = !mobileOpen)}
+					aria-label={mobileOpen ? t('admin.sidebar.close_menu') : t('admin.sidebar.open_menu')}
+					aria-haspopup="dialog"
+					aria-expanded={mobileOpen}
+				>
+					<Icon name={mobileOpen ? 'X' : 'Menu'} size={20} strokeWidth={1.75} />
+				</button>
 
-		<!-- Assist toggle + drawer (admin-kit §2.4, §6) -->
-		<button
-			class="assist-toggle-btn"
-			onclick={() => (assistOpen = !assistOpen)}
-			aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
-			title={t('admin.assist.title')}
-		>
-			<Icon name="Sparkles" size={16} strokeWidth={1.75} />
-		</button>
+				<span class="console-current-label" aria-live="polite">
+					{activeConsole ? consoleLabel(activeConsole) : ''}
+				</span>
+
+				<button
+					class="assist-toggle-btn"
+					onclick={() => (assistOpen = !assistOpen)}
+					aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
+					aria-haspopup="dialog"
+					aria-expanded={assistOpen}
+				>
+					<Icon name="Sparkles" size={16} strokeWidth={1.75} />
+					<span>{t('admin.assist.title')}</span>
+				</button>
+			</div>
+
+			<section class="admin-content" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')} tabindex="-1">
+				<div class="sj-admin-main">
+					{#if selfService}
+						{@render personalRoles()}
+					{:else}
+						{@render children()}
+					{/if}
+				</div>
+			</section>
+		</div>
 
 		<AssistDrawer
 			open={assistOpen}
@@ -313,21 +323,49 @@
 		background: var(--surface-page);
 	}
 
+	.admin-main {
+		display: flex;
+		flex-direction: column;
+		flex: 1;
+		min-width: 0;
+		min-height: 0;
+		overflow: hidden;
+	}
+
+	.admin-controls {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		flex: none;
+		padding: var(--space-1) var(--space-2);
+		background: var(--surface-card);
+		border-bottom: 1px solid var(--border-default);
+	}
+
+	.console-current-label {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--text-secondary);
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		font-weight: var(--weight-medium);
+	}
+
 	/* ── Hamburger ── */
 	.hamburger {
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		position: fixed;
-		top: 12px;
-		left: 12px;
-		z-index: 901;
-		width: 44px;
-		height: 44px;
+		flex: none;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
 		background: var(--surface-card);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
-		box-shadow: var(--shadow-md);
+		box-shadow: none;
 		cursor: pointer;
 		color: var(--text-secondary);
 		padding: 0;
@@ -363,7 +401,8 @@
 		flex: none;
 		background: var(--surface-sidebar);
 		border-right: 1px solid var(--border-default);
-		overflow: hidden;
+		overflow-x: hidden;
+		overflow-y: auto;
 		outline: none;
 	}
 
@@ -443,14 +482,24 @@
 		overflow-wrap: anywhere;
 	}
 
+	@media (max-width: 767px), (pointer: coarse) {
+		.console-tab,
+		.console-nav :global(button) {
+			min-height: var(--touch-target-min);
+		}
+
+		.console-sidebar-footer :global(button) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
 	/* ── Nav ── */
 	.console-nav {
-		flex: 1;
+		flex: 1 0 auto;
 		display: flex;
 		flex-direction: column;
 		gap: 1px;
 		padding: 8px;
-		overflow-y: auto;
 	}
 
 	.console-sidebar-footer {
@@ -475,6 +524,7 @@
 	.admin-content {
 		flex: 1;
 		min-width: 0;
+		min-height: 0;
 		overflow-y: auto;
 		padding: clamp(14px, 3vw, 28px);
 		background: var(--surface-page);
@@ -500,22 +550,22 @@
 
 	/* ── Assist toggle button ── */
 	.assist-toggle-btn {
-		position: fixed;
-		bottom: 20px;
-		right: 20px;
-		z-index: 700;
-		width: 38px;
-		height: 38px;
 		display: flex;
 		align-items: center;
 		justify-content: center;
+		flex: none;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
 		background: var(--surface-card);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
-		box-shadow: var(--shadow-md);
+		box-shadow: none;
 		cursor: pointer;
 		color: var(--accent);
-		padding: 0;
+		padding: 0 var(--space-2);
+		gap: var(--space-1);
+		font: inherit;
+		font-size: var(--text-sm);
 		transition: background var(--duration-fast) var(--ease-out),
 		            box-shadow var(--duration-fast) var(--ease-out);
 	}

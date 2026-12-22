@@ -3,7 +3,8 @@
 	import { onMount } from 'svelte';
 	import { Dialog, Switch, Button, Badge, Spinner } from '$lib/components/ui';
 	import { adminGetSodMode, adminSetSodMode, type SodModeStatus } from '$lib/admin/roles';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
+	import type { ConsoleId } from '$lib/admin/consoles';
 	import { getAuditPolicy } from '$lib/admin/client';
 	import ReasonPrompt from '$lib/components/admin/ReasonPrompt.svelte';
 	import { parseError } from '$lib/errors';
@@ -100,9 +101,11 @@
 		pendingSodEnabled = null;
 	}
 
-	function resolveHref(v: { violationType: string }): string {
-		if (v.violationType === 'legacy_admin_role') return '/admin/auth';
-		return '/admin/roles';
+	function resolveHref(v: { violationType: string }, consoles: readonly ConsoleId[]): string | null {
+		if (v.violationType === 'legacy_admin_role') {
+			return consoles.includes('auth') ? '/admin/users' : null;
+		}
+		return consoles.includes('access') ? '/admin/roles' : null;
 	}
 
 	function violationTypeLabel(type: string): string {
@@ -171,18 +174,22 @@
 						<span class="sod-panel__type-label">{violationTypeLabel(type)}</span>
 						<ul class="sod-panel__type-rows" role="list">
 							{#each rows as v, i (`${v.subject}-${i}`)}
+								{@const href = resolveHref(v, $adminConsoles)}
 								<li class="sod-panel__row" role="listitem">
 									<span class="sod-panel__danger-dot" aria-hidden="true"></span>
 									<code class="sod-panel__subject">{v.subject}</code>
 									<span class="sod-panel__detail">{v.detail}</span>
-									<a href={resolveHref(v)} class="sod-panel__action-link">
-										{#if v.violationType === 'legacy_admin_role'}
-											{t('admin.sod.fix_in_auth')}
-										{:else}
-											{t('admin.sod.resolve_link')}
-										{/if}
-									</a>
+									{#if href}
+										<a href={href} class="sod-panel__action-link">
+											{#if v.violationType === 'legacy_admin_role'}
+												{t('admin.sod.fix_in_auth')}
+											{:else}
+												{t('admin.sod.resolve_link')}
+											{/if}
+										</a>
+									{/if}
 								</li>
+							{/each}
 							{/each}
 						</ul>
 					</li>
