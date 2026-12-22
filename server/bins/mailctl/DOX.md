@@ -123,6 +123,15 @@ wrapper without replacing the supported resolver. A second predecessor
 already lacks the wrapper. Keep these checks separate from the isolated
 fixture migrations. See the [entitlement contract](../../../sql/DOX.md#app-entitlements-b8).
 
+The [V004 checks](tests/compliance_hold.py) exercise an installed V003 with
+and without the [four-argument predecessor](tests/v003_compliance_hold.sql).
+Both V002 profiles also advance through V003 and V004 using the real CLI.
+Each version commits separately. A refused step must leave its predecessor,
+routine identity, grants and evidence intact. A successful step keeps the
+five-argument function and records only the expected new ledger entries.
+The [hold contract](../../../sql/DOX.md#rust-compliance-ediscovery-289)
+covers audit failures and partitioned references.
+
 SCIM uses `scim_token_create` and `scim_token_list` under `DB_DSN`.
 The 32-byte token appears as lowercase hex only on stdout. Check both printed
 copies, the cost-10 bcrypt verifier, the SHA-256 lookup, source, policy and
