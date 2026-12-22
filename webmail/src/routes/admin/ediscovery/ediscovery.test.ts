@@ -258,6 +258,22 @@ describe('admin eDiscovery', () => {
 		expect(api.fetch).toHaveBeenCalledTimes(3);
 	});
 
+	it.each([[], [cases[1]]].map((entries) => ({ entries })))(
+		'shows only an unbound search when no active case is returned ($entries.length records)',
+		async ({ entries }) => {
+			api.fetch.mockResolvedValueOnce(json(entries));
+			await renderAsUser(Page, {}, { isAdmin: true });
+			grant();
+
+			expect(await screen.findByText('No active cases available.')).toBeVisible();
+			const select = screen.getByRole('combobox', { name: 'Case' });
+			expect(within(select).getAllByRole('option')).toHaveLength(1);
+			expect(within(select).getByRole('option', { name: 'No case (count only)' })).toBeInTheDocument();
+			expect(screen.queryByRole('button', { name: /Export|Hold/ })).toBeNull();
+			expect(api.fetch).toHaveBeenCalledTimes(1);
+		}
+	);
+
 	it('does not list cases without an eligible mail-console grant', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
 		grant(['compliance.write', 'mail.export']);
