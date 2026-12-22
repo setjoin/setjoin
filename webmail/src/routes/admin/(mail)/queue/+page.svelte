@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { adminPermissions, authenticated, authGeneration, authIdentity, hasPermission, user } from '$lib/stores/auth';
+	import { adminConsoles, adminPermissions, authenticated, authGeneration, authIdentity, hasPermission, user } from '$lib/stores/auth';
 	import { adminFetch } from '$lib/admin/client';
 	import { getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import { parseError } from '$lib/errors';
@@ -33,7 +33,9 @@
 	type Operation = { id: number; action: Action };
 	type Issue = { id: number; kind: 'refused' | 'unknown' | 'changed'; reason?: string };
 
-	const owner = $derived($authenticated && $user?.isAdmin ? $authGeneration + ':' + authIdentity($user) : '');
+	// Capability discovery may be newer than the profile's admin flag.
+	const owner = $derived($authenticated && $user && $user.accountType !== 'guest' && $adminConsoles.includes('mail')
+		? $authGeneration + ':' + authIdentity($user) : '');
 	const canWrite = $derived(hasPermission($adminPermissions, 'queue.write'));
 	let statusFilter = $state('all');
 	let queue = $state.raw<{ items: QueueItem[]; summary: Summary } | null>(null);
@@ -96,7 +98,16 @@
 			const [summary, items]: [Summary, QueueItem[]] = await Promise.all([stats.json(), list.json()]);
 			if (!current()) return;
 			// A rounded 64-bit ID must never become the target of a different write.
-			if (!summary || !Array.isArray(items) || items.some((item) => !Number.isSafeInteger(item.id) || item.id <= 0)) {
+			if (!summary || typeof summary.oldestMinutes !== 'string' ||
+				![summary.pending, summary.deferred, summary.bouncedToday, summary.stuck].every((n) => Number.isSafeInteger(n) && n >= 0) ||
+				!Array.isArray(items) || items.some((item, index) =>
+					!item || !Number.isSafeInteger(item.id) || item.id <= 0 ||
+					items.findIndex((row) => row.id === item.id) !== index ||
+					typeof item.fromAddr !== 'string' || !Array.isArray(item.recipients) ||
+					!item.recipients.every((recipient) => typeof recipient === 'string') ||
+					typeof item.status !== 'string' || typeof item.lastError !== 'string' ||
+					!Number.isSafeInteger(item.attemptCount) || item.attemptCount < 0 ||
+					typeof item.queuedAt !== 'string')) {
 				throw new Error(t('admin.queue.invalid'));
 			}
 			queue = { summary, items };
@@ -110,6 +121,7 @@
 	function changeFilter(id: string) {
 		if (locked || statusFilter === id) return;
 		confirmed = null;
+		issue = null;
 		statusFilter = id;
 		void loadAll();
 	}
