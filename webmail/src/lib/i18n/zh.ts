@@ -1087,6 +1087,13 @@ const zh: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.ediscovery.export.errors.aborted": "证据导出已取消。",
+  "admin.ediscovery.export.errors.incomplete": "证据导出不完整。",
+  "admin.ediscovery.export.errors.invalidManifest": "证据导出保管清单无效。",
+  "admin.ediscovery.export.errors.invalidRequest": "证据导出请求无效。",
+  "admin.ediscovery.export.errors.invalidResponse": "证据导出响应无效。",
+  "admin.ediscovery.export.errors.scopeChanged": "证据导出范围已失效。",
+  "admin.ediscovery.export.errors.tooLarge": "证据导出超过 64 MiB 限制。",
   "admin.sidebar.title": "管理后台",
   "admin.sidebar.dashboard": "仪表盘",
   "admin.sidebar.system": "系统",

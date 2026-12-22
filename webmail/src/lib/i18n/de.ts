@@ -1173,6 +1173,13 @@ const de: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.ediscovery.export.errors.aborted": "Der Nachweis-Export wurde abgebrochen.",
+  "admin.ediscovery.export.errors.incomplete": "Der Nachweis-Export war unvollständig.",
+  "admin.ediscovery.export.errors.invalidManifest": "Das Verwahrungsmanifest des Nachweis-Exports war ungültig.",
+  "admin.ediscovery.export.errors.invalidRequest": "Die Anfrage zum Nachweis-Export war ungültig.",
+  "admin.ediscovery.export.errors.invalidResponse": "Die Antwort des Nachweis-Exports war ungültig.",
+  "admin.ediscovery.export.errors.scopeChanged": "Der Geltungsbereich des Nachweis-Exports ist nicht mehr gültig.",
+  "admin.ediscovery.export.errors.tooLarge": "Der Nachweis-Export überschritt das Limit von 64 MiB.",
   "admin.sidebar.title": "Verwaltung",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",

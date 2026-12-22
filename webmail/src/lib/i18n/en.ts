@@ -1173,6 +1173,13 @@ const en: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.ediscovery.export.errors.aborted": "The evidence export was cancelled.",
+  "admin.ediscovery.export.errors.incomplete": "The evidence export was incomplete.",
+  "admin.ediscovery.export.errors.invalidManifest": "The evidence export custody manifest was invalid.",
+  "admin.ediscovery.export.errors.invalidRequest": "The evidence export request was invalid.",
+  "admin.ediscovery.export.errors.invalidResponse": "The evidence export response was invalid.",
+  "admin.ediscovery.export.errors.scopeChanged": "The evidence export scope is no longer valid.",
+  "admin.ediscovery.export.errors.tooLarge": "The evidence export exceeded the 64 MiB limit.",
   "admin.sidebar.title": "Admin",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",
