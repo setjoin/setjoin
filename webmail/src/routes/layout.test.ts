@@ -688,6 +688,50 @@ describe('appTitle / activeApp topbar label', () => {
 			expect(container.querySelector('.sj-topbar-title')?.textContent).toBe('管理');
 		});
 	});
+	it.each([
+		{ route: '/apps', page: 'app launcher' },
+		{ route: '/directory', page: 'directory' },
+		{ route: '/agent/confirm/synthetic-action-893', page: 'agent confirmation' },
+		{ route: '/agent/oauth/authorize', page: 'grant preview' },
+	])('does not use the mailbox title or mark Mail current on the $page page', async ({ route }) => {
+		setPathname(route);
+		setAuthenticated();
+		jmapSession.set({
+			apiUrl: '/jmap', downloadUrl: '/blobs/{blobId}', uploadUrl: '/upload',
+			eventSourceUrl: '/events', state: 'fixture', accounts: {}, primaryAccounts: {},
+			username: 'alice@test.local', capabilities: {},
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		});
+		const { container, getByLabelText } = render(Layout);
+		const mailLink = getByLabelText('Mail');
+
+		await waitFor(() => {
+			const title = container.querySelector('.sj-topbar-title')?.textContent?.trim() ?? '';
+			expect(title).not.toBe('');
+			expect(title).not.toBe('Mail');
+		});
+		expect(mailLink.getAttribute('aria-current')).toBeNull();
+	});
+
+	it('uses a neutral topbar title and does not mark Mail current on an unknown route', async () => {
+		setPathname('/unknown-route-893.test');
+		setAuthenticated();
+		jmapSession.set({
+			apiUrl: '/jmap', downloadUrl: '/blobs/{blobId}', uploadUrl: '/upload',
+			eventSourceUrl: '/events', state: 'fixture', accounts: {}, primaryAccounts: {},
+			username: 'alice@test.local', capabilities: {},
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		});
+		const { container, getByLabelText } = render(Layout);
+		const mailLink = getByLabelText('Mail');
+
+		await waitFor(() => {
+			const title = container.querySelector('.sj-topbar-title')?.textContent?.trim() ?? '';
+			expect(title).not.toBe('');
+			expect(['Mail', 'Calendar', 'Contacts', 'Tasks', 'Approvals', 'Chat', 'Meet', 'Drive', 'Settings', 'Admin']).not.toContain(title);
+		});
+		expect(mailLink.getAttribute('aria-current')).toBeNull();
+	});
 });
 
 // ── Theme toggle persistence & sync (#693) ───────────────────────────────────

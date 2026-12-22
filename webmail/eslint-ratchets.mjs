@@ -1220,13 +1220,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
-	"src/routes/admin/+layout.svelte": {
-		"occurrences": [
-			"<button title={consoleLabel(c.id)}>",
-			"<button title={t('admin.assist.title')}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/routes/admin/+page.svelte": {
 		"occurrences": [
 			"<span title={r.details ?? ''}>"
