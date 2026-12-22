@@ -204,13 +204,17 @@ describe("Office provider qualification UI", () => {
     expect(screen.getByText("Web editing")).toBeInTheDocument();
     expect(screen.getByText("App local open")).toBeInTheDocument();
   });
-  it("returns from trust to endpoints without saving and keeps draft entries", async () => {
+  it.each([
+    { entry: "Connect existing editor", initial: "" },
+    { entry: "Configure", initial: provider.proofDiscoveryUrl },
+  ])("returns from trust to endpoints without saving a $entry draft", async ({ entry, initial }) => {
     await renderAsUser(Page, {}, { isAdmin: true });
     grant(["office.manage"]);
-    await fireEvent.click(await screen.findByRole("button", { name: "Configure" }));
+    await fireEvent.click(await screen.findByRole("button", { name: entry }));
     const dialog = screen.getByRole("dialog", {
       name: "Connect an existing Collabora provider",
     });
+    expect(within(dialog).getByLabelText("WOPI discovery URL (HTTPS)")).toHaveValue(initial);
     await fireEvent.input(within(dialog).getByLabelText("WOPI discovery URL (HTTPS)"), {
       target: { value: "https://discovery.example.test/v1" },
     });
@@ -246,11 +250,11 @@ describe("Office provider qualification UI", () => {
     expect(api.feature).not.toHaveBeenCalled();
     expect(api.remove).not.toHaveBeenCalled();
     expect(api.get).toHaveBeenCalledTimes(1);
-    await fireEvent.click(await screen.findByRole("button", { name: "Configure" }));
+    await fireEvent.click(await screen.findByRole("button", { name: entry }));
     const reopened = screen.getByRole("dialog", {
       name: "Connect an existing Collabora provider",
     });
-    expect(within(reopened).getByLabelText("WOPI discovery URL (HTTPS)")).toHaveValue("");
+    expect(within(reopened).getByLabelText("WOPI discovery URL (HTTPS)")).toHaveValue(initial);
     await fireEvent.click(within(reopened).getByRole("button", { name: "Next" }));
     expect(within(reopened).getByLabelText("Private target hosts (comma separated)")).toHaveValue("");
     expect(within(reopened).getByLabelText("Audit reason")).toHaveValue("");
