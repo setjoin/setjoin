@@ -369,6 +369,7 @@ describe('TasksApp behavior', () => {
 
 	it('keeps a stale shared-list completion scoped to its captured target', async () => {
 		let resolveCreate!: (value: string) => void;
+		h.taskLists.set([{ id: 'list-a', name: 'List A', role: 'owner', members: [] }]);
 		h.activeView.set({ kind: 'list', listId: 'list-a' });
 		h.createListTask.mockReturnValue(new Promise<string>((resolve) => { resolveCreate = resolve; }));
 		render(TasksApp);
@@ -988,7 +989,9 @@ describe('TasksApp behavior', () => {
 		expect(screen.queryByText('stale list edit failed 91')).toBeNull();
 		expect(h.updateListTask).toHaveBeenCalledTimes(1);
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Delete task — Harbor fresh task 91' }));
+		const freshDeleteButton = screen.getByRole('button', { name: 'Delete task — Harbor fresh task 91' });
+		await vi.waitFor(() => expect(freshDeleteButton).toBeEnabled());
+		await fireEvent.click(freshDeleteButton);
 		const confirm = screen.getByRole('dialog', { name: 'Delete task — Harbor fresh task 91' });
 		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
 		await vi.waitFor(() => expect(h.deleteListTask).toHaveBeenCalledWith(list.id, listTask.id, false));
