@@ -13,16 +13,38 @@
         type AdminUser
     } from '$lib/admin/client';
     import { parseError } from '$lib/errors';
+    import { t } from '$lib/i18n';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
     import { Card, Badge, Button, Input, Dialog, EmptyState, showToast } from '$lib/components/ui';
 
     const canWrite = $derived(hasPermission($adminPermissions, 'users.create'));
+    const USER_PAGE_SIZE = 100;
+
+    type AssignmentPhase = 'idle' | 'pending' | 'saved' | 'error';
+    interface AssignmentReceipt {
+        phase: AssignmentPhase;
+        target: number | null;
+        message: string;
+        requestId: number;
+    }
+    type UserLoadMode = 'replace' | 'refresh';
 
     let tree = $state<TreeNode[]>([]);
     let users = $state<AdminUser[]>([]);
     let loading = $state(true);
     let error = $state('');
     let usersLoadError = $state('');
+    let usersRefreshError = $state('');
+    let usersLoading = $state(true);
+    let userQuery = $state('');
+    let appliedUserQuery = $state('');
+    let userOffset = $state(0);
+    let hasMoreUsers = $state(false);
+    let usersRequestId = 0;
+    let assignmentRequestId = 0;
+    let lastAttemptQuery = '';
+    let lastAttemptOffset = 0;
+    let assignmentStates = $state<Record<number, AssignmentReceipt>>({});
 
     let showCreate = $state(false);
     let createParentId = $state<number | null>(null);
@@ -36,8 +58,13 @@
     let showDeleteConfirm = $state(false);
     let deleteTargetId = $state<number | null>(null);
 
-    onMount(async () => {
-        await Promise.all([refreshTree(), loadUsers()]);
+    onMount(() => {
+        void refreshTree();
+        void loadUsers('', 0);
+        return () => {
+            usersRequestId += 1;
+            assignmentStates = {};
+        };
     });
 
     async function refreshTree() {
@@ -46,11 +73,70 @@
         finally { loading = false; }
     }
 
-    async function loadUsers() {
+    async function loadUsers(query: string, offset: number, mode: UserLoadMode = 'replace') {
+        const requestId = ++usersRequestId;
+        if (mode === 'replace') assignmentStates = {};
+        lastAttemptQuery = query;
+        lastAttemptOffset = offset;
         usersLoadError = '';
-        try { users = await adminUserList(undefined, 500, 0); }
-        catch (e) { usersLoadError = parseError(e).message; }
+        usersRefreshError = '';
+        usersLoading = true;
+        try {
+            const list = await adminUserList(query || undefined, USER_PAGE_SIZE, offset);
+            if (requestId !== usersRequestId) return false;
+            if (mode === 'refresh') {
+                for (const u of list) {
+                    const current = assignmentStates[u.id];
+                    if (current?.phase === 'saved' && current.target !== (u.departmentId ?? null)) {
+                        setAssignmentReceipt(u.id, { ...current, phase: 'error', message: t('admin.membership_review.needs_review') });
+                    }
+                }
+            }
+            users = list;
+            appliedUserQuery = query;
+            userOffset = offset;
+            hasMoreUsers = list.length === USER_PAGE_SIZE && offset < 1_000_000;
+            return true;
+        } catch (e) {
+            if (requestId !== usersRequestId) return false;
+            const code = (e as { status?: number } | null)?.status;
+            if (code === 401 || code === 403) {
+                users = [];
+                assignmentStates = {};
+                hasMoreUsers = false;
+                userOffset = 0;
+            }
+            if (mode === 'replace') usersLoadError = parseError(e).message;
+            else usersRefreshError = parseError(e).message;
+            return false;
+        } finally {
+            if (requestId === usersRequestId) usersLoading = false;
+        }
     }
+
+    async function searchUsers() {
+        await loadUsers(userQuery.trim(), 0);
+    }
+
+    async function previousUsers() {
+        if (userOffset === 0) return;
+        await loadUsers(appliedUserQuery, Math.max(0, userOffset - USER_PAGE_SIZE));
+    }
+
+    async function nextUsers() {
+        if (!hasMoreUsers) return;
+        await loadUsers(appliedUserQuery, userOffset + USER_PAGE_SIZE);
+    }
+
+    async function retryUsers() {
+        await loadUsers(lastAttemptQuery, lastAttemptOffset);
+    }
+
+    const assigning = $derived(Object.values(assignmentStates).some((item) => item.phase === 'pending'));
+    const usersRangeLabel = $derived.by(() => {
+        if (users.length === 0) return '0';
+        return `${userOffset + 1}–${userOffset + users.length}`;
+    });
 
     async function createDept() {
         if (!createName.trim()) return;
@@ -90,11 +176,65 @@
         }
     }
 
-    async function assignUser(userId: number, deptId: number | null) {
+    function setAssignmentReceipt(userId: number, receipt: AssignmentReceipt) {
+        assignmentStates = { ...assignmentStates, [userId]: receipt };
+    }
+
+    function assignmentSelectValue(u: AdminUser): string | number {
+        const receipt = assignmentStates[u.id];
+        if (receipt?.phase === 'pending') return receipt.target == null ? '' : receipt.target;
+        return u.departmentId == null ? '' : u.departmentId;
+    }
+
+    function departmentName(id: number | null | undefined): string {
+        if (id == null) return t('admin.membership_review.unassigned');
+        return flatList.find((f) => f.node.id === id)?.node.path ?? t('admin.membership_review.unknown');
+    }
+
+    function assignmentLabel(u: AdminUser): string {
+        return `${t('admin.membership_review.assign_member_label')}: ${u.displayName || u.email} (${departmentName(u.departmentId)})`;
+    }
+
+    function clearStaleAssignment(userId: number, requestId: number) {
+        if (assignmentStates[userId]?.requestId !== requestId) return;
+        setAssignmentReceipt(userId, { phase: 'idle', target: null, message: '', requestId });
+    }
+
+    async function assignUser(user: AdminUser, deptId: number | null) {
+        const receipt = assignmentStates[user.id];
+        if (!canWrite || usersLoading || usersLoadError || usersRefreshError || assigning || receipt?.phase === 'pending') return;
+        if ((user.departmentId ?? null) === deptId) return;
+        const requestId = ++assignmentRequestId;
+        setAssignmentReceipt(user.id, { phase: 'pending', target: deptId, message: '', requestId });
         try {
-            await adminDeptAssignUser(userId, deptId);
-            await loadUsers();
-        } catch (e) { error = parseError(e).message; }
+            await adminDeptAssignUser(user.id, deptId);
+            if (!canWrite || assignmentStates[user.id]?.requestId !== requestId) {
+                clearStaleAssignment(user.id, requestId);
+                return;
+            }
+            const targetPath = deptId == null
+                ? t('admin.membership_review.unassigned')
+                : flatList.find((f) => f.node.id === deptId)?.node.path ?? t('admin.membership_review.unknown');
+            users = users.map((item) => item.id === user.id ? { ...item, departmentId: deptId } : item);
+            setAssignmentReceipt(user.id, {
+                phase: 'saved',
+                target: deptId,
+                message: `${t('admin.membership_review.assign_saved')} ${targetPath}`,
+                requestId,
+            });
+            if (!usersLoading) await loadUsers(appliedUserQuery, userOffset, 'refresh');
+        } catch (e) {
+            if (!canWrite || assignmentStates[user.id]?.requestId !== requestId) {
+                clearStaleAssignment(user.id, requestId);
+                return;
+            }
+            setAssignmentReceipt(user.id, {
+                phase: 'error',
+                target: deptId,
+                message: parseError(e).message,
+                requestId,
+            });
+        }
     }
 
     function flatDepts(nodes: TreeNode[], depth = 0): Array<{ node: TreeNode; depth: number }> {
@@ -166,31 +306,79 @@
             {/snippet}
         </Card>
 
-        <div style="margin-top:24px">
+        <div style="margin-top:var(--space-6)">
         <Card title="Assign users" flush={true}>
             {#snippet children()}
+                <div class="sj-directory-toolbar">
+                    <div class="sj-directory-search">
+                        <Input label={t('admin.membership_review.member_search_label')} value={userQuery}
+                            oninput={(e) => userQuery = (e.target as HTMLInputElement).value}
+                            placeholder={t('admin.membership_review.member_search_placeholder')} />
+                    </div>
+                    <div class="sj-directory-actions">
+                        <Button variant="primary" size="sm" disabled={assigning || usersLoading} onclick={searchUsers}>{t('admin.membership_review.search')}</Button>
+                        <Button variant="ghost" size="sm" disabled={assigning || usersLoading || userOffset === 0} onclick={previousUsers}>{t('admin.membership_review.previous_page')}</Button>
+                        <Button variant="ghost" size="sm" disabled={assigning || usersLoading || !hasMoreUsers} onclick={nextUsers}>{t('admin.membership_review.next_page')}</Button>
+                    </div>
+                </div>
+                <div class="sj-directory-meta" aria-live="polite">
+                    <span>{t('admin.membership_review.loaded_query')}: {appliedUserQuery || t('admin.membership_review.all_members')}</span>
+                    <span>{t('admin.membership_review.loaded_range')}: {usersRangeLabel}</span>
+                </div>
                 {#if usersLoadError}
-                    <div class="sj-field-error">{usersLoadError}</div>
+                    <div class="sj-field-error" role="alert">{usersLoadError}</div>
+                    <div class="sj-directory-actions">
+                        <Button variant="ghost" size="sm" disabled={assigning || usersLoading} onclick={retryUsers}>{t('admin.membership_review.retry')}</Button>
+                    </div>
                 {/if}
-                <table class="sj-table">
+                {#if usersRefreshError}
+                    <div class="sj-field-error" role="alert">{usersRefreshError}</div>
+                    <Button variant="ghost" size="sm" disabled={assigning || usersLoading} onclick={retryUsers}>{t('admin.membership_review.retry')}</Button>
+                {/if}
+                <table class="sj-table sj-members-table">
                     <thead>
                         <tr><th>User</th><th>Current department</th><th>Assign to</th></tr>
                     </thead>
                     <tbody>
-                        {#each users as u (u.id)}
+                        {#if usersLoading && users.length === 0}
                             <tr>
-                                <td class="sj-user-name">{u.displayName || u.email}</td>
-                                <td>{flatList.find(f => f.node.id === u.departmentId)?.node.name || '—'}</td>
-                                <td>
-                                    <select class="sj-select" disabled={!canWrite} onchange={(e) => assignUser(u.id, e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
-                                        <option value="">— None —</option>
-                                        {#each flatList as { node } (node.id)}
-                                            <option value={node.id} selected={u.departmentId === node.id}>{node.path}</option>
-                                        {/each}
-                                    </select>
-                                </td>
+                                <td colspan="3" role="status">{t('admin.membership_review.members_loading')}</td>
                             </tr>
-                        {/each}
+                        {:else if users.length === 0 && usersLoadError}
+                            <tr>
+                                <td colspan="3">{t('admin.membership_review.members_load_failed')}</td>
+                            </tr>
+                        {:else if users.length === 0}
+                            <tr>
+                                <td colspan="3"><EmptyState title={t('admin.membership_review.no_members')} /></td>
+                            </tr>
+                        {:else}
+                            {#each users as u (u.id)}
+                                {@const receipt = assignmentStates[u.id]}
+                                {@const pending = receipt?.phase === 'pending'}
+                                <tr>
+                                    <td class="sj-user-name">{u.displayName || u.email}</td>
+                                    <td>{departmentName(u.departmentId)}</td>
+                                    <td>
+                                        <select class="sj-select" value={assignmentSelectValue(u)}
+                                            disabled={!canWrite || usersLoading || !!usersLoadError || !!usersRefreshError || assigning}
+                                            aria-label={assignmentLabel(u)}
+                                            aria-busy={pending}
+                                            onchange={(e) => assignUser(u, e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
+                                            <option value="">— None —</option>
+                                            {#each flatList as { node } (node.id)}
+                                                <option value={node.id}>{node.path}</option>
+                                            {/each}
+                                        </select>
+                                        {#if receipt && receipt.phase !== 'idle'}
+                                            <span class="sj-assignment-status" class:sj-assignment-error={receipt.phase === 'error'} role="status" aria-live="polite">
+                                                {receipt.phase === 'pending' ? t('admin.membership_review.assigning') : receipt.message}
+                                            </span>
+                                        {/if}
+                                    </td>
+                                </tr>
+                            {/each}
+                        {/if}
                     </tbody>
                 </table>
             {/snippet}
@@ -247,17 +435,31 @@
     .sj-page-head-right { display: flex; gap: 8px; align-items: center; }
     .sj-alert-danger { padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; font-size: var(--text-sm); background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-fg); }
     .sj-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-    .sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; border-bottom: 1px solid var(--border-default); white-space: nowrap; }
-    .sj-table td { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); }
+    .sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-secondary); font-weight: 600; border-bottom: 1px solid var(--border-default); white-space: nowrap; }
+    .sj-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
     .sj-mono { font-family: var(--font-mono); font-size: var(--text-xs); }
     .sj-actions { display: flex; gap: 2px; }
     .sj-inline-edit { display: flex; gap: 4px; align-items: center; }
     .sj-inline-input { width: 110px; height: var(--control-height-sm); padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font-size: var(--text-xs); }
     .sj-inline-input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
     .sj-user-name { font-weight: 500; }
+    .sj-members-table td, .sj-directory-meta { overflow-wrap: anywhere; }
+    .sj-members-table .sj-select { max-width: 100%; }
     .sj-form { display: flex; flex-direction: column; gap: 12px; }
     .sj-field-error { color: var(--danger-fg); font-size: var(--text-xs); margin: 0 0 8px; }
     .sj-select { width: 100%; height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
     .sj-select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
     .form-group label { display: block; font-size: var(--text-sm); font-weight: 500; margin-bottom: 4px; color: var(--text-primary); }
+    .sj-directory-toolbar { display: flex; align-items: flex-end; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-3); border-bottom: 1px solid var(--border); }
+    .sj-directory-search { flex: 1 1 12rem; min-width: 0; }
+    .sj-directory-actions { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+    .sj-directory-meta { display: flex; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-2) var(--space-3); color: var(--text-secondary); font-size: var(--text-xs); }
+    .sj-assignment-status { display: block; margin-top: var(--space-1); color: var(--text-secondary); font-size: var(--text-xs); }
+    .sj-assignment-error { color: var(--danger-fg); }
+    @media (max-width: 480px) {
+        .sj-members-table thead { display: none; }
+        .sj-members-table, .sj-members-table tbody, .sj-members-table tr, .sj-members-table td { display: block; width: 100%; }
+        .sj-members-table tr { padding: var(--space-2); border-bottom: 1px solid var(--border); }
+        .sj-members-table td { padding: var(--space-1) 0; border-bottom: none; }
+    }
 </style>

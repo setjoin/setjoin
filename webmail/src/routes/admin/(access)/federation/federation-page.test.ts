@@ -31,9 +31,9 @@ describe('federation administration', () => {
 		expect(screen.getByText('off.example.test')).toBeInTheDocument();
 		await fireEvent.click(screen.getAllByRole('switch')[0]);
 		await waitFor(() => expect(api.upsert).toHaveBeenCalledWith(expect.objectContaining({ domain: 'on.example.test', enabled: false, anchorPem: '' })));
-		await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-		const dialog = screen.getByRole('dialog', { name: 'Delete' });
-		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete off.example.test' }));
+		const dialog = screen.getByRole('dialog', { name: 'Delete off.example.test' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete off.example.test' }));
 		await waitFor(() => expect(api.remove).toHaveBeenCalledWith('off.example.test'));
 	});
 
@@ -51,7 +51,7 @@ describe('federation administration', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
 		await waitFor(() => expect(api.upsert).toHaveBeenCalledWith(expect.objectContaining({ domain: 'new.example.test', anchorPem: 'PEM' })));
 
-		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit on.example.test' }));
 		dialog = screen.getByRole('dialog', { name: 'Edit federated peer' });
 		expect(within(dialog).getByDisplayValue('on.example.test')).toBeDisabled();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
@@ -61,6 +61,9 @@ describe('federation administration', () => {
 		api.list.mockRejectedValueOnce(new Error('federation unavailable'));
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		expect(await screen.findByRole('alert')).toHaveTextContent('federation unavailable');
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('on.example.test')).toBeVisible();
+		expect(api.list).toHaveBeenCalledTimes(2);
 	});
 	it('labels each peer toggle with its domain and state, and keeps peers intact when a change fails', async () => {
 		const alpha = {

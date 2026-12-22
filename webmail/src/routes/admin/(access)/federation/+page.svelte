@@ -16,7 +16,8 @@
 -->
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Button, Spinner, Dialog, Select, Switch, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -31,7 +32,12 @@
 
 	let peers = $state<FederationPeer[]>([]);
 	let loading = $state(false);
+	let loaded = $state(false);
 	let error = $state('');
+
+	let loadRequest = 0;
+	let accessRevision = 0;
+	let lastCanManage = false;
 
 	let canManage = $derived(hasPermission($adminPermissions, 'federation.manage'));
 
@@ -49,23 +55,72 @@
 	// own disable-before-delete lifecycle — the button is simply absent for
 	// an enabled peer, see the table below)
 	let deleteTarget = $state<FederationPeer | null>(null);
+	let deleteTargetDomain = $derived(deleteTarget?.peerDomain ?? '');
+	let deleteOrigin: HTMLElement | null = null;
+	let deleteActionsHost = $state<HTMLElement | null>(null);
 	let deleting = $state(false);
 	let deleteError = $state('');
 
 	// per-row enable/disable toggle in flight (disables the switch during the request)
 	let togglingDomain = $state<string | null>(null);
+	const switchRevisions = new SvelteMap<string, number>();
 
-	onMount(load);
+	$effect(() => {
+		const allowed = canManage;
+		if (lastCanManage && !allowed) {
+			accessRevision += 1;
+			loadRequest += 1;
+			peers = [];
+			loading = false;
+			loaded = false;
+			error = '';
+			editorOpen = false;
+			editTarget = null;
+			formDomain = '';
+			formAnchorPem = '';
+			formError = '';
+			saving = false;
+			deleteTarget = null;
+			deleteOrigin = null;
+			deleting = false;
+			deleteError = '';
+			togglingDomain = null;
+			switchRevisions.clear();
+		}
+		lastCanManage = allowed;
+	});
+
+	$effect(() => {
+		if (deleteTarget && deleteActionsHost) {
+			deleteActionsHost.querySelector<HTMLButtonElement>('button')?.focus();
+		}
+	});
+
+	onMount(() => {
+		void load();
+		return () => {
+			accessRevision += 1;
+			loadRequest += 1;
+		};
+	});
 
 	async function load() {
+		const request = ++loadRequest;
+		const access = accessRevision;
 		loading = true;
 		error = '';
 		try {
-			peers = await adminListFederationPeers();
+			const result = await adminListFederationPeers();
+			if (request !== loadRequest || access !== accessRevision) return;
+			peers = result;
+			loaded = true;
 		} catch (e) {
+			if (request !== loadRequest || access !== accessRevision) return;
+			loaded = false;
+			peers = [];
 			error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (request === loadRequest && access === accessRevision) loading = false;
 		}
 	}
 
@@ -90,6 +145,7 @@
 	}
 
 	async function submit() {
+		if (!canManage || saving || deleting || togglingDomain) return;
 		const domain = formDomain.trim();
 		if (domain === '') {
 			formError = t('admin.federation.editor.domain_required');
@@ -99,6 +155,7 @@
 			formError = t('admin.federation.editor.anchor_required');
 			return;
 		}
+		const access = accessRevision;
 		saving = true;
 		formError = '';
 		try {
@@ -108,17 +165,22 @@
 				scope: formScope,
 				enabled: formEnabled,
 			});
+			if (access !== accessRevision) return;
 			editorOpen = false;
 			showToast(t('admin.federation.saved'));
 			await load();
 		} catch (e) {
+			if (access !== accessRevision) return;
 			formError = parseError(e).message;
 		} finally {
-			saving = false;
+			if (access === accessRevision) saving = false;
 		}
 	}
 
 	async function toggleEnabled(p: FederationPeer) {
+		if (!canManage || saving || deleting || togglingDomain) return;
+		const access = accessRevision;
+		const nextEnabled = !p.enabled;
 		togglingDomain = p.peerDomain;
 		error = '';
 		try {
@@ -126,34 +188,55 @@
 				domain: p.peerDomain,
 				anchorPem: '', // blank — the backend carries the existing anchor forward
 				scope: p.scope,
-				enabled: !p.enabled,
+				enabled: nextEnabled,
 			});
+			if (access !== accessRevision) return;
 			await load();
 		} catch (e) {
+			if (access !== accessRevision) return;
+			switchRevisions.set(p.peerDomain, (switchRevisions.get(p.peerDomain) ?? 0) + 1);
 			error = parseError(e).message;
 		} finally {
-			togglingDomain = null;
+			if (access === accessRevision) togglingDomain = null;
 		}
 	}
 
-	function confirmDelete(p: FederationPeer) {
+	function confirmDelete(p: FederationPeer, origin: HTMLElement) {
+		if (!canManage || p.enabled || togglingDomain || saving || deleting) return;
+		deleteOrigin = origin;
 		deleteTarget = p;
 		deleteError = '';
 	}
 
+	async function closeDelete() {
+		if (deleting) return;
+		const origin = deleteOrigin;
+		deleteTarget = null;
+		deleteOrigin = null;
+		deleteError = '';
+		await tick();
+		if (origin?.isConnected) origin.focus();
+	}
+
 	async function doDelete() {
-		if (!deleteTarget) return;
+		if (!deleteTarget || deleteTarget.enabled || !canManage || deleting || togglingDomain || saving) return;
+		const target = deleteTarget;
+		const access = accessRevision;
 		deleting = true;
 		deleteError = '';
 		try {
-			await adminDeleteFederationPeer(deleteTarget.peerDomain);
+			await adminDeleteFederationPeer(target.peerDomain);
+			if (access !== accessRevision) return;
 			showToast(t('admin.federation.deleted'));
 			deleteTarget = null;
+			deleteOrigin = null;
+			deleteError = '';
 			await load();
 		} catch (e) {
+			if (access !== accessRevision) return;
 			deleteError = parseError(e).message;
 		} finally {
-			deleting = false;
+			if (access === accessRevision) deleting = false;
 		}
 	}
 
@@ -177,7 +260,7 @@
 			<p class="fed-subtitle">{t('admin.federation.subtitle')}</p>
 		</div>
 		{#if canManage}
-			<Button variant="primary" onclick={openAdd}>
+			<Button variant="primary" disabled={!!togglingDomain || saving || deleting} onclick={openAdd}>
 				<Icon name="Plus" size={16} />
 				{t('admin.federation.add_peer')}
 			</Button>
@@ -185,22 +268,27 @@
 	</div>
 
 	{#if error}
-		<p class="fed-error" role="alert">{error}</p>
+		<div class="fed-error-panel">
+			<p class="fed-error" role="alert">{error}</p>
+			{#if !loaded}
+				<Button variant="ghost" type="button" onclick={load}>{t('common.retry')}</Button>
+			{/if}
+		</div>
 	{/if}
 
 	{#if loading}
 		<div class="fed-loading"><Spinner /></div>
-	{:else if peers.length === 0}
+	{:else if loaded && peers.length === 0}
 		<Card>
 			<div class="fed-empty">
 				<p class="fed-empty__title">{t('admin.federation.empty_title')}</p>
 				<p class="fed-empty__body">{t('admin.federation.empty_body')}</p>
 				{#if canManage}
-					<Button variant="primary" onclick={openAdd}>{t('admin.federation.add_peer')}</Button>
+					<Button variant="primary" disabled={!!togglingDomain || saving || deleting} onclick={openAdd}>{t('admin.federation.add_peer')}</Button>
 				{/if}
 			</div>
 		</Card>
-	{:else}
+	{:else if loaded}
 		<Card flush>
 			<table class="fed-table">
 				<thead>
@@ -218,11 +306,14 @@
 							<td class="fed-mono">{peer.peerDomain}</td>
 							<td>{peer.scope}</td>
 							<td>
-								<Switch
-									checked={peer.enabled}
-									disabled={!canManage || togglingDomain === peer.peerDomain}
-									onchange={() => toggleEnabled(peer)}
-								/>
+								{#key `${peer.peerDomain}:${switchRevisions.get(peer.peerDomain) ?? 0}`}
+									<Switch
+										checked={peer.enabled}
+										disabled={!canManage || togglingDomain !== null || saving || deleting}
+										aria-label={`${peer.peerDomain}: ${t(peer.enabled ? 'admin.federation.state_enabled' : 'admin.federation.state_disabled')}`}
+										onchange={() => toggleEnabled(peer)}
+									/>
+								{/key}
 							</td>
 							<td class="fed-health">{healthLabel(peer)}</td>
 							<td class="fed-td-actions">
@@ -230,7 +321,8 @@
 									<button
 										type="button"
 										class="fed-icon-btn"
-										aria-label={t('admin.federation.edit')}
+										aria-label={`${t('admin.federation.edit')} ${peer.peerDomain}`}
+										disabled={!!togglingDomain || saving || deleting}
 										onclick={() => openEdit(peer)}
 									>
 										<Icon name="Pencil" size={16} />
@@ -239,8 +331,9 @@
 										<button
 											type="button"
 											class="fed-icon-btn fed-icon-btn--danger"
-											aria-label={t('admin.federation.delete')}
-											onclick={() => confirmDelete(peer)}
+										aria-label={`${t('admin.federation.delete')} ${peer.peerDomain}`}
+										disabled={!!togglingDomain || saving || deleting}
+										onclick={(event) => confirmDelete(peer, event.currentTarget)}
 										>
 											<Icon name="Trash2" size={16} />
 										</button>
@@ -259,7 +352,7 @@
 <Dialog
 	open={editorOpen}
 	title={editTarget ? t('admin.federation.editor.title_edit') : t('admin.federation.editor.title_create')}
-	onClose={() => (editorOpen = false)}
+	onClose={() => { if (!saving) editorOpen = false; }}
 >
 	<form
 		class="fed-form"
@@ -324,36 +417,31 @@
 	</form>
 </Dialog>
 
-<!-- Inline delete confirmation -->
+<!-- Delete confirmation -->
 {#if deleteTarget}
-	<div
-		class="fed-confirm-overlay"
-		role="dialog"
-		aria-modal="true"
-		aria-label={t('admin.federation.delete')}
-		tabindex="-1"
-		onkeydown={(e) => {
-			if (e.key === 'Escape' && !deleting) deleteTarget = null;
-		}}
+	<Dialog
+		open={true}
+		title={`${t('admin.federation.delete')} ${deleteTargetDomain}`}
+		onClose={closeDelete}
 	>
-		<Card>
-			<p class="fed-confirm-msg">
-				{t('admin.federation.delete_confirm').replace('{domain}', deleteTarget.peerDomain)}
-			</p>
-			{#if deleteError}
-				<p class="fed-error" role="alert">{deleteError}</p>
-			{/if}
-			<div class="fed-confirm-actions">
-				<Button variant="ghost" onclick={() => (deleteTarget = null)} disabled={deleting}>
+		<p class="fed-confirm-msg">
+			{t('admin.federation.delete_confirm').replace('{domain}', deleteTargetDomain)}
+		</p>
+		{#if deleteError}
+			<p class="fed-error" role="alert">{deleteError}</p>
+		{/if}
+		{#snippet footer()}
+			<div class="fed-confirm-actions" bind:this={deleteActionsHost}>
+				<Button variant="ghost" type="button" onclick={closeDelete} disabled={deleting} autofocus>
 					{t('admin.federation.editor.cancel')}
 				</Button>
-				<Button variant="danger" onclick={doDelete} disabled={deleting} autofocus>
+				<Button variant="danger" type="button" onclick={doDelete} disabled={deleting}>
 					{#if deleting}<Spinner />{/if}
-					{t('admin.federation.delete')}
+					{`${t('admin.federation.delete')} ${deleteTargetDomain}`}
 				</Button>
 			</div>
-		</Card>
-	</div>
+		{/snippet}
+	</Dialog>
 {/if}
 
 <style>
@@ -384,6 +472,12 @@
 	.fed-error {
 		font-size: var(--text-sm);
 		color: var(--text-danger);
+	}
+	.fed-error-panel {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-3);
 	}
 	.fed-loading {
 		display: flex;
@@ -472,7 +566,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-4);
-		min-width: 420px;
+		min-width: 0;
 	}
 	.fed-field {
 		display: flex;
@@ -521,15 +615,6 @@
 		display: flex;
 		justify-content: flex-end;
 		gap: var(--space-2);
-	}
-	.fed-confirm-overlay {
-		position: fixed;
-		inset: 0;
-		background: rgb(0, 0, 0, 0.4);
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		z-index: 50;
 	}
 	.fed-confirm-msg {
 		font-size: var(--text-sm);
