@@ -25,6 +25,7 @@ import { createMeeting, MeetError } from '$lib/meet/api';
 import { user } from '$lib/stores/auth';
 import { setLocale } from '$lib/i18n';
 import { jmapSession } from '$lib/stores/session';
+import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from '$lib/sync/webmail/runtime.svelte';
 
 vi.mock('$lib/meet/api', async () => {
 	const actual = await vi.importActual<typeof import('$lib/meet/api')>('$lib/meet/api');
@@ -913,6 +914,132 @@ describe('CalendarApp', () => {
 			expect(draftDetails()).toEqual(before);
 			expect(createEvent).not.toHaveBeenCalled();
 			expect(updateEvent).not.toHaveBeenCalled();
+		});
+
+		it('keeps a saved alias unresolved instead of reusing its directory person ID after directory activation is lost and restored', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			search.mockResolvedValueOnce([{
+				id: '41',
+				displayName: 'Riley Chen',
+				email: 'riley.primary@example.test',
+				addresses: [
+					{ email: 'riley.primary@example.test', type: 'primary', isPrimary: true },
+					{ email: 'riley.alias@example.test', type: 'alias', isPrimary: false }
+				]
+			}]);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
+			await fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), {
+				target: { value: 'riley.alias@example.test' }
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
+			const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
+			await tick();
+			await fireEvent.input(lookup.getByLabelText(/search/i), { target: { value: 'Riley' } });
+			await waitFor(() => expect(search).toHaveBeenCalled());
+			await fireEvent.click(await lookup.findByText(/Riley Chen/));
+			expect(lookup.getByText('Riley Chen')).toBeVisible();
+
+			const prior = get(jmapSession);
+			if (!prior) throw new Error('Missing calendar login');
+			jmapSession.set({
+				...prior,
+				effectiveCapabilities: {
+					apps: { calendar: true, meet: true, contacts: false },
+					features: {}
+				}
+			});
+			await tick();
+			await waitFor(() => expect(lookup.queryByLabelText(/search/i)).toBeNull());
+
+			jmapSession.set(prior);
+			await tick();
+			expect(await lookup.findByText('riley.alias@example.test')).toBeVisible();
+
+			availability.mockResolvedValueOnce({
+				accountId: '93',
+				durationMinutes: 30,
+				windows: [{
+					start: rosterDayStart,
+					end: rosterDayEnd,
+					people: [
+						{ index: 0, state: 'known', busy: [] },
+						{ index: 1, state: 'unknown' }
+					]
+				}],
+				slots: []
+			});
+			await fireEvent.input(lookup.getByLabelText('From'), { target: { value: '2026-06-15T09:00' } });
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-06-15T17:00' } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			await waitFor(() => expect(availability).toHaveBeenCalled());
+			expect(availability.mock.calls[0]?.[0]).toEqual({
+				personIds: [null],
+				windows: [{ start: rosterDayStart, end: rosterDayEnd }],
+				durationMinutes: 30,
+				timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
+			});
+			expect(await lookup.findByText(/unknown/i)).toBeVisible();
+		});
+
+		it('withdraws recommendations and ignores a late recheck response when the personal mailbox scope is revoked', async () => {
+			resetWebmailSyncRuntimeForTests();
+			const coordinator = getWebmailSyncCoordinator('member');
+			const { availability, search } = await enabledDirectoryMocks();
+			type AvailabilityResult = Awaited<ReturnType<DirectoryMocks['availability']>>;
+			let resolveLate: ((value: AvailabilityResult) => void) | undefined;
+			try {
+				const lookup = await openMultiPersonEditor(availability, search);
+				const before = draftDetails();
+				availability.mockImplementationOnce(() => new Promise<AvailabilityResult>((resolve) => {
+					resolveLate = resolve;
+				}));
+				await fireEvent.click(lookup.getByRole('button', { name: /10:00.*10:30/ }));
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(2));
+				expectRecheckRequest(availability);
+				const revoked = coordinator.handleScopeRevoked({
+					type: 'scope_revoked',
+					scopeKind: 'mailbox',
+					scopeId: '93'
+				});
+				await tick();
+				expect(lookup.getByRole('alert')).toBeVisible();
+				expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
+				await revoked;
+				const release = resolveLate;
+				if (!release) throw new Error('expected a pending directory recheck');
+				release({
+					accountId: '93',
+					durationMinutes: 30,
+					windows: [{
+						start: rosterSlotStart,
+						end: rosterSlotEnd,
+						people: [
+							{ index: 0, state: 'known', busy: [] },
+							{ index: 1, state: 'known', busy: [] },
+							{ index: 2, state: 'known', busy: [] }
+						]
+					}],
+					slots: [{
+						windowIndex: 0,
+						start: rosterSlotStart,
+						end: rosterSlotEnd,
+						score: 80,
+						contiguousFreeMinutes: 120,
+						conflictCount: 0
+					}]
+				});
+				await tick();
+				expect(lookup.getByRole('alert')).toBeVisible();
+				expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
+				expect(screen.getByRole('dialog', { name: 'Find a meeting time' })).toBeVisible();
+				expect(draftDetails()).toEqual(before);
+				expect(createEvent).not.toHaveBeenCalled();
+				expect(updateEvent).not.toHaveBeenCalled();
+			} finally {
+				resetWebmailSyncRuntimeForTests();
+			}
 		});
 	});
 	describe('scheduling availability (#899)', () => {
