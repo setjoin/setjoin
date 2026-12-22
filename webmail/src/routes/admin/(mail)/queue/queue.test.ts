@@ -95,6 +95,39 @@ describe('mail queue operations', () => {
 		resetStores();
 	});
 
+	it('uses live console permissions when the profile admin flag is stale', async () => {
+		await renderAsUser(Page, {}, { isAdmin: false });
+		grant(false);
+		expect(await screen.findByText('temporary failure')).toBeVisible();
+		expect(row().getByRole('button', { name: bounceName })).toBeDisabled();
+		expect(writes()).toEqual([]);
+	});
+
+	it.each([
+		['unusable summary', { ...summary, oldestMinutes: null }, items],
+		['missing recipient list', summary, [{ ...items[0], recipients: null }]],
+		['lossy ID', summary, [{ ...items[0], id: Number.MAX_SAFE_INTEGER + 1 }]],
+		['repeated ID', summary, [items[0], items[0]]],
+	] as const)('refuses to display an actionable row for %s', async (_reason, stats, rows) => {
+		fetchQueue.mockImplementation(async (url) => Response.json(url === summaryURL ? stats : rows));
+		await mount();
+		expect(await screen.findByRole('alert')).toHaveTextContent(/incomplete data/i);
+		expect(screen.queryByRole('button', { name: bounceName })).toBeNull();
+		expect(writes()).toEqual([]);
+	});
+
+	it('does not carry another filter’s refusal into a failed read', async () => {
+		await renderPage();
+		fetchQueue.mockRejectedValueOnce(refused(404));
+		await fireEvent.click(row().getByRole('button', { name: retryName }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/request refused/i);
+		fetchQueue.mockRejectedValue(new Error('Cannot read held items'));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Held' }));
+		expect(await screen.findByRole('alert')).not.toHaveTextContent(/request refused/i);
+		expect(screen.queryByText(/request refused/i)).toBeNull();
+		expect(writes()).toEqual(['/admin/queue/1/retry']);
+	});
+
 	it('shows the full envelope and authorized detail, status, age buckets and current counts', async () => {
 		await renderPage();
 		expect(screen.getByRole('heading', { name: 'Mail queue' })).toBeVisible();
@@ -235,6 +268,12 @@ describe('mail queue operations', () => {
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(trigger).toHaveFocus();
+		await openBounce();
+		const backdrop = screen.getByRole('dialog').parentElement;
+		if (!backdrop) throw new Error('Confirmation backdrop is absent');
+		await fireEvent.mouseDown(backdrop);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(trigger).toHaveFocus();
 		const again = await openBounce();
 		await fireEvent.click(again.getByRole('button', { name: 'Close' }));
 		expect(screen.queryByRole('dialog')).toBeNull();
@@ -257,6 +296,10 @@ describe('mail queue operations', () => {
 		expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled();
 		expect(dialog.queryByRole('button', { name: 'Close' })).toBeNull();
 		expect(dialog.getByRole('status')).toHaveTextContent(/bounc/i);
+		const backdrop = screen.getByRole('dialog').parentElement;
+		if (!backdrop) throw new Error('Confirmation backdrop is absent');
+		await fireEvent.mouseDown(backdrop);
+		expect(screen.getByRole('dialog')).toBeVisible();
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		expect(screen.getByRole('dialog')).toBeVisible();
 		expect(writes()).toEqual(['/admin/queue/1/bounce']);
