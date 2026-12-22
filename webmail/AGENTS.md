@@ -31,6 +31,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte)
   - [Login (`src/routes/+page.svelte`)](DOX.md#login-srcroutespagesvelte)
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte)
+  - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte)
