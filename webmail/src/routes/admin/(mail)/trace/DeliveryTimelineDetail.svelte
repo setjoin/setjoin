@@ -334,7 +334,6 @@
 		color: var(--text-secondary);
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
-		word-break: break-word;
 	}
 
 	.dtd-missing {
@@ -408,7 +407,6 @@
 
 	.dtd-break {
 		overflow-wrap: anywhere;
-		word-break: break-word;
 	}
 
 	.dtd-host::before {

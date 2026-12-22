@@ -327,11 +327,19 @@ describe('message trace page', () => {
 
 	it('prevents row display and export when the mail console is lost', async () => {
 		render(Page);
-		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
+		const table = await screen.findByRole('table');
+		expect(within(table).getByText('delivered')).toBeVisible();
+		expect(within(table).getByText(records[0].fromAddr)).toBeVisible();
+		expect(within(table).getByText(records[1].rcptAddr)).toBeVisible();
+		expect(within(table).getByText(records[0].messageId)).toBeVisible();
 		expect(screen.getByRole('table')).toBeInTheDocument();
 
 		setAdminAccess([], ['mail.export']);
-		await waitFor(() => expect(screen.queryByText('delivered')).toBeNull());
+		await waitFor(() => {
+			expect(screen.queryByText(records[0].fromAddr)).toBeNull();
+			expect(screen.queryByText(records[1].rcptAddr)).toBeNull();
+			expect(screen.queryByText(records[0].messageId)).toBeNull();
+		});
 		expect(screen.queryByRole('table')).toBeNull();
 
 		const exportButton = screen.queryByRole('button', { name: /export csv/i });
