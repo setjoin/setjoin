@@ -101,6 +101,7 @@ describe('Approvals App', () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 		vi.useRealTimers();
 	});
 
@@ -512,5 +513,159 @@ describe('Approvals App', () => {
 		expect(screen.getByText('Another requester')).toBeInTheDocument();
 		expect(screen.getByText('Group moderation')).toBeInTheDocument();
 		expect(approvalsCount.count).toBe(3);
+	});
+	it('clears private approvals, badge, drafts and operation results after a foreground 403 revocation', async () => {
+		const secondPending = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		const myRequest = { ...SELF_ROW };
+		let revoked = false;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/.well-known/jmap') || url.includes('/jmap/session')) {
+				return {
+					ok: true, status: 200,
+					json: async () => ({ apiUrl: '/jmap', downloadUrl: '/blobs', uploadUrl: '/blobs', eventSourceUrl: '', username: SELF_EMAIL, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, accounts: { a1: { name: SELF_EMAIL } } }),
+					text: async () => '',
+				};
+			}
+			if (url.includes('/api/me/approvals') && method === 'GET') {
+				if (revoked) return Response.json({ title: 'Forbidden', status: 403 }, { status: 403 });
+				return Response.json({ pendingForMe: [PENDING_ROW, secondPending], myRequests: [myRequest] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				return Response.json({ code: 'BZ107' }, { status: 403 });
+			}
+			if (url.endsWith('/api/me/approvals/4/decide') && method === 'POST') {
+				return Response.json({ status: 'applied' });
+			}
+			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+		}));
+
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Private draft before revocation' } });
+		await fireEvent.click(screen.getByRole('button', { name: /^Deny:/ }));
+		expect(await screen.findByRole('alert')).toBeInTheDocument();
+		await fireEvent.click(screen.getByText(secondPending.subject));
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${secondPending.subject}` }));
+		expect(await screen.findByRole('status', { name: `Request approved: ${secondPending.subject}` })).toBeInTheDocument();
+		expect(approvalsCount.count).toBe(1);
+		await fireEvent.click(screen.getByText(PENDING_ROW.subject));
+		expect(screen.getByLabelText('Comment')).toHaveValue('Private draft before revocation');
+		expect(screen.getByRole('alert')).toBeInTheDocument();
+
+		revoked = true;
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(screen.queryByRole('option')).not.toBeInTheDocument());
+		expect(screen.queryByLabelText('Comment')).not.toBeInTheDocument();
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(0);
+
+		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
+		expect(screen.queryByText(myRequest.subject)).not.toBeInTheDocument();
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByText(t('approvals.tab.pending')));
+
+		revoked = false;
+		await vi.advanceTimersByTimeAsync(60_000);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		expect(screen.getByLabelText('Comment')).toHaveValue('');
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(screen.getByText(secondPending.subject)).toBeInTheDocument();
+		expect(approvalsCount.count).toBe(2);
+	});
+
+	it('keeps the verified draft after a temporary read failure for a read-only retry', async () => {
+		let failReads = false;
+		let postCalls = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/.well-known/jmap') || url.includes('/jmap/session')) {
+				return {
+					ok: true, status: 200,
+					json: async () => ({ apiUrl: '/jmap', downloadUrl: '/blobs', uploadUrl: '/blobs', eventSourceUrl: '', username: SELF_EMAIL, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, accounts: { a1: { name: SELF_EMAIL } } }),
+					text: async () => '',
+				};
+			}
+			if (url.includes('/api/me/approvals') && method === 'GET') {
+				if (failReads) return Response.json({ title: 'Temporarily unavailable', status: 503 }, { status: 503 });
+				return Response.json({ pendingForMe: [PENDING_ROW], myRequests: [] });
+			}
+			if (url.includes('/api/me/approvals/') && method === 'POST') {
+				postCalls++;
+				return Response.json({ status: 'applied' });
+			}
+			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+		}));
+
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Keep this verified draft' } });
+		expect(approvalsCount.count).toBe(1);
+
+		failReads = true;
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(screen.getByRole('button', { name: t('approvals.retry') })).toBeInTheDocument());
+		expect(screen.getByLabelText('Comment')).toHaveValue('Keep this verified draft');
+		expect(approvalsCount.count).toBe(1);
+		expect(postCalls).toBe(0);
+
+		failReads = false;
+		await fireEvent.click(screen.getByRole('button', { name: t('approvals.retry') }));
+		await waitFor(() => expect(screen.getByRole('option', { name: new RegExp(PENDING_ROW.subject) })).toBeInTheDocument());
+		expect(screen.getByLabelText('Comment')).toHaveValue('Keep this verified draft');
+		expect(approvalsCount.count).toBe(1);
+		expect(postCalls).toBe(0);
+	});
+
+	it('ignores a late decision completion after a foreground 403 revocation', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let revoked = false;
+		let decisionCalls = 0;
+		let finishDecision!: (value: Response) => void;
+		const decision = new Promise<Response>((resolve) => { finishDecision = resolve; });
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/.well-known/jmap') || url.includes('/jmap/session')) {
+				return {
+					ok: true, status: 200,
+					json: async () => ({ apiUrl: '/jmap', downloadUrl: '/blobs', uploadUrl: '/blobs', eventSourceUrl: '', username: SELF_EMAIL, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, accounts: { a1: { name: SELF_EMAIL } } }),
+					text: async () => '',
+				};
+			}
+			if (url.includes('/api/me/approvals') && method === 'GET') {
+				if (revoked) return Response.json({ title: 'Forbidden', status: 403 }, { status: 403 });
+				return Response.json({ pendingForMe: [PENDING_ROW], myRequests: [] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				decisionCalls++;
+				return decision;
+			}
+			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+		}));
+
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'In flight draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
+		await waitFor(() => expect(decisionCalls).toBe(1));
+		expect(approvalsCount.count).toBe(1);
+
+		revoked = true;
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(approvalsCount.count).toBe(0));
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+		expect(screen.queryByLabelText('Comment')).not.toBeInTheDocument();
+
+		finishDecision(Response.json({ status: 'applied' }));
+		revoked = false;
+		await vi.advanceTimersByTimeAsync(60_000);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		expect(screen.getByLabelText('Comment')).toHaveValue('');
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(1);
 	});
 });
