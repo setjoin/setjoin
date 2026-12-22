@@ -4,6 +4,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
 	import { Card, Badge, Checkbox } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 
 	let stats = $state<any>({ pass: 0, fail: 0, none: 0, temperror: 0, byDomain: [] });
 	let failures = $state<any[]>([]);
@@ -92,6 +93,18 @@
 						</div>
 					{/each}
 				</div>
+				<!-- Expose the full trend table to keyboard scrolling. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="sj-trend-data" role="region" tabindex="0" aria-label={t('admin.dmarc.trend.regionLabel')}>
+					<table class="sj-table" aria-label={t('admin.dmarc.trend.tableLabel')}>
+						<thead><tr><th scope="col">{t('admin.dmarc.trend.date')}</th><th scope="col">{t('admin.dmarc.trend.pass')}</th><th scope="col">{t('admin.dmarc.trend.fail')}</th><th scope="col">{t('admin.dmarc.trend.none')}</th></tr></thead>
+						<tbody>
+							{#each trend as d}
+								<tr><td>{d.date}</td><td>{d.pass}</td><td>{d.fail}</td><td>{d.none}</td></tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
 			{:else}<p class="sj-hint">No trend data available</p>{/if}
 		{/snippet}
 	</Card>
@@ -132,9 +145,14 @@
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }
 	.sj-hint { font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-trend-chart { display: flex; align-items: flex-end; gap: 2px; height: 100px; padding: 8px; background: var(--surface-sunken); border-radius: var(--radius-sm); }
+	.sj-trend-data { margin-top: var(--space-3); overflow-x: auto; }
+	.sj-trend-data:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.sj-bar-group { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 1px; }
 	.sj-bar { width: 100%; min-height: 1px; border-radius: 1px; }
 	.sj-bar--pass { background: var(--success-solid); }
 	.sj-bar--fail { background: var(--danger-solid); }
 	.sj-bar--none { background: var(--gray-400); }
+	@media (forced-colors: active) {
+		.sj-trend-data:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
+	}
 </style>

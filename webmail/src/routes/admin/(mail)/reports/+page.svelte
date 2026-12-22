@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { t } from '$lib/i18n';
 	import { adminReportsSummary, type MailFlowSummary } from '$lib/admin/client';
 	import Icon from '$lib/components/Icon.svelte';
 
@@ -91,6 +92,32 @@
 					<span><span class="dot sent"></span> Sent</span>
 					<span><span class="dot bounced"></span> Bounced</span>
 				</div>
+				<!-- Keep the table keyboard-scrollable in narrow windows. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="daily-breakdown" role="region" tabindex="0" aria-label={t('admin.mail_report.period_totals')}>
+					<table class="data-table" aria-label={t('admin.mail_report.daily')}>
+						<thead>
+							<tr>
+								<th scope="col">{t('admin.mail_report.date')}</th>
+								<th scope="col">{t('admin.mail_report.received')}</th>
+								<th scope="col">{t('admin.mail_report.sent')}</th>
+								<th scope="col">{t('admin.mail_report.bounced')}</th>
+								<th scope="col">{t('admin.mail_report.spam')}</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each data.daily as d}
+								<tr>
+									<td>{d.date}</td>
+									<td>{d.received}</td>
+									<td>{d.sent}</td>
+									<td>{d.bounced}</td>
+									<td>{d.spam}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
 			</div>
 		</div>
 	{/if}
@@ -148,3 +175,17 @@
 		<div>No data yet.</div>
 	</div>
 {/if}
+
+<style>
+	.daily-breakdown {
+		margin-top: var(--space-3);
+		overflow-x: auto;
+	}
+	.daily-breakdown:focus-visible {
+		outline: 2px solid var(--link);
+		outline-offset: 2px;
+	}
+	@media (forced-colors: active) {
+		.daily-breakdown:focus-visible { outline-color: Highlight; }
+	}
+</style>
