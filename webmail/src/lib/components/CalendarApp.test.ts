@@ -568,6 +568,93 @@ describe('CalendarApp', () => {
 				}));
 			}
 		});
+
+		async function searchThrough(to: string) {
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			const lookup = within(screen.getByRole('dialog'));
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: to } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			return lookup;
+		}
+
+		it('searches at most seven local dates per action and continues across DST without changing the range', async () => {
+			selectedDate.set(new Date(2026, 2, 7));
+			const lookup = await searchThrough('2026-03-16T13:15');
+			expect(await lookup.findByRole('alert')).toHaveTextContent(/no slots/i);
+			expect(findFreeSlots).toHaveBeenCalledTimes(7);
+			expect(lookup.getByRole('status')).toHaveTextContent(/Mar 7.*Mar 13/);
+			await fireEvent.click(lookup.getByRole('button', { name: /next dates/i }));
+			expect(await lookup.findByRole('alert')).toHaveTextContent(/no slots/i);
+			expect(lookup.getByRole('status')).toHaveTextContent(/Mar 14.*Mar 16/);
+			expect(lookup.queryByRole('button', { name: /next dates/i })).toBeNull();
+			expect(findFreeSlots).toHaveBeenCalledTimes(10);
+			for (let day = 7; day <= 16; day++) {
+				expect(findFreeSlots).toHaveBeenNthCalledWith(day - 6, expect.objectContaining({
+					start: new Date(2026, 2, day, 9).toISOString(),
+					end: new Date(2026, 2, day, day === 16 ? 13 : 17, day === 16 ? 15 : 0).toISOString(),
+				}));
+			}
+			expect(lookup.getByLabelText('From')).toHaveValue('2026-03-07T00:00');
+			expect(lookup.getByLabelText('To')).toHaveValue('2026-03-16T13:15');
+		});
+
+		it('explains a work window shorter than the meeting before searching any date', async () => {
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			const lookup = within(screen.getByRole('dialog'));
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-12-31T00:00' } });
+			await fireEvent.input(lookup.getByLabelText('End of working hours'), { target: { value: '09:15' } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(lookup.getByRole('alert')).toHaveTextContent(/working hours.*30 min/i);
+			expect(lookup.getByLabelText('End of working hours')).toHaveValue('09:15');
+			expect(lookup.queryByRole('button', { name: /next dates/i })).toBeNull();
+			expect(findFreeSlots).not.toHaveBeenCalled();
+		});
+
+		it('discloses the first 20 slots and continues on the first unchecked date', async () => {
+			vi.mocked(findFreeSlots).mockResolvedValueOnce(Array.from({ length: 20 }, (_, i) => ({
+				start: new Date(2026, 5, 15, 9, 15 * i).toISOString(),
+				end: new Date(2026, 5, 15, 9, 15 * i + 30).toISOString(),
+				score: 75, contiguousFreeMinutes: 480, conflictCount: 0,
+			})));
+			const lookup = await searchThrough('2026-06-18T00:00');
+			expect(await lookup.findByText(/available slots \(20\)/i)).toBeVisible();
+			expect(lookup.getByRole('status')).toHaveTextContent(/first 20/i);
+			expect(lookup.getByRole('status')).toHaveTextContent(/Jun 15/);
+			expect(lookup.getByRole('status')).not.toHaveTextContent(/Jun 16/);
+			expect(findFreeSlots).toHaveBeenCalledTimes(1);
+			await fireEvent.click(lookup.getByRole('button', { name: /next dates/i }));
+			expect(await lookup.findByRole('alert')).toHaveTextContent(/no slots/i);
+			expect(findFreeSlots).toHaveBeenCalledTimes(3);
+			expect(findFreeSlots).toHaveBeenNthCalledWith(2, expect.objectContaining({
+				start: new Date(2026, 5, 16, 9).toISOString(), maxSlots: 20,
+			}));
+			expect(lookup.queryByText(/available slots/i)).toBeNull();
+			expect(lookup.queryByRole('button', { name: /next dates/i })).toBeNull();
+		});
+
+		it.each(['criteria', 'owner', 'close'])('clears previous results and continuation on %s change', async (change) => {
+			vi.mocked(findFreeSlots).mockResolvedValueOnce([{
+				start: new Date(2026, 5, 15, 9).toISOString(), end: new Date(2026, 5, 15, 9, 30).toISOString(),
+				score: 85, contiguousFreeMinutes: 30, conflictCount: 0,
+			}]);
+			const lookup = await searchThrough('2026-06-25T00:00');
+			expect(await lookup.findByText(/available slots \(1\)/i)).toBeVisible();
+			expect(lookup.getByRole('button', { name: /next dates/i })).toBeEnabled();
+			if (change === 'criteria') {
+				await fireEvent.input(lookup.getByLabelText('From'), { target: { value: '2026-06-17T00:00' } });
+			} else if (change === 'owner') {
+				user.set({ email: 'new@example.test', isAdmin: false, hasMailbox: true, userId: 41 });
+				await tick();
+			} else {
+				await fireEvent.keyDown(document, { key: 'Escape' });
+				await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			}
+			expect(screen.queryByText(/available slots/i)).toBeNull();
+			expect(screen.queryByRole('button', { name: /next dates/i })).toBeNull();
+			expect(findFreeSlots).toHaveBeenCalledTimes(7);
+		});
 	});
 
 	// ── A3 wiring ──
