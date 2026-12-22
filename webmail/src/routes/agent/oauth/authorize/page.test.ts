@@ -213,4 +213,62 @@ describe('/agent/oauth/authorize consent page', () => {
 			expect(screen.getByTestId('agent-oauth-auth-required')).toBeInTheDocument();
 		});
 	});
+	it('shows client, localized read and modify scope groups, raw identifiers, and the complete destination', async () => {
+		const clientId = 'consent-fixture-client-896.test';
+		const clientName = 'Consent Fixture Client 896';
+		const redirectUri =
+			'https://consent-client-896.example.test/oauth/callback/complete?request=synthetic-consent-896&returnTo=%2Finbox%2Fdraft%3Fdraft%3Dlong-synthetic-value-896';
+		const resource = 'https://mail.consent-fixture-896.example.test/mcp';
+		const scopes = ['mail:read', 'calendar:read', 'mail:modify'];
+		const authorizeUrl = new URL(
+			'https://mail.consent-fixture-896.example.test/agent/oauth/authorize',
+		);
+		authorizeUrl.searchParams.set('client_id', clientId);
+		authorizeUrl.searchParams.set('redirect_uri', redirectUri);
+		authorizeUrl.searchParams.set('response_type', 'code');
+		authorizeUrl.searchParams.set('resource', resource);
+		authorizeUrl.searchParams.set('code_challenge', 'synthetic-pkce-challenge-896');
+		authorizeUrl.searchParams.set('code_challenge_method', 'S256');
+		authorizeUrl.searchParams.set('scope', scopes.join(' '));
+		authorizeUrl.searchParams.set('state', 'synthetic-state-896');
+		mocks.page.url = authorizeUrl;
+
+		mocks.httpRequest.mockImplementation(async (path: string, opts?: { method?: string }) => {
+			if (
+				path.startsWith('/api/v1/agent/oauth/authorize') &&
+				(!opts?.method || opts.method === 'GET')
+			) {
+				return new Response(
+					JSON.stringify({
+						clientId,
+						clientName,
+						redirectUri,
+						resource,
+						scopes,
+						state: 'synthetic-state-896',
+						codeChallengeMethod: 'S256',
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } },
+				);
+			}
+			throw new Error(`unexpected request: ${path}`);
+		});
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(screen.getAllByText(clientName)[0]).toBeVisible();
+		});
+
+		expect(screen.getByText(clientId)).toBeVisible();
+		expect(screen.getByText(redirectUri)).toBeVisible();
+		for (const rawScope of scopes) {
+			expect(screen.getByText(rawScope)).toBeVisible();
+		}
+
+		expect(screen.getAllByText(/^read(?:ing|-only)?\b/i)[0]).toBeVisible();
+		expect(
+			screen.getAllByText(/^(?:modif(?:y|ying|ication)|write|writing)\b/i)[0],
+		).toBeVisible();
+	});
 });
