@@ -2781,14 +2781,6 @@
 		"max-width: 720px",
 		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px"
 	],
-	"routes/settings/booking/+page.svelte": [
-		"gap: 16px",
-		"margin-top: 12px",
-		"margin: 4px 0 0",
-		"max-width: 720px",
-		"padding: 4px 8px",
-		"padding: clamp(16px, 4vw, 28px) clamp(12px, 4vw, 24px) 48px"
-	],
 	"routes/settings/connected-agents/+page.svelte": [
 		"max-width: 320px",
 		"max-width: 820px"

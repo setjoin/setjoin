@@ -20,6 +20,7 @@
 		cancelling: ['booking.public.cancellingTitle', 'booking.public.cancelling'],
 		cancelled: ['booking.public.cancelledTitle', 'booking.public.cancelled'],
 		invalid: ['booking.public.invalidTitle', 'booking.public.tokenInvalid'],
+		unusable: ['booking.public.invalidTitle', 'booking.public.invalidHelp'],
 		unavailable: ['booking.public.unavailableTitle', 'booking.public.unavailable'],
 		slotGone: ['booking.public.slotUnavailableTitle', 'booking.public.slotUnavailable'],
 		unknown: ['booking.public.unknownTitle', 'booking.public.linkUnknown']
@@ -35,8 +36,8 @@
 	function failure(error: unknown): Status {
 		if (error instanceof BookingTokenInvalidError) return 'invalid';
 		if (error instanceof BookingSlotGoneError) return 'slotGone';
-		if (error instanceof BookingNotFoundError) return 'unavailable';
 		const code = (error as TransportError | null)?.status;
+		if (error instanceof BookingNotFoundError || code === 404 || code === 409) return 'unusable';
 		return code && code >= 400 && code < 500 && code !== 408 ? 'unavailable' : 'unknown';
 	}
 

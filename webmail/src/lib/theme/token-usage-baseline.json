@@ -184,9 +184,6 @@
 			"--surface-danger-subtle",
 			"--text-danger"
 		],
-		"routes/settings/booking/+page.svelte": [
-			"--surface-elevated"
-		],
 		"routes/settings/rules/+page.svelte": [
 			"--surface-subtle"
 		],

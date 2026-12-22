@@ -23,6 +23,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [e2e suite](DOX.md#e2e-suite), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api)
   - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
+  - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links
   - [i18n](DOX.md#i18n)
   - [App/feature gating](DOX.md#appfeature-gating)
   - [Native bridge (C0)](DOX.md#native-bridge-c0)
