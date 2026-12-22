@@ -554,7 +554,7 @@ atomically projects committed UIDs into legacy `resume_cursor.uids`;
 every resumable connector now implements the mandatory `SourceSession` seam:
 the adapter owns source identity plus provider-native closed page/candidate
 serialization, while the orchestrator applies and commits exactly one bounded
-page before acknowledging the next read. IMAP uses UID ranges/UIDVALIDITY, EWS
+page before acknowledging the next read. IMAP uses UID ranges/UIDVALIDITY and [initial read and flagged state](crates/domains/mailboxes/RUNNER_EXCHANGE.md). EWS
 durable scopes use stable folder IDs while the reducer atomically dual-projects
 legacy display-name delta keys, and M365 retains per-category Graph links;
 cancellation interrupts source reads and bounded-joins the producer, while

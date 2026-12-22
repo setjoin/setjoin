@@ -10,6 +10,9 @@ offline bundles, the deployment wizard and upgrade evidence. The
 [dispatch tests](../../bins/setjoind/tests/f16_dispatch.rs) ensure that
 retired mail ingestion paths stay unregistered on the admin adapter.
 
+The [IMAP connector](src/migration_runner/imap.rs) supplies per-message read
+and flagged state for [initial imports](../domains/mailboxes/RUNNER_EXCHANGE.md).
+
 Use [HTTP wire](../http-wire/DOX.md#input) for bounded requests. The
 multipart reader verifies the boundary and reads the whole body before
 field selection. Apply the existing caps of 10 MiB for user CSV, 50 MiB
