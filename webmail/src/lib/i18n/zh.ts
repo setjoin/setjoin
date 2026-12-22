@@ -632,7 +632,7 @@ const zh: Record<string, string> = {
 
   // ── Contacts ──
   "contacts.title": "通讯录",
-  "contacts.search": "搜索联系人...",
+  "contacts.search": "搜索联系人",
   "contacts.gal": "全局地址列表",
   "contacts.add": "添加联系人",
   "contacts.edit": "编辑联系人",

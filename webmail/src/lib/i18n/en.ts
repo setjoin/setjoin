@@ -669,7 +669,7 @@ const en: Record<string, string> = {
 
   // ── Contacts ──
   "contacts.title": "Contacts",
-  "contacts.search": "Search contacts...",
+  "contacts.search": "Search contacts",
   "contacts.gal": "Global Address List",
   "contacts.add": "Add Contact",
   "contacts.edit": "Edit Contact",

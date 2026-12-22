@@ -694,7 +694,7 @@ const de: Record<string, string> = {
 
   // ── Contacts ──
   "contacts.title": "Kontakte",
-  "contacts.search": "Kontakte durchsuchen...",
+  "contacts.search": "Kontakte durchsuchen",
   "contacts.gal": "Globales Adressbuch",
   "contacts.add": "Kontakt hinzufügen",
   "contacts.edit": "Kontakt bearbeiten",
