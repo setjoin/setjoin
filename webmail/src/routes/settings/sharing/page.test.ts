@@ -89,6 +89,16 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 		await waitFor(() => expect(revokeShare).toHaveBeenCalledWith('9', 'carol@test.local'));
 	});
 
+	it('keeps raw delegate permission and calendar scope identifiers visible for verification', async () => {
+		getSharingOverview.mockResolvedValue(POPULATED);
+		render(SharingPage);
+		await waitFor(() => expect(screen.getByText(/Work/)).toBeVisible());
+		expect(screen.getByText(/(^|[^.\w])send_on_behalf($|[^.\w])/)).toBeVisible();
+		expect(screen.getAllByText(/(^|[^.\w])freebusy($|[^.\w])/)).toHaveLength(2);
+		expect(revokeDelegate).not.toHaveBeenCalled();
+		expect(revokeShare).not.toHaveBeenCalled();
+	});
+
 	it('load failure renders an alert with a working Retry', async () => {
 		getSharingOverview.mockRejectedValueOnce(new Error('boom'));
 		getSharingOverview.mockResolvedValueOnce(EMPTY);
