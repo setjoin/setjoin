@@ -1,0 +1,97 @@
+import { t } from '$lib/i18n';
+import { CONSOLES } from '$lib/admin/consoles';
+import { RAIL_APPS } from './navConfig';
+
+// Only static catalog labels enter browser history. A pathname can select a
+// task, never provide the title, even on a dynamic or unrecognized URL.
+const labels = new Map<string, string>([
+	['/', 'login.title'],
+	['/settings', 'app.settings'],
+	['/apps', 'shell.page.apps'],
+	['/blocked', 'shell.page.blocked'],
+	['/directory', 'shell.page.directory'],
+	['/quarantine', 'shell.page.quarantine'],
+	['/recover', 'shell.page.recover'],
+	['/security-event', 'shell.page.security_event'],
+	['/setup', 'shell.page.setup'],
+	['/guest-invite/accept', 'shell.page.guest_invite_accept'],
+	['/book/confirm', 'shell.page.book_confirm'],
+	['/agent/oauth/authorize', 'shell.page.agent_oauth_authorize'],
+	['/settings/about', 'shell.page.settings_about'],
+	['/settings/appearance', 'shell.page.settings_appearance'],
+	['/settings/approval-delegation', 'shell.page.settings_approval_delegation'],
+	['/settings/automatic-replies', 'shell.page.settings_automatic_replies'],
+	['/settings/booking', 'shell.page.settings_booking'],
+	['/settings/connected-agents', 'shell.page.settings_connected_agents'],
+	['/settings/language', 'shell.page.settings_language'],
+	['/settings/migration', 'shell.page.settings_migration'],
+	['/settings/notifications', 'shell.page.settings_notifications'],
+	['/settings/privacy', 'shell.page.settings_privacy'],
+	['/settings/quick-steps', 'shell.page.settings_quick_steps'],
+	['/settings/rules', 'shell.page.settings_rules'],
+	['/settings/security', 'shell.page.settings_security'],
+	['/settings/sharing', 'shell.page.settings_sharing'],
+	['/settings/signatures', 'shell.page.settings_signatures'],
+	['/settings/storage', 'shell.page.settings_storage'],
+	['/settings/templates', 'shell.page.settings_templates'],
+	['/admin/updates/server', 'shell.page.admin_server_updates'],
+	['/admin/identity/audit', 'shell.page.admin_identity_audit'],
+	['/admin/identity/conflicts', 'shell.page.admin_identity_conflicts'],
+	['/admin/identity/people', 'shell.page.admin_identity_people'],
+	['/admin/identity/sources', 'shell.page.admin_identity_sources'],
+	['/admin/identity/transitions', 'shell.page.admin_identity_transitions'],
+	['/admin/identity/sources/new', 'shell.page.admin_identity_source_new'],
+	['/admin/conditional-access/auth-strengths', 'shell.page.admin_conditional_access_auth_strengths'],
+	['/admin/conditional-access/coverage', 'shell.page.admin_conditional_access_coverage'],
+	['/admin/conditional-access/named-locations', 'shell.page.admin_conditional_access_named_locations'],
+	['/admin/conditional-access/simulate', 'shell.page.admin_conditional_access_simulator'],
+	['/admin/conditional-access/templates', 'shell.page.admin_conditional_access_templates'],
+	['/admin/conditional-access/why', 'shell.page.admin_conditional_access_explanation'],
+]);
+for (const app of RAIL_APPS) labels.set(app.path, 'app.' + app.id);
+for (const console of CONSOLES) {
+	for (const item of console.items) labels.set(item.path, item.label);
+}
+
+const details: [RegExp, string][] = [
+	[/^\/book\/[^/]+$/, 'shell.page.book'],
+	[/^\/meet\/join\/[^/]+$/, 'shell.page.meet_join'],
+	[/^\/agent\/confirm\/[^/]+$/, 'shell.page.agent_confirm'],
+	[/^\/admin\/mam\/devices\/[^/]+$/, 'shell.page.admin_mam_device_details'],
+	[/^\/admin\/identity\/people\/[^/]+$/, 'shell.page.admin_identity_person_details'],
+	[/^\/admin\/identity\/sources\/[^/]+$/, 'shell.page.admin_identity_source_details'],
+	[/^\/admin\/identity\/conflicts\/[^/]+$/, 'shell.page.admin_identity_conflict_details'],
+	[/^\/admin\/identity\/transitions\/[^/]+$/, 'shell.page.admin_identity_transition_details'],
+];
+
+export function pageTitle(pathname: string, errorStatus = 0): string {
+	if (errorStatus) return t(errorStatus === 404 ? 'errors.not_found.title' : 'errors.route.title') + ' · Setjoin';
+	const path = pathname.replace(/\/+$/, '') || '/';
+	const key = labels.get(path) ?? details.find(([pattern]) => pattern.test(path))?.[1];
+	if (!key) return t('shell.view_unknown');
+	const area = path === '/admin' || path.startsWith('/admin/') ? ' · ' + t('app.admin') : '';
+	return t(key) + area + ' · Setjoin';
+}
+
+export function homeLabelFor(href: string): string {
+	switch (href) {
+		case '/inbox':
+			return t('errors.go_to_inbox');
+		case '/calendar':
+			return t('shell.error_go_to_calendar');
+		case '/contacts':
+			return t('shell.error_go_to_contacts');
+		case '/tasks':
+			return t('shell.error_go_to_tasks');
+		case '/approvals':
+			return t('shell.error_go_to_approvals');
+		case '/drive':
+			return t('shell.error_go_to_drive');
+		case '/chat':
+			return t('shell.error_go_to_chat');
+		case '/meet':
+			return t('shell.error_go_to_meet');
+		default:
+			return t('shell.error_go_to_apps');
+	}
+}

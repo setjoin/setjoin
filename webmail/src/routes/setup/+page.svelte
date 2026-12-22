@@ -45,11 +45,8 @@
 	});
 </script>
 
-<svelte:head>
-	<title>Setjoin setup</title>
-</svelte:head>
 
-<main class="setup-page">
+<div class="setup-page">
 	<section class="setup-card" aria-labelledby="setup-title">
 		<header class="setup-brand">
 			<h1 id="setup-title" class="setup-wordmark">Setjoin setup</h1>
@@ -77,7 +74,7 @@
 
 		<p class="setup-note">This page checks again automatically and redirects to sign-in after initialization succeeds.</p>
 	</section>
-</main>
+</div>
 
 <style>
 	.setup-page {

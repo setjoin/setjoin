@@ -194,7 +194,6 @@
 	}
 </script>
 
-<svelte:head><title>{t('booking.settings.title')} · setjoin</title></svelte:head>
 
 <div class="sj-booking-page">
 	<div class="sj-booking-inner">

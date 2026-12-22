@@ -115,7 +115,7 @@
 		</div>
 	</header>
 
-	<main class="apps-main">
+	<div class="apps-main">
 		<div class="apps-inner">
 			<h1 class="apps-title">{t('apps.title')}</h1>
 			{#if visibleApps.length === 0}
@@ -137,7 +137,7 @@
 				</div>
 			{/if}
 		</div>
-	</main>
+	</div>
 </div>
 
 <style>

@@ -39,6 +39,7 @@
 </script>
 
 <div class="directory-page">
+	<h1 class="sr-only">{t('directory.title')}</h1>
 	{#if dirError}
 		<p class="error-banner">{dirError}</p>
 	{/if}
@@ -51,14 +52,14 @@
 			<aside class="sidebar">
 				<DirectorySidebar nodes={dirNodes} onsetSelect={selectDepartment} />
 			</aside>
-			<main class="main">
-				<h4>
+			<div class="main">
+				<h2>
 					{selectedDeptId
 						? dirNodes.find((n) => n.id === selectedDeptId)?.name || t('directory.department')
 						: t('directory.title')}
-				</h4>
+				</h2>
 				<DirectoryMemberList departmentId={selectedDeptNumId} />
-			</main>
+			</div>
 		</div>
 	{:else}
 		<div class="org-layout">
@@ -102,7 +103,7 @@
 		padding: 1rem;
 		overflow-y: auto;
 	}
-	.main h4 {
+	.main h2 {
 		margin: 0 0 0.75rem;
 		font-size: var(--text-md);
 		color: var(--text-primary);

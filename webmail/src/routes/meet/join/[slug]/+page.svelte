@@ -227,7 +227,6 @@
 	onDestroy(() => room?.disconnect());
 </script>
 
-<svelte:head><title>{t('meet.guestJoin.heading')} · setjoin</title></svelte:head>
 
 {#if view === 'form'}
 	<div class="sj-guestjoin-page">

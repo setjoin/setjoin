@@ -28,7 +28,8 @@
     type DraftRecoverySnapshot,
     type RecoveredDraft,
   } from '$lib/stores/draftRecovery';
-  import { t } from '$lib/i18n';
+  import { t, locale } from '$lib/i18n';
+  import { homeLabelFor, pageTitle } from '$lib/nav/pageTitle';
   import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
   import { Toast, Button } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
@@ -64,7 +65,7 @@
   import type { AppId } from '$lib/types/jmap';
   import { GUEST_APPS, appForPath, type AdminConsoleId } from '$lib/nav/navConfig';
   import { applyTheme } from '$lib/theme/apply';
-  import { showToast } from '$lib/components/ui';
+  import { showToast, TOAST_HOST_CONTEXT } from '$lib/components/ui';
 
   let { children } = $props();
 
@@ -77,6 +78,7 @@
       inboxReadiness = readiness;
     },
   });
+  setContext(TOAST_HOST_CONTEXT, true);
 
   // Multi-compose (QoL #18): announce the auto-minimize swap politely. When a new
   // compose opens over one or more existing windows they are minimized to the dock;
@@ -531,7 +533,19 @@
     location.reload(); // re-issue the blocked request with refreshed auth
   }
 
+  const tabTitle = $derived.by(() => {
+    void $locale;
+    return pageTitle(page.url.pathname, page.error ? page.status : 0);
+  });
+
+  const recoveryPath = $derived(
+    guestSession
+      ? (shellEnabledApps.includes('chat') ? '/chat' : shellEnabledApps.includes('meet') ? '/meet' : '/apps')
+      : $firstEnabledApp
+  );
+
   function appTitle(): string {
+    void $locale;
     if (activeApp === 'mail')      return t('app.mail') || 'Mail';
     if (activeApp === 'calendar')  return t('app.calendar') || 'Calendar';
     if (activeApp === 'contacts')  return t('app.contacts') || 'Contacts';
@@ -628,13 +642,18 @@
   }
 </script>
 
+<svelte:head>
+  <title>{tabTitle}</title>
+</svelte:head>
+
 <div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
 {#if $authInitializing && !publicRoute}
-  <div class="sj-shell-loading" role="status" aria-label={t('loading') || 'Loading'}>
+  <main class="sj-shell-loading" aria-busy="true" aria-label={tabTitle}>
+    <h1 class="sr-only">{tabTitle}</h1>
     {#await import('$lib/components/ui/Spinner.svelte') then Mod}
       <Mod.default size={28} label={t('loading') || 'Loading'} />
     {/await}
-  </div>
+  </main>
 {:else if $authenticated && !page.url.pathname.startsWith('/blocked') && !page.url.pathname.startsWith('/security-event')}
   <a class="sj-skip-link" href="#main-content" onclick={focusMainContent}>
     {t('layout.skip_to_content')}
@@ -762,7 +781,9 @@
                   {error}
                   onRetry={reset}
                   showInboxLink={true}
-                  inboxHref={guestSession ? (shellEnabledApps.includes('chat') ? '/chat' : '/meet') : '/inbox'}
+                  headingLevel={1}
+                  inboxHref={recoveryPath}
+                  inboxLabel={homeLabelFor(recoveryPath)}
                   surface={activeApp === 'admin' || activeApp.startsWith('admin:') ? 'admin' : 'user'}
                 />
               {/snippet}
@@ -823,14 +844,15 @@
     />
   {/if}
 {:else if $authResolution.state === 'unavailable' && !publicRoute}
-  <main class="sj-auth-unavailable" role="alert">
+  <main class="sj-auth-unavailable" tabindex="-1" aria-live="assertive">
     <h1>{t('auth.unavailable.title')}</h1>
     <p>{t('auth.unavailable.body')}</p>
     <button type="button" onclick={() => void checkAuth()}>{t('common.retry')}</button>
   </main>
 {:else}
   <!-- Unauthenticated: login, setup, recover pages render without shell -->
-  <main class="sj-unauthenticated-content">
+  <svelte:element this={page.url.pathname === '/blocked' || page.url.pathname === '/security-event' ? 'div' : 'main'}
+    class="sj-unauthenticated-content" tabindex="-1">
     <svelte:boundary>
       {@render children?.()}
       {#snippet failed(error, reset)}
@@ -838,16 +860,17 @@
           {error}
           onRetry={reset}
           showInboxLink={true}
+          headingLevel={1}
           inboxHref="/"
           inboxLabel={t('errors.back_to_sign_in')}
         />
       {/snippet}
     </svelte:boundary>
-  </main>
+  </svelte:element>
 {/if}
 
   <!-- Root Toast stack serves both authenticated shell and public routes -->
-  <Toast />
+  <Toast host />
 </div>
 
 <style>

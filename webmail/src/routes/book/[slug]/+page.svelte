@@ -158,7 +158,6 @@
 	}
 </script>
 
-<svelte:head><title>{meta ? meta.title : t('booking.public.pickSlot')} · setjoin</title></svelte:head>
 
 <div class="sj-book-page">
 	<div class="sj-book-inner">

@@ -61,7 +61,6 @@
 	}
 </script>
 
-<svelte:head><title>{t('booking.public.pickSlot')} · setjoin</title></svelte:head>
 
 <div class="sj-confirm-page">
 	<div class="sj-confirm-inner">
