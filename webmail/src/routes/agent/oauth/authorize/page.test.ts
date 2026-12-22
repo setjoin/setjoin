@@ -219,7 +219,11 @@ describe('/agent/oauth/authorize consent page', () => {
 		const redirectUri =
 			'https://consent-client-896.example.test/oauth/callback/complete?request=synthetic-consent-896&returnTo=%2Finbox%2Fdraft%3Fdraft%3Dlong-synthetic-value-896';
 		const resource = 'https://mail.consent-fixture-896.example.test/mcp';
-		const scopes = ['mail:read', 'calendar:read', 'mail:modify'];
+		const scopes = [
+			'mail:read', 'calendar:read', 'drive:read', 'chat:read',
+			'mail:write_local', 'calendar:write_local', 'drive:write_local',
+			'mail:act', 'calendar:act', 'drive:act', 'chat:act'
+		];
 		const authorizeUrl = new URL(
 			'https://mail.consent-fixture-896.example.test/agent/oauth/authorize',
 		);
@@ -267,6 +271,9 @@ describe('/agent/oauth/authorize consent page', () => {
 		}
 
 		expect(screen.getAllByText(/^read(?:ing|-only)?\b/i)[0]).toBeVisible();
+		expect(screen.getByText(/send mail/i)).toBeVisible();
+		expect(screen.getByText(/share.*files/i)).toBeVisible();
+		expect(screen.getByText(/post.*messages/i)).toBeVisible();
 		expect(
 			screen.getAllByText(/^(?:modif(?:y|ying|ication)|write|writing)\b/i)[0],
 		).toBeVisible();
