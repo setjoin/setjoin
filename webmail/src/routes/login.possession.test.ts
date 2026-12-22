@@ -93,6 +93,155 @@ describe('login flow — v7 §1.5.1 possession bootstrap handoff', () => {
 		vi.unstubAllGlobals();
 	});
 
+	// #895: exercise the mounted form's submit and button paths against
+	// synthetic store outcomes. Native Enter behavior is checked in Chromium.
+	function challenge(prompt: string) {
+		return Object.assign(new mocks.ThreatBlockedError('captcha'), {
+			captchaPrompt: prompt,
+			captchaToken: `fixture:${prompt}`,
+		});
+	}
+
+	it.each(['form', 'button'])('uses the current challenge on %s submission and retires the old answer', async (via) => {
+		mocks.login.mockRejectedValueOnce(challenge('First question'));
+		mocks.loginWithCaptcha.mockRejectedValueOnce(challenge('Second question'));
+		render(LoginPage);
+		await submitPassword();
+		const answer = await screen.findByLabelText('Answer');
+		await fireEvent.input(answer, { target: { value: '1' } });
+		if (via === 'form') await fireEvent.submit(answer.closest('form')!);
+		else await fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }));
+		expect(mocks.login).toHaveBeenCalledTimes(1);
+		expect(mocks.loginWithCaptcha).toHaveBeenCalledTimes(1);
+		expect(screen.getByText('Second question')).toBeVisible();
+		expect(screen.getByLabelText('Answer')).toHaveValue('');
+		const pending = Promise.withResolvers<void>();
+		mocks.loginWithCaptcha.mockReturnValueOnce(pending.promise);
+		await fireEvent.input(screen.getByLabelText('Answer'), { target: { value: '2' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }));
+		await fireEvent.submit(screen.getByLabelText('Answer').closest('form')!);
+		expect(mocks.login).toHaveBeenCalledTimes(1);
+		expect(mocks.loginWithCaptcha).toHaveBeenCalledTimes(2);
+		expect(mocks.loginWithCaptcha.mock.calls[1][2]).toBe('fixture:Second question');
+		pending.reject(new Error('Response unavailable'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Response unavailable');
+	});
+
+	it('does not submit a blank answer and lets the user change identity', async () => {
+		mocks.login.mockRejectedValueOnce(challenge('Question'));
+		render(LoginPage);
+		await submitPassword();
+		const answer = await screen.findByLabelText('Answer');
+		await fireEvent.input(answer, { target: { value: '   ' } });
+		await fireEvent.submit(answer.closest('form')!);
+		expect(mocks.login).toHaveBeenCalledTimes(1);
+		expect(mocks.loginWithCaptcha).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'Submit answer' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' }));
+		expect(screen.getByLabelText('Email')).toBeEnabled();
+		expect(screen.queryByLabelText('Answer')).toBeNull();
+		expect(mocks.login).toHaveBeenCalledTimes(1);
+	});
+
+	it('honors the new wait returned for a challenge, including direct form submissions', async () => {
+		mocks.login.mockRejectedValueOnce(challenge('Question'));
+		mocks.loginWithCaptcha.mockRejectedValueOnce(
+			Object.assign(new mocks.ThreatBlockedError('rate_limited'), { retryAfterSecs: 30 })
+		);
+		render(LoginPage);
+		await submitPassword();
+		const answer = await screen.findByLabelText('Answer');
+		await fireEvent.input(answer, { target: { value: '1' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }));
+		const wait = screen.getByText('Try again in 30s');
+		expect(wait).toBeVisible();
+		const form = wait.closest('form');
+		if (form) await fireEvent.submit(form);
+		expect(mocks.login).toHaveBeenCalledTimes(1);
+		expect(mocks.loginWithCaptcha).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['blocked', 'geo_blocked', 'lockout', 'spray_detected'])(
+		'shows help without opening a retry for %s after a delay',
+		async (category) => {
+			vi.useFakeTimers();
+			try {
+				mocks.login.mockRejectedValueOnce(
+					Object.assign(new mocks.ThreatBlockedError(category), { retryAfterSecs: 1 })
+				);
+				render(LoginPage);
+				await submitPassword();
+				await vi.advanceTimersByTimeAsync(2000);
+				expect(screen.getByText(/contact.*administrator/i)).toBeVisible();
+				expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+				expect(screen.queryByRole('button', { name: 'Back to sign in' })).toBeNull();
+				expect(mocks.login).toHaveBeenCalledTimes(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+	);
+
+	async function showCodeStep(enrollment: boolean) {
+		const error = enrollment
+			? new mocks.MFAEnrollmentRequiredError('Enrollment', PENDING_TOKEN)
+			: new mocks.MFARequiredError('Verification', PENDING_TOKEN);
+		mocks.login.mockRejectedValueOnce(error);
+		if (enrollment) mocks.setupTOTPEnrollment.mockResolvedValueOnce({ secret: PENDING_TOKEN });
+		render(LoginPage);
+		await submitPassword();
+		const code = await screen.findByPlaceholderText('000 000');
+		const action = screen.getByRole('button', { name: enrollment ? 'Enable and sign in' : 'Sign in' });
+		return { code, action, submit: enrollment ? mocks.confirmTOTPEnrollment : mocks.verifyTOTP };
+	}
+
+	it('keeps enrollment confirmation inactive while setup or the existing proof step is pending', async () => {
+		const setup = Promise.withResolvers<void>();
+		mocks.login.mockRejectedValueOnce(new mocks.MFAEnrollmentRequiredError('Enrollment', PENDING_TOKEN));
+		mocks.setupTOTPEnrollment.mockReturnValueOnce(setup.promise);
+		render(LoginPage);
+		await submitPassword();
+		const preparing = await screen.findByText('Preparing authenticator…');
+		await fireEvent.submit(preparing.closest('form')!);
+		expect(mocks.confirmTOTPEnrollment).not.toHaveBeenCalled();
+		setup.reject(new mocks.ReauthRequiredError());
+		const proof = await screen.findByRole('button', { name: 'Use your passkey' });
+		await fireEvent.submit(proof.closest('form')!);
+		expect(mocks.confirmTOTPEnrollment).not.toHaveBeenCalled();
+		expect(mocks.provePossessionWebAuthn).not.toHaveBeenCalled();
+		expect(mocks.login).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['enrollment', 'verification'])('requires exactly six digits on the %s form', async (step) => {
+		const { code, action, submit } = await showCodeStep(step === 'enrollment');
+		for (const length of [0, 5, 7]) {
+			await fireEvent.input(code, { target: { value: '0'.repeat(length) } });
+			await fireEvent.submit(code.closest('form')!);
+			expect(action).toBeDisabled();
+			expect(submit).not.toHaveBeenCalled();
+			expect(mocks.login).toHaveBeenCalledTimes(1);
+			expect(code).toHaveAttribute('aria-invalid', 'true');
+			expect(code).toHaveAccessibleDescription(/six digits|6 digits|6-digit/i);
+		}
+	});
+
+	it.each(['enrollment', 'verification'])('submits the %s form only once and links a failure to its field', async (step) => {
+		const { code, action, submit } = await showCodeStep(step === 'enrollment');
+		const pending = Promise.withResolvers<void>();
+		submit.mockReturnValue(pending.promise);
+		await fireEvent.input(code, { target: { value: '000 000' } });
+		expect(action).toBeEnabled();
+		await fireEvent.click(action);
+		await fireEvent.submit(code.closest('form')!);
+		expect(action).toBeDisabled();
+		expect(submit).toHaveBeenCalledTimes(1);
+		expect(submit.mock.calls[0][0]).toBe('0'.repeat(6));
+		expect(mocks.login).toHaveBeenCalledTimes(1);
+		pending.reject(new Error('Verification unavailable'));
+		await waitFor(() => expect(code).toHaveAccessibleDescription('Verification unavailable'));
+		expect(code).toHaveAttribute('aria-invalid', 'true');
+	});
+
 	it('C2/C3 bootstrap (grant minted at login): setup works with the bare token; confirm carries the enrollment_id', async () => {
 		mocks.login.mockRejectedValueOnce(
 			new mocks.MFAEnrollmentRequiredError('MFA enrollment is required', PENDING_TOKEN)

@@ -45,6 +45,28 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 			expect(discoveries()).toEqual([expect.stringMatching(/\/api\/discover\?domain=team\.test$/)]);
 		});
 
+		it('keeps the current site and a single editable identity when discovery suggests another login mode', async () => {
+			const site = new URL('https://current.example.test:8443');
+			Object.defineProperty(window, 'location', { value: site, writable: true });
+			vi.mocked(fetch).mockImplementation(async (request) => {
+				const path = request instanceof Request ? request.url : String(request);
+				return Response.json(path.includes('/api/discover?')
+					? { url: 'https://suggested.example.test', login_field: 'upn', login_domain_hint: 'Directory' }
+					: {});
+			});
+			render(LoginPage);
+			const email = screen.getByLabelText('Email');
+			await fireEvent.input(email, { target: { value: 'reader@example.test' } });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(discoveries()).toHaveLength(1);
+			const manual = screen.queryByRole('button', { name: 'Manual setup' });
+			if (manual) await fireEvent.click(manual);
+			expect(screen.getAllByRole('textbox')).toEqual([email]);
+			expect(email).toHaveValue('reader@example.test');
+			expect(screen.getByText(/current\.example\.test:8443/)).toBeVisible();
+			expect(document.querySelector('input[type="url"]:not([readonly])')).toBeNull();
+		});
+
 		it.each(['edit', 'leave'])('retires in-flight discovery on %s', async action => {
 			const view = render(LoginPage);
 			const input = screen.getByLabelText('Email');
@@ -85,6 +107,77 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 	});
 
 	// ── Layout & branding ──
+
+	describe('temporary sign-in limits (#895)', () => {
+		beforeEach(() => { vi.useFakeTimers(); });
+		afterEach(() => { vi.useRealTimers(); });
+
+		async function showLimit(category: string, retryAfter?: number) {
+			const attempt = vi.fn(() => Response.json(
+				{ error: category, retry_after: retryAfter }, { status: 429 }
+			));
+			vi.mocked(fetch).mockImplementation(async (request, init) => {
+				const path = request instanceof Request ? request.url : String(request);
+				return path.endsWith('/auth/login') && init?.method === 'POST' ? attempt() : Response.json({});
+			});
+			const view = render(LoginPage);
+			await fireEvent.input(screen.getByLabelText('Email'), { target: { value: 'reader@example.test' } });
+			await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'sample' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(screen.getByText(/Too many attempts/)).toBeVisible();
+			return { ...view, attempt };
+		}
+
+		it.each(['rate_limited', 'tarpit_applied'])(
+			'restores the email only after the %s wait and never submits automatically',
+			async (category) => {
+				const { attempt } = await showLimit(category, 3);
+				expect(screen.getByText('Try again in 3s')).toBeVisible();
+				await vi.advanceTimersByTimeAsync(2999);
+				expect(screen.getByText('Try again in 1s')).toBeVisible();
+				expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+				expect(attempt).toHaveBeenCalledTimes(1);
+
+				await vi.advanceTimersByTimeAsync(1);
+				expect(screen.getByLabelText('Email')).toHaveValue('reader@example.test');
+				expect(screen.getByRole('status')).toHaveTextContent(/try again/i);
+				expect(attempt).toHaveBeenCalledTimes(1);
+
+				await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'sample' } });
+				await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+				await vi.advanceTimersByTimeAsync(0);
+				expect(attempt).toHaveBeenCalledTimes(2);
+				expect(screen.getByText('Try again in 3s')).toBeVisible();
+				await vi.advanceTimersByTimeAsync(3000);
+				expect(screen.getByLabelText('Email')).toHaveValue('reader@example.test');
+				expect(attempt).toHaveBeenCalledTimes(2);
+			}
+		);
+
+		it.each([0, undefined])('offers a manual return for a wait of %s seconds', async (seconds) => {
+			const { attempt } = await showLimit('rate_limited', seconds);
+			expect(screen.queryByText(/Try again in/)).toBeNull();
+			await fireEvent.click(screen.getByRole('button', { name: 'Back to sign in' }));
+			expect(screen.getByLabelText('Email')).toHaveValue('reader@example.test');
+			expect(attempt).toHaveBeenCalledTimes(1);
+		});
+
+		it('catches up after a background pause and cancels its timer on unmount', async () => {
+			const { attempt, unmount } = await showLimit('rate_limited', 30);
+			vi.setSystemTime(Date.now() + 35_000);
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(screen.getByLabelText('Email')).toHaveValue('reader@example.test');
+			await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'sample' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(screen.getByText('Try again in 30s')).toBeVisible();
+			unmount();
+			await vi.advanceTimersByTimeAsync(31_000);
+			expect(attempt).toHaveBeenCalledTimes(2);
+			expect(vi.getTimerCount()).toBe(0);
+		});
+	});
 
 	it('renders wordmark <img> with setjoin alt text', () => {
 		render(LoginPage);
@@ -159,6 +252,22 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 	it('renders "Forgot password?" link', () => {
 		render(LoginPage);
 		expect(screen.getByText(/Forgot password\?/)).toBeTruthy();
+	});
+
+	it('opens password help on this page without submitting a recovery request or leaving the form', async () => {
+		render(LoginPage);
+		const email = screen.getByLabelText('Email');
+		await fireEvent.input(email, { target: { value: 'reader' } });
+		const help = screen.getByRole('button', { name: 'Forgot password?' });
+		await fireEvent.click(help);
+		expect(help).toHaveAttribute('aria-expanded', 'true');
+		expect(screen.getByText(/contact.*administrator/i)).toBeVisible();
+		expect(document.querySelector('a[href*="forgot-password"], a[href="/recover"]')).toBeNull();
+		await fireEvent.click(help);
+		expect(help).toHaveAttribute('aria-expanded', 'false');
+		expect(email).toHaveValue('reader');
+		const paths = vi.mocked(fetch).mock.calls.map(([r]) => r instanceof Request ? r.url : String(r));
+		expect(paths.some((path) => path.includes('forgot-password'))).toBe(false);
 	});
 
 	// ── Footer ──
