@@ -413,4 +413,37 @@ describe('admin feature registry UI', () => {
 		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
 		expect(screen.getByRole('status', { name: 'Loading features…' }).getAttribute('aria-busy')).toBe('true');
 	});
+	it('offers a retry after the initial feature read fails and restores the verified switch state', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: false,
+				gatewaySource: 'environment'
+			})
+		];
+		api.list.mockRejectedValueOnce(new Error('feature backend unavailable'));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowConfig();
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('feature backend unavailable');
+		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Minimal' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Enterprise' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'FullSecurity' })).toBeDisabled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+
+		const switchControl = await screen.findByRole('switch', { name: 'Disable imap (feature.imap)' });
+		expect(switchControl).toBeChecked();
+		expect(screen.getByText(/\(environment\)/)).toBeVisible();
+		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Minimal' })).toBeEnabled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
 });

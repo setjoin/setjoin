@@ -123,4 +123,113 @@ describe('admin webhooks workflows', () => {
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Rotate' })[0]);
 		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/webhooks/7/rotate-secret', { method: 'POST' }));
 	});
+	function rowFor(url: string): HTMLElement {
+		const cell = screen.getByText(url);
+		const row = cell.closest('tr');
+		if (!row) throw new Error(`No subscription row for ${url}`);
+		return row;
+	}
+
+	it('keeps the current webhook delivery log when an earlier log arrives late', async () => {
+		const alphaUrl = 'https://alpha.events.test/hook';
+		const betaUrl = 'https://beta.events.test/hook';
+		const list = [
+			{ id: 7, url: alphaUrl, eventTypes: ['user.created'], isActive: true },
+			{ id: 8, url: betaUrl, eventTypes: ['mail.sent'], isActive: true },
+		];
+		let resolveAlpha: (value: ReturnType<typeof response>) => void = () => {};
+		const alphaDeliveries = new Promise<ReturnType<typeof response>>((resolve) => {
+			resolveAlpha = resolve;
+		});
+
+		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/webhooks' && !init) return response(list);
+			if (path === '/admin/webhooks/events') return response([
+				{ type: 'user.created', category: 'admin', source: 'mailserver/auth' },
+				{ type: 'mail.sent', category: 'mailbox', source: 'mailserver/gateway' },
+				{ type: 'calendar.invitation', category: 'mailbox', source: 'mailserver/gateway' },
+			]);
+			if (path === '/admin/webhooks/7/deliveries') return alphaDeliveries;
+			if (path === '/admin/webhooks/8/deliveries') return response([
+				{ eventType: 'mail.sent', status: 'success', responseCode: 204, latencyMs: 12, createdAt: '2026-07-23T02:00:00Z' },
+			]);
+			return response({});
+		});
+
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(alphaUrl);
+
+		await fireEvent.click(within(rowFor(alphaUrl)).getByRole('button', { name: 'Log' }));
+		expect(await screen.findByText('Delivery log — ' + alphaUrl)).toBeInTheDocument();
+
+		await fireEvent.click(within(rowFor(betaUrl)).getByRole('button', { name: 'Log' }));
+		expect(await screen.findByText('Delivery log — ' + betaUrl)).toBeInTheDocument();
+		expect(await screen.findByText('mail.sent')).toBeInTheDocument();
+
+		resolveAlpha(response([
+			{ eventType: 'calendar.invitation', status: 'success', responseCode: 204, latencyMs: 9, createdAt: '2026-07-23T02:01:00Z' },
+		]));
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		await waitFor(() => {
+			expect(screen.queryByText('calendar.invitation')).not.toBeInTheDocument();
+			expect(screen.getByText('mail.sent')).toBeInTheDocument();
+		});
+	});
+
+	it('distinguishes loading, empty and unavailable delivery histories and retries the selected webhook', async () => {
+		const alphaUrl = 'https://alpha-retry.events.test/hook';
+		const betaUrl = 'https://beta-retry.events.test/hook';
+		const list = [
+			{ id: 7, url: alphaUrl, eventTypes: ['user.created'], isActive: true },
+			{ id: 8, url: betaUrl, eventTypes: ['mailwork.completed'], isActive: true },
+		];
+		let resolveAlphaEmpty: (value: ReturnType<typeof response>) => void = () => {};
+		const alphaEmpty = new Promise<ReturnType<typeof response>>((resolve) => {
+			resolveAlphaEmpty = resolve;
+		});
+		let betaAttempts = 0;
+
+		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/webhooks' && !init) return response(list);
+			if (path === '/admin/webhooks/events') return response([
+				{ type: 'user.created', category: 'admin', source: 'mailserver/auth' },
+				{ type: 'mailwork.completed', category: 'mailbox', source: 'mailserver/mailwork' },
+			]);
+			if (path === '/admin/webhooks/7/deliveries') return alphaEmpty;
+			if (path === '/admin/webhooks/8/deliveries') {
+				betaAttempts += 1;
+				if (betaAttempts === 1) return response({ error: 'delivery history unavailable' }, false);
+				return response([
+					{ eventType: 'mailwork.completed', status: 'success', responseCode: 204, latencyMs: 8, createdAt: '2026-07-23T03:00:00Z' },
+				]);
+			}
+			return response({});
+		});
+
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText(alphaUrl);
+
+		await fireEvent.click(within(rowFor(alphaUrl)).getByRole('button', { name: 'Log' }));
+		expect(await screen.findByText('Delivery log — ' + alphaUrl)).toBeInTheDocument();
+		expect(await screen.findByText(/loading/i)).toBeInTheDocument();
+		expect(screen.queryByText('No deliveries yet.')).not.toBeInTheDocument();
+
+		resolveAlphaEmpty(response([]));
+		expect(await screen.findByText('No deliveries yet.')).toBeInTheDocument();
+
+		await fireEvent.click(within(rowFor(betaUrl)).getByRole('button', { name: 'Log' }));
+		expect(await screen.findByText('Delivery log — ' + betaUrl)).toBeInTheDocument();
+		const retry = await screen.findByRole('button', { name: /retry|try again/i });
+		expect(screen.queryByText('No deliveries yet.')).not.toBeInTheDocument();
+		expect(screen.queryByText('mailwork.completed')).not.toBeInTheDocument();
+
+		await fireEvent.click(retry);
+		expect(await screen.findByText('mailwork.completed')).toBeInTheDocument();
+		expect(api.fetch).toHaveBeenLastCalledWith('/admin/webhooks/8/deliveries');
+	});
 });
