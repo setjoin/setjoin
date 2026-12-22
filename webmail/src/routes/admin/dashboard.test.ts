@@ -71,4 +71,107 @@ describe('admin dashboard', () => {
 		render(Page);
 		expect(await screen.findByText('monitor offline')).toBeInTheDocument();
 	});
+
+	it('shows the final check when there are 32 checks including a late failure', async () => {
+		const manyChecks = Array.from({ length: 32 }, (_, index) => ({
+			check_name: index === 31 ? 'late_failure_check' : `synthetic_health_check_${index + 1}`,
+			status: index === 31 ? 'error' : 'ok',
+			value: index === 31 ? 0 : 1,
+			details: index === 31 ? 'synthetic late failure detail' : '',
+			checked_at: '2026-02-01T00:00:00Z',
+		}));
+		api.health.mockResolvedValue({ status: 'error', checks: manyChecks });
+		render(Page);
+		expect(await screen.findByText('late failure check')).toBeInTheDocument();
+		expect(screen.getByText('synthetic late failure detail')).toBeInTheDocument();
+	});
+
+	it('keeps the last successful health receipt unchanged after a transient refresh failure', async () => {
+		api.health.mockResolvedValueOnce({
+			status: 'ok',
+			checks: [{
+				check_name: 'synthetic_receipt_check',
+				status: 'ok',
+				value: 1,
+				details: 'synthetic receipt detail',
+				checked_at: '2026-02-02T01:02:03Z',
+			}],
+		});
+		render(Page);
+		expect(await screen.findByText('synthetic receipt check')).toBeInTheDocument();
+		const receiptText = () => screen.getByText(/(?:last success(?:ful)?.*health|health.*last success(?:ful)?)/i).textContent ?? '';
+		const receiptBefore = receiptText();
+		expect(receiptBefore).not.toBe('');
+
+		api.health.mockRejectedValueOnce(new Error('transient health refresh failure'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+		expect(await screen.findByText('transient health refresh failure')).toBeInTheDocument();
+		expect(screen.getByText('synthetic receipt check')).toBeInTheDocument();
+		expect(receiptText()).toBe(receiptBefore);
+	});
+
+	it('renders explicit zero live readings without substituting unknown state', async () => {
+		api.health.mockResolvedValue({ checks: [] });
+		vi.mocked(fetch).mockResolvedValue(res({
+			volume: { received24h: 0, sent24h: 0 },
+			system: { goroutines: 0 },
+			threats: { rblBlocks: 0, authFailures: 0 },
+		}));
+		render(Page);
+		await screen.findByText(/received/i);
+		const metricText = (label: RegExp) => {
+			const labelNode = screen.getByText(label);
+			return (labelNode.closest('div') ?? labelNode.parentElement ?? labelNode).textContent ?? '';
+		};
+		for (const label of [/received/i, /sent/i, /active tasks/i, /rbl/i, /auth.*failures/i]) {
+			expect(metricText(label)).toContain('0');
+			expect(metricText(label)).not.toMatch(/unknown|not available|unavailable|no data|n\/a|—|–/i);
+		}
+	});
+
+	it('shows unknown state for missing live metrics instead of zero fallbacks', async () => {
+		api.health.mockResolvedValue({ checks: [] });
+		vi.mocked(fetch).mockResolvedValue(res({
+			volume: { received24h: 0 },
+			system: {},
+			threats: { authFailures: 0 },
+		}));
+		render(Page);
+		await screen.findByText(/received/i);
+		const metricText = (label: RegExp) => {
+			const labelNode = screen.getByText(label);
+			return (labelNode.closest('div') ?? labelNode.parentElement ?? labelNode).textContent ?? '';
+		};
+		const unknown = /unknown|not available|unavailable|no data|n\/a|—|–/i;
+		expect(metricText(/received/i)).toContain('0');
+		expect(metricText(/received/i)).not.toMatch(unknown);
+		expect(metricText(/auth.*failures/i)).toContain('0');
+		expect(metricText(/auth.*failures/i)).not.toMatch(unknown);
+		expect(metricText(/sent/i)).toMatch(unknown);
+		expect(metricText(/sent/i)).not.toContain('0');
+		expect(metricText(/active tasks/i)).toMatch(unknown);
+		expect(metricText(/active tasks/i)).not.toContain('0');
+		expect(metricText(/rbl/i)).toMatch(unknown);
+		expect(metricText(/rbl/i)).not.toContain('0');
+	});
+
+	it('accepts a valid 503 health snapshot and refuses a malformed health body in the real adapter', async () => {
+		const { adminHealth: actualAdminHealth } = await vi.importActual<typeof import('$lib/admin/health')>('$lib/admin/health');
+		const validSnapshot = {
+			status: 'error',
+			checks: [{
+				check_name: 'synthetic_503_check',
+				status: 'error',
+				value: 503,
+				threshold: 500,
+				details: 'synthetic 503 snapshot detail',
+				checked_at: '2026-02-03T04:05:06Z',
+			}],
+		};
+		vi.mocked(fetch).mockResolvedValueOnce(Response.json(validSnapshot, { status: 503 }));
+		await expect(actualAdminHealth()).resolves.toEqual(validSnapshot);
+
+		vi.mocked(fetch).mockResolvedValueOnce(Response.json({ status: 'error', checks: 'not-an-array' }, { status: 503 }));
+		await expect(actualAdminHealth()).rejects.toThrow();
+	});
 });

@@ -69,4 +69,85 @@ describe('admin alerts', () => {
 		await waitFor(() => expect(api.ack).toHaveBeenCalledTimes(2));
 		expect(api.ack).toHaveBeenLastCalledWith('database');
 	});
+
+	it('scopes the empty alert message without claiming all health checks pass', async () => {
+		api.list.mockResolvedValue([]);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await waitFor(() => expect(screen.getByText(/No active alerts/)).toBeInTheDocument());
+		expect(screen.queryByText(/health checks are passing/i)).not.toBeInTheDocument();
+	});
+
+	it('shows the full last-check time and keeps a missing time unknown', async () => {
+		api.list.mockResolvedValue([
+			{ checkName: 'alerts.test-full-clock', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' },
+			{ checkName: 'alerts.test-missing-clock', lastError: 'timeout', consecutive: 3, suppressed: false },
+		]);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await waitFor(() => expect(screen.getByText(/alerts\.test-full-clock/)).toBeInTheDocument());
+		expect(screen.getByText((content, element) =>
+			element?.childElementCount === 0 &&
+			/2026/.test(content) &&
+			/(Jul|July|\b0?7\b)/.test(content) &&
+			/\b0?3\b/.test(content) &&
+			/12:34/.test(content)
+		)).toBeInTheDocument();
+		expect(screen.getByText((content, element) =>
+			element?.childElementCount === 0 && /unknown/i.test(content)
+		)).toBeInTheDocument();
+	});
+
+	it('rechecks before acknowledging and keeps duplicate submissions pending', async () => {
+		const alert = { checkName: 'alerts.test-recheck', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' };
+		let listCalls = 0;
+		let releaseRecheck: ((rows: (typeof alert)[]) => void) | undefined;
+		api.list.mockImplementation(() => {
+			listCalls += 1;
+			if (listCalls === 1) return Promise.resolve([alert]);
+			if (listCalls === 2) return new Promise<(typeof alert)[]>((resolve) => { releaseRecheck = resolve; });
+			return Promise.resolve([{ ...alert, suppressed: true }]);
+		});
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText(/alerts\.test-recheck/)).toBeInTheDocument());
+		const ackButton = screen.getByRole('button', { name: 'Acknowledge' });
+		await fireEvent.click(ackButton);
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(api.ack).not.toHaveBeenCalled();
+		expect(ackButton).toBeDisabled();
+		await fireEvent.click(ackButton);
+		expect(api.list).toHaveBeenCalledTimes(2);
+		expect(api.ack).not.toHaveBeenCalled();
+		releaseRecheck?.([alert]);
+		await waitFor(() => expect(api.ack).toHaveBeenCalledTimes(1));
+		expect(api.ack).toHaveBeenCalledWith('alerts.test-recheck');
+		await waitFor(() => expect(screen.queryByRole('button', { name: 'Acknowledge' })).not.toBeInTheDocument());
+	});
+
+	it('keeps a confirmed acknowledgement distinct from a failed readback without writing again', async () => {
+		const alert = { checkName: 'alerts.test-confirmed-readback', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:34:56' };
+		let acknowledged = false;
+		let readbackFails = true;
+		api.list.mockImplementation(() => {
+			if (acknowledged && readbackFails) return Promise.reject(new Error('readback unavailable'));
+			return Promise.resolve(acknowledged ? [{ ...alert, suppressed: true }] : [alert]);
+		});
+		api.ack.mockImplementation(async () => {
+			acknowledged = true;
+			return {};
+		});
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText(/alerts\.test-confirmed-readback/)).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }));
+		const readbackError = await screen.findByText(/acknowledged.*(?:could not|failed|unable).*refresh/i);
+		expect(readbackError.closest('[role=alert]')).not.toBeNull();
+		expect(api.ack).toHaveBeenCalledTimes(1);
+		expect(api.ack).toHaveBeenCalledWith('alerts.test-confirmed-readback');
+		expect(api.unsuppress).not.toHaveBeenCalled();
+		expect(screen.getByText(/alerts\.test-confirmed-readback/)).toBeInTheDocument();
+		const retry = screen.getByRole('button', { name: /retry/i });
+		readbackFails = false;
+		await fireEvent.click(retry);
+		await waitFor(() => expect(screen.getByText('Suppressed')).toBeInTheDocument());
+		expect(api.ack).toHaveBeenCalledTimes(1);
+		expect(api.unsuppress).not.toHaveBeenCalled();
+	});
 });

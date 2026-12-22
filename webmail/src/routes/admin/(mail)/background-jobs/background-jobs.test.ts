@@ -264,4 +264,178 @@ describe('background-jobs page', () => {
 		await fireEvent.click(disclosure);
 		expect(await screen.findByText(longLabel)).toBeVisible();
 	});
+	it('loads a second journal attention page and exposes the failing job id', async () => {
+		const firstPageRows = Array.from({ length: 100 }, (_, index) => ({
+			...DEAD_ROW,
+			id: `job-attention-${String(index + 1).padStart(3, '0')}`,
+			status: index < 60 ? 'dead' : 'failed',
+			normalized: index < 60 ? 'dead' : 'failed',
+			label: `synthetic-attention-${String(index + 1).padStart(3, '0')}`,
+			lastError: null
+		}));
+		const secondPageFailure = {
+			...DEAD_ROW,
+			id: 'job-attention-101',
+			status: 'failed',
+			normalized: 'failed',
+			label: 'synthetic-attention-101',
+			lastError: 'synthetic second page failure detail ' + 'x'.repeat(60)
+		};
+		const secondPageRows = [
+			secondPageFailure,
+			...Array.from({ length: 9 }, (_, index) => ({
+				...DEAD_ROW,
+				id: `job-attention-${102 + index}`,
+				status: 'failed',
+				normalized: 'failed',
+				label: `synthetic-attention-${102 + index}`,
+				lastError: null
+			}))
+		];
+		const journalListRequests: string[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes('/summary/journal')) {
+				return response({ active: 10, failed: 50, dead: 60, done: 30, total: 150 });
+			}
+			if (url.includes('/summary/')) return response({ active: 0, failed: 0, dead: 0, done: 0, total: 0 });
+			if (url.includes('/admin/jobs/journal')) {
+				journalListRequests.push(url);
+				const parsed = new URL(url, 'https://synthetic.test');
+				const offset = Number(parsed.searchParams.get('offset') ?? '0');
+				return response(offset >= 100 ? secondPageRows : firstPageRows);
+			}
+			return response([]);
+		}));
+		render(Page);
+		await screen.findByText('synthetic-attention-001');
+		const journalSection = screen.getByRole('heading', { name: /Journal/i }).closest('section');
+		if (!journalSection) throw new Error('missing journal section');
+		const journal = within(journalSection);
+		expect(journal.getByText(/(?:1[ ]*[–-][ ]*100|1[ ]+to[ ]+100)/i)).toBeVisible();
+		expect(journal.getByText(/(?:100[ ]*(?:items?|rows?)?[ ]*(?:per page|page size)|(?:per page|page size)[ ]*:?[ ]*100)/i)).toBeVisible();
+		await fireEvent.click(await journal.findByRole('button', { name: /next/i }));
+		await screen.findByText('synthetic-attention-101');
+		const parsedRequests = journalListRequests.map((url) => new URL(url, 'https://synthetic.test'));
+		expect(parsedRequests.some((url) => {
+			return url.pathname.endsWith('/admin/jobs/journal')
+				&& url.searchParams.get('status') === 'attention'
+				&& url.searchParams.get('limit') === '100'
+				&& (url.searchParams.get('offset') ?? '0') === '0';
+		})).toBe(true);
+		expect(parsedRequests.some((url) => {
+			return url.pathname.endsWith('/admin/jobs/journal')
+				&& url.searchParams.get('status') === 'attention'
+				&& url.searchParams.get('limit') === '100'
+				&& url.searchParams.get('offset') === '100';
+		})).toBe(true);
+		expect(journal.getByText(/(?:101[ ]*[–-][ ]*110|101[ ]+to[ ]+110)/i)).toBeVisible();
+		expect(journal.getByRole('button', { name: /previous|prev/i })).toBeEnabled();
+		const nextAfterSecondPage = journal.queryByRole('button', { name: /next/i });
+		if (nextAfterSecondPage) expect(nextAfterSecondPage).toBeDisabled();
+		const failureRow = await screen.findByRole('row', { name: /synthetic-attention-101/i });
+		await fireEvent.click(within(failureRow).getByRole('button', { name: /show|detail|expand/i }));
+		expect(await screen.findByText(new RegExp(secondPageFailure.lastError))).toBeVisible();
+		expect(within(failureRow).getAllByText(/job-attention-101/).length).toBeGreaterThan(0);
+	});
+
+	it('resets the journal page and row disclosures when the status filter changes', async () => {
+		const longLabel = 'synthetic-filter-reset-label-' + 'a'.repeat(50);
+		const longError = 'synthetic filter reset failure ' + 'b'.repeat(60);
+		const longLabelPattern = new RegExp(longLabel);
+		const longErrorPattern = new RegExp(longError);
+		const resetRow = {
+			...DEAD_ROW,
+			id: 'job-filter-reset-101',
+			status: 'failed',
+			normalized: 'failed',
+			label: longLabel,
+			lastError: longError
+		};
+		const firstPageRows = Array.from({ length: 100 }, (_, index) => ({
+			...DEAD_ROW,
+			id: `job-filter-first-${String(index + 1).padStart(3, '0')}`,
+			status: index < 60 ? 'dead' : 'failed',
+			normalized: index < 60 ? 'dead' : 'failed',
+			label: `synthetic-filter-first-${String(index + 1).padStart(3, '0')}`,
+			lastError: null
+		}));
+		const secondPageRows = [
+			resetRow,
+			...Array.from({ length: 9 }, (_, index) => ({
+				...DEAD_ROW,
+				id: `job-filter-second-${102 + index}`,
+				status: 'failed',
+				normalized: 'failed',
+				label: `synthetic-filter-page-2-${102 + index}`,
+				lastError: null
+			}))
+		];
+		const allPageRows = [
+			resetRow,
+			...Array.from({ length: 99 }, (_, index) => ({
+				...DEAD_ROW,
+				id: `job-filter-all-${String(index + 1).padStart(3, '0')}`,
+				status: 'done',
+				normalized: 'done',
+				label: `synthetic-filter-all-${String(index + 1).padStart(3, '0')}`,
+				lastError: null
+			}))
+		];
+		const journalListRequests: string[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes('/summary/journal')) {
+				return response({ active: 10, failed: 50, dead: 60, done: 30, total: 150 });
+			}
+			if (url.includes('/summary/')) return response({ active: 0, failed: 0, dead: 0, done: 0, total: 0 });
+			if (url.includes('/admin/jobs/journal')) {
+				journalListRequests.push(url);
+				const parsed = new URL(url, 'https://synthetic.test');
+				const status = parsed.searchParams.get('status');
+				const offset = Number(parsed.searchParams.get('offset') ?? '0');
+				if (status === 'all') return response(allPageRows);
+				return response(offset >= 100 ? secondPageRows : firstPageRows);
+			}
+			return response([]);
+		}));
+		render(Page);
+		await screen.findByText('synthetic-filter-first-001');
+		const journalSection = screen.getByRole('heading', { name: /Journal/i }).closest('section');
+		if (!journalSection) throw new Error('missing journal section');
+		const journal = within(journalSection);
+		await fireEvent.click(await journal.findByRole('button', { name: /next/i }));
+		await screen.findByText('synthetic-filter-page-2-102');
+		const rowToExpand = await journal.findByRole('row', { name: /synthetic-filter-reset-label-/i });
+		const disclosures = within(rowToExpand).getAllByRole('button', { name: /show|detail|expand/i });
+		expect(disclosures.length).toBeGreaterThanOrEqual(2);
+		for (const disclosure of disclosures) {
+			await fireEvent.click(disclosure);
+			expect(disclosure).toHaveAttribute('aria-expanded', 'true');
+		}
+		expect(within(rowToExpand).getByText(longLabelPattern)).toBeVisible();
+		expect(within(rowToExpand).getByText(longErrorPattern)).toBeVisible();
+		await fireEvent.click(journal.getByRole('button', { name: /show all/i }));
+		await screen.findByText('synthetic-filter-all-001');
+		const allRequest = journalListRequests.find((url) => {
+			return new URL(url, 'https://synthetic.test').searchParams.get('status') === 'all';
+		});
+		expect(allRequest).toBeDefined();
+		if (!allRequest) throw new Error('missing all-status request');
+		const allUrl = new URL(allRequest, 'https://synthetic.test');
+		expect(allUrl.pathname.endsWith('/admin/jobs/journal')).toBe(true);
+		expect(allUrl.searchParams.get('limit')).toBe('100');
+		expect(allUrl.searchParams.get('offset') ?? '0').toBe('0');
+		expect(journal.getByText(/(?:1[ ]*[–-][ ]*100|1[ ]+to[ ]+100)/i)).toBeVisible();
+		const previousAfterReset = journal.queryByRole('button', { name: /previous|prev/i });
+		if (previousAfterReset) expect(previousAfterReset).toBeDisabled();
+		const reloadedRow = await journal.findByRole('row', { name: /synthetic-filter-reset-label-/i });
+		const reloadedDisclosures = within(reloadedRow).getAllByRole('button', { name: /show|detail|expand/i });
+		expect(reloadedDisclosures.length).toBeGreaterThanOrEqual(2);
+		for (const disclosure of reloadedDisclosures) {
+			expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+		}
+		expect(journal.queryByText(longLabelPattern)).toBeNull();
+		expect(journal.queryByText(longErrorPattern)).toBeNull();
+	});
 });
