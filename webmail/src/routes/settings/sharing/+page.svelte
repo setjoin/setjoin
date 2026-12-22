@@ -108,6 +108,7 @@
 							audience: t(`sharing.audience.${activeDefault.audience}`),
 							level: t(`sharing.level.${activeDefault.level}`)
 						})}
+						<code>{activeDefault.level}</code>
 					</p>
 				{/if}
 				{#if calendarEmpty}
@@ -118,7 +119,7 @@
 							<li class="sj-sharing-row">
 								<div class="sj-sharing-who">
 									<span class="sj-sharing-name">{t('sharing.my_default_row', { audience: t(`sharing.audience.${d.audience}`) })}</span>
-									<span class="sj-sharing-perm">{t(`sharing.level.${d.level}`)}</span>
+									<span class="sj-sharing-perm">{t(`sharing.level.${d.level}`)} <code>{d.level}</code></span>
 								</div>
 								<Button variant="ghost" size="sm" disabled={busy} onclick={() => revoked(() => clearMyDefault(d.id))}>
 									{t('sharing.revoke')}
@@ -129,7 +130,7 @@
 							<li class="sj-sharing-row">
 								<div class="sj-sharing-who">
 									<span class="sj-sharing-name">{g.userEmail}</span>
-									<span class="sj-sharing-perm">{t(`calendar.share.level.${g.level}`)} — {g.calendarName}</span>
+									<span class="sj-sharing-perm">{t(`calendar.share.level.${g.level}`)} — {g.calendarName} <code>{g.level}</code></span>
 								</div>
 								<Button
 									variant="ghost"
@@ -156,7 +157,7 @@
 							<li class="sj-sharing-row">
 								<div class="sj-sharing-who">
 									<span class="sj-sharing-name">{d.email}</span>
-									<span class="sj-sharing-perm">{t(`sharing.perm.${d.permission}`)}</span>
+									<span class="sj-sharing-perm">{t(`sharing.perm.${d.permission}`)} <code>{d.permission}</code></span>
 								</div>
 								<Button
 									variant="ghost"
