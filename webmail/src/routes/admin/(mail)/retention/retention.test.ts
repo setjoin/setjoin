@@ -399,4 +399,17 @@ describe('admin retention workflows', () => {
 		expect(document.body.textContent).not.toContain('Finance');
 		expect(document.body.textContent).not.toContain('14 days');
 	});
+
+	it('withdraws a private draft and the whole console when mail access is revoked', async () => {
+		await renderPage();
+		await fireEvent.click(action(row(/Finance/), 'Edit'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Unsaved sensitive name' } });
+		jmapSession.update((session) => session && ({ ...session, capabilities: {} }));
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByDisplayValue('Unsaved sensitive name')).toBeNull();
+		expect(screen.queryByRole('region', { name: 'Retention policies' })).toBeNull();
+		expect(screen.queryByRole('combobox', { name: 'Retention template' })).toBeNull();
+		expect(api.update).not.toHaveBeenCalled();
+	});
 });

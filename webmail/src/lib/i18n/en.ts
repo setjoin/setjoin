@@ -6674,6 +6674,8 @@ const en: Record<string, string> = {
 
   "admin.filter.retention_template": "Retention template",
 
+  "retention.table": "Policy list",
+
   "table.selectAllPage": "Select all rows on this page",
   "table.selectRow": "Select row {label}",
   "table.scrollRegion": "Data table",

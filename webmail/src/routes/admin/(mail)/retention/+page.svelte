@@ -38,8 +38,9 @@
 	type Scope = { key: string; live: () => boolean; controller: AbortController };
 
 	const actor = $derived($authenticated && $user?.isAdmin && $user.accountType !== 'guest' &&
-		!$jmapSession?.isGuest && $adminConsoles.includes('mail')
-		? JSON.stringify([$mailLoginGeneration, authIdentity($user), $impersonating]) : '');
+		!$jmapSession?.isGuest && (!$jmapSession?.username || $jmapSession.username === $user.email) &&
+		$adminConsoles.includes('mail')
+		? JSON.stringify([$mailLoginGeneration, authIdentity($user), $user.email, $impersonating]) : '');
 	const compliance = $derived(hasPermission($adminPermissions, 'compliance.write'));
 	const config = $derived(hasPermission($adminPermissions, 'system.config'));
 	const columns: TableColumn[] = $derived([
@@ -56,7 +57,7 @@
 		...templates.map(({ key }) => ({ value: t('retention.template.' + key), label: t('retention.template.' + key) }))
 	]);
 
-	let scope: Scope | null = null;
+	let scope = $state.raw<Scope | null>(null);
 	let purges = $state<Purge[]>([]);
 	let logs = $state<Logs>(newLogs());
 	let policies = $state<Policies>({ busy: false });
@@ -87,6 +88,7 @@
 	function reset() {
 		scope?.controller.abort();
 		scope = null;
+		guard.stay();
 		purges = purgeKeys.map((key) => ({ key, busy: false, draft: '' }));
 		logs = newLogs();
 		policies = { busy: false };
@@ -462,6 +464,7 @@
 	{/if}
 {/snippet}
 
+{#if actor && scope?.key === actor}
 <div class="retention">
 	<header>
 		<h1>{t('admin.retention')}</h1>
@@ -579,7 +582,7 @@
 				{#if policies.busy && !policies.rows}
 					<ListSkeleton rows={4} variant="table" label={t('retention.loading')} />
 				{:else if policies.rows?.length}
-					<Table {columns} rows={policyRows} rowKey={(row) => String(row.id)} scrollLabel={t('retention.policies')}>
+					<Table {columns} rows={policyRows} rowKey={(row) => String(row.id)} scrollLabel={t('retention.table')}>
 						{#snippet cell(row, column)}
 							{#if column.key === 'name'}
 								<strong><bdi>{row.name}</bdi></strong>
@@ -683,6 +686,7 @@
 		onConfirm={() => removePolicy(item)} onCancel={closeConfirm} />
 {/if}
 <UnsavedGuardDialog {guard} />
+{/if}
 
 <style>
 	.retention, .stack, fieldset { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }

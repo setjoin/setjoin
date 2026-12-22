@@ -6862,6 +6862,8 @@ const de: Record<string, string> = {
 
   "admin.filter.retention_template": "Aufbewahrungsvorlage",
 
+  "retention.table": "Liste der Richtlinien",
+
   "table.selectAllPage": "Alle Zeilen auf dieser Seite auswählen",
   "table.selectRow": "Zeile {label} auswählen",
   "table.scrollRegion": "Datentabelle",

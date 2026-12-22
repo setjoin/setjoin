@@ -28,8 +28,9 @@
 	type Scope = { actor: string; live: () => boolean };
 	type Review = { item: QuarantineItem; command: Decision };
 	const actor = $derived($authenticated && $user?.isAdmin && $user.accountType !== 'guest' &&
-		!$jmapSession?.isGuest && $adminConsoles.includes('mail')
-		? JSON.stringify([$mailLoginGeneration, authIdentity($user), $impersonating]) : '');
+		!$jmapSession?.isGuest && (!$jmapSession?.username || $jmapSession.username === $user.email) &&
+		$adminConsoles.includes('mail')
+		? JSON.stringify([$mailLoginGeneration, authIdentity($user), $user.email, $impersonating]) : '');
 	const canPreview = $derived(hasPermission($adminPermissions, 'mail.export'));
 	const canDecide = $derived(hasPermission($adminPermissions, 'security.write'));
 	const date = $derived(new Intl.DateTimeFormat($locale, { dateStyle: 'medium', timeStyle: 'short', hour12: false }));
@@ -41,7 +42,7 @@
 		{ key: 'actions', label: t('quarantine.actions') }
 	]);
 
-	let scope: Scope | null = null;
+	let scope = $state.raw<Scope | null>(null);
 	let rowsRequest: AbortController | undefined;
 	let statsRequest: AbortController | undefined;
 	let rows = $state.raw<QuarantineItem[]>([]);
@@ -89,6 +90,7 @@
 		applied = null;
 		query = '';
 		status = 'active';
+		requested = { query: '', status: 'active', offset: 0 };
 		statsError = null;
 		listError = null;
 		loading = true;
@@ -249,6 +251,7 @@
 	</Button>
 {/snippet}
 
+{#if actor && scope?.actor === actor}
 <div class="quarantine">
 	<header>
 		<h1>{t('admin.quarantine.title')}</h1>
@@ -393,6 +396,7 @@
 			</div>
 		{/snippet}
 	</Dialog>
+{/if}
 {/if}
 
 <style>

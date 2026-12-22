@@ -6322,6 +6322,8 @@ const zh: Record<string, string> = {
 
   "admin.filter.retention_template": "保留策略模板",
 
+  "retention.table": "策略列表",
+
   "table.selectAllPage": "选择当前页全部行",
   "table.selectRow": "选择行 {label}",
   "table.scrollRegion": "数据表",
