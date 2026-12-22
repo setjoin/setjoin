@@ -778,6 +778,7 @@
 		overflow-wrap: anywhere;
 		cursor: pointer;
 	}
+
 	@media (pointer: coarse), (max-width: 767px) {
 		.sj-detail-toggle { min-height: var(--touch-target-min); }
 	}
@@ -801,6 +802,7 @@
 		font-size: var(--text-sm);
 		color: var(--text-primary);
 	}
+
 	@media (forced-colors: active) {
 		.sj-detail-toggle:focus-visible {
 			outline: 2px solid Highlight;
