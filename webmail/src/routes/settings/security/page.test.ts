@@ -139,7 +139,7 @@ describe('security settings — structural (Task 11)', () => {
 		// Platform badge
 		expect(screen.getByText('macOS')).toBeTruthy();
 		// Trust tier badge
-		expect(screen.getByText('trusted')).toBeTruthy();
+		expect(screen.getByText('Trusted')).toBeVisible();
 		// flush cards used
 		const cards = document.querySelectorAll('.card');
 		expect(cards.length).toBeGreaterThanOrEqual(1);
@@ -282,6 +282,8 @@ describe('security settings — structural (Task 11)', () => {
 		render(SecurityPage);
 		await waitFor(() => {
 			expect(screen.getByText('Security score')).toBeTruthy();
+			expect(screen.getByText('Passed')).toBeVisible();
+			expect(screen.getByText('Needs attention')).toBeVisible();
 		});
 		const progressBar = document.querySelector('[role="progressbar"]');
 		expect(progressBar).toBeTruthy();

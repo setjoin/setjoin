@@ -239,7 +239,7 @@
 	.subtitle {
 		margin: 0 0 var(--space-3);
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	.centered {
@@ -248,10 +248,10 @@
 		align-items: center;
 		gap: var(--space-2);
 		padding: var(--space-6) 0;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		font-size: var(--text-sm);
 	}
-	.load-text { font-size: var(--text-sm); color: var(--text-tertiary); }
+	.load-text { font-size: var(--text-sm); color: var(--text-secondary); }
 
 	.error-block {
 		display: flex;
@@ -268,14 +268,14 @@
 		margin: var(--space-2) 0 0;
 		text-align: center;
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		line-height: var(--leading-normal);
 	}
 
 	.cap-note {
 		margin: 0 0 var(--space-2);
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	.issue-list {
@@ -328,8 +328,9 @@
 	}
 
 	.issue-secondary {
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		overflow-wrap: anywhere;
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 	}
 	.issue-cause { font-style: italic; }
 

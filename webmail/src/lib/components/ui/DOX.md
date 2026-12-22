@@ -90,7 +90,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 ### Forms
 
-- **Input** (`Input.svelte`) — text field with label/hint/error stack. Props: `label`, `hint`, `error` (switches border to danger, sets `aria-invalid`), `size` (md / lg), `mono` (switches to `--font-mono` for hostnames, IPs, config values), `value` (bindable), plus all `HTMLInputAttributes` except `size` and `value`. Auto-generates `id` via `$props.id()`; wires `aria-describedby` to hint or error span. Uses explicit `oninput` handler rather than `bind:value` so `type` can flow through rest props; long machine identifiers in labels wrap within the field. CSS class: `.sj-input`.
+- **Input** (`Input.svelte`) renders `label`, `hint` and `error` around a bindable `value`. It supports `size` (`md` or `lg`), `mono` and native input attributes except native `size` and `value`. An explicit ID wins, otherwise `$props.id()` supplies the stable suffix. `aria-describedby` keeps caller-provided IDs in order and appends the active hint or error ID without duplicates. The error replaces the hint and sets `aria-invalid`. Use a separate external description for instructions that must remain audible with an error. `oninput` updates the binding and forwards the native event so `type` can pass through the rest props. Long machine identifiers wrap in the label. The field uses `.sj-input`.
 
 - **Select** (`Select.svelte`) — styled native `<select>` with label. Props: `label`, `options` (array of strings or `{value,label}` objects, normalized via `normalizeOptions()`), `value` (bindable), `children` (fallback `<option>` elements). Custom SVG caret; `appearance: none`. CSS class: `.sj-select`.
 

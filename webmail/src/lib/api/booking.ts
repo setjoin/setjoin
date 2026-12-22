@@ -1,15 +1,8 @@
-// Booking pages owner-CRUD client — the /api/booking/pages surface (feature
-// #6, feature.booking_pages). Mirrors sharing.ts's fetch style (httpRequest
-// seam; auth cookie automatic). The gateway resolves the caller's own
-// primary mailbox server-side — we never send an id.
-//
-// Toggle-off (or any other admin-disabled state) reaches the client as a bare
-// 404, same as every route on this API — callers check for that explicitly
-// (see BookingSettingsError / isBookingFeatureOff) rather than treating it as
-// a generic load failure.
+// The server resolves the authenticated owner's primary mailbox for
+// /api/booking/pages. A list 404 hides the disabled feature.
+// A missing page on a write is a refusal and must keep its draft intact.
 
-import { httpRequest } from '$lib/http';
-import { problemDetail } from '$lib/errors';
+import { httpRequest, problemFromResponse } from '$lib/http';
 
 export interface BookingQuestion {
 	id: string;
@@ -41,32 +34,8 @@ export interface BookingPage {
 
 export class BookingFeatureOffError extends Error {}
 
-// httpRequest always re-throws onError's returned string wrapped in a plain
-// Error (see http.ts) — it has no seam for a custom error class — so the
-// sentinel is caught here and re-thrown as the typed BookingFeatureOffError
-// the settings page branches on.
-const FEATURE_OFF_SENTINEL = '__booking_feature_off__';
-
-async function bookingError(r: Response): Promise<string> {
-	if (r.status === 404) {
-		// Could be "feature off" OR "page not found" — both are the same bare
-		// 404 shape by design (enumeration parity). The settings page treats
-		// any 404 on the LIST call as feature-off; a 404 on upsert/delete of a
-		// page the user just saw in their own list is effectively unreachable.
-		return FEATURE_OFF_SENTINEL;
-	}
-	return problemDetail(r, `Booking request failed (${r.status})`);
-}
-
-async function mapFeatureOff<T>(run: () => Promise<T>): Promise<T> {
-	try {
-		return await run();
-	} catch (e) {
-		if (e instanceof Error && e.message === FEATURE_OFF_SENTINEL) {
-			throw new BookingFeatureOffError('Booking pages are disabled');
-		}
-		throw e;
-	}
+function pageId(value: unknown): value is string {
+	return typeof value === 'string' && /^[1-9]\d*$/.test(value);
 }
 
 // Response-shape guard for listBookingPages: the gateway is same-origin and
@@ -77,7 +46,7 @@ function isBookingAvailability(v: unknown): v is BookingAvailabilityWindow {
 	if (typeof v !== 'object' || v === null) return false;
 	const a = v as Partial<BookingAvailabilityWindow>;
 	return (
-		typeof a.dow === 'number' &&
+		typeof a.dow === 'number' && Number.isInteger(a.dow) && a.dow >= 0 && a.dow <= 6 &&
 		typeof a.start === 'string' &&
 		typeof a.end === 'string'
 	);
@@ -93,7 +62,7 @@ function isBookingPage(v: unknown): v is BookingPage {
 	if (typeof v !== 'object' || v === null) return false;
 	const p = v as Partial<BookingPage>;
 	return (
-		typeof p.slug === 'string' &&
+		pageId(p.id) && typeof p.slug === 'string' &&
 		typeof p.title === 'string' &&
 		typeof p.description === 'string' &&
 		typeof p.durationMinutes === 'number' &&
@@ -111,38 +80,42 @@ function isBookingPage(v: unknown): v is BookingPage {
 }
 
 function parseBookingPages(body: unknown): BookingPage[] {
-	if (!Array.isArray(body) || !body.every(isBookingPage)) {
-		// Calm, non-leaking message — mirrors httpRequest's "authored messages
-		// are display-safe" assumption (never echo the raw body).
-		throw new Error('Booking request failed (unexpected response)');
+	if (Array.isArray(body)) {
+		const pages = body.map((p: unknown) =>
+			p && typeof p === 'object' && 'description' in p && p.description === null
+				? { ...p, description: '' } : p
+		);
+		if (pages.every(isBookingPage)) return pages;
 	}
-	return body;
+	throw new Error('Booking request failed (unexpected response)');
 }
 
 export async function listBookingPages(signal?: AbortSignal): Promise<BookingPage[]> {
-	return mapFeatureOff(async () => {
-		const res = await httpRequest('/api/booking/pages', { method: 'GET', signal, onError: bookingError });
-		return parseBookingPages(await res.json());
+	const res = await httpRequest('/api/booking/pages', {
+		method: 'GET', signal, allowStatuses: [404], onError: problemFromResponse
 	});
+	if (res.status === 404) throw new BookingFeatureOffError();
+	return parseBookingPages(await res.json());
 }
 
 export async function upsertBookingPage(page: Partial<BookingPage> & { slug: string; title: string }): Promise<{ id: string }> {
-	return mapFeatureOff(async () => {
-		const res = await httpRequest('/api/booking/pages', {
-			method: 'PUT',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify(page),
-			onError: bookingError
-		});
-		return (await res.json()) as { id: string };
+	const res = await httpRequest('/api/booking/pages', {
+		method: 'PUT',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify(page),
+		onError: problemFromResponse
 	});
+	const data: unknown = await res.json();
+	if (res.status !== 200 || !data || typeof data !== 'object' || !('id' in data) ||
+		!pageId(data.id) || (page.id !== undefined && data.id !== page.id)) {
+		throw new Error('Unconfirmed booking page save');
+	}
+	return { id: data.id };
 }
 
 export async function deleteBookingPage(id: string): Promise<void> {
-	await mapFeatureOff(async () => {
-		await httpRequest(`/api/booking/pages?id=${encodeURIComponent(id)}`, {
-			method: 'DELETE',
-			onError: bookingError
-		});
+	await httpRequest(`/api/booking/pages?id=${encodeURIComponent(id)}`, {
+		method: 'DELETE',
+		onError: problemFromResponse
 	});
 }

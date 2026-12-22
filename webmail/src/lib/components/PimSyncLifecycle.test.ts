@@ -958,7 +958,10 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 
 			// Toggle to GAL while holding the toggle-triggered GAL request open.
 			h.holdGalSearchOnce();
-			await fireEvent.click(screen.getByRole('button', { name: 'Company Directory (GAL)' }));
+			const directory = screen.getByRole('button', { name: 'Global address list' });
+			expect(directory).toHaveAttribute('aria-pressed', 'false');
+			await fireEvent.click(directory);
+			expect(directory).toHaveAttribute('aria-pressed', 'true');
 			await waitFor(() => expect(h.pendingGalSearch).toHaveLength(1));
 			await flushMicrotasks();
 			expect(h.counts.galSearch).toBe(1);
