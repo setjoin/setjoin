@@ -241,8 +241,8 @@ describe('mail queue operations', () => {
 		expect(writes()).toEqual([]);
 	});
 
-	it('locks the reviewed bounce until its 204 receipt and refreshes without release or undo', async () => {
-		await renderPage();
+	it('locks the reviewed bounce until its inline 204 receipt and refreshes without release or undo', async () => {
+		const { container } = await renderPage();
 		const dialog = await openBounce();
 		const pending = Promise.withResolvers<Response>();
 		fetchQueue.mockClear().mockImplementation((url, init) => {
@@ -262,7 +262,10 @@ describe('mail queue operations', () => {
 		expect(writes()).toEqual(['/admin/queue/1/bounce']);
 		expect(screen.queryByText(/marked as bounced/i)).toBeNull();
 		pending.resolve(receipt());
-		expect(await screen.findByText('Queue item #1 marked as bounced.')).toBeVisible();
+		const result = await screen.findByText('Queue item #1 marked as bounced.');
+		expect(result).toBeVisible();
+		expect(result).toHaveAttribute('role', 'status');
+		expect(container).toContainElement(result);
 		await screen.findByText('bounced');
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(row().queryByRole('button', { name: /retry|bounce/i })).toBeNull();
@@ -402,16 +405,25 @@ describe('mail queue operations', () => {
 		expect(writes()).toEqual(['/admin/queue/1/retry', '/admin/queue/1/bounce']);
 	});
 
-	it('keeps a confirmed result when reloading fails and retries only the read', async () => {
-		await renderPage();
+	it('keeps the inline receipt through a failed reload and retries only the read', async () => {
+		const { container } = await renderPage();
 		fetchQueue.mockResolvedValueOnce(receipt()).mockRejectedValueOnce(new Error('refresh offline'));
 		await fireEvent.click(row().getByRole('button', { name: retryName }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('refresh offline');
-		expect(screen.getByText('Retry scheduled for queue item #1.')).toBeVisible();
+		const result = screen.getByText('Retry scheduled for queue item #1.');
+		expect(result).toBeVisible();
+		expect(result).toHaveAttribute('role', 'status');
+		expect(container).toContainElement(result);
 		expect(screen.queryByText(/outcome unknown/i)).toBeNull();
 		expect(screen.queryByRole('button', { name: retryName })).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 		await screen.findByText('temporary failure');
+		expect(result).toHaveTextContent('Retry scheduled for queue item #1.');
+		expect(row().getByRole('button', { name: bounceName })).toBeEnabled();
+		fetchQueue.mockImplementation((url) => Promise.resolve(Response.json(url === summaryURL ? summary : [])));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Held' }));
+		await screen.findByText(/Queue is empty/);
+		expect(screen.queryByText(/retry scheduled/i)).toBeNull();
 		expect(writes()).toEqual(['/admin/queue/1/retry']);
 	});
 });

@@ -8,7 +8,7 @@
 	import { parseError } from '$lib/errors';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
-	import { Badge, Button, Dialog, EmptyState, ListSkeleton, Table, Tabs, showToast } from '$lib/components/ui';
+	import { Badge, Button, Dialog, EmptyState, ListSkeleton, Table, Tabs } from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
 	import { formatNumber, t } from '$lib/i18n';
 
@@ -30,6 +30,7 @@
 		oldestMinutes: string;
 	};
 	type Action = 'retry' | 'bounce';
+	type Operation = { id: number; action: Action };
 	type Issue = { id: number; kind: 'refused' | 'unknown' | 'changed'; reason?: string };
 
 	const owner = $derived($authenticated && $user?.isAdmin ? $authGeneration + ':' + authIdentity($user) : '');
@@ -38,7 +39,8 @@
 	let queue = $state.raw<{ items: QueueItem[]; summary: Summary } | null>(null);
 	let readError = $state.raw<unknown>(null);
 	let review = $state.raw<QueueItem | null>(null);
-	let writing = $state.raw<{ id: number; action: Action } | null>(null);
+	let writing = $state.raw<Operation | null>(null);
+	let confirmed = $state.raw<Operation | null>(null);
 	let issue = $state.raw<Issue | null>(null);
 	let reader: AbortController | undefined;
 	let lifetime = 0;
@@ -54,6 +56,7 @@
 			readError = null;
 			review = null;
 			writing = null;
+			confirmed = null;
 			issue = null;
 			if (actor) void loadAll();
 		});
@@ -106,6 +109,7 @@
 
 	function changeFilter(id: string) {
 		if (locked || statusFilter === id) return;
+		confirmed = null;
 		statusFilter = id;
 		void loadAll();
 	}
@@ -139,6 +143,7 @@
 		const id = item.id;
 		const current = () => lifetime === session && owner === actor;
 		writing = { action, id };
+		confirmed = null;
 		issue = null;
 		try {
 			const response = await adminFetch('/admin/queue/' + id + '/' + action, { method: 'POST' });
@@ -147,8 +152,7 @@
 				issue = { id, kind: 'unknown' };
 				return;
 			}
-			const key = action === 'retry' ? 'admin.queue.scheduled' : 'admin.queue.bounced';
-			showToast(t(key, { id: String(id) }));
+			confirmed = { action, id };
 			// A failed follow-up read must not suggest repeating a confirmed command.
 			void loadAll();
 		} catch (error) {
@@ -239,9 +243,16 @@
 		</Button>
 	</header>
 
-	<section aria-label={t('admin.queue.filter.status')} class="filters">
-		<Tabs items={tabs} active={statusFilter} disabled={locked} onChange={changeFilter} />
-	</section>
+	<div>
+		<section aria-label={t('admin.queue.filter.status')} class="filters">
+			<Tabs items={tabs} active={statusFilter} disabled={locked} onChange={changeFilter} />
+		</section>
+		<div role="status" aria-atomic="true" class:receipt={confirmed !== null}>
+			{#if confirmed}
+				{t(confirmed.action === 'retry' ? 'admin.queue.scheduled' : 'admin.queue.bounced', { id: String(confirmed.id) })}
+			{/if}
+		</div>
+	</div>
 
 	{#if issue}
 		<div class="action-error" role="alert" data-testid="queue-action-error">
@@ -398,6 +409,12 @@
 	.filters :global(.tabs) {
 		flex-wrap: wrap;
 		row-gap: var(--space-1);
+	}
+
+	.receipt {
+		margin-top: var(--space-3);
+		color: var(--text-primary);
+		font-weight: var(--weight-medium);
 	}
 
 	dl,
