@@ -170,7 +170,9 @@ def verify_v1_html(raw, digest, rows):
     before, rest = raw.split("<style>")
     assert (
         before
-        == '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Exchange replacement assessment</title>'
+        == '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        "<title>Exchange replacement assessment</title>"
     )
     style, body = rest.split("</style>")
     assert "<" not in style and ".warning{" in style and "table{" in style
@@ -185,7 +187,14 @@ def verify_v1_html(raw, digest, rows):
         )
 
     table = "".join("<tr>" + cells(row) + "</tr>" for row in rows)
-    assert body == intro + header + table + "</tbody></table></html>"
+    assert body == (
+        "</head><body><main>"
+        + intro
+        + '<div class="results" role="region" tabindex="0" aria-label="Exchange 替代评估结果">'
+        + header
+        + table
+        + "</tbody></table></div></main></body></html>"
+    )
 
 
 def reports(got, doc, output, out, include_bundle):

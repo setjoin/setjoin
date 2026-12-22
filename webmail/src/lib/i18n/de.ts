@@ -6881,6 +6881,11 @@ const de: Record<string, string> = {
   "agent.settings.audit_action": "Werkzeug / Aktion",
   "agent.settings.audit_outcome": "Ergebnis",
   "agent.settings.audit_targets": "Ziel-IDs",
+
+  // Calendar print preview
+  "calendar.print_empty": "Keine Termine in diesem Zeitraum.",
+  "calendar.print_untitled": "(ohne Titel)",
+  "calendar.print_all_day": "ganztägig",
 };
 
 export default de;

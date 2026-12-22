@@ -6326,6 +6326,11 @@ const zh: Record<string, string> = {
   "agent.settings.audit_action": "工具 / 操作",
   "agent.settings.audit_outcome": "结果",
   "agent.settings.audit_targets": "目标 ID",
+
+  // Calendar print preview
+  "calendar.print_empty": "此日期范围内没有日程。",
+  "calendar.print_untitled": "（无标题）",
+  "calendar.print_all_day": "全天",
 };
 
 export default zh;

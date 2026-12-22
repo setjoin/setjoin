@@ -1,15 +1,12 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <title>setjoin API reference</title>
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1"/>
     <style>
       body { margin: 0; padding: 0; }
-      /* IBM Plex Sans, vendored + served same-origin (gateway CSP is font-src
-         'self', so a CDN/Google-Fonts URL would be blocked and the page would
-         degrade to system-ui). The Redoc theme below already prefers this family;
-         once the face loads it is used. */
+      /* Stay on the same origin when the gateway is disconnected. */
       @font-face {
         font-family: 'IBM Plex Sans';
         font-style: normal;
@@ -24,15 +21,163 @@
         font-display: swap;
         src: url('/api/fonts/ibm-plex-sans-500.woff2') format('woff2');
       }
+      redoc { display: block; }
+      redoc .api-content h5 { color: #505666; }
+      /* Redoc places the active response tab on a white surface, its siblings on dark code. */
+      redoc .api-content [role="tab"][aria-selected="true"] {
+        background: white;
+        color: #242839;
+        text-decoration: underline;
+        text-underline-offset: 0.22em;
+      }
+      redoc .api-content [role="tab"].tab-success[aria-selected="true"] { color: #176b3a; }
+      redoc .api-content [role="tab"].tab-error[aria-selected="true"] { color: #a02928; }
+      redoc .api-content .redoc-json .token.number,
+      redoc .api-content .redoc-json .token.property { color: #a7d9f5; }
+      redoc .api-content .redoc-json .token.boolean { color: #ffaea5; }
+      redoc .api-content .redoc-json .token.punctuation { opacity: 1; }
+      /* The native select is transparent. Draw its focus on the visible field. */
+      redoc div:has(> select.dropdown-select:focus-visible),
+      redoc .menu-content :focus-visible,
+      redoc .api-content [role="tab"]:focus-visible,
+      #docs-navigation:focus-visible {
+        outline: 3px solid #4a50d0;
+        outline-offset: 2px;
+        box-shadow: 0 0 0 2px white;
+      }
+      #docs-navigation { display: none; }
+      @media screen and (max-width: 50rem) {
+        #docs-navigation:not([hidden]) {
+          display: block;
+          position: fixed;
+          z-index: 100;
+          right: 1rem;
+          bottom: 1rem;
+          border: 1px solid #4a50d0;
+          border-radius: 6px;
+          background: #4a50d0;
+          color: white;
+          font: 500 1rem 'IBM Plex Sans', system-ui, sans-serif;
+          min-height: 44px;
+          padding: 0.5rem 1rem;
+        }
+        #docs-navigation:hover { background: #393ead; }
+        #docs-menu { display: none; padding-bottom: 5rem; }
+        #docs-navigation[aria-expanded="true"] ~ redoc #docs-menu { display: flex; }
+      }
+      @media (forced-colors: active) {
+        redoc div:has(> select.dropdown-select:focus-visible),
+        redoc .menu-content :focus-visible,
+        redoc .api-content [role="tab"]:focus-visible,
+        #docs-navigation:focus-visible { outline-color: Highlight; }
+      }
     </style>
   </head>
   <body>
-    <!-- Branded: indigo (#4A50D0) + IBM Plex Sans (degrades to system-ui if the
-         font isn't present); the logo comes from the spec's info.x-logo. Theme is
-         a JSON attribute on the element, so no inline script is needed. -->
-    <redoc spec-url="/api/openapi.yaml"
-           theme='{"colors":{"primary":{"main":"#4A50D0"}},"typography":{"fontFamily":"IBM Plex Sans, system-ui, -apple-system, sans-serif","headings":{"fontFamily":"IBM Plex Sans, system-ui, sans-serif"}},"logo":{"maxHeight":"40px","gutter":"16px"}}'></redoc>
-    <!-- Redoc (MIT), vendored + served same-origin so it passes the gateway CSP and works offline. -->
+    <main>
+      <button type="button" id="docs-navigation" aria-expanded="false" hidden>Navigation</button>
+      <redoc spec-url="/api/openapi.yaml" hide-fab="true"
+             theme='{
+               "colors": {
+                 "primary": {"main":"#4A50D0","light":"#454abf"},
+                 "responses": {
+                   "success":{"tabTextColor":"#97e3a8"},
+                   "error":{"tabTextColor":"#ffaba2"},
+                   "redirect":{"tabTextColor":"#ffd18a"},
+                   "info":{"tabTextColor":"#adecff"}
+                 }
+               },
+               "typography": {
+                 "fontFamily":"IBM Plex Sans, system-ui, -apple-system, sans-serif",
+                 "headings":{"fontFamily":"IBM Plex Sans, system-ui, sans-serif"},
+                 "code":{"color":"#98332f"}
+               },
+               "logo":{"maxHeight":"40px","gutter":"16px"}
+             }'></redoc>
+    </main>
+    <script>
+      // Adapt the generated reader without replacing Redoc's anchors or its menu items.
+      (() => {
+        const reader = document.querySelector('redoc');
+        const toggle = document.getElementById('docs-navigation');
+        const compact = matchMedia('(max-width: 50rem)');
+        function setOpen(open) {
+          toggle.setAttribute('aria-expanded', String(open));
+          reader.querySelector('.api-content').inert = open;
+          if (open) {
+            reader.querySelector('#docs-menu input, #docs-menu [role="menuitem"]')?.focus();
+          } else {
+            toggle.focus();
+          }
+        }
+        toggle.addEventListener('click', () => setOpen(toggle.getAttribute('aria-expanded') !== 'true'));
+        document.addEventListener('keydown', event => {
+          if (event.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+            event.preventDefault();
+            setOpen(false);
+          }
+        });
+        compact.addEventListener('change', () => {
+          if (toggle.getAttribute('aria-expanded') === 'true') setOpen(false);
+        });
+        function followSelection(event) {
+          if (toggle.getAttribute('aria-expanded') !== 'true') return;
+          const item = event.target.closest('[data-item-id]');
+          if (!item || item.querySelector('ul')) return;
+          const destination = document.getElementById(item.dataset.itemId);
+          if (!destination) return;
+          setOpen(false);
+          const heading = destination.querySelector('h2');
+          if (heading) {
+            heading.tabIndex = -1;
+            heading.focus({ preventScroll: true });
+          }
+        }
+        reader.addEventListener('click', followSelection, true);
+        reader.addEventListener('keydown', event => {
+          if (event.key === 'Enter' || event.key === ' ') followSelection(event);
+        }, true);
+
+        function enhance(element) {
+          if (element.matches('.menu-content')) {
+            element.id = 'docs-menu';
+            toggle.setAttribute('aria-controls', element.id);
+            toggle.hidden = false;
+          }
+          if (element.matches('select.dropdown-select')) {
+            const kind = Array.from(element.options).every(option => option.value.includes('/'))
+              ? 'Content type' : 'Example';
+            const title = element.closest('[data-section-id]')?.querySelector('h2')?.textContent.trim();
+            element.setAttribute('aria-label', title ? kind + ' for ' + title : kind);
+          }
+          if (element.matches('h2, h3, h5')) {
+            const section = element.closest('[data-section-id]')?.dataset.sectionId || '';
+            // Tagged endpoints have both a group and an operation heading.
+            if (section.includes('/paths/') || section.startsWith('operation/')) {
+              element.setAttribute('aria-level', element.matches('h2') ? '3' : '4');
+            } else if (element.matches('h5')) {
+              element.setAttribute('aria-level', '3');
+            }
+          }
+          if (element.matches('img[alt="redocly logo"]')) {
+            // Keep the existing vendor credit link and text without an external emblem.
+            element.removeAttribute('src');
+            element.hidden = true;
+          }
+        }
+        // Options and response sections can be inserted again after changing examples.
+        const selector = '.menu-content, h2, h3, h5, select.dropdown-select, img';
+        new MutationObserver(changes => {
+          for (const change of changes) {
+            for (const node of change.addedNodes) {
+              if (!(node instanceof Element)) continue;
+              enhance(node);
+              node.querySelectorAll(selector).forEach(enhance);
+            }
+          }
+        }).observe(reader, { childList: true, subtree: true });
+      })();
+    </script>
     <script src="/api/redoc.standalone.js"></script>
   </body>
 </html>
