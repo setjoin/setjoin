@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { setLocale } from '$lib/i18n';
+import { setLocale, switchLocale } from '$lib/i18n';
 import { printAgenda } from '$lib/calendar/printAgenda';
 import { printMessage } from '$lib/mail/printMessage';
 import type { CalendarEvent, Email } from '$lib/types/jmap';
@@ -53,6 +53,17 @@ describe('print document semantics and contents', () => {
 		expect(main.querySelector('pre')?.textContent).toBe(message.bodyText);
 		expect(main.textContent?.match(/First line/g)).toHaveLength(1);
 		expect(main.querySelector('literal')).toBeNull();
+	});
+
+	it.each([
+		['en', 'en-US', '(no subject)'],
+		['de', 'de-DE', '(kein Betreff)'],
+		['zh', 'zh-CN', '（无主题）']
+	] as const)('prints an empty subject in the active %s catalog', async (locale, lang, title) => {
+		await switchLocale(locale);
+		const doc = preview(() => printMessage({ ...message, subject: '' }));
+		expectDocument(doc, lang, title);
+		expect(doc.querySelector('main pre')?.textContent).toBe(message.bodyText);
 	});
 
 	it('preserves the sanitized HTML branch without duplicating the text alternative', () => {

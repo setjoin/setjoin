@@ -331,7 +331,11 @@ def assess(case, got):
 
 def a0_page(report, locale):
     # Verify actual data escaping against the public report template.
-    assert locale == "en-US"
+    warnings = {
+        "en-US": "Not importable as a product assessment or replacement commitment.",
+        "zh-CN": "不可作为产品评估导入或替代承诺。",
+    }
+    assert locale in warnings
     template = (DOCS / "exchange_a0.html").read_text()
     assert (
         "<th>Evidence / blocker</th>" in template
@@ -373,7 +377,12 @@ def a0_page(report, locale):
             "{{json .Facts}}", escape(pretty(row["facts"]).rstrip())
         )
         rows.append(cells)
-    prefix = re.sub(r'{{if eq .Locale "zh-CN"}}.*?{{else}}(.*?){{end}}', r"\1", prefix)
+    prefix, matches = re.subn(
+        r'{{if eq .Locale "zh-CN"}}(.*?){{else}}(.*?){{end}}',
+        r"\1" if locale == "zh-CN" else r"\2",
+        prefix,
+    )
+    assert matches == 1
     fields = {
         "Locale": locale,
         "Report.Source.Organization": report["source"]["organization"],
@@ -397,7 +406,8 @@ def a0_page(report, locale):
     )
     verify_report_landmarks(page, locale)
     assert (
-        "Not importable" in page
+        f'<p class="warning">{escape(report["phase"])} / {warnings[locale]}</p>' in page
+        and all(text not in page for lang, text in warnings.items() if lang != locale)
         and report["source"]["organization"] not in page
         and "{{" not in page
     )

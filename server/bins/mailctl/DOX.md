@@ -86,7 +86,10 @@ only synthetic credentials. Do not run against an existing operator config.
 
 `tests/process.py` accepts `commands`, `accounts`, `wire` and `self-test`
 followed by the absolute binary path. The three input files `cases.json`,
-`cases-b.json` and `cases-c.json` supply 274, 984 and 31 invocations.
+`cases-b.json` and `cases-c.json` supply 274, 984 and 31 cases.
+The A0 report case also runs in Simplified Chinese with the same collector
+input and timestamp in a fresh directory. Both languages check the exact
+warning, HTML, report JSON and manifest digests.
 The command checks use loopback HTTP peers and verify the method, route,
 authorization, content type, audit and idempotency headers, exact request
 bytes, exit code, streams and file effects. Host, port and HTTP transport
