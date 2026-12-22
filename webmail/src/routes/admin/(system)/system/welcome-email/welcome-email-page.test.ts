@@ -218,4 +218,112 @@ describe('admin welcome email page', () => {
 		await fireEvent.input(subject, { target: { value: 'Hi {{DisplayName' } });
 		expect(screen.getByText('Unclosed placeholder — check your {{ }} braces.')).toBeInTheDocument();
 	});
+
+	it('shows bounded safe load feedback and recovers through retry', async () => {
+		const raw = 'synthetic-welcome-load-failure-4c1f-transport-detail';
+		api.get.mockRejectedValueOnce(new Error(raw));
+		await renderPage();
+
+		const alert = screen.getByRole('alert');
+		expect(alert.textContent?.trim()).not.toBe('');
+		expect((alert.textContent ?? '').length).toBeLessThanOrEqual(200);
+		expect(alert).not.toHaveTextContent(raw);
+		expect(document.body.textContent ?? '').not.toContain(raw);
+
+		api.get.mockResolvedValueOnce(structuredClone(config));
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+
+		expect(await screen.findByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('tab', { name: /^English/ })).toHaveAttribute('aria-selected', 'true');
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+	});
+
+	it('preserves dirty edits and retries on the same tab after a failed save', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: /^German/ }));
+		const subject = screen.getByLabelText('Subject');
+		await fireEvent.input(subject, { target: { value: 'Synthetic German subject 4f2a' } });
+		const body = screen.getByLabelText('Body (plain text)');
+		await fireEvent.input(body, { target: { value: 'Synthetic German body 4f2a' } });
+		const raw = 'synthetic-welcome-save-failure-9b2d-transport-detail';
+		api.put.mockRejectedValueOnce(new Error(raw));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+		const noticePattern = /could not|unable|fail|error|try again|not saved|couldn't/i;
+		await waitFor(() => {
+			const notices = screen.getAllByText(noticePattern).filter((el) => {
+				const text = el.textContent?.trim() ?? '';
+				return text.length > 0 && text.length <= 200;
+			});
+			expect(notices.length).toBeGreaterThan(0);
+		});
+		expect(document.body.textContent ?? '').not.toContain(raw);
+		expect(subject).toHaveValue('Synthetic German subject 4f2a');
+		expect(body).toHaveValue('Synthetic German body 4f2a');
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+
+		api.put.mockResolvedValueOnce(undefined);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled());
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+		expect(subject).toHaveValue('Synthetic German subject 4f2a');
+		expect(api.send).not.toHaveBeenCalled();
+	});
+
+	it('preserves edits and retries a failed test send on the same locale without saving', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: /^German/ }));
+		const subject = screen.getByLabelText('Subject');
+		await fireEvent.input(subject, { target: { value: 'Synthetic German test subject 7a3e' } });
+		const raw = 'synthetic-welcome-send-failure-7a3e-transport-detail';
+		api.send.mockRejectedValueOnce(new Error(raw));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+		await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
+		const noticePattern = /could not|unable|fail|error|try again|not sent|couldn't/i;
+		await waitFor(() => {
+			const notices = screen.getAllByText(noticePattern).filter((el) => {
+				const text = el.textContent?.trim() ?? '';
+				return text.length > 0 && text.length <= 200;
+			});
+			expect(notices.length).toBeGreaterThan(0);
+		});
+		expect(document.body.textContent ?? '').not.toContain(raw);
+		expect(subject).toHaveValue('Synthetic German test subject 7a3e');
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Send test to me' })).toBeEnabled());
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		expect(api.put).not.toHaveBeenCalled();
+
+		api.send.mockResolvedValueOnce(undefined);
+		await fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+		await waitFor(() => expect(api.send).toHaveBeenCalledTimes(2));
+		const first = api.send.mock.calls[0][0] as { locale: string; subject: string; body_text: string };
+		const second = api.send.mock.calls[1][0] as { locale: string; subject: string; body_text: string };
+		expect(first.locale).toBe('de');
+		expect(second).toEqual(first);
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+		expect(subject).toHaveValue('Synthetic German test subject 7a3e');
+		expect(api.put).not.toHaveBeenCalled();
+	});
+
+	it('keeps the local preview read-only and preserves dirty edits without a request', async () => {
+		await renderPage();
+		const readsBefore = api.get.mock.calls.length;
+		const subject = screen.getByLabelText('Subject');
+		const draft = 'Synthetic preview subject 5d8a';
+		await fireEvent.input(subject, { target: { value: draft } });
+		const previewLabels = await screen.findAllByText(/preview/i);
+		expect(previewLabels.length).toBeGreaterThan(0);
+		expect(subject).toHaveValue(draft);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		expect(api.get).toHaveBeenCalledTimes(readsBefore);
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+	});
 });

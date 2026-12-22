@@ -248,4 +248,116 @@ describe('WelcomeForm.save + sendTest', () => {
 		expect(req.locale).toBe('zh');
 		expect(req.subject).toBe('你好');
 	});
+
+	it('maps load failures to bounded safe feedback and retries without changing the selected locale', async () => {
+		const raw = 'synthetic-welcome-form-load-failure-2e7b-transport-detail';
+		adminGetWelcomeEmail.mockRejectedValueOnce(new Error(raw));
+		const form = new WelcomeForm();
+		form.activeLocale = 'de';
+		await form.load();
+		expect(form.loadError.trim()).not.toBe('');
+		expect(form.loadError.length).toBeLessThanOrEqual(200);
+		expect(form.loadError).not.toContain(raw);
+		expect(form.activeLocale).toBe('de');
+
+		adminGetWelcomeEmail.mockResolvedValueOnce(cfgWith({ subject: 'Saved subject', body_text: 'Saved body' }));
+		await form.load();
+		expect(form.loadError).toBe('');
+		expect(form.loading).toBe(false);
+		expect(form.activeLocale).toBe('de');
+		expect(form.cfg.locales.en.subject).toBe('Saved subject');
+	});
+
+	it('uses the same bounded load error for different unknown transport failures', async () => {
+		const first = new WelcomeForm();
+		adminGetWelcomeEmail.mockRejectedValueOnce(new Error('synthetic-welcome-load-first-1a2b'));
+		await first.load();
+		const second = new WelcomeForm();
+		adminGetWelcomeEmail.mockRejectedValueOnce(new Error('synthetic-welcome-load-second-3c4d'));
+		await second.load();
+		expect(first.loadError.trim()).not.toBe('');
+		expect(first.loadError.length).toBeLessThanOrEqual(200);
+		expect(first.loadError).toBe(second.loadError);
+		expect(first.loadError).not.toContain('synthetic-welcome-load');
+		expect(second.loadError).not.toContain('synthetic-welcome-load');
+	});
+
+	it('preserves dirty edits and retries save with the same selected locale', async () => {
+		adminGetWelcomeEmail.mockResolvedValue(cfgWith({ subject: 'Original', body_text: 'Body' }));
+		const form = new WelcomeForm();
+		await form.load();
+		form.activeLocale = 'de';
+		form.setField('subject', 'Synthetic German draft 8f4c', 'de');
+		const raw = 'synthetic-welcome-form-save-failure-8f4c-transport-detail';
+		adminPutWelcomeEmail.mockRejectedValueOnce(new Error(raw));
+
+		let thrown: unknown;
+		let saved: boolean | undefined;
+		try {
+			saved = await form.save();
+		} catch (error) {
+			thrown = error;
+		}
+		expect(saved ?? false).toBe(false);
+		if (thrown instanceof Error) {
+			expect(thrown.message.trim()).not.toBe('');
+			expect(thrown.message.length).toBeLessThanOrEqual(200);
+			expect(thrown.message).not.toContain(raw);
+		}
+		expect(form.saving).toBe(false);
+		expect(form.isDirty).toBe(true);
+		expect(form.activeLocale).toBe('de');
+		expect(form.cfg.locales.de.subject).toBe('Synthetic German draft 8f4c');
+		expect(form.saved.locales.de.subject).toBe('');
+
+		adminPutWelcomeEmail.mockResolvedValueOnce(undefined);
+		expect(await form.save()).toBe(true);
+		expect(form.isDirty).toBe(false);
+		expect(form.saved.locales.de.subject).toBe('Synthetic German draft 8f4c');
+		expect(adminPutWelcomeEmail).toHaveBeenCalledTimes(2);
+		expect(adminTestSendWelcomeEmail).not.toHaveBeenCalled();
+	});
+
+	it('preserves dirty edits and retries a failed test send without saving', async () => {
+		adminGetWelcomeEmail.mockResolvedValue(cfgWith({ subject: 'Original', body_text: 'Body' }));
+		const form = new WelcomeForm();
+		await form.load();
+		form.activeLocale = 'de';
+		form.setField('subject', 'Synthetic German test 3c9d', 'de');
+		form.setField('body_text', 'Synthetic German body 3c9d', 'de');
+		const raw = 'synthetic-welcome-form-send-failure-3c9d-transport-detail';
+		adminTestSendWelcomeEmail.mockRejectedValueOnce(new Error(raw));
+
+		let thrown: unknown;
+		let completed = false;
+		try {
+			await form.sendTest();
+			completed = true;
+		} catch (error) {
+			thrown = error;
+		}
+		expect(completed).toBe(false);
+		if (thrown instanceof Error) {
+			expect(thrown.message.trim()).not.toBe('');
+			expect(thrown.message.length).toBeLessThanOrEqual(200);
+			expect(thrown.message).not.toContain(raw);
+		}
+		expect(form.testing).toBe(false);
+		expect(form.isDirty).toBe(true);
+		expect(form.activeLocale).toBe('de');
+		expect(form.cfg.locales.de.subject).toBe('Synthetic German test 3c9d');
+		expect(adminPutWelcomeEmail).not.toHaveBeenCalled();
+
+		adminTestSendWelcomeEmail.mockResolvedValueOnce(undefined);
+		await form.sendTest();
+		expect(adminTestSendWelcomeEmail).toHaveBeenCalledTimes(2);
+		expect(adminTestSendWelcomeEmail.mock.calls[0][0]).toEqual(adminTestSendWelcomeEmail.mock.calls[1][0]);
+		expect(adminTestSendWelcomeEmail.mock.calls[1][0]).toMatchObject({
+			locale: 'de',
+			subject: 'Synthetic German test 3c9d',
+			body_text: 'Synthetic German body 3c9d'
+		});
+		expect(form.isDirty).toBe(true);
+		expect(adminPutWelcomeEmail).not.toHaveBeenCalled();
+	});
 });
