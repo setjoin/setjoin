@@ -521,4 +521,106 @@ describe('TasksApp behavior', () => {
 		await settled();
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
+
+	it('preserves table semantics and identifies each row action by its task and next step', async () => {
+		render(TasksApp);
+		const table = within(await screen.findByRole('table'));
+		expect(table.getByRole('columnheader', { name: 'Task' })).toBeVisible();
+		const launch = within(table.getByRole('row', { name: /Prepare launch/ }));
+		const support = within(table.getByRole('row', { name: /Notify support/ }));
+		expect(launch.getByRole('cell', { name: 'High' })).toBeVisible();
+		expect(support.getByRole('cell', { name: 'Low' })).toBeVisible();
+		expect(launch.getByRole('checkbox', { name: /(?:complete|done).*Prepare launch/i })).not.toBeChecked();
+		expect(support.getByRole('checkbox', { name: /reopen.*Notify support/i })).toBeChecked();
+		for (const [scope, task] of [[launch, 'Prepare launch'], [support, 'Notify support']] as const) {
+			for (const action of ['View', 'Edit', 'Delete']) {
+				const control = scope.getByRole('button', { name: new RegExp(action + '.*' + task, 'i') });
+				control.focus();
+				expect(control).toHaveFocus();
+				expect(control.closest('tr')).toHaveRole('row');
+			}
+		}
+		expect(h.deleteTask).not.toHaveBeenCalled();
+	});
+
+	it('keeps the completed row checkbox independent from edit and detail', async () => {
+		render(TasksApp);
+		const support = within(await screen.findByRole('row', { name: /Notify support/ }));
+		const reopen = support.getByRole('checkbox', { name: /reopen.*Notify support/i });
+		reopen.focus();
+		expect(reopen).toHaveFocus();
+		const space = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+		await fireEvent(reopen, space);
+		expect(space.defaultPrevented).toBe(false);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		// jsdom does not synthesize a native activation click after keyup.
+		await fireEvent.keyUp(reopen, { key: ' ', code: 'Space' });
+		await fireEvent.click(reopen);
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledExactlyOnceWith('12', { status: 'needs-action' }));
+		const edit = support.getByRole('button', { name: /edit.*Notify support/i });
+		await vi.waitFor(() => expect(edit).toBeEnabled());
+		edit.focus();
+		const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		await fireEvent(edit, enter);
+		expect(enter.defaultPrevented).toBe(false);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await fireEvent.click(edit);
+		const dialog = screen.getByRole('dialog', { name: 'Edit task' });
+		expect(within(dialog).getByLabelText('Title')).toHaveValue('Notify support');
+		expect(h.taskActivityList).not.toHaveBeenCalled();
+		expect(h.deleteTask).not.toHaveBeenCalled();
+		expect(h.updateTask).toHaveBeenCalledTimes(1);
+	});
+
+	it('makes the board priority readable and provides sibling detail, start and complete controls', async () => {
+		h.viewMode.set('kanban');
+		render(TasksApp);
+		const todo = within(await screen.findByRole('list', { name: 'To Do' }));
+		const card = within(todo.getByRole('listitem'));
+		expect(card.getByText('High')).toBeVisible();
+		const done = within(screen.getByRole('list', { name: 'Done' }));
+		expect(done.getByText('Low')).toBeVisible();
+		expect(done.getByRole('button', { name: /reopen.*Notify support/i })).toBeEnabled();
+		const view = card.getByRole('button', { name: /view.*Prepare launch/i });
+		for (const control of [
+			view, card.getByRole('button', { name: /start.*Prepare launch/i }),
+			card.getByRole('button', { name: /(?:complete|done).*Prepare launch/i })
+		]) {
+			control.focus();
+			expect(control).toHaveFocus();
+			expect(control.parentElement?.closest('button, [role="button"]')).toBeNull();
+		}
+		await fireEvent.click(view);
+		expect(screen.getByRole('dialog')).toHaveTextContent('Prepare launch');
+		expect(h.updateTask).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ query: 'unmatched text', status: null },
+		{ query: '', status: 'cancelled' },
+		{ query: 'unmatched text', status: 'completed' }
+	])('distinguishes a filtered miss for "$query" / $status from an empty personal list', async ({ query, status }) => {
+		h.tasks.set([]);
+		h.searchText.set(query);
+		h.statusFilter.set(status);
+		render(TasksApp);
+		const clear = await screen.findByRole('button', { name: 'Clear filters' });
+		expect(screen.queryByText(/create your first task/i)).toBeNull();
+		expect(screen.getByText(/no tasks match/i)).toBeVisible();
+		await fireEvent.click(clear);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenLastCalledWith({}, expect.any(Object)));
+		expect(h.searchText.value).toBe('');
+		expect(h.statusFilter.value).toBeNull();
+		expect(await screen.findByText('No tasks. Create your first task.')).toBeVisible();
+		expect(h.createTask).not.toHaveBeenCalled();
+	});
+
+	it('never claims the first task is missing after a failed board read', async () => {
+		h.tasks.set([]);
+		h.loadTasks.mockRejectedValueOnce(new Error('Board unavailable'));
+		render(TasksApp);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Board unavailable');
+		expect(screen.queryByText(/create your first task/i)).toBeNull();
+		expect(screen.queryByText(/no tasks match/i)).toBeNull();
+	});
 });
