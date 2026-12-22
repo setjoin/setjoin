@@ -1,12 +1,15 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { ProblemError, problemFromResponse, typedFetch } from '$lib/http';
 	import { t } from '$lib/i18n';
 
 	let status = $state<'checking' | 'waiting' | 'unavailable' | 'complete'>('checking');
 
-	$effect(() => {
+	// HTTP defaults read the live locale. Switching languages must not restart
+	// the poll or forget that this instance previously reported an open setup.
+	onMount(() => {
 		let stopped = false;
 		let observedSetup = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
