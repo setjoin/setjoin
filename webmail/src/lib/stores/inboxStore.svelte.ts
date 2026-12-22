@@ -13,6 +13,7 @@
 // remain independently unit-tested there.
 
 import { get } from 'svelte/store';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { jmapSession } from './session';
 import { captureMailLogin, onlineMailPrimary } from '$lib/offline/personalSession';
 import type { Email, EmailBundle, Mailbox } from '$lib/types/jmap';
@@ -226,7 +227,7 @@ export class InboxStore {
 	#foldersGen = 0;
 	#pageAccount: string | null = null;
 	#pageState: string | undefined;
-	#pageIds = new Set<string>();
+	#pageIds = new SvelteSet<string>();
 	#refreshPrimary = false;
 
 	#clearList(): void {
@@ -476,7 +477,7 @@ export class InboxStore {
 						try {
 							const snippets = await searchSnippetGet(filter, result.ids, options, signal);
 							if (!current()) return;
-							const byId = new Map(snippets.map(s => [s.emailId, s]));
+							const byId = new SvelteMap(snippets.map(s => [s.emailId, s] as const));
 							fetched = fetched.map(email => {
 								const snippet = byId.get(email.id);
 								return snippet
