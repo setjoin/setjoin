@@ -56,7 +56,7 @@ pub async fn run(action: &str, kind: &str, is_provider: bool) -> Result<(), BoxE
 }
 
 fn source_folders() -> Vec<fake_imap::Folder> {
-    use fake_imap::{folder, message, message_without_id};
+    use fake_imap::{folder, message, message_without_id, Message};
     vec![
         folder(
             "INBOX",
@@ -64,7 +64,10 @@ fn source_folders() -> Vec<fake_imap::Folder> {
             100,
             vec![
                 message(1, "hello", "first body"),
-                message(2, "second", "second body"),
+                Message {
+                    flags: vec!["\\fLaGgEd"],
+                    ..message(2, "second", "second body")
+                },
                 message_without_id(3, "no id", "anonymous"),
             ],
         ),
@@ -72,13 +75,19 @@ fn source_folders() -> Vec<fake_imap::Folder> {
             "Sent",
             &["\\HasNoChildren", "\\Sent"],
             200,
-            vec![message(5, "outgoing", "sent body")],
+            vec![Message {
+                flags: vec!["\\Seen", "\\Flagged"],
+                ..message(5, "outgoing", "sent body")
+            }],
         ),
         folder(
             "Work/Projects",
             &["\\HasNoChildren"],
             300,
-            vec![message(1, "nested", "project body")],
+            vec![Message {
+                flags: vec!["Seen", "Flagged", "\\SeenLater", "\\FlaggedExtra"],
+                ..message(1, "nested", "project body")
+            }],
         ),
     ]
 }
@@ -339,9 +348,10 @@ impl Scenario<'_> {
             settle(self.owner, id, true).await?;
             let mid = window.finish(self.owner, self.fx).await?;
             let inbox = jobs::paused_inbox(&mid, id)?;
+            let state = mail::inbox_state(&mid.actual, self.fx.b.mailbox)?;
             self.imap.release();
             self.control("resume", id, Outcome::Running).await?;
-            Some(inbox)
+            Some((inbox, state))
         } else {
             // No yield between controls on this single-thread runtime. The
             // resume has to outlive teardown of the old connector.
@@ -352,7 +362,12 @@ impl Scenario<'_> {
         };
         settle(self.owner, id, false).await?;
         let mut changes = window.finish(self.owner, self.fx).await?;
-        if let Some(inbox) = paused {
+        if let Some((inbox, state)) = paused {
+            check::same(
+                "committed inbox flags and unread count",
+                &state,
+                &mail::inbox_state(&changes.actual, self.fx.b.mailbox)?,
+            )?;
             check::same(
                 "committed inbox checkpoint",
                 &inbox,

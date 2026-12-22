@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(75);
+SELECT plan(87);
 
 
 SELECT mk_account('migration-source') AS mailbox_id \gset
@@ -253,6 +253,65 @@ SELECT is((SELECT count(*)::int FROM migration_checkpoints WHERE job_id=99532),0
 SELECT is((SELECT count(*)::int FROM migration_thread_reconcile_jobs WHERE job_id=99532),0,
   'migration thread reconciliation hides another mailbox');
 RESET ROLE;
+
+-- IMAP flags describe the initial snapshot. A later observation of the
+-- same content must not replace local state or double-count a message.
+SELECT total_count AS before_total, unread_count AS before_unread
+  FROM tags WHERE id=:inbox_tag_id AND mailbox_id=:mailbox_id \gset
+SELECT migration_apply_mail_object(
+  99531,'c1111111-1111-4111-8111-111111111119','imap:INBOX:1:19','v1','INBOX','upsert',
+  repeat('e',64),:inbox_tag_id,'<initial-flags@test>','flags','from@test','','[]','[]','[]',
+  '','','body','',4,true,true,repeat('e',64),now()) AS initial_flags \gset
+SELECT is(:'initial_flags'::jsonb->>'outcome','imported','initial flagged message is imported');
+SELECT id AS flag_id, received_at AS flag_at FROM messages
+ WHERE mailbox_id=:mailbox_id AND id=(:'initial_flags'::jsonb->>'targetId')::bigint \gset
+SELECT is((SELECT jsonb_agg(jsonb_build_array(m.id,m.received_at,m.raw_ref,m.is_read,m.is_flagged))
+             FROM messages m JOIN message_tags mt
+               ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+            WHERE m.mailbox_id=:mailbox_id AND mt.tag_id=:inbox_tag_id AND m.raw_ref=repeat('e',64)),
+          jsonb_build_array(jsonb_build_array(:flag_id::bigint,:'flag_at'::timestamptz,repeat('e',64),true,true)),
+          'initial import keeps the exact tagged message, raw content and flags');
+SELECT is((SELECT jsonb_build_array(total_count,unread_count) FROM tags
+            WHERE id=:inbox_tag_id AND mailbox_id=:mailbox_id),
+          jsonb_build_array(:before_total::bigint+1,:before_unread::bigint),
+          'initial import counts exactly one additional read message');
+
+SELECT migration_apply_mail_object(
+  99531,'c1111111-1111-4111-8111-111111111119','imap:INBOX:1:19','v1','INBOX','upsert',
+  repeat('e',64),:inbox_tag_id,'<initial-flags@test>','flags','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,repeat('e',64),now()) AS replay_flags \gset
+SELECT is(:'replay_flags'::jsonb->>'outcome','replayed','same operation replays with later flags');
+SELECT is((:'replay_flags'::jsonb->>'targetId')::bigint,:flag_id::bigint,'replay returns original target');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(m.id,m.received_at,m.raw_ref,m.is_read,m.is_flagged))
+             FROM messages m JOIN message_tags mt
+               ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+            WHERE m.mailbox_id=:mailbox_id AND mt.tag_id=:inbox_tag_id AND m.raw_ref=repeat('e',64)),
+          jsonb_build_array(jsonb_build_array(:flag_id::bigint,:'flag_at'::timestamptz,repeat('e',64),true,true)),
+          'same operation keeps the exact tagged message, raw content and flags');
+SELECT is((SELECT jsonb_build_array(total_count,unread_count) FROM tags
+            WHERE id=:inbox_tag_id AND mailbox_id=:mailbox_id),
+          jsonb_build_array(:before_total::bigint+1,:before_unread::bigint),
+          'same operation counts exactly one additional read message');
+
+SELECT migration_apply_mail_object(
+  99531,'d1111111-1111-4111-8111-111111111119','imap:INBOX:1:19','v1','INBOX','upsert',
+  repeat('e',64),:inbox_tag_id,'<initial-flags@test>','flags','from@test','','[]','[]','[]',
+  '','','body','',4,false,false,repeat('e',64),now()) AS repeat_flags \gset
+SELECT is(:'repeat_flags'::jsonb->>'outcome','unchanged','same source version ignores later flags');
+SELECT is((:'repeat_flags'::jsonb->>'targetId')::bigint,:flag_id::bigint,'unchanged returns original target');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(m.id,m.received_at,m.raw_ref,m.is_read,m.is_flagged))
+             FROM messages m JOIN message_tags mt
+               ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+            WHERE m.mailbox_id=:mailbox_id AND mt.tag_id=:inbox_tag_id AND m.raw_ref=repeat('e',64)),
+          jsonb_build_array(jsonb_build_array(:flag_id::bigint,:'flag_at'::timestamptz,repeat('e',64),true,true)),
+          'same source version keeps the exact tagged message, raw content and flags');
+SELECT is((SELECT jsonb_build_array(total_count,unread_count) FROM tags
+            WHERE id=:inbox_tag_id AND mailbox_id=:mailbox_id),
+          jsonb_build_array(:before_total::bigint+1,:before_unread::bigint),
+          'same source version counts exactly one additional read message');
+SELECT is((SELECT count(*) FROM messages
+            WHERE mailbox_id=:mailbox_id AND raw_ref=repeat('e',64)),1::bigint,
+          'no second target with or without tag membership');
 
 SELECT * FROM finish();
 ROLLBACK;

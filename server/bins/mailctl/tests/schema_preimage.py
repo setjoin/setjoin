@@ -14,6 +14,7 @@ from pathlib import Path
 import compliance_hold as hold
 import mailbox_entitlement as mailbox
 import retired_adapters as adapters
+import retired_identity as identity
 from backup_support import (
     clean_dsn,
     pg_env,
@@ -140,7 +141,13 @@ def migration_owner(dsn):
 
 
 def load_owned_catalog(
-    dsn, catalog, *, v002_wrapper=False, v003_hold=False, v004_adapters=False
+    dsn,
+    catalog,
+    *,
+    v002_wrapper=False,
+    v003_hold=False,
+    v004_adapters=False,
+    v005_identity=False,
 ):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
@@ -169,6 +176,8 @@ def load_owned_catalog(
         hold.bootstrap(dsn)
     if v004_adapters and catalog[-1][0] == 4:
         adapters.bootstrap(dsn)
+    if v005_identity and catalog[-1][0] == 5:
+        identity.bootstrap(dsn)
     # Reproduce the fresh install grant phase before the full reducer replay.
     load(stdin=local)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
@@ -190,6 +199,8 @@ def load_owned_catalog(
         load("--single-transaction", "--file", str(hold.PREDECESSOR))
     if v004_adapters:
         load("--single-transaction", "--file", str(adapters.PREDECESSOR))
+    if v005_identity:
+        load("--single-transaction", "--file", str(identity.PREDECESSOR))
     load(stdin=local)
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
@@ -360,6 +371,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     product = mailbox.product(CATALOG)
     v004 = product and len(CATALOG) >= 4
     v005 = product and len(CATALOG) >= 5
+    v006 = product and len(CATALOG) >= 6
     prefixes = []
     if product:
         prefixes.append(CATALOG[:2])
@@ -374,6 +386,10 @@ def exercise_upgrades(binary, dsn, pending, exercise):
         prefixes.insert(0, CATALOG[:1])
         prefixes.append(CATALOG[:4])
         adapters.routines(dsn, installed=False, applied=True)
+    if v006:
+        assert CATALOG[5] == (6, identity.V006)
+        prefixes.append(CATALOG[:5])
+        identity.routines(dsn, installed=False, applied=True)
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
@@ -419,12 +435,14 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 # V001 supplies the backfill even with current-only V004
                 # replay. Restore the two adapters on both V002/V003 inputs.
                 old_adapters = v005 and (start < 4 or (start == 4 and historical))
+                old_identity = v006 and (start < 5 or (start == 5 and historical))
                 load_owned_catalog(
                     dsn,
                     prefix,
                     v002_wrapper=wrapper,
                     v003_hold=legacy,
                     v004_adapters=old_adapters,
+                    v005_identity=old_identity,
                 )
                 check_catalog(dsn, prefix)
                 if product:
@@ -438,9 +456,21 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     installed_probes(dsn, owner, mailbox, 3)
                 if legacy and start == 3:
                     installed_probes(dsn, owner, hold, 4)
-                if v005 and start <= 4:
+                if v005:
+                    # The timer fixture needs an empty database. Its own
+                    # retirement already ran on the V005 predecessor.
                     adapters.seed(dsn, legacy=old_adapters)
-                    original = adapters.snapshot(dsn, legacy=old_adapters)
+                if v006:
+                    identity.seed(dsn, legacy=old_identity)
+                    people = identity.snapshot(
+                        dsn, legacy=old_identity, applied=start > 5
+                    )
+                    if start == 5 and historical:
+                        installed_probes(dsn, owner, identity, 6)
+                if v005:
+                    original = adapters.snapshot(
+                        dsn, legacy=old_adapters, applied=start > 4
+                    )
                     if start == 4 and historical:
                         installed_probes(dsn, owner, adapters, 5)
                 for case in [*checks, success]:
@@ -452,6 +482,10 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         oids = adapters.retiring_oids(original)
                         assert len(oids) == (3 if historical else 1)
                         step["retiring_oids"] = oids
+                    if start == 5 and v006 and case.get("schema_fault"):
+                        oids = identity.retiring_oids(people)
+                        assert len(oids) == (2 if historical else 1)
+                        step["retiring_oids"] = oids
                     exercise(step, owner)
                     applied = case is success
                     if product:
@@ -462,6 +496,12 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         assert observed == remaining
                     if v005 and start <= 4:
                         adapters.verify_step(dsn, original, applied)
+                    elif v005:
+                        retained = adapters.snapshot(dsn, legacy=False, applied=True)
+                        assert retained["routines"] == original["routines"]
+                        assert retained["data"] == original["data"]
+                    if v006:
+                        identity.verify_step(dsn, people, applied)
                     check_catalog(dsn, CATALOG if applied else prefix)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
@@ -475,6 +515,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             terminal = hold.routines(dsn)
         if v005:
             final = adapters.snapshot(dsn, legacy=False, applied=True)
+        if v006:
+            final_people = identity.snapshot(dsn, legacy=False, applied=True)
         exercise(current, owner)
         assert sql(dsn, stamps) == before
         if product:
@@ -483,6 +525,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             assert hold.routines(dsn) == terminal
         if v005:
             assert adapters.snapshot(dsn, legacy=False, applied=True) == final
+        if v006:
+            assert identity.snapshot(dsn, legacy=False, applied=True) == final_people
         check_catalog(dsn, CATALOG)
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)

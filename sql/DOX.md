@@ -1105,7 +1105,7 @@ All auth cases run through `sql/tests/*.pg` with the shared fixtures. They cover
 
 ### SCIM provisioning
 
-- **`scim_upsert_user()`** (`reducers/scim_upsert_user.sql`) — idempotent user upsert matched by `scim_external_id`: resolves/creates domain, resolves department by name, resolves manager by external ID, creates primary mailbox on new user.
+- **`identity_source_scim_apply()`** ([reducer](reducers/identity_source_scim_apply.sql)) applies a person under the enabled source, expected generation, request ID and external subject. A guest collision returns a blocked candidate (BZ231) without a link or new mailbox. Direct provisioning still rejects this collision with BZ221. [V006](#v006-identity-entry-points) removes the unscoped predecessor.
 - **`scim_upsert_group()`** (`reducers/scim_upsert_group.sql`) — idempotent distribution group upsert: creates a `personal`-type mailbox plus a `distribution_groups` row (the satellite row is the sole group signal; the `type` column carries no role information).
 - **`scim_apply_group_members()`** (`reducers/scim_apply_group_members.sql`) — set-replace SCIM-sourced memberships (delete removed + insert new) in a single transaction.
 - **`scim_disable_user()`** (`reducers/scim_disable_user.sql`) — soft-disable a user by external id (`enabled=FALSE`). Session revocation is the **Go gateway's** job (`revokeSessions` → authserver `POST /auth/scim/disable`), not an in-DB notify — fired by both the DELETE-soft and the SCIM PATCH `active=false` paths (the shared `disableUserByID` seam).
@@ -1447,6 +1447,24 @@ Focused authority tests:
 `mail_comments.pg`, `mail_work_notifications.pg`, `mail_work_business_time.pg`,
 `mail_work_digest_delivery.pg`, `mail_work_internal_actions.pg`, `mail_drafts.pg`, and
 `identity_source_rebind.pg`.
+
+### V006 identity entry points
+
+[V006](dbschema/V006__retire_legacy_identity_entries.sql) retires the eleven-argument
+`scim_upsert_user` and the one-time V249 `identity_address_overlap_backfill()`
+report. Move external writers to [source-bound provisioning](#scim-provisioning).
+Finish any outstanding historical reconciliation first. Inspect external and
+dynamic callers separately. Neither old entry point is available after upgrade.
+
+An installed V005 requires the current SCIM writer, `provision_account` and
+`resolve_identity`, even when a predecessor is already absent. A fresh V001
+supplies the report before reducer replay. V006 removes it without running it.
+Claims, admission triggers, forced RLS, existing quarantine facts and explicit
+operator release remain in force. An ambiguous or quarantined address still
+resolves to nobody. Reconcile unexpected signatures, grants, bodies, default
+expressions or dependencies before retrying. Stored references include comments.
+Only the two historical comments in the verified provisioning body are expected.
+See the [rollback tests](../server/bins/mailctl/DOX.md#direct-database-commands-354).
 
 ### V005 retired entry points
 
