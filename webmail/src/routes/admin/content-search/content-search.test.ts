@@ -1,3 +1,5 @@
+import { get } from 'svelte/store';
+import { authenticated, authGeneration, impersonating, user } from '$lib/stores/auth';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
@@ -344,5 +346,233 @@ describe('admin content search', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(screen.queryByText(/Deleted 1 message/)).toBeNull();
 		expect(screen.queryByText('Phishing notice')).toBeNull();
+	});
+
+	it.each([
+		['search', 'aba'],
+		['search', 'generation'],
+		['search', 'impersonating'],
+		['search', 'unmount'],
+		['purge', 'aba'],
+		['purge', 'generation'],
+		['purge', 'impersonating'],
+		['purge', 'unmount'],
+		['search', 'logout'],
+		['purge', 'logout'],
+	] as const)('ignores stale %s completion across the %s lifecycle', async (kind, lifecycle) => {
+		const snapshotUser = get(user);
+		const snapshotGeneration = get(authGeneration);
+		const snapshotImpersonating = get(impersonating);
+		let view: Awaited<ReturnType<typeof renderAsUser>> | undefined;
+		try {
+			const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+			view = rendered;
+			grant();
+			const container = rendered.container;
+			let resolveOperation!: (value: Response) => void;
+			const pendingOperation = new Promise<Response>((resolve) => { resolveOperation = resolve; });
+			if (kind === 'search') {
+				api.fetch.mockReturnValueOnce(pendingOperation);
+				await runSearch('race-scope');
+				expect(await screen.findByText('Searching…')).toBeInTheDocument();
+			} else {
+				api.fetch.mockResolvedValueOnce(res(searchBody(results))).mockReturnValueOnce(pendingOperation);
+				await runSearch('race-scope');
+				await screen.findByText('Phishing notice');
+				await fireEvent.click(rowCheckbox('Phishing notice', 'alice@test'));
+				await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+				const dialog = screen.getByRole('dialog');
+				await fireEvent.input(within(dialog).getByLabelText(reasonLabel), { target: { value: 'race cleanup reason' } });
+				await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm delete' }));
+				await waitFor(() => expect(deleteCalls()).toHaveLength(1));
+			}
+			if (lifecycle === 'unmount') {
+				view.unmount();
+				view = undefined;
+			} else {
+				if (lifecycle === 'aba') {
+					const currentUser = get(user);
+					if (!currentUser) throw new Error('Expected authenticated user');
+					user.set({ ...currentUser, email: 'replacement@test', userId: (currentUser.userId ?? 0) + 1 });
+					user.set(currentUser);
+				} else if (lifecycle === 'logout') {
+					authenticated.set(false);
+					authenticated.set(true);
+				} else if (lifecycle === 'generation') {
+					authGeneration.set(get(authGeneration) + 1);
+				} else {
+					impersonating.set(!get(impersonating));
+				}
+				await waitFor(() => expect(screen.getByLabelText(/keywords/i)).toHaveValue(''));
+				await waitFor(() => expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled());
+			}
+			expect(screen.queryByText('Phishing notice')).toBeNull();
+			expect(screen.queryByRole('dialog')).toBeNull();
+			resolveOperation(kind === 'search' ? res(searchBody(results)) : res({ deleted: 1, held: 0, notFound: 0 }));
+			await pendingOperation;
+			await Promise.resolve();
+			expect(api.fetch).toHaveBeenCalledTimes(kind === 'search' ? 1 : 2);
+			expect(screen.queryByText('Phishing notice')).toBeNull();
+			expect(screen.queryByText(/Applied filters/i)).toBeNull();
+			expect(screen.queryByText('Searching…')).toBeNull();
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(screen.queryByRole('alert')).toBeNull();
+			expect(screen.queryByText(/Deleted 1 message/)).toBeNull();
+			expect(container.textContent ?? '').not.toContain('Phishing notice');
+			expect(container.textContent ?? '').not.toContain('Permanently delete');
+			expect(container.textContent ?? '').not.toContain('Searching…');
+			expect(container.textContent ?? '').not.toContain('Deleted 1 message');
+		} finally {
+			user.set(snapshotUser);
+			authGeneration.set(snapshotGeneration);
+			impersonating.set(snapshotImpersonating);
+			view?.unmount();
+			authenticated.set(false);
+		}
+	});
+
+	it('rejects an inverted date range visibly without issuing a search', async () => {
+		await renderSearch();
+		await fireEvent.input(screen.getByLabelText('Start date'), { target: { value: '2026-02-01' } });
+		await fireEvent.input(screen.getByLabelText('End date'), { target: { value: '2026-01-01' } });
+		await fireEvent.input(screen.getByLabelText(/keywords/i), { target: { value: 'mail' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		expect(screen.getByRole('alert')).toHaveTextContent('The start date must not be after the end date.');
+		expect(api.fetch).not.toHaveBeenCalled();
+		expect(screen.queryByText('Phishing notice')).toBeNull();
+	});
+
+	it('enforces the 64KiB purge body byte cap for multi-byte reasons on both sides of the boundary', async () => {
+		const encoder = new TextEncoder();
+		const overhead = encoder.encode(JSON.stringify({ ids: [results[0].id], reason: '' })).byteLength;
+		const available = 64 * 1024 - overhead;
+		const exactReason = 'é'.repeat(Math.floor(available / 2)) + 'x'.repeat(available % 2);
+		const overReason = `${exactReason}b`;
+		expect(encoder.encode(JSON.stringify({ ids: [results[0].id], reason: overReason })).byteLength).toBe(64 * 1024 + 1);
+		api.fetch
+			.mockResolvedValueOnce(res(searchBody([results[0]])))
+			.mockResolvedValueOnce(res({ deleted: 1, held: 0, notFound: 0 }))
+			.mockResolvedValueOnce(res(searchBody([])));
+		await renderSearch();
+		await runSearch('limit');
+		await screen.findByText('Phishing notice');
+		await fireEvent.click(rowCheckbox('Phishing notice', 'alice@test'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+		const dialog = screen.getByRole('dialog');
+		const reason = within(dialog).getByLabelText(reasonLabel);
+		const confirm = within(dialog).getByRole('button', { name: 'Confirm delete' });
+		await fireEvent.input(reason, { target: { value: overReason } });
+		await waitFor(() => expect(within(dialog).getByRole('alert')).toHaveTextContent('Shorten the reason to fit the request limit.'));
+		expect(confirm).toBeDisabled();
+		expect(deleteCalls()).toHaveLength(0);
+		await fireEvent.input(reason, { target: { value: exactReason } });
+		await waitFor(() => expect(confirm).toBeEnabled());
+		expect(within(dialog).queryByText('Shorten the reason to fit the request limit.')).toBeNull();
+		await fireEvent.click(confirm);
+		expect(await within(dialog).findByText('Deleted 1 message.')).toBeInTheDocument();
+		await waitFor(() => expect(api.fetch).toHaveBeenCalledTimes(3));
+		expect(deleteCalls()).toHaveLength(1);
+		const body = jsonBody(deleteCalls()[0]);
+		expect(body.ids).toEqual([results[0].id]);
+		expect(body.reason).toBe(exactReason);
+		expect(encoder.encode(JSON.stringify(body)).byteLength).toBe(64 * 1024);
+	});
+
+	it.each([
+		['429', transportError(429), 'Deletion request rejected. Check the current results before trying again.'],
+		['AbortError', new DOMException('Aborted', 'AbortError'), 'Deletion outcome unverified. Check the current results before taking another action.'],
+	] as const)('shows the recovery notice for a %s purge failure without allowing resubmission', async (_label, failure, notice) => {
+		api.fetch.mockResolvedValueOnce(res(searchBody(results))).mockRejectedValueOnce(failure);
+		await renderSearch();
+		await runSearch('purge-failure');
+		await screen.findByText('Phishing notice');
+		await fireEvent.click(rowCheckbox('Phishing notice', 'alice@test'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+		const dialog = screen.getByRole('dialog');
+		const reason = within(dialog).getByLabelText(reasonLabel);
+		const confirm = within(dialog).getByRole('button', { name: 'Confirm delete' });
+		await fireEvent.input(reason, { target: { value: 'operator cleanup reason' } });
+		await fireEvent.click(confirm);
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert.textContent).toBe(notice);
+		expect(within(dialog).getByRole('button', { name: 'Confirm delete' })).toBeDisabled();
+		expect(within(dialog).getByRole('button', { name: 'Check current status' })).toBeEnabled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm delete' }));
+		expect(deleteCalls()).toHaveLength(1);
+		expect(api.fetch).toHaveBeenCalledTimes(2);
+		expect(reason).toHaveValue('operator cleanup reason');
+		expect(within(dialog).queryByText('Deleted 1 message.')).toBeNull();
+	});
+
+	it.each(['', '   '])('shows the same untitled fallback in the list and confirmation for %j', async (subject) => {
+		const untitledRow: Row = { id: 41, subject, from: 'untitled@test', mailbox: 'untitled@test', receivedAt: '2026-01-04T00:00:00Z' };
+		api.fetch.mockResolvedValueOnce(res(searchBody([untitledRow])));
+		await renderSearch();
+		await runSearch('untitled');
+		expect(await screen.findByText('(no subject)')).toBeVisible();
+		expect(screen.getByRole('checkbox', { name: /\(no subject\).*untitled@test/ })).toBeInTheDocument();
+		const selectAll = await screen.findByRole('checkbox', { name: /select all/i });
+		await fireEvent.click(selectAll);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+		const dialog = screen.getByRole('dialog');
+		expect(within(dialog).getByText('(no subject)')).toBeInTheDocument();
+		expect(dialog).toHaveTextContent('untitled@test');
+	});
+
+	it('clears stale results with an unverified notice when cancelling after an interrupted purge', async () => {
+		const interruptedRow: Row = { id: 51, subject: 'Interrupted notice', from: 'interrupt@test', mailbox: 'interrupt@test', receivedAt: '2026-01-05T00:00:00Z' };
+		const recoveredRow: Row = { id: 52, subject: 'Recovered notice', from: 'recovered@test', mailbox: 'recovered@test', receivedAt: '2026-01-06T00:00:00Z' };
+		api.fetch
+			.mockResolvedValueOnce(res(searchBody([interruptedRow])))
+			.mockRejectedValueOnce(transportError(503))
+			.mockResolvedValueOnce(res(searchBody([recoveredRow])));
+		await renderSearch();
+		await runSearch('interrupted');
+		await screen.findByText('Interrupted notice');
+		await fireEvent.click(rowCheckbox('Interrupted notice', 'interrupt@test'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.input(within(dialog).getByLabelText(reasonLabel), { target: { value: 'interrupted cleanup review' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm delete' }));
+		await waitFor(() => expect(dialog).toHaveTextContent(/outcome unverified/i));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(await screen.findByText('Previous results could not be verified. Search again to review the current messages.')).toBeInTheDocument();
+		expect(screen.queryByText('Interrupted notice')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Adjust search' })).toBeNull();
+		expect(api.fetch).toHaveBeenCalledTimes(2);
+		await runSearch('recovered');
+		expect(await screen.findByText('Recovered notice')).toBeInTheDocument();
+		expect(jsonBody(api.fetch.mock.calls[2])).toEqual({ keywords: 'recovered' });
+	});
+
+	it('clears stale results with an unverified notice when done follows a confirmed purge and failed refresh', async () => {
+		const committedRow: Row = { id: 61, subject: 'Committed notice', from: 'committed@test', mailbox: 'committed@test', receivedAt: '2026-01-07T00:00:00Z' };
+		const freshRow: Row = { id: 62, subject: 'Fresh notice', from: 'fresh@test', mailbox: 'fresh@test', receivedAt: '2026-01-08T00:00:00Z' };
+		api.fetch
+			.mockResolvedValueOnce(res(searchBody([committedRow])))
+			.mockResolvedValueOnce(res({ deleted: 1, held: 0, notFound: 0 }))
+			.mockRejectedValueOnce(transportError(503))
+			.mockResolvedValueOnce(res(searchBody([freshRow])));
+		await renderSearch();
+		await runSearch('committed');
+		await screen.findByText('Committed notice');
+		await fireEvent.click(rowCheckbox('Committed notice', 'committed@test'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete selected (1)' }));
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.input(within(dialog).getByLabelText(reasonLabel), { target: { value: 'confirmed cleanup review' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm delete' }));
+		expect(await within(dialog).findByText(/Deleted 1 message\./)).toBeInTheDocument();
+		await waitFor(() => expect(api.fetch).toHaveBeenCalledTimes(3));
+		expect(within(dialog).getByText(/current results could not be refreshed/i)).toBeInTheDocument();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(await screen.findByText('Previous results could not be verified. Search again to review the current messages.')).toBeInTheDocument();
+		expect(screen.queryByText('Committed notice')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Adjust search' })).toBeNull();
+		expect(api.fetch).toHaveBeenCalledTimes(3);
+		await runSearch('fresh');
+		expect(await screen.findByText('Fresh notice')).toBeInTheDocument();
+		expect(jsonBody(api.fetch.mock.calls[3])).toEqual({ keywords: 'fresh' });
 	});
 });

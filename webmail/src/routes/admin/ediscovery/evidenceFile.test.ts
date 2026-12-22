@@ -216,4 +216,72 @@ describe('deliverEvidenceFile', () => {
 		await expect(deliverEvidenceFile(response, CASE_ID, SELECTION, new AbortController().signal, () => true)).rejects.toThrow();
 		await expectNoDownload();
 	});
+
+	it('rejects an undeclared-length stream whose late chunks exceed 64 MiB', async () => {
+		const chunk = new Uint8Array(1024 * 1024);
+		chunk.fill(0x41);
+		const header = encoder.encode(custodyHeader());
+		let cancelled = false;
+		let pulls = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (pulls === 0) controller.enqueue(header);
+				else if (pulls <= 65) controller.enqueue(chunk);
+				else controller.close();
+				pulls += 1;
+			},
+			cancel() { cancelled = true; },
+		}, { highWaterMark: 0 });
+		const response = new Response(body, { status: 200, headers: headers() });
+		await expect(
+			deliverEvidenceFile(response, CASE_ID, SELECTION, new AbortController().signal, () => true),
+		).rejects.toThrow();
+		expect(cancelled).toBe(true);
+		expect(pulls).toBe(65);
+		expect(response.body?.locked).toBe(false);
+		await expectNoDownload();
+	});
+
+	it('cancels an in-flight stream and cleans up when aborted after the first bytes', async () => {
+		const controller = new AbortController();
+		const firstChunk = fixtureBytes.slice(0, headerLength + 10);
+		let pulls = 0;
+		let cancelCalls = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull(streamController) {
+				pulls += 1;
+				if (pulls === 1) streamController.enqueue(firstChunk);
+				else controller.abort();
+			},
+			cancel() {
+				cancelCalls += 1;
+			},
+		}, { highWaterMark: 0 });
+		const response = new Response(body, { status: 200, headers: headers() });
+		await expect(
+			deliverEvidenceFile(response, CASE_ID, SELECTION, controller.signal, () => true),
+		).rejects.toThrow();
+		expect(pulls).toBeGreaterThanOrEqual(2);
+		expect(cancelCalls).toBe(1);
+		expect(response.body?.locked).toBe(false);
+		await expectNoDownload();
+	});
+
+	it.each([
+		['a custody manifest with no message bytes', () => ok(fixtureBytes.subarray(0, headerLength))],
+		['an empty response body', () => ok(new Uint8Array())],
+		['a body truncated below its declared length', () => {
+			const partial = fixtureBytes.subarray(0, headerLength + 8);
+			return ok(partial, { 'content-length': String(partial.length + 16) });
+		}],
+		['an absent Content-Disposition', () => new Response(fixtureBytes, { status: 200, headers: { 'content-type': 'application/mbox' } })],
+		['a malformed Content-Disposition', () => ok(fixtureBytes, { 'content-disposition': 'attachment; filename' })],
+		['a non-accepted filename', () => ok(fixtureBytes, { 'content-disposition': 'attachment; filename=evidence-20260102-000000.mbox' })],
+	] as const)('rejects %s before handoff', async (_name, makeResponse) => {
+		const response = makeResponse();
+		await expect(
+			deliverEvidenceFile(response, CASE_ID, SELECTION, new AbortController().signal, () => true)
+		).rejects.toThrow();
+		await expectNoDownload();
+	});
 });
