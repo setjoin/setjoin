@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
@@ -147,6 +148,34 @@ describe('Exchange replacement unified admin page', () => {
     await fireEvent.click(screen.getByRole('button', { name: '设置' }));
     expect(screen.getByText('未选择项目')).toBeInTheDocument();
     rendered.unmount(); resetStores();
+  });
+
+  it('keeps the current project runs when an earlier lookup resolves last', async () => {
+    const secondProject = { ...project, id: project.id + 1, name: '华南迁移' };
+    api.projects.mockResolvedValue([project, secondProject]);
+    const currentRun = { ...run, id: 18, state: 'complete' };
+    const staleRun = { ...run, id: 31, projectId: secondProject.id, state: 'failed' };
+    const { promise: pendingRuns, resolve } = Promise.withResolvers<Array<typeof run>>();
+    api.runs.mockResolvedValueOnce([run]).mockReturnValueOnce(pendingRuns).mockResolvedValueOnce([currentRun]);
+
+    const rendered = await renderAsUser(Page, {}, { isAdmin: true }); grant();
+    await waitFor(() => expect(screen.getByText('#17 · partial')).toBeInTheDocument());
+
+    const projectSelect = screen.getByRole('combobox', { name: '项目' });
+    await fireEvent.change(projectSelect, { target: { value: String(secondProject.id) } });
+    await fireEvent.change(projectSelect, { target: { value: String(project.id) } });
+    await waitFor(() => expect(screen.getByText('#18 · complete')).toBeInTheDocument());
+
+    try {
+      resolve([staleRun]);
+      await pendingRuns;
+      await tick();
+      expect(screen.getByText('#18 · complete')).toBeInTheDocument();
+      expect(screen.queryByText('#31 · failed')).not.toBeInTheDocument();
+    } finally {
+      rendered.unmount();
+      resetStores();
+    }
   });
 
   it('clears the old current run immediately while the next project runs are loading', async () => {
