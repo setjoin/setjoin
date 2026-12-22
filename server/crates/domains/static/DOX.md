@@ -19,6 +19,10 @@ and HTTP headers through [surface](../../http-adapters/src/surface.rs),
   examples and parameters. Name each format selector in its operation.
   Keyboard users can close mobile navigation with Escape and retain focus
   in the same selector when Redoc replaces it during a format change.
+  Search uses rendered menu names, descriptions and endpoint paths.
+  It reuses public operation anchors without a worker or a second fetch.
+  Keep the existing gateway policy. Check local resources, keyboard
+  navigation, clearing and focus in the [browser tests](../../../../webmail/e2e/csp.spec.ts).
 - Update both formats and both audiences when retiring paths and schemas.
   [Asset tests](tests/units.rs) check the embedded documents. Run the
   `suite_static_misc` OpenAPI cases against the mounted listener as well.

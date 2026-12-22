@@ -46,6 +46,46 @@
         box-shadow: 0 0 0 2px white;
       }
       #docs-navigation { display: none; }
+      #docs-search {
+        flex: none;
+        padding: 0 16px;
+        color: #242839;
+        font: 400 1rem/1.5 'IBM Plex Sans', system-ui, sans-serif;
+      }
+      #docs-search > div { display: flex; align-items: center; border-bottom: 1px solid #777e8c; }
+      #docs-search input, #docs-search button {
+        font: inherit;
+        color: inherit;
+        background: transparent;
+        border: 0;
+        min-height: 44px;
+        padding: 0 8px;
+      }
+      #docs-search input { flex: 1; min-width: 0; }
+      #docs-search input::placeholder { color: #505666; opacity: 1; }
+      #docs-search button { color: #393ead; cursor: pointer; }
+      #docs-search p { margin: 0; font-size: 0.875rem; }
+      #docs-search p:not(:empty) { padding: 8px 4px; }
+      #docs-results {
+        margin: 0;
+        padding: 0;
+        max-height: min(38vh, 24rem);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        list-style: none;
+      }
+      #docs-results a {
+        display: block;
+        box-sizing: border-box;
+        min-height: 44px;
+        padding: 10px 8px;
+        color: #393ead;
+        overflow-wrap: anywhere;
+        text-underline-offset: 0.2em;
+      }
+      #docs-results small { display: block; color: #505666; font-size: 0.875rem; }
+      #docs-results a:hover, #docs-search button:hover { background: #eef0fe; }
+      #docs-search :focus-visible { outline-offset: -3px; }
       @media screen and (max-width: 50rem) {
         html { --navigation-height: 3rem; scroll-padding-top: var(--navigation-height); }
         #docs-navigation:not([hidden]) {
@@ -80,6 +120,20 @@
     </style>
   </head>
   <body>
+    <template id="docs-search-template">
+      <div id="docs-search" role="search">
+        <div>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="8" cy="8" r="6"/>
+            <path d="m13 13 5 5"/>
+          </svg>
+          <input type="text" aria-label="Search" placeholder="Search..." autocomplete="off" aria-controls="docs-results"/>
+          <button type="button" aria-label="Clear search" hidden>Clear</button>
+        </div>
+        <p role="status"></p>
+        <ul id="docs-results" aria-label="Search results" hidden></ul>
+      </div>
+    </template>
     <main>
       <button type="button" id="docs-navigation" aria-expanded="false" hidden>
         Navigation
@@ -87,7 +141,7 @@
           <path d="m6 9 6 6 6-6"/>
         </svg>
       </button>
-      <redoc spec-url="/api/openapi.yaml" hide-fab="true"
+      <redoc spec-url="/api/openapi.yaml" hide-fab="true" disable-search="true"
              theme='{
                "colors": {
                  "primary": {"main":"#4A50D0","light":"#454abf"},
@@ -116,9 +170,9 @@
           toggle.setAttribute('aria-expanded', String(open));
           reader.querySelector('.api-content').inert = open;
           if (open) {
-            reader.querySelector('#docs-menu input, #docs-menu [role="menuitem"]')?.focus();
+            reader.querySelector('#docs-menu input, #docs-menu [role="menuitem"]')?.focus({ preventScroll: true });
           } else {
-            toggle.focus();
+            toggle.focus({ preventScroll: true });
           }
         }
         toggle.addEventListener('click', () => setOpen(toggle.getAttribute('aria-expanded') !== 'true'));
@@ -131,18 +185,25 @@
         compact.addEventListener('change', () => {
           if (toggle.getAttribute('aria-expanded') === 'true') setOpen(false);
         });
+        function focusHeading(heading) {
+          heading.tabIndex = -1;
+          heading.focus({ preventScroll: true });
+        }
         function followSelection(event) {
           if (toggle.getAttribute('aria-expanded') !== 'true') return;
           const item = event.target.closest('[data-item-id]');
           if (!item || item.querySelector('ul')) return;
           const destination = document.getElementById(item.dataset.itemId);
           if (!destination) return;
+          // Redoc activates its menu items on keydown. Suppress only the extra
+          // page scroll, leaving native links, buttons and text editing alone.
+          if (event.key === ' ') {
+            if (event.target.closest('a[href], button, input, select, textarea, [contenteditable]')) return;
+            event.preventDefault();
+          }
           setOpen(false);
           const heading = destination.querySelector('h2');
-          if (heading) {
-            heading.tabIndex = -1;
-            heading.focus({ preventScroll: true });
-          }
+          if (heading) focusHeading(heading);
         }
         reader.addEventListener('click', followSelection, true);
         reader.addEventListener('keydown', event => {
@@ -172,9 +233,109 @@
           });
         }, true);
 
+        // Redoc 2.5.3's built-in search starts a blob worker, which the gateway
+        // disallows. Index the same public menu entries in this document instead.
+        function searchEntries(menu) {
+          const entries = [];
+          for (const item of menu.querySelectorAll('[data-item-id]')) {
+            const section = document.getElementById(item.dataset.itemId);
+            const heading = section?.querySelector('h2');
+            const anchor = heading?.querySelector('a[href^="#"]');
+            if (!anchor) continue;
+            const title = item.getAttribute('aria-label') || heading.textContent.trim();
+            // An operationId can replace the path in a fragment. Use the actual
+            // endpoint button and the operation's own description, not its examples.
+            const path = Array.from(section.querySelectorAll('button > span'))
+              .find(node => node.textContent.startsWith('/'))?.textContent || '';
+            const description = path
+              ? heading.nextElementSibling?.querySelector(':scope > .redoc-markdown')
+              : section.querySelector('.redoc-markdown');
+            const text = [title, description?.textContent, path].join(' ').toLowerCase();
+            entries.push({ title, path, text, heading, anchor });
+          }
+          return entries;
+        }
+
+        function addSearch(menu) {
+          if (menu.querySelector('#docs-search')) return;
+          const panel = document.getElementById('docs-search-template').content.firstElementChild.cloneNode(true);
+          const field = panel.querySelector('input');
+          const clear = panel.querySelector('button');
+          const status = panel.querySelector('[role="status"]');
+          const results = panel.querySelector('ul');
+          let entries;
+
+          function renderResults() {
+            const query = field.value.trim().toLowerCase();
+            clear.hidden = !field.value;
+            results.replaceChildren();
+            results.hidden = true;
+            status.textContent = '';
+            if (query.length < 3) return;
+            entries ??= searchEntries(menu);
+            const terms = query.split(/\s+/);
+            const matches = entries.filter(entry => terms.every(term => entry.text.includes(term)));
+            const exact = entry => entry.path.toLowerCase() === query || entry.title.toLowerCase() === query;
+            matches.sort((a, b) => Number(exact(b)) - Number(exact(a)));
+            status.textContent = matches.length
+              ? matches.length + (matches.length === 1 ? ' result' : ' results') : 'No results found';
+            for (const entry of matches) {
+              const result = document.createElement('li');
+              const link = document.createElement('a');
+              link.href = entry.anchor.getAttribute('href');
+              link.textContent = entry.title;
+              if (entry.path) {
+                const endpoint = document.createElement('small');
+                endpoint.textContent = entry.path;
+                link.append(endpoint);
+              }
+              link.addEventListener('click', event => {
+                if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                event.preventDefault();
+                if (toggle.getAttribute('aria-expanded') === 'true') setOpen(false);
+                entry.anchor.click();
+                focusHeading(entry.heading);
+              });
+              result.append(link);
+              results.append(result);
+            }
+            results.hidden = !matches.length;
+            results.scrollTop = 0;
+          }
+
+          function reset() {
+            field.value = '';
+            renderResults();
+            field.focus({ preventScroll: true });
+          }
+          field.addEventListener('input', renderResults);
+          clear.addEventListener('click', reset);
+          panel.addEventListener('keydown', event => {
+            if (event.isComposing) return;
+            if (event.key === 'Escape') {
+              reset();
+              return;
+            }
+            if (event.target === field && event.key === 'Enter') {
+              results.querySelector('a')?.click();
+              return;
+            }
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            const links = Array.from(results.querySelectorAll('a'));
+            const index = links.indexOf(event.target);
+            if (!links.length || (index < 0 && event.target !== field)) return;
+            event.preventDefault();
+            const next = index + (event.key === 'ArrowDown' ? 1 : -1);
+            if (next < 0) field.focus({ preventScroll: true });
+            else links[next]?.focus();
+          });
+          menu.insertBefore(panel, menu.lastElementChild);
+        }
+
         function enhance(element) {
           if (element.matches('.menu-content')) {
             element.id = 'docs-menu';
+            addSearch(element);
             toggle.setAttribute('aria-controls', element.id);
             toggle.hidden = false;
           }
