@@ -1014,9 +1014,11 @@ mod deleted_items {
         .await?;
         let token = seen?;
         assert_eq!(tick?, 1, "tick_once counts claims, not committed deletes");
-        if let Some(tx) = barrier {
+        if let Some(tx) = barrier.take() {
             tx.rollback().await?;
         }
+        // Retire the first transaction's borrow before opening the restart barrier.
+        drop(barrier);
         let failed = owner
             .query_one(
                 "SELECT fencing_token, lease_owner IS NULL, last_outcome, last_error,
