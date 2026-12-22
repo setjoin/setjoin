@@ -1121,6 +1121,7 @@ const en: Record<string, string> = {
   // ── Common ──
   "common.loading": "Loading...",
   "common.error": "An error occurred",
+  "admin.scope_sets.reach_unavailable": "Composition unavailable",
   "common.retry": "Retry",
   "common.dismiss": "Dismiss",
   "toast.action_failed": "Action could not be completed. Please try again.",

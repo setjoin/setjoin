@@ -24,8 +24,13 @@
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
+	type CompositionCounts = { depts: number; groups: number; users: number };
+
 	let sets = $state<ScopeSet[]>([]);
-	let composition = $state<Map<number, { depts: number; groups: number; users: number }>>(new Map());
+	let composition = $state<Map<number, CompositionCounts>>(new Map());
+	let compositionErrors = $state<Set<number>>(new Set());
+	let compositionRetrying = $state<Set<number>>(new Set());
+	let loadGeneration = 0;
 	let loading = $state(true);
 	let error = $state('');
 
@@ -55,34 +60,66 @@
 	});
 
 	async function load() {
+		const generation = ++loadGeneration;
 		loading = true;
 		error = '';
+		composition = new Map();
+		compositionErrors = new Set();
+		compositionRetrying = new Set();
 		try {
-			sets = await adminListScopeSets();
+			const listed = await adminListScopeSets();
+			if (generation !== loadGeneration) return;
+			sets = listed;
 			// The list endpoint carries no member composition; resolve it per set so
 			// the list shows reach at a glance (sets are few — admin surface).
-			const comp = new Map<number, { depts: number; groups: number; users: number }>();
-			await Promise.all(
-				sets.map(async (s) => {
-					try {
-						const full = await adminGetScopeSet(s.id);
-						const m = full.members ?? [];
-						comp.set(s.id, {
-							depts: m.filter((x) => x.memberType === 'ou').length,
-							groups: m.filter((x) => x.memberType === 'group').length,
-							users: m.filter((x) => x.memberType === 'user').length
-						});
-					} catch {
-						/* leave this row without a composition badge */
-					}
-				})
-			);
-			composition = comp;
+			await Promise.all(sets.map((s) => readComposition(s.id, generation, false)));
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === loadGeneration) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (generation === loadGeneration) loading = false;
 		}
+	}
+
+	async function readComposition(id: number, generation: number, retrying: boolean) {
+		if (retrying) {
+			const next = new Set(compositionRetrying);
+			next.add(id);
+			compositionRetrying = next;
+		}
+		try {
+			const full = await adminGetScopeSet(id);
+			if (generation !== loadGeneration) return;
+			const m = full.members ?? [];
+			const nextComp = new Map(composition);
+			nextComp.set(id, {
+				depts: m.filter((x) => x.memberType === 'ou').length,
+				groups: m.filter((x) => x.memberType === 'group').length,
+				users: m.filter((x) => x.memberType === 'user').length
+			});
+			composition = nextComp;
+			const nextErrors = new Set(compositionErrors);
+			nextErrors.delete(id);
+			compositionErrors = nextErrors;
+		} catch {
+			if (generation !== loadGeneration) return;
+			const nextComp = new Map(composition);
+			nextComp.delete(id);
+			composition = nextComp;
+			const nextErrors = new Set(compositionErrors);
+			nextErrors.add(id);
+			compositionErrors = nextErrors;
+		} finally {
+			if (retrying && generation === loadGeneration) {
+				const next = new Set(compositionRetrying);
+				next.delete(id);
+				compositionRetrying = next;
+			}
+		}
+	}
+
+	async function retryComposition(id: number) {
+		if (!canManage || !compositionErrors.has(id) || compositionRetrying.has(id)) return;
+		await readComposition(id, loadGeneration, true);
 	}
 
 	function openCreate() {
@@ -159,7 +196,26 @@
 						</button>
 						{#if s.description}<div class="sj-sub">{s.description}</div>{/if}
 					{:else if col.key === 'reach'}
-						<span class="sj-reach">{reachText(s.id)}</span>
+						{#if compositionErrors.has(s.id)}
+							<span class="sj-reach">
+								<span role="status">{t('admin.scope_sets.reach_unavailable')}</span>
+								{#if canManage}
+									<Button
+										variant="ghost"
+										size="sm"
+										disabled={compositionRetrying.has(s.id)}
+										onclick={() => void retryComposition(s.id)}
+									>
+										{#if compositionRetrying.has(s.id)}
+											<Spinner size={16} label={t('common.loading')} />
+										{/if}
+										{t('common.retry')}
+									</Button>
+								{/if}
+							</span>
+						{:else}
+							<span class="sj-reach">{reachText(s.id)}</span>
+						{/if}
 					{:else if col.key === 'actions'}
 						{#if canManage}
 							<Button variant="ghost" size="sm" onclick={() => openEdit(s)}>{t('admin.scope_sets.edit')}</Button>

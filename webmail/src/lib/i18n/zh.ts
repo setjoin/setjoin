@@ -1035,6 +1035,7 @@ const zh: Record<string, string> = {
   // ── Common ──
   "common.loading": "加载中...",
   "common.error": "发生错误",
+  "admin.scope_sets.reach_unavailable": "成员组成暂不可用",
   "common.retry": "重试",
   "common.dismiss": "关闭",
   "toast.action_failed": "无法完成该操作，请重试。",
