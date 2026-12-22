@@ -6,6 +6,7 @@ import { problemDetail } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
 import { roleInstant } from "./jitStatus";
+import { decodeMAMPolicyListResponse } from "./mamPolicies";
 import {
   decodeOfficeAdminState,
   decodeOfficeAppsState,
@@ -2801,12 +2802,8 @@ export async function adminMAMUnsetPerDevicePolicy(
 
 export async function adminMAMListPolicies(): Promise<MAMPolicyListResponse> {
   const res = await adminFetch("/admin/mam/policies");
-  // The two SQL aggregates independently return null for an empty layer.
-  const { global, groups } = (await res.json()) as {
-    global: MAMPolicyItem[] | null;
-    groups: MAMGroupPolicyItem[] | null;
-  };
-  return { global: global ?? [], groups: groups ?? [] };
+  const body: unknown = await res.json();
+  return decodeMAMPolicyListResponse(body);
 }
 
 export async function adminMAMSetGlobalPolicy(

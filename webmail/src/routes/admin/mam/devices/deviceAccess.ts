@@ -1,20 +1,31 @@
 import { derived, get } from 'svelte/store';
 import {
-	adminConsoles, adminPermissions, authenticated, authGeneration, impersonating, user
+	adminConsoles, adminPermissions, authenticated, authGeneration, authInitializing,
+	impersonating, user
 } from '$lib/stores/auth';
+import { isGuestSession, sessionResolved } from '$lib/stores/session';
 import {
 	adminMAMLockDevice, adminMAMSetPerDevicePolicy, adminMAMUnlockDevice
 } from '$lib/admin/client';
+import { policyProblem } from '../policyFields';
 import { acknowledged, commandFailure } from './deviceReview';
 
 export const deviceAccess = derived(
-	[authenticated, user, impersonating, authGeneration, adminConsoles, adminPermissions],
-	([signedIn, actor, delegated, generation, consoles, permissions]) => {
-		const read = signedIn && !!actor && actor.accountType !== 'guest' &&
-			consoles.includes('mail') && permissions.includes('mam.read');
+	[
+		authInitializing, sessionResolved, authenticated, user, isGuestSession,
+		impersonating, authGeneration, adminConsoles, adminPermissions
+	],
+	([initializing, resolved, signedIn, actor, guestSession, delegated, generation, consoles, permissions]) => {
+		const member = signedIn && actor !== null && actor.accountType !== 'guest' && !guestSession;
+		const loading = initializing || (member && !resolved);
+		const read = !loading && member && consoles.includes('mail') && permissions.includes('mam.read');
 		const write = read && permissions.includes('mam.write');
-		const key = JSON.stringify([generation, actor?.userId, actor?.email, delegated, read, write]);
-		return { key, read, write };
+		const state = [
+			initializing, resolved, signedIn,
+			actor ? [actor.userId, actor.email, actor.accountType] : null,
+			guestSession, delegated, generation, consoles, permissions, read, write
+		];
+		return { key: JSON.stringify(state), loading, read, write };
 	}
 );
 
@@ -33,7 +44,7 @@ export async function requestDeviceAction(
 	try {
 		let reply: unknown;
 		if (action === 'policy') {
-			if (!override?.key.trim()) return 'rejected';
+			if (!override || policyProblem(override.key, override.value) !== null) return 'rejected';
 			reply = await adminMAMSetPerDevicePolicy(id, { [override.key]: override.value });
 		} else {
 			reply = await (action === 'lock' ? adminMAMLockDevice(id) : adminMAMUnlockDevice(id));

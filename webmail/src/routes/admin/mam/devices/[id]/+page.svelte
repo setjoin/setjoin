@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { SvelteDate } from 'svelte/reactivity';
 	import { derived } from 'svelte/store';
 	import { page } from '$app/stores';
@@ -19,6 +19,7 @@
 	import { deviceAccess, requestDeviceAction } from '../deviceAccess';
 	import { commandFailure, readHistory, readRegistry, registryNumber } from '../deviceReview';
 	import DeviceConfirmation from '../DeviceConfirmation.svelte';
+	import { policyProblem } from '../../policyFields';
 
 	type ActionKind = 'lock' | 'unlock' | 'policy';
 	type NoticeKind = 'unavailable' | 'rejected';
@@ -34,11 +35,12 @@
 		| { kind: 'loading' }
 		| { kind: 'ready'; items: MAMDeviceEvent[]; request: number }
 		| { kind: 'error' };
-	type ScopeState = { routeId: number | null; key: string; read: boolean; write: boolean };
+	type ScopeState = { routeId: number | null; key: string; read: boolean; write: boolean; loading: boolean };
+	type PolicyProblem = ReturnType<typeof policyProblem>;
 
 	let initialized = $state(false);
 	let denied = $state(false);
-	let scope = $state<ScopeState>({ routeId: null, key: '', read: false, write: false });
+	let scope = $state<ScopeState>({ routeId: null, key: '', read: false, write: false, loading: true });
 	let registry = $state<RegistryState>({ kind: 'idle' });
 	let history = $state<HistoryState>({ kind: 'idle' });
 	let confirmation = $state<ActionKind | null>(null);
@@ -50,6 +52,8 @@
 	let policyBlocked = $state(false);
 	let newPolicyKey = $state('');
 	let newPolicyValue = $state('');
+	let keyError = $state<PolicyProblem>(null);
+	let valueError = $state<PolicyProblem>(null);
 	let scopeSeq = 0;
 	let registrySeq = 0;
 	let historySeq = 0;
@@ -59,16 +63,24 @@
 		key: $access.key,
 		read: $access.read,
 		write: $access.write,
+		loading: $access.loading,
 	}));
 	const canWrite = $derived(
-		!denied && scope.read && scope.write && registry.kind === 'ready' && registry.device.id === scope.routeId
+		!scope.loading && !denied && scope.read && scope.write && registry.kind === 'ready' && registry.device.id === scope.routeId
 	);
 	const addDisabled = $derived(
-		!canWrite || busy || confirmation !== null || policyBlocked || !newPolicyKey.trim() || !newPolicyValue.trim()
+		!canWrite || busy || confirmation !== null || policyBlocked
 	);
 	const noticeText = $derived(notice === 'unavailable'
 		? t('admin.device_review.detail_action_unavailable')
 		: t('admin.device_review.detail_action_rejected'));
+	function problemText(problem: Exclude<PolicyProblem, null>): string {
+		if (problem === 'keyEmpty') return t('admin.policy_review.keyEmpty');
+		if (problem === 'keyLength') return t('admin.policy_review.keyLength');
+		if (problem === 'keyFormat') return t('admin.policy_review.keyFormat');
+		if (problem === 'valueEmpty') return t('admin.policy_review.valueEmpty');
+		return t('admin.policy_review.valueLength');
+	}
 
 	function formatDate(value: string): string {
 		const date = new SvelteDate(value);
@@ -88,6 +100,8 @@
 		policyBlocked = false;
 		newPolicyKey = '';
 		newPolicyValue = '';
+		keyError = null;
+		valueError = null;
 	}
 	function revoke() {
 		scopeSeq += 1; registrySeq += 1; historySeq += 1;
@@ -98,8 +112,9 @@
 		scopeSeq += 1; registrySeq += 1; historySeq += 1;
 		scope = { ...next };
 		clearLocal();
-		denied = !next.read;
-		if (denied) return;
+		denied = false;
+		if (next.loading) return;
+		if (!next.read) { denied = true; return; }
 		if (next.routeId === null) { registry = { kind: 'invalid' }; return; }
 		void loadRegistry(next.routeId, scopeSeq);
 		void loadHistory(next.routeId, scopeSeq);
@@ -109,11 +124,11 @@
 		registry = { kind: 'loading' };
 		try {
 			const raw = await adminMAMListDevices();
-			if (token !== scopeSeq || request !== registrySeq || scope.routeId !== id || !scope.read || denied) return;
+			if (token !== scopeSeq || request !== registrySeq || scope.routeId !== id || scope.loading || !scope.read || denied) return;
 			const found = readRegistry(raw).find((item) => item.id === id) ?? null;
 			registry = found ? { kind: 'ready', device: found } : { kind: 'absent' };
 		} catch (error) {
-			if (token !== scopeSeq || request !== registrySeq || scope.routeId !== id) return;
+			if (token !== scopeSeq || request !== registrySeq || scope.routeId !== id || scope.loading) return;
 			if (commandFailure(error) === 'denied') { revoke(); return; }
 			registry = { kind: 'error' };
 		}
@@ -123,25 +138,25 @@
 		history = { kind: 'loading' };
 		try {
 			const raw = await adminMAMGetDeviceEvents(id);
-			if (token !== scopeSeq || request !== historySeq || scope.routeId !== id || !scope.read || denied) return;
+			if (token !== scopeSeq || request !== historySeq || scope.routeId !== id || scope.loading || !scope.read || denied) return;
 			history = { kind: 'ready', items: readHistory(raw), request };
 		} catch (error) {
-			if (token !== scopeSeq || request !== historySeq || scope.routeId !== id) return;
+			if (token !== scopeSeq || request !== historySeq || scope.routeId !== id || scope.loading) return;
 			if (commandFailure(error) === 'denied') { revoke(); return; }
 			history = { kind: 'error' };
 		}
 	}
 	function refreshAll() {
-		if (denied || !scope.read || scope.routeId === null || busy || confirmation !== null) return;
+		if (scope.loading || denied || !scope.read || scope.routeId === null || busy || confirmation !== null) return;
 		notice = null;
 		void loadRegistry(scope.routeId, scopeSeq);
 		void loadHistory(scope.routeId, scopeSeq);
 	}
 	function retryRegistry() {
-		if (!denied && scope.read && scope.routeId !== null) void loadRegistry(scope.routeId, scopeSeq);
+		if (!scope.loading && !denied && scope.read && scope.routeId !== null) void loadRegistry(scope.routeId, scopeSeq);
 	}
 	function retryHistory() {
-		if (!denied && scope.read && scope.routeId !== null) void loadHistory(scope.routeId, scopeSeq);
+		if (!scope.loading && !denied && scope.read && scope.routeId !== null) void loadHistory(scope.routeId, scopeSeq);
 	}
 	function ask(action: 'lock' | 'unlock') {
 		if (!canWrite || busy || uncertainDirection || confirmation !== null) return;
@@ -149,9 +164,19 @@
 		notice = null;
 		confirmation = action;
 	}
-	function askPolicy() {
+	async function askPolicy() {
 		if (addDisabled) return;
-		pendingOverride = { key: newPolicyKey.trim(), value: newPolicyValue.trim() };
+		const nextKeyError = policyProblem(newPolicyKey, 'valid');
+		const nextValueError = policyProblem('valid', newPolicyValue);
+		keyError = nextKeyError;
+		valueError = nextValueError;
+		if (nextKeyError || nextValueError) {
+			await tick();
+			const input = document.getElementById(nextKeyError ? 'device-policy-key' : 'device-policy-value');
+			if (input instanceof HTMLInputElement) input.focus();
+			return;
+		}
+		pendingOverride = { key: newPolicyKey, value: newPolicyValue };
 		accepted = null;
 		notice = null;
 		confirmation = 'policy';
@@ -159,8 +184,8 @@
 	function cancelConfirmation() {
 		if (!busy) { confirmation = null; pendingOverride = null; }
 	}
-	function onPolicyKey(e: Event & { currentTarget: EventTarget & HTMLInputElement }) { newPolicyKey = e.currentTarget.value; }
-	function onPolicyValue(e: Event & { currentTarget: EventTarget & HTMLInputElement }) { newPolicyValue = e.currentTarget.value; }
+	function onPolicyKey(e: Event & { currentTarget: EventTarget & HTMLInputElement }) { newPolicyKey = e.currentTarget.value; keyError = null; }
+	function onPolicyValue(e: Event & { currentTarget: EventTarget & HTMLInputElement }) { newPolicyValue = e.currentTarget.value; valueError = null; }
 	async function executeConfirmed() {
 		const action = confirmation;
 		const target = registry.kind === 'ready' ? registry.device : null;
@@ -169,7 +194,8 @@
 		let override: { key: string; value: string } | undefined;
 		if (action === 'policy') {
 			if (policyBlocked || !pendingOverride ||
-				pendingOverride.key !== newPolicyKey.trim() || pendingOverride.value !== newPolicyValue.trim()) {
+				pendingOverride.key !== newPolicyKey || pendingOverride.value !== newPolicyValue ||
+				policyProblem(pendingOverride.key, pendingOverride.value) !== null) {
 				cancelConfirmation();
 				return;
 			}
@@ -184,14 +210,14 @@
 		} catch {
 			outcome = 'unconfirmed';
 		}
-		if (token !== scopeSeq || key !== scope.key || targetId !== scope.routeId) return;
+		if (token !== scopeSeq || key !== scope.key || targetId !== scope.routeId || scope.loading) return;
 		busy = false;
 		confirmation = null;
 		pendingOverride = null;
 		if (outcome === 'accepted') {
 			accepted = action;
 			notice = null;
-			if (action === 'policy') { newPolicyKey = ''; newPolicyValue = ''; policyBlocked = false; }
+			if (action === 'policy') { newPolicyKey = ''; newPolicyValue = ''; policyBlocked = false; keyError = null; valueError = null; }
 			return;
 		}
 		if (outcome === 'denied') { revoke(); return; }
@@ -201,15 +227,14 @@
 		else uncertainDirection = true;
 	}
 	onMount(() => {
-		let previous: { routeId: number | null; key: string } | null = null;
+		let previous: { routeId: number | null; key: string; read: boolean; write: boolean; loading: boolean } | null = null;
 		const stop = scopeStore.subscribe((next) => {
 			initialized = true;
-			if (previous && previous.routeId === next.routeId && previous.key === next.key) {
-				scope = { ...scope, read: next.read, write: next.write };
-				if (!next.read) revoke();
+			if (previous && previous.routeId === next.routeId && previous.key === next.key &&
+				previous.loading === next.loading && previous.read === next.read && previous.write === next.write) {
 				return;
 			}
-			previous = { routeId: next.routeId, key: next.key };
+			previous = { routeId: next.routeId, key: next.key, read: next.read, write: next.write, loading: next.loading };
 			invalidate(next);
 		});
 		return () => { stop(); revoke(); };
@@ -224,11 +249,11 @@
 		</div>
 		<div class="header-actions">
 			<a href="/admin/mam/devices" class="back-link">{t('admin.device_review.detail_back_to_list')}</a>
-			<Button variant="secondary" size="sm" onclick={refreshAll} disabled={!scope.read || denied || busy || confirmation !== null}>{t('admin.device_review.detail_refresh')}</Button>
+			<Button variant="secondary" size="sm" onclick={refreshAll} disabled={scope.loading || !scope.read || denied || busy || confirmation !== null}>{t('admin.device_review.detail_refresh')}</Button>
 		</div>
 	</header>
 
-	{#if !initialized}
+	{#if !initialized || scope.loading}
 		<ListSkeleton rows={3} label={t('admin.device_review.detail_loading_device')} />
 	{:else if denied}
 		<AdminUnavailableState title={t('admin.device_review.detail_denied_title')} description={t('admin.device_review.detail_denied_description')} />
@@ -283,8 +308,8 @@
 				<h2 id="policy-heading" class="panel-title">{t('admin.device_review.detail_policy_title')}</h2>
 				<p class="muted">{t('admin.device_review.detail_policy_description')}</p>
 				<div class="policy-form">
-					<Input id="device-policy-key" label={t('admin.device_review.detail_policy_key')} placeholder={t('admin.device_review.detail_policy_key_placeholder')} value={newPolicyKey} oninput={onPolicyKey} maxlength={128} readonly={policyBlocked} disabled={!canWrite || busy || confirmation !== null} />
-					<Input id="device-policy-value" label={t('admin.device_review.detail_policy_value')} placeholder={t('admin.device_review.detail_policy_value_placeholder')} value={newPolicyValue} oninput={onPolicyValue} maxlength={256} readonly={policyBlocked} disabled={!canWrite || busy || confirmation !== null} />
+					<Input id="device-policy-key" label={t('admin.device_review.detail_policy_key')} placeholder={t('admin.device_review.detail_policy_key_placeholder')} value={newPolicyKey} oninput={onPolicyKey} error={keyError ? problemText(keyError) : undefined} readonly={policyBlocked} disabled={!canWrite || busy || confirmation !== null} />
+					<Input id="device-policy-value" hint={t('admin.policy_review.form_valueHelp')} label={t('admin.device_review.detail_policy_value')} placeholder={t('admin.device_review.detail_policy_value_placeholder')} value={newPolicyValue} oninput={onPolicyValue} error={valueError ? problemText(valueError) : undefined} readonly={policyBlocked} disabled={!canWrite || busy || confirmation !== null} />
 					<Button variant="primary" size="sm" onclick={askPolicy} disabled={addDisabled}>{t('admin.device_review.detail_policy_add')}</Button>
 				</div>
 				{#if policyBlocked}

@@ -15,10 +15,10 @@
 	type Action = 'lock' | 'unlock';
 	type Outcome = 'accepted' | 'rejected' | 'unavailable' | 'unconfirmed';
 	type OutcomeRow = { id: number; label: string; action: Action; status: Outcome };
-	type Access = { key: string; read: boolean; write: boolean };
+	type Access = { key: string; read: boolean; write: boolean; loading: boolean };
 	type ConfirmState = { action: Action; ids: number[] };
 
-	let access = $state<Access>({ key: '', read: false, write: false });
+	let access = $state<Access>({ key: '', read: false, write: false, loading: true });
 	let devices = $state<MAMDevice[]>([]);
 	let total = $state(0);
 	let loading = $state(true);
@@ -225,7 +225,9 @@
 	<Button variant='secondary' size='sm' onclick={reload} disabled={busy || retrying || !access.read || accessDenied || loading || !!confirmation}>{t('admin.device_review.refresh')}</Button>
 </header>
 
-{#if !access.read || accessDenied}
+{#if access.loading}
+	<ListSkeleton rows={5} variant='table' label={t('admin.device_review.loading')} />
+{:else if !access.read || accessDenied}
 	<AdminUnavailableState title={t('admin.device_review.read_denied_title')} description={t('admin.device_review.read_denied_description')} />
 {:else}
 	<div class='filters'>
