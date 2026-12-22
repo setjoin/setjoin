@@ -106,8 +106,8 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 		render(SharingPage);
 		expect(await screen.findByText('bob@test.local')).toBeVisible();
 		expect(screen.getByText('carol@test.local')).toBeVisible();
-		expect(screen.getByRole('button', { name: /revoke.*bob@test[.]local/i })).toBeVisible();
-		expect(screen.getByRole('button', { name: /revoke.*(Work.*carol@test[.]local|carol@test[.]local.*Work)/i })).toBeVisible();
+		expect(screen.getByRole('button', { name: /remove access.*bob@test[.]local/i })).toBeVisible();
+		expect(screen.getByRole('button', { name: /remove access.*(Work.*carol@test[.]local|carol@test[.]local.*Work)/i })).toBeVisible();
 		expect(revokeShare).not.toHaveBeenCalled();
 		expect(revokeDelegate).not.toHaveBeenCalled();
 	});

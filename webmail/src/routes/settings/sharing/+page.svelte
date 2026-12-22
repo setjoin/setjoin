@@ -135,6 +135,7 @@
 									variant="ghost"
 									size="sm"
 									disabled={busy}
+									aria-label={[t('sharing.revoke'), g.userEmail, g.calendarName].join(' — ')}
 									onclick={() => revoked(() => revokeShare(String(g.calendarId), g.userEmail))}
 								>
 									{t('sharing.revoke')}
@@ -157,7 +158,13 @@
 									<span class="sj-sharing-name">{d.email}</span>
 									<span class="sj-sharing-perm">{t(`sharing.perm.${d.permission}`)}</span>
 								</div>
-								<Button variant="ghost" size="sm" disabled={busy} onclick={() => revoked(() => revokeDelegate(d.userId))}>
+								<Button
+									variant="ghost"
+									size="sm"
+									disabled={busy}
+									aria-label={[t('sharing.revoke'), d.email].join(' — ')}
+									onclick={() => revoked(() => revokeDelegate(d.userId))}
+								>
 									{t('sharing.revoke')}
 								</Button>
 							</li>
