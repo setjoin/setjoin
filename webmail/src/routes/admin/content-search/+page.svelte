@@ -19,7 +19,8 @@
   type Snapshot = { rows: MailRow[]; ids: number[]; criteria: Criteria; login: string; generation: number; scopeKey: string };
 
   let keywords = $state(''); let fromAddr = $state(''); let dateFrom = $state(''); let dateTo = $state('');
-  let rows = $state<MailRow[]>([]); let selected = $state<Set<number>>(new SvelteSet<number>());
+  let rows = $state<MailRow[]>([]);
+  const selected = new SvelteSet<number>();
   let applied = $state<Criteria | null>(null); let resultState = $state<ResultState>('idle'); let searching = $state(false);
   let alertMessage = $state(''); let canUse = $state(false); let authorityLost = $state(false);
   let dialogOpen = $state(false); let actionState = $state<ActionState>('confirm'); let snapshot = $state<Snapshot | null>(null);
@@ -50,7 +51,7 @@
     dialogOpen = false; snapshot = null; dialogReason = ''; failureNotice = ''; reconciliationFailed = false; receipt = null; reconcile = null;
     actionState = 'confirm'; actionLock = false; checkLock = false;
   }
-  function clearResults() { rows = []; selected = new SvelteSet<number>(); applied = null; clearDialog(); }
+  function clearResults() { rows = []; selected.clear(); applied = null; clearDialog(); }
   function clearSensitive(clearDraft: boolean) {
     epoch++; activeRequest?.abort(); clearResults(); alertMessage = ''; searching = false; searchLock = false; actionLock = false; checkLock = false; resultState = 'idle';
     if (clearDraft) { keywords = ''; fromAddr = ''; dateFrom = ''; dateTo = ''; }
@@ -82,12 +83,15 @@
   }
   function toggleRow(id: number) {
     if (!canInteract || changed || resultState !== 'ready' || dialogOpen) return;
-    const next = new SvelteSet<number>(selected);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    selected = next;
+    if (!rows.some(row => row.id === id)) return;
+    if (selected.has(id)) selected.delete(id);
+    else selected.add(id);
   }
+
   function selectAll(on: boolean) {
-    if (canInteract && !changed && resultState === 'ready' && !dialogOpen) selected = on ? new SvelteSet<number>(rows.map((r) => r.id)) : new SvelteSet<number>();
+    if (!canInteract || changed || resultState !== 'ready' || dialogOpen) return;
+    selected.clear();
+    if (on) for (const row of rows) selected.add(row.id);
   }
 
   async function search() {
@@ -133,7 +137,7 @@
     actionState = 'confirm'; actionLock = false; checkLock = false; dialogOpen = true;
   }
   async function closeDialogAndFocus(clearSelection: boolean, toTrigger: boolean) {
-    if (clearSelection) selected = new SvelteSet<number>();
+    if (clearSelection) selected.clear();
     clearDialog();
     await tick();
     if (toTrigger) {
@@ -161,7 +165,7 @@
   }
   function publishRefreshFailure(token: number, scope: Scope) {
     if (!isCurrent(token, scope)) return;
-    rows = []; selected = new SvelteSet<number>(); applied = null; resultState = 'unverified';
+    rows = []; selected.clear(); applied = null; resultState = 'unverified';
     if (dialogOpen && receipt) { actionState = 'refresh_failed'; failureNotice = t('admin.content_review.refresh_failed'); }
     else alertMessage = t('admin.content_review.refresh_failed');
   }
@@ -189,7 +193,7 @@
       if (parsed.deleted + parsed.held + parsed.notFound !== snap.ids.length) { publishPurgeFailure(token, scope); return; }
       if (!isCurrent(token, scope)) return;
       receipt = parsed; actionState = 'committed'; actionLock = false;
-      selected = new SvelteSet<number>(); rows = []; applied = null; resultState = 'refreshing';
+      selected.clear(); rows = []; applied = null; resultState = 'refreshing';
       await refreshCommitted(snap, scope, token);
     } catch (err) {
       if (!isCurrent(token, scope)) return;
