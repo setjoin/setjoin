@@ -1,10 +1,11 @@
 -- #764: deployed databases and fresh reducer reloads expose only the live signatures.
 BEGIN;
-SELECT plan(17);
+SELECT plan(19);
 
 SELECT ok(to_regprocedure(signature) IS NULL, signature || ' is retired')
   FROM (VALUES
     ('public.check_app_entitlement(bigint,text)'),
+    ('public.rust_compliance_message_hold(bigint,bigint[],boolean,text)'),
     ('public.guest_active_preview(bigint,text)'),
     ('public.rust_vip_sender_set(bigint,text,boolean)'),
     ('public.rust_vip_senders_list(bigint)'),
@@ -23,6 +24,9 @@ SELECT ok(to_regprocedure(signature) IS NULL, signature || ' is retired')
   ) AS retired(signature);
 
 SELECT ok(to_regprocedure('public.rate_limit_prune()') IS NOT NULL, 'stale rate-limit cleanup remains available');
+SELECT ok(has_function_privilege('setjoin_worker',
+  'public.rust_compliance_message_hold(bigint,bigint[],boolean,text,boolean)', 'EXECUTE'),
+  'the compliance worker can still call the partition-aware hold reducer');
 
 SELECT * FROM finish();
 ROLLBACK;

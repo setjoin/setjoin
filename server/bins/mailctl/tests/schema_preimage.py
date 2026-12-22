@@ -11,6 +11,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+import compliance_hold as hold
 import mailbox_entitlement as mailbox
 from backup_support import (
     clean_dsn,
@@ -137,7 +138,7 @@ def migration_owner(dsn):
                 sql(dsn, "ALTER ROLE setjoin_owner NOLOGIN PASSWORD NULL")
 
 
-def load_owned_catalog(dsn, catalog, *, v002_wrapper=False):
+def load_owned_catalog(dsn, catalog, *, v002_wrapper=False, v003_hold=False):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
     # forward SQL. Cluster-global roles were provisioned by the test loader.
@@ -161,6 +162,8 @@ def load_owned_catalog(dsn, catalog, *, v002_wrapper=False):
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
     if v002_wrapper:
         mailbox.bootstrap(dsn)
+    if v003_hold and catalog[-1][0] == 3:
+        hold.bootstrap(dsn)
     # Reproduce the fresh install grant phase before the full reducer replay.
     load(stdin=local)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
@@ -178,6 +181,8 @@ def load_owned_catalog(dsn, catalog, *, v002_wrapper=False):
     )
     if v002_wrapper:
         load("--single-transaction", "--file", str(mailbox.PREDECESSOR))
+    if v003_hold:
+        load("--single-transaction", "--file", str(hold.PREDECESSOR))
     load(stdin=local)
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
@@ -323,18 +328,45 @@ def owner_refusals(binary, dsn, owner):
             )
 
 
+def installed_probes(dsn, owner, checks, version):
+    checks.installed(dsn, owner)
+    with advisory_lock(dsn, 21840):
+        checks.probe(owner, failure=f"V{version:03d} operator lock")
+    with held_lock(
+        dsn,
+        "BEGIN; LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE; "
+        "SELECT 'locked';",
+    ):
+        # A raised lock timeout would hit statement_timeout (57014) first.
+        checks.probe(
+            owner,
+            "SET LOCAL statement_timeout = '1s'; SET LOCAL lock_timeout = '150ms';",
+            "55P03",
+        )
+        checks.concurrent_read(owner)
+
+
 def exercise_upgrades(binary, dsn, pending, exercise):
-    """Check, cancel and fail on one predecessor. Each successful apply consumes it."""
+    """Keep both retirement predecessors when the latest catalog advances."""
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)
     product = mailbox.product(CATALOG)
+    v004 = product and len(CATALOG) >= 4
+    prefixes = []
     if product:
+        prefixes.append(CATALOG[:2])
         fresh = mailbox.snapshot(dsn)["routines"]
         assert len(fresh) == 5 and all(r[0] != "check_app_entitlement" for r in fresh)
+    if v004:
+        assert CATALOG[3] == (4, hold.V004)
+        prefixes.append(CATALOG[:3])
+        hold.routines(dsn, installed=False)
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
     if len(CATALOG) > 1:
+        if CATALOG[:-1] not in prefixes:
+            prefixes.append(CATALOG[:-1])
         cases = {case["name"]: case for case in behind}
         assert len(cases) == len(behind)
         rollback = cases.pop("schema-rollback")
@@ -343,7 +375,10 @@ def exercise_upgrades(binary, dsn, pending, exercise):
         yes = cases.pop("schema-yes")
         # Pin the failing step to the same predecessor as its successful retry.
         # Each success consumes one preimage, irrespective of inventory order.
-        paths = ((True, [*cases.values(), rollback], apply), (False, [], yes))
+        paths = (
+            (True, [*cases.values(), rollback], apply),
+            (False, [rollback] if v004 else [], yes),
+        )
     else:
         assert not behind
         paths = ()
@@ -358,46 +393,57 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             # real no-op and refusal paths on a fresh, installer-owned database.
             load_owned_catalog(dsn, CATALOG)
             check_catalog(dsn, CATALOG)
-        # The ordinary loader replays today's reducers. Restore the exact V002
-        # wrapper for rollback and first apply, then rebuild without it.
-        if product:
-            load_owned_catalog(dsn, CATALOG[:2], v002_wrapper=True)
-            check_catalog(dsn, CATALOG[:2])
-            mailbox.installed(dsn, owner)
-            with advisory_lock(dsn, 21840):
-                mailbox.probe(owner, failure="V003 operator lock")
-            with held_lock(
-                dsn,
-                "BEGIN; LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE; "
-                "SELECT 'locked';",
-            ):
-                mailbox.probe(owner, "SET LOCAL lock_timeout = '150ms';", "55P03")
-                mailbox.concurrent_read(owner)
-            check_catalog(dsn, CATALOG[:2])
-        product_v003 = product and len(CATALOG) == 3
-        for with_wrapper, checks, success in paths:
-            if not (product_v003 and with_wrapper):
-                load_owned_catalog(dsn, CATALOG[:-1])
-            for case in [*checks, success]:
-                check_catalog(dsn, CATALOG[:-1])
-                if product_v003:
+        for prefix in prefixes:
+            start = prefix[-1][0]
+            versions = [v for v, _ in CATALOG[len(prefix) :]]
+            for historical, checks, success in paths:
+                # V002 varied the mailbox wrapper. The hold still existed on
+                # both V002 inputs. V003 now varies only the hold overload.
+                wrapper = product and start == 2 and historical
+                legacy = v004 and (start == 2 or (start == 3 and historical))
+                load_owned_catalog(dsn, prefix, v002_wrapper=wrapper, v003_hold=legacy)
+                check_catalog(dsn, prefix)
+                if product:
                     before = mailbox.snapshot(dsn)
                     names = [row[0] for row in before["routines"]]
-                    assert names.count("check_app_entitlement") == int(with_wrapper)
-                    assert len(names) == 5 + int(with_wrapper)
-                exercise(case, owner)
-                applied = case is success
-                if product_v003:
-                    mailbox.verify_step(dsn, before, applied)
-                check_catalog(dsn, CATALOG if applied else CATALOG[:-1])
+                    assert names.count("check_app_entitlement") == int(wrapper)
+                    assert len(names) == 5 + int(wrapper)
+                if v004:
+                    holds = hold.routines(dsn, legacy=legacy)
+                if wrapper:
+                    installed_probes(dsn, owner, mailbox, 3)
+                if legacy and start == 3:
+                    installed_probes(dsn, owner, hold, 4)
+                for case in [*checks, success]:
+                    check_catalog(dsn, prefix)
+                    step = dict(case, schema_from=start)
+                    if start == 3 and legacy and case.get("schema_fault"):
+                        step["retiring_oid"] = int(holds["old"]["routine"]["oid"])
+                    exercise(step, owner)
+                    applied = case is success
+                    if product:
+                        mailbox.verify_step(dsn, before, versions if applied else [])
+                    if v004:
+                        remaining = {"current": holds["current"]} if applied else holds
+                        observed = hold.routines(dsn, legacy=legacy and not applied)
+                        assert observed == remaining
+                    check_catalog(dsn, CATALOG if applied else prefix)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
         stamps = (
             "SELECT version, applied_at FROM public.schema_migrations ORDER BY version"
         )
         before = sql(dsn, stamps)
+        if product:
+            current_catalog = mailbox.snapshot(dsn)
+        if v004:
+            terminal = hold.routines(dsn)
         exercise(current, owner)
         assert sql(dsn, stamps) == before
+        if product:
+            mailbox.verify_step(dsn, current_catalog, [])
+        if v004:
+            assert hold.routines(dsn) == terminal
         check_catalog(dsn, CATALOG)
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)
