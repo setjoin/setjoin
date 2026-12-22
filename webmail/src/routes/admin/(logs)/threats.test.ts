@@ -301,3 +301,52 @@ describe('Threats page — structured FilterBar chips & multi-facet FilterDrawer
 		expect(finalLockoutUrl).not.toContain('q=');
 	});
 });
+
+describe('Threats page — threat flow columns (V54)', () => {
+	beforeEach(async () => {
+		await setLocale('en');
+		resetStores();
+		mockSessionLoad();
+	});
+
+	afterEach(async () => {
+		vi.unstubAllGlobals();
+		await setLocale('en');
+	});
+
+	it('renders time, source, target and service for every threat flow row', async () => {
+		const rows = [
+			makeThreatRow({
+				sourceIp: '198.51.100.7',
+				targetUsername: 'sample@example.test',
+				protocol: 'imap',
+				occurredAt: '2026-08-02T00:00:00Z',
+			}),
+			makeThreatRow({
+				sourceIp: '203.0.113.9',
+				targetUsername: 'second@example.test',
+				protocol: 'pop3',
+				occurredAt: '2026-08-02T00:05:00Z',
+			}),
+		];
+		const fetchSpy = makeFetchMock(rows, rows.length);
+		vi.stubGlobal('fetch', fetchSpy);
+
+		await renderAsUser(ThreatsPage, {}, { isAdmin: true });
+		await waitFor(() => {
+			expect(countThreatCalls(fetchSpy.mock.calls)).toBe(1);
+		});
+
+		const firstRow = await screen.findByRole('row', { name: /198\.51\.100\.7/ });
+		expect(within(firstRow).getAllByRole('cell').at(0)?.textContent?.trim()).not.toBe('');
+		expect(within(firstRow).getByText('198.51.100.7')).toBeTruthy();
+		expect(within(firstRow).getByText('sample@example.test')).toBeTruthy();
+		expect(within(firstRow).getByText('imap')).toBeTruthy();
+
+		const secondRow = await screen.findByRole('row', { name: /203\.0\.113\.9/ });
+		expect(within(secondRow).getAllByRole('cell').at(0)?.textContent?.trim()).not.toBe('');
+		expect(within(secondRow).getByText('203.0.113.9')).toBeTruthy();
+		expect(within(secondRow).getByText('second@example.test')).toBeTruthy();
+		expect(within(secondRow).getByText('pop3')).toBeTruthy();
+	});
+});

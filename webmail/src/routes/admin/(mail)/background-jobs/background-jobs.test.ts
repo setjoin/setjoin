@@ -215,4 +215,46 @@ describe('background-jobs page', () => {
 		expect(screen.getAllByTitle(long)[0]).toHaveTextContent(/…$/);
 		expect(screen.getByText('done')).toBeTruthy();
 	});
+
+	it('offers a focusable disclosure for a truncated job error', async () => {
+		const longError = 'delivery failed: connection timeout from mail-relay-01 ' + 'x'.repeat(80);
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes('/summary/journal')) return response({ active: 0, failed: 1, dead: 0, done: 0, total: 1 });
+			if (url.includes('/summary/')) return response({ active: 0, failed: 0, dead: 0, done: 0, total: 0 });
+			if (url.includes('/admin/jobs/journal')) return response([
+				{ ...DEAD_ROW, id: '901', status: 'failed', normalized: 'failed', lastError: longError }
+			]);
+			return response([]);
+		}));
+		render(Page);
+
+		const row = await screen.findByRole('row', { name: /connection timeout/i });
+		const disclosure = within(row).getByRole('button', { name: /show|detail|expand/i });
+		disclosure.focus();
+		expect(disclosure).toHaveFocus();
+		await fireEvent.click(disclosure);
+		expect(await screen.findByText(longError)).toBeVisible();
+	});
+
+	it('offers a focusable disclosure for a truncated job identifier', async () => {
+		const longLabel = 'mail-delivery-job-' + 'a'.repeat(80);
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url.includes('/summary/journal')) return response({ active: 1, failed: 0, dead: 0, done: 0, total: 1 });
+			if (url.includes('/summary/')) return response({ active: 0, failed: 0, dead: 0, done: 0, total: 0 });
+			if (url.includes('/admin/jobs/journal')) return response([
+				{ ...DEAD_ROW, id: '902', status: 'active', normalized: 'active', label: longLabel, lastError: null }
+			]);
+			return response([]);
+		}));
+		render(Page);
+
+		const row = await screen.findByRole('row', { name: /mail-delivery-job-/i });
+		const disclosure = within(row).getByRole('button', { name: /show|detail|expand/i });
+		disclosure.focus();
+		expect(disclosure).toHaveFocus();
+		await fireEvent.click(disclosure);
+		expect(await screen.findByText(longLabel)).toBeVisible();
+	});
 });

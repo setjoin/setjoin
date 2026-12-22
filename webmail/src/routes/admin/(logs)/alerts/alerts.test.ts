@@ -39,4 +39,34 @@ describe('admin alerts', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 		await waitFor(() => expect(screen.getByText(/No active alerts/)).toBeInTheDocument());
 	});
+
+	it('preserves the alert queue and shows an inline acknowledge error', async () => {
+		api.list.mockResolvedValue([
+			{ checkName: 'database', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:00:00Z' },
+			{ checkName: 'storage', consecutive: 1, suppressed: false, lastChecked: '' },
+		]);
+		api.ack.mockRejectedValueOnce(new Error('ack unavailable'));
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('Firing')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Acknowledge' })[0]);
+		await waitFor(() => expect(screen.getByText('ack unavailable')).toBeInTheDocument());
+		expect(screen.getByText(/database — timeout — 3 consecutive failures/)).toBeInTheDocument();
+		expect(screen.getByText('Warning')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
+	});
+
+	it('retries the failed acknowledge instead of merely reloading the list', async () => {
+		api.list.mockResolvedValue([
+			{ checkName: 'database', lastError: 'timeout', consecutive: 3, suppressed: false, lastChecked: '2026-07-03T12:00:00Z' },
+		]);
+		api.ack.mockRejectedValueOnce(new Error('ack unavailable')).mockResolvedValueOnce({});
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('Firing')).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }));
+		await waitFor(() => expect(screen.getByText('ack unavailable')).toBeInTheDocument());
+		expect(api.ack).toHaveBeenCalledTimes(1);
+		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+		await waitFor(() => expect(api.ack).toHaveBeenCalledTimes(2));
+		expect(api.ack).toHaveBeenLastCalledWith('database');
+	});
 });
