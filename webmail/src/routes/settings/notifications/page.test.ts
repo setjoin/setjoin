@@ -86,6 +86,21 @@ describe('Notifications Page — Task 12 restyle', () => {
 			expect(screen.getByText('Do not disturb')).toBeTruthy();
 		});
 	});
+
+	it('exposes pressed state and a named group for DND weekday toggles', async () => {
+		render(NotificationsPage);
+		await waitFor(() => {
+			expect(screen.getByText('Do not disturb')).toBeTruthy();
+		});
+		const monday = screen.getByRole('button', { name: /^Mon/i });
+		expect(monday.getAttribute('aria-pressed')).toBe('true');
+		const groups = screen.getAllByRole('group', { name: /.+/ });
+		expect(groups.some((group) => group.contains(monday))).toBe(true);
+		monday.click();
+		await waitFor(() => {
+			expect(screen.getByRole('button', { name: /^Mon/i }).getAttribute('aria-pressed')).toBe('false');
+		});
+	});
 });
 
 describe('Notifications Page — push subscribe (QoL #9)', () => {

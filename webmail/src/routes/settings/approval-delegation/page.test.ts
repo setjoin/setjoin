@@ -74,4 +74,50 @@ describe('/settings/approval-delegation', () => {
 		await fireEvent.click(within(leaveDialog).getByRole('button', { name: 'Discard changes' }));
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/inbox'));
 	});
+
+	it('requires a successful load before writing and retries after a load failure', async () => {
+		let loadAttempts = 0;
+		const fetchMock = vi.fn(async (url: string, opts?: RequestInit) => {
+			if (opts?.method === 'PUT') {
+				throw new Error('unexpected write before a successful load');
+			}
+			if (!String(url).includes('/api/user/approval-delegation')) {
+				throw new Error(`unexpected fetch: ${url}`);
+			}
+			loadAttempts += 1;
+			if (loadAttempts === 1) {
+				return {
+					ok: false,
+					status: 500,
+					json: async () => ({ detail: 'load failed' }),
+				} as Response;
+			}
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					enabled: true,
+					delegate_user_id: 42,
+					delegate_name: 'Alice',
+					delegate_email: 'sample@example.test',
+					starts_at: '2026-07-01T09:00',
+					ends_at: '2026-07-05T17:00',
+				}),
+			} as Response;
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		render(ApprovalDelegationPage);
+		await screen.findByRole('alert');
+
+		const save = screen.queryByTestId('ad-save');
+		if (save) {
+			expect((save as HTMLButtonElement).disabled).toBe(true);
+		}
+
+		const retry = screen.getByRole('button', { name: /retry|try again/i });
+		await fireEvent.click(retry);
+		await waitFor(() => expect(loadAttempts).toBe(2));
+		expect(await screen.findByText(/Alice/)).toBeInTheDocument();
+	});
 });

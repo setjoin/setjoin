@@ -187,4 +187,67 @@ describe('Automatic replies settings page (A5)', () => {
 		navCb!({ cancel: cancel2, to: { url: new URL('/settings', window.location.origin) }, type: 'link' });
 		expect(cancel2).not.toHaveBeenCalled();
 	});
+
+	it('keeps edits made during an in-flight save marked as unsaved', async () => {
+		vi.clearAllMocks();
+		let resolvePut!: (value: Response) => void;
+		const pendingPut = new Promise<Response>((resolve) => {
+			resolvePut = resolve;
+		});
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((_url: string, opts?: RequestInit) => {
+				if (!opts || (opts.method ?? 'GET') === 'GET') {
+					return Promise.resolve({
+						ok: true,
+						status: 200,
+						json: async () => ({
+							enabled: true,
+							subject: 'Initial',
+							body_internal: '',
+							body_internal_html: '',
+							body_external: '',
+							body_external_html: '',
+							start_date: null,
+							end_date: null,
+							external_audience: 'all',
+						}),
+						text: async () => '',
+					} as Response);
+				}
+				putBodies.push(JSON.parse(opts.body as string) as AutoReplyWire);
+				return pendingPut;
+			})
+		);
+		render(AutoRepliesPage);
+		const subject = (await screen.findByLabelText('Subject')) as HTMLInputElement;
+		const navCb = vi.mocked(beforeNavigate).mock.calls.at(-1)?.[0] as
+			| ((nav: { cancel: () => void; to: { url: URL } | null; type: string }) => void)
+			| undefined;
+		expect(navCb).toBeTypeOf('function');
+
+		await fireEvent.input(subject, { target: { value: 'First version' } });
+		await fireEvent.click(screen.getByTestId('ar-save'));
+		await waitFor(() => expect(putBodies.length).toBe(1));
+		expect(putBodies[0].subject).toBe('First version');
+
+		await fireEvent.input(subject, { target: { value: 'Edited while saving' } });
+		resolvePut({
+			ok: true,
+			status: 200,
+			json: async () => ({ status: 'saved' }),
+			text: async () => '',
+		} as Response);
+		await waitFor(() => expect(screen.getByTestId('ar-save')).not.toBeDisabled());
+
+		const cancel = vi.fn();
+		navCb!({
+			cancel,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cancel).toHaveBeenCalledTimes(1);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Stay on page' }));
+	});
 });
