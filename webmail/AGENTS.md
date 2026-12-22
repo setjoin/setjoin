@@ -45,6 +45,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Apps launcher (`src/routes/apps/+page.svelte`)](DOX.md#apps-launcher-srcroutesappspagesvelte)
   - [Downloads (`src/routes/downloads/+page.svelte`)](DOX.md#downloads-srcroutesdownloadspagesvelte)
   - [User settings and live personal rule previews](DOX.md#user-settings)
+  - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
     - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)

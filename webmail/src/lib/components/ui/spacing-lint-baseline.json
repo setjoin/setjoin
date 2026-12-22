@@ -690,10 +690,6 @@
 	"lib/components/admin/AccessReviewsPanel.svelte": [
 		"height: var(--row-height, 36px)"
 	],
-	"lib/components/admin/ActivateRoleDialog.svelte": [
-		"min-height: 44px",
-		"min-height: 64px"
-	],
 	"lib/components/admin/AdminSignInActivity.svelte": [
 		"gap: 10px",
 		"gap: 10px",
@@ -1532,16 +1528,6 @@
 	],
 	"routes/admin/(access)/meet-recordings/+page.svelte": [
 		"max-width: 900px"
-	],
-	"routes/admin/(access)/my-roles/+page.svelte": [
-		"gap: 2px",
-		"gap: 2px",
-		"height: 24px",
-		"height: 7px",
-		"min-height: 44px",
-		"padding: 3px var(--space-2)",
-		"width: 24px",
-		"width: 7px"
 	],
 	"routes/admin/(access)/scope-sets/+page.svelte": [
 		"margin: 2px 0 0",
