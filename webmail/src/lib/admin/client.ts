@@ -3162,8 +3162,8 @@ export interface OfflinePolicyInput {
   priority: number;
 }
 
-export async function adminOfflinePolicyList(): Promise<OfflinePolicy[]> {
-  const res = await adminFetch("/admin/offline/policies");
+export async function adminOfflinePolicyList(signal?: AbortSignal): Promise<OfflinePolicy[]> {
+  const res = await adminFetch("/admin/offline/policies", { signal });
   return (await res.json()) as OfflinePolicy[];
 }
 
@@ -3216,10 +3216,10 @@ export async function offlineOptIn(optIn: boolean): Promise<{ effectiveCapabilit
   });
 }
 
-export async function adminOfflineListPendingDevices(): Promise<
+export async function adminOfflineListPendingDevices(signal?: AbortSignal): Promise<
   OfflinePendingDevice[]
 > {
-  const res = await adminFetch("/admin/offline/devices/pending");
+  const res = await adminFetch("/admin/offline/devices/pending", { signal });
   return (await res.json()) as OfflinePendingDevice[];
 }
 
@@ -3227,9 +3227,47 @@ async function offlineDeviceAction(
   id: number,
   action: "approve" | "deny" | "revoke" | "wipe",
 ): Promise<void> {
-  await adminFetch(`/admin/offline/devices/${id}/${action}`, {
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error("Invalid offline device id");
+  }
+
+  const res = await adminFetch(`/admin/offline/devices/${id}/${action}`, {
     method: "POST",
   });
+
+  const expectedStatus = action === "wipe" ? 202 : 200;
+  if (res.status !== expectedStatus) {
+    throw new Error("Unexpected offline device action response status");
+  }
+
+  const body: unknown = await res.json();
+  if (action === "wipe") {
+    if (
+      typeof body !== "object" ||
+      body === null ||
+      Array.isArray(body) ||
+      !("status" in body) ||
+      body.status !== "wipe_requested" ||
+      !("device_id" in body) ||
+      typeof body.device_id !== "number" ||
+      !Number.isSafeInteger(body.device_id) ||
+      body.device_id <= 0 ||
+      body.device_id !== id
+    ) {
+      throw new Error("Invalid offline wipe response body");
+    }
+    return;
+  }
+
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    Array.isArray(body) ||
+    !("status" in body) ||
+    body.status !== "ok"
+  ) {
+    throw new Error("Invalid offline device action response body");
+  }
 }
 
 export const adminOfflineApproveDevice = (id: number) =>

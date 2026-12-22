@@ -1,111 +1,218 @@
 <!--
   /admin/offline — offline mail console shell (#2a T19).
   Policy editor and device approval queue.
-  Owns fetches; passes presentational props to T17 OfflinePolicyEditor + T18 DeviceApprovalQueue.
+  Owns authority, fetches and presentation panels; passes verified data to T17/T18.
 -->
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onMount, tick } from 'svelte';
 	import { t } from '$lib/i18n';
-	import { parseError } from '$lib/errors';
-	import {
-		Tabs, type TabItem,
-	} from '$lib/components/ui';
-	import {
-		adminOfflinePolicyList,
-		adminOfflineListPendingDevices,
-		type OfflinePolicy,
-		type OfflinePendingDevice,
-	} from '$lib/admin/client';
+	import { ListSkeleton, Tabs, type TabItem } from '$lib/components/ui';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
+	import { adminOfflinePolicyList, adminOfflineListPendingDevices, type OfflinePolicy, type OfflinePendingDevice } from '$lib/admin/client';
 	import OfflinePolicyEditor from '$lib/admin/offline/OfflinePolicyEditor.svelte';
 	import DeviceApprovalQueue from '$lib/admin/offline/DeviceApprovalQueue.svelte';
+	import { decodePolicies, decodePending } from '$lib/admin/offline/queueState';
+	import { offlineAccess } from './offlineAccess';
 
-	// ── Policy tab state ─────────────────────────────────────────────────────────
-	let policies       = $state<OfflinePolicy[]>([]);
-	let policiesLoading = $state(true);
-	let policiesError   = $state('');
+	type Tab = 'policies' | 'devices';
+	type PanelState = 'idle' | 'loading' | 'ready' | 'error' | 'unavailable' | 'unconfirmed';
+	type Access = { key: string; loading: boolean; policies: boolean; devices: boolean; write: boolean };
 
-	// ── Device tab state ─────────────────────────────────────────────────────────
-	let devices        = $state<OfflinePendingDevice[]>([]);
-	let devicesLoading  = $state(true);
-	let devicesError    = $state('');
+	let policyState = $state<PanelState>('idle');
+	let deviceState = $state<PanelState>('idle');
+	let policies = $state<OfflinePolicy[]>([]);
+	let devices = $state<OfflinePendingDevice[]>([]);
+	let access = $state<Access | null>(null);
+	let activeTab = $state<Tab>('policies');
+	let busy = $state(false);
+	let locked = $state(false);
+	let deviceOutcome = $state('');
+	let panel = $state<HTMLDivElement>();
+	let epoch = $state(0);
+	const reads: Partial<Record<Tab, AbortController>> = {};
 
-	// ── Tab ──────────────────────────────────────────────────────────────────────
-	let activeTab = $state('policies');
-	const tabs = $derived<TabItem[]>([
-		{ id: 'policies', label: t('admin.offline.tab.policies') },
-		{ id: 'devices',  label: t('admin.offline.tab.devices'), count: devices.length || null },
-	]);
-
-	async function loadPolicies() {
-		policiesLoading = true;
-		policiesError   = '';
-		try {
-			policies = await adminOfflinePolicyList();
-		} catch (e) {
-			policiesError = parseError(e).message;
-		} finally {
-			policiesLoading = false;
-		}
-	}
-
-	async function loadDevices() {
-		devicesLoading = true;
-		devicesError   = '';
-		try {
-			devices = await adminOfflineListPendingDevices();
-		} catch (e) {
-			devicesError = parseError(e).message;
-		} finally {
-			devicesLoading = false;
-		}
-	}
-
-	$effect(() => {
-		loadPolicies();
-		loadDevices();
+	const tabs = $derived.by(() => {
+		const available: TabItem[] = [];
+		if (access?.policies) available.push({ id: 'policies', label: t('admin.offline.tab.policies') });
+		if (access?.devices) available.push({
+			id: 'devices',
+			label: t('admin.offline.tab.devices'),
+			count: deviceState === 'ready' ? devices.length || null : null
+		});
+		return available;
 	});
+	const state = $derived(activeTab === 'policies' ? policyState : deviceState);
 
+	function reset() {
+		epoch += 1;
+		reads.policies?.abort();
+		reads.devices?.abort();
+		policies = [];
+		devices = [];
+		deviceOutcome = '';
+		busy = false;
+		policyState = 'idle';
+		deviceState = 'idle';
+	}
+
+	function deny() {
+		reset();
+		locked = true;
+		void focusResult(epoch, activeTab);
+	}
+
+	async function focusResult(generation: number, tab: Tab) {
+		await tick();
+		if (generation !== epoch || tab !== activeTab || !panel) return;
+		const retry = panel.querySelector<HTMLButtonElement>('[role="alert"] button');
+		(retry ?? panel).focus();
+	}
+
+	function setState(tab: Tab, value: PanelState) {
+		if (tab === 'policies') policyState = value;
+		else deviceState = value;
+	}
+
+	async function load(tab: Tab, focus = false) {
+		if (!access?.[tab] || locked || busy) return;
+		const generation = epoch;
+		reads[tab]?.abort();
+		const controller = new AbortController();
+		reads[tab] = controller;
+		const { signal } = controller;
+		const active = () => generation === epoch && !signal.aborted && reads[tab] === controller;
+		if (tab === 'policies') policies = [];
+		else devices = [];
+		setState(tab, 'loading');
+
+		try {
+			const data = await (tab === 'devices'
+				? adminOfflineListPendingDevices(signal)
+				: adminOfflinePolicyList(signal));
+			if (!active()) return;
+			try {
+				if (tab === 'devices') devices = decodePending(data);
+				else policies = decodePolicies(data);
+				setState(tab, 'ready');
+			} catch {
+				setState(tab, 'unavailable');
+			}
+		} catch (failure) {
+			if (!active()) return;
+			const status = typeof failure === 'object' && failure !== null && 'status' in failure
+				? failure.status : undefined;
+			if (status === 401 || status === 403) { deny(); return; }
+			setState(tab, 'error');
+		} finally {
+			if (active()) {
+				delete reads[tab];
+				if (focus) void focusResult(generation, tab);
+			}
+		}
+	}
+
+	function switchTab(id: string) {
+		if (busy || locked || (id !== 'policies' && id !== 'devices') || !access?.[id] || id === activeTab) return;
+		activeTab = id;
+		const next = id === 'policies' ? policyState : deviceState;
+		if (next === 'idle') void load(id);
+	}
+
+	function handlers(generation: number) {
+		const current = () => generation === epoch && !locked;
+		return {
+			policies: () => { if (current() && policyState === 'ready') void load('policies', true); },
+			devices: () => {
+				if (!current() || busy || deviceState !== 'ready') return;
+				deviceOutcome = '';
+				void load('devices', true);
+			},
+			onBusyChange: (value: boolean) => { if (current() && deviceState === 'ready') busy = value; },
+			onDenied: () => { if (current()) deny(); },
+			onChanged: (message: string) => {
+				if (!current() || deviceState !== 'ready') return;
+				busy = false;
+				deviceOutcome = message;
+				void load('devices', true);
+			},
+			onUnconfirmed: () => {
+				if (!current()) return;
+				busy = false;
+				deviceOutcome = '';
+				devices = [];
+				deviceState = 'unconfirmed';
+				void focusResult(generation, 'devices');
+			},
+		};
+	}
+	const actions = $derived(handlers(epoch));
+
+	onMount(() => {
+		// Store notifications are synchronous, including loss and restoration within a tick.
+		const unsubscribe = offlineAccess.subscribe((next) => {
+			if (access?.key === next.key) return;
+			reset();
+			access = next;
+			locked = false;
+			activeTab = next.policies ? 'policies' : 'devices';
+			if (next[activeTab]) void load(activeTab);
+		});
+		return () => { unsubscribe(); reset(); };
+	});
 </script>
 
 <!-- Page header -->
 <header class="sj-offline-page__header">
 	<div>
 		<h1 class="sj-offline-page__title">{t('admin.offline.title')}</h1>
-		<p  class="sj-offline-page__subtitle">{t('admin.offline.subtitle')}</p>
+		<p class="sj-offline-page__subtitle">{t('admin.offline.subtitle')}</p>
 	</div>
 </header>
 
-<!-- Tabs -->
-<div class="sj-offline-page__tabs-wrap">
-	<Tabs items={tabs} active={activeTab} onChange={(id) => { activeTab = id; }} />
-</div>
-
-<!-- Tab panels: cross-fade via CSS transition -->
-<div class="sj-offline-page__panel">
-	{#if activeTab === 'policies'}
-		<OfflinePolicyEditor
-			{policies}
-			loading={policiesLoading}
-			error={policiesError}
-			onRetry={loadPolicies}
-			onSaved={loadPolicies}
-		/>
+{#if access && !locked && tabs.length > 0}
+	<div class="sj-offline-page__tabs-wrap">
+		<Tabs items={tabs} active={activeTab} disabled={busy} onChange={switchTab} />
+	</div>
+{/if}
+<div class="sj-offline-page__panel" bind:this={panel} tabindex="-1">
+	{#if !access || access.loading}
+		<ListSkeleton rows={3} label={t('admin.offline_review.parent_loading_access')} />
+	{:else if locked}
+		<ErrorFallback title={t('admin.offline_review.parent_locked_title')} description={t('admin.offline_review.parent_locked_body')} surface="admin" />
+	{:else if !access[activeTab]}
+		<ErrorFallback title={t('admin.offline_review.parent_denied_title')} description={t('admin.offline_review.parent_denied_body')} surface="admin" />
 	{:else}
-		<DeviceApprovalQueue
-			{devices}
-			loading={devicesLoading}
-			error={devicesError}
-			onRetry={loadDevices}
-			onChanged={loadDevices}
-		/>
+		{#if activeTab === 'devices' && deviceOutcome}
+			<p class="sj-offline-page__status" role="status">{deviceOutcome}</p>
+		{/if}
+		{#if state === 'loading' || state === 'idle'}
+			<ListSkeleton rows={3} label={activeTab === 'policies' ? t('admin.offline_review.parent_loading_policies') : t('admin.offline_review.parent_loading_devices')} />
+		{:else if state === 'unconfirmed'}
+			<ErrorFallback title={t('admin.offline_review.parent_unconfirmed_title')} description={t('admin.offline_review.parent_unconfirmed_body')} onRetry={() => void load('devices', true)} surface="admin" />
+		{:else if state === 'unavailable'}
+			<ErrorFallback title={t('admin.offline_review.parent_unavailable_title')} description={t('admin.offline_review.parent_unavailable_body')} onRetry={() => void load(activeTab, true)} surface="admin" />
+		{:else if state === 'error'}
+			<ErrorFallback title={t('admin.offline_review.parent_error_title')} description={t('admin.offline_review.parent_error_body')} onRetry={() => void load(activeTab, true)} surface="admin" />
+		{:else if activeTab === 'policies'}
+			{#key epoch}
+				<OfflinePolicyEditor {policies} loading={false} error="" onRetry={actions.policies} onSaved={actions.policies} />
+			{/key}
+		{:else}
+			{#key epoch}
+				<DeviceApprovalQueue {devices} loading={false} error="" canWrite={access.write}
+					onRetry={actions.devices} onBusyChange={actions.onBusyChange}
+					onChanged={actions.onChanged} onDenied={actions.onDenied} onUnconfirmed={actions.onUnconfirmed} />
+			{/key}
+		{/if}
 	{/if}
 </div>
 
 <style>
 	/* Page header */
 	.sj-offline-page__header {
-		margin-block-end: 16px;
+		margin-block-end: var(--space-4);
 	}
 	.sj-offline-page__title {
 		font-family: var(--font-sans);
@@ -113,7 +220,7 @@
 		font-weight: var(--weight-semibold);
 		letter-spacing: var(--tracking-heading);
 		color: var(--text-primary);
-		margin: 0 0 4px;
+		margin: 0 0 var(--space-1);
 	}
 	.sj-offline-page__subtitle {
 		font-family: var(--font-sans);
@@ -124,16 +231,27 @@
 
 	/* Tabs strip */
 	.sj-offline-page__tabs-wrap {
-		margin-block: 16px 0;
+		margin-block: var(--space-4) 0;
 	}
 
 	/* Tab panel: cross-fade on tab change (reduced-motion = instant) */
 	.sj-offline-page__panel {
-		margin-block-start: 4px;
+		margin-block-start: var(--space-1);
 		transition: opacity var(--duration-fast) var(--ease-out);
 	}
 
 	@media (prefers-reduced-motion: reduce) {
 		.sj-offline-page__panel { transition: none; }
+	}
+	.sj-offline-page__status { margin-block-start: var(--space-2); font-size: var(--text-sm); color: var(--text-secondary); }
+	.sj-offline-page__panel:focus-visible { outline: var(--space-0-5) solid var(--accent); }
+	.sj-offline-page__tabs-wrap, .sj-offline-page__panel { min-width: 0; overflow-wrap: anywhere; }
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-offline-page__tabs-wrap :global(button) { min-height: var(--touch-target-min); }
+	}
+
+	@media (forced-colors: active) {
+		.sj-offline-page__panel:focus-visible { outline-color: Highlight; }
 	}
 </style>

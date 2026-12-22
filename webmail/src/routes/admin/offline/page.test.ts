@@ -16,7 +16,7 @@ const httpError = (status: number) => Object.assign(new Error('request failed'),
 function setGrants(permissions: readonly string[]) {
 	jmapSession.update((session) => {
 		if (!session) throw new Error('expected synthetic session');
-		return { ...session, capabilities: { ...session.capabilities, [MAIL_CAP]: { admin: { consoles: ['mail', 'system'], permissions: [...permissions] } } } };
+		return { ...session, capabilities: { ...session.capabilities, [MAIL_CAP]: { admin: { consoles: ['system'], permissions: [...permissions] } } } };
 	});
 }
 async function mountPage(grants: readonly string[], options: { resolved?: boolean } = {}) {

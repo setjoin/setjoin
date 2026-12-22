@@ -1,0 +1,27 @@
+import { derived } from 'svelte/store';
+import {
+	adminConsoles, adminPermissions, authenticated, authGeneration,
+	authInitializing, impersonating, user,
+} from '$lib/stores/auth';
+import { isGuestSession, sessionResolved } from '$lib/stores/session';
+
+export const offlineAccess = derived(
+	[
+		authInitializing, sessionResolved, authenticated, user,
+		isGuestSession, impersonating, authGeneration, adminConsoles, adminPermissions,
+	],
+	([initializing, resolved, signedIn, actor, guestSession, delegated, generation, consoles, permissions]) => {
+		const member = signedIn && actor !== null && actor.accountType !== 'guest' && !guestSession;
+		const loading = initializing || (member && !resolved);
+		const ready = !loading && member && resolved && consoles.includes('system');
+		const policies = ready && permissions.includes('mail.offline_policy');
+		const devices = ready && permissions.includes('mam.read');
+		const write = devices && permissions.includes('mam.write');
+		const key = JSON.stringify([
+			initializing, resolved, signedIn, actor?.userId, actor?.email, actor?.accountType, guestSession,
+			delegated, generation, consoles, permissions,
+			policies, devices, write,
+		]);
+		return { key, loading, policies, devices, write };
+	}
+);

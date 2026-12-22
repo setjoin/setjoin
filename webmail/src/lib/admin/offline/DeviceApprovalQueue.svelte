@@ -1,258 +1,315 @@
 <!--
-  DeviceApprovalQueue — admin offline console tab 2 (T18/#2a).
-  Pending-device triage queue: Approve / Deny (routine) + Revoke (T2 type-to-confirm wipe).
-  Props:
-    devices   — pre-filtered device list (pending for #2a; parent drives filter+refetch)
-    loading   — parent is fetching
-    error     — load error string ('' = none)
-    filter    — active filter ('pending' default; others disabled in #2a)
-    pageSize  — rows per page (default 25; client-paginated for #2a)
-    onRetry   — retry load
-    onChanged — called after an action so parent can refetch
+  DeviceApprovalQueue — pending device approvals only.
+  Writes require explicit canWrite and a current verified row.
 -->
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { t, locale } from '$lib/i18n';
-	import { get } from 'svelte/store';
-	import { parseError } from '$lib/errors';
-	import {
-		Button, Badge, Card, Input, EmptyState, Select, Spinner, Dialog, IconButton, Tooltip, Pagination
-	} from '$lib/components/ui';
-	import { showToast } from '$lib/components/ui';
-	import {
-		adminOfflineApproveDevice,
-		adminOfflineDenyDevice,
-		adminOfflineRevokeDevice,
-		adminOfflineWipeDevice,
-		type OfflinePendingDevice,
-	} from '$lib/admin/client';
-	import { Monitor, Smartphone, Trash2, RefreshCw } from 'lucide-svelte';
+  import { tick, onDestroy, untrack } from 'svelte';
+  import { get } from 'svelte/store';
+  import { t, locale } from '$lib/i18n';
+  import { Button, Badge, Card, Input, EmptyState, Spinner, Dialog, IconButton, Pagination } from '$lib/components/ui';
+  import {
+    adminOfflineApproveDevice, adminOfflineDenyDevice, adminOfflineRevokeDevice, adminOfflineWipeDevice,
+    type OfflinePendingDevice,
+  } from '$lib/admin/client';
+  import { Monitor, Smartphone, Trash2, RefreshCw } from 'lucide-svelte';
 
-	let {
-		devices,
-		loading,
-		error,
-		filter = 'pending',
-		pageSize = 25,
-		firstTime = false,
-		onRetry,
-		onChanged,
-	}: {
-		devices: OfflinePendingDevice[];
-		loading: boolean;
-		error: string;
-		filter?: 'pending' | 'approved' | 'denied' | 'revoked';
-		pageSize?: number;
-		firstTime?: boolean;
-		onRetry?: () => void;
-		onChanged?: () => void;
-	} = $props();
+  type ActionKind = 'approve' | 'deny' | 'revoke' | 'wipe';
+  type FailureKind = 'denied' | 'rejected' | 'missing' | 'conflict' | 'unconfirmed';
 
-	$locale; // reactive on locale switch
+  let {
+    devices, loading, error, pageSize = 25, canWrite = false,
+    onRetry: retryRequest, onChanged, onBusyChange, onUnconfirmed, onDenied,
+  }: {
+    devices: OfflinePendingDevice[]; loading: boolean; error: string; pageSize?: number; canWrite?: boolean;
+    onRetry?: () => void; onChanged?: (outcome: string) => void; onBusyChange?: (busy: boolean) => void;
+    onUnconfirmed?: (message: string) => void; onDenied?: () => void;
+  } = $props();
 
-	// ── Local device list for optimistic updates ─────────────────────────────────
-	let localDevices = $state<OfflinePendingDevice[]>([]);
-	$effect(() => { localDevices = [...devices]; });
+  $locale;
+  const platforms = ['desktop', 'ios', 'android'] as const;
+  const states = ['pending', 'approved', 'denied', 'revoked'] as const;
+  const statusBadgeVariant: Record<OfflinePendingDevice['offline_approval'], 'neutral'|'success'|'warning'|'danger'> = {
+    pending: 'warning', approved: 'success', denied: 'neutral', revoked: 'danger',
+  };
 
-	// ── Pagination ───────────────────────────────────────────────────────────────
-	let page = $state(1);
-	let pageSizeLocal = $state(25);
-	$effect(() => { pageSizeLocal = pageSize; });
+  let destroyed = false;
+  let accessLost = $state(false);
+  let unconfirmed = $state(false);
+  let staleList = $state(false);
+  let unavailableId = $state<number | null>(null);
+  let actionAlert = $state('');
+  let actionBusy = $state(false);
+  const busy = $derived(actionBusy);
+  let actionSeq = 0; let activeAction = 0; let publishEpoch = 0;
+  let dialogTrigger: HTMLElement | null = null;
+  let dialog: HTMLElement | null = null;
 
-	const totalDevices = $derived(localDevices.length);
-	const pagedDevices = $derived(localDevices.slice((page - 1) * pageSizeLocal, page * pageSizeLocal));
-	const showPager = $derived(totalDevices > pageSizeLocal);
+  let denyTarget = $state<OfflinePendingDevice | null>(null);
+  let denyOpen = $state(false); let denyBusy = $state(false); let denyError = $state(''); let denyList: OfflinePendingDevice[] | null = null;
+  let revokeTarget = $state<OfflinePendingDevice | null>(null);
+  let revokeOpen = $state(false); let revokeBusy = $state(false); let revokeInput = $state(''); let revokeError = $state(''); let revokeList: OfflinePendingDevice[] | null = null;
+  let wipeTarget = $state<OfflinePendingDevice | null>(null);
+  let wipeOpen = $state(false); let wipeBusy = $state(false); let wipeInput = $state(''); let wipeError = $state(''); let wipeList: OfflinePendingDevice[] | null = null;
 
-	// ── Number formatting ────────────────────────────────────────────────────────
-	function fmt(n: number): string {
-		return new Intl.NumberFormat(get(locale)).format(n);
-	}
+  let page = $state(1);
+  let pageSizeLocal = $state(25);
+  $effect(() => { pageSizeLocal = pageSize; });
+  let liveStatus = $state(''); let liveAssertive = $state('');
+  let narrow = $state(false); let coarse = $state(false); let reducedMotion = $state(false);
+  const compact = $derived(narrow || coarse);
+  const hasCurrentList = $derived(!loading && !error && !unconfirmed && !accessLost && !staleList);
+  const visibleDevices = $derived(hasCurrentList ? devices : []);
+  const totalDevices = $derived(visibleDevices.length);
+  const totalPages = $derived(Math.max(1, Math.ceil(totalDevices / Math.max(1, pageSizeLocal))));
+  const currentPage = $derived(Math.min(Math.max(1, page), totalPages));
+  const pagedDevices = $derived(visibleDevices.slice((currentPage - 1) * pageSizeLocal, currentPage * pageSizeLocal));
+  const showPager = $derived(totalDevices > pageSizeLocal);
+  const revokeNameMatch = $derived(revokeTarget !== null && hasVerifiedName(revokeTarget) && revokeInput === revokeTarget.device_name);
+  const wipeNameMatch = $derived(wipeTarget !== null && hasVerifiedName(wipeTarget) && wipeInput === wipeTarget.device_name);
+  function fmt(n: number): string { return new Intl.NumberFormat(get(locale)).format(n); }
+  const showingText = $derived(hasCurrentList && showPager ? t('admin.offline.devices.showing_of', { shown: fmt(pagedDevices.length), total: fmt(totalDevices) }) : '');
+  const countText = $derived(hasCurrentList ? t('admin.offline.devices.count', { n: String(totalDevices) }) : '');
 
-	const showingText = $derived(
-		showPager
-			? t('admin.offline.devices.showing_of', { shown: fmt(pagedDevices.length), total: fmt(totalDevices) })
-			: ''
-	);
+  function activeElement(): HTMLElement | null {
+    return typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  function dialogAnchor(node: HTMLElement) {
+    const owner = node.closest<HTMLElement>('[role="dialog"]');
+    dialog = owner;
+    void focusDialog();
+    return { destroy() { if (dialog === owner) dialog = null; } };
+  }
 
-	const countText = $derived(t('admin.offline.devices.count', { n: String(totalDevices) }));
+  async function focusDialog() {
+    const owner = dialog;
+    await tick();
+    if (!owner?.isConnected || destroyed || owner !== dialog) return;
+    const cancel = owner.querySelector<HTMLButtonElement>('button[data-queue-cancel]');
+    if (actionBusy || !cancel) owner.focus();
+    else cancel.focus();
+  }
 
-	// ── Aria-live regions ────────────────────────────────────────────────────────
-	let liveStatus     = $state('');   // role="status" aria-live="polite"
-	let liveAssertive  = $state('');   // aria-live="assertive" (no role — avoids double alert)
+  function restoreFocus(): void {
+    const trigger = dialogTrigger;
+    dialogTrigger = null;
+    void tick().then(() => {
+      if (!destroyed && trigger?.isConnected) trigger.focus();
+    });
+  }
 
-	// Clear on next action so repeated outcomes re-announce
-	function clearLive() { liveStatus = ''; liveAssertive = ''; }
+  function clearDeny(): void { denyOpen = false; denyTarget = null; denyError = ''; denyList = null; }
+  function clearRevoke(): void { revokeOpen = false; revokeTarget = null; revokeInput = ''; revokeError = ''; revokeList = null; }
+  function clearWipe(): void { wipeOpen = false; wipeTarget = null; wipeInput = ''; wipeError = ''; wipeList = null; }
+  function clearDialogs(): void { clearDeny(); clearRevoke(); clearWipe(); }
+  function releaseBusy(): void {
+    const wasBusy = actionBusy; activeAction = 0; actionBusy = false; denyBusy = false; revokeBusy = false; wipeBusy = false;
+    if (wasBusy && !destroyed) onBusyChange?.(false);
+  }
+  function finishBusy(token: number): void {
+    if (destroyed || activeAction !== token) return;
+    activeAction = 0; actionBusy = false; denyBusy = false; revokeBusy = false; wipeBusy = false; onBusyChange?.(false);
+  }
 
-	// ── Reduced-motion guard ─────────────────────────────────────────────────────
-	// ponytail: read once at render — matchMedia is stable; no JS-driven animation
-	// so we just remove from state immediately (CSS handles the visual transition).
-	// Guard against jsdom (no matchMedia by default); the REDUCED-MOTION test stubs it.
-	const reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-		? window.matchMedia('(prefers-reduced-motion: reduce)').matches
-		: false;
+  function statusOf(e: unknown): number | null {
+    if (typeof e !== 'object' || e === null || !('status' in e)) return null;
+    const status = e.status;
+    return typeof status === 'number' && Number.isInteger(status) ? status : null;
+  }
+  function classifyFailure(e: unknown): FailureKind {
+    const status = statusOf(e);
+    if (status === 401 || status === 403) return 'denied';
+    if (status === 400) return 'rejected';
+    if (status === 404) return 'missing';
+    if (status === 409) return 'conflict';
+    return 'unconfirmed';
+  }
+  function failureMessage(kind: 'rejected' | 'missing' | 'conflict'): string {
+    if (kind === 'missing') return t('admin.offline_review.action_target_missing');
+    if (kind === 'conflict') return t('admin.offline_review.action_conflict');
+    return t('admin.offline_review.action_rejected');
+  }
 
-	// ── Compact (narrow-viewport) flag ───────────────────────────────────────────
-	// ponytail: same read-once pattern as reducedMotion; controls which DOM branch
-	// renders (card list vs table) so jsdom tests never see duplicate buttons.
-	// Reactive resize upgrade: replace with $state + $effect + addEventListener.
-	const compact = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-		? window.matchMedia('(max-width: 640px)').matches
-		: false;
+  function isUsableDevice(device: OfflinePendingDevice | null | undefined): device is OfflinePendingDevice {
+    if (!device) return false;
+    return Number.isSafeInteger(device.id) && device.id > 0 && Number.isSafeInteger(device.user_id) && device.user_id > 0
+      && (platforms as readonly string[]).includes(device.platform) && (states as readonly string[]).includes(device.offline_approval);
+  }
+  function hasVerifiedName(device: OfflinePendingDevice): boolean {
+    return typeof device.device_name === 'string' && device.device_name.trim().length > 0;
+  }
+  function userLabel(device: OfflinePendingDevice): string {
+    const email = device.user_email;
+    return typeof email === 'string' && email.trim() !== '' ? email : t('admin.offline_review.action_user_id', { id: String(device.user_id) });
+  }
+  function deviceLabel(device: OfflinePendingDevice): string {
+    const name = device.device_name;
+    return typeof name === 'string' && name.trim() !== '' ? name : t('admin.offline_review.action_device_id', { id: String(device.id) });
+  }
+  function sameRecord(a: OfflinePendingDevice, b: OfflinePendingDevice): boolean {
+    return a.id === b.id && a.user_id === b.user_id && a.platform === b.platform && a.device_name === b.device_name
+      && a.offline_approval === b.offline_approval && a.last_seen_at === b.last_seen_at && (a.user_email ?? '') === (b.user_email ?? '')
+      && Boolean(a.wipe_requested) === Boolean(b.wipe_requested) && (a.wipe_acked_at ?? '') === (b.wipe_acked_at ?? '');
+  }
+  function writableCurrent(device: OfflinePendingDevice): OfflinePendingDevice | null {
+    if (!hasCurrentList || !canWrite || destroyed || unavailableId === device.id) return null;
+    if (!isUsableDevice(device) || !hasVerifiedName(device)) return null;
+    const current = devices.find((row) => row.id === device.id);
+    return current && sameRecord(current, device) ? current : null;
+  }
+  function canAct(device: OfflinePendingDevice): boolean { return writableCurrent(device) !== null; }
+  function canApprove(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'pending'; }
+  function canDeny(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'pending'; }
+  function canRevoke(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'approved'; }
+  function canWipe(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'approved'; }
+  function actionAllowed(kind: ActionKind, device: OfflinePendingDevice): boolean {
+    const current = writableCurrent(device);
+    if (!current) return false;
+    if (kind === 'approve' || kind === 'deny') return current.offline_approval === 'pending';
+    return current.offline_approval === 'approved';
+  }
 
-	// ── Platform badge ───────────────────────────────────────────────────────────
-	type Platform = OfflinePendingDevice['platform'];
-	const statusBadgeVariant: Record<OfflinePendingDevice['offline_approval'], 'neutral'|'success'|'warning'|'danger'> = {
-		pending:  'warning',
-		approved: 'success',
-		denied:   'neutral',  // brief §3: denied is neutral, not danger
-		revoked:  'danger',
-	};
+  function platformLabel(p: OfflinePendingDevice['platform']): string { return t(`admin.offline.devices.platform.${p}`); }
+  function relativeTime(iso: string): string {
+    const unavailable = t('admin.offline_review.action_time_unavailable');
+    if (typeof iso !== 'string' || iso.trim() === '') return unavailable;
+    const timestamp = Date.parse(iso);
+    if (Number.isNaN(timestamp)) return unavailable;
+    const diff = (Date.now() - timestamp) / 1000;
+    try {
+      const rtf = new Intl.RelativeTimeFormat(get(locale), { numeric: 'always' });
+      if (Math.abs(diff) < 60) return rtf.format(-Math.round(diff), 'second');
+      if (Math.abs(diff) < 3600) return rtf.format(-Math.round(diff / 60), 'minute');
+      if (Math.abs(diff) < 86400) return rtf.format(-Math.round(diff / 3600), 'hour');
+      return rtf.format(-Math.round(diff / 86400), 'day');
+    } catch { return unavailable; }
+  }
 
-	// ── Approve ──────────────────────────────────────────────────────────────────
-	async function approve(device: OfflinePendingDevice) {
-		clearLive();
-		// Optimistic removal — CSS transition is purely decorative; state drives the DOM
-		localDevices = localDevices.filter((d) => d.id !== device.id);
-		try {
-			await adminOfflineApproveDevice(device.id);
-			liveStatus = t('admin.offline.devices.approved_announce', { user: device.user_email ?? '' });
-			showToast(t('admin.offline.devices.approved'));
-			onChanged?.();
-		} catch {
-			// Restore the row and surface the failure
-			localDevices = [...localDevices, device];
-			liveAssertive = t('admin.offline.devices.action_failed');
-			showToast(t('admin.offline.devices.action_failed'));
-		}
-	}
+  function openDeny(device: OfflinePendingDevice): void {
+    if (actionBusy || !canDeny(device)) return;
+    dialogTrigger = activeElement(); denyTarget = device; denyList = devices; denyError = ''; denyOpen = true;
+  }
+  function closeDeny(): void { if (denyBusy || actionBusy) return; clearDeny(); restoreFocus(); }
+  function openRevoke(device: OfflinePendingDevice): void {
+    if (actionBusy || !canRevoke(device)) return;
+    dialogTrigger = activeElement(); revokeTarget = device; revokeList = devices; revokeInput = ''; revokeError = ''; revokeOpen = true;
+  }
+  function closeRevoke(): void { if (revokeBusy || actionBusy) return; clearRevoke(); restoreFocus(); }
+  function openWipe(device: OfflinePendingDevice): void {
+    if (actionBusy || !canWipe(device)) return;
+    dialogTrigger = activeElement(); wipeTarget = device; wipeList = devices; wipeInput = ''; wipeError = ''; wipeOpen = true;
+  }
+  function closeWipe(): void { if (wipeBusy || actionBusy) return; clearWipe(); restoreFocus(); }
 
-	// ── Deny dialog ──────────────────────────────────────────────────────────────
-	let denyTarget = $state<OfflinePendingDevice | null>(null);
-	let denyOpen   = $state(false);
-	let denyBusy   = $state(false);
+  function unconfirm(token: number, epoch: number): void {
+    if (destroyed || activeAction !== token || publishEpoch !== epoch) return;
+    const message = t('admin.offline_review.action_unconfirmed');
+    unconfirmed = true; actionAlert = message; liveStatus = ''; liveAssertive = message;
+    const hadDialog = denyTarget !== null || revokeTarget !== null || wipeTarget !== null;
+    clearDialogs();
+    if (hadDialog) restoreFocus();
+    onUnconfirmed?.(message);
+  }
+  function handleDenied(): void {
+    if (destroyed) return;
+    accessLost = true; unconfirmed = false; unavailableId = null; clearDialogs(); actionAlert = ''; liveStatus = ''; liveAssertive = '';
+    dialogTrigger = null; dialog = null; publishEpoch++; releaseBusy(); onDenied?.();
+  }
+  function handleFailure(e: unknown, kind: ActionKind, target: OfflinePendingDevice, token: number, epoch: number): void {
+    const failure = classifyFailure(e);
+    if (failure === 'denied') { handleDenied(); return; }
+    if (failure === 'unconfirmed') { unconfirm(token, epoch); return; }
+    const message = failureMessage(failure);
+    liveStatus = ''; liveAssertive = message;
+    if (failure === 'missing') {
+      unavailableId = target.id; clearDialogs(); actionAlert = message; restoreFocus(); return;
+    }
+    if (kind === 'deny' && denyTarget?.id === target.id) denyError = message;
+    else if (kind === 'revoke' && revokeTarget?.id === target.id) revokeError = t('admin.offline.devices.revoke.failed', { message });
+    else if (kind === 'wipe' && wipeTarget?.id === target.id) wipeError = message;
+    else actionAlert = message;
+  }
+  function successOutcome(kind: ActionKind, device: OfflinePendingDevice): string {
+    if (kind === 'approve') return t('admin.offline.devices.approved_announce', { user: userLabel(device) });
+    if (kind === 'deny') return t('admin.offline.devices.denied_announce', { user: userLabel(device) });
+    if (kind === 'revoke') return t('admin.offline.devices.revoked_announce', { device: deviceLabel(device) });
+    return t('admin.offline.wipe_requested');
+  }
 
-	function openDeny(device: OfflinePendingDevice) {
-		denyTarget = device;
-		denyOpen   = true;
-	}
-	function closeDeny() { denyOpen = false; denyTarget = null; }
+  async function perform(kind: ActionKind, target: OfflinePendingDevice): Promise<void> {
+    if (actionBusy || !actionAllowed(kind, target)) return;
+    const token = ++actionSeq; const epoch = publishEpoch; const listRef = devices;
+    if (dialogTrigger === null) dialogTrigger = activeElement();
+    activeAction = token; actionBusy = true;
+    if (kind === 'deny') denyBusy = true; else if (kind === 'revoke') revokeBusy = true; else if (kind === 'wipe') wipeBusy = true;
+    actionAlert = ''; liveStatus = ''; liveAssertive = '';
+    denyError = ''; revokeError = ''; wipeError = '';
+    onBusyChange?.(true);
+    if (kind !== 'approve') void focusDialog();
+    let result: unknown;
+    try {
+      if (kind === 'approve') result = await adminOfflineApproveDevice(target.id);
+      else if (kind === 'deny') result = await adminOfflineDenyDevice(target.id);
+      else if (kind === 'revoke') result = await adminOfflineRevokeDevice(target.id);
+      else result = await adminOfflineWipeDevice(target.id);
+      if (destroyed || activeAction !== token || publishEpoch !== epoch) return;
+      if (result !== undefined) { unconfirm(token, epoch); return; }
+      if (devices !== listRef || !actionAllowed(kind, target)) return;
+      const outcome = successOutcome(kind, target);
+      if (kind === 'deny') clearDeny(); else if (kind === 'revoke') clearRevoke(); else if (kind === 'wipe') clearWipe();
+      liveStatus = outcome; liveAssertive = ''; actionAlert = '';
+      onChanged?.(outcome); restoreFocus();
+    } catch (e: unknown) {
+      if (destroyed || activeAction !== token || publishEpoch !== epoch) return;
+      handleFailure(e, kind, target, token, epoch);
+    } finally {
+      if (activeAction === token && !destroyed && publishEpoch === epoch) {
+        finishBusy(token);
+        if (dialog && (denyError || revokeError || wipeError)) void focusDialog();
+      }
+    }
+  }
+  function approve(device: OfflinePendingDevice): void { if (canApprove(device)) void perform('approve', device); }
+  function confirmDeny(): void { if (denyTarget && denyList === devices && !denyBusy && !actionBusy && actionAllowed('deny', denyTarget)) void perform('deny', denyTarget); }
+  function confirmRevoke(): void { if (revokeTarget && revokeList === devices && revokeNameMatch && !revokeBusy && !actionBusy && actionAllowed('revoke', revokeTarget)) void perform('revoke', revokeTarget); }
+  function confirmWipe(): void { if (wipeTarget && wipeList === devices && wipeNameMatch && !wipeBusy && !actionBusy && actionAllowed('wipe', wipeTarget)) void perform('wipe', wipeTarget); }
 
-	async function confirmDeny() {
-		if (!denyTarget) return;
-		denyBusy = true;
-		const target = denyTarget;
-		try {
-			await adminOfflineDenyDevice(target.id);
-			closeDeny();
-			localDevices = localDevices.filter((d) => d.id !== target.id);
-			liveStatus = t('admin.offline.devices.denied_announce', { user: target.user_email ?? '' });
-			showToast(t('admin.offline.devices.denied'));
-			onChanged?.();
-		} catch (e) {
-			liveAssertive = t('admin.offline.devices.action_failed');
-			showToast(parseError(e).message);
-		} finally {
-			denyBusy = false;
-		}
-	}
+  function refreshQueue(): void { if (!destroyed && !actionBusy && !accessLost && !loading) retryRequest?.(); }
 
-	// ── Revoke dialog (T2 type-to-confirm) ───────────────────────────────────────
-	let revokeTarget = $state<OfflinePendingDevice | null>(null);
-	let revokeOpen   = $state(false);
-	let revokeBusy   = $state(false);
-	let revokeInput  = $state('');
-	let revokeError  = $state('');
-
-	const revokeNameMatch = $derived(
-		revokeTarget !== null && revokeInput === revokeTarget.device_name
-	);
-
-	function openRevoke(device: OfflinePendingDevice) {
-		revokeTarget = device;
-		revokeInput  = '';
-		revokeError  = '';
-		revokeOpen   = true;
-	}
-	function closeRevoke() { revokeOpen = false; revokeTarget = null; revokeError = ''; }
-
-	async function confirmRevoke() {
-		if (!revokeTarget || !revokeNameMatch) return;
-		revokeBusy  = true;
-		revokeError = '';
-		const target = revokeTarget;
-		try {
-			await adminOfflineRevokeDevice(target.id);
-			closeRevoke();
-			localDevices = localDevices.filter((d) => d.id !== target.id);
-			liveStatus = t('admin.offline.devices.revoked_announce', { device: target.device_name });
-			showToast(t('admin.offline.devices.revoked', { device: target.device_name }));
-			onChanged?.();
-		} catch (e) {
-			// Keep dialog open; in-dialog role="alert" is the unmissable surface
-			revokeError = t('admin.offline.devices.revoke.failed', { message: parseError(e).message });
-			liveAssertive = revokeError;
-		} finally {
-			revokeBusy = false;
-		}
-	}
-
-	// ── Remote-wipe dialog (T2 type-to-confirm, #2b Task 5) ─────────────────────
-	let wipeTarget = $state<OfflinePendingDevice | null>(null);
-	let wipeOpen   = $state(false);
-	let wipeBusy   = $state(false);
-	let wipeInput  = $state('');
-	let wipeError  = $state('');
-
-	const wipeNameMatch = $derived(
-		wipeTarget !== null && wipeInput.trim() === wipeTarget.device_name
-	);
-
-	function openWipe(device: OfflinePendingDevice) {
-		wipeTarget = device;
-		wipeInput  = '';
-		wipeError  = '';
-		wipeOpen   = true;
-	}
-	function closeWipe() { wipeOpen = false; wipeTarget = null; wipeError = ''; }
-
-	async function confirmWipe() {
-		if (!wipeTarget || !wipeNameMatch) return;
-		wipeBusy  = true;
-		wipeError = '';
-		const target = wipeTarget;
-		try {
-			await adminOfflineWipeDevice(target.id);
-			closeWipe();
-			liveStatus = t('admin.offline.wipe_requested');
-			showToast(t('admin.offline.wipe_requested'));
-			onChanged?.();
-		} catch {
-			// Keep dialog open; in-dialog role="alert" is the unmissable surface
-			wipeError = t('admin.offline.wipe_error');
-			liveAssertive = wipeError;
-		} finally {
-			wipeBusy = false;
-		}
-	}
-
-	// ── Platform label ───────────────────────────────────────────────────────────
-	function platformLabel(p: Platform): string {
-		return t(`admin.offline.devices.platform.${p}`);
-	}
-
-	// ── Relative time ────────────────────────────────────────────────────────────
-	function relativeTime(iso: string): string {
-		try {
-			const diff = (Date.now() - new Date(iso).getTime()) / 1000;
-			if (diff < 60)   return new Intl.RelativeTimeFormat(get(locale), { numeric: 'always' }).format(-Math.round(diff), 'second');
-			if (diff < 3600) return new Intl.RelativeTimeFormat(get(locale), { numeric: 'always' }).format(-Math.round(diff / 60), 'minute');
-			if (diff < 86400) return new Intl.RelativeTimeFormat(get(locale), { numeric: 'always' }).format(-Math.round(diff / 3600), 'hour');
-			return new Intl.RelativeTimeFormat(get(locale), { numeric: 'always' }).format(-Math.round(diff / 86400), 'day');
-		} catch {
-			return iso;
-		}
-	}
+  let prevDevices = untrack(() => devices);
+  let prevCanWrite = untrack(() => canWrite);
+  let prevLoading = untrack(() => loading);
+  let prevError = untrack(() => error);
+  $effect(() => {
+    const d = devices; const c = canWrite; const l = loading; const e = error;
+    const devicesChanged = d !== prevDevices; const authorityChanged = c !== prevCanWrite;
+    const loadingChanged = l !== prevLoading; const errorChanged = e !== prevError;
+    if (!devicesChanged && !authorityChanged && !loadingChanged && !errorChanged) return;
+    prevDevices = d; prevCanWrite = c; prevLoading = l; prevError = e;
+    publishEpoch++;
+    untrack(releaseBusy);
+    const hadDialog = untrack(() => denyTarget !== null || revokeTarget !== null || wipeTarget !== null);
+    untrack(() => clearDialogs()); actionAlert = ''; liveStatus = ''; liveAssertive = ''; unavailableId = null;
+    if (authorityChanged) { page = 1; staleList = true; unconfirmed = false; }
+    if (loadingChanged && l) staleList = true;
+    if (devicesChanged) { staleList = false; unconfirmed = false; }
+    if (e !== '') staleList = true;
+    if (loadingChanged && !l && e === '' && !authorityChanged) staleList = false;
+    if (hadDialog) restoreFocus();
+  });
+  $effect(() => { if (page !== currentPage) page = currentPage; });
+  $effect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const bind = (query: string, apply: (matches: boolean) => void): (() => void) => {
+      const mql = window.matchMedia(query); apply(mql.matches);
+      const handler = (event: MediaQueryListEvent): void => apply(event.matches);
+      mql.addEventListener?.('change', handler); return () => mql.removeEventListener?.('change', handler);
+    };
+    const cleanups = [bind('(max-width: 767px)', (v) => { narrow = v; }), bind('(pointer: coarse)', (v) => { coarse = v; }), bind('(prefers-reduced-motion: reduce)', (v) => { reducedMotion = v; })];
+    return () => { for (const stop of cleanups) stop(); };
+  });
+  onDestroy(() => { destroyed = true; publishEpoch++; activeAction = 0; dialogTrigger = null; dialog = null; });
 </script>
 
 <!-- Aria-live regions: polite for success, assertive for failure (no role="alert" — avoids double with in-dialog alert) -->
@@ -263,29 +320,16 @@
 <div class="sj-daq__header">
 	<div class="sj-daq__header-left">
 		<span class="sj-daq__title">{t('admin.offline.devices.title')}</span>
-		{#if totalDevices > 0}
-			<!-- count when non-zero; =0 form lives only in EmptyState to avoid duplicate text -->
+		<p class="sj-daq__pending-only">{t('admin.offline_review.queue_pending_only')}</p>
+		{#if !loading && !error && totalDevices > 0}
 			<span class="sj-daq__showing">{showingText || countText}</span>
 		{/if}
 	</div>
 	<div class="sj-daq__header-right">
-		<!-- M1 Select: focus-ring + label association match other admin selects; children snippet supports disabled options -->
-		<Select
-			value={filter}
-			aria-label={t('admin.offline.devices.filter')}
-			onchange={() => { page = 1; }}
-		>
-			{#snippet children()}
-				<option value="pending">{t('device.status.pending')}</option>
-				<option value="approved" disabled>{t('device.status.approved')}</option>
-				<option value="denied"   disabled>{t('device.status.denied')}</option>
-				<option value="revoked"  disabled>{t('device.status.revoked')}</option>
-			{/snippet}
-		</Select>
 		<IconButton
 			label={t('admin.offline.devices.refresh')}
-			disabled={loading}
-			onclick={() => onRetry?.()}
+			disabled={loading || busy}
+			onclick={refreshQueue}
 		>
 			{#if loading}
 				<Spinner size={16} />
@@ -297,17 +341,25 @@
 </div>
 
 <!-- ── Error banner ───────────────────────────────────────────────────────────── -->
-{#if error}
-	<div role="alert" class="sj-daq__error">
-		<span>{error}</span>
-		{#if onRetry}
-			<Button variant="secondary" size="sm" onclick={onRetry}>{t('common.retry')}</Button>
+{#if accessLost}
+	<div class="sj-daq__error" role="alert">{t('admin.offline_review.parent_locked_title')}</div>
+{:else if unconfirmed || staleList && !error && !loading}
+	<div class="sj-daq__error" role="alert">
+		{actionAlert || t('admin.offline_review.parent_unconfirmed_title')}
+		{#if retryRequest}
+			<Button variant="secondary" onclick={refreshQueue}>{t('common.retry')}</Button>
 		{/if}
 	</div>
-{/if}
+{:else if error}
+	<div role="alert" class="sj-daq__error">
+		<span>{error}</span>
+		{#if retryRequest}
+			<Button variant="secondary" size="sm" onclick={refreshQueue} disabled={busy}>{t('common.retry')}</Button>
+		{/if}
+	</div>
 
 <!-- ── Loading skeleton ───────────────────────────────────────────────────────── -->
-{#if loading}
+{:else if loading}
 	<div class="sj-daq__skeletons" aria-hidden="true">
 		{#each [1, 2, 3, 4, 5] as _}
 			<div class="sj-daq__skeleton-row"></div>
@@ -315,21 +367,14 @@
 	</div>
 
 <!-- ── Empty state ────────────────────────────────────────────────────────────── -->
-{:else if localDevices.length === 0}
-	{#if firstTime}
-		<Card>
-			{#snippet children()}
-				<p class="sj-daq__first-time">{t('admin.offline.devices.first_time')}</p>
-			{/snippet}
-		</Card>
-	{/if}
+{:else if totalDevices === 0}
 	<EmptyState
 		watermark
 		title={t('admin.offline.devices.empty')}
 	>
 		{#snippet action()}
-			<p class="sj-daq__empty-sub">{t('admin.offline.devices.empty_sub')}</p>
-			<Button variant="secondary" onclick={() => onRetry?.()}>
+			<p class="sj-daq__empty-sub">{t('admin.offline_review.queue_pending_only')}</p>
+			<Button variant="secondary" onclick={refreshQueue} disabled={busy}>
 				{t('admin.offline.devices.refresh')}
 			</Button>
 		{/snippet}
@@ -337,55 +382,81 @@
 
 <!-- ── Device table / card list (JS-switched by compact flag) ────────────────── -->
 {:else}
+	{#if actionAlert}
+		<p role="alert" class="sj-daq__error">{actionAlert}</p>
+	{/if}
 	{#if compact}
-		<!-- Narrow-viewport card list (each device = Card with full-width action row) -->
+		<!-- Narrow-viewport card list -->
 		<div class="sj-daq__card-list">
 			{#each pagedDevices as device (device.id)}
-				<Card title={device.user_email ?? '—'}>
+				<Card title={userLabel(device)}>
 					{#snippet children()}
 						<div class="sj-daq__card-meta">
-							<span class="sj-daq__card-device">{device.device_name}</span>
+							<span class="sj-daq__card-device">{deviceLabel(device)}</span>
 							<span class="sj-daq__platform">
 								{#if device.platform === 'desktop'}
 									<Monitor size={14} aria-hidden="true" />
 								{:else}
 									<Smartphone size={14} aria-hidden="true" />
 								{/if}
-								{platformLabel(device.platform)} · {relativeTime(device.last_seen_at)}
+								{platformLabel(device.platform)} · {#if device.last_seen_at && !Number.isNaN(Date.parse(device.last_seen_at))}{relativeTime(device.last_seen_at)}{:else}{t('admin.offline_review.queue_last_seen_unknown')}{/if}
 							</span>
 						</div>
 						<div class="sj-daq__card-actions">
 							{#if device.offline_approval === 'pending'}
-								<Button
-									variant="primary"
-									size="sm"
-									aria-label={t('admin.offline.devices.approve_aria', { user: device.user_email ?? '', device: device.device_name })}
-									onclick={() => approve(device)}
-								>{t('admin.offline.devices.approve')}</Button>
-								<Button
-									variant="ghost"
-									size="sm"
-									aria-label={t('admin.offline.devices.deny_aria', { user: device.user_email ?? '', device: device.device_name })}
-									onclick={() => openDeny(device)}
-								>{t('admin.offline.devices.deny')}</Button>
+								{#if canWrite && canAct(device)}
+									<Button
+										variant="primary"
+										size="sm"
+										aria-label={t('admin.offline.devices.approve_aria', { user: userLabel(device), device: deviceLabel(device) })}
+										onclick={() => approve(device)}
+										disabled={busy}
+									>{t('admin.offline.devices.approve')}</Button>
+									<Button
+										variant="ghost"
+										size="sm"
+										aria-label={t('admin.offline.devices.deny_aria', { user: userLabel(device), device: deviceLabel(device) })}
+										onclick={() => openDeny(device)}
+										disabled={busy}
+									>{t('admin.offline.devices.deny')}</Button>
+								{:else}
+									<Badge
+										variant={statusBadgeVariant[device.offline_approval]}
+										label={t(`device.status.${device.offline_approval}`)}
+									/>
+								{/if}
 							{:else if device.offline_approval === 'approved'}
-								<Button
-									variant="danger"
-									size="sm"
-									aria-label={t('admin.offline.devices.revoke_aria', { user: device.user_email ?? '', device: device.device_name })}
-									onclick={() => openRevoke(device)}
-								>
-									{#snippet icon()}<Trash2 size={14} aria-hidden="true" />{/snippet}
-									{t('admin.offline.devices.revoke')}
-								</Button>
-								<Button
-									variant="danger"
-									size="sm"
-									aria-label={t('admin.offline.wipe_aria', { user: device.user_email ?? '', device: device.device_name })}
-									onclick={() => openWipe(device)}
-								>
-									{t('admin.offline.wipe_device')}
-								</Button>
+								{#if canWrite && canAct(device)}
+									<Button
+										variant="danger"
+										size="sm"
+										aria-label={t('admin.offline.devices.revoke_aria', { user: userLabel(device), device: deviceLabel(device) })}
+										onclick={() => openRevoke(device)}
+										disabled={busy}
+									>
+										{#snippet icon()}<Trash2 size={14} aria-hidden="true" />{/snippet}
+										{t('admin.offline.devices.revoke')}
+									</Button>
+									<Button
+										variant="danger"
+										size="sm"
+										aria-label={t('admin.offline.wipe_aria', { user: userLabel(device), device: deviceLabel(device) })}
+										onclick={() => openWipe(device)}
+										disabled={busy}
+									>
+										{t('admin.offline.wipe_device')}
+									</Button>
+								{:else}
+									<Badge
+										variant={statusBadgeVariant[device.offline_approval]}
+										label={t(`device.status.${device.offline_approval}`)}
+									/>
+									{#if device.wipe_acked_at}
+										<Badge variant="neutral" label={t('admin.offline.wiped', { date: device.wipe_acked_at })} />
+									{:else if device.wipe_requested}
+										<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
+									{/if}
+								{/if}
 							{:else}
 								<Badge
 									variant={statusBadgeVariant[device.offline_approval]}
@@ -404,10 +475,7 @@
 		</div>
 	{:else}
 		<!-- Wide-viewport table -->
-		<!-- ponytail: plain table (not M1 Table) — needs id-keying for optimistic removal
-		     and T extends Record<string,unknown> is incompatible with OfflinePendingDevice.
-		     Matches AdminSignInActivity.svelte precedent. -->
-		<div class="sj-daq__table-wrap">
+		<div class="sj-daq__table-wrap" role="region" aria-label={t('admin.offline_review.queue_table_region')} tabindex="0">
 			<table class="sj-daq__table">
 				<thead>
 					<tr>
@@ -421,19 +489,12 @@
 				<tbody>
 					{#each pagedDevices as device (device.id)}
 						<tr class:sj-daq__row--reduced={reducedMotion}>
-							<!-- User -->
 							<td>
-								<Tooltip text={device.user_email ?? ''}>
-									<span class="sj-daq__truncate" title={device.user_email}>{device.user_email ?? '—'}</span>
-								</Tooltip>
+								<span class="sj-daq__full">{userLabel(device)}</span>
 							</td>
-							<!-- Device name -->
 							<td>
-								<Tooltip text={device.device_name}>
-									<span class="sj-daq__truncate" title={device.device_name}>{device.device_name}</span>
-								</Tooltip>
+								<span class="sj-daq__full">{deviceLabel(device)}</span>
 							</td>
-							<!-- Platform -->
 							<td>
 								<span class="sj-daq__platform">
 									{#if device.platform === 'desktop'}
@@ -444,44 +505,70 @@
 									<span>{platformLabel(device.platform)}</span>
 								</span>
 							</td>
-							<!-- Last seen -->
-							<td class="sj-daq__mono">{relativeTime(device.last_seen_at)}</td>
-							<!-- Actions -->
+							<td class="sj-daq__mono">
+								{#if device.last_seen_at && !Number.isNaN(Date.parse(device.last_seen_at))}
+									{relativeTime(device.last_seen_at)}
+								{:else}
+									{t('admin.offline_review.queue_last_seen_unknown')}
+								{/if}
+							</td>
 							<td>
 								<div class="sj-daq__actions">
 									{#if device.offline_approval === 'pending'}
-										<Button
-											variant="primary"
-											size="sm"
-											aria-label={t('admin.offline.devices.approve_aria', { user: device.user_email ?? '', device: device.device_name })}
-											onclick={() => approve(device)}
-										>{t('admin.offline.devices.approve')}</Button>
-										<Button
-											variant="ghost"
-											size="sm"
-											aria-label={t('admin.offline.devices.deny_aria', { user: device.user_email ?? '', device: device.device_name })}
-											onclick={() => openDeny(device)}
-										>{t('admin.offline.devices.deny')}</Button>
+										{#if canWrite && canAct(device)}
+											<Button
+												variant="primary"
+												size="sm"
+												aria-label={t('admin.offline.devices.approve_aria', { user: userLabel(device), device: deviceLabel(device) })}
+												onclick={() => approve(device)}
+												disabled={busy}
+											>{t('admin.offline.devices.approve')}</Button>
+											<Button
+												variant="ghost"
+												size="sm"
+												aria-label={t('admin.offline.devices.deny_aria', { user: userLabel(device), device: deviceLabel(device) })}
+												onclick={() => openDeny(device)}
+												disabled={busy}
+											>{t('admin.offline.devices.deny')}</Button>
+										{:else}
+											<Badge
+												variant={statusBadgeVariant[device.offline_approval]}
+												label={t(`device.status.${device.offline_approval}`)}
+											/>
+										{/if}
 									{:else if device.offline_approval === 'approved'}
-										<Button
-											variant="danger"
-											size="sm"
-											aria-label={t('admin.offline.devices.revoke_aria', { user: device.user_email ?? '', device: device.device_name })}
-											onclick={() => openRevoke(device)}
-										>
-											{#snippet icon()}<Trash2 size={14} aria-hidden="true" />{/snippet}
-											{t('admin.offline.devices.revoke')}
-										</Button>
-										<Button
-											variant="danger"
-											size="sm"
-											aria-label={t('admin.offline.wipe_aria', { user: device.user_email ?? '', device: device.device_name })}
-											onclick={() => openWipe(device)}
-										>
-											{t('admin.offline.wipe_device')}
-										</Button>
+										{#if canWrite && canAct(device)}
+											<Button
+												variant="danger"
+												size="sm"
+												aria-label={t('admin.offline.devices.revoke_aria', { user: userLabel(device), device: deviceLabel(device) })}
+												onclick={() => openRevoke(device)}
+												disabled={busy}
+											>
+												{#snippet icon()}<Trash2 size={14} aria-hidden="true" />{/snippet}
+												{t('admin.offline.devices.revoke')}
+											</Button>
+											<Button
+												variant="danger"
+												size="sm"
+												aria-label={t('admin.offline.wipe_aria', { user: userLabel(device), device: deviceLabel(device) })}
+												onclick={() => openWipe(device)}
+												disabled={busy}
+											>
+												{t('admin.offline.wipe_device')}
+											</Button>
+										{:else}
+											<Badge
+												variant={statusBadgeVariant[device.offline_approval]}
+												label={t(`device.status.${device.offline_approval}`)}
+											/>
+											{#if device.wipe_acked_at}
+												<Badge variant="neutral" label={t('admin.offline.wiped', { date: device.wipe_acked_at })} />
+											{:else if device.wipe_requested}
+												<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
+											{/if}
+										{/if}
 									{:else}
-										<!-- denied/revoked: show status badge + wipe state -->
 										<Badge
 											variant={statusBadgeVariant[device.offline_approval]}
 											label={t(`device.status.${device.offline_approval}`)}
@@ -502,9 +589,9 @@
 	{/if}
 
 	{#if showPager}
-		<nav aria-label={t('common.pagination')}>
+		<nav inert={busy} aria-label={t('common.pagination')}>
 			<Pagination
-				{page}
+				page={currentPage}
 				pageSize={pageSizeLocal}
 				total={totalDevices}
 				onPageChange={(p) => { page = p; }}
@@ -519,22 +606,23 @@
 	<Dialog
 		open={denyOpen}
 		title={t('admin.offline.devices.deny.title')}
-		onClose={closeDeny}
+		onClose={(busy || denyBusy) ? undefined : closeDeny}
 	>
 		{#snippet children()}
-			<p>
+			{#if denyError}<p role="alert" class="sj-daq__revoke-error">{denyError}</p>{/if}
+			<p use:dialogAnchor>
 				{t('admin.offline.devices.deny.body', {
-					user: denyTarget!.user_email ?? '',
-					device: denyTarget!.device_name,
+					user: userLabel(denyTarget!),
+					device: deviceLabel(denyTarget!),
 				})}
 			</p>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="secondary" onclick={closeDeny} disabled={denyBusy}>
+			<Button variant="secondary" onclick={closeDeny} disabled={busy || denyBusy} data-queue-cancel>
 				{t('common.cancel')}
 			</Button>
-			<Button variant="danger" onclick={confirmDeny} disabled={denyBusy}>
-				{#if denyBusy}<Spinner size={16} />{/if}
+			<Button variant="danger" onclick={confirmDeny} disabled={busy || denyBusy}>
+				{#if denyBusy || busy}<Spinner size={16} label={t('admin.offline_review.queue_busy')} />{/if}
 				{t('admin.offline.devices.deny.confirm')}
 			</Button>
 		{/snippet}
@@ -546,24 +634,24 @@
 	<Dialog
 		open={wipeOpen}
 		title={t('admin.offline.wipe_title')}
-		onClose={closeWipe}
+		onClose={(busy || wipeBusy) ? undefined : closeWipe}
 	>
 		{#snippet children()}
 			<!-- Blast radius first — AT users hear consequence before the input -->
-			<p id="sj-daq-wipe-blast">
+			<p use:dialogAnchor id="sj-daq-wipe-blast">
 				{t('admin.offline.wipe_body', {
-					device: wipeTarget!.device_name,
-					user:   wipeTarget!.user_email ?? '',
+					device: deviceLabel(wipeTarget!),
+					user: userLabel(wipeTarget!),
 				})}
 			</p>
 			<!-- Type-to-confirm: must match full (untruncated) device name -->
 			<div class="sj-daq__revoke-input">
 				<Input
-					label={t('admin.offline.wipe_confirm_hint', { word: wipeTarget!.device_name })}
+					label={t('admin.offline.wipe_confirm_hint', { word: deviceLabel(wipeTarget!) })}
 					bind:value={wipeInput}
 					aria-label={t('admin.offline.wipe_confirm_aria')}
 					aria-describedby="sj-daq-wipe-blast"
-					disabled={wipeBusy}
+					disabled={busy || wipeBusy}
 					autocomplete="off"
 				/>
 			</div>
@@ -573,16 +661,16 @@
 		{/snippet}
 		{#snippet footer()}
 			<!-- Cancel has initial focus (safe default — shared-doc §2) -->
-			<Button variant="secondary" onclick={closeWipe} disabled={wipeBusy}>
+			<Button variant="secondary" onclick={closeWipe} disabled={busy || wipeBusy} data-queue-cancel>
 				{t('common.cancel')}
 			</Button>
 			<Button
 				variant="danger"
 				onclick={confirmWipe}
-				disabled={wipeBusy || !wipeNameMatch}
-				aria-disabled={wipeNameMatch ? 'false' : 'true'}
+				disabled={busy || wipeBusy || !wipeNameMatch}
+				aria-disabled={!busy && !wipeBusy && wipeNameMatch ? 'false' : 'true'}
 			>
-				{#if wipeBusy}<Spinner size={16} label={t('admin.offline.wiping')} />{/if}
+				{#if wipeBusy || busy}<Spinner size={16} label={t('admin.offline.wiping')} />{/if}
 				{t('admin.offline.wipe_confirm')}
 			</Button>
 		{/snippet}
@@ -594,7 +682,7 @@
 	<Dialog
 		open={revokeOpen}
 		title={t('admin.offline.devices.revoke.title')}
-		onClose={closeRevoke}
+		onClose={(busy || revokeBusy) ? undefined : closeRevoke}
 	>
 		{#snippet children()}
 			<!-- Danger header strip -->
@@ -602,10 +690,10 @@
 				<Trash2 size={20} />
 			</div>
 			<!-- Blast radius — aria-describedby wired to the type-to-confirm input -->
-			<p id="sj-daq-revoke-blast">
+			<p use:dialogAnchor id="sj-daq-revoke-blast">
 				{t('admin.offline.devices.revoke.blast', {
-					user: revokeTarget!.user_email ?? '',
-					device: revokeTarget!.device_name,
+					user: userLabel(revokeTarget!),
+					device: deviceLabel(revokeTarget!),
 					platform: platformLabel(revokeTarget!.platform),
 				})}
 			</p>
@@ -617,7 +705,7 @@
 					label={t('admin.offline.devices.revoke.type_label')}
 					bind:value={revokeInput}
 					aria-describedby="sj-daq-revoke-blast"
-					disabled={revokeBusy}
+					disabled={busy || revokeBusy}
 					autocomplete="off"
 				/>
 				{#if revokeNameMatch}
@@ -633,16 +721,16 @@
 			{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="secondary" onclick={closeRevoke} disabled={revokeBusy}>
+			<Button variant="secondary" onclick={closeRevoke} disabled={busy || revokeBusy} data-queue-cancel>
 				{t('common.cancel')}
 			</Button>
 			<Button
 				variant="danger"
 				onclick={confirmRevoke}
-				disabled={revokeBusy || !revokeNameMatch}
-				aria-disabled={revokeNameMatch ? 'false' : 'true'}
+				disabled={busy || revokeBusy || !revokeNameMatch}
+				aria-disabled={!busy && !revokeBusy && revokeNameMatch ? 'false' : 'true'}
 			>
-				{#if revokeBusy}<Spinner size={16} />{/if}
+				{#if revokeBusy || busy}<Spinner size={16} label={t('admin.offline_review.queue_busy')} />{/if}
 				{t('admin.offline.devices.revoke.confirm')}
 			</Button>
 		{/snippet}
@@ -666,22 +754,24 @@
 	/* Header */
 	.sj-daq__header {
 		display: flex;
-		align-items: center;
+		align-items: flex-start;
 		justify-content: space-between;
-		gap: 8px;
-		padding: 12px 0 8px;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		padding: var(--space-3) 0 var(--space-2);
 		font-family: var(--font-sans);
 	}
 	.sj-daq__header-left {
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
+		gap: var(--space-0-5);
 		min-width: 0;
+		flex: 1 1 15rem;
 	}
 	.sj-daq__header-right {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: var(--space-2);
 		flex-shrink: 0;
 	}
 	.sj-daq__title {
@@ -689,8 +779,14 @@
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
 	}
+	.sj-daq__pending-only {
+		margin: 0;
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+	}
 	.sj-daq__showing {
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		color: var(--text-caption);
 		font-family: var(--font-mono);
 	}
@@ -699,25 +795,25 @@
 	.sj-daq__error {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 10px 14px;
+		gap: var(--space-2);
+		padding: var(--space-3) var(--space-4);
 		background: var(--danger-bg);
 		color: var(--danger-fg);
 		border-radius: var(--radius-sm);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
-		margin-block: 8px;
+		margin-block: var(--space-2);
 	}
 
 	/* Loading skeleton */
 	.sj-daq__skeletons {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-		padding: 8px 0;
+		gap: var(--space-2);
+		padding: var(--space-2) 0;
 	}
 	.sj-daq__skeleton-row {
-		height: 44px;
+		height: var(--touch-target-min);
 		border-radius: var(--radius-sm);
 		background: var(--surface-hover);
 		animation: sj-daq-shimmer 1.4s ease-in-out infinite;
@@ -734,17 +830,21 @@
 
 	/* Empty sub-text */
 	.sj-daq__empty-sub {
-		margin: 0 0 8px;
+		margin: 0 0 var(--space-2);
 		font-size: var(--text-sm);
 		color: var(--text-caption);
 		font-family: var(--font-sans);
 		text-align: center;
-		max-width: 360px;
+		max-width: 22.5rem;
 	}
 
 	/* Table */
 	.sj-daq__table-wrap {
 		overflow-x: auto;
+	}
+	.sj-daq__table-wrap:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
 	}
 	.sj-daq__table {
 		width: 100%;
@@ -755,21 +855,21 @@
 	}
 	.sj-daq__table th {
 		height: var(--row-height);
-		padding: 0 12px;
+		padding: 0 var(--space-3);
 		text-align: start;
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-semibold);
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
 		color: var(--text-tertiary);
-		border-bottom: 1px solid var(--border-subtle);
+		border-bottom: thin solid var(--border-subtle);
 		white-space: nowrap;
 	}
 	.sj-daq__table td {
-		height: 44px; /* touch target */
-		min-height: 44px;
-		padding: 0 12px;
-		border-bottom: 1px solid var(--border-subtle);
+		height: var(--touch-target-min); /* touch target */
+		min-height: var(--touch-target-min);
+		padding: 0 var(--space-3);
+		border-bottom: thin solid var(--border-subtle);
 	}
 	.sj-daq__table tbody tr {
 		transition: background var(--duration-fast) var(--ease-out),
@@ -780,6 +880,7 @@
 		background: var(--surface-hover);
 	}
 	/* Instant removal under reduced motion */
+
 	@media (prefers-reduced-motion: reduce) {
 		.sj-daq__table tbody tr {
 			transition: none;
@@ -787,25 +888,23 @@
 	}
 	.sj-daq__mono {
 		font-family: var(--font-mono);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		color: var(--text-caption);
 	}
 
-	/* Truncation */
-	.sj-daq__truncate {
+	/* Full wrapped text — no truncation title attributes */
+	.sj-daq__full {
 		display: block;
-		max-width: 200px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 
 	/* Platform cell */
 	.sj-daq__platform {
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
-		font-size: var(--text-xs);
+		gap: var(--space-1);
+		font-size: var(--text-sm);
 		color: var(--text-secondary);
 	}
 
@@ -813,7 +912,7 @@
 	.sj-daq__actions {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: var(--space-2);
 		flex-wrap: wrap; /* de +35% expansion: buttons wrap rather than clip */
 	}
 
@@ -822,72 +921,88 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		padding: 12px;
+		padding: var(--space-3);
 		background: var(--danger-bg);
 		color: var(--danger-fg);
 		border-radius: var(--radius-sm);
-		margin-block-end: 12px;
+		margin-block-end: var(--space-3);
 	}
 	.sj-daq__revoke-note {
-		margin: 4px 0 12px;
-		font-size: var(--text-xs);
+		margin: var(--space-1) 0 var(--space-3);
+		font-size: var(--text-sm);
 		color: var(--text-caption);
 		font-family: var(--font-sans);
 	}
 	.sj-daq__revoke-input {
-		margin-block-start: 12px;
+		margin-block-start: var(--space-3);
 	}
 	.sj-daq__revoke-hint {
-		margin: 4px 0 0;
-		font-size: var(--text-xs);
+		margin: var(--space-1) 0 0;
+		font-size: var(--text-sm);
 		color: var(--success-fg);
 		font-family: var(--font-sans);
 	}
 	.sj-daq__revoke-error {
-		margin-block-start: 10px;
-		padding: 8px 10px;
+		margin-block-start: var(--space-3);
+		padding: var(--space-2) var(--space-3);
 		background: var(--danger-bg);
 		color: var(--danger-fg);
 		border-radius: var(--radius-sm);
 		font-size: var(--text-sm);
 		font-family: var(--font-sans);
-	}
-
-	/* First-time info */
-	.sj-daq__first-time {
-		margin: 0;
-		font-family: var(--font-sans);
-		font-size: var(--text-sm);
-		color: var(--text-primary);
 	}
 
 	/* Mobile card list — rendered only when JS compact flag is true */
 	.sj-daq__card-list {
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
-		padding-block: 8px;
+		gap: var(--space-2);
+		padding-block: var(--space-2);
 	}
 	.sj-daq__card-meta {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
-		margin-block-end: 12px;
+		gap: var(--space-1);
+		margin-block-end: var(--space-3);
 	}
 	.sj-daq__card-device {
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
 		font-family: var(--font-sans);
+		overflow-wrap: anywhere;
 	}
 	/* Card action row: full-width, buttons grow equally, ≥44px touch target */
 	.sj-daq__card-actions {
 		display: flex;
-		gap: 6px;
+		gap: var(--space-2);
 		flex-wrap: wrap;
 	}
 	.sj-daq__card-actions :global(button) {
 		flex: 1;
-		min-height: 44px;
+		min-height: var(--touch-target-min);
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-daq__header-right :global(button),
+		.sj-daq__actions :global(button),
+		.sj-daq__card-actions :global(button) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.sj-daq__error,
+		.sj-daq__revoke-error,
+		.sj-daq__revoke-danger,
+		.sj-daq__table-wrap {
+			border: thin solid ButtonBorder;
+		}
+		.sj-daq__table-wrap:focus-visible {
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
+			box-shadow: none;
+		}
 	}
 </style>
