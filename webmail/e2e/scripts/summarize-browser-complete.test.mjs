@@ -10,6 +10,14 @@ import { summarizeBrowserComplete } from './summarize-browser-complete.mjs';
 
 function makePlaywrightReport(cases, { statsDurationMs } = {}) {
 	const report = {
+		errors: [],
+		stats: {
+			startTime: '2026-12-20T04:01:00.000Z',
+			expected: cases.filter((item) => !item.results && (item.status ?? 'passed') === 'passed').length,
+			skipped: cases.filter((item) => item.status === 'skipped').length,
+			unexpected: cases.filter((item) => item.results?.at(-1)?.status === 'failed').length,
+			flaky: cases.filter((item) => item.results?.length > 1 && item.results.at(-1).status === 'passed').length,
+		},
 		suites: cases.map((item) => ({
 			specs: [
 				{
@@ -28,7 +36,7 @@ function makePlaywrightReport(cases, { statsDurationMs } = {}) {
 		})),
 	};
 	if (statsDurationMs !== undefined) {
-		report.stats = { duration: statsDurationMs };
+		report.stats.duration = statsDurationMs;
 	}
 	return report;
 }
@@ -111,6 +119,106 @@ test('a passing six-phase matrix leaves the workflow budget pending', () => {
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+// #797. A previous pass in verdict.json cannot authorize contradictory
+// Playwright counters or replace a missing field in the actual report.
+for (const [name, phase, change] of [
+	['a runner error', 'meet', (r) => { r.errors.push({ message: 'private runner diagnostic' }); }],
+	['missing errors', 'main', (r) => { delete r.errors; }],
+	['malformed errors', 'ca', (r) => { r.errors = {}; }],
+	['a missing stats object', 'csp', (r) => { delete r.stats; }],
+	['a reported failure', 'onboarding', (r) => { r.stats.unexpected = 1; }],
+	['a reported flake', 'user-parallel', (r) => { r.stats.flaky = 1; }],
+	['string zero', 'meet', (r) => { r.stats.unexpected = '0'; }],
+	['boolean false', 'ca', (r) => { r.stats.flaky = false; }],
+	['skips counted as passes', 'main', (r) => { r.stats.expected = 3; }],
+	['underreported skips', 'main', (r) => { r.stats.skipped = 0; }],
+	['swapped classifications with the same total', 'main', (r) => {
+		r.stats.expected = 1;
+		r.stats.skipped = 2;
+	}],
+	...['unexpected', 'flaky', 'expected', 'skipped'].map((key) =>
+		['missing stats.' + key, 'user-parallel', (r) => { delete r.stats[key]; }]),
+]) {
+	test('the step summary rejects ' + name, (t) => {
+		const dir = createFullFixture();
+		t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const file = path.join(dir, phase + '.json');
+		const report = JSON.parse(fs.readFileSync(file, 'utf8'));
+		change(report);
+		writeJSON(file, report);
+		const summary = summarizeBrowserComplete({ resultsDir: dir, requireVerdict: true });
+		assert.equal(summary.status, 'FAIL');
+		assert.equal(summary.graduation.zeroRetryFlakes, false);
+		assert.match(summary.markdown, new RegExp(phase + '.*(invalid|report|error|stats|count)', 'i'));
+		assert.doesNotMatch(summary.markdown, /private runner diagnostic/);
+		assertWorkflowPending(summary.markdown);
+	});
+}
+
+for (const [name, change] of [
+	['an omitted phase', (v) => { delete v.phases.main; }],
+	['a missing phase map', (v) => { delete v.phases; }],
+	['a narrowed inventory', (v) => { v.phases.main.expected = 2; }],
+	['a wrong pass count', (v) => { v.phases.main.passed = 3; }],
+	['a wrong skip count', (v) => { v.phases.main.skipped = 0; }],
+	['a missing zero count', (v) => { delete v.phases.meet.skipped; }],
+]) {
+	test('the step summary rejects ' + name + ' in a passing verdict', (t) => {
+		const dir = createFullFixture();
+		t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const file = path.join(dir, 'verdict.json');
+		const verdict = JSON.parse(fs.readFileSync(file, 'utf8'));
+		change(verdict);
+		writeJSON(file, verdict);
+		for (const requireVerdict of [true, false]) {
+			const summary = summarizeBrowserComplete({ resultsDir: dir, requireVerdict });
+			assert.equal(summary.status, 'FAIL');
+			assert.equal(summary.graduation.zeroRetryFlakes, false);
+			assertWorkflowPending(summary.markdown);
+		}
+	});
+}
+
+test('local summary without a verdict still checks each supplied report', (t) => {
+	const dir = createFullFixture();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	fs.unlinkSync(path.join(dir, 'verdict.json'));
+	assert.equal(summarizeBrowserComplete({ resultsDir: dir }).status, 'PASS');
+	const file = path.join(dir, 'main.json');
+	const report = JSON.parse(fs.readFileSync(file, 'utf8'));
+	report.stats.skipped = 0;
+	writeJSON(file, report);
+	assert.equal(summarizeBrowserComplete({ resultsDir: dir }).status, 'FAIL');
+});
+
+test('a main phase containing only skips cannot support a passing summary', (t) => {
+	const dir = createFullFixture();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	fs.unlinkSync(path.join(dir, 'verdict.json'));
+	writeJSON(path.join(dir, 'main.json'), makePlaywrightReport([{ status: 'skipped' }], { statsDurationMs: 10 }));
+	assert.equal(summarizeBrowserComplete({ resultsDir: dir }).status, 'FAIL');
+});
+
+test('the hosted summary CLI reports failure without publishing a raw runner error', (t) => {
+	const dir = createFullFixture();
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'meet.json');
+	const report = JSON.parse(fs.readFileSync(file, 'utf8'));
+	report.errors.push({ message: 'private runner diagnostic' });
+	writeJSON(file, report);
+	const script = fileURLToPath(new URL('./summarize-browser-complete.mjs', import.meta.url));
+	const summaryFile = path.join(dir, 'step-summary.md');
+	const result = spawnSync(process.execPath, [script, '--require-verdict', dir], {
+		env: { ...process.env, GITHUB_STEP_SUMMARY: summaryFile }, encoding: 'utf8',
+	});
+	assert.ifError(result.error);
+	assert.equal(result.status, 0, result.stderr);
+	const markdown = fs.readFileSync(summaryFile, 'utf8');
+	assert.match(markdown, /\*\*FAIL\*\*/);
+	assert.match(markdown, /- \[ \] Zero retry-flakes/);
+	assert.doesNotMatch(markdown + result.stdout + result.stderr, /private runner diagnostic/);
 });
 
 for (const [name, index, results] of [
