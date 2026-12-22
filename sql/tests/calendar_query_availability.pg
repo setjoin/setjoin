@@ -2,7 +2,7 @@
 -- constrained application role. No fixture writes survive this transaction.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(96);
+SELECT plan(100);
 
 SELECT has_function('public', 'calendar_query_availability',
   ARRAY['bigint','bigint','bigint[]','jsonb','integer','text'],
@@ -20,6 +20,50 @@ SELECT ok(EXISTS (
        SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
         WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')
 ), 'stable scoped worker reader returns one JSON document, executable by app, never PUBLIC');
+-- V008 and V009 expose only reviewed live metadata. The existing availability
+-- controls above stay intact; these complementary checks cover the invoker
+-- routine and the remaining signature, ACL and UTC settings of the definer.
+SELECT ok(to_regprocedure('public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer)') IS NOT NULL,
+  'the existing free-slot routine keeps all nine typed arguments');
+SELECT ok(EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = to_regprocedure('public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer)')
+     AND p.proargnames = ARRAY['p_mailbox_id','p_user_ids','p_start','p_end','p_duration_minutes','p_slot_interval_min','p_working_start','p_working_end','p_max_slots']::text[]
+     AND p.pronargdefaults = 5
+     AND p.prorettype = 'jsonb'::regtype AND NOT p.proretset
+     AND p.proallargtypes IS NULL AND p.proargmodes IS NULL
+     AND NOT p.prosecdef
+     AND pg_get_userbyid(p.proowner) <> 'setjoin_app'
+), 'the free-slot invoker keeps its complete signature, jsonb output and non-definer role without application ownership');
+SELECT ok(EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = to_regprocedure('public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer)')
+     AND has_function_privilege('setjoin_app', p.oid, 'EXECUTE')
+     AND has_function_privilege('setjoin_worker', p.oid, 'EXECUTE')
+     AND has_function_privilege(pg_get_userbyid(p.proowner), p.oid, 'EXECUTE')
+     AND NOT EXISTS (
+       SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
+        WHERE a.privilege_type <> 'EXECUTE'
+           OR a.grantee NOT IN (p.proowner, 'setjoin_app'::regrole::oid, 'setjoin_worker'::regrole::oid)
+           OR (a.is_grantable AND a.grantee <> p.proowner))
+), 'the free-slot invoker grants EXECUTE only to application, owner and worker, never PUBLIC');
+SELECT ok(EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = to_regprocedure('public.calendar_query_availability(bigint,bigint,bigint[],jsonb,integer,text)')
+     AND p.proargnames = ARRAY['p_mailbox_id','p_actor_user_id','p_person_ids','p_windows','p_duration_minutes','p_time_zone']::text[]
+     AND p.pronargdefaults = 0
+     AND p.proallargtypes IS NULL AND p.proargmodes IS NULL
+     AND has_function_privilege('setjoin_worker', p.oid, 'EXECUTE')
+     AND has_function_privilege('setjoin_owner', p.oid, 'EXECUTE')
+     AND EXISTS (
+       SELECT 1 FROM unnest(p.proconfig) AS s(setting)
+        WHERE lower(replace(setting, ' ', '')) = 'timezone=utc')
+     AND NOT EXISTS (
+       SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
+        WHERE a.privilege_type <> 'EXECUTE'
+           OR a.grantee NOT IN (p.proowner, 'setjoin_app'::regrole::oid, 'setjoin_owner'::regrole::oid)
+           OR (a.is_grantable AND a.grantee <> p.proowner))
+), 'the availability reader keeps its named signature without extra output columns, UTC setting and explicit application, owner and worker execution');
 
 -- Only the uninstalled method returns SQL NULL here. This lets every assertion
 -- report its result during the first red without a cascade of undefined calls.

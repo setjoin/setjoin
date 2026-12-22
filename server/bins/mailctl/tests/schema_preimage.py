@@ -11,6 +11,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+import calendar_schedule_upgrade as scheduling
 import compliance_hold as hold
 import deleted_retention as retention
 import mailbox_entitlement as mailbox
@@ -150,6 +151,7 @@ def load_owned_catalog(
     v004_adapters=False,
     v005_identity=False,
     v006_retention=False,
+    calendar_predecessor=False,
 ):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
@@ -207,6 +209,8 @@ def load_owned_catalog(
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
         load("--single-transaction", "--file", str(retention.PREDECESSOR))
+    if calendar_predecessor:
+        load("--single-transaction", "--file", str(scheduling.PREDECESSOR))
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
     load(
@@ -378,6 +382,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     v005 = product and len(CATALOG) >= 5
     v006 = product and len(CATALOG) >= 6
     v007 = product and len(CATALOG) >= 7
+    v008 = product and len(CATALOG) >= 8
+    v009 = product and len(CATALOG) >= 9
     prefixes = []
     if product:
         prefixes.append(CATALOG[:2])
@@ -399,6 +405,12 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     if v007:
         assert CATALOG[6] == (7, retention.V007)
         prefixes.append(CATALOG[:6])
+    if v008:
+        assert CATALOG[7] == (8, "V008__continuous_calendar_windows.sql")
+        prefixes.append(CATALOG[:7])
+    if v009:
+        assert CATALOG[8] == (9, "V009__calendar_availability.sql")
+        prefixes.append(CATALOG[:8])
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
@@ -447,6 +459,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 old_identity = v006 and (start < 5 or (start == 5 and historical))
                 check_retention = v007 and start == 6
                 old_retention = check_retention and historical
+                check_scheduling = (v008 and start == 7) or (v009 and start == 8)
                 load_owned_catalog(
                     dsn,
                     prefix,
@@ -455,6 +468,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     v004_adapters=old_adapters,
                     v005_identity=old_identity,
                     v006_retention=old_retention,
+                    calendar_predecessor=check_scheduling and historical,
                 )
                 check_catalog(dsn, prefix)
                 if product:
@@ -488,6 +502,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     )
                     if start == 4 and historical:
                         installed_probes(dsn, owner, adapters, 5)
+                if check_scheduling:
+                    calendar = scheduling.snapshot(dsn, version=start, historical=historical)
                 for case in [*checks, success]:
                     check_catalog(dsn, prefix)
                     step = dict(case, schema_from=start)
@@ -505,6 +521,10 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         step["retention_oid"] = mail["functions"][retention.SWEEP][
                             "oid"
                         ]
+                    if check_scheduling and case.get("schema_fault"):
+                        found = calendar["functions"]
+                        step["calendar_find_oid"] = found[scheduling.FIND]["oid"]
+                        step["calendar_avail_oid"] = found.get(scheduling.AVAIL, {}).get("oid")
                     exercise(step, owner)
                     applied = case is success
                     if product:
@@ -525,12 +545,21 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         retention.verify_step(
                             dsn, mail, legacy=old_retention, applied=applied
                         )
+                    if check_scheduling:
+                        scheduling.verify_step(
+                            dsn, calendar, latest=CATALOG[-1][0], historical=historical, applied=applied
+                        )
                     check_catalog(dsn, CATALOG if applied else prefix)
                 if check_retention:
                     # The current-target CLI reprovisions even with no pending step.
                     installed = retention.snapshot(dsn, legacy=False)
                     exercise(current, owner)
                     assert retention.snapshot(dsn, legacy=False) == installed
+                    check_catalog(dsn, CATALOG)
+                if check_scheduling:
+                    installed = scheduling.snapshot(dsn, version=CATALOG[-1][0])
+                    exercise(current, owner)
+                    assert scheduling.snapshot(dsn, version=CATALOG[-1][0]) == installed
                     check_catalog(dsn, CATALOG)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
