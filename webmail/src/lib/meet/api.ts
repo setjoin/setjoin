@@ -3,6 +3,7 @@
 // DPoP machinery (httpRequest/typedFetch) via problemFetch rather than
 // re-implementing it.
 import { problemFetch, ProblemError } from '$lib/http';
+import { isMeetingCode } from './links';
 
 const BASE = '/api/meet';
 const PUBLIC_BASE = '/api/public/meet';
@@ -17,7 +18,7 @@ const PUBLIC_BASE = '/api/public/meet';
 export const MeetError = ProblemError;
 export type MeetError = ProblemError;
 
-const { fetch: meetFetch, fetchVoid: meetFetchVoid } = problemFetch(BASE);
+const { fetch: meetFetch, fetchVoid: meetFetchVoid, fetchResponse: meetResponse } = problemFetch(BASE);
 const { fetch: meetPublicFetch } = problemFetch(PUBLIC_BASE);
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
@@ -259,8 +260,24 @@ export interface JoinResult extends MeetToken {
 
 // ── authed routes (Task 10) ───────────────────────────────────────────────
 
-export const createMeeting = (body: CreateMeetingBody) =>
-	meetFetch<CreateMeetingResult>('', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) });
+export async function createMeeting(body: CreateMeetingBody): Promise<CreateMeetingResult> {
+	const response = await meetResponse('', {
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body)
+	});
+	// The landing page opens by ID and Chat opens by slug. Neither can act
+	// on an unconfirmed creation or a partially decoded receipt.
+	const result: Partial<CreateMeetingResult> | null = await response.json();
+	if (response.status !== 201 || !result || !Number.isSafeInteger(result.meetingId) ||
+		typeof result.meetingId !== 'number' || result.meetingId <= 0 || !isMeetingCode(result.slug) ||
+		typeof result.roomName !== 'string' || !result.roomName.trim() ||
+		(result.chatChannelId !== null && (typeof result.chatChannelId !== 'number' ||
+			!Number.isSafeInteger(result.chatChannelId) || result.chatChannelId <= 0))) {
+		throw new Error('Unconfirmed meeting creation');
+	}
+	return {
+		meetingId: result.meetingId, slug: result.slug, roomName: result.roomName, chatChannelId: result.chatChannelId
+	};
+}
 
 /** "My meetings" — owner or participant, not ended-older-than-24h (meeting_list). */
 export const listMeetings = () => meetFetch<Meeting[]>('').then((list) => list.map(normalizeMeeting));
