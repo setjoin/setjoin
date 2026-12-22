@@ -635,6 +635,7 @@
 	}
 
 	function beginEditor() {
+		meetingUnconfirmed = false;
 		draftAtOpen = draftValue();
 		dialogError = '';
 		invalidField = null;
@@ -991,9 +992,6 @@
 			} else {
 				await updateEvent(change.id, { isMeeting: false });
 			}
-			if (!alive) return;
-			closeModal();
-			await refreshEvents();
 		} catch (e) {
 			if (!alive) return;
 			const refused = e instanceof meetApi.MeetError && e.status >= 400 && e.status < 500 &&
@@ -1002,9 +1000,14 @@
 			meetingUnconfirmed = meetingUnconfirmed || !refused;
 			const message = meetingUnconfirmed ? 'calendar.meet.unconfirmed' : 'calendar.meet.refused';
 			await showDialogError(`${t(message)} ${parseError(e).message}`);
+			return;
 		} finally {
 			savingMeeting = false;
 		}
+		if (!alive) return;
+		closeModal();
+		// The meeting receipt is final. Refresh failures belong to the calendar list.
+		await refreshEvents();
 	}
 
 	async function saveEvent() {
@@ -1409,13 +1412,14 @@
 			// to exact instants, including offset changes, before asking the
 			// server for its ranked slots within the window.
 			const slots: FreeSlot[] = [];
+			let freeCount = 0;
 			const day = new SvelteDate(next ?? start.getTime());
 			day.setHours(0, 0, 0, 0);
 			const first = day.getTime();
 			let through = first;
 			// Count even dates with no usable interval. Keep work bounded for
 			// arbitrarily long ranges and advance by local dates across DST.
-			for (let i = 0; i < SEARCH_DAYS && day < end && slots.length < SLOT_LIMIT; i++) {
+			for (let i = 0; i < SEARCH_DAYS && day < end && freeCount < SLOT_LIMIT; i++) {
 				through = day.getTime();
 				const key = localDayKey(day);
 				const opens = readLocalMinute(`${key}T${schedulingWorkStart}`);
@@ -1430,10 +1434,15 @@
 					const result = await findFreeSlots({
 						userIds: [mailbox], start: from.toISOString(), end: to.toISOString(),
 						durationMinutes: schedulingDuration, workingStartTime: '00:00',
-						workingEndTime: '24:00', maxSlots: SLOT_LIMIT - slots.length
+						workingEndTime: '24:00', maxSlots: SLOT_LIMIT
 					});
 					if (!current()) return;
-					slots.push(...result);
+					// Conflicts are fallback suggestions. They must not displace a free
+					// time later in this page or exhaust the search on a busy day.
+					for (const slot of result) {
+						slots.push(slot);
+						if (slot.conflictCount === 0) freeCount++;
+					}
 				}
 				day.setDate(day.getDate() + 1);
 			}
@@ -1442,7 +1451,9 @@
 			const nextOpen = readLocalMinute(`${localDayKey(day)}T${schedulingWorkStart}`);
 			const hasMore = day < end && (!nextOpen || end.getTime() - nextOpen.getTime() >= schedulingDuration * 60000);
 			checkedDates = { from: first, through, next: hasMore ? day.getTime() : null };
-			freeSlots = slots;
+			freeSlots = slots.sort((a, b) =>
+				a.conflictCount - b.conflictCount || b.score - a.score || Date.parse(a.start) - Date.parse(b.start)
+			).slice(0, SLOT_LIMIT);
 			if (!slots.length) schedulingError = t('calendar.scheduling.none');
 		} catch (e) {
 			if (current()) schedulingError = parseError(e).message;
@@ -1912,7 +1923,7 @@
 				</div>
 				{#if !form.allDay}
 					<div class="form-group">
-						<Input label={t('calendar.start_time')} type="time" bind:value={form.endTime} error={invalidField === 'endTime' ? dialogError : undefined} />
+						<Input label={t('calendar.end_time')} type="time" bind:value={form.endTime} error={invalidField === 'endTime' ? dialogError : undefined} />
 					</div>
 				{/if}
 			</div>
