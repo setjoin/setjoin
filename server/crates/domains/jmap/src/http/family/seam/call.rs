@@ -1976,6 +1976,11 @@ mod db {
              sharing ACLs/defaults inside calendar_free_busy",
         ),
         (
+            "calendar_query_availability",
+            "p_person_ids",
+            "calendar_query_availability.sql:120-156: resolve positional targets from the caller's visible directory, primary mailbox, live eligibility and sharing ACLs after checking the bound actor and mailbox",
+        ),
+        (
             "calendar_find_free_slots",
             "p_user_ids",
             "calendar_freebusy.sql:643,686: delegates to calendar_free_busy under caller mailbox ($1)",
@@ -2095,6 +2100,9 @@ mod db {
         ("calendar_import_ics", "p_strategy", "calendar_import_ics.sql:20: conflict strategy enum payload"),
         ("calendar_free_busy", "p_start", "calendar_freebusy.sql:548: time bound"),
         ("calendar_free_busy", "p_end", "calendar_freebusy.sql:548: time bound"),
+        ("calendar_query_availability", "p_windows", "calendar_query_availability.sql:77-118: validated time bounds"),
+        ("calendar_query_availability", "p_duration_minutes", "calendar_query_availability.sql:65-83: requested slot length"),
+        ("calendar_query_availability", "p_time_zone", "calendar_query_availability.sql:75-83,435-442: display zone for scoring"),
         ("calendar_find_free_slots", "p_start", "calendar_freebusy.sql:643: time bound"),
         ("calendar_find_free_slots", "p_end", "calendar_freebusy.sql:643: time bound"),
         ("calendar_find_free_slots", "p_duration_minutes", "calendar_freebusy.sql:643: slot duration"),

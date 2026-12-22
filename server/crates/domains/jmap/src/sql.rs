@@ -1498,6 +1498,17 @@ pub const FAMILY_CALENDAR_FREE_BUSY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const FAMILY_CALENDAR_QUERY_AVAILABILITY: SqlContract = SqlContract {
+    id: "jmap.family.calendar_query_availability",
+    domain: "jmap",
+    sql: "SELECT calendar_query_availability($1,$2,$3::bigint[],$4::text::jsonb,$5,$6)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY, Type::TEXT, Type::INT4, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const FAMILY_CALENDAR_FIND_FREE_SLOTS: SqlContract = SqlContract {
     id: "jmap.family.calendar_find_free_slots",
     domain: "jmap",
@@ -2519,6 +2530,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     FAMILY_CALENDAR_FINALIZE_CREATE_INVITES,
     FAMILY_CALENDAR_IMPORT_ICS,
     FAMILY_CALENDAR_FREE_BUSY,
+    FAMILY_CALENDAR_QUERY_AVAILABILITY,
     FAMILY_CALENDAR_FIND_FREE_SLOTS,
     FAMILY_JMAP_CALENDAR_EVENT_RSVP,
     FAMILY_JMAP_CALENDAR_EVENT_COUNTER,
@@ -2760,6 +2772,10 @@ pub(crate) const FAMILY_CONTRACTS: &[(&str, &SqlContract)] = &[
     ),
     ("FAMILY_CALENDAR_IMPORT_ICS", &FAMILY_CALENDAR_IMPORT_ICS),
     ("FAMILY_CALENDAR_FREE_BUSY", &FAMILY_CALENDAR_FREE_BUSY),
+    (
+        "FAMILY_CALENDAR_QUERY_AVAILABILITY",
+        &FAMILY_CALENDAR_QUERY_AVAILABILITY,
+    ),
     (
         "FAMILY_CALENDAR_FIND_FREE_SLOTS",
         &FAMILY_CALENDAR_FIND_FREE_SLOTS,
