@@ -731,14 +731,23 @@ pub const SESSION_EFFECTIVE_CAPS: SqlContract = SqlContract {
 pub const SESSION_PURGE_DAYS: SqlContract = SqlContract {
     id: "jmap.session_purge_days",
     domain: "jmap",
-    sql: "SELECT COALESCE(mb.deleted_purge_days,COALESCE(NULLIF((SELECT value #>> '{}' FROM system_config WHERE key='deleted_items_purge_days'),'0')::int,30),30), \
-          COALESCE(mb.spam_purge_days,COALESCE(NULLIF((SELECT value #>> '{}' FROM system_config WHERE key='spam_purge_days'),'0')::int,30),30) \
+    sql: "SELECT public.effective_deleted_purge_days(mb.deleted_purge_days,c.value,c.encrypted) AS days \
+          FROM mailboxes mb LEFT JOIN system_config c ON c.key='deleted_items_purge_days' \
+          WHERE mb.id=$1",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::named("days", Type::INT4)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SESSION_SPAM_PURGE_DAYS: SqlContract = SqlContract {
+    id: "jmap.session_spam_purge_days",
+    domain: "jmap",
+    sql: "SELECT COALESCE(mb.spam_purge_days,COALESCE(NULLIF((SELECT value #>> '{}' FROM system_config WHERE key='spam_purge_days'),'0')::int,30),30) \
           FROM mailboxes mb WHERE mb.id=$1",
     params: &[Type::INT8],
-    columns: &[
-        ColumnSpec::unnamed(Type::INT4),
-        ColumnSpec::unnamed(Type::INT4),
-    ],
+    columns: &[ColumnSpec::unnamed(Type::INT4)],
     scope: SqlScope::MailboxReadOnly,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -2650,6 +2659,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SESSION_DELEGATED,
     SESSION_EFFECTIVE_CAPS,
     SESSION_PURGE_DAYS,
+    SESSION_SPAM_PURGE_DAYS,
     SESSION_BRANDING,
     SESSION_HELP_EMAIL,
     SESSION_FEATURE_TOGGLES,

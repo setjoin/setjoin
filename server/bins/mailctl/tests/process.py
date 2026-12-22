@@ -394,6 +394,14 @@ def main():
     for case in cases:
         try:
             verify(case, observe(args.binary, case))
+            if case["name"] == "c-exchange-a0-report":
+                # Reuse the exact collector input and timestamp in a fresh output directory.
+                localized_args = case["args"].copy()
+                position = localized_args.index("--locale") + 1
+                assert localized_args[position] == "en-US"
+                localized_args[position] = "zh-CN"
+                localized = {**case, "args": localized_args}
+                verify(localized, observe(args.binary, localized))
         except Exception as exc:
             raise AssertionError(f"mailctl {case['name']} failed") from exc
         completed.add(case["name"])

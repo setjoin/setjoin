@@ -28,10 +28,14 @@ describe('admin content search', () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		await fireEvent.input(screen.getByPlaceholderText('Keywords (body/subject search)'), { target: { value: 'phishing' } });
 		await fireEvent.input(screen.getByPlaceholderText('From address'), { target: { value: 'attacker@test' } });
-		const dates = screen.getAllByDisplayValue('') as HTMLInputElement[];
-		const dateInputs = dates.filter((input) => input.type === 'date');
-		await fireEvent.input(dateInputs[0], { target: { value: '2026-01-01' } });
-		await fireEvent.input(dateInputs[1], { target: { value: '2026-01-31' } });
+		const start = screen.getByLabelText('Start date');
+		const end = screen.getByLabelText('End date');
+		expect(start).toHaveAttribute('type', 'date');
+		expect(end).toHaveAttribute('type', 'date');
+		await fireEvent.input(start, { target: { value: '2026-01-01' } });
+		await fireEvent.input(end, { target: { value: '2026-01-31' } });
+		expect(start).toHaveAccessibleName('Start date');
+		expect(end).toHaveAccessibleName('End date');
 		await fireEvent.keyDown(screen.getByPlaceholderText('Keywords (body/subject search)'), { key: 'Enter' });
 		expect(await screen.findByText('Phishing notice')).toBeInTheDocument();
 		const [, options] = api.fetch.mock.calls[0] as [string, RequestInit];

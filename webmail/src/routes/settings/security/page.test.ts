@@ -282,6 +282,8 @@ describe('security settings — structural (Task 11)', () => {
 		render(SecurityPage);
 		await waitFor(() => {
 			expect(screen.getByText('Security score')).toBeTruthy();
+			expect(screen.getByText('Passed')).toBeVisible();
+			expect(screen.getByText('Needs attention')).toBeVisible();
 		});
 		const progressBar = document.querySelector('[role="progressbar"]');
 		expect(progressBar).toBeTruthy();

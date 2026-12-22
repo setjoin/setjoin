@@ -193,6 +193,19 @@ Tests check the device timestamp
 and the effective offline policy returned for a registered device.
 An unresolved commit returns 503 without a lookup ID.
 
+### Deleted items discovery
+
+The authenticated member document at `/.well-known/jmap` reports
+`purgeConfig.deletedPurgeDays` for the verified primary mailbox. Use the
+[same resolver](../../../../sql/reducers/effective_deleted_purge_days.sql)
+as the worker. Publish zero as a number when scheduled purging is off.
+Omit only this field on an unknown setting, failed read or undecodable
+result. Read `spamPurgeDays` independently. Keep the guest document and
+delegated-account boundaries unchanged. The [discovery cases](../../../bins/setjoind/tests/jmap_other.rs)
+exercise both keys against the real session endpoint.
+
+### Blob upload and download
+
 Upload stages the measured bytes, calls `blob_upload_account` with the
 authenticated actor and quota policy, and promotes the canonical object
 after commit. Upload writes no mailbox audit.

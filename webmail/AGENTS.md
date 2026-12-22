@@ -16,24 +16,27 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - [3. Local Contracts](DOX.md#3-local-contracts)
   - [Svelte 5 runes (all files)](DOX.md#svelte-5-runes-all-files)
   - [TypeScript](DOX.md#typescript)
-  - [Accessibility](DOX.md#accessibility)
+  - [Accessibility](DOX.md#accessibility) covers visible filter labels, status text and forced colors.
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
   - [e2e suite](DOX.md#e2e-suite), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
-  - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api)
-  - [i18n](DOX.md#i18n)
+  - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
+  - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
+  - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links
+  - [i18n and calendar date formatting](DOX.md#i18n)
   - [App/feature gating](DOX.md#appfeature-gating)
   - [Native bridge (C0)](DOX.md#native-bridge-c0)
   - [Dependency policy](DOX.md#dependency-policy)
   - [Commit discipline](DOX.md#commit-discipline)
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
-  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte)
+  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — guest Meet links wait for discovery before mounting
   - [Login (`src/routes/+page.svelte`)](DOX.md#login-srcroutespagesvelte)
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte)
+  - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)
-  - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
-  - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte)
+  - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte), agenda printing and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
+  - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — contact editing, merge and deletion receipts
   - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — create confirmation, board refresh and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)
@@ -41,11 +44,13 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1)
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
   - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only)
-  - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording)
+  - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording) — joining by link, checking creation receipts and leaving the public wait
   - [Apps launcher (`src/routes/apps/+page.svelte`)](DOX.md#apps-launcher-srcroutesappspagesvelte)
   - [Downloads (`src/routes/downloads/+page.svelte`)](DOX.md#downloads-srcroutesdownloadspagesvelte)
   - [User settings and live personal rule previews](DOX.md#user-settings)
+  - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
+    - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
     - [Personal sync issues](DOX.md#personal-sync-issues-and-retries-756), [delegated mail writes](DOX.md#delegated-offline-writes), [device cleanup](DOX.md#device-cleanup-and-sign-in) and [draft ownership](DOX.md#draft-and-message-ownership)
 - [5. Work Guidance](DOX.md#5-work-guidance)

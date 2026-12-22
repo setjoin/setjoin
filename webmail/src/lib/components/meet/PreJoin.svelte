@@ -83,9 +83,19 @@
 	let blurOn = $state(loadBlurPref());
 	let blurSupported = $derived(isBlurAvailable(codec));
 	let localVideoTrack = $state<LocalVideoTrack | null>(null);
+	let previewGeneration = 0;
+	let blurGeneration = 0;
+	let disposed = false;
+
+	function releaseBlur(track: LocalVideoTrack | null) {
+		if (!track) return;
+		track.detach();
+		void setBlur(track, false);
+	}
 
 	async function refreshBlurPreview(): Promise<void> {
-		localVideoTrack?.detach();
+		const generation = ++blurGeneration;
+		releaseBlur(localVideoTrack);
 		localVideoTrack = null;
 		if (!blurSupported) return;
 		try {
@@ -93,6 +103,10 @@
 			if (!rawTrack) return;
 			const lvt = new LocalVideoTrack(rawTrack);
 			if (blurOn) await setBlur(lvt, true);
+			if (generation !== blurGeneration) {
+				releaseBlur(lvt);
+				return;
+			}
 			localVideoTrack = lvt;
 		} catch {
 			// Blur wrapping must never regress the core device-permission flow
@@ -101,14 +115,19 @@
 			// mistaken for a camera/mic permission failure). The plain
 			// srcObject path (videoEl's $effect, when localVideoTrack is null)
 			// keeps the preview working regardless.
-			localVideoTrack = null;
+			if (generation === blurGeneration) localVideoTrack = null;
 		}
 	}
 
 	async function toggleBlur(): Promise<void> {
 		blurOn = !blurOn;
 		if (localVideoTrack) {
-			const ok = await setBlur(localVideoTrack, blurOn);
+			const track = localVideoTrack;
+			const ok = await setBlur(track, blurOn);
+			if (track !== localVideoTrack) {
+				releaseBlur(track);
+				return;
+			}
 			if (!ok) blurOn = !blurOn; // revert — never claim a state the processor didn't reach
 		}
 		saveBlurPref(blurOn);
@@ -139,7 +158,9 @@
 	});
 
 	function stopPreview(): void {
-		localVideoTrack?.detach();
+		previewGeneration++;
+		blurGeneration++;
+		releaseBlur(localVideoTrack);
 		localVideoTrack = null;
 		previewStream?.getTracks().forEach((tr) => tr.stop());
 		previewStream = null;
@@ -153,34 +174,50 @@
 	 *  constraints do need a fresh acquisition). */
 	async function acquirePreview(): Promise<void> {
 		stopPreview();
+		const generation = previewGeneration;
 		try {
 			const stream = await navigator.mediaDevices.getUserMedia({
 				audio: audioDeviceId ? { deviceId: { exact: audioDeviceId } } : true,
 				video: videoDeviceId ? { deviceId: { exact: videoDeviceId } } : true,
 			});
+			// A permission prompt may resolve after exit, join or device change.
+			if (generation !== previewGeneration) {
+				for (const track of stream.getTracks()) track.stop();
+				return;
+			}
 			previewStream = stream;
 			deviceState = 'granted';
 			applyTrackEnabled();
 			await refreshBlurPreview();
 		} catch (err) {
+			if (generation !== previewGeneration) return;
 			const name = err instanceof Error ? err.name : '';
 			deviceState = name === 'NotAllowedError' || name === 'PermissionDeniedError' ? 'denied' : 'nodevice';
 		}
 	}
 
-	async function loadDevices(): Promise<void> {
+	async function loadDevices(generation: number): Promise<void> {
+		if (generation !== previewGeneration) return;
 		try {
-			audioInputs = await Room.getLocalDevices('audioinput');
-			videoInputs = await Room.getLocalDevices('videoinput');
+			const audio = await Room.getLocalDevices('audioinput');
+			if (generation !== previewGeneration) return;
+			const video = await Room.getLocalDevices('videoinput');
+			if (generation !== previewGeneration) return;
+			audioInputs = audio;
+			videoInputs = video;
 		} catch {
+			if (generation !== previewGeneration) return;
 			audioInputs = [];
 			videoInputs = [];
 		}
 	}
 
 	onMount(() => {
-		void acquirePreview().then(loadDevices);
+		const acquired = acquirePreview();
+		const generation = previewGeneration;
+		void acquired.then(() => loadDevices(generation));
 		void pickVideoCodec().then((c) => {
+			if (disposed) return;
 			codec = c;
 			probing = false;
 			// blurSupported depends on codec, which only just resolved — the
@@ -190,6 +227,7 @@
 	});
 
 	onDestroy(() => {
+		disposed = true;
 		stopPreview();
 	});
 
@@ -213,6 +251,7 @@
 		micOn = false;
 		camOn = false;
 		savePrefs({ micOn, camOn, audioDeviceId, videoDeviceId });
+		stopPreview();
 		onJoin({ micOn: false, camOn: false, codec, audioDeviceId, videoDeviceId, blurEnabled: blurOn });
 	}
 </script>
@@ -316,7 +355,8 @@
 		flex-direction: column;
 		gap: var(--space-3);
 		align-items: stretch;
-		max-width: 420px;
+		max-width: min(100%, var(--dialog-width));
+		min-width: 0;
 		margin: 0 auto;
 	}
 	.prejoin__preview {
@@ -353,6 +393,7 @@
 	}
 	.prejoin__controls {
 		display: flex;
+		flex-wrap: wrap;
 		gap: var(--space-2);
 		justify-content: center;
 	}
@@ -368,5 +409,21 @@
 		justify-content: center;
 		font-size: var(--text-xs);
 		color: var(--text-caption);
+	}
+	.prejoin :global(.sj-btn) {
+		white-space: normal;
+		overflow-wrap: anywhere;
+		height: auto;
+		min-height: var(--control-height);
+	}
+	.prejoin :global(.sj-btn--lg) {
+		min-height: var(--control-height-lg);
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.prejoin :global(.sj-btn) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
 	}
 </style>
