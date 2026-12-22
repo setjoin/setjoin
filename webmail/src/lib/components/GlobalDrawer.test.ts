@@ -304,6 +304,14 @@ describe('GlobalDrawer', () => {
 		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBe('page');
 	});
 
+	it('announces the pending settings count once while the badge remains visible', () => {
+		render(GlobalDrawer, { ...defaultProps, settingsBadge: 8 });
+		expect(screen.getByRole('button', { name: /Settings.*8/i })).toBeVisible();
+		const badge = screen.getByTestId('settings-drawer-badge');
+		expect(badge).toHaveTextContent('8');
+		expect(badge).toHaveAttribute('aria-hidden', 'true');
+	});
+
 	it('shows visible app badge counts in the accessible names for enabled chat and approvals', async () => {
 		const enabledApps: AppId[] = ['chat', 'approvals'];
 		const { rerender } = render(GlobalDrawer, {

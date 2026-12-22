@@ -141,6 +141,10 @@ describe('AssistDrawer', () => {
 						await fireEvent.click(screen.getByRole('button', { name: t(key) }));
 						await waitFor(() => expect(assistComplete).toHaveBeenCalledTimes(1));
 						const request: { messages: { role: string; content: string }[] } = assistComplete.mock.calls[0][0];
+						expect(request).toMatchObject({
+							locale: { en: 'en-US', zh: 'zh-CN', de: 'de-DE' }[code],
+							context: 'Setjoin admin console'
+						});
 						const system = request.messages.find((message) => message.role === 'system');
 						expect(system?.content ?? '').toMatch(expected);
 					} finally {
