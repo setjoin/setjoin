@@ -105,4 +105,40 @@ describe('About Page — Task 12 restyle', () => {
 		});
 		expect(screen.queryByText('SJ')).toBeNull();
 	});
+
+	it('reports missing database and blob storage health as unknown rather than connected', async () => {
+		vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+			const url = typeof input === 'string' ? input : (input as Request).url;
+			if (url === '/health') {
+				return Promise.resolve({
+					ok: true,
+					status: 200,
+					json: async () => ({
+						status: 'healthy',
+						version: '0.1.0',
+					}),
+					text: async () => '',
+				});
+			}
+			return Promise.resolve({
+				ok: true,
+				status: 200,
+				json: async () => ({}),
+				text: async () => '',
+			});
+		}));
+
+		render(AboutPage);
+
+		await waitFor(() => {
+			expect(screen.getByText('Database')).toBeTruthy();
+			expect(screen.getByText('Blob Storage')).toBeTruthy();
+		});
+
+		for (const label of ['Database', 'Blob Storage']) {
+			const statusItem = screen.getByText(label).parentElement;
+			expect(statusItem?.textContent).toMatch(/unknown|not reported|unavailable/i);
+			expect(statusItem?.textContent).not.toMatch(/connected/i);
+		}
+	});
 });

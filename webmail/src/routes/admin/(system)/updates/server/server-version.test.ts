@@ -35,4 +35,23 @@ describe('read-only server version', () => {
 		expect(await screen.findByText('Server version unavailable')).toBeVisible();
 		expect(screen.queryByText('Up to date')).toBeNull();
 	});
+
+	it('retries a failed server version check in place', async () => {
+		vi.mocked(adminSystemVersion)
+			.mockRejectedValueOnce(new Error('Offline'))
+			.mockResolvedValueOnce({
+				version: '2027.1.0', stagedVersion: null,
+				advisory: {
+					status: 'update_available', latestVersion: '2027.2.0',
+					publishedAt: null, expiresAt: null,
+				},
+			});
+		render(Page);
+		expect(await screen.findByText('Server version unavailable')).toBeVisible();
+		const retry = await screen.findByRole('button', { name: /retry|try again|check|refresh|reload/i });
+		retry.click();
+		expect(await screen.findByText('Update available')).toBeVisible();
+		expect(adminSystemVersion).toHaveBeenCalledTimes(2);
+		expect(screen.queryByText('Server version unavailable')).toBeNull();
+	});
 });

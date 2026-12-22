@@ -59,4 +59,37 @@ describe('client updates page', () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load version data.');
 	});
+
+	it('renders each platform device count in the platform distribution', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response({
+				total_devices: 7,
+				up_to_date: 3,
+				outdated: 2,
+				critical: 2,
+				by_version: [{ version: '3.0', count: 7 }],
+				by_platform: [
+					{ platform: 'iOS', count: 6 },
+					{ platform: 'Android', count: 1 },
+					{ platform: 'Windows', count: 0 },
+				],
+			})
+			: response({
+				devices: Array.from({ length: 7 }, (_, index) => ({
+					id: index + 1,
+					name: `Device ${String.fromCharCode(65 + index)}`,
+					platform: index < 6 ? 'iOS' : 'Android',
+					os_version: '18',
+					app_version: '3.0',
+					last_seen: '',
+					status: index < 3 ? 'up to date' : index < 5 ? 'outdated' : 'critical',
+				})),
+			}));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Platform Distribution')).toBeInTheDocument();
+		for (const [name, count] of [['iOS', 6], ['Android', 1], ['Windows', 0]] as const) {
+			const list = screen.getByRole('row', { name: new RegExp(name) });
+			expect(list).toHaveTextContent(new RegExp(name + '\\s*' + count));
+		}
+	});
 });
