@@ -257,7 +257,6 @@
   let publicRoute = $derived(
     page.url.pathname === '/' ||
     page.url.pathname === '/setup' ||
-    page.url.pathname === '/recover' ||
     page.url.pathname.startsWith('/security-event') ||
     page.url.pathname.startsWith('/guest-invite/') ||
     page.url.pathname.startsWith('/book') ||
@@ -344,7 +343,7 @@
   $effect(() => {
     if (!$authInitializing && !$authenticated && $authResolution.state === 'anonymous') {
       const p = page.url.pathname;
-      // '/' is the login page itself; /setup, /recover, /security-event, and
+      // '/' is the login page itself; /setup, /security-event, and
       // /guest-invite/* are the
       // other public landing pages — none should redirect. Redirecting '/' → '/'
       // re-fires this effect on every navigation, an infinite loop that pegs the
@@ -356,7 +355,7 @@
       // second: the guest lobby page — an authenticated visitor who lands
       // there is redirected into the app by the page itself (/meet?slug=…),
       // not by this guard.
-      if (p !== '/' && p !== '/setup' && p !== '/recover' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
+      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
     }
   });
 
@@ -818,7 +817,7 @@
     <button type="button" onclick={() => void checkAuth()}>{t('common.retry')}</button>
   </main>
 {:else}
-  <!-- Unauthenticated: login, setup, recover pages render without shell -->
+  <!-- Unauthenticated public landing pages render without the mail shell. -->
   <main class="sj-unauthenticated-content">
     <svelte:boundary>
       {@render children?.()}

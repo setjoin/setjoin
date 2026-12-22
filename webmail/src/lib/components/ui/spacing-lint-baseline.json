@@ -2065,51 +2065,6 @@
 		"padding: 0.5rem",
 		"width: 8px"
 	],
-	"routes/admin/(mail)/quarantine/+page.svelte": [
-		"gap: 12px",
-		"gap: 4px",
-		"gap: 8px",
-		"gap: 8px",
-		"height: 400px",
-		"height: 400px",
-		"margin-bottom: 12px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin: 4px 0 0",
-		"margin: 8px 0",
-		"margin: 8px 0",
-		"margin: 8px 0 0",
-		"max-width: 320px",
-		"max-width: 980px",
-		"padding: 0 10px",
-		"padding: 0 10px",
-		"padding: 8px",
-		"padding: 8px 12px",
-		"padding: 8px 12px"
-	],
-	"routes/admin/(mail)/retention/+page.svelte": [
-		"gap: 12px",
-		"gap: 12px",
-		"gap: 12px",
-		"gap: 12px",
-		"gap: 4px",
-		"gap: 8px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin-bottom: 4px",
-		"margin-top: 8px",
-		"margin-top: 8px",
-		"margin: -8px 0 4px",
-		"margin: 0 0 12px",
-		"margin: 4px 0 0",
-		"max-width: 980px",
-		"padding: 0 10px",
-		"padding: 0 8px",
-		"padding: 8px 12px",
-		"padding: 8px 12px",
-		"padding: 8px 12px",
-		"padding: 8px 12px"
-	],
 	"routes/admin/(mail)/rules/+page.svelte": [
 		"gap: 6px",
 		"gap: 8px",
@@ -2558,13 +2513,6 @@
 		"padding: 8px 16px",
 		"width: 180px",
 		"width: clamp(280px, 40vw, 390px)"
-	],
-	"routes/quarantine/+page.svelte": [
-		"height: 400px",
-		"max-width: 900px"
-	],
-	"routes/recover/+page.svelte": [
-		"max-width: 1200px"
 	],
 	"routes/security-event/+page.svelte": [
 		"gap: 10px",

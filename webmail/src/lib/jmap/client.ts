@@ -471,7 +471,7 @@ function mailPageContext(options: MailReadContext, signal?: AbortSignal) {
 // errors such as cannotCalculateChanges remain typed for the re-anchor path.
 function mailPageResponse(
   data: JmapResponse,
-  method: "Email/query" | "Email/changes" | "Email/get",
+  method: "Email/query" | "Email/changes" | "Email/get" | "Email/deletedQuery" | "Email/recover" | "Email/purge",
   context: ReturnType<typeof mailPageContext>,
 ): JmapMethodResponse {
   const [entry] = data.methodResponses;
@@ -1490,24 +1490,53 @@ export async function threadGet(
 
 export async function emailDeletedQuery(
   limit?: number,
-  offset?: number,
-): Promise<{ list: unknown[] }> {
-  const data = await jmapCall([
-    ["Email/deletedQuery", { accountId, limit, offset }, "0"],
-  ]);
-  return {
-    list: (data.methodResponses[0][1] as JmapMethodResponse).list ?? [],
-  };
+  position = 0,
+  signal?: AbortSignal,
+  options?: MailReadOptions,
+): Promise<{ list: unknown[]; total?: number; position?: number }> {
+  const context = mailPageContext(options, signal);
+  const data = await jmapCall(
+    [["Email/deletedQuery", { accountId: context.accountId, limit, position }, "0"]],
+    undefined, signal, context.stillCurrent,
+  );
+  const result = mailPageResponse(data, "Email/deletedQuery", context);
+  const { list, ids, total } = result;
+  if (context.stillCurrent) {
+    // Empty query pages have a null aggregate of ids. A missing list or a
+    // mismatched page is never evidence that the mailbox is empty.
+    if (!Array.isArray(list) || result.position !== position ||
+        typeof total !== "number" || !Number.isSafeInteger(total) || total < 0 ||
+        list.length !== Math.min(limit ?? 50, Math.max(0, total - position)) ||
+        !(ids === null && list.length === 0) && (
+          !Array.isArray(ids) || ids.length !== list.length || new Set(ids).size !== ids.length ||
+          ids.some((id, index) => typeof id !== "string" || !/^[1-9]\d{0,18}$/.test(id) ||
+            BigInt(id) > 9223372036854775807n || id !== (list[index] as { id?: unknown } | null)?.id)
+        )) {
+      throw new Error("Unconfirmed deleted mail page");
+    }
+  }
+  return { list: list ?? [], total, position: result.position };
 }
 
-export async function emailRecover(ids: string[]): Promise<JmapMethodResponse> {
-  const data = await jmapCall([["Email/recover", { accountId, ids }, "0"]]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+async function changeDeletedMail(
+  method: "Email/recover" | "Email/purge",
+  ids: string[],
+  options?: MailReadOptions,
+): Promise<JmapMethodResponse> {
+  const context = mailPageContext({ ...options, errorPolicy: "throw" });
+  const data = await jmapCall(
+    [[method, { accountId: context.accountId, ids }, "0"]],
+    undefined, undefined, context.stillCurrent,
+  );
+  return mailPageResponse(data, method, context);
 }
 
-export async function emailPurge(ids: string[]): Promise<JmapMethodResponse> {
-  const data = await jmapCall([["Email/purge", { accountId, ids }, "0"]]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+export async function emailRecover(ids: string[], options?: MailReadOptions): Promise<JmapMethodResponse> {
+  return changeDeletedMail("Email/recover", ids, options);
+}
+
+export async function emailPurge(ids: string[], options?: MailReadOptions): Promise<JmapMethodResponse> {
+  return changeDeletedMail("Email/purge", ids, options);
 }
 
 /**
