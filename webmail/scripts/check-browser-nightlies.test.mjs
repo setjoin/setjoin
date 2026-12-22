@@ -11,7 +11,7 @@ const checker = fileURLToPath(new URL('./check-browser-nightlies.mjs', import.me
 const phases = ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet'];
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-function week(t) {
+function week(t, dates) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'setjoin-nights-'));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	const runs = [];
@@ -21,7 +21,7 @@ function week(t) {
 		run.files[name] = sha(bytes);
 	}
 	for (let day = 1; day <= 7; day++) {
-		const date = '2026-12-0' + day;
+		const date = dates?.[day - 1] ?? '2026-12-0' + day;
 		const run = {
 			id: day,
 			html_url: 'https://github.com/setjoin/setjoin/actions/runs/' + day,
@@ -41,7 +41,7 @@ function week(t) {
 		};
 		fs.mkdirSync(path.join(root, String(run.id)));
 		const verdict = { status: 'pass', manifest: 'webmail/e2e/browser-complete-coverage.json', phases: {} };
-		for (const phase of phases) {
+		for (const [index, phase] of phases.entries()) {
 			const specs = [{
 				file: phase + '.spec.ts', line: 1, column: 1, title: 'ordinary case',
 				tests: [{ projectName: 'chromium', results: [{ status: 'passed', retry: 0 }] }],
@@ -56,7 +56,10 @@ function week(t) {
 			verdict.phases[phase] = { expected: specs.length, passed: 1, skipped };
 			store(run, phase, {
 				errors: [], suites: [{ specs }],
-				stats: { startTime: date + 'T04:01:00.000Z', duration: 1000, expected: 1, skipped, unexpected: 0, flaky: 0 },
+				stats: {
+					startTime: date + 'T04:0' + (index + 1) + ':00.000Z',
+					duration: 1000, expected: 1, skipped, unexpected: 0, flaky: 0,
+				},
 			});
 		}
 		store(run, 'timing', { wallClockSeconds: 600 });
@@ -212,12 +215,37 @@ test('a delayed schedule belongs to its UTC creation day even when the job cross
 	run.created_at = '2026-12-07T23:58:00Z';
 	run.run_started_at = '2026-12-07T23:59:00Z';
 	run.updated_at = '2026-12-08T00:09:00Z';
-	for (const phase of phases) {
-		change(sample, 7, phase, (r) => { r.stats.startTime = '2026-12-08T00:01:00.000Z'; });
+	for (const [index, phase] of phases.entries()) {
+		change(sample, 7, phase, (r) => { r.stats.startTime = '2026-12-08T00:0' + index + ':00.000Z'; });
 	}
-	assert.equal(sample.check().status, 0);
+	const result = sample.check();
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(JSON.parse(result.stdout).nights[6].date, '2026-12-07');
 	assert.equal(sample.check('2026-02-29').status, 2);
 	assert.equal(sample.check('2026-12-7').status, 2);
+});
+
+test('the UTC window includes leap day and a schedule created at midnight', (t) => {
+	const dates = ['2024-02-26', '2024-02-27', '2024-02-28', '2024-02-29', '2024-03-01', '2024-03-02', '2024-03-03'];
+	const sample = week(t, dates);
+	sample.runs[3].created_at = '2024-02-29T00:00:00Z';
+	const result = sample.check('2024-03-03');
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(JSON.parse(result.stdout).nights.map((night) => night.date), dates);
+});
+
+test('a four-digit end date must yield seven distinct four-digit UTC dates', (t) => {
+	// An expanded ISO year would truncate all seven dates to one month prefix.
+	const sample = week(t, ['+010000-01-03']);
+	sample.runs.splice(1);
+	for (const through of ['+010000-01-07', '-000001-12-31', '0000-01-06']) {
+		const result = sample.check(through);
+		assert.equal(result.status, 2, through);
+		assert.equal(result.stdout, '');
+	}
+	const earliest = sample.check('0000-01-07');
+	held(earliest, 0, 1, 'missing-first-attempt');
+	assert.equal(JSON.parse(earliest.stdout).nights[0].date, '0000-01-01');
 });
 
 test('a wrong workflow, reused ID, missing test identity or unrelated verdict cannot supply a night', (t) => {
@@ -255,6 +283,41 @@ test('matrix duration must cover the observed span of all six phases', (t) => {
 	const sample = week(t);
 	change(sample, 6, 'meet', (r) => { r.stats.startTime = '2026-12-06T04:21:00.000Z'; });
 	held(sample.check(), 1, 6, 'invalid-timing');
+});
+
+test('serial phases cannot overlap, run out of order or collectively exceed matrix time', (t) => {
+	const sample = week(t);
+	// The runner waits for one Playwright invocation to exit before starting the next.
+	for (const phase of phases) {
+		change(sample, 1, phase, (r) => {
+			r.stats.startTime = '2026-12-01T04:01:00.000Z';
+			r.stats.duration = 200_000;
+		});
+	}
+	change(sample, 2, 'main', (r) => { r.stats.duration = 60_250; });
+	change(sample, 3, 'ca', (r) => { r.stats.startTime = '2026-12-03T04:04:30.000Z'; });
+	// Even if each individual gap can be explained by millisecond precision,
+	// the 6,999 ms span hides 7,001.5 ms of work in a six-second matrix.
+	sample.store(sample.runs[4], 'timing', { wallClockSeconds: 6 });
+	for (const [index, phase] of phases.entries()) {
+		change(sample, 5, phase, (r) => {
+			r.stats.startTime = '2026-12-05T04:01:0' + index + '.000Z';
+			r.stats.duration = phase === 'meet' ? 1999 : 1000.5;
+		});
+	}
+	const result = sample.check();
+	for (const day of [1, 2, 3, 5]) held(result, 2, day, 'invalid-timing');
+});
+
+test('fractional milliseconds and whole-second matrix clocks keep their own precision', (t) => {
+	const sample = week(t);
+	change(sample, 7, 'main', (r) => { r.stats.duration = 60_000.5; });
+	change(sample, 7, 'meet', (r) => { r.stats.startTime = '2026-12-07T04:10:59.999Z'; });
+	const valid = sample.check();
+	assert.equal(valid.status, 0, valid.stderr);
+	// A complete extra second exceeds the matrix clock's rounding allowance.
+	change(sample, 7, 'meet', (r) => { r.stats.duration = 1001; });
+	held(sample.check(), 0, 7, 'invalid-timing');
 });
 
 test('successful rows retain their exact artifact identities without requiring a current checkout', (t) => {
