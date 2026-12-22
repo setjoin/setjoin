@@ -167,6 +167,95 @@ fn report<'a>(input: &'a RuleReplayInput, result: &'a RuleReplayResult) -> Repla
     }
 }
 
+// The filings are recent, but the messages themselves predate the replay window.
+fn recent_filings_of_old_mail() -> [ManualEvent<'static>; 3] {
+    [1, 2, 3].map(|id| {
+        let mut filing = event(id);
+        filing.message.received_at = NOW - Duration::from_secs(91 * 86_400);
+        filing
+    })
+}
+
+fn no_hits() -> RuleReplayResult {
+    RuleReplayResult {
+        match_count: 0,
+        sample_matches: vec![],
+        ..result(false)
+    }
+}
+
+#[test]
+fn every_probe_must_scan_the_same_population_even_after_a_safe_prefix() {
+    // rule_personal_replay.sql counts the recent messages before applying each predicate.
+    let rows = recent_filings_of_old_mail();
+    let probes = triage(NOW, rows[2], &rows, &Dismissals::new()).unwrap();
+    let inputs = probes.inputs();
+    for total_scanned in [2, 1000] {
+        let miss = RuleReplayResult {
+            total_scanned,
+            ..no_hits()
+        };
+        let hit = RuleReplayResult {
+            total_scanned,
+            ..result(false)
+        };
+        let changed = RuleReplayResult {
+            total_scanned: total_scanned - 1,
+            ..result(false)
+        };
+        let list = report(&inputs[0], &miss);
+        let address = report(&inputs[1], &hit);
+        let domain = report(&inputs[2], &hit);
+        assert_eq!(probes.suggestion(&[list]), None);
+        assert_eq!(probes.suggestion(&[list, address]), Some(&inputs[1]));
+        assert_eq!(probes.suggestion(&[list, address, domain]), Some(&inputs[1]));
+        assert_eq!(probes.suggestion(&[address, list]), None);
+        assert_eq!(probes.suggestion(&[list, address, domain, domain]), None);
+        assert_eq!(probes.suggestion(&[list, report(&inputs[1], &changed)]), None);
+        assert_eq!(
+            probes.suggestion(&[list, address, report(&inputs[2], &changed)]),
+            None
+        );
+    }
+}
+
+#[test]
+fn a_dismissed_sibling_address_vetoes_only_the_shared_domain_in_its_mailbox() {
+    // #768. The only recent domain hit is a sender the mailbox owner dismissed.
+    let rows = recent_filings_of_old_mail();
+    let sibling = "other@example.org";
+    let all = triage(NOW, rows[2], &rows, &Dismissals::new()).unwrap();
+    let inputs = all.inputs();
+    assert_eq!(inputs.len(), 3);
+    let miss = no_hits();
+    let mut hit = result(false);
+    hit.sample_matches[0].from_addr = sibling.into();
+    let reports = [
+        report(&inputs[0], &miss),
+        report(&inputs[1], &miss),
+        report(&inputs[2], &hit),
+    ];
+    for (owner, address) in [
+        (MailboxId::new(15).unwrap(), sibling),
+        (mailbox(), "other@sub.example.org"),
+        (mailbox(), "other@notexample.org"),
+    ] {
+        let ignored = Dismissals::from([(owner, Subject::FromAddr(address))]);
+        let probes = triage(NOW, rows[2], &rows, &ignored).unwrap();
+        assert_eq!(probes.inputs(), inputs);
+        assert_eq!(probes.suggestion(&reports), Some(&inputs[2]));
+    }
+    let ignored = Dismissals::from([(mailbox(), Subject::FromAddr(sibling))]);
+    let probes = triage(NOW, rows[2], &rows, &ignored).unwrap();
+    assert_eq!(probes.inputs(), &inputs[..2]);
+    assert_eq!(probes.suggestion(&reports), None);
+    let exact = result(false);
+    assert_eq!(
+        probes.suggestion(&[reports[0], report(&inputs[1], &exact)]),
+        Some(&inputs[1])
+    );
+}
+
 #[test]
 fn first_zero_hurt_result_wins_only_after_complete_ordered_probes() {
     let probes = worklist();
