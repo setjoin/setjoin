@@ -272,4 +272,22 @@ describe('/admin/conditional-access/why page', () => {
 		const errorState = await screen.findByTestId('error-state');
 		expect(errorState).toHaveTextContent('Request failed (500)');
 	});
+
+	it('retries a failed deep-link correlation lookup without a user query', async () => {
+		pageMock.search = '?correlation_id=c-boom';
+		api.adminFetch.mockRejectedValueOnce(new Error('Request failed (500)'));
+		render(WhyPage);
+
+		const errorState = await screen.findByTestId('error-state');
+		expect(errorState).toHaveTextContent('Request failed (500)');
+		expect(screen.getByLabelText('User (email or ID)')).toHaveValue('');
+
+		await fireEvent.click(within(errorState).getByRole('button', { name: 'Retry' }));
+
+		expect(api.adminFetch).toHaveBeenCalledTimes(2);
+		expect(await screen.findByTestId('result-state')).toBeInTheDocument();
+		expect(api.adminFetch).toHaveBeenLastCalledWith(
+			'/admin/conditional-access/why-lookup?correlation_id=c-boom'
+		);
+	});
 });
