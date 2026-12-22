@@ -572,4 +572,24 @@ describe('security settings — mutation workflows', () => {
 		await fireEvent.click(screen.getByText('Import'));
 		await waitFor(() => expect(calls.some((call) => call.url.endsWith('/recipient-certs') && call.init?.method === 'POST')).toBe(true));
 	});
+	it('ignores a second synchronous passkey retry while a retry read is pending', async () => {
+		const retryRead = Promise.withResolvers<unknown[]>();
+		mocks.fetchPasskeyCredentials
+			.mockRejectedValueOnce(new Error('offline'))
+			.mockImplementation(() => retryRead.promise);
+		installFetch();
+		render(Page, { props: { initialTab: 'totp' } });
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		const setup = await screen.findByRole('button', { name: 'Set up authenticator' });
+		expect(setup).toBeDisabled();
+		const retry = screen.getByRole('button', { name: 'Retry' });
+		retry.click();
+		retry.click();
+		const retryCalls = mocks.fetchPasskeyCredentials.mock.calls.length;
+		retryRead.resolve([{ id: 'synthetic-passkey-retry', uv_capable: true }]);
+		await waitFor(() => expect(screen.queryByText(/could not load passkeys/i)).toBeNull());
+		expect(screen.getByRole('button', { name: 'Set up authenticator' })).toBeEnabled();
+		expect(retryCalls).toBe(2);
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
+	});
 });
