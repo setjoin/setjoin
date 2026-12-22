@@ -12,6 +12,8 @@ WRAPPER = "public.check_app_entitlement(bigint,text)"
 
 
 def product(catalog):
+    if catalog == [(1, "V001__baseline.sql")]:
+        return False
     if catalog[1:] == [(2, "V002__fixture_patch.sql"), (3, "V003__fixture_patch.sql")]:
         return False
     assert catalog[1:3] == [(2, "V002__atomic_overwrite_import.sql"), (3, V003)]
@@ -37,14 +39,16 @@ def snapshot(dsn):
     return json.loads(value)
 
 
-def verify_step(dsn, before, applied):
+def verify_step(dsn, before, added_versions):
     after = snapshot(dsn)
-    if not applied:
+    if not added_versions:
         assert after == before, "refused CLI step changed the entitlement catalog"
         return
     survivors = [r for r in before["routines"] if r[0] != "check_app_entitlement"]
     assert len(survivors) == 5 and after["routines"] == survivors
-    assert after["ledger"][:-1] == before["ledger"]
+    start = len(before["ledger"])
+    assert after["ledger"][:start] == before["ledger"]
+    assert [row["version"] for row in after["ledger"][start:]] == added_versions
     assert after["evidence"] == before["evidence"]
 
 

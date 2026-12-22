@@ -75,8 +75,9 @@ Bind, invite, remove and roster use the existing user-authorized federation redu
 The shared HTTP client checks DNS answers and each redirect. It allows up to three redirects, 10 seconds per request and 15 seconds per page plus image. Decompressed page and image limits are 2 MiB and 5 MiB. Gzip streams through those limits. Image failure preserves text. Reducers enforce metadata bounds.
 
 Lookup, claim, fetch, cache write and application have separate lifetimes.
-Image PUT precedes one `rust_blob_register_metadata` call. Cache triggers
-maintain references. Pending or error entries and lost claims trigger no
+After the image PUT, `blob_gc_register_and_reactivate` registers the image
+metadata. Mark-and-sweep GC treats `chat_link_previews.image_blob_sha256`
+as a live reference. Pending or error entries and lost claims trigger no
 fetch or retry.
 
 Preview ownership comes from a successful global preview-cache entry. Another Chat-capable member can read the same image. Every GET and HEAD fetches a fresh object through [Blobs](../blobs/DOX.md). Range is ignored. The adapter uses the stored content type and sandbox CSP. Responses up to 2 KiB advertise their length. Larger GETs are chunked and larger HEADs omit length and chunking. A missing or interrupted object after the cache check returns HTTP 500 with a problem response. No prefix is served as a complete image.

@@ -85,6 +85,7 @@ pub struct Observations {
 }
 
 const WINDOW: Duration = Duration::from_secs(14 * 86_400);
+const MAX_GRANT_LIFETIME: Duration = Duration::from_secs(90 * 86_400);
 const MAX_EVENTS: usize = 4096;
 
 /// Return no observations if ownership, freshness or completeness is unproven.
@@ -144,6 +145,7 @@ impl Grant<'_> {
         if changed < self.created_at
             || changed > start
             || self.expires_at <= as_of
+            || self.expires_at.duration_since(self.created_at).ok()? > MAX_GRANT_LIFETIME
             || self.last_used_at < self.created_at
             || self.last_used_at > as_of
             || !(60..=7_776_000).contains(&self.idle_ttl_seconds)

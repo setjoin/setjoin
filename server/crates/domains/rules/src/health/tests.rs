@@ -159,6 +159,72 @@ fn subset_proof_handles_nested_conjunctions_without_guessing_other_operators() {
 }
 
 #[test]
+fn an_earlier_sender_stop_also_shadows_the_rule_with_the_replay_exception() {
+    // #804 and docs/ref/RULES.md. Exclude protected appends this NOT to the conjunction.
+    let sender = json!({"field":"from_addr","op":"equals","value":"a@example.org"});
+    let exception = json!({
+        "operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]
+    });
+    let broad = serde_json::from_value(sender.clone()).unwrap();
+    let mut first = rule(8, &broad);
+    first.priority = 0;
+    first.stop_processing = true;
+    first.dismissed = true;
+    for narrowed in [
+        json!([sender, exception]),
+        json!({"operator":"AND","conditions":[exception, {"conditions":[sender]}]}),
+    ] {
+        let narrow = serde_json::from_value(narrowed).unwrap();
+        let later = rule(3, &narrow);
+        let mut rows = [later, first.clone()];
+        let expected = [Finding::Shadowed { rule_id: 3, by: 8 }];
+        assert_eq!(diagnose(mailbox(), &rows).unwrap(), expected);
+        rows.reverse();
+        assert_eq!(diagnose(mailbox(), &rows).unwrap(), expected);
+        rows[0].priority = 1;
+        assert!(diagnose(mailbox(), &rows).unwrap().is_empty());
+        rows[0].priority = 0;
+        rows[0].mailbox = MailboxId::new(12).unwrap();
+        assert!(diagnose(mailbox(), &rows).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn shadowing_requires_a_mandatory_sender_and_a_proven_earlier_stop() {
+    let sender = json!({"field":"from_addr","op":"equals","value":"a@example.org"});
+    let subject = json!({"field":"subject","op":"equals","value":"news"});
+    let protected = json!({"field":"protected","op":"is_true"});
+    let exception = json!({"operator":"NOT","conditions":[protected]});
+    let broad = serde_json::from_value(sender.clone()).unwrap();
+    let narrow = serde_json::from_value(json!([sender, exception])).unwrap();
+    for conditions in [
+        json!({"operator":"OR","conditions":[sender, protected]}),
+        json!({"operator":"NOT","conditions":[sender]}),
+        json!([{"operator":"OR","conditions":[sender, subject]}, exception]),
+        json!([{"operator":"NOT","conditions":[sender]}, exception]),
+        protected,
+        exception,
+    ] {
+        let other = serde_json::from_value(conditions).unwrap();
+        let mut first = rule(1, &broad);
+        first.stop_processing = true;
+        assert!(diagnose(mailbox(), &[first, rule(2, &other)])
+            .unwrap()
+            .is_empty());
+    }
+    // The protected signal may change during delivery. It cannot prove that
+    // an earlier rule always stops its successor, even with the same sender.
+    let mut conditional = rule(1, &narrow);
+    conditional.stop_processing = true;
+    assert!(diagnose(mailbox(), &[conditional, rule(2, &broad)])
+        .unwrap()
+        .is_empty());
+    assert!(diagnose(mailbox(), &[rule(1, &broad), rule(2, &narrow)])
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn invalid_or_oversized_snapshots_fail_as_a_unit() {
     let conditions = all_mail();
     for (matches, rescues) in [(0, -1), (-1, 0), (0, 1)] {

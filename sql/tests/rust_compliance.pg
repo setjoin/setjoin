@@ -1,6 +1,6 @@
 -- Public reducer seam: verified actor, idempotent close, strict audit, KQL mailbox join (#218).
 BEGIN;
-SELECT plan(33);
+SELECT plan(38);
 CREATE TEMP TABLE compl1_actor(mailbox_id bigint,user_id bigint);
 INSERT INTO compl1_actor(mailbox_id) VALUES(mk_account('compl1-sql'));
 UPDATE compl1_actor a SET user_id=m.user_id FROM mailboxes m WHERE m.id=a.mailbox_id;
@@ -23,19 +23,39 @@ CREATE TEMP TABLE compl1_message AS WITH inserted AS (
  INSERT INTO messages(mailbox_id,message_id,subject,from_addr,size_bytes,thread_id,received_at,folder_id,raw_ref)
  SELECT a.mailbox_id,'<compl1-sql@test>','Hold test','sender@test',10,'compl1-sql',now(),
   (SELECT id FROM folders WHERE mailbox_id=a.mailbox_id AND role='inbox'),''
- FROM compl1_actor a RETURNING id
-) SELECT id FROM inserted;
-SELECT is(cardinality(rust_compliance_message_hold((SELECT user_id FROM compl1_actor),
- ARRAY[(SELECT id FROM compl1_message)],true,'127.0.0.1')),1,'hold reports the changed message');
-SELECT ok((SELECT held FROM messages WHERE id=(SELECT id FROM compl1_message)),'message is held');
-SELECT is(cardinality(rust_compliance_message_hold((SELECT user_id FROM compl1_actor),
- ARRAY[(SELECT id FROM compl1_message)],true,'127.0.0.1')),0,'repeated hold reports no change');
-SELECT is(cardinality(rust_compliance_message_hold((SELECT user_id FROM compl1_actor),
- ARRAY[(SELECT id FROM compl1_message)],false,'127.0.0.1')),1,'release reports the changed message');
-SELECT ok(NOT (SELECT held FROM messages WHERE id=(SELECT id FROM compl1_message)),'message is released');
+ FROM compl1_actor a RETURNING id,mailbox_id,received_at
+) SELECT id,mailbox_id,received_at,
+  jsonb_build_array(jsonb_build_object('id',id,'received_at',received_at)) AS refs FROM inserted;
+CREATE TEMP VIEW compl1_held AS
+ SELECT m.held FROM messages m JOIN compl1_message c
+ ON m.mailbox_id=c.mailbox_id AND m.id=c.id AND m.received_at=c.received_at;
+
+-- #756.19 and #218. Object Lock needs the complete partition key for every
+-- changed row. Duplicate IDs or repeated holds must not duplicate references.
+SELECT is(rust_compliance_message_hold((SELECT user_id FROM compl1_actor),
+ ARRAY[id,id],true,'127.0.0.1',true),refs,'a hold with duplicate IDs returns one exact reference')
+ FROM compl1_message;
+SELECT ok((SELECT held FROM compl1_held),'message is held');
+SELECT is(rust_compliance_message_hold((SELECT user_id FROM compl1_actor),
+ ARRAY[(SELECT id FROM compl1_message)],true,'127.0.0.1',true),'[]'::jsonb,'repeated hold reports no change');
+SELECT is(rust_compliance_message_hold((SELECT user_id FROM compl1_actor),
+ ARRAY[id],false,'127.0.0.1',true),refs,'release returns the exact changed reference')
+ FROM compl1_message;
+SELECT ok(NOT (SELECT held FROM compl1_held),'message is released');
 SELECT is((SELECT count(*)::int FROM admin_audit_log WHERE user_id=(SELECT user_id FROM compl1_actor)
  AND action IN ('ediscovery_hold','ediscovery_release')),3,'every hold/release attempt audits, even a repeat');
-SELECT is(cardinality(rust_compliance_message_hold(0,ARRAY[(SELECT id FROM compl1_message)],true,'127.0.0.1')),0,'an absent actor cannot hold content');
+SELECT is((SELECT array_agg(action ORDER BY id) FROM admin_audit_log WHERE user_id=(SELECT user_id FROM compl1_actor)
+ AND action IN ('ediscovery_hold','ediscovery_release')),
+ ARRAY['ediscovery_hold','ediscovery_hold','ediscovery_release'],'audits distinguish both holds from release');
+SELECT count(*) AS audits_before_denials FROM admin_audit_log \gset
+SELECT is(rust_compliance_message_hold(0,ARRAY[(SELECT id FROM compl1_message)],true,'127.0.0.1',true),
+ '[]'::jsonb,'a zero actor cannot hold content');
+SELECT is(rust_compliance_message_hold(-1,ARRAY[(SELECT id FROM compl1_message)],true,'127.0.0.1',true),
+ '[]'::jsonb,'a negative actor cannot hold content');
+SELECT is(rust_compliance_message_hold(NULL,ARRAY[(SELECT id FROM compl1_message)],true,'127.0.0.1',true),
+ '[]'::jsonb,'a missing actor cannot hold content');
+SELECT ok(NOT (SELECT held FROM compl1_held),'rejected actors leave the message released');
+SELECT is((SELECT count(*) FROM admin_audit_log),:audits_before_denials::bigint,'rejected actors add no audit');
 
 CREATE TEMP TABLE compl1_search AS WITH inserted AS (
  INSERT INTO ediscovery_searches(name,created_by,query,case_id)
@@ -79,7 +99,7 @@ SELECT ok(EXISTS(
   rust_compliance_message_hold((SELECT user_id FROM compl1_actor), ARRAY[(SELECT id FROM compl1_message)], true, '127.0.0.1', true)
  ) AS elem
  WHERE (elem->>'id')::bigint = (SELECT id FROM compl1_message)
-   AND (elem->>'received_at')::timestamptz = (SELECT received_at FROM messages WHERE id = (SELECT id FROM compl1_message))
+   AND (elem->>'received_at')::timestamptz = (SELECT received_at FROM compl1_message)
 ), '5-arg hold returns exact (id, received_at) reference');
 CREATE FUNCTION pg_temp.compl1_audit_fault() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -90,7 +110,7 @@ CREATE TRIGGER gofree_compl1_audit_fault BEFORE INSERT ON admin_audit_log FOR EA
 SELECT throws_ok($test$SELECT rust_compliance_case_close((SELECT user_id FROM compl1_actor),(SELECT id FROM compl1_case),'fault','127.0.0.1')$test$,'23514','audit fault','case close propagates audit failure instead of swallowing');
 SELECT is((SELECT status FROM ediscovery_cases WHERE id=(SELECT id FROM compl1_case)),'active','case remains active when close audit fails');
 SELECT throws_ok($test$SELECT rust_compliance_message_hold((SELECT user_id FROM compl1_actor),ARRAY[(SELECT id FROM compl1_message)],false,'127.0.0.1',true)$test$,'23514','audit fault','hold/release propagates audit failure instead of swallowing');
-SELECT ok((SELECT held FROM messages WHERE id=(SELECT id FROM compl1_message)),'message remains held when release audit fails');
+SELECT ok((SELECT held FROM compl1_held),'message remains held when release audit fails');
 DROP TRIGGER gofree_compl1_audit_fault ON admin_audit_log;
 SELECT * FROM finish();
 ROLLBACK;

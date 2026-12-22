@@ -44,13 +44,11 @@ impl<'a> Message<'a> {
             .list_id
             .filter(|id| valid_token(id))
             .map(Subject::ListId);
-        let address = self.from_addr.split_once('@').filter(|(local, domain)| {
-            valid_token(local) && valid_token(domain) && !domain.contains('@')
-        });
+        let domain = sender_domain(self.from_addr);
         [
             list,
-            address.map(|_| Subject::FromAddr(self.from_addr)),
-            address.map(|(_, domain)| Subject::SenderDomain(domain)),
+            domain.map(|_| Subject::FromAddr(self.from_addr)),
+            domain.map(Subject::SenderDomain),
         ]
         .into_iter()
         .flatten()
@@ -60,6 +58,18 @@ impl<'a> Message<'a> {
         self.subjects()
             .any(|key| dismissals.contains(&(self.mailbox, key)))
     }
+}
+
+fn sender_domain(address: &str) -> Option<&str> {
+    let (local, domain) = address.split_once('@')?;
+    (valid_token(local) && valid_token(domain) && !domain.contains('@')).then_some(domain)
+}
+
+fn covers_dismissed_sender(mailbox: MailboxId, domain: &str, dismissals: &Dismissals<'_>) -> bool {
+    dismissals.iter().any(|(owner, key)| {
+        *owner == mailbox
+            && matches!(key, Subject::FromAddr(addr) if sender_domain(addr) == Some(domain))
+    })
 }
 
 fn valid_token(value: &str) -> bool {
@@ -173,7 +183,13 @@ pub fn triage(
         let (field, value) = match subject {
             Subject::ListId(value) => ("list_id", value),
             Subject::FromAddr(value) => ("from_addr", value),
-            Subject::SenderDomain(value) => ("sender_domain", value),
+            Subject::SenderDomain(value) => {
+                // The domain may cover an opted-out sender absent from the filing history.
+                if covers_dismissed_sender(message.mailbox, value, dismissals) {
+                    continue;
+                }
+                ("sender_domain", value)
+            }
         };
         let conditions = RuleConditionProgram::RuleConditionLeaf(RuleConditionLeaf {
             field: field.into(),
@@ -216,12 +232,15 @@ impl Probes {
         if reports.len() > self.inputs.len() {
             return None;
         }
+        // The reducer selects the recent population before testing any predicate.
+        let total_scanned = reports.first()?.result.total_scanned;
         let mut suggestion = None;
         for (input, report) in self.inputs.iter().zip(reports) {
             if report.mailbox != self.mailbox
                 || report.as_of != self.as_of
                 || report.days != 90
                 || report.input != input
+                || report.result.total_scanned != total_scanned
                 || !complete(report.result)
             {
                 return None;

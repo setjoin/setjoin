@@ -1457,7 +1457,7 @@ write, and under one `migration_jobs` row lock publishes one fully applied close
 page plus its old-readable `resume_cursor` projection. EWS uses stable folder ID
 as the durable scope and display name only for the legacy delta key; IMAP keeps
 canonical `uid`/tolerant `lastUID`, and M365 keeps its category scope. Test:
-`migration_source_identity.pg` (55 assertions).
+[checkpoint and identity cases](tests/migration_source_identity.pg).
 
 ### Connectivity-aware sync E1 (`dbschema/V209`–`V210`)
 
@@ -2353,6 +2353,18 @@ hold/release audit on the explicit worker credential; UPDATE or audit failures
 roll back the transaction and return 500 (#218). S3 Object Lock legal-hold
 writes execute natively in the gateway via `S3Store::legal_hold_with_retries`
 when `WORM_MODE` and `WORM_LEGAL_HOLD_ENABLED` are enabled.
+
+[V004](dbschema/V004__retire_legacy_compliance_hold.sql) retires the old
+four-argument function. The [worker call](../server/crates/domains/compliance/src/sql.rs)
+uses five arguments and returns each changed message ID with its receipt time.
+On a fresh bootstrap both signatures are absent until reducer replay installs
+the five-argument function. An installed V003 must have the expected current
+function. The retired one can be present or already absent. A different body,
+authority, signature, stored reference or tracked dependency stops the upgrade.
+The stored reference check is conservative and can reject a comment. Check
+external or dynamically constructed calls separately. The [CLI checks](../server/bins/mailctl/DOX.md#direct-database-commands-354)
+cover rollback and retry. [pgTAP](tests/rust_compliance.pg) verifies exact
+references and unchanged audit requirements.
 
 `rust_compliance_search_complete` owns count + result rebind (joining `mailboxes mb`
 for KQL `mailbox:` predicates, #218) + completion in one transaction. Predicates

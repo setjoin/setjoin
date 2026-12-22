@@ -70,16 +70,23 @@ dismissals and explicit human confirmation for every change.
 Health orders enabled personal server rules by priority then ID. A high
 regret finding requires three rescues and at least one rescue per ten
 matches. A dead rule needs a verified 60 days of continuous enablement and
-zero matches. A shadow finding proves that a successful earlier stop covers
-a later rule using stable equality conditions joined by AND. Other operators
-and the mutable protected signal supply no proof. Dismissed rules still stop
-later rules.
+zero matches. To prove a shadow, the earlier stop must use only stable
+equalities joined by AND. The later conjunction must require every one of
+those equalities. It may also include the [preview exception](../../../../docs/ref/RULES.md#preview-a-personal-rule)
+that excludes protected messages. A rule with this exception cannot prove
+an earlier stop because protection can change during delivery. Other operators
+supply no proof. Dismissed rules still stop later rules.
 
 Triage counts three distinct messages filed the same way within 14 days
 for one List-ID or sender. Probe the triggering List-ID, address and domain
-in that order when present. A suggestion requires a matching 90-day replay
-with at least one hit and zero HURT collisions. An invalid result stops
-fallback. Low engagement requires five distinct list or bulk messages
+in that order when present. Omit the domain probe if it would include any
+address dismissed in this mailbox, even one absent from the filing history.
+A suggestion requires a matching 90-day replay with at least one hit and
+zero HURT collisions. The reducer selects recent messages before filtering,
+so every report in the ordered prefix must have the same total scanned.
+Equal counts alone cannot establish a shared snapshot.
+An invalid report rejects the entire prefix, including any earlier candidate.
+Low engagement requires five distinct list or bulk messages
 within 30 days. Any open, read, reply, Safe Sender, contact, VIP or matching
 opt-out excludes the group. Provide complete history and normalized sender
 keys from one mailbox snapshot.

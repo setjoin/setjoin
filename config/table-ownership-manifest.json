@@ -687,7 +687,7 @@
         {
           "consumer": "platform",
           "mode": "read_only",
-          "reason": "Platform storage inspection reads blobs metadata; registration uses rust_blob_register_metadata reducer."
+          "reason": "Platform storage inspection reads blob metadata. Storage reimport registers blobs through blob_gc_register_and_reactivate."
         }
       ]
     },

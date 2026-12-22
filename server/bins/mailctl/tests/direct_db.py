@@ -49,13 +49,22 @@ def prepare_schema(case):
     setup = []
     restore = []
     if case.get("schema_fault"):
+        version = case["schema_from"] + 1
+        after_drop = ""
+        if "retiring_oid" in case:
+            # Verify the fault is late enough to exercise transactional DDL.
+            oid = int(case["retiring_oid"])
+            after_drop = f"""IF EXISTS (SELECT FROM pg_catalog.pg_proc WHERE oid={oid}) THEN
+                RAISE EXCEPTION 'schema ledger insert preceded routine retirement';
+            END IF;"""
         setup.extend(
             [
-                """CREATE FUNCTION gofree_mctl3_schema_fail() RETURNS trigger LANGUAGE plpgsql
-               AS $$ BEGIN RAISE EXCEPTION 'fixture migration failure'; END $$""",
+                f"""CREATE FUNCTION gofree_mctl3_schema_fail() RETURNS trigger LANGUAGE plpgsql
+               AS $$ BEGIN {after_drop} RAISE EXCEPTION 'fixture migration failure'; END $$""",
                 "ALTER FUNCTION gofree_mctl3_schema_fail() OWNER TO setjoin_owner",
                 f"""CREATE TRIGGER gofree_mctl3_schema_fail BEFORE INSERT ON {ledger}
-                FOR EACH ROW EXECUTE FUNCTION gofree_mctl3_schema_fail()""",
+                FOR EACH ROW WHEN (NEW.version = {version})
+                EXECUTE FUNCTION gofree_mctl3_schema_fail()""",
             ]
         )
         restore.extend(

@@ -37,12 +37,13 @@ entries and trailing input fail before mutation. The server supplies `createdBy`
 Create, update, delete and search association bind the verified actor.
 They add no operation receipt, audit, state or notification changes.
 Closed cases may be edited and searches may be associated with them. Closing
-uses `rust_compliance_case_close`. Holds and releases use the worker-owned
-`rust_compliance_message_hold`. Both reducers commit the audit and change
+uses `rust_compliance_case_close`. Holds and releases call the invoker function
+`rust_compliance_message_hold` through the worker pool. Both reducers commit the audit and change
 together. Update or audit failure rolls back with 500 (#218). An unknown
 outcome returns 503 without an operation ID.
 
-WORM uses the five-argument overload from `V283__compliance_message_hold_refs.sql`.
+The [V004 migration](../../../../sql/dbschema/V004__retire_legacy_compliance_hold.sql) leaves only the five-argument signature.
+The caller requests message IDs and receipt times for partition-aware WORM lookups.
 With `WORM_MODE` enabled, `WORM_LEGAL_HOLD_ENABLED` defaults on. The adapter
 calls `S3Store::legal_hold_with_retries` for `PutObjectLegalHold`. With uploads
 disabled, the response still counts distinct attachment objects. F16 also
