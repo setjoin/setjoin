@@ -179,6 +179,7 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 		put: { status: number; body: unknown },
 		withGlobalRow = true,
 		failFirstRead = false,
+		firstData?: Record<string, unknown>,
 	): CapturedCall[] {
 		const calls: CapturedCall[] = [];
 		vi.stubGlobal(
@@ -190,6 +191,11 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 				if (url.includes('/api/user/notification-preferences')) {
 					if (method === 'PUT') {
 						return jsonResponse(put.body, put.status >= 200 && put.status < 300);
+					}
+					if (firstData) {
+						const snapshot = firstData;
+						firstData = undefined;
+						return jsonResponse(snapshot);
 					}
 					if (failFirstRead) {
 						failFirstRead = false;
@@ -319,5 +325,22 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 		});
 		expect(select).toHaveValue('always');
 		await screen.findByText('Saved');
+	});
+
+	it.each([
+		{ label: 'missing list', data: {} },
+		{ label: 'incomplete row', data: { preferences: [{ push_enabled: false }] } },
+		{ label: 'duplicate defaults', data: { preferences: [globalPrefsRow, globalPrefsRow] } },
+		{ label: 'unknown policy', data: { preferences: [{ ...globalPrefsRow, read_receipt_policy: 'sometimes' }] } },
+	])('never posts an unverified policy after a $label reply', async ({ data }) => {
+		const calls = stubPolicyFetch({ status: 200, body: { status: 'ok' } }, true, false, data);
+		render(PrivacyPage);
+		const select = await screen.findByLabelText('Read receipts');
+		expect(select).toBeDisabled();
+		await fireEvent.change(select, { target: { value: 'always' } });
+		expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(0);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(screen.getByLabelText('Read receipts')).toBeEnabled());
+		expect(calls.filter((call) => call.url.includes('/api/settings/external-sender'))).toHaveLength(1);
 	});
 });
