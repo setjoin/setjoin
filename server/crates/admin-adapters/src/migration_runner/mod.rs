@@ -1843,12 +1843,15 @@ mod tests {
             is_flagged: true,
         };
         assert_eq!(operation_id(7, &source), original);
-        let present = source.mail_payload(Some(&fields));
-        assert_eq!(present.size, source.raw.len() as i64);
-        assert!(present.flags.is_read && present.flags.is_flagged);
-        assert!(present.to.contains("one@test.invalid"));
-        assert!(present.cc.contains("two@test.invalid"));
-        assert!(present.bcc.contains("three@test.invalid"));
+        for change in [Change::Upsert, Change::Move] {
+            source.change = change;
+            let present = source.mail_payload(Some(&fields));
+            assert_eq!(present.size, source.raw.len() as i64);
+            assert!(present.flags.is_read && present.flags.is_flagged);
+            assert!(present.to.contains("one@test.invalid"));
+            assert!(present.cc.contains("two@test.invalid"));
+            assert!(present.bcc.contains("three@test.invalid"));
+        }
 
         let absent = source.mail_payload(None);
         source.change = Change::Delete;
