@@ -118,7 +118,7 @@ impl AuthServer {
         }
         match reg.authorization(req.uri().path_and_query().map_or("/",|v|v.as_str()), purpose, flow) {
             Ok(flow)=>match flow.post {
-                Some(html)=>finish_response(Response::builder().status(200).header("content-type","text/html").header("content-security-policy","default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;").header("set-cookie",flow.cookie), body(if req.method()==Method::HEAD{String::new()}else{html})),
+                Some(html)=>finish_response(Response::builder().status(200).header("content-type","text/html").header("content-security-policy","default-src 'none'; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE=';").header("referrer-policy","no-referrer").header("set-cookie",flow.cookie), body(if req.method()==Method::HEAD{String::new()}else{html})),
                 None=>finish_response(Response::builder().status(302).header("location",flow.location).header("set-cookie",flow.cookie), body("")),
             },
             Err(_)=>Self::failure(500,"SAML authentication failed",req.uri().path())

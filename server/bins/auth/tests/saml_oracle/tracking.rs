@@ -62,8 +62,9 @@ pub fn head(reply: Reply, started: i64, path: &str) -> Result<(), Err> {
 }
 
 fn continuation_headers(cookies: &[String]) -> Value {
-    let csp = "default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;";
-    json!({"content-type":"text/html","content-security-policy":csp,"set-cookie":cookies})
+    let csp =
+        "default-src 'none'; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE=';";
+    json!({"content-type":"text/html","content-security-policy":csp,"referrer-policy":"no-referrer","set-cookie":cookies})
 }
 
 pub fn login(
@@ -191,12 +192,8 @@ impl Tracking<'_> {
         ));
         if head {
             // HEAD has the same tracked request but no XML or response entity.
-            let mut headers = continuation_headers(&cookies);
-            let length = reply.1.get("content-length");
-            println!("HEAD framing content-length present={}", length.is_some());
-            if length.is_some() {
-                headers["content-length"] = json!("0");
-            }
+            // The three loopback transports all omit Content-Length.
+            let headers = continuation_headers(&cookies);
             return verify(self.path, reply, (200, headers, json!("")));
         }
         let (xml, expected) = if self.post {

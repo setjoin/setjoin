@@ -400,7 +400,7 @@ on derived Drive tokens (#495). Reject Android SafetyNet attestation
 
 ## Federation slice map (#339–#341)
 
-The [POST binding](SAML.md) owns the accessible fallback document.
+The [POST binding](SAML.md#post-continuation-policy) owns the accessible fallback document and both response headers.
 [Sign-in documents](../../../bins/auth/DOX.md#sign-in-documents) cover
 the accompanying consent and linking pages.
 

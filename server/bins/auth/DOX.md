@@ -534,6 +534,26 @@ The session `access_token` cookie stays Strict. See [RP.md](../../crates/domains
 and `suite_serial_auth_3` group `rp_oidclax`.
 
 
+### Continuation compatibility
+
+Auth and Webmail maintainers verify the [POST binding](../../crates/domains/identity/SAML.md#post-continuation-policy)
+at the exact release candidate, including server-only changes. In an isolated
+PostgreSQL lane run the `setjoin-auth` integration target `suite_auth_catalog`
+with all `saml_oracle` cases. Verify GET, HEAD and permitted link start on
+the direct listener, combined gateway and remote authority. The existing
+upstream proxy and Redirect cases remain required. Each continuation
+must carry the exact two policy fields once, including HEAD. HEAD returns
+no body, Content-Length or transfer encoding on all three paths. Keep
+the cookie order, verified form, destination and owned link effects.
+
+Run the [browser checks](../../../webmail/e2e/DOX.md#continuation-document)
+on the same source. Record the revision, command, runner, browser,
+synthetic origin, source digests, first-attempt counts and evidence links.
+Missing, retried, skipped, failed or mismatched checks or failed cleanup
+keep the affected release on hold. An unsupported client needs its own
+compatibility decision. Never use a live provider in this matrix.
+
+
 ## Sign-in documents
 
 Consent and continuation responses are standalone English documents.
