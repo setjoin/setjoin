@@ -158,6 +158,24 @@ impl<'a> Call<'a> {
             "CalendarEvent/freeBusy" => {
                 self.ok(json!([{"userId":fx.a.user.to_string(),"intervals":[]}]))
             }
+            // #923: a past Monday with midpoint 00:00 UTC. Adjacent meetings
+            // leave 30 minutes. A midnight start blocks the last 15 minutes
+            // and costs one conflict penalty under the legacy score contract.
+            "CalendarEvent/queryFreeSlots" if self.case.kind == "midnight-adjacent" => {
+                self.ok(json!([{
+                    "start":"2020-06-15T23:45:00+00:00","end":"2020-06-16T00:15:00+00:00",
+                    "score":-13.3,"conflictCount":0,"contiguousFreeMinutes":30
+                }]))
+            }
+            "CalendarEvent/queryFreeSlots" if self.case.kind == "midnight-busy" => {
+                self.ok(json!([{
+                    "start":"2020-06-15T23:45:00+00:00","end":"2020-06-16T00:15:00+00:00",
+                    "score":-48.3,"conflictCount":1,"contiguousFreeMinutes":15
+                }]))
+            }
+            "CalendarEvent/queryFreeSlots" if self.case.kind == "working-hours-cutoff" => {
+                self.ok(json!([]))
+            }
             "CalendarEvent/queryFreeSlots" => {
                 // Empty Monday, 09:00–17:00 UTC, five 30-minute candidates at
                 // 15-minute intervals. The two nearest 10:00 rank first.

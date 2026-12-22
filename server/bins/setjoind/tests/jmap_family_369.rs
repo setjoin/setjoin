@@ -494,6 +494,55 @@ const CALENDAR_EVENT_QUERY_FREE_SLOTS_SUCCESS: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:calendars"],"methodCalls":[["CalendarEvent/queryFreeSlots",{"accountId":"{a.mailbox}","userIds":["{a.user}"],"start":"2020-06-15T00:00:00Z","end":"2020-06-16T00:00:00Z","durationMinutes":30,"maxSlots":5},"c1"]]}"#,
     )
 };
+// #923 / #899: a client-clipped workday can straddle database midnight.
+// Target the real calendar mailbox, distinct from the directory user ID.
+const MIDNIGHT_REQUEST: &str = r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:calendars"],"methodCalls":[["CalendarEvent/queryFreeSlots",{"accountId":"{a.mailbox}","userIds":["{a.mailbox}"],"start":"2020-06-15T23:45:00Z","end":"2020-06-16T00:15:00Z","durationMinutes":30,"workingStartTime":"00:00","workingEndTime":"24:00","maxSlots":20},"c1"]]}"#;
+
+const CALENDAR_EVENT_QUERY_FREE_SLOTS_MIDNIGHT_ADJACENT: Case = Case {
+    seed: &[
+        SEED_OWN_CALENDAR,
+        "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at) VALUES \
+         ({seed.0}, 'before', 'Before', '2020-06-15T23:15:00Z', '2020-06-15T23:45:00Z'), \
+         ({seed.0}, 'after', 'After', '2020-06-16T00:15:00Z', '2020-06-16T00:45:00Z')",
+    ],
+    repeat: true,
+    ..Case::new(
+        "calendar_event",
+        "calendar-event-query-free-slots-midnight-adjacent",
+        "midnight-adjacent",
+        "CalendarEvent/queryFreeSlots",
+        MIDNIGHT_REQUEST,
+    )
+};
+
+const CALENDAR_EVENT_QUERY_FREE_SLOTS_MIDNIGHT_BUSY: Case = Case {
+    seed: &[
+        SEED_OWN_CALENDAR,
+        "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at) \
+         VALUES ({seed.0}, 'overlap', 'Overlap', '2020-06-16T00:00:00Z', '2020-06-16T00:30:00Z')",
+    ],
+    repeat: true,
+    ..Case::new(
+        "calendar_event",
+        "calendar-event-query-free-slots-midnight-busy",
+        "midnight-busy",
+        "CalendarEvent/queryFreeSlots",
+        MIDNIGHT_REQUEST,
+    )
+};
+
+const CALENDAR_EVENT_QUERY_FREE_SLOTS_WORKING_HOURS: Case = Case {
+    seed: &[SEED_OWN_CALENDAR],
+    repeat: true,
+    ..Case::new(
+        "calendar_event",
+        "calendar-event-query-free-slots-working-hours",
+        "working-hours-cutoff",
+        "CalendarEvent/queryFreeSlots",
+        r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:calendars"],"methodCalls":[["CalendarEvent/queryFreeSlots",{"accountId":"{a.mailbox}","userIds":["{a.mailbox}"],"start":"2020-06-15T16:45:00Z","end":"2020-06-15T17:15:00Z","durationMinutes":30,"workingStartTime":"09:00","workingEndTime":"17:00"},"c1"]]}"#,
+    )
+};
+
 const CALENDAR_EVENT_QUERY_FREE_SLOTS_CROSS_TENANT: Case = Case {
     seed: &[SEED_FOREIGN_CALENDAR],
     absent: &["{seed.0}"],
@@ -1154,6 +1203,18 @@ jmap_test!(
 jmap_test!(
     calendar_event_query_free_slots_success,
     CALENDAR_EVENT_QUERY_FREE_SLOTS_SUCCESS
+);
+jmap_test!(
+    calendar_event_query_free_slots_midnight_adjacent,
+    CALENDAR_EVENT_QUERY_FREE_SLOTS_MIDNIGHT_ADJACENT
+);
+jmap_test!(
+    calendar_event_query_free_slots_midnight_busy,
+    CALENDAR_EVENT_QUERY_FREE_SLOTS_MIDNIGHT_BUSY
+);
+jmap_test!(
+    calendar_event_query_free_slots_working_hours,
+    CALENDAR_EVENT_QUERY_FREE_SLOTS_WORKING_HOURS
 );
 jmap_test!(
     calendar_event_query_free_slots_cross_tenant,
