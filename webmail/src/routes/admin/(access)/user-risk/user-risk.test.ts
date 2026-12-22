@@ -195,149 +195,96 @@ describe('user-risk dashboard', () => {
 		expect(container.querySelector('[data-selection-live="true"]')?.textContent?.trim()).toBe('');
 	});
 
-	it('keeps the last applied level result when two filtered reads resolve out of order', async () => {
+	it('applies the level filter immediately to loaded rows without a pending apply step or another request', async () => {
 		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
-		type MockResponse = { ok: true; status: number; headers: Headers; json: () => Promise<Row[]> };
-		const seed: Row = {
-			user_id: 90901,
-			email: 'risk-race-seed-909@example.test',
-			score: 50,
+		const highRows: Row[] = Array.from({ length: 30 }, (_, i) => ({
+			user_id: 91001 + i,
+			email: `high-${i + 1}@filter.test`,
+			score: 100 - i,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-24T00:00:00Z',
+		}));
+		const mediumRows: Row[] = Array.from({ length: 5 }, (_, i) => ({
+			user_id: 92001 + i,
+			email: `medium-${i + 1}@filter.test`,
+			score: 50 - i,
 			level: 'medium',
 			signals: [],
-			updated_at: '2026-06-23T00:00:00Z',
-		};
-		const high: Row = {
-			user_id: 90902,
-			email: 'risk-race-high-909@example.test',
-			score: 95,
-			level: 'high',
-			signals: ['impossible_travel'],
-			updated_at: '2026-06-23T00:01:00Z',
-		};
-		const low: Row = {
-			user_id: 90903,
-			email: 'risk-race-low-909@example.test',
-			score: 20,
-			level: 'low',
-			signals: [],
-			updated_at: '2026-06-23T00:02:00Z',
-		};
-		const response = (rows: Row[], onRead?: () => void): MockResponse => ({
-			ok: true,
-			status: 200,
-			headers: new Headers(),
-			json: async () => {
-				onRead?.();
-				return rows;
-			},
-		});
-		let resolveHigh: ((value: MockResponse) => void) | undefined;
-		let resolveLow: ((value: MockResponse) => void) | undefined;
-		let highSettled = false;
-		mockFetch((url: string, init?: { signal?: AbortSignal }) => {
-			const level = new URL(url, 'https://example.test').searchParams.get('level');
-			if (level === 'high') {
-				return new Promise<MockResponse>((resolve, reject) => {
-					const signal = init?.signal;
-					const onAbort = () => {
-						highSettled = true;
-						reject(new Error('aborted synthetic read'));
-					};
-					if (signal?.aborted) {
-						onAbort();
-						return;
-					}
-					signal?.addEventListener('abort', onAbort, { once: true });
-					resolveHigh = (value) => {
-						signal?.removeEventListener('abort', onAbort);
-						resolve(value);
-					};
-				});
-			}
-			if (level === 'low') {
-				return new Promise<MockResponse>((resolve) => {
-					resolveLow = resolve;
-				});
-			}
-			return response([seed]);
+			updated_at: '2026-06-24T00:01:00Z',
+		}));
+		const rows = [...highRows, ...mediumRows];
+		let calls = 0;
+		mockFetch(() => {
+			calls += 1;
+			return { ok: true, status: 200, headers: new Headers(), json: async () => rows };
 		});
 
 		const { findByText, getByRole, queryByText } = render(Risk);
-		await findByText(seed.email);
+		await findByText('high-1@filter.test');
+		expect(await findByText(/showing 25 of 35/i)).toBeTruthy();
+		const callsAfterLoad = calls;
+
 		const filter = getByRole('combobox', { name: /filter by level/i }) as HTMLSelectElement;
-		const apply = getByRole('button', { name: /^(apply|search|query|filter|run|go)/i });
-
 		await fireEvent.change(filter, { target: { value: 'high' } });
-		await fireEvent.click(apply);
-		await waitFor(() => expect(typeof resolveHigh).toBe('function'));
+		expect(filter.value).toBe('high');
+		expect(await findByText(/showing 25 of 30/i)).toBeTruthy();
+		expect(queryByText('medium-1@filter.test')).toBeNull();
+		expect(calls).toBe(callsAfterLoad);
 
-		await fireEvent.change(filter, { target: { value: 'low' } });
-		await fireEvent.click(apply);
-		await waitFor(() => expect(typeof resolveLow).toBe('function'));
+		await fireEvent.change(filter, { target: { value: 'medium' } });
+		expect(filter.value).toBe('medium');
+		expect(await findByText(/showing 5 of 5/i)).toBeTruthy();
+		expect(await findByText('medium-1@filter.test')).toBeTruthy();
+		expect(queryByText('high-1@filter.test')).toBeNull();
+		expect(calls).toBe(callsAfterLoad);
 
-		resolveLow!(response([low]));
-		expect(await findByText(low.email)).toBeTruthy();
-
-		resolveHigh!(response([high], () => {
-			highSettled = true;
-		}));
-		await waitFor(() => expect(highSettled).toBe(true));
-		expect(queryByText(low.email)).not.toBeNull();
-		expect(queryByText(high.email)).toBeNull();
-		expect(filter.value).toBe('low');
+		await fireEvent.change(filter, { target: { value: 'all' } });
+		expect(filter.value).toBe('all');
+		expect(await findByText(/showing 25 of 35/i)).toBeTruthy();
+		expect(calls).toBe(callsAfterLoad);
 	});
 
-	it('keeps the last applied result while the level draft changes before the next query runs', async () => {
+	it('resets to the first page and keeps the filtered count local when the level filter changes', async () => {
 		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
-		const high: Row = {
-			user_id: 90911,
-			email: 'risk-draft-high-909@example.test',
-			score: 95,
+		const highRows: Row[] = Array.from({ length: 30 }, (_, i) => ({
+			user_id: 93001 + i,
+			email: `page-high-${i + 1}@filter.test`,
+			score: 100 - i,
 			level: 'high',
 			signals: [],
-			updated_at: '2026-06-23T00:03:00Z',
-		};
-		const low: Row = {
-			user_id: 90912,
-			email: 'risk-draft-low-909@example.test',
-			score: 20,
+			updated_at: '2026-06-24T00:02:00Z',
+		}));
+		const lowRows: Row[] = Array.from({ length: 10 }, (_, i) => ({
+			user_id: 94001 + i,
+			email: `page-low-${i + 1}@filter.test`,
+			score: 30 - i,
 			level: 'low',
 			signals: [],
-			updated_at: '2026-06-23T00:04:00Z',
-		};
-		const requestedLevels: Array<string | null> = [];
-		const response = (rows: Row[]) => ({
-			ok: true,
-			status: 200,
-			headers: new Headers(),
-			json: async () => rows,
-		});
-		mockFetch((url: string) => {
-			const level = new URL(url, 'https://example.test').searchParams.get('level');
-			requestedLevels.push(level);
-			if (level === 'high') return response([high]);
-			if (level === 'low') return response([low]);
-			return response([high, low]);
+			updated_at: '2026-06-24T00:03:00Z',
+		}));
+		const rows = [...highRows, ...lowRows];
+		let calls = 0;
+		mockFetch(() => {
+			calls += 1;
+			return { ok: true, status: 200, headers: new Headers(), json: async () => rows };
 		});
 
 		const { findByText, getByRole, queryByText } = render(Risk);
-		await findByText(high.email);
-		await findByText(low.email);
+		await findByText('page-high-1@filter.test');
+		expect(await findByText(/showing 25 of 40/i)).toBeTruthy();
+		const callsAfterLoad = calls;
+
+		await fireEvent.click(getByRole('button', { name: /next page/i }));
+		expect(await findByText(/showing 15 of 40/i)).toBeTruthy();
+
 		const filter = getByRole('combobox', { name: /filter by level/i }) as HTMLSelectElement;
-		const apply = getByRole('button', { name: /^(apply|search|query|filter|run|go)/i });
-
 		await fireEvent.change(filter, { target: { value: 'high' } });
-		await fireEvent.click(apply);
-		await waitFor(() => expect(requestedLevels).toContain('high'));
-		await waitFor(() => expect(queryByText(low.email)).toBeNull());
-		expect(await findByText(high.email)).toBeTruthy();
-
-		const callsBeforeDraft = requestedLevels.length;
-		await fireEvent.change(filter, { target: { value: 'low' } });
-		expect(filter.value).toBe('low');
-		expect(queryByText(low.email)).toBeNull();
-		expect(queryByText(high.email)).not.toBeNull();
-		expect(requestedLevels.length).toBe(callsBeforeDraft);
+		expect(filter.value).toBe('high');
+		expect(await findByText(/showing 25 of 30/i)).toBeTruthy();
+		expect(await findByText('page-high-1@filter.test')).toBeTruthy();
+		expect(queryByText('page-low-1@filter.test')).toBeNull();
+		expect(calls).toBe(callsAfterLoad);
 	});
 
 	it('removes a succeeded user from selection after a partially failed bulk reset and retries only the failed user', async () => {
