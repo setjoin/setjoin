@@ -294,7 +294,7 @@
 	}
 
 	.subtitle {
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-sm);
 		margin: 0;
 	}

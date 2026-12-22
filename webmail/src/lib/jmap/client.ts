@@ -986,7 +986,7 @@ export async function contactQuery(
     undefined,
     signal,
   );
-  const resp = data.methodResponses[0][1] as JmapMethodResponse;
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
   return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
 }
 
@@ -1009,10 +1009,8 @@ export async function contactGet(
     undefined,
     signal,
   );
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
-      .list as ContactCard[]) ?? []
-  );
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  return (resp.list as ContactCard[]) ?? [];
 }
 
 export async function contactSet(
@@ -1030,6 +1028,13 @@ export async function contactSet(
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
   const data = await jmapCall([["ContactCard/set", args, "0"]]);
+  if (destroy?.length) {
+    const receipt = contactResult(data, "ContactCard/set");
+    if (receipt.accountId !== undefined && receipt.accountId !== args.accountId) {
+      throw new Error("Unconfirmed contact deletion");
+    }
+    return receipt;
+  }
   return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
@@ -1055,6 +1060,24 @@ export interface DuplicateCluster {
   contactIds: string[];
 }
 
+function duplicateContactId(value: unknown): string {
+  const id = typeof value === "string" ? Number(value) : value;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || String(id) !== String(value)) {
+    throw new Error("Invalid duplicate contact ID");
+  }
+  return String(id);
+}
+
+function contactResult(data: JmapResponse, method: string): JmapMethodResponse {
+  const [reply] = data.methodResponses;
+  if (data.methodResponses.length !== 1 || !reply || reply[2] !== "0") {
+    throw new Error("Missing contact response");
+  }
+  const result = assertOk(reply[1] as JmapMethodResponse);
+  if (reply[0] !== method) throw new Error("Unexpected contact response");
+  return result;
+}
+
 /**
  * ContactCard/findDuplicates — clusters of the caller's contacts sharing an
  * email. The reducer returns a BARE array (jsonb_agg), not a `{list}` envelope,
@@ -1065,15 +1088,20 @@ export async function contactFindDuplicates(): Promise<DuplicateCluster[]> {
   const data = await jmapCall([
     ["ContactCard/findDuplicates", { accountId }, "0"],
   ]);
-  const raw = data.methodResponses[0][1] as unknown as {
-    email: string;
-    contactIds: number[];
-  }[];
-  if (!Array.isArray(raw)) return [];
-  return raw.map((c) => ({
-    email: c.email,
-    contactIds: c.contactIds.map(String),
-  }));
+  const raw: unknown = contactResult(data, "ContactCard/findDuplicates");
+  if (!Array.isArray(raw)) throw new Error("Invalid duplicate search result");
+  return raw.map((cluster: unknown) => {
+    if (!cluster || typeof cluster !== "object" || !("email" in cluster) ||
+        typeof cluster.email !== "string" || !cluster.email.trim() ||
+        !("contactIds" in cluster) || !Array.isArray(cluster.contactIds)) {
+      throw new Error("Invalid duplicate cluster");
+    }
+    const contactIds = cluster.contactIds.map(duplicateContactId);
+    if (contactIds.length < 2 || new Set(contactIds).size !== contactIds.length) {
+      throw new Error("Invalid duplicate contact pair");
+    }
+    return { email: cluster.email, contactIds };
+  });
 }
 
 /** ContactCard/merge — union dropId into keepId (returns {merged}); throws on error. */
@@ -1081,10 +1109,17 @@ export async function contactMerge(
   keepId: string,
   dropId: string,
 ): Promise<void> {
+  if (duplicateContactId(keepId) === duplicateContactId(dropId)) {
+    throw new Error("Choose two different contacts");
+  }
   const data = await jmapCall([
     ["ContactCard/merge", { accountId, keepId, dropId }, "0"],
   ]);
-  assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  const result: unknown = contactResult(data, "ContactCard/merge");
+  if (!result || typeof result !== "object" || !("merged" in result) ||
+      duplicateContactId(result.merged) !== keepId) {
+    throw new Error("Contact merge was not confirmed");
+  }
 }
 
 // ── Personal contact groups (A4) ──
@@ -1093,10 +1128,8 @@ export async function contactGroupGet(ids?: string[]): Promise<ContactGroup[]> {
   const args: { accountId: string | null; ids?: string[] } = { accountId };
   if (ids) args.ids = ids;
   const data = await jmapCall([["ContactGroup/get", args, "0"]]);
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
-      .list as ContactGroup[]) ?? []
-  );
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  return (resp.list as ContactGroup[]) ?? [];
 }
 
 export async function contactGroupQuery(
@@ -1105,7 +1138,7 @@ export async function contactGroupQuery(
   const args: Record<string, unknown> = { accountId };
   if (filter) args.filter = filter;
   const data = await jmapCall([["ContactGroup/query", args, "0"]]);
-  const resp = data.methodResponses[0][1] as JmapMethodResponse;
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
   return { ids: resp.ids ?? [], total: resp.total };
 }
 

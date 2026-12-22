@@ -137,7 +137,6 @@
 		"routes/admin/(access)/roles/+page.svelte": [
 			"--color-danger",
 			"--color-success",
-			"--color-text-muted",
 			"--danger",
 			"--success",
 			"--surface-input"
@@ -167,14 +166,6 @@
 		],
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"
-		],
-		"routes/admin/mam/devices/+page.svelte": [
-			"--font-size-sm"
-		],
-		"routes/admin/mam/devices/[id]/+page.svelte": [
-			"--font-size-base",
-			"--font-size-sm",
-			"--font-size-xs"
 		],
 		"routes/book/[slug]/+page.svelte": [
 			"--surface-elevated"

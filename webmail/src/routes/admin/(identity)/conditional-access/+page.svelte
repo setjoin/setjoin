@@ -794,7 +794,7 @@
 	}
 	.sj-page-head-right { display: flex; gap: 8px; align-items: center; }
 
-	.sj-muted { color: var(--text-tertiary); font-size: var(--text-xs); }
+	.sj-muted { color: var(--text-secondary); font-size: var(--text-xs); }
 	.sj-actions { display: flex; gap: 4px; }
 	.sj-form { display: flex; flex-direction: column; gap: 12px; }
 	.sj-form-row { display: flex; gap: 12px; }
@@ -954,7 +954,7 @@
 		cursor: pointer;
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		display: flex;
 		align-items: center;
 		gap: 8px;
@@ -981,7 +981,7 @@
 	.ca-trash-name {
 		flex: 1;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		text-decoration: line-through;
 		min-width: 0;
 		overflow: hidden;

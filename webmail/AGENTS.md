@@ -16,7 +16,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - [3. Local Contracts](DOX.md#3-local-contracts)
   - [Svelte 5 runes (all files)](DOX.md#svelte-5-runes-all-files)
   - [TypeScript](DOX.md#typescript)
-  - [Accessibility](DOX.md#accessibility)
+  - [Accessibility](DOX.md#accessibility) covers visible filter labels, status text and forced colors.
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui) and [input descriptions](src/lib/components/ui/DOX.md#forms)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
@@ -33,7 +33,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte)
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
-  - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte)
+  - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — contact editing, merge and deletion receipts
   - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — create confirmation, board refresh and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)

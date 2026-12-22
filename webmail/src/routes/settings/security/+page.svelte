@@ -967,7 +967,7 @@
 							{@const section = scoreSection(check.name)}
 							<li class="sj-check-row">
 								<span class="sj-check-name">{section ? t('security.score.' + section) : check.name}</span>
-								<span>{check.pass ? t('security.score.passed') : t('security.score.attention')}</span>
+								<Badge variant={check.pass ? 'success' : 'danger'} label={t(check.pass ? 'security.check.passed' : 'security.check.needs_attention')} />
 								{#if !check.pass && section}
 									<button type="button" class="sj-link-btn" onclick={() => review(section)}>
 										{t('security.score.review_' + section)}
@@ -1644,6 +1644,7 @@
 
 	.sj-check-row {
 		display: flex;
+		overflow-wrap: anywhere;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-1) var(--space-3);

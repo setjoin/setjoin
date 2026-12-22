@@ -653,7 +653,7 @@
 		min-width: 0;
 		user-select: text;
 		font-size: var(--text-xs);
-		color: var(--text-caption);
+		color: var(--text-secondary);
 		font-family: var(--font-mono, monospace);
 	}
 
@@ -665,7 +665,7 @@
 		background: none;
 		padding: 4px;
 		cursor: pointer;
-		color: var(--text-caption);
+		color: var(--text-secondary);
 		border-radius: var(--radius-sm);
 		min-height: var(--touch-target-min);
 		min-width: var(--touch-target-min);
@@ -738,7 +738,7 @@
 
 	.bl-quote-hint {
 		font-size: var(--text-xs);
-		color: var(--text-caption);
+		color: var(--text-secondary);
 		margin: 0;
 		text-align: center;
 	}
