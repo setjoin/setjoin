@@ -487,9 +487,13 @@ describe('delegated queue ownership', () => {
 		});
 		expect(await api.enqueueDelegated!(lease, target, [update])).toBe('committed');
 		const ids = ['tmp_draft', 'mapped', 'tmp_old', 'mapped-old'];
-		for (const id of [...ids, 'neighbor']) sqlite.prepare('INSERT INTO messages(id) VALUES (?)').run(id);
+		// Stage all five rows at the same version. A deletion without an
+		// observed version must leave any subsequently inserted row alone.
+		const version = 7;
+		const insert = sqlite.prepare('INSERT INTO messages(id,version) VALUES (?,?)');
+		for (const id of [...ids, 'neighbor']) insert.run(id, version);
 		sqlite.exec("INSERT INTO optional_jobs(job_id,account_id,work_class,state,trigger_generation,coalescing_key,deadline_utc,lease_owner,lease_expires_at_ms) VALUES ('j','12','background','running',1,'job','2099-01-01','holder',200)");
-		const remove = (id: string) => store.commitMailPage!([{ kind: 'delete', id, postImage: null }], {
+		const remove = (id: string) => store.commitMailPage!([{ kind: 'delete', id, expectedVersion: version, postImage: null }], {
 			jobId: 'j', accountId: bob.mailboxId, generation: 1, fence: { owner: 'holder', leaseExpiresAtMs: 200 }, nowUtcMs: 100
 		}, { version: 1, cursor: 'after' });
 		for (const status of ['pending', 'awaiting_receipt']) {
@@ -504,6 +508,7 @@ describe('delegated queue ownership', () => {
 			if (status === 'pending') await api.claim(lease, (await api.pending(lease)).rows[0]);
 		}
 		expect((await remove('neighbor')).kind).toBe('committed');
+		expect(sqlite.prepare('SELECT checkpoint_cursor FROM optional_jobs').get()?.checkpoint_cursor).toBe('after');
 		expect(sqlite.prepare('SELECT id FROM messages').all().map(row => row.id).sort()).toEqual([...ids].sort());
 	});
 
