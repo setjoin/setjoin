@@ -9,19 +9,17 @@
 --   * a MANUAL (non-scim) member is NOT removed by a reconcile that omits them —
 --     the reconcile only owns the scim-sourced rows.
 --
--- Members are matched via users.scim_external_id → their primary mailbox. Users
--- are created through scim_upsert_user (which provisions a primary mailbox with a
--- divergent user_id, per provision_account / ADR-003); the group through
--- scim_upsert_group.
+-- #756.19. The authenticated source and immutable subject select the
+-- provisioned person. Use that person's primary mailbox for membership.
 BEGIN;
-SELECT plan(17);
+SELECT plan(22);
 
 -- Directory-sync (scim) provisions ONLY into an already-local domain — it no longer
 -- auto-mints one from the IdP-supplied email (trust-escalation fix). Pre-create it.
 INSERT INTO domains (name, is_local) VALUES ('example.com', TRUE) ON CONFLICT (name) DO NOTHING;
 
 CREATE TEMP TABLE _source AS
-SELECT id,generation FROM identity_sources WHERE source_key='legacy:scim';
+SELECT id,generation FROM identity_sources WHERE source_key='legacy:scim' AND kind='scim' AND state='active';
 
 INSERT INTO identity_sources(source_key,display_name,kind,capabilities,state)
 VALUES(
@@ -31,14 +29,35 @@ VALUES(
 CREATE TEMP TABLE _other_source AS
 SELECT id,generation FROM identity_sources WHERE source_key='scim:group-isolation-test';
 
--- Three SCIM users + one group.
-SELECT scim_upsert_user('sgm-u1', 'sgm1@example.com', 'User One',   'User', 'One',   NULL, NULL, NULL, NULL, TRUE, FALSE);
-SELECT scim_upsert_user('sgm-u2', 'sgm2@example.com', 'User Two',   'User', 'Two',   NULL, NULL, NULL, NULL, TRUE, FALSE);
-SELECT scim_upsert_user('sgm-u3', 'sgm3@example.com', 'User Three', 'User', 'Three', NULL, NULL, NULL, NULL, TRUE, FALSE);
-INSERT INTO user_identity_links(user_id,source_id,external_subject,purposes,state,link_method)
-SELECT u.id,s.id,u.scim_external_id,ARRAY['provision'],'active','hard_anchor'
-  FROM users u CROSS JOIN _source s
- WHERE u.scim_external_id IN ('sgm-u1','sgm-u2','sgm-u3');
+-- Let the supported writer create its own links. The membership fixture
+-- must never succeed just because the test inserted an authorization row.
+CREATE TEMP TABLE _provisioned AS
+WITH people(subject,email,given_name) AS (VALUES
+  ('sgm-u1','sgm1@example.com','One'),
+  ('sgm-u2','sgm2@example.com','Two'),
+  ('sgm-u3','sgm3@example.com','Three')
+)
+SELECT s.id AS source_id,p.subject,p.email,
+       identity_source_scim_apply(s.id,s.generation,gen_random_uuid(),p.subject,
+         jsonb_build_object('operation','upsert','email',p.email,'displayName','User '||p.given_name,
+           'firstName','User','lastName',p.given_name,'enabled',true)) AS receipt
+FROM _source s CROSS JOIN people p;
+
+CREATE TEMP TABLE _members AS
+SELECT p.subject, u.id AS user_id, m.id AS mailbox_id, l.id AS link_id
+FROM _provisioned p
+JOIN user_identity_links l ON l.source_id=p.source_id AND l.external_subject=p.subject
+JOIN users u ON u.id=l.user_id AND u.scim_external_id=p.subject AND u.email=p.email
+JOIN mailboxes m ON m.user_id=u.id AND m.is_primary AND m.type='personal'
+WHERE l.state='active' AND l.purposes=ARRAY['provision'] AND l.link_method='hard_anchor'
+  AND p.receipt @> jsonb_build_object('sourceId',p.source_id::text,'userId',u.id::text,
+        'linkId',l.id::text,'objectKey',p.subject,'state','applied','cursorAdvanced',true);
+SELECT is((SELECT array_agg(subject ORDER BY subject) FROM _members),
+  ARRAY['sgm-u1','sgm-u2','sgm-u3'],
+  'every receipt identifies its provisioned user, active source link and primary mailbox');
+SELECT ok((SELECT count(DISTINCT user_id)=3 AND count(DISTINCT mailbox_id)=3 FROM _members),
+  'three people have three distinct primary mailboxes');
+
 SELECT scim_upsert_group(
   (SELECT id FROM _source),(SELECT generation FROM _source),'sgm-g1','Recon Group'
 );
@@ -52,9 +71,9 @@ CREATE TEMP TABLE _g AS
   SELECT (SELECT id FROM distribution_groups
            WHERE scim_source_id=(SELECT id FROM _source)
              AND scim_external_id='sgm-g1') AS gid,
-         (SELECT mb.id FROM users u JOIN mailboxes mb ON mb.user_id = u.id WHERE u.scim_external_id = 'sgm-u1' AND mb.is_primary) AS mb1,
-         (SELECT mb.id FROM users u JOIN mailboxes mb ON mb.user_id = u.id WHERE u.scim_external_id = 'sgm-u2' AND mb.is_primary) AS mb2,
-         (SELECT mb.id FROM users u JOIN mailboxes mb ON mb.user_id = u.id WHERE u.scim_external_id = 'sgm-u3' AND mb.is_primary) AS mb3;
+         (SELECT mailbox_id FROM _members WHERE subject='sgm-u1') AS mb1,
+         (SELECT mailbox_id FROM _members WHERE subject='sgm-u2') AS mb2,
+         (SELECT mailbox_id FROM _members WHERE subject='sgm-u3') AS mb3;
 
 -- ── Test 1: unknown group external_id raises BZ002 ──
 SELECT throws_ok(
@@ -119,10 +138,34 @@ SELECT is(
   1,
   're-applying the same membership is idempotent (no duplicate row)');
 
+-- The real writer also installs lifecycle authority. Prove the link
+-- cannot be suspended while it holds that authority. Check the deferred
+-- constraints in this test instead of letting ROLLBACK hide a violation.
+SET CONSTRAINTS user_lifecycle_authorities_link_guard, user_identity_links_lifecycle_reverse_guard IMMEDIATE;
+SELECT throws_ok(
+  $$UPDATE user_identity_links SET state='suspended'
+     WHERE source_id=(SELECT id FROM _source)
+       AND user_id=(SELECT user_id FROM _members WHERE subject='sgm-u2')
+       AND external_subject='sgm-u2'$$,
+  'BZ233','a lifecycle link must remain active and provisioning-capable',
+  'the current lifecycle authority cannot be suspended');
+
+-- Model the existing local-authority fixture before suspending the link.
+UPDATE user_lifecycle_authorities a
+   SET authority_kind='local',link_id=NULL,generation=a.generation+1
+  FROM _members m
+ WHERE m.subject='sgm-u2' AND a.user_id=m.user_id AND a.link_id=m.link_id;
 UPDATE user_identity_links
    SET state='suspended'
  WHERE source_id=(SELECT id FROM _source)
-   AND external_subject='sgm-u2';
+   AND external_subject='sgm-u2'
+   AND user_id=(SELECT user_id FROM _members WHERE subject='sgm-u2');
+SELECT ok(EXISTS (
+  SELECT 1 FROM _members m
+  JOIN user_identity_links l ON l.user_id=m.user_id AND l.id=m.link_id
+  JOIN user_lifecycle_authorities a ON a.user_id=m.user_id
+  WHERE m.subject='sgm-u2' AND l.state='suspended' AND a.authority_kind='local'
+), 'the suspended user retains the original source link without lifecycle authority');
 SELECT lives_ok(
   $$SELECT scim_remove_group_members(
       (SELECT id FROM _source),(SELECT generation FROM _source),
@@ -147,6 +190,13 @@ SELECT throws_ok(
      ) $$,
   'BZ002', NULL,
   'a source cannot reference a user owned only by another source');
+SELECT is(
+  (SELECT array_agg(m.mailbox_id ORDER BY m.mailbox_id)
+     FROM distribution_group_members m JOIN distribution_groups g ON g.id=m.group_id
+    WHERE g.scim_source_id IN (SELECT id FROM _source UNION ALL SELECT id FROM _other_source)
+      AND g.scim_external_id='sgm-g1'),
+  (SELECT ARRAY[mb3] FROM _g),
+  'the foreign rejection leaves only the existing manual membership across both groups');
 
 SELECT is(
   (SELECT count(*)::INT FROM distribution_groups

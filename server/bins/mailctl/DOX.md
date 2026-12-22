@@ -141,6 +141,14 @@ Retry on the same database. Compare current writers and stored checkpoints,
 device preferences, tags and scheduled work on every path. See the
 [V005 contract](../../../sql/DOX.md#v005-retired-entry-points).
 
+The [V006 checks](tests/retired_identity.py) exercise the same CLI from V001
+through V005. V005 runs with and without the [old SCIM writer](tests/v005_identity_predecessor.sql).
+Only rolled-back predecessor checks exercise historical guest collisions and
+overlap reports. A normal upgrade must preserve the [synthetic claims and
+quarantine](tests/v005_identity_sentinels.sql), address resolution, triggers,
+current writers and their grants. Force a failure after both drops, verify
+rollback and retry on the same database. See the [V006 contract](../../../sql/DOX.md#v006-identity-entry-points).
+
 SCIM uses `scim_token_create` and `scim_token_list` under `DB_DSN`.
 The 32-byte token appears as lowercase hex only on stdout. Check both printed
 copies, the cost-10 bcrypt verifier, the SHA-256 lookup, source, policy and

@@ -14,6 +14,8 @@ struct Mail<'a> {
     message_id: Option<String>,
     tag: &'static str,
     provider: bool,
+    is_read: bool,
+    is_flagged: bool,
 }
 
 pub async fn imported(
@@ -32,6 +34,8 @@ pub async fn imported(
             message_id: Some("<m7@example.test>".into()),
             tag: if ews { "inbox" } else { "Inbox" },
             provider: true,
+            is_read: false,
+            is_flagged: false,
         };
         let target = verify(c, e, fx, &mail).await?;
         items.push(Object {
@@ -45,14 +49,18 @@ pub async fn imported(
     } else {
         for folder in source_folders() {
             for message in folder.messages {
-                let (tag, subject, text) = match (folder.name.as_str(), message.uid) {
-                    ("INBOX", 1) => ("Inbox", "hello", "first body"),
-                    ("INBOX", 2) => ("Inbox", "second", "second body"),
-                    ("INBOX", 3) => ("Inbox", "no id", "anonymous"),
-                    ("Sent", 5) => ("Sent", "outgoing", "sent body"),
-                    ("Work/Projects", 1) => ("Projects", "nested", "project body"),
-                    _ => return Err("unexpected IMAP fixture object".into()),
-                };
+                // #19. Pin state by source folder and UID independently of flag parsing.
+                let (tag, subject, text, is_read, is_flagged) =
+                    match (folder.name.as_str(), message.uid) {
+                        ("INBOX", 1) => ("Inbox", "hello", "first body", false, false),
+                        ("INBOX", 2) => ("Inbox", "second", "second body", false, true),
+                        ("INBOX", 3) => ("Inbox", "no id", "anonymous", true, false),
+                        ("Sent", 5) => ("Sent", "outgoing", "sent body", true, true),
+                        ("Work/Projects", 1) => {
+                            ("Projects", "nested", "project body", false, false)
+                        }
+                        _ => return Err("unexpected IMAP fixture object".into()),
+                    };
                 let mail = Mail {
                     raw: &message.raw,
                     subject,
@@ -61,6 +69,8 @@ pub async fn imported(
                         .then(|| format!("<m{}-{}@example.org>", message.uid, subject.len())),
                     tag,
                     provider: false,
+                    is_read,
+                    is_flagged,
                 };
                 let target = verify(c, e, fx, &mail).await?;
                 let hash = digest(mail.raw);
@@ -79,6 +89,31 @@ pub async fn imported(
         }
     }
     Ok(items)
+}
+
+// Resume must preserve the first committed page, including its unread badge.
+pub(super) fn inbox_state(state: &Value, mailbox: i64) -> Result<Value, BoxError> {
+    let inbox = state["tags"]
+        .as_array()
+        .ok_or("missing tags")?
+        .iter()
+        .find(|tag| tag["mailbox_id"] == mailbox && tag["name"] == "Inbox")
+        .ok_or("missing Inbox")?;
+    let rows: Vec<_> = state["messages"]
+        .as_array()
+        .ok_or("missing messages")?
+        .iter()
+        .filter(|row| row["mailbox_id"] == mailbox && row["folder_id"] == inbox["id"])
+        .map(|row| {
+            json!([
+                row["id"],
+                row["received_at"],
+                row["is_read"],
+                row["is_flagged"]
+            ])
+        })
+        .collect();
+    Ok(json!({"messages":rows, "unread":inbox["unread_count"]}))
 }
 
 fn tag_id(e: &mut Changes, mailbox: i64, name: &str, parent: Option<i64>) -> Result<i64, BoxError> {
@@ -183,7 +218,7 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
     for (field, n) in [
         ("jmap_state", 1),
         ("total_count", 1),
-        ("unread_count", 1),
+        ("unread_count", if mail.is_read { 0 } else { 1 }),
         ("size_bytes", size as i64),
     ] {
         t[field] = json!(t[field].as_i64().ok_or("missing tag counter")? + n);
@@ -194,10 +229,10 @@ async fn verify(c: &Client, e: &mut Changes, fx: &Fx, mail: &Mail<'_>) -> Result
         "body_text":mail.text,"body_html":"","body_tsv":tsv.get::<_,String>(0),"subject_tsv":tsv.get::<_,String>(1),
         "from_tsv":tsv.get::<_,String>(2),"size_bytes":size,"categories":[],"thread_id":mid.trim_matches(['<','>']),
         "imap_uid":uid,"raw_ref":hash,"sent_at":at,"received_at":at,"priority":0,"is_first_time":true});
+    expected["is_read"] = json!(mail.is_read);
+    expected["is_flagged"] = json!(mail.is_flagged);
     for field in [
         "has_attachments",
-        "is_read",
-        "is_flagged",
         "is_answered",
         "is_draft",
         "is_deleted",
