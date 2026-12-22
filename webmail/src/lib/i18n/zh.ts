@@ -4426,7 +4426,7 @@ const zh: Record<string, string> = {
   "booking.public.scheduleZone": "发起人按 {tz} 设置开放时间。",
   "booking.public.emptyWeek": "本周没有可预约的时段，请查看其他周。",
   "booking.public.checkDetails": "请核对邮箱地址和填写的内容。",
-  "booking.public.submitUnknown": "暂时无法核实预约结果。再次预约前，请查看 {email} 的收件箱或联系发起人。",
+  "booking.public.submitUnknown": "暂时无法核实预约结果。再次预约前，请查看 {email} 是否收到确认邮件，或联系发起人。",
   "booking.public.confirmTitle": "正在确认预约",
   "booking.public.confirmedTitle": "预约已确认",
   "booking.public.cancellingTitle": "正在取消预约",

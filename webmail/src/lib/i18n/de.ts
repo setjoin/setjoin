@@ -4823,7 +4823,7 @@ const de: Record<string, string> = {
   "booking.public.scheduleZone": "Die Verfügbarkeit ist für die Zeitzone {tz} festgelegt.",
   "booking.public.emptyWeek": "In dieser Woche sind keine Termine frei. Wählen Sie eine andere Woche.",
   "booking.public.checkDetails": "Prüfen Sie Ihre E-Mail-Adresse und Ihre Angaben.",
-  "booking.public.submitUnknown": "Wir konnten die Anfrage nicht bestätigen. Prüfen Sie vor einer erneuten Buchung den Posteingang von {email} oder wenden Sie sich an den Veranstalter.",
+  "booking.public.submitUnknown": "Wir konnten die Anfrage nicht bestätigen. Prüfen Sie vor einer erneuten Buchung, ob bei {email} eine Bestätigungs-E-Mail eingegangen ist, oder wenden Sie sich an den Veranstalter.",
   "booking.public.confirmTitle": "Buchung wird bestätigt",
   "booking.public.confirmedTitle": "Buchung bestätigt",
   "booking.public.cancellingTitle": "Buchung wird storniert",

@@ -180,9 +180,6 @@
 			"--danger",
 			"--tile-accent"
 		],
-		"routes/book/[slug]/+page.svelte": [
-			"--surface-elevated"
-		],
 		"routes/inbox/+page.svelte": [
 			"--surface-danger-subtle",
 			"--text-danger"

@@ -4675,7 +4675,7 @@ const en: Record<string, string> = {
   "booking.public.scheduleZone": "The organizer sets availability in {tz}.",
   "booking.public.emptyWeek": "No times available this week. Try another week.",
   "booking.public.checkDetails": "Check your email address and answers before booking.",
-  "booking.public.submitUnknown": "We could not verify your request. Check the inbox for {email} or contact the organizer before booking again.",
+  "booking.public.submitUnknown": "We could not verify your request. Check for a confirmation email at {email} or contact the organizer before booking again.",
   "booking.public.confirmTitle": "Confirming booking",
   "booking.public.confirmedTitle": "Booking confirmed",
   "booking.public.cancellingTitle": "Cancelling booking",
