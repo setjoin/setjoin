@@ -15,51 +15,23 @@
 # against the actual installer/config contract. This guard mechanizes that
 # class so it fails at commit time instead of at a customer's 3am upgrade.
 #
-# WHAT IT SCANS. `docs/guides/*.md` (auto-globbed — a new guide is covered for
-# free) + the operator-facing install surface under `deploy/`:
-# `deploy/scripts/*.sh`, `deploy/setjoind.service.template`, `deploy/config.env.sample`.
-# Deliberately OUT of scope: `deploy/docker/**` (dev/test fixtures),
-# `deploy/grafana/*.json` + `deploy/zabbix/*` (monitoring dashboards, not the
-# install/upgrade doc flow), `deploy/*.template` (HA templates the operator
-# edits by hand — placeholders are the point, not a drift bug). Narrower than
-# "all of deploy/**" on purpose: those trees are noise-prone (arbitrary JSON/
-# XML keys, docker-compose service names) relative to the install/upgrade
-# surface this phase is auditing — ponytail: widen if a real bug is ever
-# found living in one of them.
+# HL-16 (#756). Check the guides and deployment scripts recursively, the
+# OCI operator README and the service template. Keep generated builds,
+# dependency trees, dev fixtures and monitoring dashboards out of the scan.
 #
-# THREE CHECKS, each failing loudly and naming the offending file:line:
+#   1. Backticked variables must resolve to a sample setting, an exact Rust
+#      environment name, a known harness input or a named source below.
+#   2. Repo-relative script and documentation paths must exist under ROOT.
+#      Absolute deployment paths and API routes are outside that namespace.
 #
-#   1. Env vars / config keys — every backtick-wrapped SCREAMING_SNAKE_CASE
-#      token (with at least one underscore, so bare acronyms like `TLS`/`API`
-#      don't false-positive) must resolve to EITHER a `KEY=` line in
-#      config.env.sample, OR a `koanf:"<key>"` struct tag in one of the three
-#      config-loading Go files, where `<key>` is the token run through the
-#      SAME transform `shared/config/koanf.go applyEnvOverrides` uses
-#      (lowercase, `__`→`.`, first remaining `_`→`.`) — e.g. `TLS_DNS_PROVIDER`
-#      → `tls.dns_provider`, matched against config.go's
-#      `TLSDNSProvider string \`koanf:"tls.dns_provider"\`` tag. A small
-#      allowlist covers install.sh's own bash-only variables (never a koanf
-#      Config field) and the lego/Cloudflare DNS-01 JSON credential key
-#      (consumed by the third-party lego library, not our Go code).
-#
-#   2. Script/doc paths — every backtick-or-bare repo-relative path (contains
-#      `/`, ends in a recognized extension, does NOT start with `/` — leading
-#      `/` means a deployment-target path like `/opt/setjoin/...` or an API
-#      route like `/api/openapi.json`, neither of which is a repo file to
-#      check) must exist at `$ROOT/<path>` or `$ROOT/mailserver/<path>` (docs
-#      commonly write paths shorthand relative to `mailserver/`).
-#
-#   3. Systemd units — every `systemctl <verb> <unit>` / `journalctl -u <unit>`
-#      must name either `setjoind` (the actual unit install.sh installs) or a
-#      known third-party dependency the box also runs (postgresql, minio,
-#      clamav@scan, pgpool, pgbouncer) — anything else is a dead unit
-#      reference (this is the exact G0-001 bug class).
+#   3. Compare systemctl and journalctl references to the generated service
+#      and socket catalog, template paths and documented dependencies below.
 #
 # Usage: scripts/guards/check-deploy-doc-currency.sh
-#   DOCS_DIR=<dir>            override docs/guides/*.md glob root (selftest)
-#   DEPLOY_SCRIPTS_DIR=<dir>  override deploy/scripts (selftest)
+#   DOCS_DIR=<dir>            isolated fixture guide tree (replaces the default guides and OCI README)
+#   DEPLOY_SCRIPTS_DIR=<dir>  script tree (selftest)
 #   CONFIG_ENV_SAMPLE=<file>  override config.env.sample (selftest)
-#   SERVICE_FILE=<file>       override mailserver.service (selftest)
+#   SERVICE_FILE=<file>       override setjoind.service.template (selftest)
 # Self-test: scripts/guards/check-deploy-doc-currency-selftest.sh — plants a dangling
 # env var, a dangling script path, and a dead systemd unit; asserts each FIRES
 # naming the offending line, then asserts the real repo passes clean.
@@ -86,44 +58,61 @@ CONFIG_RUST_FILES=(
 )
 
 echo "==> Deploy-doc currency guard"
-echo "    docs: $DOCS_DIR/*.md"
-echo "    deploy scripts: $DEPLOY_SCRIPTS_DIR/*.sh"
+echo "    docs: $DOCS_DIR/**/*.md"
+echo "    deploy scripts: $DEPLOY_SCRIPTS_DIR/**/*.sh"
 
-shopt -s nullglob
-DOC_FILES=("$DOCS_DIR"/*.md)
-SCRIPT_FILES=("$DEPLOY_SCRIPTS_DIR"/*.sh)
-shopt -u nullglob
+# Do not descend through directory links. A final empty record distinguishes
+# a successful empty search from a failed or incomplete find.
+collect_inputs() {
+  local directory="$1" pattern="$2" input
+  INPUTS=()
+  [[ -d "$directory" && ! -L "$directory" ]] || return 1
+  while IFS= read -r -d '' input; do
+    [[ -n "$input" ]] || return 0
+    # The diagnostics below use grep's file:line:match format.
+    if [[ -L "$input" || ! -f "$input" || ! -r "$input" || "$input" == *:* || "$input" == *$'\n'* ]]; then
+      echo "  [DEPLOY-DOC] unsafe scan input $input" >&2
+      return 1
+    fi
+    INPUTS+=("$input")
+  done < <(
+    find -P "$directory" \
+      -type d \( -name node_modules -o -name build -o -name .git \) -prune -o \
+      ! -type d -name "$pattern" -print0 && printf '\0'
+  )
+  return 1
+}
 
-if [ "${#DOC_FILES[@]}" -eq 0 ]; then
-  echo "  [DEPLOY-DOC] no *.md files found under $DOCS_DIR" >&2
+if [[ -L "$ROOT/docs" || -L "$ROOT/deploy" ]]; then
+  echo "  [DEPLOY-DOC] missing or unsafe operator input under $ROOT" >&2
   exit 1
 fi
-
+if ! collect_inputs "$DOCS_DIR" '*.md' || [[ ${#INPUTS[@]} -eq 0 ]]; then
+  echo "  [DEPLOY-DOC] could not collect *.md guides under $DOCS_DIR" >&2
+  exit 1
+fi
+DOC_FILES=("${INPUTS[@]}")
+# The real operator guide tree also owns the OCI README. Keep custom test
+# inputs independent of ambient documentation and its sample configuration.
+if [[ "$DOCS_DIR" -ef "$ROOT/docs/guides" ]]; then
+  OCI_README="$ROOT/deploy/oci/README.md"
+  if [[ -L "$ROOT/deploy/oci" || -L "$OCI_README" || ! -f "$OCI_README" || ! -r "$OCI_README" ]]; then
+    echo "  [DEPLOY-DOC] missing or unsafe OCI README under $ROOT" >&2
+    exit 1
+  fi
+  echo "    OCI: $OCI_README"
+  DOC_FILES+=("$OCI_README")
+fi
+if ! collect_inputs "$DEPLOY_SCRIPTS_DIR" '*.sh'; then
+  echo "  [DEPLOY-DOC] could not collect *.sh scripts under $DEPLOY_SCRIPTS_DIR" >&2
+  exit 1
+fi
+SCRIPT_FILES=("${INPUTS[@]}")
 fail=0
 
-# ── install.sh-only bash variables (never a koanf Config field) + the
-#    lego/Cloudflare DNS-01 JSON credential key + its go-test-only siblings.
-# DB_DIRECT_OWNER_DSN: the owner's direct (non-pooled) DSN install.sh itself
-# computes and persists for its OWN re-run use (native-RLS three-role shape)
-# — never read by mailserverd/authserverd, so it has no koanf tag and was
-# never meant to be a config.env.sample key (pre-existing guard gap, found
-# and fixed alongside the Meet B1 Task 14 systemd-unit fix below — same
-# stale-allowlist bug class, same script).
-# RTC_PORT_START/RTC_PORT_END/USE_EXTERNAL_IP/TURN_CERT/TURN_KEY: Meet B1
-# Task 14 install-time knobs for rendering livekit.yaml (lib-livekit.sh) —
-# consumed by livekit-server via its config file, never by mailserverd/
-# authserverd's own env, so they belong here, not in config.env.sample.
-# EGRESS_ROOM_COMPOSITE_CPU_COST/EGRESS_CPUQUOTA: Meet B2 Task 9 install-time
-# knobs for rendering egress.yaml / setjoin-egress.service.template — same
-# shape, consumed by the Egress container / systemd unit, never by our Go.
-# FEDERATION_ENABLED: Pillar C1 Task 9 — install.sh's own prompt-once/
-# re-run-memory flag (the MEET_CAPTIONS_ENABLED genre), not a koanf Config
-# field; mailserverd's actual static gate is FEDERATION_LOCAL_DOMAIN/_CERT/
-# _KEY (all real koanf fields, resolve automatically below).
-# RUN_PREFIX/REWIND_ATTEMPT/RUN_ID: disposable verification/rehearsal identities.
-# They isolate repeated harness runs and are never daemon config.
-# CARGO_BUILD_JOBS/CARGO_TARGET_DIR: standard Cargo build env vars documented in TASK_EXECUTION_AND_CLEANUP.md, never daemon config.
-declare -A NON_KOANF_ALLOW=(
+# Installer prompts, DNS provider inputs, sidecar settings and verification
+# identities are independent of the server configuration schema.
+declare -A AUXILIARY_ALLOW=(
   [SETJOIN_CONFIG_DIR]=1 [SETJOIN_ADMIN_EMAIL]=1 [NONINTERACTIVE]=1
   [INSTALL_DIR]=1 [DATA_DIR]=1 [ADMIN_PASSWORD]=1
   [CF_API_TOKEN]=1 [TEST_CF_API_TOKEN]=1 [TEST_ACME_DOMAIN]=1 [TEST_ACME_EMAIL]=1
@@ -139,6 +128,15 @@ declare -A NON_KOANF_ALLOW=(
 # configuration. Keep the exception narrow and self-verifying: each symbol is
 # accepted only while its canonical implementation source still contains it.
 declare -A DOCUMENTED_SYMBOL_SOURCE=(
+  [SYS_ADMIN]="$ROOT/deploy/oci/compose.yml"
+  [RUNTIME_SHA256]="$ROOT/deploy/oci/compose.yml"
+  [CANDIDATE_SHA256]="$ROOT/deploy/oci/compose.yml"
+  [RECOVERY_PROTECTED_KEY_ID]="$ROOT/deploy/oci/compose-upgrade.sh"
+  [MAILCTL_SERVER]="$ROOT/server/bins/mailctl/src/client.rs"
+  [MAILCTL_TOKEN]="$ROOT/server/bins/mailctl/src/client.rs"
+  [MAILCTL_API_KEY]="$ROOT/server/bins/mailctl/src/client.rs"
+  [E_OFFICE_EXTERNAL_GATE]="$ROOT/scripts/ci/verify-office-foundation.sh"
+  [SETJOIN_CONNECTIVITY_PROFILE]="$ROOT/server/bins/mailctl/src/direct/sources.rs"
   [AUTO_RESTART_ON_UPGRADE]="$ROOT/deploy/scripts/package-postinstall.sh"
   [DB_BACKUP_DSN]="$ROOT/server/bins/mailctl/src/backup/recovery.rs"
   [RECOVERY_SET_HMAC_KEY_FILE]="$ROOT/server/bins/mailctl/src/backup/recovery.rs"
@@ -204,18 +202,6 @@ declare -A RETIRED_CLEANUP_UNIT_ALLOW=(
   ["setjoin-acme.socket"]=1
 )
 
-# env_to_koanf_key NAME — mirrors shared/config/koanf.go's makeEnvTransform:
-# lowercase, __ → ., then the FIRST remaining _ → . (one level of nesting).
-env_to_koanf_key() {
-  local k="${1,,}"
-  k="${k//__/.}"
-  if [[ "$k" == *_* ]]; then
-    local head="${k%%_*}" tail="${k#*_}"
-    k="$head.$tail"
-  fi
-  printf '%s' "$k"
-}
-
 # NOTE: all three checks below feed `IFS=: read -r file line ...`, so grep MUST
 # print the filename. `-H` forces it: GNU grep OMITS the filename when given a
 # single file (BSD grep always prints it), which shifted the fields and silently
@@ -228,12 +214,13 @@ while IFS=: read -r file line rawtok; do
   [ -z "$rawtok" ] && continue
   var="${rawtok//\`/}"
   n1=$((n1 + 1))
-  [ -n "${NON_KOANF_ALLOW[$var]:-}" ] && continue
+  [ -n "${AUXILIARY_ALLOW[$var]:-}" ] && continue
   symbol_source="${DOCUMENTED_SYMBOL_SOURCE[$var]:-}"
-  if [ -n "$symbol_source" ] && [ -f "$symbol_source" ] && grep -qF "$var" "$symbol_source"; then continue; fi
+  if [[ -n "$symbol_source" && -f "$symbol_source" && ! -L "$symbol_source" ]] &&
+    grep -qwF "$var" "$symbol_source"; then continue; fi
   if [ -f "$CONFIG_ENV_SAMPLE" ] && grep -qE "^$var=" "$CONFIG_ENV_SAMPLE"; then continue; fi
   if grep -qF "\"$var\"" "${CONFIG_RUST_FILES[@]}" 2>/dev/null; then continue; fi
-  echo "  [DEPLOY-DOC] $file:$line: \`$var\` resolves to neither a config.env.sample key nor a Rust config env var" >&2
+  echo "  [DEPLOY-DOC] $file:$line: \`$var\` has no sample setting, Rust environment name or owning declaration" >&2
   fail=1
 done < <(grep -rHnoE '`[A-Z][A-Z0-9]*(_[A-Z0-9]+)+`' "${DOC_FILES[@]}")
 echo "   $n1 token(s) checked."
@@ -253,11 +240,9 @@ is_top_level_allowed() {
   return 1
 }
 
-# `template` is a recognized path extension (check 2) even though `deploy/*.template`
-# files stay OUT of the scan-input glob (header note above still holds: their
-# placeholders are the point). Deploy scripts and docs reference rendered-source
+# `template` is a recognized path extension. Scripts and docs refer to source
 # templates by repo path — e.g. install.sh's HA leg pins
-# `deploy/failover.sh.template` and the render tests pin `mailserver.service.template`
+# `deploy/failover.sh.template` and the render tests pin `setjoind.service.template`
 # — and without `template` in the alternation the greedy regex truncated those
 # references at the inner `.sh`/`.service` dot, manufacturing dangling paths
 # (`deploy/failover.sh`) out of references that actually resolve. Recognizing the

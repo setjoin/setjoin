@@ -5,6 +5,15 @@ Owns systemd unit/socket/path templates, single-node installer and package and c
 HAProxy/PgBouncer/Pgpool templates, and Grafana/Zabbix monitoring assets.
 Server runtime and protocol behavioral contracts live in [`server/DOX.md`](../server/DOX.md).
 
+## Operator references
+
+The [currency guard](../scripts/guards/check-deploy-doc-currency.sh) checks
+guides under `docs/guides/`, shell scripts under `deploy/scripts/`, the
+[OCI README](oci/README.md) and the service template. Keep documented
+environment names, repository paths and systemd units aligned with the
+implementation. The [regression checks](../scripts/guards/check-deploy-doc-currency-selftest.sh)
+include nested paths and a removed declaration.
+
 ## Ownership and installer contracts
 
 ARCH-037 and ARCH-041 select one authority executable. The installer stages

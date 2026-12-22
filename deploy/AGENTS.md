@@ -20,7 +20,7 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 
 ## Verification
 
-- `bash scripts/guards/check-deploy-doc-currency.sh` (and `--self-test`)
+- Run `bash scripts/guards/check-deploy-doc-currency-selftest.sh` and `bash scripts/guards/check-deploy-doc-currency.sh` for [operator references](DOX.md#operator-references).
 - `bash scripts/guards/check-upgrade-contracts.sh` and `--self-test`
 - `bash deploy/scripts/test-package-upgrade.sh`
 - `bash scripts/guards/check-installer-migration-order.sh`
