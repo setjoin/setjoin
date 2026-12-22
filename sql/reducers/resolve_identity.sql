@@ -1,6 +1,6 @@
 -- resolve_identity.sql — the address-aware identity resolution seam (ADR-004 §3,
 -- docs/adr/ARCH-004-directory-org-scope.md). The reducer-layer twin of
--- authserver's connector.ResolveIdentitySQL: resolve a PERSON by ANY of their
+-- identity::sql::RP_ACCOUNT_L218: resolve a PERSON by ANY of their
 -- addresses — `users.email` (primary) ∪ `aliases.email` (every alias on a mailbox
 -- the person owns) ∪ `users.ad_upn` (AD userPrincipalName) — case-insensitive.
 --
@@ -22,8 +22,7 @@
 -- Returns ONE row — the single claimant (`identity_address_claim_count(...) = 1`) —
 -- or ZERO rows. ZERO rows covers the unknown / disabled case AND the fail-closed
 -- cases: an address claimed by 2+ enabled persons (cross-person ambiguity, which
--- admission control makes unwritable and the one-time backfill
--- `identity_address_overlap_backfill()` quarantines with an operator report) or a
+-- admission control prevents), or a
 -- quarantined address resolves for NO ONE — never an ORDER-BY-id pick, which would
 -- silently rebind the address to whichever person sorts first. The trailing
 -- ORDER BY/LIMIT is defense only: after the single-claim guarantee at most one row
@@ -48,15 +47,15 @@
 -- Only ENABLED users resolve (u.enabled = TRUE) — identical to the auth seam and to
 -- the directory visibility rule; a disabled person is not addressable.
 --
--- CO-EVOLVING TWIN of authserver/internal/connector/connector.go:ResolveIdentitySQL.
+-- CO-EVOLVING TWIN of server/crates/domains/identity/src/sql.rs (RP_ACCOUNT_L218).
 -- The matching predicate below (the WHERE: enabled ∧ email ∪ ad_upn ∪ alias, all
 -- case-folded, ∧ single-claim ∧ not quarantined) MUST stay structurally identical to
 -- that twin — if the two rules drift you get split-brain identity (auth resolves a
 -- person the mailserver can't: silent lockout / duplicate JIT).
 -- scripts/guards/check-identity-predicate.sh enforces it (extracts + normalizes + diffs
 -- both WHERE clauses; shared/identity plan, 2026-06-18). The PROJECTION is allowed
--- to differ (this reducer returns 3 columns; the Go twin returns the full Identity
--- row). A change to the matching RULE here is the documented trigger to merge the
+-- to differ (this reducer returns 3 columns; the Rust query returns the user
+-- id). A change to the matching RULE here is the documented trigger to merge the
 -- union into a single resolvable_identity view.
 --
 CREATE OR REPLACE FUNCTION resolve_identity(
