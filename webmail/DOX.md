@@ -1034,9 +1034,14 @@ from a missing response.
 
 Only new verified personal operations carry `_sjOwner`. The value binds the
 enrolled origin, user ID and primary mailbox inside SQLCipher. Never send it
-over JMAP. Preserve historical rows, including a primary override of null,
-without assigning them to the current login. Explicit delegated operations
-remain separate. Plain browsers cannot queue changes. A browser-offline
+over JMAP. Preserve historical rows without assigning them to the current login.
+An unmarked `acct: null` stays in place across reconnects and account changes.
+Neither queue reader issues a replay handle for it. Its temporary and mapped
+message IDs still protect the cache during inbound sync. An absent `acct` key
+retains the existing quarantine path. The legacy dispatcher only sends an
+explicit nonblank account string and passes that delegated target unchanged.
+
+Plain browsers cannot queue changes. A browser-offline
 result means no local write. A submitted message, a local draft, a queued
 submission and a hold for approval require different feedback.
 

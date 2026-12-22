@@ -299,7 +299,9 @@ async function replayLegacy(
 		return;
 	}
 	const { payload } = action;
-	const acct = payload.acct as string | null;
+	// A null override would select the current login's primary in the JMAP client.
+	const { acct } = payload;
+	if (typeof acct !== 'string' || !acct.trim()) return;
 	const id = typeof payload.id === 'string' ? await resolveId(payload.id) : '';
 	if (!current()) return;
 	let response: JmapMethodResponse;
