@@ -404,4 +404,64 @@ describe('/settings/rules', () => {
 			],
 		})));
 	});
+	it('keeps action order and unrelated details stable when one action changes type', async () => {
+		const exception = { operator: 'NOT', conditions: [{ field: 'protected', op: 'is_true' }] };
+		const conditions = [
+			{ field: 'list_id', op: 'equals', value: '  digest@example.test  ' },
+			{ field: 'has_attachments', op: 'is_true' },
+			exception,
+		];
+		const rule = {
+			id: 71,
+			name: 'Route audit mail',
+			enabled: false,
+			priority: 42,
+			runOn: 'both' as const,
+			conditions,
+			actions: [
+				{ type: 'move_to', params: { folder: 'Archive' } },
+				{ type: 'categorize', params: { category: 'Receipts' } },
+				{ type: 'archive' },
+				{ type: 'move_to', params: { folder: '  Keep  ' } },
+			],
+			stopProcessing: true,
+		};
+		const savedActions = [
+			{ type: 'categorize', params: { category: 'Triaged' } },
+			{ type: 'categorize', params: { category: 'Receipts' } },
+			{ type: 'archive' },
+			{ type: 'move_to', params: { folder: '  Keep  ' } },
+		];
+		api.listRules.mockResolvedValueOnce([rule]).mockResolvedValueOnce([{ ...rule, actions: savedActions }]);
+		render(RulesPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit rule' }));
+
+		await fireEvent.change(screen.getAllByLabelText('Action')[0], { target: { value: 'categorize' } });
+		expect((screen.getAllByLabelText('Action') as HTMLSelectElement[]).map((select) => select.value)).toEqual([
+			'categorize', 'categorize', 'archive', 'move_to'
+		]);
+		const categories = screen.getAllByLabelText('Category') as HTMLInputElement[];
+		expect(categories).toHaveLength(2);
+		expect(categories[0]).toHaveValue('');
+		expect(categories[1]).toHaveValue('Receipts');
+		expect(screen.getByLabelText('Folder')).toHaveValue('  Keep  ');
+
+		await fireEvent.input(categories[0], { target: { value: 'Triaged' } });
+		const expectedProgram = { conditions, actions: savedActions };
+		await waitFor(() => expect(api.replayRule).toHaveBeenCalledWith(expectedProgram, expect.any(AbortSignal)));
+		const save = screen.getByRole('button', { name: 'Save rule' });
+		await waitFor(() => expect(save).toBeEnabled());
+		await fireEvent.click(save);
+		const expectedInput = {
+			name: rule.name,
+			enabled: false,
+			priority: 42,
+			runOn: 'both' as const,
+			stopProcessing: true,
+			conditions,
+			actions: savedActions,
+		};
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledExactlyOnceWith(71, expectedInput));
+		await waitFor(() => expect(toasts.find((item) => item.message === 'Rule updated')).toBeDefined());
+	});
 });
