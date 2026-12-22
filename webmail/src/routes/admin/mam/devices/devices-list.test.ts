@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
@@ -314,6 +315,101 @@ describe('admin MAM device list selection and disclosure', () => {
 		expect(ids.filter((id) => id === 102)).toHaveLength(1);
 		expect(ids.filter((id) => id === 201)).toHaveLength(1);
 		expect(ids).not.toContain(202);
+		expect(api.unlock).not.toHaveBeenCalled();
+	});
+
+	it('keeps a registry-only 404 scoped to one device while later bulk targets still complete', async () => {
+		await renderDevices();
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+		await fireEvent.click(getDeviceCheckbox('', 102));
+
+		api.lock.mockImplementation((id: number) => {
+			if (id === 101) {
+				return Promise.reject(
+					Object.assign(new Error('Registry device unavailable'), { status: 404 })
+				);
+			}
+			if (id === 102) return Promise.resolve({ status: 'locked', device_id: '102' });
+			return Promise.reject(new Error(`Unexpected synthetic device ${id}`));
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Lock all' }));
+		const dialog = await screen.findByRole('dialog');
+		expect(api.lock).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm lock' }));
+
+		expect(await screen.findByText(/^Unavailable$/i)).toBeVisible();
+		expect(await screen.findByText(/^Accepted$/i)).toBeVisible();
+		expect(screen.queryByText(/^Rejected$/i)).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Unconfirmed$/i)).not.toBeInTheDocument();
+		expect(screen.queryByText('Registry device unavailable')).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+		expect(getDeviceRow('Field Phone', 101)).toBeVisible();
+		expect(getDeviceRow('', 102)).toBeVisible();
+		const dispatched = api.lock.mock.calls.map((args) => Number(args[0]));
+		expect(dispatched).toHaveLength(2);
+		expect([...dispatched].sort((a, b) => a - b)).toEqual([101, 102]);
+		expect(api.unlock).not.toHaveBeenCalled();
+	});
+
+	it.each([401, 403])('clears protected rows and dispatches no later target after a first-action %i', async (status) => {
+		await renderDevices();
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+		await fireEvent.click(getDeviceCheckbox('', 102));
+
+		api.lock.mockImplementation((id: number) => {
+			if (id === 101) {
+				return Promise.reject(
+					Object.assign(new Error('Synthetic server authorization refusal'), { status })
+				);
+			}
+			if (id === 102) return Promise.resolve({ status: 'locked', device_id: '102' });
+			return Promise.reject(new Error(`Unexpected synthetic device ${id}`));
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Lock all' }));
+		const dialog = await screen.findByRole('dialog');
+		expect(api.lock).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm lock' }));
+
+		await waitFor(() => expect(api.lock).toHaveBeenCalledTimes(1));
+		expect(api.lock.mock.calls.map((args) => Number(args[0]))).toEqual([101]);
+		expect(api.unlock).not.toHaveBeenCalled();
+		await waitFor(() => expect(screen.queryByRole('table')).not.toBeInTheDocument());
+		expect(screen.queryByText('Field Phone')).not.toBeInTheDocument();
+		expect(screen.queryByText('101')).not.toBeInTheDocument();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Accepted$/i)).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Rejected$/i)).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Unconfirmed$/i)).not.toBeInTheDocument();
+		expect(screen.queryByText(/^Unavailable$/i)).not.toBeInTheDocument();
+		expect(screen.queryByText('Synthetic server authorization refusal')).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+	});
+
+	it('discards a pending initial list after mam.read is revoked', async () => {
+		let resolveList: ((value: { devices: MAMDevice[]; total: number }) => void) | undefined;
+		const pendingList = new Promise<{ devices: MAMDevice[]; total: number }>((resolve) => {
+			resolveList = resolve;
+		});
+		api.list.mockImplementationOnce(() => pendingList);
+
+		await renderAsUser(Page, {}, { isAdmin: true });
+		setDeviceAccess();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(1));
+
+		setDeviceAccess(['mam.write']);
+		resolveList?.({ devices, total: devices.length });
+		await pendingList;
+		await tick();
+
+		await waitFor(() => expect(screen.queryByRole('table')).not.toBeInTheDocument());
+		expect(screen.queryByText('Field Phone')).not.toBeInTheDocument();
+		expect(screen.queryByText('101')).not.toBeInTheDocument();
+		expect(api.list).toHaveBeenCalledTimes(1);
+		expect(api.lock).not.toHaveBeenCalled();
 		expect(api.unlock).not.toHaveBeenCalled();
 	});
 });

@@ -444,18 +444,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/mam/devices/+page.svelte": {
-		"occurrences": [
-			"{#each platforms as p}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/mam/devices/[id]/+page.svelte": {
-		"occurrences": [
-			"{#each events as evt}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/settings/language/+page.svelte": {
 		"occurrences": [
 			"{#each locales as lang}"
@@ -937,12 +925,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/routes/admin/ediscovery/+page.svelte": {
 		"occurrences": [
 			"new Set(selected)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/mam/devices/+page.svelte": {
-		"occurrences": [
-			"new Set(selectedIds)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},

@@ -89,8 +89,6 @@ const BASELINE: Record<string, number> = {
 	'routes/admin/(identity)/conditional-access/why/+page.svelte': 3,
 	'routes/admin/(identity)/device-lockdown/+page.svelte': 1,
 	'routes/admin/(mail)/dmarc/+page.svelte': 1,
-	'routes/admin/mam/devices/+page.svelte': 3,
-	'routes/admin/mam/devices/[id]/+page.svelte': 6
 };
 
 const files = collectFiles(srcDir);

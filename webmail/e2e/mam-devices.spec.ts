@@ -163,7 +163,7 @@ test.describe("MAM device console @admin", () => {
     );
     expect(iosDevice).toBeDefined();
     await page
-      .getByRole("link", { name: fixtures[1].name, exact: true })
+      .getByRole("link", { name: `View details for ${fixtures[1].name} (${iosDevice?.id})`, exact: true })
       .click();
     await expect(page).toHaveURL(
       new RegExp(`/admin/mam/devices/${iosDevice?.id}$`),
