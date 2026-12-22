@@ -57,10 +57,10 @@
 	// Focus the drawer when it opens on mobile; return focus to the hamburger on close.
 	$effect(() => {
 		if (!mobileOpen) return;
-		const previouslyFocused = document.activeElement as HTMLElement | null;
+		const trigger = hamburgerEl;
 		sidebarEl?.focus();
 		return () => {
-			(previouslyFocused ?? hamburgerEl)?.focus();
+			if (trigger?.isConnected) trigger.focus();
 		};
 	});
 
