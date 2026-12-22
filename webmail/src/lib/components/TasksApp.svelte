@@ -36,7 +36,9 @@
 		type ActionTarget,
 	} from '$lib/tasks/actionCoordinator.svelte';
 
-	let personalLoading = $state(false);
+	// Session and list setup precede the initial personal query. Until that
+	// query settles, an empty store cannot establish an empty or filtered list.
+	let personalLoading = $state(true);
 	const loading = $derived($activeView.kind === 'personal' && personalLoading);
 	let error = $state('');
 	let personalRefreshError = $state('');

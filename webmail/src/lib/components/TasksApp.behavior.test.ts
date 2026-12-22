@@ -611,12 +611,23 @@ describe('TasksApp behavior', () => {
 		h.tasks.set([]);
 		h.searchText.set(query);
 		h.statusFilter.set(status);
+		const initial = Promise.withResolvers<void>();
+		h.loadTasks.mockReturnValueOnce(initial.promise);
 		render(TasksApp);
+		// An initial empty store says nothing about the result of the first query.
+		expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull();
+		expect(screen.queryByText(/create your first task|no tasks match/i)).toBeNull();
+		const expected = { ...(query ? { text: query } : {}), ...(status ? { status } : {}) };
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledExactlyOnceWith(expected, expect.any(Object)));
+		expect(screen.getByRole('status', { name: 'Loading tasks…' })).toBeVisible();
+		initial.resolve();
 		const clear = await screen.findByRole('button', { name: 'Clear filters' });
+		expect(clear).toBeInTheDocument();
 		expect(screen.queryByText(/create your first task/i)).toBeNull();
 		expect(screen.getByText(/no tasks match/i)).toBeVisible();
 		await fireEvent.click(clear);
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenLastCalledWith({}, expect.any(Object)));
+		expect(h.loadTasks).toHaveBeenCalledTimes(2);
 		expect(h.searchText.value).toBe('');
 		expect(h.statusFilter.value).toBeNull();
 		expect(await screen.findByText('No tasks. Create your first task.')).toBeVisible();
