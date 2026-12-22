@@ -100,6 +100,36 @@ describe('/admin/scope-sets', () => {
 		expect(client.adminGetScopeSet).toHaveBeenCalledWith(2);
 	});
 
+	it('marks failed composition unavailable and retries only that set', async () => {
+		grant();
+		let contractorLoads = 0;
+		vi.mocked(client.adminGetScopeSet).mockImplementation(async (id: number) => {
+			if (id === 1) return { ...sets[0], members: members1 };
+			if (id === 2) {
+				contractorLoads++;
+				if (contractorLoads === 1) throw new Error('set detail unavailable');
+				return { ...sets[1], members: members1 };
+			}
+			throw new Error(`unexpected set ${id}`);
+		});
+
+		render(Page);
+
+		expect(await screen.findByText('engineering')).toBeInTheDocument();
+		expect(await screen.findByText('contractors')).toBeInTheDocument();
+		expect((await screen.findAllByText(/unavailable/i)).length).toBeGreaterThan(0);
+		const retry = await screen.findByRole('button', { name: /retry|try again/i });
+		await fireEvent.click(retry);
+
+		await waitFor(() => expect(client.adminGetScopeSet).toHaveBeenCalledTimes(3));
+		await waitFor(() =>
+			expect(screen.getAllByText('2 departments · 1 groups · 3 users')).toHaveLength(2)
+		);
+		expect(contractorLoads).toBe(2);
+		expect(screen.queryAllByText(/unavailable/i)).toHaveLength(0);
+		expect(screen.queryByRole('button', { name: /retry|try again/i })).not.toBeInTheDocument();
+	});
+
 	it('shows the loading spinner while the list request is in flight', async () => {
 		grant();
 		let resolveList!: (value: typeof sets) => void;
