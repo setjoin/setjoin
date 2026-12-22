@@ -670,6 +670,7 @@
 		outline-offset: var(--space-1);
 		border-radius: var(--radius-sm);
 	}
+
 	@media (max-width: 32rem) {
 		.sj-search-bar {
 			align-items: stretch;

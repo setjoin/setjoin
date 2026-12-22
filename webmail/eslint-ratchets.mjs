@@ -362,23 +362,12 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 	"src/routes/admin/(mail)/dmarc/+page.svelte": {
 		"occurrences": [
 			"{#each stats.byDomain as d}",
-			"{#each trend as d}",
 			"{#each failures as f}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/(mail)/dns/+page.svelte": {
-		"occurrences": [
-			"{#each recordCards as rc}",
-			"{#each tlsPolicy.enforce_domains as d}",
-			"{#each tlsPolicy.skip_domains as d}",
-			"{#each h.checks as c}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
 	"src/routes/admin/(mail)/reports/+page.svelte": {
 		"occurrences": [
-			"{#each data.daily as d}",
 			"{#each data.topSenders as s}",
 			"{#each data.topRecipients as s}",
 			"{#each data.ruleTriggers as s}"

@@ -78,7 +78,7 @@
 			<div class="card-header">Daily Volume</div>
 			<div class="card-body">
 				<div class="chart">
-					{#each data.daily as d}
+					{#each data.daily as d, dayIndex (d.date + ':' + dayIndex)}
 						<div class="bar-group" title={d.date}>
 							<div class="bar" style="height: {(d.received / dailyMax * 120)}px; background: var(--success-solid)"></div>
 							<div class="bar" style="height: {(d.sent / dailyMax * 120)}px; background: var(--info-solid)"></div>
@@ -106,7 +106,7 @@
 							</tr>
 						</thead>
 						<tbody>
-							{#each data.daily as d}
+							{#each data.daily as d, dayIndex (d.date + ':' + dayIndex)}
 								<tr>
 									<td>{d.date}</td>
 									<td>{d.received}</td>
@@ -185,6 +185,7 @@
 		outline: 2px solid var(--link);
 		outline-offset: 2px;
 	}
+
 	@media (forced-colors: active) {
 		.daily-breakdown:focus-visible { outline-color: Highlight; }
 	}

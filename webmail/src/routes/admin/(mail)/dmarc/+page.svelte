@@ -85,7 +85,7 @@
 		{#snippet children()}
 			{#if trend.length > 0}
 				<div class="sj-trend-chart">
-					{#each trend as d}
+					{#each trend as d, dayIndex (d.date + ':' + dayIndex)}
 						<div class="sj-bar-group" title={d.date + ': Pass ' + d.pass + ', Fail ' + d.fail + ', None ' + d.none}>
 							<div class="sj-bar sj-bar--pass" style="height: {d.pass / maxTrend() * 80}px"></div>
 							<div class="sj-bar sj-bar--fail" style="height: {d.fail / maxTrend() * 80}px"></div>
@@ -99,7 +99,7 @@
 					<table class="sj-table" aria-label={t('admin.dmarc.trend.tableLabel')}>
 						<thead><tr><th scope="col">{t('admin.dmarc.trend.date')}</th><th scope="col">{t('admin.dmarc.trend.pass')}</th><th scope="col">{t('admin.dmarc.trend.fail')}</th><th scope="col">{t('admin.dmarc.trend.none')}</th></tr></thead>
 						<tbody>
-							{#each trend as d}
+							{#each trend as d, dayIndex (d.date + ':' + dayIndex)}
 								<tr><td>{d.date}</td><td>{d.pass}</td><td>{d.fail}</td><td>{d.none}</td></tr>
 							{/each}
 						</tbody>
@@ -152,6 +152,7 @@
 	.sj-bar--pass { background: var(--success-solid); }
 	.sj-bar--fail { background: var(--danger-solid); }
 	.sj-bar--none { background: var(--gray-400); }
+
 	@media (forced-colors: active) {
 		.sj-trend-data:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
 	}
