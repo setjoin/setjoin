@@ -629,14 +629,15 @@ impl Runner<'_> {
         } else {
             let (status, headers, text) =
                 http(self.address, "POST", "/jmap", Some(token), body).await?;
-            check::reply(
+            wire::framed(
                 status,
                 &headers,
                 text.as_bytes(),
                 200,
-                Some("application/json"),
+                "application/json",
+                REQUEST_ID,
+                &[],
             )?;
-            check::api_headers(&headers, REQUEST_ID, &[])?;
             text
         };
         assert_eq!(
@@ -776,6 +777,7 @@ async fn cleanup(
         .map(|row| row.get::<_, i64>(0))
         .collect();
     shared.extend(fx.peer_mailboxes(owner).await?);
+    let peer_primary = fx.calendar_peer.map(|_| fx.f.user);
     let every: Vec<i64> = mailboxes.iter().chain(shared.iter()).copied().collect();
     // Comment edits reference their original (replaces_comment_id, ON DELETE
     // RESTRICT): remove leaves first until none are left (#372).
@@ -870,12 +872,14 @@ async fn cleanup(
                 &[(mailbox, Type::INT8)],
             )
             .await?;
-        owner
-            .query_typed(
-                "DELETE FROM mailboxes WHERE id = $1",
-                &[(mailbox, Type::INT8)],
-            )
-            .await?;
+        if Some(*mailbox) != peer_primary {
+            owner
+                .query_typed(
+                    "DELETE FROM mailboxes WHERE id = $1",
+                    &[(mailbox, Type::INT8)],
+                )
+                .await?;
+        }
     }
     // Clear department references and seeded #370 test departments before
     // removing the fixture users.
@@ -889,12 +893,20 @@ async fn cleanup(
         .batch_execute("DELETE FROM departments WHERE path LIKE '/jmap370-%'")
         .await?;
     if let Some(peer) = fx.calendar_peer {
-        owner
+        // The additional primary mailbox and its owner must disappear together.
+        // One statement keeps both rows or neither even if fixture cleanup fails.
+        let removed = owner
             .execute(
-                "DELETE FROM users WHERE id=$1 AND domain_id=$2",
-                &[&peer, &fx.f.domain],
+                "WITH removed AS (
+                    DELETE FROM mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3
+                    RETURNING user_id, domain_id
+                 )
+                 DELETE FROM users u USING removed m
+                 WHERE u.id=$2 AND u.domain_id=$3 AND m.user_id=u.id AND m.domain_id=u.domain_id",
+                &[&fx.f.user, &peer, &fx.f.domain],
             )
             .await?;
+        assert_eq!(removed, 1, "the extra calendar fixture owner must be removed");
     }
     fixture::remove(owner, &fx.a).await?;
     fixture::remove(owner, &fx.f).await?;
