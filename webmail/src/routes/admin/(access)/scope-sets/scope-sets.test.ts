@@ -94,8 +94,13 @@ describe('/admin/scope-sets', () => {
 		expect(screen.getByText('contractors')).toBeInTheDocument();
 		// Reach summary for the fully-resolved set…
 		expect(screen.getByText('2 departments · 1 groups · 3 users')).toBeInTheDocument();
-		// …and the em-dash fallback when the per-set detail fetch fails.
-		expect(screen.getByText('—')).toBeInTheDocument();
+		// The unresolved row must no longer hide its read failure behind a dash.
+		const failedRow = screen.getByRole('row', { name: /contractors/ });
+		expect(within(failedRow).getByRole('status')).toHaveTextContent('Composition unavailable');
+		expect(within(failedRow).getByRole('button', { name: 'Retry' })).toBeEnabled();
+		expect(within(failedRow).queryByText('—')).toBeNull();
+		expect(within(screen.getByRole('row', { name: /engineering/ }))
+			.queryByRole('button', { name: 'Retry' })).toBeNull();
 		expect(client.adminGetScopeSet).toHaveBeenCalledWith(1);
 		expect(client.adminGetScopeSet).toHaveBeenCalledWith(2);
 	});
