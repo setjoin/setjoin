@@ -3,7 +3,7 @@
 -- All boundaries are relative to the transaction's single, fixed now().
 BEGIN;
 SET LOCAL TIME ZONE 'UTC';
-SELECT plan(40);
+SELECT plan(48);
 
 DO $$
 BEGIN
@@ -89,7 +89,46 @@ SELECT m.id, m.used_bytes, m.jmap_email_state, m.jmap_mailbox_state,
        (SELECT count(*) FROM jmap_changes_journal j WHERE j.mailbox_id = m.id) AS journal_size
 FROM mailboxes m JOIN purge_boxes b ON b.mailbox_id = m.id;
 
+-- Exercise the actual ACL before the worker removes any eligible row.
+-- SET LOCAL ROLE is confined to this one disposable, rolled-back test session.
+SELECT mailbox_id AS scope_mailbox, user_id AS scope_actor
+FROM purge_inboxes WHERE label = 'two' \gset
+SELECT count(*) AS before_denial FROM purge_messages \gset
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok('SELECT public.purge_deleted_messages()', '42501', NULL,
+                 'a request without a mailbox cannot start the cleanup');
+SELECT set_config('app.current_mailbox_id', :'scope_mailbox', true);
+SELECT set_config('app.current_user_id', :'scope_actor', true);
+SELECT ok(current_user = 'setjoin_app' AND EXISTS (
+    SELECT FROM public.messages WHERE mailbox_id = :scope_mailbox AND is_deleted
+), 'the scoped request can read its own deleted rows');
+SELECT throws_ok('SELECT public.purge_deleted_messages()', '42501', NULL,
+                 'even a proven local reader cannot execute the global sweep');
+RESET ROLE;
+
+-- The restricted owner inherits EXECUTE from worker membership, never its
+-- BYPASSRLS attribute. No temporary grant should be needed for this check.
+SET LOCAL ROLE setjoin_owner;
+SELECT ok(current_user = 'setjoin_owner'
+          AND has_function_privilege(current_user, 'public.purge_deleted_messages()', 'EXECUTE')
+          AND (SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname = current_user),
+          'the maintenance owner can enter the function but lacks global visibility');
+SELECT throws_ok('SELECT public.purge_deleted_messages()', 'BZ003',
+                 'Global mailbox visibility required for deleted-items cleanup',
+                 'the invoker check rejects the restricted owner before any sweep');
+RESET ROLE;
+
+SELECT is((SELECT count(*) FROM purge_messages), :before_denial::bigint,
+          'none of the attempts removed mail');
+SELECT is((SELECT count(*) FROM public.orphaned_message_blobs WHERE raw_ref LIKE 'ret922-%'),
+          0::bigint, 'none of the attempts queued a blob');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(current_user = 'setjoin_worker' AND
+          (SELECT rolbypassrls AND NOT rolsuper FROM pg_roles WHERE rolname = current_user),
+          'the real worker has global visibility without superuser privileges');
 SELECT is(purge_deleted_messages(), 3, 'positive mailbox override wins over global numeric zero');
+RESET ROLE;
 SELECT is((SELECT array_agg(message_id ORDER BY message_id) FROM purge_messages WHERE label = 'two'),
           ARRAY['early','future','nonfinite','undated']::text[],
           'exact and overdue messages expire by deletion time alone, not receipt time');

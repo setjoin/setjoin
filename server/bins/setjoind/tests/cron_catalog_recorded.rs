@@ -747,3 +747,661 @@ fn db_text(error: &tokio_postgres::Error) -> String {
         |d| format!("{} ({})", d.message(), d.code().code()),
     )
 }
+
+// Use the actual Worker SQL handler and a separate connection holding the
+// final orphan key. A blocked INSERT proves the sweep has reached the end of
+// its deletion loop. No trigger or replacement job participates in this test.
+mod deleted_items {
+    use super::{
+        check_events, fixture, rows, scheduled_task_for_cron, substitute, BoxError, Case, Client,
+        Db, Listener, Rows, ScheduleRunner, ScheduleRunnerConfig, SupervisorConfig,
+        WorkerSupervisor, CHANNELS, HMAC, SERIAL,
+    };
+    use setjoin_workqueue::{ScheduleCredential, ScheduleOutcome};
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    const TASK: &str = "purge-deleted-messages";
+    const PROBE: Case = Case {
+        task: TASK,
+        at: "2026-10-25 02:30",
+        seed: &[
+            "INSERT INTO public.messages(mailbox_id,folder_id,message_id,from_addr,thread_id,
+                     raw_ref,size_bytes,is_deleted,deleted_at)
+             SELECT $MB, f.id, x.label, 'sender@retention.invalid', x.label, x.label, 64, true,
+                    now() - x.age
+               FROM public.folders f CROSS JOIN (VALUES
+                    ('ret922-cron-a',interval '61 days'), ('ret922-cron-b',interval '60 days'),
+                    ('ret922-cron-recent',interval '1 hour')) AS x(label,age)
+              WHERE f.mailbox_id=$MB AND f.role='inbox' ORDER BY x.label",
+        ],
+        observe: &[
+            ("messages", "SELECT message_id FROM public.messages WHERE mailbox_id=$MB ORDER BY 1"),
+            ("rows", "SELECT to_jsonb(m)::text FROM public.messages m WHERE mailbox_id=$MB ORDER BY message_id"),
+            ("orphans", "SELECT raw_ref FROM public.orphaned_message_blobs WHERE raw_ref LIKE 'ret922-cron-%' ORDER BY 1"),
+            ("state", "SELECT concat_ws(':',m.used_bytes,m.jmap_email_state,m.jmap_mailbox_state,
+                      (SELECT count(*) FROM public.jmap_changes_journal WHERE mailbox_id=m.id))
+                    FROM public.mailboxes m WHERE m.id=$MB"),
+            ("other", "SELECT to_jsonb(s)::text FROM public.worker_schedules s
+                       WHERE task_name <> 'purge-deleted-messages' ORDER BY task_name"),
+        ],
+        cleanup: &[
+            "DELETE FROM public.orphaned_message_blobs WHERE raw_ref LIKE 'ret922-cron-%'",
+            "DELETE FROM public.messages WHERE mailbox_id=$MB",
+            "DELETE FROM public.worker_schedules WHERE task_name='purge-deleted-messages'",
+            "DELETE FROM public.mailboxes WHERE id=$MB AND user_id=$USER",
+            "DELETE FROM public.users WHERE id=$USER AND username='gofree-cron'",
+            "DELETE FROM public.domains WHERE name='gofree-cron.test'",
+        ],
+    };
+
+    struct Sweep {
+        supervisor: WorkerSupervisor,
+        runner: ScheduleRunner,
+    }
+
+    impl Sweep {
+        async fn boot(db: &Db, owner: &Client, node: &str, short: bool) -> Result<Self, BoxError> {
+            let worker = db.worker.as_deref().ok_or("DB_WORKER_DSN required")?;
+            let supervisor = WorkerSupervisor::boot(
+                SupervisorConfig::new(worker)
+                    .with_node_id(node)
+                    .with_audit_keys(String::new(), HMAC.into()),
+            )
+            .await?;
+            assert_eq!(supervisor.verified_role(), "setjoin_worker");
+            let identity = supervisor
+                .ctx()
+                .pool
+                .run_autocommit_query("SELECT current_database()::text", &[])
+                .await
+                .map_err(|error| error.message)?;
+            let database: String = owner
+                .query_one("SELECT current_database()::text", &[])
+                .await?
+                .get(0);
+            assert_eq!(identity.len(), 1);
+            assert_eq!(identity[0].try_get::<_, String>(0)?, database);
+            let mut task = scheduled_task_for_cron(TASK, "UTC")?;
+            assert_eq!(task.spec.credential, ScheduleCredential::Worker);
+            assert_eq!(task.spec.timeout_secs, 60);
+            if short {
+                // Exercise the bounded transaction without a minute-long wait.
+                task.spec.timeout_secs = 3;
+            }
+            let runner = ScheduleRunner::new(vec![task], ScheduleRunnerConfig::default());
+            runner
+                .register_all(&supervisor.ctx().schedule_store)
+                .await?;
+            Ok(Self { supervisor, runner })
+        }
+
+        async fn tick(&self) -> Result<usize, BoxError> {
+            Ok(self.runner.tick_once(self.supervisor.ctx()).await?)
+        }
+    }
+
+    async fn due(owner: &Client) -> Result<(), BoxError> {
+        let n = owner.execute(
+            "UPDATE public.worker_schedules SET next_due_at=clock_timestamp()-interval '1 minute'
+              WHERE task_name=$1 AND lease_owner IS NULL AND enabled AND credential='worker'",
+            &[&TASK]
+        ).await?;
+        assert_eq!(n, 1);
+        Ok(())
+    }
+
+    async fn blocking_worker(owner: &Client, blocker: i32) -> Result<i32, BoxError> {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(row) = owner.query_opt(
+                    "SELECT pid FROM pg_catalog.pg_stat_activity
+                      WHERE datname=current_database() AND usename='setjoin_worker' AND state='active'
+                        AND query LIKE '%purge_deleted_messages()%'
+                        AND $1=ANY(pg_catalog.pg_blocking_pids(pid))",
+                    &[&blocker]
+                ).await? {
+                    return Ok::<i32, BoxError>(row.get(0));
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await?
+    }
+
+    async fn blocker_pid(client: &Client) -> Result<i32, BoxError> {
+        Ok(client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .get(0))
+    }
+
+    async fn audit_watermark(owner: &Client) -> Result<i64, BoxError> {
+        Ok(owner
+            .query_one(
+                "SELECT coalesce(max(id),0) FROM public.admin_audit_log",
+                &[],
+            )
+            .await?
+            .get(0))
+    }
+
+    async fn seed(owner: &Client) -> Result<(i64, i64), BoxError> {
+        let isolated = owner
+            .query_one(
+                "SELECT NOT EXISTS (SELECT FROM public.messages WHERE is_deleted)
+             AND NOT EXISTS (SELECT FROM public.worker_schedules WHERE task_name=$1)
+             AND NOT EXISTS (SELECT FROM public.domains WHERE name='gofree-cron.test')
+             AND (SELECT value='30'::jsonb AND NOT encrypted FROM public.system_config
+                   WHERE key='deleted_items_purge_days')",
+                &[&TASK],
+            )
+            .await?;
+        assert!(
+            isolated.get::<_, bool>(0),
+            "purge tests require a fresh disposable database"
+        );
+        let ids = fixture(owner).await?;
+        for sql in PROBE.seed {
+            owner.batch_execute(&substitute(sql, ids)).await?;
+        }
+        let initial = rows(owner, &PROBE, ids).await?;
+        assert_eq!(
+            initial["messages"],
+            ["ret922-cron-a", "ret922-cron-b", "ret922-cron-recent"]
+        );
+        assert!(initial["orphans"].is_empty());
+        assert_eq!(initial["state"].len(), 1);
+        Ok(ids)
+    }
+
+    async fn cleanup(owner: &Client, ids: (i64, i64)) -> Result<(), BoxError> {
+        for sql in PROBE.cleanup {
+            owner.batch_execute(&substitute(sql, ids)).await?;
+        }
+        Ok(())
+    }
+
+    async fn lease(owner: &Client, sweep: &Sweep) -> Result<i64, BoxError> {
+        let row = owner
+            .query_one(
+                "SELECT fencing_token FROM public.worker_schedules
+              WHERE task_name=$1 AND lease_owner=$2 AND lease_expires_at>clock_timestamp()",
+                &[&TASK, &sweep.supervisor.ctx().node_id],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    async fn assert_completed(owner: &Client, token: i64) -> Result<(), BoxError> {
+        let row = owner.query_one(
+            "SELECT fencing_token, last_outcome, lease_owner IS NULL AND lease_expires_at IS NULL
+                    AND last_error IS NULL AND consecutive_failures=0 AND last_completed_at IS NOT NULL
+                    AND next_due_at >= last_started_at
+               FROM public.worker_schedules WHERE task_name=$1",
+            &[&TASK],
+        ).await?;
+        assert_eq!(row.get::<_, i64>(0), token);
+        assert_eq!(row.get::<_, Option<&str>>(1), Some("ok"));
+        assert!(row.get::<_, bool>(2));
+        Ok(())
+    }
+
+    async fn assert_removed_once(
+        owner: &Client,
+        ids: (i64, i64),
+        initial: &Rows,
+    ) -> Result<Rows, BoxError> {
+        let after = rows(owner, &PROBE, ids).await?;
+        assert_eq!(after["messages"], ["ret922-cron-recent"]);
+        assert_eq!(after["rows"].as_slice(), &initial["rows"][2..]);
+        assert_eq!(after["orphans"], ["ret922-cron-a", "ret922-cron-b"]);
+        assert_eq!(after["state"], initial["state"]);
+        assert_eq!(after["other"], initial["other"]);
+        Ok(after)
+    }
+
+    async fn exercise_recovery(db: &Db, interrupted: bool) -> Result<(), BoxError> {
+        let owner = db.connect().await?;
+        let ids = seed(&owner).await?;
+        let initial = rows(&owner, &PROBE, ids).await?;
+        let mut listeners: Vec<Listener> = Vec::new();
+        for channel in CHANNELS {
+            listeners.push(db.listen(channel).await?);
+        }
+        let audit_base = audit_watermark(&owner).await?;
+        let first = Sweep::boot(db, &owner, "ret922-first", interrupted).await?;
+        let peer = Sweep::boot(db, &owner, "ret922-peer", interrupted).await?;
+        due(&owner).await?;
+
+        let mut gate = db.connect().await?;
+        let gate_pid = blocker_pid(&gate).await?;
+        let blocker = gate.transaction().await?;
+        blocker
+            .execute(
+                "INSERT INTO public.orphaned_message_blobs(raw_ref) VALUES ('ret922-cron-b')",
+                &[],
+            )
+            .await?;
+        let mut barrier = Some(blocker);
+        let observe = async {
+            blocking_worker(&owner, gate_pid).await?;
+            let token = lease(&owner, &first).await?;
+            assert_eq!(
+                peer.tick().await?,
+                0,
+                "a live claim excludes the second runner"
+            );
+            if !interrupted {
+                let ctx = first.supervisor.ctx();
+                assert!(
+                    ctx.schedule_store
+                        .release(TASK, token, &ctx.node_id)
+                        .await?
+                );
+                // An old worker still holds its SQL advisory lock after release.
+                assert_eq!(peer.tick().await?, 0);
+                barrier
+                    .take()
+                    .ok_or("missing orphan barrier")?
+                    .rollback()
+                    .await?;
+            }
+            Ok::<_, BoxError>(token)
+        };
+        let (tick, seen) = timeout(Duration::from_secs(15), async {
+            tokio::join!(first.tick(), observe)
+        })
+        .await?;
+        let token = seen?;
+        assert_eq!(tick?, 1, "tick_once counts claims, not committed deletes");
+        if let Some(tx) = barrier {
+            tx.rollback().await?;
+        }
+        let failed = owner
+            .query_one(
+                "SELECT fencing_token, lease_owner IS NULL, last_outcome, last_error,
+                    last_completed_at IS NULL, next_due_at<=clock_timestamp(), consecutive_failures
+             FROM public.worker_schedules WHERE task_name=$1",
+                &[&TASK],
+            )
+            .await?;
+        assert_eq!(failed.get::<_, i64>(0), token);
+        assert!(failed.get::<_, bool>(1));
+        let outcome = failed.get::<_, Option<&str>>(2);
+        let reason = failed.get::<_, Option<&str>>(3);
+        if interrupted {
+            // Either the server's statement timeout or the same outer timeout
+            // may win. An arbitrary task error is not evidence of interruption.
+            let timed_out = match outcome {
+                Some("timeout") => reason == Some("timed out after 3s"),
+                Some("error") => reason
+                    .is_some_and(|s| s.contains("statement timeout") || s.contains("timed out")),
+                _ => false,
+            };
+            assert!(timed_out, "the blocked worker must time out");
+            assert_eq!(failed.get::<_, i32>(6), 1);
+        } else {
+            assert_eq!((outcome, reason), (None, None));
+            assert!(failed.get::<_, bool>(4) && failed.get::<_, bool>(5));
+            assert_eq!(failed.get::<_, i32>(6), 0);
+        }
+        first.supervisor.shutdown().await?;
+        peer.supervisor.shutdown().await?;
+        assert_eq!(rows(&owner, &PROBE, ids).await?, initial);
+        check_events(&owner, &mut listeners, audit_base, false).await?;
+
+        // A new supervisor, pool and runner must restart from committed state.
+        let next = Sweep::boot(db, &owner, "ret922-after-restart", false).await?;
+        due(&owner).await?;
+        let barrier = gate.transaction().await?;
+        barrier
+            .execute(
+                "INSERT INTO public.orphaned_message_blobs(raw_ref) VALUES ('ret922-cron-b')",
+                &[],
+            )
+            .await?;
+        let observe = async {
+            blocking_worker(&owner, gate_pid).await?;
+            let new_token = lease(&owner, &next).await?;
+            assert!(new_token > token);
+            let store = &next.supervisor.ctx().schedule_store;
+            assert!(!store.release(TASK, token, "ret922-first").await?);
+            assert!(
+                !store
+                    .complete(
+                        TASK,
+                        token,
+                        "ret922-first",
+                        ScheduleOutcome::Ok,
+                        1,
+                        None,
+                        "2099-01-01T00:00:00Z"
+                    )
+                    .await?
+            );
+            assert_eq!(lease(&owner, &next).await?, new_token);
+            barrier.rollback().await?;
+            Ok::<_, BoxError>(new_token)
+        };
+        let (tick, seen) = timeout(Duration::from_secs(15), async {
+            tokio::join!(next.tick(), observe)
+        })
+        .await?;
+        let new_token = seen?;
+        assert_eq!(tick?, 1);
+        assert_completed(&owner, new_token).await?;
+        let committed = assert_removed_once(&owner, ids, &initial).await?;
+        due(&owner).await?;
+        assert_eq!(next.tick().await?, 1);
+        assert_completed(&owner, new_token + 1).await?;
+        assert_eq!(rows(&owner, &PROBE, ids).await?, committed);
+        check_events(&owner, &mut listeners, audit_base, false).await?;
+        next.supervisor.shutdown().await?;
+        cleanup(&owner, ids).await
+    }
+
+    #[tokio::test]
+    async fn purge_deleted_messages_lost_lease_rolls_back_then_fresh_runner_commits_once(
+    ) -> Result<(), BoxError> {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("purge-deleted-messages-lost-lease") else {
+            return Ok(());
+        };
+        exercise_recovery(&db, false).await
+    }
+
+    #[tokio::test]
+    async fn purge_deleted_messages_interrupted_batch_restarts_without_partial_effects(
+    ) -> Result<(), BoxError> {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("purge-deleted-messages-timeout") else {
+            return Ok(());
+        };
+        exercise_recovery(&db, true).await
+    }
+
+    // Start the writer first. The worker's unlocked shortlist still sees
+    // the old policy. Observe an actual wait before committing the change.
+    async fn commit_before_recheck(
+        owner: &Client,
+        writer: &mut Client,
+        sweep: &Sweep,
+        ids: (i64, i64),
+        change: &str,
+    ) -> Result<(), BoxError> {
+        let before = rows(owner, &PROBE, ids).await?;
+        let writer_pid = blocker_pid(writer).await?;
+        let tx = writer.transaction().await?;
+        tx.batch_execute(&substitute(change, ids)).await?;
+        due(owner).await?;
+        let observe = async {
+            blocking_worker(owner, writer_pid).await?;
+            let token = lease(owner, sweep).await?;
+            tx.commit().await?;
+            Ok::<_, BoxError>(token)
+        };
+        let (count, token) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(sweep.tick(), observe)
+        })
+        .await??;
+        assert_eq!(count, 1);
+        assert_completed(owner, token).await?;
+        let after = rows(owner, &PROBE, ids).await?;
+        assert_eq!(after["messages"], before["messages"]);
+        assert!(after["orphans"].is_empty());
+        assert_eq!(after["other"], before["other"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn purge_deleted_messages_rechecks_policy_and_holds_after_wait() -> Result<(), BoxError> {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("purge-deleted-messages-concurrent-policy") else {
+            return Ok(());
+        };
+        let owner = db.connect().await?;
+        let ids = seed(&owner).await?;
+        let sweep = Sweep::boot(&db, &owner, "ret922-policies", false).await?;
+        let mut writer = db.connect().await?;
+        for (change, reset) in [
+            (
+                "UPDATE public.system_config SET value='0'::jsonb WHERE key='deleted_items_purge_days'",
+                "UPDATE public.system_config SET value='30'::jsonb WHERE key='deleted_items_purge_days'",
+            ),
+            (
+                "UPDATE public.mailboxes SET deleted_purge_days=365 WHERE id=$MB",
+                "UPDATE public.mailboxes SET deleted_purge_days=NULL WHERE id=$MB",
+            ),
+            (
+                "UPDATE public.mailboxes SET litigation_hold=true WHERE id=$MB",
+                "UPDATE public.mailboxes SET litigation_hold=false WHERE id=$MB",
+            ),
+            (
+                "SELECT public.rust_compliance_message_hold($USER, ARRAY(SELECT id FROM public.messages
+                    WHERE mailbox_id=$MB AND message_id IN ('ret922-cron-a','ret922-cron-b') ORDER BY id),true,'127.0.0.1',true)",
+                "SELECT public.rust_compliance_message_hold($USER, ARRAY(SELECT id FROM public.messages
+                    WHERE mailbox_id=$MB AND message_id IN ('ret922-cron-a','ret922-cron-b') ORDER BY id),false,'127.0.0.1',true)",
+            ),
+        ] {
+            commit_before_recheck(&owner, &mut writer, &sweep, ids, change).await?;
+            owner.batch_execute(&substitute(reset,ids)).await?;
+        }
+        let audits: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.admin_audit_log WHERE user_id=$1
+                    AND action IN ('ediscovery_hold','ediscovery_release')",
+                &[&ids.0],
+            )
+            .await?
+            .get(0);
+        assert_eq!(audits, 2);
+
+        owner.batch_execute(&substitute(
+            "INSERT INTO public.retention_policies(name,retain_days,action) VALUES ('ret922-cron',1,'delete');
+             INSERT INTO public.message_retention_tags(message_id,received_at,policy_id,expires_at)
+             SELECT m.id,m.received_at,p.id,now()-interval '1 day'
+               FROM public.messages m CROSS JOIN public.retention_policies p
+              WHERE m.mailbox_id=$MB AND p.name='ret922-cron'
+                AND m.message_id IN ('ret922-cron-a','ret922-cron-b')", ids,
+        )).await?;
+        commit_before_recheck(
+            &owner,
+            &mut writer,
+            &sweep,
+            ids,
+            "UPDATE public.retention_policies SET action='hold' WHERE name='ret922-cron'",
+        )
+        .await?;
+        owner
+            .batch_execute(
+                "UPDATE public.retention_policies SET action='delete' WHERE name='ret922-cron'",
+            )
+            .await?;
+        commit_before_recheck(
+            &owner,
+            &mut writer,
+            &sweep,
+            ids,
+            "UPDATE public.message_retention_tags SET expires_at=NULL
+             WHERE policy_id=(SELECT id FROM public.retention_policies WHERE name='ret922-cron')",
+        )
+        .await?;
+        owner
+            .batch_execute(
+                "DELETE FROM public.message_retention_tags
+             WHERE policy_id=(SELECT id FROM public.retention_policies WHERE name='ret922-cron');
+             DELETE FROM public.retention_policies WHERE name='ret922-cron'",
+            )
+            .await?;
+
+        // Recovery first restores Inbox. The first destroy moves to Trash,
+        // the second soft-deletes again with a fresh deletion timestamp.
+        commit_before_recheck(
+            &owner,
+            &mut writer,
+            &sweep,
+            ids,
+            "SELECT public.jmap_email_recover($MB,ARRAY(SELECT id FROM public.messages
+                WHERE mailbox_id=$MB AND message_id IN ('ret922-cron-a','ret922-cron-b')));
+             SELECT public.jmap_email_set_destroy($MB,ARRAY(SELECT id FROM public.messages
+                WHERE mailbox_id=$MB AND message_id IN ('ret922-cron-a','ret922-cron-b')));
+             SELECT public.jmap_email_set_destroy($MB,ARRAY(SELECT id FROM public.messages
+                WHERE mailbox_id=$MB AND message_id IN ('ret922-cron-a','ret922-cron-b')))",
+        )
+        .await?;
+        let recent: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.messages WHERE mailbox_id=$1
+                AND message_id IN ('ret922-cron-a','ret922-cron-b')
+                AND is_deleted AND deleted_at>clock_timestamp()-interval '1 day'",
+                &[&ids.1],
+            )
+            .await?
+            .get(0);
+        assert_eq!(recent, 2);
+
+        // Make those same rows due again. A real sweep can now finish.
+        assert_eq!(
+            owner
+                .execute(
+                    "UPDATE public.messages SET deleted_at=now()-interval '61 days'
+              WHERE mailbox_id=$1 AND message_id IN ('ret922-cron-a','ret922-cron-b')",
+                    &[&ids.1],
+                )
+                .await?,
+            2
+        );
+        let before = rows(&owner, &PROBE, ids).await?;
+        due(&owner).await?;
+        assert_eq!(sweep.tick().await?, 1);
+        assert_removed_once(&owner, ids, &before).await?;
+        sweep.supervisor.shutdown().await?;
+        cleanup(&owner, ids).await
+    }
+
+    #[tokio::test]
+    async fn purge_deleted_messages_serializes_later_global_and_mailbox_changes(
+    ) -> Result<(), BoxError> {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("purge-deleted-messages-late-policy") else {
+            return Ok(());
+        };
+        let owner = db.connect().await?;
+        let ids = seed(&owner).await?;
+        let before = rows(&owner, &PROBE, ids).await?;
+        let sweep = Sweep::boot(&db, &owner, "ret922-later-policy", false).await?;
+        let global = db.connect().await?;
+        let mailbox = db.connect().await?;
+        let waits = [blocker_pid(&global).await?, blocker_pid(&mailbox).await?];
+        let mut gate = db.connect().await?;
+        let gate_pid = blocker_pid(&gate).await?;
+        let barrier = gate.transaction().await?;
+        barrier
+            .execute(
+                "INSERT INTO public.orphaned_message_blobs(raw_ref) VALUES ('ret922-cron-b')",
+                &[],
+            )
+            .await?;
+        due(&owner).await?;
+        let observe = async {
+            let worker = blocking_worker(&owner, gate_pid).await?;
+            let token = lease(&owner, &sweep).await?;
+            let unlock_after_both_wait = async {
+                loop {
+                    let row = owner
+                        .query_one(
+                            "SELECT $1=ANY(pg_catalog.pg_blocking_pids($2))
+                            AND $1=ANY(pg_catalog.pg_blocking_pids($3))",
+                            &[&worker, &waits[0], &waits[1]],
+                        )
+                        .await?;
+                    if row.get::<_, bool>(0) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+                barrier.rollback().await
+            };
+            let scope_params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&ids.1];
+            let (config, scoped, ()) = tokio::try_join!(
+                global.execute(
+                    "UPDATE public.system_config SET value='0'::jsonb
+                                WHERE key='deleted_items_purge_days'",
+                    &[]
+                ),
+                mailbox.execute(
+                    "UPDATE public.mailboxes SET deleted_purge_days=0 WHERE id=$1",
+                    scope_params
+                ),
+                unlock_after_both_wait,
+            )?;
+            assert_eq!((config, scoped), (1, 1));
+            Ok::<_, BoxError>(token)
+        };
+        let (count, token) = timeout(Duration::from_secs(15), async {
+            tokio::try_join!(sweep.tick(), observe)
+        })
+        .await??;
+        assert_eq!(count, 1);
+        assert_completed(&owner, token).await?;
+        assert_removed_once(&owner, ids, &before).await?;
+
+        // The new values protect the next eligible batch, never the one that
+        // already owned both locks. Check each override independently.
+        owner
+            .execute(
+                "UPDATE public.messages SET deleted_at=now()-interval '61 days'
+            WHERE mailbox_id=$1 AND message_id='ret922-cron-recent'",
+                &[&ids.1],
+            )
+            .await?;
+        owner
+            .execute(
+                "UPDATE public.system_config SET value='30'::jsonb
+            WHERE key='deleted_items_purge_days'",
+                &[],
+            )
+            .await?;
+        let protected = rows(&owner, &PROBE, ids).await?;
+        due(&owner).await?;
+        assert_eq!(sweep.tick().await?, 1);
+        assert_completed(&owner, token + 1).await?;
+        assert_eq!(rows(&owner, &PROBE, ids).await?, protected);
+        owner
+            .execute(
+                "UPDATE public.system_config SET value='0'::jsonb
+                  WHERE key='deleted_items_purge_days'",
+                &[],
+            )
+            .await?;
+        owner
+            .execute(
+                "UPDATE public.mailboxes SET deleted_purge_days=NULL WHERE id=$1",
+                &[&ids.1],
+            )
+            .await?;
+        due(&owner).await?;
+        assert_eq!(sweep.tick().await?, 1);
+        assert_completed(&owner, token + 2).await?;
+        assert_eq!(rows(&owner, &PROBE, ids).await?, protected);
+        owner
+            .execute(
+                "UPDATE public.system_config SET value='30'::jsonb
+                  WHERE key='deleted_items_purge_days'",
+                &[],
+            )
+            .await?;
+        due(&owner).await?;
+        assert_eq!(sweep.tick().await?, 1);
+        assert_completed(&owner, token + 3).await?;
+        let final_rows = rows(&owner, &PROBE, ids).await?;
+        assert!(final_rows["messages"].is_empty());
+        assert_eq!(
+            final_rows["orphans"],
+            ["ret922-cron-a", "ret922-cron-b", "ret922-cron-recent"]
+        );
+        assert_eq!(final_rows["other"], before["other"]);
+        sweep.supervisor.shutdown().await?;
+        cleanup(&owner, ids).await
+    }
+}
