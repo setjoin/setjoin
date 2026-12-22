@@ -8,7 +8,7 @@
 	import { t } from '$lib/i18n';
 	import { CONSOLES, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
 	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
-	import { SidebarItem, IconButton, ListSkeleton, Spinner } from '$lib/components/ui';
+	import { SidebarItem, Button, ListSkeleton, Spinner } from '$lib/components/ui';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import AssistDrawer from '$lib/components/admin/AssistDrawer.svelte';
@@ -216,7 +216,6 @@
 						class:console-tab--active={isActiveC}
 						aria-current={isActiveC ? 'true' : undefined}
 						aria-label={consoleLabel(c.id)}
-
 						onclick={() => switchConsole(c.id)}
 					>
 						<Icon name={c.icon} size={16} strokeWidth={1.75} />
@@ -243,14 +242,10 @@
 
 			<div class="console-sidebar-footer">
 				<span class="sidebar-user">{$user?.email}</span>
-				<IconButton
-					label={t('layout.nav.logout')}
-					variant="ghost"
-					size="sm"
-					onclick={doLogout}
-				>
+				<Button variant="ghost" size="sm" onclick={doLogout}>
 					<Icon name="LogOut" size={16} strokeWidth={1.75} />
-				</IconButton>
+					{t('shell.sign_out')}
+				</Button>
 			</div>
 		</aside>
 
@@ -265,7 +260,7 @@
 					aria-haspopup="dialog"
 					aria-expanded={mobileOpen}
 				>
-					<Icon name={mobileOpen ? 'X' : 'Menu'} size={20} strokeWidth={1.75} />
+					<Icon name={mobileOpen ? 'X' : 'PanelLeftOpen'} size={20} strokeWidth={1.75} />
 				</button>
 
 				<span class="console-current-label" aria-live="polite">
@@ -434,6 +429,7 @@
 	/* ── Console switcher tabs ── */
 	.console-switcher {
 		display: flex;
+		flex: none;
 		flex-direction: column;
 		gap: var(--space-1);
 		padding: var(--space-2);
@@ -503,6 +499,8 @@
 
 	.console-sidebar-footer {
 		display: flex;
+		gap: var(--space-1);
+		flex: none;
 		align-items: center;
 		justify-content: space-between;
 		padding: 10px 12px;
