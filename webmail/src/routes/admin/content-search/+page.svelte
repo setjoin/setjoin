@@ -264,8 +264,8 @@
       onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void search(); } }} />
     <Input label={t('admin.content_review.from_label')} placeholder={t('admin.content_review.from_placeholder')} value={fromAddr}
       oninput={(e) => { updateFilter(); fromAddr = (e.target as HTMLInputElement).value; }} />
-    <label class='sj-date-field'><span>{t('admin.content_review.from_date')}</span><input type='date' oninput={updateFilter} bind:value={dateFrom} /></label>
-    <label class='sj-date-field'><span>{t('admin.content_review.to_date')}</span><input type='date' oninput={updateFilter} bind:value={dateTo} /></label>
+    <label class='sj-date-field sj-filter-field' for='content-search-start-date'><span>{t('admin.filter.start_date')}</span><input class='sj-date-input' id='content-search-start-date' type='date' oninput={updateFilter} bind:value={dateFrom} /></label>
+    <label class='sj-date-field sj-filter-field' for='content-search-end-date'><span>{t('admin.filter.end_date')}</span><input class='sj-date-input' id='content-search-end-date' type='date' oninput={updateFilter} bind:value={dateTo} /></label>
     <Button variant='primary' onclick={() => void search()} disabled={searching || !canInteract}>{t('admin.content_review.search')}</Button>
   </div>
   {#if resultState === 'pending' || resultState === 'refreshing'}

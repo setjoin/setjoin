@@ -367,8 +367,8 @@
 			oninput={() => { if (!busy) resetSearch(); }}>
 			<Input label={tr('keywords_label')} type="search" placeholder={tr('keywords_placeholder')} bind:value={keywords} disabled={busy} />
 			<Input label={tr('from_label')} placeholder={tr('from_placeholder')} bind:value={fromAddr} disabled={busy} />
-			<Input label={tr('date_from')} type="date" bind:value={dateFrom} disabled={busy} />
-			<Input label={tr('date_to')} type="date" bind:value={dateTo} disabled={busy} />
+			<Input label={t('admin.filter.start_date')} id="ediscovery-start-date" type="date" bind:value={dateFrom} disabled={busy} />
+			<Input label={t('admin.filter.end_date')} id="ediscovery-end-date" type="date" bind:value={dateTo} disabled={busy} />
 			<Button type="submit" variant="primary" disabled={!canSearch}>{tr('search')}</Button>
 		</form>
 

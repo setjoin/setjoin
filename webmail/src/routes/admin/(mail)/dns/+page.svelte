@@ -447,7 +447,7 @@
 		font-size: var(--text-2xs);
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-weight: 600;
 		border-bottom: 1px solid var(--border-default);
 	}
@@ -465,7 +465,7 @@
 	}
 	.sj-hint {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin: 0;
 	}
 	.sj-pqc-hint {

@@ -1231,6 +1231,48 @@ describe('auth store', () => {
 				expect(creds).toEqual([]);
 			});
 
+			it.each([{}, { credentials: null }, { credentials: [{}] }])(
+				'rejects an unconfirmed passkey list when the settings display requires metadata',
+				async (reply) => {
+					vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(reply)));
+					const { fetchPasskeyCredentials } = await import('./auth');
+					await expect(fetchPasskeyCredentials({ requireList: true })).rejects.toThrow('Failed to load passkeys');
+				}
+			);
+
+			it('accepts a confirmed empty list in strict settings mode', async () => {
+				vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ credentials: [] })));
+				const { fetchPasskeyCredentials } = await import('./auth');
+				await expect(fetchPasskeyCredentials({ requireList: true })).resolves.toEqual([]);
+			});
+			const syntheticCredential = {
+				id: 'passkey-row-1',
+				device_name: 'Synthetic browser',
+				created_at: '2026-01-15T10:00:00Z',
+				uv_capable: true
+			};
+			const invalidCredentialRows: Array<{ label: string; credential: unknown }> = [
+				{ label: 'whitespace-only id', credential: { ...syntheticCredential, id: '   ' } },
+				{ label: 'non-string device_name', credential: { ...syntheticCredential, device_name: 42 } },
+				{ label: 'unparseable created_at', credential: { ...syntheticCredential, created_at: 'not-a-timestamp' } },
+				{ label: 'non-boolean uv_capable', credential: { ...syntheticCredential, uv_capable: 'yes' } }
+			];
+
+			it.each(invalidCredentialRows)(
+				'rejects a passkey row with $label in strict settings mode',
+				async ({ credential }) => {
+					vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ credentials: [credential] })));
+					const { fetchPasskeyCredentials } = await import('./auth');
+					await expect(fetchPasskeyCredentials({ requireList: true })).rejects.toThrow('Failed to load passkeys');
+				}
+			);
+
+			it('accepts a complete synthetic passkey row in strict settings mode', async () => {
+				vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ credentials: [syntheticCredential] })));
+				const { fetchPasskeyCredentials } = await import('./auth');
+				await expect(fetchPasskeyCredentials({ requireList: true })).resolves.toEqual([syntheticCredential]);
+			});
+
 			it('throws on non-ok response', async () => {
 				const mockFetch = vi.fn().mockResolvedValue({
 					ok: false,

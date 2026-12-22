@@ -416,7 +416,7 @@
 
 	.as-or-sep {
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		font-weight: var(--weight-medium);
 	}
 

@@ -76,9 +76,14 @@ describe('admin eDiscovery', () => {
 		api.fetch.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(job({ keywords: 'contract', fromAddr: 'alice@test', dateFrom: '2026-01-01', dateTo: '2026-01-31' }));
 		await fireEvent.input(screen.getByPlaceholderText('Keywords (body/subject search)'), { target: { value: 'contract' } });
 		await fireEvent.input(screen.getByPlaceholderText('From address'), { target: { value: 'alice@test' } });
-		const dates = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="date"]'));
-		await fireEvent.input(dates[0], { target: { value: '2026-01-01' } });
-		await fireEvent.input(dates[1], { target: { value: '2026-01-31' } });
+		const start = screen.getByLabelText('Start date');
+		const end = screen.getByLabelText('End date');
+		expect(start).toHaveAttribute('type', 'date');
+		expect(end).toHaveAttribute('type', 'date');
+		await fireEvent.input(start, { target: { value: '2026-01-01' } });
+		await fireEvent.input(end, { target: { value: '2026-01-31' } });
+		expect(start).toHaveAccessibleName('Start date');
+		expect(end).toHaveAccessibleName('End date');
 		await startSearch();
 		expect(await screen.findByText('Evidence')).toBeInTheDocument();
 		expect(screen.getByText('1 results (complete)')).toBeInTheDocument();
