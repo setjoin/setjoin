@@ -14,7 +14,11 @@ import type { ChatMessage, ChatReplay } from '$lib/chat/api';
 import { getSharedCriticalActivity, resetSharedCriticalActivityForTests } from '$lib/offline/criticalScope';
 import { SyncCoordinator } from '../core/coordinator.js';
 import { WebmailWakeupTransport } from './transport';
-import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from './runtime.svelte';
+import {
+	getWebmailSyncCoordinator,
+	resetWebmailSyncRuntimeForTests,
+	subscribeMailboxInvalidated,
+} from './runtime.svelte';
 import { createInboxSyncAdapter, createJmapRefreshAdapter } from './adapters/jmapOnline';
 import { executeSecurityOfflineWipe } from './adapters/offlineMail';
 import { createChatChannelSyncAdapter } from './adapters/chatOnline';
@@ -348,6 +352,108 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 
 		coord.dispose();
 		delete (window as { setjoinNative?: unknown }).setjoinNative;
+	});
+
+	it('subscribeMailboxInvalidated reuses the live singleton without creating a second transport, signals synchronously before revocation awaits, and unsubscribes idempotently', async () => {
+		const invalidated = vi.fn();
+		const coordinator = getWebmailSyncCoordinator('member');
+		const socketsBeforeSubscribe = FakeWebSocket.instances.length;
+		const unsubscribe = subscribeMailboxInvalidated(invalidated);
+		try {
+			expect(getWebmailSyncCoordinator('member')).toBe(coordinator);
+			expect(FakeWebSocket.instances).toHaveLength(socketsBeforeSubscribe);
+
+			const beforeFirst = invalidated.mock.calls.length;
+			const firstRevocation = coordinator.handleScopeRevoked({
+				scopeKind: 'mailbox',
+				scopeId: 'runtime-subscribe-reuse-1',
+				reason: 'grant_revoked',
+			});
+			const callsBeforeAwait = invalidated.mock.calls.length;
+			await firstRevocation;
+			expect(callsBeforeAwait).toBe(beforeFirst + 1);
+			expect(invalidated).toHaveBeenCalledTimes(beforeFirst + 1);
+
+			unsubscribe();
+			unsubscribe();
+			const beforeUnsubscribed = invalidated.mock.calls.length;
+			await coordinator.handleScopeRevoked({
+				scopeKind: 'mailbox',
+				scopeId: 'runtime-subscribe-reuse-2',
+				reason: 'grant_revoked',
+			});
+			expect(invalidated).toHaveBeenCalledTimes(beforeUnsubscribed);
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it('rebinds a mounted invalidation listener after session and transport changes', async () => {
+		const invalidated = vi.fn();
+		const unsubscribe = subscribeMailboxInvalidated(invalidated);
+		try {
+			const member1 = getWebmailSyncCoordinator('member');
+			const expectSynchronousInvalidation = async (coordinator: SyncCoordinator, scopeId: string): Promise<void> => {
+				const before = invalidated.mock.calls.length;
+				const revocation = coordinator.handleScopeRevoked({
+					scopeKind: 'mailbox',
+					scopeId,
+					reason: 'grant_revoked',
+				});
+				const callsBeforeAwait = invalidated.mock.calls.length;
+				await revocation;
+				expect(callsBeforeAwait).toBe(before + 1);
+				expect(invalidated).toHaveBeenCalledTimes(before + 1);
+			};
+
+			await expectSynchronousInvalidation(member1, 'runtime-rebind-member-1');
+
+			resetWebmailSyncRuntimeForTests();
+			const member2 = getWebmailSyncCoordinator('member');
+			expect(member2).not.toBe(member1);
+			await expectSynchronousInvalidation(member2, 'runtime-rebind-member-2');
+
+			const guest1 = getWebmailSyncCoordinator('guest');
+			expect(guest1).not.toBe(member2);
+			await expectSynchronousInvalidation(guest1, 'runtime-rebind-guest-1');
+
+			const member3 = getWebmailSyncCoordinator('member');
+			expect(member3).not.toBe(guest1);
+			await expectSynchronousInvalidation(member3, 'runtime-rebind-member-3');
+
+			unsubscribe();
+			unsubscribe();
+			const beforeUnsubscribedEvent = invalidated.mock.calls.length;
+			await member3.handleScopeRevoked({
+				scopeKind: 'mailbox',
+				scopeId: 'runtime-rebind-after-unsubscribe-1',
+				reason: 'grant_revoked',
+			});
+			expect(invalidated).toHaveBeenCalledTimes(beforeUnsubscribedEvent);
+
+			resetWebmailSyncRuntimeForTests();
+			const member4 = getWebmailSyncCoordinator('member');
+			expect(member4).not.toBe(member3);
+			const beforePostResetEvent = invalidated.mock.calls.length;
+			await member4.handleScopeRevoked({
+				scopeKind: 'mailbox',
+				scopeId: 'runtime-rebind-after-unsubscribe-2',
+				reason: 'grant_revoked',
+			});
+			expect(invalidated).toHaveBeenCalledTimes(beforePostResetEvent);
+
+			const guest2 = getWebmailSyncCoordinator('guest');
+			expect(guest2).not.toBe(member4);
+			const beforePostGuestEvent = invalidated.mock.calls.length;
+			await guest2.handleScopeRevoked({
+				scopeKind: 'mailbox',
+				scopeId: 'runtime-rebind-after-unsubscribe-3',
+				reason: 'grant_revoked',
+			});
+			expect(invalidated).toHaveBeenCalledTimes(beforePostGuestEvent);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	it('Chat non-additive resync / tombstoneFloorExceeded removes vanished messages and scope_revoked clears all 7 slices', async () => {

@@ -570,6 +570,7 @@ describe('CalendarApp', () => {
 			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
 			expect(await lookup.findByRole('button', { name: /10:00.*10:30/ })).toBeVisible();
 			const query = availability.mock.calls[0]?.[0];
+			expect(availability.mock.calls[0]?.[3]).toEqual({ accountId: '93', username: 'a@b.com' });
 			expect(query).toEqual({
 				personIds: ['41'],
 				windows: [{ start: day15Start, end: day15End }],
@@ -694,6 +695,7 @@ describe('CalendarApp', () => {
 			expect(await lookup.findByRole('button', { name: /11:00.*11:30/ })).toBeVisible();
 			expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
 			const query = availability.mock.calls[1]?.[0];
+			expect(availability.mock.calls[1]?.[3]).toEqual({ accountId: '93', username: 'a@b.com' });
 			expect(query).toEqual({
 				personIds: ['41'],
 				windows: [{ start: day16Start, end: day16End }],
@@ -794,7 +796,9 @@ describe('CalendarApp', () => {
 			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-06-15T17:00' } });
 			for (const [query, name] of [['Riley', 'Riley Chen'], ['Morgan', 'Morgan Diaz']] as const) {
 				await fireEvent.input(lookup.getByLabelText(/search/i), { target: { value: query } });
-				await waitFor(() => expect(search).toHaveBeenCalledWith(query, expect.any(AbortSignal), expect.any(Function)));
+				await waitFor(() => expect(search).toHaveBeenCalledWith(
+					query, expect.any(AbortSignal), expect.any(Function), { accountId: '93', username: 'a@b.com' }
+				));
 				await fireEvent.click(await lookup.findByText(name));
 			}
 			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));

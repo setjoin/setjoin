@@ -879,4 +879,170 @@ describe("calendar availability and directory client", () => {
 
 		await expect(api.calendarDirectorySearch(ACCOUNT, "Synthetic Person")).rejects.toThrow();
 	});
+	it("accepts primary, alias, and UPN addresses while preserving exact GAL card identity", async () => {
+		const card = {
+			id: "901",
+			email: "primary@example.test",
+			displayName: "Synthetic Alias Person",
+			addresses: [
+				{ email: "primary@example.test", type: "primary", isPrimary: true },
+				// directory_address_set preserves each mailbox alias flag.
+				{ email: "alias@example.test", type: "alias", isPrimary: true },
+				{ email: "upn@example.test", type: "upn", isPrimary: false },
+			],
+		};
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(
+				reply([["ContactCard/galSearch", { accountId: ACCOUNT, list: [card] }, "0"]]),
+			);
+		vi.stubGlobal("fetch", mockFetch);
+
+		const result = await api.calendarDirectorySearch(ACCOUNT, "Synthetic Alias");
+
+		expect(result).toEqual([card]);
+		expect(result[0].id).toBe("901");
+		expect(result[0].email).toBe("primary@example.test");
+		expect(result[0].addresses).toEqual(card.addresses);
+	});
+
+	it.each([
+		[
+			"malformed uppercase address email",
+			[{ email: "Primary@Example.Test", type: "primary", isPrimary: true }],
+		],
+		[
+			"duplicate primary",
+			[
+				{ email: "primary@example.test", type: "primary", isPrimary: true },
+				{ email: "second-primary@example.test", type: "primary", isPrimary: true },
+			],
+		],
+		[
+			"out-of-order primary",
+			[
+				{ email: "alias@example.test", type: "alias", isPrimary: false },
+				{ email: "primary@example.test", type: "primary", isPrimary: true },
+			],
+		],
+		[
+			"primary type marked non-primary",
+			[{ email: "primary@example.test", type: "primary", isPrimary: false }],
+		],
+		[
+			"UPN marked primary",
+			[{ email: "login@example.test", type: "upn", isPrimary: true }],
+		],
+	] as [string, Record<string, unknown>[]][]
+	)("rejects a GAL card with %s", async (_name, addresses) => {
+		const list = [{ ...directoryCards(1)[0], addresses }];
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["ContactCard/galSearch", { accountId: ACCOUNT, list }, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarDirectorySearch(ACCOUNT, "Synthetic Person")).rejects.toThrow();
+	});
+
+	it.each([
+		["a numeric id", { id: 901 }],
+		["a zero id", { id: "0" }],
+		["a leading-zero id", { id: "0901" }],
+		["an overflow id", { id: "9223372036854775808" }],
+		["an empty email", { email: "" }],
+		["a padded email", { email: " person-901@example.test" }],
+		["whitespace in email", { email: "person 901@example.test" }],
+		["a blank displayName", { displayName: "   " }],
+	] as [string, Record<string, unknown>][])(
+		"rejects a GAL card with %s",
+		async (_name, patch) => {
+			const list = [{ ...directoryCards(1)[0], ...patch }];
+			const mockFetch = vi
+				.fn()
+				.mockResolvedValue(
+					reply([["ContactCard/galSearch", { accountId: ACCOUNT, list }, "0"]]),
+				);
+			vi.stubGlobal("fetch", mockFetch);
+
+			await expect(
+				api.calendarDirectorySearch(ACCOUNT, "Synthetic Person"),
+			).rejects.toThrow();
+		},
+	);
+
+	it("rejects an overlong GAL search before dispatch", async () => {
+		const mockFetch = vi.fn();
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(
+			api.calendarDirectorySearch(ACCOUNT, "a".repeat(201)),
+		).rejects.toThrow();
+		expect(mockFetch).not.toHaveBeenCalled();
+	});
+
+	it.each(["", "0", "042", "-1", "x", "9223372036854775808", " 42", "42 "])(
+		"rejects both reads with invalid canonical account id %s",
+		async (accountId) => {
+			const mockFetch = vi.fn();
+			vi.stubGlobal("fetch", mockFetch);
+
+			await expect(
+				api.calendarDirectorySearch(accountId, "Synthetic Person"),
+			).rejects.toThrow();
+			await expect(api.calendarEventQueryAvailability(accountId, knownQuery)).rejects.toThrow();
+			expect(mockFetch).not.toHaveBeenCalled();
+		},
+	);
+
+	it("rejects an already-aborted GAL search before dispatch", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const mockFetch = vi.fn();
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(
+			api.calendarDirectorySearch(ACCOUNT, "Synthetic Person", controller.signal),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(mockFetch).not.toHaveBeenCalled();
+	});
+
+	it("rejects a pending GAL search when its signal aborts", async () => {
+		const controller = new AbortController();
+		const mockFetch = vi.fn(
+			(_url: unknown, init?: { signal?: AbortSignal }) =>
+				new Promise((_resolve, reject) => {
+					const abort = () =>
+						reject(new DOMException("Synthetic abort", "AbortError"));
+					if (init?.signal?.aborted) {
+						abort();
+						return;
+					}
+					init?.signal?.addEventListener("abort", abort, { once: true });
+				}),
+		);
+		vi.stubGlobal("fetch", mockFetch);
+
+		const request = api.calendarDirectorySearch(ACCOUNT, "Synthetic Person", controller.signal);
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+		controller.abort();
+
+		await expect(request).rejects.toMatchObject({ name: "AbortError" });
+	});
+
+	it("rejects a slot with fractional contiguousFreeMinutes", async () => {
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(
+				reply([
+					[
+						"CalendarEvent/queryAvailability",
+						knownBody({ slots: [{ ...FREE_SLOT, contiguousFreeMinutes: 90.5 }] }),
+						"0",
+					],
+				]),
+			);
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, knownQuery)).rejects.toThrow();
+	});
 });

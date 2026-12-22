@@ -204,10 +204,19 @@ describe('calendar store — A3 actions', () => {
 		'urn:ietf:params:jmap:calendars': {},
 		'urn:ietf:params:jmap:contacts': {}
 	});
+	type SessionWithApps = Session & {
+		effectiveCapabilities: {
+			features: {},
+			apps: {
+				calendar: boolean;
+				contacts: boolean;
+			};
+		};
+	};
 	const makeSession = (options?: {
 		accounts?: Session['accounts'];
 		primaryAccounts?: Record<string, string>;
-	}): Session => ({
+	}): SessionWithApps => ({
 		apiUrl: 'https://jmap.example.test/api',
 		downloadUrl: 'https://jmap.example.test/download/{accountId}/{blobId}/{name}',
 		uploadUrl: 'https://jmap.example.test/upload/{accountId}',
@@ -238,6 +247,13 @@ describe('calendar store — A3 actions', () => {
 			'urn:ietf:params:jmap:mail': {},
 			'urn:ietf:params:jmap:calendars': {},
 			'urn:ietf:params:jmap:contacts': {}
+		},
+		effectiveCapabilities: {
+			features: {},
+			apps: {
+				calendar: true,
+				contacts: true
+			}
 		}
 	});
 	const availabilityQuery: AvailabilityQuery = {
@@ -246,6 +262,7 @@ describe('calendar store — A3 actions', () => {
 		timeZone: 'America/Los_Angeles',
 		durationMinutes: 30
 	};
+	const actorBinding = { accountId: primaryAccountId, username: organizerEmail };
 
 	it('readCalendarAvailability uses the primary calendar account and delegates with signal and guard', async () => {
 		const calendar = await import('./calendar');
@@ -273,10 +290,14 @@ describe('calendar store — A3 actions', () => {
 		vi.mocked(client.calendarEventQueryAvailability).mockResolvedValueOnce(availability);
 
 		await expect(
-			calendar.readCalendarAvailability(availabilityQuery, controller.signal, stillCurrent)
+			calendar.readCalendarAvailability(availabilityQuery, controller.signal, stillCurrent, actorBinding)
 		).resolves.toEqual(availability);
 
-		expect(client.loadSession).toHaveBeenCalledWith({ fresh: true, stillCurrent });
+		expect(client.loadSession).toHaveBeenCalledWith({
+			fresh: true,
+			signal: controller.signal,
+			stillCurrent
+		});
 		expect(client.calendarEventQueryAvailability).toHaveBeenCalledWith(
 			primaryAccountId,
 			availabilityQuery,
@@ -296,7 +317,9 @@ describe('calendar store — A3 actions', () => {
 		});
 		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
 
-		await expect(calendar.readCalendarAvailability(availabilityQuery)).rejects.toThrow();
+		await expect(
+			calendar.readCalendarAvailability(availabilityQuery, undefined, undefined, actorBinding)
+		).rejects.toThrow();
 
 		expect(client.calendarEventQueryAvailability).not.toHaveBeenCalled();
 		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
@@ -310,7 +333,12 @@ describe('calendar store — A3 actions', () => {
 		);
 		let current = true;
 		const stillCurrent = vi.fn(() => current);
-		const pending = calendar.readCalendarAvailability(availabilityQuery, undefined, stillCurrent);
+		const pending = calendar.readCalendarAvailability(
+			availabilityQuery,
+			undefined,
+			stillCurrent,
+			actorBinding
+		);
 		await vi.waitFor(() => expect(client.loadSession).toHaveBeenCalledTimes(1));
 		current = false;
 		releaseSession(makeSession());
@@ -331,10 +359,19 @@ describe('calendar store — A3 actions', () => {
 		vi.mocked(client.calendarDirectorySearch).mockResolvedValueOnce(people);
 
 		await expect(
-			calendar.searchCalendarPeople('Peer 923', controller.signal, stillCurrent)
+			calendar.searchCalendarPeople(
+				'Peer 923',
+				controller.signal,
+				stillCurrent,
+				actorBinding
+			)
 		).resolves.toEqual(people);
 
-		expect(client.loadSession).toHaveBeenCalledWith({ fresh: true, stillCurrent });
+		expect(client.loadSession).toHaveBeenCalledWith({
+			fresh: true,
+			signal: controller.signal,
+			stillCurrent
+		});
 		expect(client.calendarDirectorySearch).toHaveBeenCalledWith(
 			primaryAccountId,
 			'Peer 923',
@@ -354,7 +391,9 @@ describe('calendar store — A3 actions', () => {
 		});
 		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
 
-		await expect(calendar.searchCalendarPeople('Peer 923')).rejects.toThrow();
+		await expect(
+			calendar.searchCalendarPeople('Peer 923', undefined, undefined, actorBinding)
+		).rejects.toThrow();
 
 		expect(client.calendarDirectorySearch).not.toHaveBeenCalled();
 		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
@@ -371,7 +410,9 @@ describe('calendar store — A3 actions', () => {
 		});
 		vi.mocked(client.loadSession).mockResolvedValueOnce(session);
 
-		await expect(calendar.searchCalendarPeople('Peer 923')).rejects.toThrow();
+		await expect(
+			calendar.searchCalendarPeople('Peer 923', undefined, undefined, actorBinding)
+		).rejects.toThrow();
 
 		expect(client.calendarDirectorySearch).not.toHaveBeenCalled();
 		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
@@ -385,13 +426,62 @@ describe('calendar store — A3 actions', () => {
 		);
 		let current = true;
 		const stillCurrent = vi.fn(() => current);
-		const pending = calendar.searchCalendarPeople('Peer 923', undefined, stillCurrent);
+		const pending = calendar.searchCalendarPeople(
+			'Peer 923',
+			undefined,
+			stillCurrent,
+			actorBinding
+		);
 		await vi.waitFor(() => expect(client.loadSession).toHaveBeenCalledTimes(1));
 		current = false;
 		releaseSession(makeSession());
 
 		await expect(pending).rejects.toThrow();
 
+		expect(client.calendarDirectorySearch).not.toHaveBeenCalled();
+		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		'changed user', 'changed primary', 'missing username', 'missing grants',
+		'mismatched contacts', 'missing contacts capability', 'missing calendar capability',
+		'calendar absent', 'calendar off', 'contacts absent', 'contacts off'
+	])('stops both scheduling reads before dispatch on %s', async (condition) => {
+		const calendar = await import('./calendar');
+		const session: Session = makeSession();
+		if (!session.effectiveCapabilities) throw new Error('Missing fixture');
+		const apps = session.effectiveCapabilities.apps;
+		const caps = session.accounts[primaryAccountId].accountCapabilities;
+		if (!caps) throw new Error('Missing capabilities');
+		const primary = session.primaryAccounts;
+		switch (condition) {
+			case 'changed user': session.username = 'second.actor@example.test'; break;
+			case 'changed primary':
+				session.accounts[delegatedAccountId].isPersonal = true;
+				for (const key of Object.keys(primary)) primary[key] = delegatedAccountId;
+				break;
+			case 'missing username': session.username = ''; break;
+			case 'missing grants': delete session.effectiveCapabilities; break;
+			case 'mismatched contacts': primary['urn:ietf:params:jmap:contacts'] = delegatedAccountId; break;
+			case 'missing contacts capability': delete caps['urn:ietf:params:jmap:contacts']; break;
+			case 'missing calendar capability': delete caps['urn:ietf:params:jmap:calendars']; break;
+			case 'calendar absent': delete apps.calendar; break;
+			case 'calendar off': apps.calendar = false; break;
+			case 'contacts absent': delete apps.contacts; break;
+			case 'contacts off': apps.contacts = false; break;
+			default: throw new Error('Unknown test case');
+		}
+		const { signal } = new AbortController();
+		const current = () => true;
+		vi.mocked(client.loadSession).mockResolvedValueOnce(session).mockResolvedValueOnce(session);
+		await expect(
+			calendar.readCalendarAvailability(availabilityQuery, signal, current, actorBinding)
+		).rejects.toThrow();
+		await expect(
+			calendar.searchCalendarPeople('Peer 923', signal, current, actorBinding)
+		).rejects.toThrow();
+		expect(client.loadSession).toHaveBeenCalledTimes(2);
+		expect(client.calendarEventQueryAvailability).not.toHaveBeenCalled();
 		expect(client.calendarDirectorySearch).not.toHaveBeenCalled();
 		expect(client.calendarEventQueryFreeSlots).not.toHaveBeenCalled();
 	});
