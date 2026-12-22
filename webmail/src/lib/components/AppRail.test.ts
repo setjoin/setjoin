@@ -217,6 +217,75 @@ describe('AppRail', () => {
 		expect(screen.getByRole('button', { name: 'Mail' }).getAttribute('aria-current')).toBeNull();
 		expect(screen.getByRole('button', { name: 'Mail admin' }).getAttribute('aria-current')).toBe('page');
 	});
+
+	it('exposes Chat and Approvals badge counts in the accessible button name and visible text', () => {
+		render(AppRail, {
+			...defaultProps,
+			enabledApps: ['chat', 'approvals'] as AppId[],
+			appBadges: { chat: 3, approvals: 12 },
+		});
+
+		const chatButton = screen.getByRole('button', { name: /^(?=.*\bChat\b)(?=.*\b3\b)/ });
+		const approvalsButton = screen.getByRole('button', { name: /^(?=.*\bApprovals\b)(?=.*\b12\b)/ });
+		expect(chatButton).toHaveTextContent('3');
+		expect(approvalsButton).toHaveTextContent('12');
+	});
+
+	it('does not render disabled apps even when appBadges retains a nonzero count', () => {
+		render(AppRail, {
+			...defaultProps,
+			enabledApps: ['mail'] as AppId[],
+			appBadges: { chat: 7, approvals: 11 },
+		});
+
+		expect(screen.queryByRole('button', { name: /Chat/ })).toBeNull();
+		expect(screen.queryByRole('button', { name: /Approvals/ })).toBeNull();
+		expect(screen.queryByText('7')).toBeNull();
+		expect(screen.queryByText('11')).toBeNull();
+	});
+
+	it('shows visible sign-out text instead of relying only on the tooltip', () => {
+		render(AppRail, defaultProps);
+
+		const signOutButton = screen.getByRole('button', { name: 'Sign out' });
+		expect(signOutButton).toHaveTextContent('Sign out');
+	});
+
+	it('localizes the navigation landmark and accessible labels when the language changes', async () => {
+		const { switchLocale, locale, t } = await import('$lib/i18n');
+		const { get } = await import('svelte/store');
+			const previous = get(locale);
+		try {
+			await switchLocale('en');
+			render(AppRail, {
+				...defaultProps,
+				enabledApps: ['mail'] as AppId[],
+			});
+
+			const nav = screen.getByRole('navigation', { name: 'Main navigation' });
+			const settingsButton = screen.getByRole('button', { name: 'Settings' });
+			const signOutButton = screen.getByRole('button', { name: 'Sign out' });
+
+			await switchLocale('de');
+			await tick();
+
+			expect(screen.queryByRole('navigation', { name: 'Main navigation' })).toBeNull();
+			expect(screen.getByRole('navigation')).toBe(nav);
+			expect(nav.getAttribute('aria-label')).toBeTruthy();
+
+			const localizedSettings = t('app.settings');
+			expect(localizedSettings).not.toBe('Settings');
+			expect(screen.getByRole('button', { name: localizedSettings })).toBe(settingsButton);
+
+			const localizedSignOut = t('shell.sign_out');
+			expect(localizedSignOut).not.toBe('Sign out');
+			expect(screen.getByRole('button', { name: localizedSignOut })).toBe(signOutButton);
+			expect(signOutButton).toHaveTextContent(localizedSignOut);
+		} finally {
+			await switchLocale(previous);
+			await tick();
+		}
+	});
 });
 
 describe('AppRail data-tour anchor', () => {

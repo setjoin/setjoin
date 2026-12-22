@@ -120,4 +120,74 @@ describe('AssistDrawer', () => {
 			trigger.remove();
 		}
 	});
+
+	it('sends the locale-matched answer-language instruction for every preset question', async () => {
+		const { locale, switchLocale, t } = await import('$lib/i18n');
+		const { get } = await import('svelte/store');
+		const previousLocale = get(locale);
+		const presetKeys = ['admin.assist.q_alerts', 'admin.assist.q_queue', 'admin.assist.q_threats'] as const;
+		const cases: { code: 'en' | 'zh' | 'de'; expected: RegExp }[] = [
+			{ code: 'en', expected: /answer in [^.\n]*\b(?:english|en)\b/i },
+			{ code: 'zh', expected: /answer in [^.\n]*(?:\b(?:chinese|zh)\b|中文)/i },
+			{ code: 'de', expected: /answer in [^.\n]*\b(?:german|deutsch|de)\b/i },
+		];
+		try {
+			for (const { code, expected } of cases) {
+				await switchLocale(code);
+				for (const key of presetKeys) {
+					assistComplete.mockClear();
+					const { unmount } = render(AssistDrawer, { open: true });
+					try {
+						await fireEvent.click(screen.getByRole('button', { name: t(key) }));
+						await waitFor(() => expect(assistComplete).toHaveBeenCalledTimes(1));
+						const request: { messages: { role: string; content: string }[] } = assistComplete.mock.calls[0][0];
+						const system = request.messages.find((message) => message.role === 'system');
+						expect(system?.content ?? '').toMatch(expected);
+					} finally {
+						unmount();
+					}
+				}
+			}
+		} finally {
+			await switchLocale(previousLocale);
+		}
+	});
+
+	it('does not replay an earlier response in the live status when a second message completes', async () => {
+		let resolveFirst!: (value: { content: string }) => void;
+		const first = new Promise<{ content: string }>((resolve) => {
+			resolveFirst = resolve;
+		});
+		assistComplete.mockReturnValueOnce(first);
+		render(AssistDrawer, { open: true });
+		const input = screen.getByPlaceholderText('Ask about alerts, queue, threats…');
+		await fireEvent.input(input, { target: { value: 'First.test queue summary' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() => expect(liveStatus()).toMatch(/sending|thinking|waiting|pending|loading|working|request|asking|responding|processing|generating|in progress/i));
+		resolveFirst({ content: 'First.test reply alpha' });
+		await waitFor(() => expect(screen.getByText('First.test reply alpha')).toBeInTheDocument());
+		await waitFor(() => expect(liveStatus()).toMatch(/reply|replied|responded|response|received|ready|complete|done|success|finish|answered|deliver|confirm/i));
+
+		let resolveSecond!: (value: { content: string }) => void;
+		const second = new Promise<{ content: string }>((resolve) => {
+			resolveSecond = resolve;
+		});
+		assistComplete.mockReturnValueOnce(second);
+		await fireEvent.input(input, { target: { value: 'Second.test queue summary' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		let secondPending = '';
+		await waitFor(() => {
+			secondPending = liveStatus();
+			expect(secondPending).toMatch(/sending|thinking|waiting|pending|loading|working|request|asking|responding|processing|generating|in progress/i);
+			expect(secondPending).not.toContain('First.test reply alpha');
+		});
+		resolveSecond({ content: 'Second.test reply beta' });
+		await waitFor(() => expect(screen.getByText('Second.test reply beta')).toBeInTheDocument());
+		await waitFor(() => {
+			const secondSettled = liveStatus();
+			expect(secondSettled).not.toBe(secondPending);
+			expect(secondSettled).toMatch(/reply|replied|responded|response|received|ready|complete|done|success|finish|answered|deliver|confirm/i);
+			expect(secondSettled).not.toContain('First.test reply alpha');
+		});
+	});
 });
