@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Fail if Cargo dependencies are deleted while owning server Markdown still cites them.
+"""Check server layout and the HL-16 active documentation set (#756).
 
-In addition to checking `server/AGENTS.md` path bullets on disk, when a base git
-ref is available (or uncommitted `Cargo.toml` edits exist) this guard compares
-`server/**/Cargo.toml` dependencies against the base and flags removed crates
-whose backticked name still appears in `server/**/*.md` without an explicit
-retirement/historical cue on the modified file.
+When a Git base is available, compare the server's dependencies and check
+removed crate names in server Markdown, README.md, CONTRIBUTING.md and
+docs/standards/*.md. A modified document may note a retirement on that line.
 """
 
 from __future__ import annotations
@@ -111,10 +109,7 @@ def extract_deps_from_toml(text: str) -> set[str]:
     return deps
 
 
-def load_lock_packages(root: Path) -> set[str]:
-    lock_path = root / "server" / "Cargo.lock"
-    if not lock_path.is_file():
-        return set()
+def load_lock_packages(lock_path: Path) -> set[str]:
     data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     pkgs = data.get("package")
     if not isinstance(pkgs, list):
@@ -126,45 +121,54 @@ def load_lock_packages(root: Path) -> set[str]:
     }
 
 
-def list_server_files(root: Path, git_glob: str, rglob_pat: str) -> list[Path]:
+def list_files(root: Path, *patterns: str) -> list[Path]:
     res = run_git(
         root,
         "ls-files",
+        "-z",
         "--cached",
         "--others",
         "--exclude-standard",
         "--",
-        git_glob,
+        *(f":(glob){pattern}" for pattern in patterns),
         check=False,
     )
     if res.returncode != 0:
-        return sorted((root / "server").rglob(rglob_pat))
-    out: list[Path] = []
-    for line in res.stdout.splitlines():
-        rel = line.strip()
-        if rel and (root / rel).is_file():
-            out.append(root / rel)
-    return sorted(out)
+        return sorted(path for pattern in patterns for path in root.glob(pattern))
+    return sorted(root / name for name in res.stdout.split("\0") if name)
 
 
 def changed_files_since(root: Path, base: str) -> set[str]:
-    res = run_git(root, "diff", "--name-only", base, check=False)
+    res = run_git(root, "diff", "--name-only", "-z", base, check=False)
     if res.returncode != 0:
         return set()
-    changed = {line.strip() for line in res.stdout.splitlines() if line.strip()}
-    untracked = run_git(root, "ls-files", "--others", "--exclude-standard", check=False)
+    changed = set(filter(None, res.stdout.split("\0")))
+    untracked = run_git(
+        root, "ls-files", "--others", "--exclude-standard", "-z", check=False
+    )
     if untracked.returncode == 0:
-        changed.update(
-            line.strip() for line in untracked.stdout.splitlines() if line.strip()
-        )
+        changed.update(filter(None, untracked.stdout.split("\0")))
     return changed
+
+
+def source_file(root: Path, path: Path, errors: list[str]) -> bool:
+    # A tracked file can have disappeared or been replaced by a symlink
+    # since the comparison commit. Never read a target outside this checkout.
+    try:
+        if not path.resolve().is_relative_to(root):
+            errors.append(f"{path.relative_to(root).as_posix()}: unsafe external link")
+            return False
+        return path.is_file()
+    except (OSError, RuntimeError):
+        errors.append(f"{path.relative_to(root).as_posix()}: unsafe input path")
+        return False
 
 
 def check_repo(root: Path, base_arg: str | None) -> list[str]:
     errors: list[str] = []
 
     server_agents = root / "server" / "AGENTS.md"
-    if server_agents.is_file():
+    if source_file(root, server_agents, errors):
         sa_text = server_agents.read_text(encoding="utf-8")
         for rel in LAYOUT_BULLET_RE.findall(sa_text):
             if not (root / "server" / rel).exists():
@@ -179,6 +183,7 @@ def check_repo(root: Path, base_arg: str | None) -> list[str]:
         "diff",
         "--no-renames",
         "--name-only",
+        "-z",
         base,
         "--",
         ":(glob)server/**/Cargo.toml",
@@ -189,8 +194,7 @@ def check_repo(root: Path, base_arg: str | None) -> list[str]:
         return errors
 
     removed_candidates: set[str] = set()
-    for rel in diff_tomls.stdout.splitlines():
-        rel = rel.strip()
+    for rel in diff_tomls.stdout.split("\0"):
         if not rel:
             continue
         old_res = run_git(root, "show", f"{base}:{rel}", check=False)
@@ -200,7 +204,7 @@ def check_repo(root: Path, base_arg: str | None) -> list[str]:
         cur_path = root / rel
         new_deps = (
             extract_deps_from_toml(cur_path.read_text(encoding="utf-8"))
-            if cur_path.is_file()
+            if source_file(root, cur_path, errors)
             else set()
         )
         removed_candidates.update(old_deps - new_deps)
@@ -209,20 +213,31 @@ def check_repo(root: Path, base_arg: str | None) -> list[str]:
         return errors
 
     surviving_deps: set[str] = set()
-    for toml_path in list_server_files(
-        root, ":(glob)server/**/Cargo.toml", "Cargo.toml"
-    ):
-        surviving_deps.update(
-            extract_deps_from_toml(toml_path.read_text(encoding="utf-8"))
-        )
-    surviving_deps.update(load_lock_packages(root))
+    for toml_path in list_files(root, "server/**/Cargo.toml"):
+        if source_file(root, toml_path, errors):
+            surviving_deps.update(
+                extract_deps_from_toml(toml_path.read_text(encoding="utf-8"))
+            )
+    lock = root / "server/Cargo.lock"
+    if source_file(root, lock, errors):
+        surviving_deps.update(load_lock_packages(lock))
 
     truly_removed = sorted(removed_candidates - surviving_deps)
     if not truly_removed:
         return errors
 
     modified_md = changed_files_since(root, base)
-    md_files = list_server_files(root, ":(glob)server/**/*.md", "*.md")
+    md_files = [
+        path
+        for path in list_files(
+            root,
+            "server/**/*.md",
+            "README.md",
+            "CONTRIBUTING.md",
+            "docs/standards/*.md",
+        )
+        if source_file(root, path, errors)
+    ]
 
     for crate in truly_removed:
         crate_pat = "[-_]".join(re.escape(part) for part in crate.split("-"))

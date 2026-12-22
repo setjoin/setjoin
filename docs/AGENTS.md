@@ -67,6 +67,8 @@ and the registry on the selected revision.
 
 ## Verification
 
+- [Documentation checks](DOX.md#documentation-checks) cover operator guidance and stale dependency references.
+
 - Confirm every newly referenced path exists.
 - Run `git diff --check`.
 - Run `bash scripts/guards/check-agent-docs.sh` when changing hot agent/DOX context or moving/renaming docs (see [Agent and DOX link verification](guides/VERIFICATION_COMMANDS.md#agent-and-dox-link-verification)).

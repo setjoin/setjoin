@@ -28,6 +28,15 @@ configuration rollback. Match the [bootstrap role](guides/RESTORE_REHEARSAL.md#m
 before restoring default grants. [Verification commands](guides/VERIFICATION_COMMANDS.md)
 distinguish local fixtures and real systemd package delivery evidence.
 
+## Documentation checks
+
+The [operator reference guard](../deploy/DOX.md#operator-references)
+covers nested guides and OCI instructions. When the server drops a Rust
+dependency, the [removed crate check](../scripts/guards/check-dox-deleted-crates.py)
+also checks the root README, CONTRIBUTING and Markdown standards. Remove
+stale references. If the change documents retirement, state that on the
+line that names the old crate. See [HL-16](agents/harness-ledger.md#ledger-entries).
+
 ## Local verification
 
 [PowerShell checks](guides/TASK_EXECUTION_AND_CLEANUP.md#choose-the-execution-environment)
