@@ -53,9 +53,14 @@ describe('Admin quarantine page', () => {
 
 	it('renders quarantined rows from the list endpoint', async () => {
 		vi.stubGlobal('fetch', mockAdminFetch());
-		const { findByText } = await renderAsUser(QuarantinePage, {}, { isAdmin: true });
+		const { findByText, getByRole } = await renderAsUser(QuarantinePage, {}, { isAdmin: true });
 		expect(await findByText('spammer@evil.test')).toBeTruthy();
 		expect(await findByText('You won')).toBeTruthy();
+		const status = getByRole('combobox', { name: 'Quarantine status' });
+		expect(status).toHaveValue('active');
+		await fireEvent.change(status, { target: { value: 'released' } });
+		expect(status).toHaveValue('released');
+		expect(status).toHaveAccessibleName('Quarantine status');
 	});
 
 	it('client-sanitizes preview HTML before iframe injection (strips <script>) and locks the sandbox + CSP', async () => {

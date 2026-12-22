@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
+	import { captureMailLogin } from '$lib/offline/personalSession';
 	import { Dialog, Button, IconButton, Input, Select } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -29,6 +31,9 @@
 	let pickContactId = $state('');
 	let error = $state('');
 	let saving = $state(false);
+	const sameLogin = captureMailLogin();
+	let alive = true;
+	onDestroy(() => { alive = false; });
 
 	// Snapshot the original members so an edit computes the add/remove delta.
 	let originalMembers = $state<ContactGroupMember[]>([]);
@@ -115,7 +120,9 @@
 	}
 
 	async function save() {
-		if (saving) return;
+		const target = group;
+		const current = () => alive && sameLogin() && open && group === target;
+		if (saving || !current()) return;
 		const trimmed = normalize(name);
 		if (!trimmed) {
 			error = t('contacts.group.name_required');
@@ -124,24 +131,26 @@
 		saving = true;
 		error = '';
 		try {
-			let groupId = group?.id;
-			if (groupId) {
-				if (trimmed !== group!.name) await renameGroup(groupId, trimmed);
-			} else {
-				groupId = await createGroup(trimmed);
+			// The second command belongs to this submission, never to the next
+			// login or a different group opened while the first request settles.
+			const { add, remove } = memberDelta();
+			const groupId = target ? target.id : await createGroup(trimmed);
+			if (target && trimmed !== target.name) await renameGroup(target.id, trimmed);
+			if (!current()) return;
+			if (!groupId) {
+				error = t('contacts.review.unknown');
+				return;
 			}
-			if (groupId) {
-				const { add, remove } = group ? memberDelta() : { add: members.map((m) => (m.contactId ? { contactId: m.contactId } : { email: m.email })), remove: [] };
-				if (add.length || remove.length) {
-					await setMembers(groupId, add as ContactGroupMember[], remove as ContactGroupMember[]);
-				}
+			if (add.length || remove.length) {
+				await setMembers(groupId, add as ContactGroupMember[], remove as ContactGroupMember[]);
 			}
+			if (!current()) return;
 			onSaved?.();
-			onClose();
+			if (current()) onClose();
 		} catch (e) {
-			error = parseError(e).message;
+			if (current()) error = parseError(e).message;
 		} finally {
-			saving = false;
+			if (alive) saving = false;
 		}
 	}
 </script>
@@ -149,7 +158,7 @@
 <Dialog
 	{open}
 	title={group ? t('contacts.group.edit') : t('contacts.group.new')}
-	onClose={onClose}
+	onClose={saving ? undefined : onClose}
 >
 	{#snippet children()}
 		<div class="cg-form">
@@ -215,7 +224,7 @@
 		<Button variant="primary" disabled={saving} onclick={save}>
 			{saving ? t('common.loading') : t('contacts.group.save')}
 		</Button>
-		<Button variant="secondary" onclick={onClose}>{t('common.cancel')}</Button>
+		<Button variant="secondary" disabled={saving} onclick={onClose}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
 

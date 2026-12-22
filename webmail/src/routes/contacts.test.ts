@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ContactsPage from './contacts/+page.svelte';
-import { reset as resetContacts } from '$lib/stores/contacts';
+import { contacts, reset as resetContacts } from '$lib/stores/contacts';
+import { endMailLogin, rotateMailCredentials } from '$lib/offline/personalSession';
+import { get } from 'svelte/store';
+import { contactGroups } from '$lib/stores/contactGroups';
 
 vi.mock('$lib/jmap/websocket', () => ({
 	connect: vi.fn(),
@@ -275,6 +278,21 @@ describe('Contacts Page - Loading States', () => {
 		});
 	});
 
+	it('preserves same-login edits but retires private data on a new login after leaving contacts', async () => {
+		setupContactsTest();
+		const page = await renderAsUser(ContactsPage);
+		await screen.findByText('John Doe');
+		await fireEvent.click(screen.getByRole('button', { name: 'New contact' }));
+		await fireEvent.input(screen.getByLabelText('Display Name'), { target: { value: 'Uncommitted' } });
+		rotateMailCredentials();
+		expect(screen.getByLabelText('Display Name')).toHaveValue('Uncommitted');
+		page.unmount();
+		contactGroups.set([{ id: '9', name: 'Private group', memberCount: 1 }]);
+		endMailLogin();
+		expect(get(contacts)).toEqual([]);
+		expect(get(contactGroups)).toEqual([]);
+	});
+
 	it('disables Delete button during handleDelete', async () => {
 		const fetcher = setupContactsTest();
 		await renderAsUser(ContactsPage);
@@ -292,12 +310,19 @@ describe('Contacts Page - Loading States', () => {
 
 		const deleteBtn = screen.getByText('Delete').closest('button')!;
 		await fireEvent.click(deleteBtn);
+		expect(fetcher.contactSetRequests).toHaveLength(0);
+		const confirmation = await screen.findByRole('dialog', { name: 'Delete contact' });
+		expect(confirmation).toHaveTextContent('John Doe');
+		const submit = within(confirmation).getByRole('button', { name: 'Delete contact' });
+		await Promise.all([fireEvent.click(submit), fireEvent.click(submit)]);
+		expect(submit).toBeDisabled();
 
 		await waitFor(() => {
 			expect(screen.getByText('Deleting...')).toBeTruthy();
 		});
 
 		fetcher.resolveContactSet({ destroyed: ['c1'] });
+		expect(fetcher.contactSetRequests).toHaveLength(1);
 
 		await waitFor(() => {
 			expect(screen.queryByText('Deleting...')).toBeFalsy();
@@ -354,11 +379,16 @@ describe('Contacts Page - Directory Error State', () => {
 	});
 
 	it('shows error when directory fails to load', async () => {
-		mockDirectoryTree.mockRejectedValue(new Error('Failed to load directory tree'));
+		mockDirectoryTree.mockRejectedValueOnce(new Error('Failed to load directory tree'))
+			.mockResolvedValueOnce([{ id: '1', name: 'Engineering', parentId: null, memberCount: 0 }]);
 		setupContactsTest();
 		const { container } = await renderAsUser(ContactsPage);
 		await waitFor(() => {
 			expect(container.textContent).toContain('Failed to load directory. Please try again.');
 		});
+		expect(screen.getByRole('alert')).toHaveTextContent('Failed to load directory.');
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('Engineering')).toBeVisible();
+		expect(mockSetDirectoryAccountId).toHaveBeenCalledWith('-1');
 	});
 });

@@ -59,6 +59,16 @@ describe('DirectorySidebar', () => {
 		expect(engRow!.getAttribute('aria-selected')).toBe('true');
 	});
 
+	it('reflects the parent selection when returning from a department and choosing another', async () => {
+		const props = { nodes: NODES, selectedId: '1' as string | null };
+		const { rerender } = render(DirectorySidebar, { props });
+		expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('Engineering');
+		await rerender({ ...props, selectedId: null });
+		expect(screen.queryByRole('treeitem', { selected: true })).toBeNull();
+		await rerender({ ...props, selectedId: '3' });
+		expect(screen.getByRole('treeitem', { selected: true })).toHaveTextContent('Sales');
+	});
+
 	it('leaf nodes with no children/members show no chevron button', () => {
 		render(DirectorySidebar, { props: { nodes: NODES } });
 		// Sales (id 3, memberCount 0, no children) -> placeholder, not a chevron button.
