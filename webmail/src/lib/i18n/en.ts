@@ -1173,7 +1173,7 @@ const en: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
-  "admin.features_review.access_lost": "Configuration permission is no longer available. No changes were applied.",
+  "admin.features_review.access_lost": "Configuration permission is no longer available. Check the current settings before another change.",
   "admin.features_review.retry": "Retry loading features",
   "admin.features_review.search_label": "Search features by name or key",
   "admin.features_review.only_differences": "Only show saved/effective differences",

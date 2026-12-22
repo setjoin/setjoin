@@ -1173,7 +1173,7 @@ const de: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
-  "admin.features_review.access_lost": "Die Konfigurationsberechtigung ist nicht mehr verfügbar. Es wurden keine Änderungen angewendet.",
+  "admin.features_review.access_lost": "Die Konfigurationsberechtigung ist entfallen. Prüfen Sie vor einer weiteren Änderung die aktuellen Einstellungen.",
   "admin.features_review.retry": "Funktionen erneut laden",
   "admin.features_review.search_label": "Funktionen nach Name oder Schlüssel suchen",
   "admin.features_review.only_differences": "Nur Abweichungen zwischen gespeichertem und effektivem Zustand anzeigen",

@@ -1087,7 +1087,7 @@ const zh: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
-  "admin.features_review.access_lost": "已不再具有配置权限，未应用任何变更。",
+  "admin.features_review.access_lost": "已失去配置权限。再次操作前，请先核对当前设置。",
   "admin.features_review.retry": "重试加载功能",
   "admin.features_review.search_label": "按名称或技术键搜索功能",
   "admin.features_review.only_differences": "仅显示保存值与生效值不同的项目",
