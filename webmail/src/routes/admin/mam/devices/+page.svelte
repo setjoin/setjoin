@@ -256,7 +256,7 @@
 				{#if hasRejected}<Button variant='secondary' size='sm' onclick={() => void retryRejected()} disabled={busy || retrying || !access.write}>{t('admin.device_review.retry_rejected')}</Button>{/if}
 			</div>
 			<p class='note'>{t('admin.device_review.acceptance_note')}</p>
-			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -- The receipt list has its own scrolling area for multi-device outcomes and needs PageDown access. -->
 			<div class='outcome-scroll' aria-live='polite' role='region' aria-label={t('admin.device_review.outcomes')} tabindex='0'>
 				<ul class='outcome-list'>
 					{#each outcomes as outcome (outcome.id)}
@@ -274,7 +274,7 @@
 	{:else if filteredDevices.length === 0}
 		<div class='empty-state'>{devices.length === 0 ? t('admin.device_review.no_devices') : t('admin.device_review.no_matches')}</div>
 	{:else}
-		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -- The horizontally scrollable registry needs arrow-key access through its named region. -->
 		<div class='table-scroll' role='region' aria-label={t('admin.device_review.table_region')} tabindex='0'>
 			<table class='data-table'>
 				<thead>

@@ -30,7 +30,7 @@
 				</p>
 			{/if}
 			<p>{t('admin.device_review.list_selected_devices')}: {devices.length}</p>
-			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -- Operators must be able to scroll the full target list with PageDown before confirming. -->
 			<div class="confirmation__subjects" role="region" aria-label={t('admin.device_review.list_selected_devices')} tabindex="0">
 				<ul>
 					{#each devices as device (device.id)}
