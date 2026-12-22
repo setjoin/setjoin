@@ -90,7 +90,10 @@ function isStatic(pathname: string): boolean {
 	);
 }
 
-async function mockAdmin(page: Page, permissions: string[]) {
+async function mockAdmin(page: Page, permissions: string[], scenario: 'registry' | 'policy' | 'pending' = 'registry') {
+	let policyValue = 'true';
+	let pending = true;
+	let listGets = 0;
 	const configured = test.info().project.use.baseURL;
 	if (!configured) throw new Error('baseURL is required');
 	const local = new URL(configured);
@@ -135,13 +138,48 @@ async function mockAdmin(page: Page, permissions: string[]) {
 			]);
 			return route.fulfill({ json: { sessionState: '1', methodResponses } });
 		}
+		if (scenario === 'policy' && url.pathname === '/api/admin/mam/policies') {
+			if (request.method() === 'GET') {
+				listGets++;
+				return route.fulfill({ json: {
+					global: [{ id: 21, policy_key: 'require_pin', policy_value: policyValue, updated_at: '2026-03-25T01:00:00Z' }],
+					groups: null
+				} });
+			}
+			if (request.method() === 'PUT') {
+				const body = request.postDataJSON();
+				if (JSON.stringify(body) !== JSON.stringify({ policies: { require_pin: '' } }))
+					throw new Error('Invalid synthetic clear');
+				policyValue = '';
+				mutations.push('clear');
+				return route.fulfill({ json: { status: 'ok' } });
+			}
+		}
+		if (scenario === 'pending') {
+			if (url.pathname === '/api/admin/offline/devices/pending' && request.method() === 'GET') {
+				listGets++;
+				return route.fulfill({ json: pending ? [{
+					id: 47, user_id: 82, platform: 'desktop', device_name: 'Guest room terminal',
+					offline_approval: 'pending', last_seen_at: '2026-01-03T12:44:00Z'
+				}] : [] });
+			}
+			if (url.pathname === '/api/admin/offline/devices/47/approve' && request.method() === 'POST') {
+				mutations.push('approve-47');
+				pending = false;
+				return route.fulfill({ json: { status: 'ok' } });
+			}
+		}
 		if (request.method() !== 'GET') {
 			mutations.push(`${request.method()} ${url.pathname}`);
 			return route.abort();
 		}
 		if (url.pathname === '/auth/me') return route.fulfill({ json: AUTH });
 		if (url.pathname === '/jmap/session' || url.pathname === '/.well-known/jmap')
-			return route.fulfill({ json: session(permissions) });
+			{
+				const resolved = session(permissions);
+				if (scenario === 'pending') resolved.capabilities['urn:setjoin:params:jmap:mail'].admin.consoles = ['system'];
+				return route.fulfill({ json: resolved });
+			}
 		if (url.pathname === '/api/admin/mam/devices') {
 			registryGets += 1;
 			return route.fulfill({ json: { devices: DEVICES, total: DEVICES.length } });
@@ -161,12 +199,14 @@ async function mockAdmin(page: Page, permissions: string[]) {
 		if (/^\/(?:api|auth|jmap|events|setup)\b/.test(url.pathname)) return route.fulfill({ json: {} });
 		if (
 			isStatic(url.pathname) ||
+			(scenario === 'pending' && url.pathname === '/admin/offline') ||
+			(scenario === 'policy' && url.pathname === '/admin/mam/policies') ||
 			['script', 'image', 'font', 'stylesheet', 'manifest'].includes(request.resourceType())
 		)
 			return route.continue();
 		throw new Error('Unexpected resource in the registry fixture');
 	});
-	return { registryGets: () => registryGets, mutations };
+	return { registryGets: () => registryGets, listGets: () => listGets, mutations };
 }
 
 const row = (page: Page, id: number) =>
@@ -221,6 +261,50 @@ test.describe('@admin MAM device selection', () => {
 
 	test.describe('320 keyboard', () => {
 		test.use({ viewport: { width: 320, height: 720 } });
+		test('clears only the reviewed global value and verifies the retained key', async ({ page }) => {
+			const fixture = await mockAdmin(page, READ_WRITE, 'policy');
+			await page.goto('/admin/mam/policies');
+			const form = page.getByRole('form', { name: 'Global policies' });
+			await expect(form.getByRole('textbox', { name: 'Policy key' })).toBeVisible();
+			await expect(form.getByRole('textbox', { name: 'Policy value' })).toBeVisible();
+			const policy = page.getByRole('row', { name: /require_pin/i });
+			await expect(policy.getByRole('cell', { name: 'true' })).toBeVisible();
+			const clear = policy.getByRole('button', { name: /clear value require_pin/i });
+			await clear.focus();
+			await clear.press('Enter');
+			const dialog = page.getByRole('dialog');
+			await expect(dialog).toContainText('require_pin');
+			await expect(dialog).toContainText(/key will remain/i);
+			expect(fixture.mutations).toEqual([]);
+			await dialog.getByRole('button', { name: 'Clear value' }).click();
+			await expect(dialog).toHaveCount(0);
+			await expect(policy.getByText('Empty value retained')).toBeVisible();
+			await expect(clear).toHaveCount(0);
+			await expect(page.getByRole('status').filter({ hasText: /key is retained/i })).toBeFocused();
+			expect(fixture.listGets()).toBe(2);
+			expect(fixture.mutations).toEqual(['clear']);
+			expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+		});
+
+		test('limits the offline queue to pending approvals and rechecks the selected device', async ({ page }) => {
+			const fixture = await mockAdmin(page, READ_WRITE, 'pending');
+			await page.goto('/admin/offline');
+			await expect(page.getByRole('tab', { name: /policies/i })).toHaveCount(0);
+			await expect(page.getByText('Guest room terminal')).toBeVisible();
+			await expect(page.getByText('User #82', { exact: true })).toBeVisible();
+			await expect(page.getByRole('combobox')).toHaveCount(0);
+			const approve = page.getByRole('button', { name: /approve offline mail for user #82/i });
+			await approve.focus();
+			await approve.press('Enter');
+			await expect(page.getByText('No devices awaiting approval')).toBeVisible();
+			await expect(approve).toHaveCount(0);
+			await expect(page.getByText(/approved offline mail for user #82/i)).toBeVisible();
+			await expect(page.getByText(/offline mail is enabled/i)).toHaveCount(0);
+			expect(fixture.mutations).toEqual(['approve-47']);
+			expect(fixture.listGets()).toBe(2);
+			expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+		});
+
 		test('selects by keyboard and restores focus after Escape without mutation', async ({ page }) => {
 			const guarded = await mockAdmin(page, READ_WRITE);
 			await page.goto('/admin/mam/devices');

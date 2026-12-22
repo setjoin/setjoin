@@ -12,7 +12,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [Approval workflows](DOX.md#approval-workflows) — isolated held mail, signed confirmation and policy persistence
 - [Calendar import receipts](DOX.md#calendar-import-receipts) and the four-event sample
 - [The rules that keep the suite deterministic, including personal and admin policy replay](DOX.md#the-rules-that-keep-the-suite-deterministic)
-- [Device selection](DOX.md#device-selection) covers static registry controls and the separate device smoke test.
+- [Device selection](DOX.md#device-selection) covers static registry and policy controls, pending approvals and the separate device smoke test.
 - [Helpers (helpers.ts)](DOX.md#helpers-helpersts)
 - [Live-stack gated specs](DOX.md#live-stack-gated-specs)
 - [Local repeat-runs](DOX.md#local-repeat-runs)

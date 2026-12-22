@@ -6,8 +6,7 @@
 
 <script lang="ts">
   import { tick, onDestroy, untrack } from 'svelte';
-  import { get } from 'svelte/store';
-  import { t, locale } from '$lib/i18n';
+  import { t, locale, localeCode } from '$lib/i18n';
   import { Button, Badge, Card, Input, EmptyState, Spinner, Dialog, IconButton, Pagination } from '$lib/components/ui';
   import {
     adminOfflineApproveDevice, adminOfflineDenyDevice, adminOfflineRevokeDevice, adminOfflineWipeDevice,
@@ -28,7 +27,6 @@
     isCurrent?: () => boolean;
   } = $props();
 
-  $locale;
   const platforms = ['desktop', 'ios', 'android'] as const;
   const states = ['pending', 'approved', 'denied', 'revoked'] as const;
   const statusBadgeVariant: Record<OfflinePendingDevice['offline_approval'], 'neutral'|'success'|'warning'|'danger'> = {
@@ -69,7 +67,7 @@
   const showPager = $derived(totalDevices > pageSizeLocal);
   const revokeNameMatch = $derived(revokeTarget !== null && hasVerifiedName(revokeTarget) && revokeInput === revokeTarget.device_name);
   const wipeNameMatch = $derived(wipeTarget !== null && hasVerifiedName(wipeTarget) && wipeInput === wipeTarget.device_name);
-  function fmt(n: number): string { return new Intl.NumberFormat(get(locale)).format(n); }
+  function fmt(n: number): string { return new Intl.NumberFormat($locale).format(n); }
   const showingText = $derived(hasCurrentList && showPager ? t('admin.offline.devices.showing_of', { shown: fmt(pagedDevices.length), total: fmt(totalDevices) }) : '');
   const countText = $derived(hasCurrentList ? t('admin.offline.devices.count', { n: String(totalDevices) }) : '');
 
@@ -163,15 +161,24 @@
   function canApprove(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'pending'; }
   function canDeny(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'pending'; }
   function canRevoke(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'approved'; }
-  function canWipe(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'approved'; }
+  function canWipe(device: OfflinePendingDevice): boolean { return canAct(device) && device.offline_approval === 'approved' && !device.wipe_requested && !device.wipe_acked_at; }
   function actionAllowed(kind: ActionKind, device: OfflinePendingDevice): boolean {
     const current = writableCurrent(device);
     if (!current) return false;
     if (kind === 'approve' || kind === 'deny') return current.offline_approval === 'pending';
+    if (kind === 'wipe') return current.offline_approval === 'approved' && !current.wipe_requested && !current.wipe_acked_at;
     return current.offline_approval === 'approved';
   }
 
   function platformLabel(p: OfflinePendingDevice['platform']): string { return t(`admin.offline.devices.platform.${p}`); }
+  function wipeTime(value: string): string {
+    const instant = Date.parse(value);
+    if (!Number.isFinite(instant)) return t('admin.offline_review.action_time_unavailable');
+    return new Intl.DateTimeFormat(localeCode(), {
+      dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
+    }).format(instant);
+  }
+
   function relativeTime(iso: string): string {
     const unavailable = t('admin.offline_review.action_time_unavailable');
     if (typeof iso !== 'string' || iso.trim() === '') return unavailable;
@@ -179,7 +186,7 @@
     if (Number.isNaN(timestamp)) return unavailable;
     const diff = (Date.now() - timestamp) / 1000;
     try {
-      const rtf = new Intl.RelativeTimeFormat(get(locale), { numeric: 'always' });
+      const rtf = new Intl.RelativeTimeFormat($locale, { numeric: 'always' });
       if (Math.abs(diff) < 60) return rtf.format(-Math.round(diff), 'second');
       if (Math.abs(diff) < 3600) return rtf.format(-Math.round(diff / 60), 'minute');
       if (Math.abs(diff) < 86400) return rtf.format(-Math.round(diff / 3600), 'hour');
@@ -438,22 +445,29 @@
 										{#snippet icon()}<Trash2 size={14} aria-hidden="true" />{/snippet}
 										{t('admin.offline.devices.revoke')}
 									</Button>
-									<Button
-										variant="danger"
-										size="sm"
-										aria-label={t('admin.offline.wipe_aria', { user: userLabel(device), device: deviceLabel(device) })}
-										onclick={() => openWipe(device)}
-										disabled={busy}
-									>
-										{t('admin.offline.wipe_device')}
-									</Button>
+									{#if canWipe(device)}
+										<Button
+											variant="danger"
+											size="sm"
+											aria-label={t('admin.offline.wipe_aria', { user: userLabel(device), device: deviceLabel(device) })}
+											onclick={() => openWipe(device)}
+											disabled={busy}
+										>
+											{t('admin.offline.wipe_device')}
+										</Button>
+									{/if}
+									{#if device.wipe_acked_at}
+										<Badge variant="neutral" label={t('admin.offline.wiped', { date: wipeTime(device.wipe_acked_at) })} />
+									{:else if device.wipe_requested}
+										<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
+									{/if}
 								{:else}
 									<Badge
 										variant={statusBadgeVariant[device.offline_approval]}
 										label={t(`device.status.${device.offline_approval}`)}
 									/>
 									{#if device.wipe_acked_at}
-										<Badge variant="neutral" label={t('admin.offline.wiped', { date: device.wipe_acked_at })} />
+										<Badge variant="neutral" label={t('admin.offline.wiped', { date: wipeTime(device.wipe_acked_at) })} />
 									{:else if device.wipe_requested}
 										<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
 									{/if}
@@ -464,7 +478,7 @@
 									label={t(`device.status.${device.offline_approval}`)}
 								/>
 								{#if device.wipe_acked_at}
-									<Badge variant="neutral" label={t('admin.offline.wiped', { date: device.wipe_acked_at })} />
+									<Badge variant="neutral" label={t('admin.offline.wiped', { date: wipeTime(device.wipe_acked_at) })} />
 								{:else if device.wipe_requested}
 									<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
 								{/if}
@@ -550,22 +564,29 @@
 												{#snippet icon()}<Trash2 size={14} aria-hidden="true" />{/snippet}
 												{t('admin.offline.devices.revoke')}
 											</Button>
-											<Button
-												variant="danger"
-												size="sm"
-												aria-label={t('admin.offline.wipe_aria', { user: userLabel(device), device: deviceLabel(device) })}
-												onclick={() => openWipe(device)}
-												disabled={busy}
-											>
-												{t('admin.offline.wipe_device')}
-											</Button>
+											{#if canWipe(device)}
+												<Button
+													variant="danger"
+													size="sm"
+													aria-label={t('admin.offline.wipe_aria', { user: userLabel(device), device: deviceLabel(device) })}
+													onclick={() => openWipe(device)}
+													disabled={busy}
+												>
+													{t('admin.offline.wipe_device')}
+												</Button>
+											{/if}
+											{#if device.wipe_acked_at}
+												<Badge variant="neutral" label={t('admin.offline.wiped', { date: wipeTime(device.wipe_acked_at) })} />
+											{:else if device.wipe_requested}
+												<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
+											{/if}
 										{:else}
 											<Badge
 												variant={statusBadgeVariant[device.offline_approval]}
 												label={t(`device.status.${device.offline_approval}`)}
 											/>
 											{#if device.wipe_acked_at}
-												<Badge variant="neutral" label={t('admin.offline.wiped', { date: device.wipe_acked_at })} />
+												<Badge variant="neutral" label={t('admin.offline.wiped', { date: wipeTime(device.wipe_acked_at) })} />
 											{:else if device.wipe_requested}
 												<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
 											{/if}
@@ -576,7 +597,7 @@
 											label={t(`device.status.${device.offline_approval}`)}
 										/>
 										{#if device.wipe_acked_at}
-											<Badge variant="neutral" label={t('admin.offline.wiped', { date: device.wipe_acked_at })} />
+											<Badge variant="neutral" label={t('admin.offline.wiped', { date: wipeTime(device.wipe_acked_at) })} />
 										{:else if device.wipe_requested}
 											<Badge variant="warning" label={t('admin.offline.wipe_pending')} />
 										{/if}
