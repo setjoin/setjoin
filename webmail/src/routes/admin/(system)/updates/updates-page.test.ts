@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen } from '@testing-library/svelte/svelte5';
+import { screen, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 
 const api = vi.hoisted(() => ({ fetch: vi.fn() }));
@@ -88,8 +88,8 @@ describe('client updates page', () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
 		expect(await screen.findByText('Platform Distribution')).toBeInTheDocument();
 		for (const [name, count] of [['iOS', 6], ['Android', 1], ['Windows', 0]] as const) {
-			const list = screen.getByRole('row', { name: new RegExp(name) });
-			expect(list).toHaveTextContent(new RegExp(name + '\\s*' + count));
+			const row = screen.getByRole('row', { name: new RegExp('^' + name + '(?: |$)') });
+			expect(within(row).getByRole('cell', { name: String(count) })).toBeInTheDocument();
 		}
 	});
 });
