@@ -1,6 +1,6 @@
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
-import { fireEvent } from '@testing-library/svelte';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { formatDate, setLocale } from '$lib/i18n';
 import type { MyRole } from '$lib/admin/client';
 
 function role(policy: Partial<MyRole['policy']> = {}, over: Partial<MyRole> = {}): MyRole {
@@ -36,25 +36,25 @@ describe('ActivateRoleDialog', () => {
 		Dlg = (await import('./ActivateRoleDialog.svelte')).default;
 	}, 30_000);
 	beforeEach(() => vi.restoreAllMocks());
+	afterEach(() => {
+		cleanup();
+		setLocale('en');
+		vi.unstubAllGlobals();
+	});
 
 	it('disables over-max durations with a reason tooltip', async () => {
 		vi.stubGlobal('fetch', vi.fn(() => okJson({})));
 		const { container } = render(Dlg, {
 			props: { role: role({ maxDurationMinutes: 60 }), onClose: () => {}, onActivated: () => {} },
 		});
-		await new Promise((r) => setTimeout(r, 20));
-
 		// Presets 120 / 240 / 480 exceed the 60-min cap → structurally non-selectable.
 		const disabled = [...container.querySelectorAll('button[aria-disabled="true"]')];
 		expect(disabled.length).toBe(3);
 
 		// Focusing an over-max button reveals the keyboard-reachable reason tooltip.
 		await fireEvent.focusIn(disabled[0]);
-		await new Promise((r) => setTimeout(r, 10));
-		const tip = container.querySelector('[role="tooltip"]');
+		const tip = await screen.findByRole('tooltip');
 		expect(tip?.textContent ?? '').toMatch(/exceeds/i);
-
-		vi.unstubAllGlobals();
 	});
 
 	it('submitting without a required justification shows the inline error and does NOT call activate', async () => {
@@ -68,23 +68,17 @@ describe('ActivateRoleDialog', () => {
 				onActivated,
 			},
 		});
-		await new Promise((r) => setTimeout(r, 20));
-
 		await fireEvent.click(activateButton(container));
-		await new Promise((r) => setTimeout(r, 20));
-
 		expect(container.textContent ?? '').toMatch(/reason is required/i);
 		const hitActivate = fetchMock.mock.calls.some((c) => String(c[0]).includes('/activate'));
 		expect(hitActivate).toBe(false);
 		expect(onActivated).not.toHaveBeenCalled();
-
-		vi.unstubAllGlobals();
 	});
 
 	it('a tokenRefreshRequired response triggers the refresh path', async () => {
 		const fetchMock = vi.fn((url: string) =>
 			String(url).includes('/activate')
-				? okJson({ activatedUntil: '2026-06-27T15:00:00Z', tokenRefreshRequired: true })
+				? okJson({ activatedUntil: new Date(Date.now() + 3_600_000).toISOString(), tokenRefreshRequired: true })
 				: okJson({})
 		);
 		vi.stubGlobal('fetch', fetchMock);
@@ -98,14 +92,65 @@ describe('ActivateRoleDialog', () => {
 				refreshSession,
 			},
 		});
-		await new Promise((r) => setTimeout(r, 20));
-
 		await fireEvent.click(activateButton(container));
-		await new Promise((r) => setTimeout(r, 40));
-
+		await waitFor(() => expect(onActivated).toHaveBeenCalledOnce());
 		expect(refreshSession).toHaveBeenCalledOnce();
-		expect(onActivated).toHaveBeenCalledOnce();
+	});
 
-		vi.unstubAllGlobals();
+	it('passes a pending decision to its consumer without refreshing capabilities', async () => {
+		const result = { status: 'pending_approval', pendingApproval: true };
+		const request = vi.fn().mockResolvedValue(new Response(JSON.stringify(result), { status: 202 }));
+		vi.stubGlobal('fetch', request);
+		const refreshSession = vi.fn(async () => {});
+		const onActivated = vi.fn();
+		render(Dlg, { props: { role: role(), onClose: vi.fn(), onActivated, refreshSession } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+		await waitFor(() => expect(onActivated).toHaveBeenCalledWith(result));
+		expect(refreshSession).not.toHaveBeenCalled();
+		expect(request).toHaveBeenCalledOnce();
+	});
+
+	it.each(['invalid receipt', 'refresh failed'] as const)(
+		'keeps an unresolved activation out of the success path when %s', async (mode) => {
+			const body = mode === 'refresh failed'
+				? { activatedUntil: new Date(Date.now() + 3_600_000).toISOString(), tokenRefreshRequired: true }
+				: { pendingApproval: true, tokenRefreshRequired: true };
+			const request = vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 200 }));
+			vi.stubGlobal('fetch', request);
+			const refreshSession = vi.fn().mockRejectedValue(new Error('Session unavailable'));
+			const onActivated = vi.fn();
+			render(Dlg, { props: { role: role(), onClose: vi.fn(), onActivated, refreshSession } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+			await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/\S/));
+			expect(onActivated).not.toHaveBeenCalled();
+			expect(refreshSession).toHaveBeenCalledTimes(mode === 'refresh failed' ? 1 : 0);
+			expect(request).toHaveBeenCalledOnce();
+			expect(screen.queryByRole('button', { name: 'Activate' })).not.toBeInTheDocument();
+		}
+	);
+
+	it('only sends one request when activation is pressed twice before a response', async () => {
+		let finish!: (response: Response) => void;
+		const inFlight = new Promise<Response>((resolve) => { finish = resolve; });
+		const request = vi.fn().mockReturnValue(inFlight);
+		vi.stubGlobal('fetch', request);
+		const onActivated = vi.fn();
+		render(Dlg, { props: { role: role(), onClose: vi.fn(), onActivated } });
+		const activate = screen.getByRole('button', { name: 'Activate' });
+		activate.click();
+		activate.click();
+		await waitFor(() => expect(activate).toBeDisabled());
+		finish(new Response(JSON.stringify({ activatedUntil: new Date(Date.now() + 3_600_000).toISOString() })));
+		await waitFor(() => expect(onActivated).toHaveBeenCalledOnce());
+		expect(request).toHaveBeenCalledOnce();
+	});
+
+	it('formats the grant expiry in the active language', () => {
+		setLocale('de');
+		const expiresAt = '2035-05-25T11:00:00Z';
+		const { container } = render(Dlg, {
+			props: { role: role({}, { expiresAt }), onClose: vi.fn(), onActivated: vi.fn() },
+		});
+		expect(container.textContent).toContain(formatDate(expiresAt));
 	});
 });
