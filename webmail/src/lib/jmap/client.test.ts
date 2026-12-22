@@ -1378,6 +1378,17 @@ describe('jmap client', () => {
 			await expect(taskListTasks('active-list')).rejects.toThrow();
 		});
 
+		it.each([
+			[['TaskList/get', { list: [] }, '0']],
+			[['TaskList/tasks', { list: [] }, 'other']],
+			[['TaskList/tasks', { list: [] }, '0'], ['TaskList/tasks', { list: [] }, '0']],
+			[['TaskList/tasks', null, '0']],
+			[]
+		].map((responses) => ({ responses })))('does not publish a mismatched task reply $responses', async ({ responses }) => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ methodResponses: responses })));
+			await expect(taskListTasks('active-list')).rejects.toThrow();
+		});
+
 		it('taskListTasks rejects an unsupported method response', async () => {
 			stubReply('error', { type: 'unknownMethod', description: 'TaskList/tasks is not supported' });
 			await expect(taskListTasks('active-list')).rejects.toThrow();

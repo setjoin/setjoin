@@ -1275,10 +1275,35 @@ export async function taskCommentCreate(
 
 // ── Shared / team task lists (Phase 1) ── all USER-scoped: no accountId.
 
+function taskListResponse(
+  data: JmapResponse,
+  method: "TaskList/get" | "TaskList/tasks",
+): JmapMethodResponse {
+  const replies = data.methodResponses;
+  const entry = replies?.[0];
+  if (!Array.isArray(replies) || replies.length !== 1 ||
+      !Array.isArray(entry) || entry.length !== 3 || entry[2] !== "0") {
+    throw new Error("Unexpected task list reply");
+  }
+  const [name, args] = entry;
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("Malformed task list reply");
+  }
+  if (String(name) === "error") {
+    assertOk(args);
+    throw new Error("Malformed task list error");
+  }
+  if (name !== method) throw new Error("Mismatched task list reply");
+  return assertOk(args);
+}
+
 export async function taskListGet(): Promise<TaskList[]> {
   const data = await jmapCall([["TaskList/get", {}, "0"]]);
-  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
-  return (resp.lists as TaskList[]) ?? [];
+  const resp = taskListResponse(data, "TaskList/get");
+  if (!Array.isArray(resp.lists)) {
+    throw new Error("Malformed TaskList/get response: lists must be an array");
+  }
+  return resp.lists as TaskList[];
 }
 
 export async function taskListSet(
@@ -1309,10 +1334,13 @@ export async function taskListTasks(
   listId: string,
 ): Promise<{ state: string; list: Task[] }> {
   const data = await jmapCall([["TaskList/tasks", { listId }, "0"]]);
-  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  const resp = taskListResponse(data, "TaskList/tasks");
+  if (!Array.isArray(resp.list)) {
+    throw new Error("Malformed TaskList/tasks response: list must be an array");
+  }
   return {
     state: (resp.state as string) ?? "0",
-    list: (resp.list as Task[]) ?? [],
+    list: resp.list as Task[],
   };
 }
 
