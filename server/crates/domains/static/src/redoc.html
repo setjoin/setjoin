@@ -47,22 +47,28 @@
       }
       #docs-navigation { display: none; }
       @media screen and (max-width: 50rem) {
+        html { --navigation-height: 3rem; scroll-padding-top: var(--navigation-height); }
         #docs-navigation:not([hidden]) {
-          display: block;
-          position: fixed;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          position: sticky;
           z-index: 100;
-          right: 1rem;
-          bottom: 1rem;
-          border: 1px solid #4a50d0;
-          border-radius: 6px;
-          background: #4a50d0;
-          color: white;
+          top: 0;
+          width: 100%;
+          border: 0;
+          border-bottom: 1px solid #ccd3dd;
+          background: white;
+          color: #393ead;
           font: 500 1rem 'IBM Plex Sans', system-ui, sans-serif;
-          min-height: 44px;
+          min-height: var(--navigation-height);
           padding: 0.5rem 1rem;
+          cursor: pointer;
         }
-        #docs-navigation:hover { background: #393ead; }
-        #docs-menu { display: none; padding-bottom: 5rem; }
+        #docs-navigation:focus-visible { outline-offset: -4px; }
+        #docs-navigation:not([hidden]):hover { background: #eef0fe; }
+        #docs-navigation[aria-expanded="true"] svg { transform: rotate(180deg); }
+        #docs-menu { display: none; padding-top: var(--navigation-height); }
         #docs-navigation[aria-expanded="true"] ~ redoc #docs-menu { display: flex; }
       }
       @media (forced-colors: active) {
@@ -75,7 +81,12 @@
   </head>
   <body>
     <main>
-      <button type="button" id="docs-navigation" aria-expanded="false" hidden>Navigation</button>
+      <button type="button" id="docs-navigation" aria-expanded="false" hidden>
+        Navigation
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
+          <path d="m6 9 6 6 6-6"/>
+        </svg>
+      </button>
       <redoc spec-url="/api/openapi.yaml" hide-fab="true"
              theme='{
                "colors": {
@@ -136,6 +147,29 @@
         reader.addEventListener('click', followSelection, true);
         reader.addEventListener('keydown', event => {
           if (event.key === 'Enter' || event.key === ' ') followSelection(event);
+        }, true);
+
+        // Redoc remounts the sample selector when the content type changes.
+        // Restore only the same field in this operation, never a later focus choice.
+        reader.addEventListener('change', event => {
+          const field = event.target;
+          if (!(field instanceof HTMLSelectElement) || document.activeElement !== field) return;
+          const section = field.closest('[data-section-id]');
+          if (!section) return;
+          const index = Array.from(section.querySelectorAll('select')).indexOf(field);
+          const name = field.getAttribute('aria-label');
+          const value = field.value;
+          let moved = false;
+          const onFocus = () => { moved = true; };
+          document.addEventListener('focusin', onFocus, true);
+          requestAnimationFrame(() => {
+            document.removeEventListener('focusin', onFocus, true);
+            if (moved || !document.hasFocus() || document.activeElement !== document.body) return;
+            const next = section.querySelectorAll('select')[index];
+            if (next?.isConnected && next.value === value && next.getAttribute('aria-label') === name) {
+              next.focus({ preventScroll: true });
+            }
+          });
         }, true);
 
         function enhance(element) {

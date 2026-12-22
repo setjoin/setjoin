@@ -73,7 +73,7 @@ export function printAgenda(events: CalendarEvent[], title: string): void {
   .sj-agenda-loc, .sj-agenda-att { font-size: 12px; color: #555; }
   .sj-agenda-desc { font-size: 12px; color: #333; white-space: pre-wrap; margin-top: 2px; }
   .sj-agenda-empty { color: #555; }
-  @media screen and (max-width: 767px) {
+  @media screen and (max-width: 767px), print and (max-width: 30rem) {
     body { margin: 16px; overflow-wrap: anywhere; }
     table.sj-agenda { table-layout: fixed; }
     .sj-agenda-when { white-space: normal; width: 42%; }
