@@ -30,6 +30,10 @@
 	}
 
 	type QueueId = 'journal' | 'outbound' | 'scheduled';
+	type StatusFilter = 'attention' | 'all';
+
+	const PAGE_SIZE = 100;
+	const MAX_OFFSET = 1_000_000;
 
 	// Per-section reactive state — never a single global `loading` (D2).
 	interface QueueState {
@@ -44,12 +48,29 @@
 		loadedAt: number | null;
 		/** false = attention-only (default), true = show all (D1). */
 		showAll: boolean;
+		/** Offset of the currently loaded page. */
+		offset: number;
+		/** Applied status that produced the current summary + rows snapshot. */
+		appliedStatus: StatusFilter;
+		/** Per-queue request receipt so stale responses cannot overwrite newer state. */
+		loadSeq: number;
 	}
 
 	const QUEUE_IDS: QueueId[] = ['journal', 'outbound', 'scheduled'];
 
 	function freshState(): QueueState {
-		return { summary: null, rows: [], loading: false, error: '', stale: false, loadedAt: null, showAll: false };
+		return {
+			summary: null,
+			rows: [],
+			loading: false,
+			error: '',
+			stale: false,
+			loadedAt: null,
+			showAll: false,
+			offset: 0,
+			appliedStatus: 'attention',
+			loadSeq: 0
+		};
 	}
 
 	let q = $state<Record<QueueId, QueueState>>({
@@ -87,6 +108,7 @@
 	let now = $state(Date.now());
 
 	const canWrite = $derived(hasPermission($adminPermissions, 'queue.write'));
+	const canRead = $derived(hasPermission($adminPermissions, 'queue.read'));
 
 	// Columns are locale-reactive via the {#key $locale} layout wrap; reference
 	// $locale so the labels recompute on a language switch.
@@ -116,27 +138,59 @@
 		return () => clearInterval(id);
 	});
 
-	function statusParam(state: QueueState): string {
+	function statusParam(state: QueueState): StatusFilter {
 		return state.showAll ? 'all' : 'attention';
 	}
 
-	/** Load one queue's summary + rows. Keeps stale rows on a refresh failure. */
+	function matchingCount(state: QueueState): number | null {
+		const status = statusParam(state);
+		if (!state.summary || state.appliedStatus !== status) return null;
+		return status === 'all' ? state.summary.total : state.summary.dead + state.summary.failed;
+	}
+
+	function pageRange(state: QueueState): { from: number; to: number } {
+		return { from: state.offset + 1, to: state.offset + state.rows.length };
+	}
+
+	function hasPreviousPage(state: QueueState): boolean {
+		return state.offset > 0;
+	}
+
+	function hasNextPage(state: QueueState): boolean {
+		if (state.rows.length === 0) return false;
+		const nextOffset = state.offset + PAGE_SIZE;
+		if (nextOffset > MAX_OFFSET) return false;
+		const count = matchingCount(state);
+		if (count === null) return state.rows.length >= PAGE_SIZE;
+		return state.rows.length >= PAGE_SIZE || state.offset + state.rows.length < count;
+	}
+
+	/** Load one queue's summary + current page. Keeps the last good snapshot on a refresh failure. */
 	async function loadQueue(id: QueueId): Promise<boolean> {
 		const state = q[id];
+		const seq = ++state.loadSeq;
+		const status = statusParam(state);
+		const offset = state.offset;
 		state.loading = true;
 		state.error = '';
 		const hadRows = state.rows.length > 0 || state.summary !== null;
 		try {
 			const [sRes, lRes] = await Promise.all([
 				adminFetch(`/admin/jobs/summary/${id}`),
-				adminFetch(`/admin/jobs/${id}?status=${statusParam(state)}&limit=100`)
+				adminFetch(`/admin/jobs/${id}?status=${status}&limit=${PAGE_SIZE}&offset=${offset}`)
 			]);
-			state.summary = (await sRes.json()) as Summary;
-			state.rows = ((await lRes.json()) ?? []) as JobRow[];
+			const summary = (await sRes.json()) as Summary;
+			const rows = ((await lRes.json()) ?? []) as JobRow[];
+			// Ignore a receipt that is no longer current or arrived after access changed.
+			if (seq !== state.loadSeq || !canRead) return false;
+			state.summary = summary;
+			state.rows = rows;
+			state.appliedStatus = status;
 			state.stale = false;
 			state.loadedAt = Date.now();
 			return true;
 		} catch (e) {
+			if (seq !== state.loadSeq || !canRead) return false;
 			const msg = parseError(e).message;
 			if (hadRows) {
 				// PARTIAL (D6): keep the visible data, show a non-blocking stale strip.
@@ -146,7 +200,7 @@
 			}
 			return false;
 		} finally {
-			state.loading = false;
+			if (seq === state.loadSeq) state.loading = false;
 		}
 	}
 
@@ -224,9 +278,39 @@
 		}
 	}
 
+	function clearQueueDetails(id: QueueId) {
+		for (const key of [...expandedDetails]) {
+			if (key.startsWith(`${id}-`)) expandedDetails.delete(key);
+		}
+	}
+
 	async function toggleShowAll(id: QueueId) {
-		q[id].showAll = !q[id].showAll;
-		await loadQueue(id);
+		const state = q[id];
+		if (state.loading) return;
+		const previousShowAll = state.showAll;
+		const previousOffset = state.offset;
+		state.showAll = !state.showAll;
+		state.offset = 0;
+		clearQueueDetails(id);
+		const ok = await loadQueue(id);
+		if (!ok) {
+			// Preserve the last good snapshot and its filter/page when the new view fails.
+			state.showAll = previousShowAll;
+			state.offset = previousOffset;
+		}
+	}
+
+	async function goToPage(id: QueueId, direction: -1 | 1) {
+		const state = q[id];
+		if (state.loading) return;
+		if (direction > 0 && !hasNextPage(state)) return;
+		const previousOffset = state.offset;
+		const nextOffset = direction < 0 ? Math.max(0, previousOffset - PAGE_SIZE) : previousOffset + PAGE_SIZE;
+		if (nextOffset === previousOffset || nextOffset > MAX_OFFSET) return;
+		state.offset = nextOffset;
+		clearQueueDetails(id);
+		const ok = await loadQueue(id);
+		if (!ok) state.offset = previousOffset;
 	}
 
 	// Jump-to-queue: scroll AND move focus to the section heading (D1/D6).
@@ -241,6 +325,7 @@
 
 	// ── Retry flow with inline confirm (D3) ─────────────────────────────────────
 	function startConfirm(rowId: string) {
+		if (!canRead || !canWrite || retrying.has(rowId)) return;
 		confirming.add(rowId);
 		confirming = new Set(confirming);
 	}
@@ -252,18 +337,23 @@
 	}
 
 	async function confirmRetry(rowId: string) {
+		if (!canRead || !canWrite || !confirming.has(rowId) || retrying.has(rowId)) return;
 		confirming.delete(rowId);
 		confirming = new Set(confirming);
 		retrying.add(rowId);
 		retrying = new Set(retrying);
 		try {
 			await adminFetch(`/admin/jobs/journal/${rowId}/retry`, { method: 'POST' });
+			if (!canWrite || !canRead) return;
 			// Drop the row from the journal section, then move focus sensibly (D6).
 			const j = q.journal;
 			const idx = j.rows.findIndex((r) => r.id === rowId);
 			j.rows = j.rows.filter((r) => r.id !== rowId);
+			expandedDetails.delete(detailKey('journal', rowId, 'item'));
+			expandedDetails.delete(detailKey('journal', rowId, 'error'));
 			// Recompute the verdict from refreshed summaries (it may flip to green).
 			await loadQueue('journal');
+			if (!canWrite || !canRead) return;
 			const stillTrouble = QUEUE_IDS.some((id) => {
 				const s = q[id].summary;
 				return s ? s.dead > 0 || s.failed > 0 : false;
@@ -272,6 +362,7 @@
 			showToast(t('admin.jobs.retry.success'));
 			await moveFocusAfterDrop('journal', idx);
 		} catch (e) {
+			if (!canWrite || !canRead) return;
 			// Inline row error + toast (D2) — not the page-top banner.
 			q.journal.error = parseError(e).message || t('admin.jobs.retry.error');
 			showToast(t('admin.jobs.retry.error'));
@@ -362,7 +453,7 @@
 				<p>{meta.desc}</p>
 			</div>
 
-			{#if s}
+			{#if s && (s.total > 0 || s.dead > 0 || s.failed > 0 || s.active > 0 || s.done > 0)}
 				<div class="sj-stat-grid">
 					<Card>
 						{#snippet children()}
@@ -420,10 +511,39 @@
 					<Button variant="secondary" size="sm" onclick={() => loadQueue(id)}>{t('admin.jobs.refresh')}</Button>
 				</div>
 			{/if}
+			{#if state.rows.length > 0 || state.offset > 0}
+				{@const range = pageRange(state)}
+				<nav class="sj-section-toolbar" aria-label={t('admin.jobs_view.pagination')}>
+					<span class="sj-empty-sub">
+						{#if state.rows.length > 0}
+							{t('admin.jobs_view.range', { from: String(range.from), to: String(range.to) })}
+						{/if}
+					</span>
+					<span class="sj-empty-sub">{t('admin.jobs_view.pageSize', { size: String(PAGE_SIZE) })}</span>
+					<Button
+						variant="secondary"
+						size="sm"
+						disabled={state.loading || !hasPreviousPage(state)}
+						onclick={() => goToPage(id, -1)}
+					>
+						{t('admin.jobs_view.prev')}
+					</Button>
+					<Button
+						variant="secondary"
+						size="sm"
+						disabled={state.loading || !hasNextPage(state)}
+						onclick={() => goToPage(id, 1)}
+					>
+						{t('admin.jobs_view.next')}
+					</Button>
+				</nav>
+			{/if}
 
 			<Card flush={true}>
 				{#if state.loading && state.rows.length === 0 && !state.error}
 					<EmptyState title={t('admin.jobs.loading')} />
+				{:else if state.rows.length === 0 && state.offset > 0 && !state.error}
+					<EmptyState title={t('admin.jobs_view.page_empty')} />
 				{:else if state.rows.length === 0 && !state.error}
 					{#if s && s.total > 0}
 						<!-- Healthy empty: failures cleared, done count as subtext (D2). -->
@@ -448,6 +568,7 @@
 								{@const itemKey = detailKey(id, item.id, 'item')}
 								<div class="sj-cell">
 									<span class="sj-item-cell">{truncate(itemLabel, 40)}</span>
+									<span class="sj-item-cell sj-empty-sub">{item.id}</span>
 									{#if itemLabel.length > 40}
 										<button
 											type="button"
@@ -506,7 +627,7 @@
 													variant="primary"
 													size="sm"
 													onclick={() => confirmRetry(item.id)}
-													disabled={retrying.has(item.id)}
+													disabled={retrying.has(item.id) || !canRead || !canWrite}
 												>
 													{retrying.has(item.id) ? t('admin.jobs.retrying') : t('admin.jobs.retry.confirmAction')}
 												</Button>
@@ -523,7 +644,7 @@
 												variant="secondary"
 												size="sm"
 												onclick={() => startConfirm(item.id)}
-												disabled={retrying.has(item.id) || !canWrite}
+												disabled={retrying.has(item.id) || !canRead || !canWrite}
 												id={`sj-retry-${item.id}`}
 											>
 												{retrying.has(item.id) ? t('admin.jobs.retrying') : t('admin.jobs.retry')}

@@ -47,12 +47,14 @@ describe('admin dashboard', () => {
 		expect(clear).toHaveBeenCalledWith(17);
 	});
 
-	it('renders the no-check state and zero fallbacks for partial live data', async () => {
+	it('keeps true zero readings distinct from unknown metrics when live data is partial', async () => {
 		api.health.mockResolvedValue({ checks: [] });
 		vi.mocked(fetch).mockResolvedValue(res({ volume: { received24h: 0, sent24h: 0 } }));
 		render(Page);
 		expect(await screen.findByText('No health checks recorded yet')).toBeInTheDocument();
-		expect(screen.getAllByText('0').length).toBeGreaterThanOrEqual(4);
+		await waitFor(() => {
+			expect(Array.from(document.querySelectorAll('.sj-live-count'), (node) => node.textContent)).toEqual(['0', '0', 'Unknown', 'Unknown', 'Unknown']);
+		});
 	});
 
 	it('surfaces health, non-ok live, and thrown live failures', async () => {
