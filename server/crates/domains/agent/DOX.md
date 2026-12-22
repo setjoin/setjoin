@@ -94,6 +94,9 @@ A missing scope-addition time, truncated history, conflicting event IDs,
 unknown scope, foreign row, newer scope addition or inactive grant suppresses
 the whole result. Absolute and idle expiry follow the
 [approval reducer](../../../../sql/reducers/agent_pending_action_claim_and_execute.sql).
+Reject snapshots whose lifetime from creation to expiry exceeds the
+[90-day ceiling](../../../../docs/adr/ARCH-039-agent-access-door.md), even by
+one microsecond. Recent use and scope additions never restart that lifetime.
 An identical repeated record counts once within its source.
 
 Successful calls and calls requiring confirmation show use. Flag no unused

@@ -1,6 +1,6 @@
--- pgTAP: spam_purge — purge_spam_messages() function
+-- Spam retention and litigation holds (docs/phases.md §§6.5, 8.13).
 BEGIN;
-SELECT plan(3);
+SELECT plan(7);
 
 -- Seed test data
 INSERT INTO domains (name, is_local) VALUES ('spampurge.test', TRUE);
@@ -10,6 +10,7 @@ INSERT INTO users (id, username, domain_id, email, display_name)
   VALUES (109001, 'spamuser', (SELECT id FROM domains WHERE name = 'spampurge.test'), 'spamuser@spampurge.test', 'Spam User');
 INSERT INTO mailboxes (id, user_id, domain_id, email, type, is_primary, display_name)
   VALUES (9001, 109001, (SELECT id FROM domains WHERE name = 'spampurge.test'), 'spamuser@spampurge.test', 'personal', TRUE, 'Spam User');
+UPDATE system_config SET value = '30'::jsonb WHERE key = 'spam_purge_days';
 
 -- Insert a spam-tagged message old enough to purge
 INSERT INTO messages (id, mailbox_id, folder_id, received_at, subject, from_addr, thread_id, raw_ref, message_id)
@@ -23,13 +24,7 @@ VALUES (
 INSERT INTO message_tags (message_id, received_at, tag_id, is_primary)
 VALUES (9001, NOW() - INTERVAL '60 days', (SELECT id FROM tags WHERE mailbox_id = 9001 AND name = 'Spam'), TRUE);
 
--- Test 1: purge_spam_messages purges old spam messages
-SELECT ok(
-    (SELECT purge_spam_messages() > 0),
-    'purge_spam_messages purges old spam messages'
-);
-
--- Test 2: held messages are NOT purged
+-- Equally old spam under litigation hold must survive the same sweep.
 INSERT INTO messages (id, mailbox_id, folder_id, received_at, subject, from_addr, thread_id, raw_ref, message_id, held)
 VALUES (
   9002, 9001,
@@ -41,12 +36,7 @@ VALUES (
 INSERT INTO message_tags (message_id, received_at, tag_id, is_primary)
 VALUES (9002, NOW() - INTERVAL '60 days', (SELECT id FROM tags WHERE mailbox_id = 9001 AND name = 'Spam'), TRUE);
 
-SELECT ok(
-    EXISTS(SELECT 1 FROM messages WHERE id = 9002 AND held),
-    'held spam message still exists after purge'
-);
-
--- Test 3: recent spam is NOT purged
+-- Recent spam has no hold and is still within the retention window.
 INSERT INTO messages (id, mailbox_id, folder_id, received_at, subject, from_addr, thread_id, raw_ref, message_id)
 VALUES (
   9003, 9001,
@@ -58,10 +48,26 @@ VALUES (
 INSERT INTO message_tags (message_id, received_at, tag_id, is_primary)
 VALUES (9003, NOW(), (SELECT id FROM tags WHERE mailbox_id = 9001 AND name = 'Spam'), TRUE);
 
-SELECT ok(
-    EXISTS(SELECT 1 FROM messages WHERE id = 9003),
-    'recent spam message not purged'
-);
+CREATE TEMP VIEW tagged_spam AS
+SELECT m.id, m.held, m.raw_ref
+FROM messages m
+JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at
+JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id
+WHERE m.mailbox_id = 9001 AND t.name = 'Spam' AND NOT m.is_deleted;
+
+SELECT is((SELECT array_agg(id ORDER BY id) FROM tagged_spam),
+          ARRAY[9001,9002,9003]::bigint[], 'all three spam messages exist before the sweep');
+SELECT is(purge_spam_messages(), 1, 'the sweep purges exactly one eligible message');
+SELECT ok(NOT EXISTS (SELECT FROM messages WHERE mailbox_id = 9001 AND id = 9001),
+          'expired spam is permanently removed');
+SELECT ok(EXISTS (SELECT FROM tagged_spam WHERE id = 9002 AND held AND raw_ref = 'ref-held-spam'),
+          'held spam retains its hold, tag and object reference');
+SELECT ok(EXISTS (SELECT FROM tagged_spam WHERE id = 9003 AND NOT held AND raw_ref = 'ref-recent-spam'),
+          'recent spam retains its tag and object reference');
+SELECT is((SELECT array_agg(raw_ref ORDER BY raw_ref) FROM orphaned_message_blobs
+           WHERE raw_ref IN ('ref-old-spam','ref-held-spam','ref-recent-spam')),
+          ARRAY['ref-old-spam']::text[], 'only the purged message leaves an orphaned object');
+SELECT is(purge_spam_messages(), 0, 'a repeated sweep has no further eligible spam');
 
 SELECT * FROM finish();
 ROLLBACK;
