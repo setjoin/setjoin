@@ -49,6 +49,23 @@ pub fn session(method: &str, cookie: Option<&str>) -> Expected {
     (302, headers, json!(text))
 }
 
+pub fn head(reply: Reply, started: i64, path: &str) -> Result<(), Err> {
+    Tracking {
+        started,
+        entity: flows::ENTITY,
+        path,
+        post: true,
+        legacy: false,
+        link: None,
+    }
+    .verify_response(reply, true)
+}
+
+fn continuation_headers(cookies: &[String]) -> Value {
+    let csp = "default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;";
+    json!({"content-type":"text/html","content-security-policy":csp,"set-cookie":cookies})
+}
+
 pub fn login(
     reply: Reply,
     started: i64,
@@ -68,12 +85,12 @@ pub fn login(
     spec.verify(reply)
 }
 
-pub fn link(reply: Reply, started: i64, id: &str, cookie: &str) -> Result<(), Err> {
+pub fn link(reply: Reply, started: i64, id: &str, cookie: &str, post: bool) -> Result<(), Err> {
     let spec = Tracking {
         started,
         entity: flows::ENTITY,
         path: "/auth/saml/idfed3/link",
-        post: false,
+        post,
         legacy: false,
         link: Some((id, cookie)),
     };
@@ -106,6 +123,10 @@ impl Tracking<'_> {
     }
 
     fn verify(&self, reply: Reply) -> Result<(), Err> {
+        self.verify_response(reply, false)
+    }
+
+    fn verify_response(&self, reply: Reply, head: bool) -> Result<(), Err> {
         let mut cookies = vec![];
         if let Some((_, cookie)) = self.link {
             cookies.push(cookie.to_owned());
@@ -168,6 +189,16 @@ impl Tracking<'_> {
         cookies.push(format!(
             "saml_{relay}={token}; Path={scope}; Max-Age=90; HttpOnly; SameSite=None; Secure"
         ));
+        if head {
+            // HEAD has the same tracked request but no XML or response entity.
+            let mut headers = continuation_headers(&cookies);
+            let length = reply.1.get("content-length");
+            println!("HEAD framing content-length present={}", length.is_some());
+            if length.is_some() {
+                headers["content-length"] = json!("0");
+            }
+            return verify(self.path, reply, (200, headers, json!("")));
+        }
         let (xml, expected) = if self.post {
             self.post_binding(&reply.2, id, relay, &cookies)?
         } else {
@@ -282,15 +313,7 @@ impl Tracking<'_> {
 </html>"#,
             DESTINATION, encoded, relay
         );
-        let csp="default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;";
-        Ok((
-            xml,
-            (
-                200,
-                json!({"content-type":"text/html","content-security-policy":csp,"set-cookie":cookies}),
-                json!(html),
-            ),
-        ))
+        Ok((xml, (200, continuation_headers(cookies), json!(html))))
     }
 }
 
