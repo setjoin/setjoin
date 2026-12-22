@@ -128,4 +128,65 @@ describe('admin MAM policy review states', () => {
 		expect(api.list).toHaveBeenCalledTimes(1);
 		expect(await screen.findByRole('row', { name: /require_pin/i })).toBeInTheDocument();
 	});
+
+	it.each(['0', '-1', ' 42', '1e2', '04', '1.5', '9007199254740992'])(
+		'keeps an invalid group ID %s editable and associated with its error',
+		async (badId) => {
+			api.list.mockResolvedValue({ global: [], groups: [] });
+			await mountPolicies();
+			const save = await screen.findByRole('button', { name: 'Save group policy' });
+			const form = save.closest('form');
+			if (!form) throw new Error('missing group form');
+			const id = within(form).getByRole('textbox', { name: 'Group ID' });
+			await fireEvent.input(id, { target: { value: badId } });
+			await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: 'require_pin' } });
+			await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value: 'true' } });
+			await fireEvent.click(save);
+			await waitFor(() => expect(id).toHaveFocus());
+			expect(id).toHaveValue(badId);
+			expect(id).toHaveAttribute('aria-invalid', 'true');
+			expect(id).toHaveAccessibleDescription(/positive|whole number/i);
+			expect(api.setGroup).not.toHaveBeenCalled();
+		}
+	);
+
+	it('verifies exact group and key removal and does not submit twice', async () => {
+		const other = { ...groupPolicy, id: 3, group_id: 43 };
+		api.list.mockResolvedValueOnce({ global: [], groups: [groupPolicy, other] })
+			.mockResolvedValueOnce({ global: [], groups: [other] });
+		let deliver: (value: { status: string }) => void = () => {};
+		api.unsetGroup.mockImplementationOnce(() => new Promise((resolve) => { deliver = resolve; }));
+		await mountPolicies();
+		const row = await screen.findByRole('row', { name: /42/ });
+		await fireEvent.click(within(row).getByRole('button', { name: /remove/i }));
+		const dialog = await screen.findByRole('dialog');
+		const remove = within(dialog).getByRole('button', { name: /remove/i });
+		await fireEvent.click(remove);
+		await fireEvent.click(remove);
+		expect(remove).toBeDisabled();
+		expect(api.unsetGroup).toHaveBeenCalledTimes(1);
+		expect(api.unsetGroup).toHaveBeenCalledWith('department', 42, 'require_pin');
+		deliver({ status: 'removed' });
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(await screen.findByRole('row', { name: /43/ })).toBeVisible();
+		expect(screen.queryByRole('row', { name: /42/ })).toBeNull();
+		expect(api.list).toHaveBeenCalledTimes(2);
+		expect(document.activeElement).not.toBe(document.body);
+	});
+
+	it('keeps a write locked when the acknowledged group value has not appeared yet', async () => {
+		api.list.mockResolvedValue({ global: [], groups: [groupPolicy] });
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save group policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing group form');
+		for (const [name, value] of [['Group ID', '42'], ['Policy key', 'require_pin'], ['Policy value', 'true']]) {
+			await fireEvent.input(within(form).getByRole('textbox', { name }), { target: { value } });
+		}
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' });
+		expect(await screen.findByRole('button', { name: /check status|verify|check again|recheck/i })).toBeEnabled();
+		expect(screen.queryByRole('button', { name: 'Save group policy' })?.matches(':enabled')).not.toBe(true);
+	});
 });

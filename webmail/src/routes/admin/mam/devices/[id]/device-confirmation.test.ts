@@ -137,6 +137,24 @@ describe('device confirmation', () => {
     expect(screen.getAllByText('Alder Consent Phone').length).toBeGreaterThan(0);
     expect(screen.queryByText('Device not found.')).toBeNull();
   });
+  it.each([
+    ['key', 'unsafe/key', 'true'],
+    ['key', 'k'.repeat(129), 'true'],
+    ['value', 'valid', '   '],
+    ['value', 'valid', 'a'.repeat(257)],
+  ] as const)('links invalid %s text to guidance without opening a write', async (field, key, value) => {
+    await renderReady();
+    await fillOverride(key, value);
+    await fireEvent.click(screen.getByRole('button', { name: /^add$/i }));
+    const input = overrideInputs()[field];
+    await waitFor(() => expect(input).toHaveFocus());
+    expect(input).toHaveValue(field === 'key' ? key : value);
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input).toHaveAccessibleDescription(/.+/);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(api.setPolicy).not.toHaveBeenCalled();
+  });
+
   it('retains override inputs when a confirmed policy submission fails', async () => {
     await renderReady();
     api.setPolicy.mockRejectedValueOnce(Object.assign(new Error('Request refused'), {status: 422}));
