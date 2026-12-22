@@ -88,4 +88,92 @@ describe('ComposeScreen — Insert Template (Quick Parts) sanitizes on insert', 
 		const subject = screen.getByLabelText('Subject') as HTMLInputElement;
 		await waitFor(() => expect(subject.value).toBe('Tpl subject'));
 	});
+
+	it('ignores a stale legacy flag on an explicit none signature when choosing the new-compose default', async () => {
+		let releaseSignatures: (() => void) | undefined;
+		const signaturesGate = new Promise<void>((resolve) => {
+			releaseSignatures = resolve;
+		});
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url.includes('/api/settings/signatures-list')) {
+				await signaturesGate;
+				return {
+					ok: true, status: 200, text: async () => '',
+					json: async () => [{
+						id: 9051,
+						alias_email: 'from-905@example.test',
+						signature_text: 'EXCLUDED_NONE_SIGNATURE_TEXT',
+						signature_html: '<p>EXCLUDED_NONE_SIGNATURE_HTML</p>',
+						default_for: 'none',
+						is_default: true,
+					}],
+				};
+			}
+			return {
+				ok: true, status: 200, text: async () => '',
+				json: async () => ({ delegates: [], email: 'from-905@example.test' }),
+			};
+		}));
+
+		composeStore.open();
+		render(ComposeScreen);
+		await waitFor(() => screen.getByTestId('compose-screen'));
+		await waitFor(() => {
+			expect(document.querySelector('.ProseMirror')).toBeTruthy();
+		});
+		releaseSignatures?.();
+		await fireEvent.click(screen.getByTestId('insert-signature-btn'));
+		await waitFor(() => screen.getByRole('menuitem', { name: 'from-905@example.test' }));
+
+		const item = screen.getByRole('menuitem', { name: 'from-905@example.test' });
+		expect(item.getAttribute('aria-current')).toBeNull();
+		await waitFor(() => {
+			const pm = document.querySelector('.ProseMirror');
+			expect(pm?.textContent ?? '').not.toContain('EXCLUDED_NONE_SIGNATURE_TEXT');
+		});
+	});
+
+	it('does not select a reply-only signature for a new compose when it matches From and carries a stale legacy flag', async () => {
+		let releaseSignatures: (() => void) | undefined;
+		const signaturesGate = new Promise<void>((resolve) => {
+			releaseSignatures = resolve;
+		});
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url.includes('/api/settings/signatures-list')) {
+				await signaturesGate;
+				return {
+					ok: true, status: 200, text: async () => '',
+					json: async () => [{
+						id: 9052,
+						alias_email: 'from-905@example.test',
+						signature_text: 'EXCLUDED_REPLY_ONLY_SIGNATURE_TEXT',
+						signature_html: '<p>EXCLUDED_REPLY_ONLY_SIGNATURE_HTML</p>',
+						default_for: 'reply',
+						is_default: 'true',
+					}],
+				};
+			}
+			return {
+				ok: true, status: 200, text: async () => '',
+				json: async () => ({ delegates: [], email: 'from-905@example.test' }),
+			};
+		}));
+
+		composeStore.open();
+		render(ComposeScreen);
+		await waitFor(() => screen.getByTestId('compose-screen'));
+		await waitFor(() => {
+			expect(document.querySelector('.ProseMirror')).toBeTruthy();
+		});
+		releaseSignatures?.();
+		await fireEvent.click(screen.getByTestId('insert-signature-btn'));
+		await waitFor(() => screen.getByRole('menuitem', { name: 'from-905@example.test' }));
+
+		const item = screen.getByRole('menuitem', { name: 'from-905@example.test' });
+		expect(item.getAttribute('aria-current')).toBeNull();
+		await waitFor(() => {
+			const pm = document.querySelector('.ProseMirror');
+			expect(pm?.textContent ?? '').not.toContain('EXCLUDED_REPLY_ONLY_SIGNATURE_TEXT');
+		});
+	});
 });
