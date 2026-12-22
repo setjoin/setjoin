@@ -102,7 +102,7 @@
 				<span class="brand-mark"><Icon name="LayoutGrid" size={18} /></span>
 			{/if}
 			<span class="brand-name">{brandName}</span>
-			<span class="brand-tagline">集合</span>
+			<span class="brand-tagline">{t('apps.tagline')}</span>
 		</div>
 		<div class="user-menu">
 			<span class="user-email">{$user?.email}</span>

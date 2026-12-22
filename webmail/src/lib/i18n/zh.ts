@@ -944,6 +944,7 @@ const zh: Record<string, string> = {
   "mfa.sign_in": "登录",
 
   // ── Apps ──
+  "apps.tagline": "工作台",
   "apps.title": "应用",
   "apps.mail.desc": "收件箱、撰写和管理邮件",
   "apps.calendar.desc": "事件、日程和忙闲查询",

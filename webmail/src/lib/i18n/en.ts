@@ -1029,6 +1029,7 @@ const en: Record<string, string> = {
   "mfa.sign_in": "Sign in",
 
   // ── Apps ──
+  "apps.tagline": "Workspace",
   "apps.title": "Apps",
   "apps.mail.desc": "Inbox, compose, and manage email",
   "apps.calendar.desc": "Events, scheduling, and free/busy",

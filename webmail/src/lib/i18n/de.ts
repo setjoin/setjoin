@@ -1024,6 +1024,7 @@ const de: Record<string, string> = {
   "mfa.sign_in": "Anmelden",
 
   // ── Apps ──
+  "apps.tagline": "Arbeitsbereich",
   "apps.title": "Apps",
   "apps.mail.desc": "Posteingang, Verfassen und E-Mail-Verwaltung",
   "apps.calendar.desc": "Ereignisse, Terminplanung und Frei/Gebucht",
