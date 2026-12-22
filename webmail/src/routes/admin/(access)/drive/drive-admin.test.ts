@@ -161,4 +161,22 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
 		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
 	});
+
+	it('does not show the previous space locks when the new space lock read fails', async () => {
+		listSpacesAdmin.mockResolvedValue([
+			SPACES[0],
+			{ id: 2, name: 'Quality Records', isPersonal: false, classification: 'gxp', role: 'admin', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
+		]);
+		listLocks.mockResolvedValueOnce({ locks: [lockRow()] });
+		listLocks.mockRejectedValueOnce(new Error('Lock list temporarily unavailable'));
+		await renderWithPerms(['drive.view', 'drive.manage']);
+		await waitFor(() => expect(screen.getByText('report.docx')).toBeInTheDocument());
+
+		const manageButtons = screen.getAllByRole('button', { name: t('drive.compliance.spacesTable.manage') });
+		await fireEvent.click(manageButtons[1]);
+		await waitFor(() => expect(listLocks).toHaveBeenLastCalledWith(2));
+		await waitFor(() => expect(screen.queryAllByRole('alert').length).toBeGreaterThan(0));
+
+		expect(screen.queryByText('report.docx')).not.toBeInTheDocument();
+	});
 });
