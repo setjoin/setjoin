@@ -204,4 +204,22 @@ describe("Office provider qualification UI", () => {
     expect(screen.getByText("Web editing")).toBeInTheDocument();
     expect(screen.getByText("App local open")).toBeInTheDocument();
   });
+  it("shows the activation target and available build before enabling routing", async () => {
+    const qualificationId = "11111111-1111-4111-8111-111111111111";
+    api.get.mockResolvedValue({
+      ...structuredClone(state),
+      qualifications: [{
+        qualificationId, providerId: "collabora", providerGeneration: 3,
+        configSha256: "a".repeat(64), status: "passed", profile: "existing-provider",
+        checks: { discovery: "pass" }, buildDigest: null, routeRevision: 1,
+        createdAt: "2026-08-24T00:00:00Z", expiresAt: "2099-08-25T00:00:00Z",
+      }],
+    });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Activate routing" }));
+    const dialog = screen.getByRole("dialog", { name: "Activate Office routing" });
+    expect(within(dialog).getByText("collabora")).toBeInTheDocument();
+    expect(within(dialog).getByText("25.04")).toBeInTheDocument();
+  });
 });
