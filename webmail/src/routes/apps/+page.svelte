@@ -195,7 +195,7 @@
 		font-family: "Noto Sans SC", var(--font-sans);
 		font-size: var(--text-xs);
 		font-weight: var(--weight-regular);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		letter-spacing: 0.08em;
 		padding-left: var(--space-1);
 		border-left: 1px solid var(--border-default);
@@ -209,7 +209,7 @@
 
 	.user-email {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	.logout-error {
@@ -307,7 +307,7 @@
 	.app-desc {
 		font-size: var(--text-xs);
 		line-height: var(--leading-normal);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	/* ---- empty state ---- */
@@ -331,7 +331,7 @@
 		height: 56px;
 		border-radius: var(--radius-full);
 		background: var(--surface-sunken);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		margin-bottom: var(--space-1);
 	}
 
@@ -343,7 +343,7 @@
 
 	.empty-state-desc {
 		font-size: var(--text-md);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		max-width: 36ch;
 	}
 
