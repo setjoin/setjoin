@@ -1853,10 +1853,14 @@ mod tests {
             assert!(present.bcc.contains("three@test.invalid"));
         }
 
-        let absent = source.mail_payload(None);
+        source.change = Change::Upsert;
+        let upsert_without_fields = source.mail_payload(None);
+        source.change = Change::Move;
+        let move_without_fields = source.mail_payload(None);
         source.change = Change::Delete;
         for removed in [
-            absent,
+            upsert_without_fields,
+            move_without_fields,
             source.mail_payload(None),
             source.mail_payload(Some(&fields)),
         ] {
