@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
+import { contacts, deleteContact, reset } from '$lib/stores/contacts';
 import * as jmap from './client';
 
 type Contract = [name: keyof typeof jmap, args: unknown[], method: string];
@@ -37,7 +39,7 @@ const contracts: Contract[] = [
 	['contactSet', [{ c1: { name: 'Ada' } }, { ct1: { name: 'Ada L.' } }, ['ct2']], 'ContactCard/set'],
 	['galSearch', ['Ada', 10], 'ContactCard/galSearch'],
 	['contactFindDuplicates', [], 'ContactCard/findDuplicates'],
-	['contactMerge', ['ct1', 'ct2'], 'ContactCard/merge'],
+	['contactMerge', ['41', '42'], 'ContactCard/merge'],
 	['contactGroupGet', [['g1']], 'ContactGroup/get'],
 	['contactGroupQuery', [{ name: 'Team' }], 'ContactGroup/query'],
 	['contactGroupSet', [{ c1: { name: 'Team' } }, { g1: { name: 'Core' } }, ['g2'], { groupId: 'g1', add: [] }], 'ContactGroup/set'],
@@ -85,10 +87,13 @@ describe('JMAP helper method contracts', () => {
 			}
 			const body = JSON.parse(String(init?.body ?? '{}'));
 			const method = body.methodCalls?.[0]?.[0] ?? 'Unknown/method';
+			const payload = method === 'ContactCard/findDuplicates' ? []
+				: method === 'ContactCard/merge' ? { merged: 41 }
+				: { list: [], ids: [], created: {}, updated: {}, imported: 0, skipped: 0 };
 			return {
 				ok: true,
 				status: 200,
-				json: async () => ({ methodResponses: [[method, { list: [], ids: [], created: {}, updated: {}, imported: 0, skipped: 0 }, '0']] }),
+				json: async () => ({ methodResponses: [[method, payload, '0']] }),
 			};
 		});
 		vi.stubGlobal('fetch', fetchMock);
@@ -107,6 +112,99 @@ describe('JMAP helper method contracts', () => {
 		expect(request, `${String(name)} did not emit ${expectedMethod}`).toBeTruthy();
 		const body = JSON.parse(String((request![1] as RequestInit).body));
 		expect(body.using).toEqual(expect.arrayContaining(jmap.usingFor([expectedMethod])));
+	});
+
+	it('removes only the requested contact after an exact numeric or string deletion receipt', async () => {
+		await jmap.loadSession();
+		const existing = [{ id: '41', displayName: 'Selected' }, { id: '42', displayName: 'Untouched' }];
+		try {
+			for (const id of [41, '41']) {
+				contacts.set(existing);
+				fetchMock.mockClear();
+				fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [[
+					'ContactCard/set', { accountId: 'a1', destroyed: [id], notDestroyed: {} }, '0'
+				]] }));
+				await deleteContact('41');
+				expect(fetchMock).toHaveBeenCalledTimes(1);
+				const request = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
+				expect(request.methodCalls).toEqual([['ContactCard/set', { accountId: 'a1', destroy: ['41'] }, '0']]);
+				expect(get(contacts)).toEqual([existing[1]]);
+			}
+		} finally {
+			reset();
+		}
+	});
+
+	it.each([
+		{ kind: 'missing receipt', reply: ['ContactCard/set', {}, '0'] },
+		{ kind: 'different item', reply: ['ContactCard/set', { destroyed: [42] }, '0'] },
+		{ kind: 'explicit refusal', reply: ['ContactCard/set', {
+			destroyed: [41], notDestroyed: { '41': { type: 'notFound', description: 'contact not found' } }
+		}, '0'] },
+		{ kind: 'wrong method', reply: ['ContactGroup/set', { destroyed: [41] }, '0'] },
+		{ kind: 'unrelated call', reply: ['ContactCard/set', { destroyed: [41] }, 'other'] },
+		{ kind: 'other account', reply: ['ContactCard/set', { accountId: 'a2', destroyed: [41] }, '0'] }
+	])('keeps the contact visible on a $kind deletion response', async ({ reply }) => {
+		await jmap.loadSession();
+		const existing = [{ id: '41', displayName: 'Selected' }, { id: '42', displayName: 'Untouched' }];
+		contacts.set(existing);
+		try {
+			fetchMock.mockClear();
+			fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [reply] }));
+			await expect(deleteContact('41')).rejects.toThrow();
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(get(contacts)).toEqual(existing);
+		} finally {
+			reset();
+		}
+	});
+
+	it('accepts only the exact keeper receipt for a distinct pair of contacts', async () => {
+		for (const reply of [
+			['error', { type: 'notFound' }, '0'],
+			['ContactCard/set', { merged: 41 }, '0'],
+			['ContactCard/merge', { merged: 41 }, 'other'],
+			['ContactCard/merge', {}, '0'],
+			['ContactCard/merge', { merged: 42 }, '0'],
+			['ContactCard/merge', { merged: '041' }, '0'],
+			['ContactCard/merge', { merged: Number.MAX_SAFE_INTEGER + 1 }, '0']
+		]) {
+			fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [reply] }));
+			await expect(jmap.contactMerge('41', '42')).rejects.toThrow();
+		}
+		fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [['ContactCard/merge', { merged: '41' }, '0']] }));
+		await expect(jmap.contactMerge('41', '42')).resolves.toBeUndefined();
+		fetchMock.mockClear();
+		await expect(jmap.contactMerge('41', '41')).rejects.toThrow();
+		await expect(jmap.contactMerge('41', '42-other')).rejects.toThrow();
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('does not report a failed or incomplete duplicate search as an empty address book', async () => {
+		for (const reply of [
+			['error', { type: 'serverFail' }, '0'],
+			['ContactCard/get', [], '0'],
+			['ContactCard/findDuplicates', [], 'other'],
+			['ContactCard/findDuplicates', [{ email: 'same@example.test', contactIds: [41, 41] }], '0'],
+			['ContactCard/findDuplicates', [{ email: 'same@example.test', contactIds: [41, 0] }], '0'],
+			['ContactCard/findDuplicates', [{ email: 'same@example.test', contactIds: [41, Number.MAX_SAFE_INTEGER + 1] }], '0']
+		]) {
+			fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [reply] }));
+			await expect(jmap.contactFindDuplicates()).rejects.toThrow();
+		}
+		await expect(jmap.contactFindDuplicates()).resolves.toEqual([]);
+	});
+
+	it('keeps contact and group read failures distinct from empty queries and records', async () => {
+		for (const read of [
+			() => jmap.contactQuery({}, undefined, 0, 100),
+			() => jmap.contactGet(['41']),
+			() => jmap.contactGroupQuery(),
+			() => jmap.contactGroupGet(['21'])
+		]) {
+			fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [['error', { type: 'serverFail' }, '0']] }));
+			await expect(read()).rejects.toThrow();
+		}
 	});
 
 	it('uses the server position for deleted mail and preserves the returned range', async () => {
