@@ -129,6 +129,30 @@ describe('ActivateRoleDialog', () => {
 		}
 	);
 
+	it.each([403, 503])('distinguishes refusal from an unknown activation result (HTTP %i)', async (status) => {
+		const request = vi.fn().mockResolvedValue(Response.json({ title: 'Request failed' }, { status }));
+		vi.stubGlobal('fetch', request);
+		const refreshSession = vi.fn();
+		const onActivated = vi.fn();
+		const onRecheck = vi.fn();
+		render(Dlg, { props: { role: role(), onClose: vi.fn(), onActivated, onRecheck, refreshSession } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Activate' }));
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/\S/));
+		if (status === 403) {
+			expect(screen.getByRole('button', { name: 'Activate' })).toBeEnabled();
+			expect(screen.getByRole('alert')).not.toHaveTextContent(/could not be confirmed/i);
+			expect(onRecheck).not.toHaveBeenCalled();
+		} else {
+			expect(screen.queryByRole('button', { name: 'Activate' })).not.toBeInTheDocument();
+			expect(screen.getByRole('alert')).toHaveTextContent(/could not be confirmed/i);
+			await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+			expect(onRecheck).toHaveBeenCalledOnce();
+		}
+		expect(request).toHaveBeenCalledOnce();
+		expect(onActivated).not.toHaveBeenCalled();
+		expect(refreshSession).not.toHaveBeenCalled();
+	});
+
 	it('only sends one request when activation is pressed twice before a response', async () => {
 		let finish!: (response: Response) => void;
 		const inFlight = new Promise<Response>((resolve) => { finish = resolve; });

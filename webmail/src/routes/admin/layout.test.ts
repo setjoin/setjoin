@@ -88,6 +88,7 @@ describe('authenticated my-roles entry', () => {
 		expect(await screen.findByText('You have no admin role assignments yet.')).toBeVisible();
 		expect(screen.queryByRole('button', { name: /Activate/ })).not.toBeInTheDocument();
 		expectNoConsole();
+		expect(goto).not.toHaveBeenCalled();
 	});
 
 	it('keeps normal Access navigation when the live session grants that console', async () => {
@@ -114,6 +115,7 @@ describe('authenticated my-roles entry', () => {
 			expectNoConsole();
 			expect(wire).not.toHaveBeenCalled();
 			if (state === 'anonymous') expect(goto).toHaveBeenCalledWith('/');
+			else expect(goto).not.toHaveBeenCalled();
 		}
 	);
 
@@ -126,13 +128,16 @@ describe('authenticated my-roles entry', () => {
 		]);
 		open();
 		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		expect(goto).not.toHaveBeenCalled();
 		sessionResolved.set(true);
 		const retry = await screen.findByRole('button', { name: 'Retry' });
 		expect(wire).not.toHaveBeenCalled();
 		expectNoConsole();
+		expect(goto).not.toHaveBeenCalled();
 		await fireEvent.click(retry);
 		expect(await screen.findByText('Audit operator')).toBeVisible();
 		expectNoConsole();
+		expect(goto).not.toHaveBeenCalled();
 	});
 
 	it.each([[true, '/admin/my-roles'], [false, '/apps']] as const)(
