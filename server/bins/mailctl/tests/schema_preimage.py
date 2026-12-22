@@ -503,7 +503,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     if start == 4 and historical:
                         installed_probes(dsn, owner, adapters, 5)
                 if check_scheduling:
-                    calendar = scheduling.snapshot(dsn, version=start, historical=historical)
+                    calendar = scheduling.snapshot(
+                        dsn, version=start, historical=historical
+                    )
                 for case in [*checks, success]:
                     check_catalog(dsn, prefix)
                     step = dict(case, schema_from=start)
@@ -524,7 +526,9 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     if check_scheduling and case.get("schema_fault"):
                         found = calendar["functions"]
                         step["calendar_find_oid"] = found[scheduling.FIND]["oid"]
-                        step["calendar_avail_oid"] = found.get(scheduling.AVAIL, {}).get("oid")
+                        step["calendar_avail_oid"] = found.get(
+                            scheduling.AVAIL, {}
+                        ).get("oid")
                     exercise(step, owner)
                     applied = case is success
                     if product:
@@ -547,7 +551,11 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         )
                     if check_scheduling:
                         scheduling.verify_step(
-                            dsn, calendar, latest=CATALOG[-1][0], historical=historical, applied=applied
+                            dsn,
+                            calendar,
+                            latest=CATALOG[-1][0],
+                            historical=historical,
+                            applied=applied,
                         )
                     check_catalog(dsn, CATALOG if applied else prefix)
                 if check_retention:

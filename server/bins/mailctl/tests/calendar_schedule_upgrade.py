@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-
 from pathlib import Path
 
 from backup_support import sql
@@ -16,9 +15,14 @@ FIND = "public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,
 AVAIL = "public.calendar_query_availability(bigint,bigint,bigint[],jsonb,integer,text)"
 ROLES = ("setjoin_app", "setjoin_owner", "setjoin_worker")
 _CANONICAL = {
-    FIND: ("calendar_freebusy.sql", "CREATE OR REPLACE FUNCTION calendar_find_free_slots("),
-    AVAIL: ("calendar_query_availability.sql",
-            "CREATE OR REPLACE FUNCTION public.calendar_query_availability("),
+    FIND: (
+        "calendar_freebusy.sql",
+        "CREATE OR REPLACE FUNCTION calendar_find_free_slots(",
+    ),
+    AVAIL: (
+        "calendar_query_availability.sql",
+        "CREATE OR REPLACE FUNCTION public.calendar_query_availability(",
+    ),
 }
 
 
@@ -42,8 +46,11 @@ def _settings(raw):
         key, _, value = item.partition("=")
         values[key.lower()] = value
     return {
-        "search_path": [p.strip().strip('"') for p in
-                        values.pop("search_path", "").split(",") if p.strip()],
+        "search_path": [
+            p.strip().strip('"')
+            for p in values.pop("search_path", "").split(",")
+            if p.strip()
+        ],
         "timezone": values.pop("timezone", "").strip().strip("'"),
         **values,
     }
@@ -96,13 +103,20 @@ def before_ledger(version, find_oid, availability_oid=None):
         if availability_oid is None:
             parts.append(f"to_regprocedure('{AVAIL}') IS NOT NULL")
         else:
-            parts.append(f"to_regprocedure('{AVAIL}')::oid IS DISTINCT FROM {availability_oid}::oid")
+            parts.append(
+                f"to_regprocedure('{AVAIL}')::oid IS DISTINCT FROM {availability_oid}::oid"
+            )
         message = "V008"
     else:
         parts.append(f"to_regprocedure('{AVAIL}') IS NULL")
-        avail_ref = (f"{availability_oid}::oid" if availability_oid is not None
-                     else f"to_regprocedure('{AVAIL}')::oid")
-        parts.append(_delivered(AVAIL, avail_ref, _digest(AVAIL), "setjoin_worker", True, "s"))
+        avail_ref = (
+            f"{availability_oid}::oid"
+            if availability_oid is not None
+            else f"to_regprocedure('{AVAIL}')::oid"
+        )
+        parts.append(
+            _delivered(AVAIL, avail_ref, _digest(AVAIL), "setjoin_worker", True, "s")
+        )
         parts.append(_settings_guard(avail_ref))
         message = "V009"
     joined = "\n   OR ".join(parts)
@@ -148,21 +162,32 @@ def snapshot(dsn, *, version, historical=False):
     found = {}
     for row in state["functions"]:
         signature = row["signature"]
-        assert signature in contracts and signature not in found, "unexpected or duplicate calendar routine"
+        assert signature in contracts and signature not in found, (
+            "unexpected or duplicate calendar routine"
+        )
         owner, invoker, volatile = contracts[signature]
         assert row["exact"] and row["kind"] == "f"
         assert row["owner"] == owner
         assert row["invoker"] is invoker
         assert (row["language"], row["volatile"], row["result"]) == (
-            "plpgsql", volatile, "jsonb")
+            "plpgsql",
+            volatile,
+            "jsonb",
+        )
         row["acl"].sort()
         assert row["acl"] == [[r, owner, "EXECUTE", False] for r in sorted(ROLES)]
-        assert row["app"] is True and row["worker"] is True and row["owner_execute"] is True
+        assert (
+            row["app"] is True
+            and row["worker"] is True
+            and row["owner_execute"] is True
+        )
         prior = historical and version == 7 and signature == FIND
         assert row["digest"] == (OLD_FIND if prior else _digest(signature))
         if signature == AVAIL:
             assert _settings(row["settings"]) == {
-                "search_path": ["pg_catalog", "public"], "timezone": "UTC"}
+                "search_path": ["pg_catalog", "public"],
+                "timezone": "UTC",
+            }
         found[signature] = row
     assert set(found) == set(contracts), "unexpected calendar overload or shadow schema"
     return {"version": version, "ledger": state["ledger"], "functions": found}
