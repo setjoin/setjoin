@@ -122,10 +122,13 @@ server-authoritative. Before enabling activation it also reads the public
 rules in HTML constraints plus localized inline validation. A terminal token
 rejection stays enumeration-safe and offers only sign-in; transient disclosure
 or policy failures show a distinct retryable state without exposing the token.
-The policy also publishes the shared 72-byte cross-profile password ceiling;
-the page counts UTF-8 bytes before submit, and the activation handler rejects an
-oversized password with 400 before any invite/account/audit write. Accepted
-credentials are hashed through the shared crypto-profile-aware entry point.
+Show the local expiration year, time and zone alongside the full server disclosure.
+The consent label provides a separate 44 px target. Show the configured character
+minimum, UTF-8 byte limit and active ASCII character requirements before typing.
+The shared ceiling is 72 bytes. The service enforces history and common-password
+checks and rejects oversized inputs before writing. If activation cannot be
+verified, clear sensitive fields and offer sign-in or organizer contact without
+replaying the submission. See the [acceptance cases](src/routes/guest-invite/accept/guest-invite-accept.test.ts).
 
 The root login page uses the typed Edge client to load `GET /auth/oidc/providers`
 without a login redirect. Each named provider gets one sign-in link. If discovery
