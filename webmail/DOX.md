@@ -167,6 +167,11 @@ the active locale via `localeCode()` (`en`→`en-US`, `de`→`de-DE`,
 `zh`→`zh-CN`); bespoke `Intl` call sites must also use `localeCode()`, never a
 hardcoded locale. Reverse-key guards for Meet and Chat remain required.
 
+In `formatDate`, a date string in `YYYY-MM-DD` form keeps its calendar day in
+every time zone. Timestamps, Date objects and epoch milliseconds use the
+viewer's local day. Check both cases with the i18n tests in UTC,
+America/Los_Angeles and Asia/Shanghai.
+
 ### App/feature gating
 
 All app visibility and feature-dependent UI derive from the per-user effective-capabilities object in `/.well-known/jmap` (global `feature.*` toggle ∧ per-user entitlement, computed server-side). The SPA reads this on login and shows only apps explicitly enabled by the session. Rail icons, app drawer tiles, and command-palette entries use that same list. Blocked app routes redirect to the first enabled app in navigation order, or to the launcher when none is enabled. The data API enforces access independently.

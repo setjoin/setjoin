@@ -139,7 +139,12 @@ export function formatDate(
 	style: 'short' | 'medium' | 'long' | 'full' = 'medium',
 ): string {
 	const date = value instanceof Date ? value : new Date(value);
-	return new Intl.DateTimeFormat(localeCode(), { dateStyle: style }).format(date);
+	// A bare ISO date names a calendar day. Date parses it at UTC midnight.
+	const calendarDay = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+	return new Intl.DateTimeFormat(localeCode(), {
+		dateStyle: style,
+		timeZone: calendarDay ? 'UTC' : undefined,
+	}).format(date);
 }
 
 /**
