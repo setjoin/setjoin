@@ -96,7 +96,6 @@
 			{devices}
 			loading={devicesLoading}
 			error={devicesError}
-			firstTime={!devicesLoading && !devicesError && devices.length === 0}
 			onRetry={loadDevices}
 			onChanged={loadDevices}
 		/>
