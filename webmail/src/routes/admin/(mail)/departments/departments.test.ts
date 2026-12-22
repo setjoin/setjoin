@@ -91,4 +91,74 @@ describe('admin department workflows', () => {
 		expect(api.assign).toHaveBeenCalledTimes(1);
 		expect(api.assign).toHaveBeenCalledWith(9, 2);
 	});
+
+	function mockMemberDirectory() {
+		const directory = Array.from({ length: 520 }, (_, index) => ({
+			id: index + 1,
+			email: `member-${index + 1}@example.test`,
+			displayName: `Member ${String(index + 1).padStart(3, '0')}`,
+			enabled: true,
+			isLocalAdmin: false,
+			departmentId: null,
+			createdAt: '2026-01-01T00:00:00Z',
+			manageable: true,
+			isSelf: false,
+		}));
+		api.users.mockImplementation(async (q?: string, limit?: number, offset?: number) => {
+			const effectiveLimit = limit === undefined || limit <= 0 || limit > 100 ? 50 : limit;
+			const start = Math.max(0, offset ?? 0);
+			const needle = (q ?? '').trim().toLowerCase();
+			const matches = needle
+				? directory.filter((user) => user.displayName.toLowerCase().includes(needle) || user.email.toLowerCase().includes(needle))
+				: directory;
+			return matches.slice(start, start + effectiveLimit);
+		});
+	}
+
+	it('pages the member directory by 100 and searches for a member beyond the first 500', async () => {
+		mockMemberDirectory();
+
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await waitFor(() => expect(screen.getByText('Member 001')).toBeInTheDocument());
+		expect(api.users).toHaveBeenNthCalledWith(1, undefined, 100, 0);
+		expect(screen.getByText('Member 100')).toBeInTheDocument();
+		expect(screen.queryByText('Member 101')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+		await waitFor(() => expect(screen.getByText('Member 101')).toBeInTheDocument());
+		expect(api.users).toHaveBeenLastCalledWith(undefined, 100, 100);
+		expect(screen.queryByText('Member 001')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
+		await waitFor(() => expect(screen.getByText('Member 001')).toBeInTheDocument());
+		expect(api.users).toHaveBeenLastCalledWith(undefined, 100, 0);
+
+		await fireEvent.input(screen.getByLabelText('Search members'), { target: { value: 'Member 520' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await waitFor(() => expect(screen.getByText('Member 520')).toBeInTheDocument());
+		expect(api.users).toHaveBeenLastCalledWith('Member 520', 100, 0);
+		expect(screen.queryByText('Member 001')).not.toBeInTheDocument();
+	});
+
+	it('keeps the loaded directory and offers Retry when a paged member read fails', async () => {
+		mockMemberDirectory();
+
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await waitFor(() => expect(screen.getByText('Member 001')).toBeInTheDocument());
+		expect(api.users).toHaveBeenCalledWith(undefined, 100, 0);
+		expect(screen.getByText('Member 100')).toBeInTheDocument();
+
+		api.users.mockRejectedValueOnce(new Error('member page unavailable'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+		await waitFor(() => expect(screen.getByText('member page unavailable')).toBeInTheDocument());
+		expect(screen.getByText('Member 001')).toBeInTheDocument();
+		expect(screen.getByText('Member 100')).toBeInTheDocument();
+		expect(screen.queryByText('Member 101')).not.toBeInTheDocument();
+
+		const retry = screen.getByRole('button', { name: 'Retry' });
+		await fireEvent.click(retry);
+		await waitFor(() => expect(screen.getByText('Member 101')).toBeInTheDocument());
+		expect(api.users).toHaveBeenLastCalledWith(undefined, 100, 100);
+		expect(screen.queryByText('member page unavailable')).not.toBeInTheDocument();
+	});
 });
