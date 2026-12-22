@@ -1,19 +1,18 @@
--- pgTAP: the ADR-004 address-to-person admission and backfill contract (V249,
+-- pgTAP: the ADR-004 address-to-person admission and quarantine contract (V249,
 -- med-identity-resolution-001). One address is admissible to exactly ONE enabled
 -- person (the anchor: users.id). Same-person overlap (UPN + aliases on the
 -- person's own mailboxes) is legitimate and resolves from every address;
 -- cross-person overlap is unwritable (BZ328 admission triggers) — the users
 -- trigger validates the COMPLETE prospective set (own email + UPN + every live
 -- alias on the person's mailboxes, so a re-enable cannot revive a dormant alias
--- into a live UPN claim) — and, when overlap is injected by bypassing admission
--- (legacy data), the one-time backfill quarantines it with an operator-visible
--- report — a quarantined address resolves for NO ONE from either co-evolving
--- twin, under the OWNER identity and under the RUNTIME role (setjoin_app: the
+-- into a live UPN claim). An ambiguous or quarantined address resolves for
+-- NO ONE from either co-evolving twin, under the OWNER identity and
+-- under the RUNTIME role (setjoin_app: the
 -- FORCE-RLS ledger stays invisible, but its fact binds through the worker-owned
 -- SECURITY DEFINER helper). Divergent ids by construction (ADR-003): user ids in
 -- 14NNNN, mailbox ids in 24NNNN.
 BEGIN;
-SELECT plan(52);
+SELECT plan(56);
 
 SELECT has_table('public', 'identity_address_quarantine',
     'cross-person quarantine ledger exists');
@@ -33,8 +32,8 @@ SELECT has_function('public', 'identity_address_claims', ARRAY['text'],
     'claim substrate (the one ADR-004 union) exists');
 SELECT has_function('public', 'identity_address_claim_count', ARRAY['text'],
     'claim-count substrate exists');
-SELECT has_function('public', 'identity_address_overlap_backfill', ARRAY[]::text[],
-    'the re-runnable backfill report exists');
+SELECT ok(to_regprocedure('public.identity_address_overlap_backfill()') IS NULL,
+    'the one-time reporting function has been retired (#756.19)');
 SELECT has_function('public', 'identity_address_quarantined', ARRAY['text'],
     'the quarantine FACT helper exists (runtime-role visibility)');
 SELECT is(
@@ -152,13 +151,15 @@ SELECT throws_ok(
     'BZ328', NULL,
     'admission: re-enabling into an address another enabled person now holds is refused');
 
--- ── Backfill: injected (admission-bypassed) overlap quarantines ────────────
--- Simulate legacy data that predates the contract: disable ONLY the admission
--- trigger and give A a UPN equal to B's primary email. B has the LOWER id, so
--- the pre-contract ORDER-BY-LIMIT pick would have bound this address to A.
+-- Existing synthetic pre-admission overlap. Restore the trigger immediately
+-- after creating the fixture and before observing any resolver outcome.
 ALTER TABLE users DISABLE TRIGGER trg_identity_address_admission_users;
 UPDATE users SET ad_upn = 'bob@idresadm.test' WHERE id = 140001;
 ALTER TABLE users ENABLE TRIGGER trg_identity_address_admission_users;
+SELECT is((SELECT count(*) FROM pg_trigger
+           WHERE tgrelid='public.users'::regclass
+             AND tgname='trg_identity_address_admission_users' AND tgenabled='O'),
+    1::bigint, 'the admission trigger is active before observing the overlap');
 
 SELECT is((SELECT identity_address_claim_count('bob@idresadm.test')), 2::BIGINT,
     'the injected overlap is genuinely claimed by two enabled persons');
@@ -167,8 +168,22 @@ SELECT is((SELECT count(*)::int FROM resolve_identity('bob@idresadm.test')), 0,
 SELECT is((SELECT coalesce((SELECT user_id FROM resolve_identity('bob@idresadm.test')), 0::BIGINT)), 0::BIGINT,
     'the resolver does NOT silently bind the overlap to the lower-id person (140001)');
 
-SELECT is((SELECT count(*)::int FROM identity_address_overlap_backfill()), 1,
-    'the backfill reports exactly one new cross-person overlap');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '140001', true);
+SELECT is((SELECT count(*) FROM resolve_identity('bob@idresadm.test')), 0::bigint,
+    'runtime resolution also refuses the unresolved two-person claim');
+SELECT is((SELECT user_id FROM resolve_identity('alice@idresadm.test')), 140001::bigint,
+    'runtime resolution still finds an unrelated unambiguous address');
+RESET ROLE;
+
+-- The V005 CLI predecessor checks the historical report's first and second
+-- runs. Here, supply a retained quarantine as it existed before V006.
+SELECT is((SELECT count(*) FROM identity_address_quarantine WHERE address='bob@idresadm.test'),
+    0::bigint, 'ordinary resolution does not write new quarantine evidence');
+INSERT INTO identity_address_quarantine(address,owners,reason)
+VALUES ('bob@idresadm.test', ARRAY[140001,140002]::bigint[], 'cross_person_overlap');
+CREATE TEMP TABLE _retained_quarantine AS
+SELECT * FROM identity_address_quarantine WHERE address='bob@idresadm.test';
 SELECT is(
     (SELECT address FROM identity_address_quarantine
       WHERE address = 'bob@idresadm.test'),
@@ -182,8 +197,8 @@ SELECT is(
     (SELECT reason FROM identity_address_quarantine WHERE address = 'bob@idresadm.test'),
     'cross_person_overlap',
     'the quarantine row carries the cross-person reason');
-SELECT is((SELECT count(*)::int FROM identity_address_overlap_backfill()), 0,
-    'the SECOND backfill run is empty — the contract reaches convergence');
+SELECT is((SELECT count(*) FROM resolve_identity('bob@idresadm.test')), 0::bigint,
+    'the original claimant pair stays unresolved with retained evidence');
 
 -- Quarantine and claim-count are INDEPENDENT exclusions: with the overlap
 -- source removed exactly ONE person claims the address again, but it still
@@ -193,6 +208,9 @@ SELECT is((SELECT identity_address_claim_count('bob@idresadm.test')), 1::BIGINT,
     'after the fix only one enabled person claims the address');
 SELECT is((SELECT count(*)::int FROM resolve_identity('bob@idresadm.test')), 0,
     'a QUARANTINED address resolves for no one even with a single claimant');
+SELECT is((SELECT to_jsonb(q) FROM identity_address_quarantine q WHERE address='bob@idresadm.test'),
+    (SELECT to_jsonb(q) FROM _retained_quarantine q),
+    'correcting the overlap preserves the entire quarantine record until explicit release');
 DELETE FROM identity_address_quarantine WHERE address = 'bob@idresadm.test';
 SELECT is((SELECT user_id FROM resolve_identity('bob@idresadm.test')), 140002::BIGINT,
     'operator release (fix + delete quarantine row) restores anchor-faithful resolution');
@@ -204,11 +222,8 @@ SELECT is((SELECT user_id FROM resolve_identity('bob@idresadm.test')), 140002::B
 -- Gwen's alias claims without touching aliases.email, leaving the alias
 -- claimed by TWO enabled persons. The alias arm of the users admission
 -- trigger must refuse.
--- (Placed AFTER the backfill section deliberately: this block performs
--- successful `enabled` updates, and the CA reachability constraint trigger
--- (V2xx, DEFERRABLE INITIALLY DEFERRED on UPDATE OF enabled) keeps those
--- events pending until COMMIT — the backfill section's mid-transaction
--- `ALTER TABLE users DISABLE TRIGGER` cannot run once one is queued.)
+-- Keep the historical overlap first. A successful enabled update leaves
+-- deferred constraint events pending until COMMIT.
 INSERT INTO users (id, username, domain_id, email, display_name, enabled) VALUES
   (140005, 'gwen-idres', (SELECT id FROM domains WHERE name = 'idresadm.test'),
    'gwen@idresadm.test', 'Gwen', TRUE);
