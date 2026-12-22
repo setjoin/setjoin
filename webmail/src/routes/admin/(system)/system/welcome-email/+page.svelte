@@ -29,9 +29,10 @@
 	const form = new WelcomeForm();
 
 	// ── Local UI state the view owns (DOM glue, dialogs, live region) ──
-	let lastFocusedField = $state<'subject' | 'body_text' | null>(null);
+	let lastFocusedField = $state<'subject' | 'body_text' | 'body_html'>('body_text');
 	let subjectEl = $state<HTMLInputElement | null>(null);
 	let bodyEl = $state<HTMLTextAreaElement | null>(null);
+	let htmlEl = $state<HTMLTextAreaElement | null>(null);
 	let chipMsg = $state(''); // polite live-region announcement for chip insertion
 	let showDiscard = $state(false);
 	let showDisable = $state(false);
@@ -128,25 +129,19 @@
 	}
 
 	// ── C3: caret-aware, keyboard-operable chip insertion ──
-	function targetEl(): HTMLInputElement | HTMLTextAreaElement | null {
-		if (lastFocusedField === 'subject') return subjectEl;
-		return bodyEl; // default: body caret-at-end behavior
-	}
-
 	async function insertToken(token: string, _tokenName: string) {
-		const field: 'subject' | 'body_text' = lastFocusedField === 'subject' ? 'subject' : 'body_text';
-		const el = targetEl();
-		const len = (field === 'subject' ? current.subject : current.body_text).length;
-		const start = el?.selectionStart ?? len;
-		const end = el?.selectionEnd ?? len;
+		const field = lastFocusedField;
+		const el = { subject: subjectEl, body_text: bodyEl, body_html: htmlEl }[field];
+		if (!el) return;
+		const language = active;
+		const start = el.selectionStart ?? current[field].length;
+		const end = el.selectionEnd ?? start;
 		const caret = form.insertPlaceholder(field, token, start, end);
 		chipMsg = t('admin.welcome_email.chip_inserted', { token });
 		await tick();
-		const after = field === 'subject' ? subjectEl : bodyEl;
-		if (after) {
-			after.focus();
-			after.setSelectionRange(caret, caret);
-		}
+		if (active !== language || !el.isConnected) return;
+		el.focus();
+		el.setSelectionRange(caret, caret);
 	}
 
 	// ── C3: roving tabindex on the chip toolbar ──
@@ -396,9 +391,10 @@
 					<textarea
 						id={`we-html-${active}`}
 						rows="6"
+						bind:this={htmlEl}
 						value={current.body_html}
 						oninput={onHtmlInput}
-						onfocus={() => (lastFocusedField = 'body_text')}
+						onfocus={() => (lastFocusedField = 'body_html')}
 					></textarea>
 					<p class="we-hint">{t('admin.welcome_email.html_hint')}</p>
 				</div>

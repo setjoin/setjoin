@@ -260,7 +260,7 @@ export class WelcomeForm {
 	}
 
 	/** Caret-aware placeholder insertion into the active locale's field. */
-	insertPlaceholder(field: 'subject' | 'body_text', token: string, start: number, end: number): number {
+	insertPlaceholder(field: keyof WelcomeLocaleContent, token: string, start: number, end: number): number {
 		const cur = this.cfg.locales[this.activeLocale]?.[field] ?? '';
 		const res = insertAt(cur, token, start, end);
 		this.setField(field, res.value);
