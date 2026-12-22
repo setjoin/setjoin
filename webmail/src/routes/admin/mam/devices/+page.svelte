@@ -26,7 +26,7 @@
 	let accessDenied = $state(false);
 	let filterPlatform = $state('');
 	let filterCompliance = $state('');
-	let selectedIds = $state(new SvelteSet<number>());
+	const selectedIds = new SvelteSet<number>();
 	let outcomes = $state<OutcomeRow[]>([]);
 	let receiptAction = $state<Action | null>(null);
 	let confirmation = $state<ConfirmState | null>(null);
@@ -91,7 +91,7 @@
 		dataGeneration += 1; loadSequence += 1;
 		busy = false; retrying = false; filterPlatform = ''; filterCompliance = '';
 		devices = []; total = 0; loading = false; readError = null; accessDenied = false;
-		selectedIds = new SvelteSet<number>(); outcomes = []; receiptAction = null; confirmation = null;
+		selectedIds.clear(); outcomes = []; receiptAction = null; confirmation = null;
 	}
 	async function loadRegistry(): Promise<boolean> {
 		if (!access.read || accessDenied || busy) return false;
@@ -103,14 +103,14 @@
 			const raw = await adminMAMListDevices();
 			if (sequence !== loadSequence || access.key !== keyAtStart || !access.read) return false;
 			const list = readRegistry(raw);
-			devices = list; total = list.length; selectedIds = new SvelteSet<number>();
+			devices = list; total = list.length; selectedIds.clear();
 			// A refreshed list has no authoritative lock state. It cannot settle a lost receipt.
 			outcomes = outcomes.filter((outcome) => list.some((device) => device.id === outcome.id));
 			return true;
 		} catch (error) {
 			if (sequence !== loadSequence || access.key !== keyAtStart) return false;
 			if (commandFailure(error) === 'denied' || !access.read) { invalidateScope(); accessDenied = true; return false; }
-			devices = []; total = 0; selectedIds = new SvelteSet<number>(); confirmation = null; readError = error;
+			devices = []; total = 0; selectedIds.clear(); confirmation = null; readError = error;
 			return false;
 		} finally {
 			if (sequence === loadSequence) loading = false;
@@ -130,17 +130,20 @@
 		const target = event.currentTarget;
 		if (!(target instanceof HTMLSelectElement) || busy || retrying) return;
 		if (field === 'platform') filterPlatform = target.value; else filterCompliance = target.value;
-		selectedIds = new SvelteSet<number>(); confirmation = null; dataGeneration += 1;
+		selectedIds.clear(); confirmation = null; dataGeneration += 1;
 	}
 	function toggleSelect(id: number) {
 		if (busy || retrying || !access.write) return;
-		const next = new SvelteSet(selectedIds);
-		if (next.has(id)) next.delete(id); else next.add(id);
-		selectedIds = next;
+		if (!filteredDevices.some(device => device.id === id) || confirmation) return;
+		if (selectedIds.has(id)) selectedIds.delete(id);
+		else selectedIds.add(id);
 	}
 	function toggleSelectAll() {
 		if (busy || retrying || !access.write || filteredDevices.length === 0) return;
-		selectedIds = allSelected ? new SvelteSet() : new SvelteSet(filteredDevices.map((d) => d.id));
+		if (confirmation) return;
+		const select = !allSelected;
+		selectedIds.clear();
+		if (select) for (const device of filteredDevices) selectedIds.add(device.id);
 	}
 	function openConfirmation(action: Action, ids: number[]) {
 		if (busy || retrying || loading || !access.write || confirmation || accessDenied) return;
@@ -336,7 +339,7 @@
 		font: inherit;
 	}
 	.receipt { display: grid; gap: var(--space-2); padding: var(--space-3); border: thin solid var(--border-default); border-radius: var(--radius-md); }
-	.outcome-scroll { max-height: 14rem; overflow: auto; }
+	.outcome-scroll { max-height: 40vh; overflow: auto; }
 	.outcome-list { list-style: none; margin: 0; padding: 0; }
 	.outcome-row { padding-block: var(--space-1); overflow-wrap: anywhere; }
 	.outcome { font-weight: 600; }
@@ -348,7 +351,7 @@
 	.col-check { width: var(--touch-target-min); }
 	.data-table :global(.sj-check) { min-width: var(--touch-target-min); min-height: var(--touch-target-min); justify-content: center; }
 	.mono { font-family: var(--font-mono); font-size: var(--text-sm); }
-	.link { display: inline-flex; align-items: center; min-width: 10rem; max-width: 20rem; overflow-wrap: anywhere; color: var(--text-accent); }
+	.link { display: inline-flex; align-items: center; min-width: 18ch; max-width: 34ch; overflow-wrap: anywhere; color: var(--text-accent); }
 	.link:hover { text-decoration-thickness: 2px; }
 	.link:active { background: var(--surface-selected); }
 	.actions { white-space: nowrap; }
@@ -357,7 +360,7 @@
 
 	@media (max-width: 48rem), (pointer: coarse) {
 		.registry :global(button), .filters select, .link { min-height: var(--touch-target-min); min-width: var(--touch-target-min); }
-		.link { min-width: 10rem; }
+		.link { min-width: 18ch; }
 	}
 
 	@media (forced-colors: active) {

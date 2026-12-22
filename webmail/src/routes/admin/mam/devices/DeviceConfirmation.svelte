@@ -59,14 +59,14 @@
 	.confirmation { display: grid; gap: var(--space-3); }
 	.confirmation p { margin: 0; }
 	.confirmation__policy { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: baseline; }
-	.confirmation__policy code { font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }
-	.confirmation__subjects { max-height: 16rem; overflow: auto; border-block: 1px solid currentColor; padding-block: var(--space-2); }
+	.confirmation__policy code { font-family: var(--font-mono); overflow-wrap: anywhere; }
+	.confirmation__subjects { max-height: 38vh; overflow: auto; border-block: 1px solid currentcolor; padding-block: var(--space-2); }
 	.confirmation__subjects ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
 	.confirmation__subjects li { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); align-items: baseline; }
 	.confirmation__name { font-weight: 600; overflow-wrap: anywhere; }
 	.confirmation__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
-	.confirmation__subjects:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-	.confirmation__actions :global(button):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+	.confirmation__subjects:focus-visible { outline: 2px solid currentcolor; outline-offset: 2px; }
+	.confirmation__actions :global(button):focus-visible { outline: 2px solid currentcolor; outline-offset: 2px; }
 
 	@media (forced-colors: active) {
 		.confirmation__subjects:focus-visible,

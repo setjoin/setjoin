@@ -384,8 +384,8 @@
 	.receipt { padding-block: var(--space-2); color: var(--text-primary); }
 	.table-scroll { min-width: 0; overflow: auto; }
 	table { border-collapse: collapse; width: 100%; }
-	th, td { text-align: start; padding: var(--space-2); border-block-end: thin solid var(--border-default); min-width: 8rem; }
-	.event-details { min-width: 12rem; max-width: 30rem; font-size: var(--text-sm); }
+	th, td { text-align: start; padding: var(--space-2); border-block-end: thin solid var(--border-default); min-width: 15ch; }
+	.event-details { min-width: 23ch; max-width: 52ch; font-size: var(--text-sm); }
 	.back-link:focus-visible, .table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: calc(-1 * var(--space-1)); box-shadow: var(--focus-ring); }
 
 	@media (max-width: 48rem), (pointer: coarse) {
