@@ -16,6 +16,7 @@ vi.mock('$lib/admin/client', () => ({
 }));
 
 import Page from './+page.svelte';
+import {setDeviceAccess} from './deviceTestSession';
 
 const devices: MAMDevice[] = [
 	{
@@ -94,6 +95,7 @@ function getSelectAll(): HTMLElement {
 
 async function renderDevices() {
 	await renderAsUser(Page, {}, { isAdmin: true });
+	setDeviceAccess();
 	await waitFor(() => expect(screen.getByRole('table')).toBeInTheDocument());
 }
 
@@ -171,7 +173,7 @@ describe('admin MAM device list selection and disclosure', () => {
 		expect(screen.queryByText('101')).not.toBeInTheDocument();
 		expect(screen.queryByText(/\d+ selected/)).not.toBeInTheDocument();
 		expect(getSelectAll()).not.toBeChecked();
-		expect(screen.queryByRole('button', { name: /lock all/i })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: /^lock all/i })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: /unlock all/i })).not.toBeInTheDocument();
 
 		await fireEvent.click(getSelectAll());
@@ -215,7 +217,7 @@ describe('admin MAM device list selection and disclosure', () => {
 		expect(screen.queryByText('202')).not.toBeInTheDocument();
 		expect(screen.queryByText(/\d+ selected/)).not.toBeInTheDocument();
 		expect(getSelectAll()).not.toBeChecked();
-		expect(screen.queryByRole('button', { name: /lock all/i })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: /^lock all/i })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: /unlock all/i })).not.toBeInTheDocument();
 
 		await fireEvent.click(getDeviceCheckbox('', 102));
@@ -229,6 +231,89 @@ describe('admin MAM device list selection and disclosure', () => {
 		expect(getDeviceCheckbox('Warehouse Scanner', 201)).toBeChecked();
 
 		expect(api.lock).not.toHaveBeenCalled();
+		expect(api.unlock).not.toHaveBeenCalled();
+	});
+	it('requires confirmation before bulk locking selected devices and Cancel sends no requests', async () => {
+		await renderDevices();
+
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+		await fireEvent.click(getDeviceCheckbox('', 102));
+		await fireEvent.click(getDeviceCheckbox('Warehouse Scanner', 201));
+		expect(screen.getByText('3 selected')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: /^lock all/i }));
+
+		const dialog = await screen.findByRole('dialog');
+		expect(api.lock).not.toHaveBeenCalled();
+		expect(api.unlock).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: /cancel/i }));
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.lock).not.toHaveBeenCalled();
+		expect(api.unlock).not.toHaveBeenCalled();
+	});
+
+	it('shows a per-device receipt and retries only the rejected bulk lock', async () => {
+		await renderDevices();
+
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+		await fireEvent.click(getDeviceCheckbox('', 102));
+		await fireEvent.click(getDeviceCheckbox('Warehouse Scanner', 201));
+
+		let resolveSuccess: ((value: { status: string; device_id: string }) => void) | undefined;
+		const successPromise = new Promise<{ status: string; device_id: string }>((resolve) => {
+			resolveSuccess = resolve;
+		});
+		const interruption = Object.assign(new Error('The operation was interrupted before confirmation'), {
+			name: 'AbortError',
+		});
+		let rejectedAttempts = 0;
+		api.lock.mockImplementation((id: number) => {
+			if (id === 101) {
+				rejectedAttempts += 1;
+				if (rejectedAttempts === 1) return Promise.reject(Object.assign(new Error('Rejected'), { status: 422 }));
+				return Promise.resolve({ status: 'locked', device_id: '101' });
+			}
+			if (id === 102) return Promise.reject(interruption);
+			if (id === 201) return successPromise;
+			return Promise.reject(new Error(`Unexpected device ${id}`));
+		});
+		const lockIds = () => api.lock.mock.calls.map((args) => Number(args[0]));
+
+		await fireEvent.click(screen.getByRole('button', { name: /^lock all/i }));
+		const dialog = await screen.findByRole('dialog');
+		expect(api.lock).not.toHaveBeenCalled();
+
+		const confirm = within(dialog).getByRole('button', {
+			name: /(confirm|lock|unlock|continue|apply|proceed|yes|send|start)/i,
+		});
+		await fireEvent.click(confirm);
+
+		await waitFor(() => expect(lockIds()).toContain(201));
+		expect(confirm).toBeDisabled();
+		await fireEvent.click(confirm);
+		expect(api.lock).toHaveBeenCalledTimes(3);
+		expect(api.unlock).not.toHaveBeenCalled();
+
+		resolveSuccess?.({ status: 'locked', device_id: '201' });
+
+		expect(await screen.findByText(/^Accepted$/i)).toBeVisible();
+		expect(screen.getByText(/^Rejected$/i)).toBeVisible();
+		expect(screen.getByText(/^Unconfirmed$/i)).toBeVisible();
+		const retry = screen.getByRole('button', { name: /retry rejected/i });
+		await fireEvent.click(retry);
+		const retryDialog = await screen.findByRole('dialog');
+		expect(api.list).toHaveBeenCalledTimes(2);
+		expect(api.lock).toHaveBeenCalledTimes(3);
+		expect(retryDialog).toHaveTextContent('101');
+		expect(retryDialog).not.toHaveTextContent('201');
+		await fireEvent.click(within(retryDialog).getByRole('button', { name: 'Confirm lock' }));
+		await waitFor(() => expect(lockIds().filter((id) => id === 101)).toHaveLength(2));
+		const ids = lockIds();
+		expect(ids.filter((id) => id === 102)).toHaveLength(1);
+		expect(ids.filter((id) => id === 201)).toHaveLength(1);
+		expect(ids).not.toContain(202);
 		expect(api.unlock).not.toHaveBeenCalled();
 	});
 });
