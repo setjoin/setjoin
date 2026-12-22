@@ -184,7 +184,7 @@
 	function formatHourTz(day: Date, h: number, tz: string): string {
 		try {
 			return new Date(day.getFullYear(), day.getMonth(), day.getDate(), h)
-				.toLocaleString(localeCode(), { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+				.toLocaleString(dateLocale, { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 		} catch {
 			return '';
 		}
@@ -1045,7 +1045,9 @@
 			if (meetingUnconfirmed) {
 				const event = await readCalendarEvent(change.id);
 				if (!alive) return;
-				if (event?.isMeeting !== change.attach) {
+				// CalendarEvent/get emits a non-null flag on this server. A partial
+				// response cannot verify that an earlier detach was applied.
+				if (!event || event.id !== change.id || event.isMeeting !== change.attach) {
 					await showDialogError(t('calendar.meet.unconfirmed'));
 					return;
 				}
@@ -2899,7 +2901,10 @@
 		</div>
 		<div class="form-row">
 			<div class="form-group">
-				<Select label={t('calendar.scheduling.duration')} value={String(schedulingDuration)} onchange={(e) => schedulingDuration = parseInt((e.currentTarget as HTMLSelectElement).value)} options={['15', '30', '45', '60', '90'].map((n) => ({
+				<Select label={t('calendar.scheduling.duration')} value={String(schedulingDuration)} onchange={(e) => {
+					schedulingDuration = parseInt((e.currentTarget as HTMLSelectElement).value);
+					resetScheduleResults();
+				}} options={['15', '30', '45', '60', '90'].map((n) => ({
 					value: n, label: t('calendar.scheduling.minutes', { n })
 				}))} />
 			</div>
@@ -3970,6 +3975,7 @@
 	}
 	.roster-chip {
 		display: inline-flex;
+		overflow-wrap: anywhere;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-1) var(--space-2);

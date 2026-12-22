@@ -806,6 +806,337 @@ describe('CalendarApp', () => {
 			return lookup;
 		}
 
+		it.each(['refused', 'malformed'] as const)(
+			'keeps a 7-day directory page and retries a %s continuation only on demand',
+			async (failure) => {
+				const { availability, search } = await enabledDirectoryMocks();
+				const lookup = await openMultiPersonEditor(availability, search);
+				const firstDay = new Date(2032, 0, 12);
+				const dayAt = (offset: number, hour: number) => new Date(firstDay.getFullYear(), firstDay.getMonth(), firstDay.getDate() + offset, hour);
+				const localInput = (day: Date) =>
+					new Date(day.getTime() - day.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+				const from = localInput(dayAt(0, 9));
+				const to = localInput(dayAt(8, 17));
+				const pageResponse = (
+					query: Parameters<DirectoryMocks['availability']>[0]
+				): Awaited<ReturnType<DirectoryMocks['availability']>> => ({
+					accountId: '93',
+					durationMinutes: query.durationMinutes,
+					windows: query.windows.map((window) => ({
+						start: window.start,
+						end: window.end,
+						people: [null, ...query.personIds].map((_, index) => ({ index, state: 'known' as const, busy: [] }))
+					})),
+					slots: query.windows.map((window, windowIndex) => ({
+						windowIndex,
+						start: window.start,
+						end: new Date(Date.parse(window.start) + query.durationMinutes * 60000).toISOString(),
+						score: 80,
+						contiguousFreeMinutes: query.durationMinutes,
+						conflictCount: 0
+					}))
+				});
+				availability.mockImplementation(async (query) => pageResponse(query));
+				await fireEvent.input(lookup.getByLabelText('From'), { target: { value: from } });
+				await fireEvent.input(lookup.getByLabelText('To'), { target: { value: to } });
+				await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(2));
+				const firstPage = availability.mock.calls[1]?.[0];
+				if (!firstPage) throw new Error('expected a first-page request');
+				expect(firstPage.personIds).toEqual(['41', '42']);
+				expect(firstPage.durationMinutes).toBe(30);
+				expect(firstPage.windows.map((window) => localInput(new Date(window.start)).slice(0, 10))).toEqual(
+					[0, 1, 2, 3, 4, 5, 6].map((offset) => localInput(dayAt(offset, 0)).slice(0, 10))
+				);
+				const fullDay = firstPage.windows[1];
+				if (!fullDay) throw new Error('expected a full-day window');
+				const fullDayStart = new Date(fullDay.start);
+				const fullDayEnd = new Date(fullDay.end);
+				const localTimeAt = (offset: number, time: Date) =>
+					new Date(dayAt(offset, time.getHours()).setMinutes(time.getMinutes())).toISOString();
+				const nextPageQuery = {
+					personIds: firstPage.personIds,
+					windows: [
+						{ start: localTimeAt(7, fullDayStart), end: localTimeAt(7, fullDayEnd) },
+						{ start: localTimeAt(8, fullDayStart), end: localTimeAt(8, fullDayEnd) }
+					],
+					durationMinutes: firstPage.durationMinutes,
+					timeZone: firstPage.timeZone
+				};
+				expect(await lookup.findByRole('button', { name: 'Check next dates' })).toBeVisible();
+				const expectRosterAndRange = () => {
+					const roster = within(lookup.getByRole('list', { name: 'Required people' }));
+					expect(roster.getByRole('button', { name: 'Remove Riley Chen' })).toBeVisible();
+					expect(roster.getByRole('button', { name: 'Remove Morgan Diaz' })).toBeVisible();
+					expect((lookup.getByLabelText('From') as HTMLInputElement).value).toBe(from);
+					expect((lookup.getByLabelText('To') as HTMLInputElement).value).toBe(to);
+				};
+				expectRosterAndRange();
+				if (failure === 'refused') {
+					availability.mockRejectedValueOnce(new Error('continuation refused'));
+				} else {
+					availability.mockImplementationOnce(async (query) => {
+						const response = pageResponse(query);
+						return {
+							...response,
+							accountId: '94',
+							windows: response.windows.map((window) => ({
+								...window,
+								start: new Date(Date.parse(window.start) + 60_000).toISOString()
+							}))
+						};
+					});
+				}
+				await fireEvent.click(lookup.getByRole('button', { name: 'Check next dates' }));
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(3));
+				expect(availability.mock.calls[2]?.[0]).toEqual(nextPageQuery);
+				expect(availability.mock.calls[2]?.[3]).toEqual({ accountId: '93', username: 'a@b.com' });
+				const alert = await lookup.findByRole('alert');
+				expect(alert.textContent).toContain(
+					failure === 'refused' ? 'Availability check failed. Try again.' : 'The availability response could not be verified'
+				);
+				const retry = within(alert).getByRole('button', { name: 'Retry' });
+				expect(retry).toBeVisible();
+				await tick();
+				expect(availability).toHaveBeenCalledTimes(3);
+				expectRosterAndRange();
+				await fireEvent.click(retry);
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(4));
+				expect(availability.mock.calls[3]?.[0]).toEqual(nextPageQuery);
+				expect(availability.mock.calls[3]?.[3]).toEqual({ accountId: '93', username: 'a@b.com' });
+				await waitFor(() => expect(lookup.queryByRole('button', { name: 'Check next dates' })).toBeNull());
+				expect(availability).toHaveBeenCalledTimes(4);
+				expect(lookup.queryByRole('alert')).toBeNull();
+				expect(lookup.getByRole('heading', { name: 'Recommended times (2)' })).toBeVisible();
+				expectRosterAndRange();
+			}
+		);
+
+		it.each([
+			['transient failure', 'Availability check failed. Try again.'],
+			['malformed response', 'The availability response could not be verified']
+		])('retries the first page after %s and keeps unknown limitation with known peers', async (variant, expectedError) => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			const firstQuery = availability.mock.calls[0]?.[0];
+			expect(firstQuery?.personIds).toEqual(['41', '42']);
+			if (variant === 'transient failure') {
+				availability.mockRejectedValueOnce(new Error('temporary availability outage'));
+			} else {
+				availability.mockResolvedValueOnce({
+					accountId: '93',
+					durationMinutes: 15,
+					windows: [{ start: rosterDayStart, end: rosterDayEnd, people: [] }],
+					slots: []
+				});
+			}
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			const alert = await lookup.findByRole('alert');
+			expect(alert.textContent).toContain(expectedError);
+			const rosterBefore = lookup.getByRole('list', { name: 'Required people' });
+			expect(within(rosterBefore).getByText('Riley Chen')).toBeVisible();
+			expect(within(rosterBefore).getByText('Morgan Diaz')).toBeVisible();
+			const busyEnd = new Date(2026, 5, 15, 10).toISOString();
+			availability.mockResolvedValueOnce({
+				accountId: '93',
+				durationMinutes: 30,
+				windows: [{
+					start: rosterDayStart,
+					end: rosterDayEnd,
+					people: [
+						{ index: 0, state: 'known', busy: [{ start: rosterDayStart, end: busyEnd }] },
+						{ index: 1, state: 'unknown' },
+						{ index: 2, state: 'known', busy: [] }
+					]
+				}],
+				slots: []
+			});
+			await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+			await waitFor(() => expect(availability).toHaveBeenCalledTimes(3));
+			expect(availability.mock.calls[2]?.[0]).toEqual({
+				personIds: ['41', '42'],
+				windows: [{ start: rosterDayStart, end: rosterDayEnd }],
+				durationMinutes: 30,
+				timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
+			});
+			expect(availability.mock.calls[2]?.[3]).toEqual({
+				accountId: '93',
+				username: 'a@b.com'
+			});
+			expect(await lookup.findByText('Times are hidden because availability is unknown for at least one person.')).toBeVisible();
+			expect(lookup.queryByRole('alert')).toBeNull();
+			expect(lookup.queryByRole('heading', { name: /Recommended times/ })).toBeNull();
+			const people = lookup.getByRole('list', { name: 'People' });
+			expect(within(people).getByText('Unknown')).toBeVisible();
+			expect(within(people).getByText('Busy')).toBeVisible();
+			expect(within(people).getByText('Free')).toBeVisible();
+			expect(within(people).getByText(/^Busy:/)).toBeVisible();
+			expect(within(people).getAllByText(/^Free:/)).toHaveLength(2);
+			const rosterAfter = lookup.getByRole('list', { name: 'Required people' });
+			expect(within(rosterAfter).getByRole('button', { name: 'Remove Riley Chen' })).toBeVisible();
+			expect(within(rosterAfter).getByRole('button', { name: 'Remove Morgan Diaz' })).toBeVisible();
+			expect(lookup.queryByText('No slots found during these working hours.')).toBeNull();
+			expect(findFreeSlots).not.toHaveBeenCalled();
+			expect(createEvent).not.toHaveBeenCalled();
+			expect(updateEvent).not.toHaveBeenCalled();
+		});
+
+		type DirectoryPeople = Awaited<ReturnType<DirectoryMocks['search']>>;
+
+		it('ignores a late directory result after the query changes', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			let resolveStale: ((people: DirectoryPeople) => void) | undefined;
+			search.mockImplementationOnce(() => new Promise<DirectoryPeople>((resolve) => {
+				resolveStale = resolve;
+			}));
+			await fireEvent.input(lookup.getByLabelText('Search directory'), { target: { value: 'Riley' } });
+			await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
+			expect(search.mock.calls[2]?.[0]).toBe('Riley');
+			const currentPerson: DirectoryPeople = [{
+				id: '42',
+				displayName: 'Morgan Diaz',
+				email: 'morgan.diaz@example.test',
+				addresses: [{ email: 'morgan.diaz@example.test', type: 'primary', isPrimary: true }]
+			}];
+			search.mockResolvedValueOnce(currentPerson);
+			await fireEvent.input(lookup.getByLabelText('Search directory'), { target: { value: 'Morgan' } });
+			await waitFor(() => expect(search).toHaveBeenCalledTimes(4));
+			expect(search.mock.calls[3]?.[0]).toBe('Morgan');
+			expect(search.mock.calls[2]?.[1]?.aborted).toBe(true);
+			const suggestions = await lookup.findByRole('list', { name: 'Directory suggestions' });
+			expect(within(suggestions).getByText('Morgan Diaz')).toBeVisible();
+			if (!resolveStale) throw new Error('expected a pending directory search');
+			resolveStale([{
+				id: '43',
+				displayName: 'Taylor Brooks',
+				email: 'taylor.brooks@example.test',
+				addresses: [{ email: 'taylor.brooks@example.test', type: 'primary', isPrimary: true }]
+			}]);
+			await tick();
+			const choices = lookup.getByRole('list', { name: 'Directory suggestions' });
+			expect(within(choices).getAllByRole('button')).toHaveLength(1);
+			expect(within(choices).getByText('Morgan Diaz')).toBeVisible();
+			expect(within(choices).queryByText('Taylor Brooks')).toBeNull();
+		});
+
+		it('removes a selected directory person from the roster', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			expect(lookup.getByRole('button', { name: 'Remove Riley Chen' })).toBeVisible();
+			await fireEvent.click(lookup.getByRole('button', { name: 'Remove Riley Chen' }));
+			await tick();
+			expect(lookup.queryByRole('button', { name: 'Remove Riley Chen' })).toBeNull();
+			expect(lookup.getByRole('button', { name: 'Remove Morgan Diaz' })).toBeVisible();
+		});
+
+		it('ignores a late directory result after the scheduling dialog closes', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			let resolveStale: ((people: DirectoryPeople) => void) | undefined;
+			search.mockImplementationOnce(() => new Promise<DirectoryPeople>((resolve) => {
+				resolveStale = resolve;
+			}));
+			await fireEvent.input(lookup.getByLabelText('Search directory'), { target: { value: 'Riley' } });
+			await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
+			await fireEvent.click(lookup.getByRole('button', { name: 'Cancel' }));
+			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Find a meeting time' })).toBeNull());
+			expect(search.mock.calls[2]?.[1]?.aborted).toBe(true);
+			if (!resolveStale) throw new Error('expected a pending directory search');
+			resolveStale([{
+				id: '43',
+				displayName: 'Taylor Brooks',
+				email: 'taylor.brooks@example.test',
+				addresses: [{ email: 'taylor.brooks@example.test', type: 'primary', isPrimary: true }]
+			}]);
+			await tick();
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
+			const reopened = within(await screen.findByRole('dialog', { name: 'Find a meeting time' }));
+			expect(reopened.queryByText('Taylor Brooks')).toBeNull();
+		});
+
+		it.each(['change the date criteria', 'remove a selected person', 'close the dialog'] as const)(
+			'aborts an in-flight directory availability search and ignores its late reply when I %s',
+			async (gesture) => {
+				const { availability, search } = await enabledDirectoryMocks();
+				const lookup = await openMultiPersonEditor(availability, search);
+				const before = draftDetails();
+				let resolveLate: ((value: RaceAvailabilityResult) => void) | undefined;
+				availability.mockImplementationOnce(() => new Promise<RaceAvailabilityResult>((resolve) => {
+					resolveLate = resolve;
+				}));
+				await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+				await waitFor(() => expect(availability).toHaveBeenCalledTimes(2));
+				const signal = availability.mock.calls[1]?.[1];
+				if (gesture === 'change the date criteria') {
+					await fireEvent.input(lookup.getByLabelText('From'), { target: { value: '2026-06-16T09:00' } });
+				} else if (gesture === 'remove a selected person') {
+					await fireEvent.click(lookup.getByRole('button', { name: 'Remove Riley Chen' }));
+				} else {
+					await fireEvent.click(lookup.getByRole('button', { name: 'Cancel' }));
+					await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Find a meeting time' })).toBeNull());
+				}
+				expect(signal?.aborted).toBe(true);
+				expect(resolveLate).toBeDefined();
+				resolveLate?.(raceSlotResult());
+				await tick();
+				expect(screen.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
+				expect(draftDetails()).toEqual(before);
+			}
+		);
+
+		it('removes an unresolved attendee from the roster and the availability request', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			search.mockResolvedValue([
+				{
+					id: '41',
+					displayName: 'Riley Chen',
+					email: 'riley.chen@example.test',
+					addresses: [{ email: 'riley.chen@example.test', type: 'primary', isPrimary: true }]
+				},
+				{
+					id: '42',
+					displayName: 'Morgan Diaz',
+					email: 'morgan.diaz@example.test',
+					addresses: [{ email: 'morgan.diaz@example.test', type: 'primary', isPrimary: true }]
+				}
+			]);
+			availability.mockResolvedValueOnce(raceSlotResult());
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
+			await fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), {
+				target: { value: 'pending.guest@example.test' }
+			});
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
+			const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
+			await fireEvent.input(lookup.getByLabelText('From'), { target: { value: '2026-06-15T09:00' } });
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-06-15T17:00' } });
+			for (const [query, name] of [['Riley', 'Riley Chen'], ['Morgan', 'Morgan Diaz']] as const) {
+				await fireEvent.input(lookup.getByLabelText(/search/i), { target: { value: query } });
+				await waitFor(() => expect(search).toHaveBeenCalledWith(
+					query, expect.any(AbortSignal), expect.any(Function), { accountId: '93', username: 'a@b.com' }
+				));
+				await fireEvent.click(await lookup.findByText(name));
+			}
+			expect(lookup.getByText('pending.guest@example.test')).toBeVisible();
+			expect(lookup.getByText('Unresolved')).toBeVisible();
+			await fireEvent.click(lookup.getByRole('button', { name: 'Remove pending.guest@example.test' }));
+			expect(lookup.queryByText('pending.guest@example.test')).toBeNull();
+			expect(lookup.getByText('Riley Chen')).toBeVisible();
+			expect(lookup.getByText('Morgan Diaz')).toBeVisible();
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			await waitFor(() => expect(availability).toHaveBeenCalledTimes(1));
+			expect(availability.mock.calls[0]?.[0]).toEqual({
+				personIds: ['41', '42'],
+				windows: [{ start: rosterDayStart, end: rosterDayEnd }],
+				durationMinutes: 30,
+				timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
+			});
+			expect(availability.mock.calls[0]?.[3]).toEqual({ accountId: '93', username: 'a@b.com' });
+			expect(await lookup.findByRole('button', { name: /10:00.*10:30/ })).toBeVisible();
+		});
+
 		it('rechecks a recommended multi-person slot against one exact window and updates only the edited draft times', async () => {
 			const { availability, search } = await enabledDirectoryMocks();
 			const lookup = await openMultiPersonEditor(availability, search);
@@ -1195,6 +1526,8 @@ describe('CalendarApp', () => {
 		it('expires a pending recommendation recheck, ignores the late reply and recovers with a new search', async () => {
 			const { availability, search } = await enabledDirectoryMocks();
 			const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+			const fixed = new Date(2026, 5, 15, 8, 9, 12);
+			const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixed.getTime());
 			let resolveLate: ((value: RaceAvailabilityResult) => void) | undefined;
 			try {
 				const lookup = await openMultiPersonEditor(availability, search);
@@ -1215,7 +1548,7 @@ describe('CalendarApp', () => {
 				(expiryHandler as () => void)();
 				await tick();
 				expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
-				expect(lookup.getByText(/Results expired at/)).toBeVisible();
+				expect(lookup.getByText('Results expired at 08:10:12. Check again.')).toBeVisible();
 				expect(lookup.getByRole('button', { name: 'Find slots' })).not.toBeDisabled();
 				if (!resolveLate) throw new Error('expected a pending recommendation recheck');
 				expect(availability.mock.calls[1]?.[1]?.aborted).toBe(true);
@@ -1233,6 +1566,7 @@ describe('CalendarApp', () => {
 				for (const [index, [, delay]] of timeoutSpy.mock.calls.entries()) {
 					if (delay === 60_000) clearTimeout(timeoutSpy.mock.results[index]?.value);
 				}
+				nowSpy.mockRestore();
 				timeoutSpy.mockRestore();
 			}
 		});

@@ -93,4 +93,90 @@ describe('AvailabilityResults', () => {
 		expect(buttons[0].textContent).toContain('Rechecking…');
 		expect(buttons[1].textContent).not.toContain('Rechecking…');
 	});
+	it('shows mixed free, busy and unknown availability as read-only results with gaps', () => {
+		const mixed: AvailabilityResult = {
+			accountId: '93', durationMinutes: 30,
+			windows: [
+				{
+					start: '2026-06-15T09:00:00Z',
+					end: '2026-06-15T12:00:00Z',
+					people: [
+						{
+							index: 0,
+							state: 'known',
+							busy: [
+								{ start: '2026-06-15T09:30:00Z', end: '2026-06-15T10:00:00Z' },
+								{ start: '2026-06-15T11:00:00Z', end: '2026-06-15T11:30:00Z' }
+							]
+						},
+						{ index: 1, state: 'known', busy: [] },
+						{ index: 2, state: 'unknown' }
+					]
+				}
+			],
+			slots: []
+		};
+		render(AvailabilityResults, {
+			props: {
+				result: mixed,
+				labels: ['Ada Fixture', 'Grace Fixture', 'Hidden Fixture'],
+				checkedAt: Date.UTC(2026, 5, 15, 8, 5, 9),
+				zone: 'UTC',
+				onPick: vi.fn()
+			}
+		});
+
+		expect(screen.getByRole('heading', { name: /Mon, Jun 15/ })).toBeInTheDocument();
+		const people = screen.getByRole('list', { name: 'People' });
+		const rows = Array.from(people.querySelectorAll('li'));
+		const rowText = (name: string) => rows.find((row) => row.textContent?.includes(name))?.textContent ?? '';
+		expect(rowText('Ada Fixture')).toContain('Busy');
+		expect(rowText('Ada Fixture')).toContain('Busy: 09:30 – 10:00, 11:00 – 11:30');
+		expect(rowText('Ada Fixture')).toContain('Free: 09:00 – 09:30, 10:00 – 11:00, 11:30 – 12:00');
+		expect(rowText('Grace Fixture')).toContain('Free');
+		expect(rowText('Grace Fixture')).toContain('Free: 09:00 – 12:00');
+		expect(rowText('Hidden Fixture')).toContain('Unknown');
+		expect(screen.getByText('Last checked 08:05:09')).toBeInTheDocument();
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden because availability is unknown for at least one person.');
+		expect(screen.getByRole('heading', { name: 'Read-only conflicts' })).toBeInTheDocument();
+		const conflicts = screen.getAllByRole('list')[1];
+		expect(conflicts).toHaveTextContent(/Ada Fixture\s*09:30 – 10:00/);
+		expect(conflicts).toHaveTextContent(/Ada Fixture\s*11:00 – 11:30/);
+		expect(conflicts.querySelectorAll('button, a')).toHaveLength(0);
+		expect(screen.queryAllByRole('button')).toHaveLength(0);
+		expect(screen.queryAllByRole('link')).toHaveLength(0);
+		expect(screen.queryByRole('heading', { name: /Recommended times/ })).not.toBeInTheDocument();
+	});
+
+	it('identifies a fully busy window without inventing a free gap', () => {
+		const covered: AvailabilityResult = {
+			accountId: '93', durationMinutes: 30,
+			windows: [{
+				start: '2026-06-15T09:00:00Z',
+				end: '2026-06-15T12:00:00Z',
+				people: [{
+					index: 0,
+					state: 'known',
+					busy: [
+						{ start: '2026-06-15T09:00:00Z', end: '2026-06-15T12:00:00Z' }
+					]
+				}]
+			}],
+			slots: []
+		};
+		render(AvailabilityResults, {
+			props: {
+				result: covered,
+				labels: ['Covered Fixture'],
+				checkedAt: Date.UTC(2026, 5, 15, 8, 5, 9),
+				zone: 'UTC',
+				onPick: vi.fn()
+			}
+		});
+		const people = screen.getByRole('list', { name: 'People' });
+		expect(people).toHaveTextContent('Covered Fixture');
+		expect(people).toHaveTextContent('Busy');
+		expect(people).toHaveTextContent('No free gaps');
+		expect(people).not.toHaveTextContent(/Free:/);
+	});
 });
