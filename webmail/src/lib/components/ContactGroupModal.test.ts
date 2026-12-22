@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { contacts } from '$lib/stores/contacts';
+import { endMailLogin } from '$lib/offline/personalSession';
 import ContactGroupModal from './ContactGroupModal.svelte';
 
 const groupMocks = vi.hoisted(() => ({
@@ -51,6 +52,30 @@ describe('ContactGroupModal behavior', () => {
 		], []);
 		expect(onSaved).toHaveBeenCalledOnce();
 		expect(onClose).toHaveBeenCalledOnce();
+	});
+
+	it.each(['create', 'rename'])('does not send delayed membership edits after a login change during %s', async (kind) => {
+		const receipt = Promise.withResolvers<string>();
+		const first = kind === 'create' ? groupMocks.createGroup : groupMocks.renameGroup;
+		first.mockReturnValueOnce(receipt.promise);
+		const onSaved = vi.fn();
+		const onClose = vi.fn();
+		const group = kind === 'create' ? null : { id: '7', name: 'Old team', memberCount: 0, members: [] };
+		const view = render(ContactGroupModal, { open: true, group, onSaved, onClose });
+		await fireEvent.input(screen.getByLabelText('Group name'), { target: { value: 'New team' } });
+		await fireEvent.input(screen.getByLabelText('Add email address'), { target: { value: 'new@example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Add email address' }));
+		expect(screen.getByText('new@example.test')).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Save group' }));
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(groupMocks.setMembers).not.toHaveBeenCalled();
+		endMailLogin();
+		view.unmount();
+		receipt.resolve('7');
+		await receipt.promise;
+		expect(groupMocks.setMembers).not.toHaveBeenCalled();
+		expect(onSaved).not.toHaveBeenCalled();
+		expect(onClose).not.toHaveBeenCalled();
 	});
 
 	it('edits by exact member delta and keeps the dialog open on a server error', async () => {
