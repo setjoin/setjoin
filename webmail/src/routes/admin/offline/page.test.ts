@@ -1,28 +1,271 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, fireEvent } from '@testing-library/svelte';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { fireEvent, cleanup } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import Page from './+page.svelte';
 import * as client from '$lib/admin/client';
-
+import { renderAsUser, resetStores } from '$lib/test-utils';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { authenticated, authInitializing, user } from '$lib/stores/auth';
+const MAIL_CAP = 'urn:setjoin:params:jmap:mail';
+function deferred<T>() {
+	let resolve: (value: T) => void = () => {};
+	const promise = new Promise<T>((res) => { resolve = res; });
+	return { promise, resolve };
+}
+const httpError = (status: number) => Object.assign(new Error('request failed'), { status });
+function setGrants(permissions: readonly string[]) {
+	jmapSession.update((session) => {
+		if (!session) throw new Error('expected synthetic session');
+		return { ...session, capabilities: { ...session.capabilities, [MAIL_CAP]: { admin: { consoles: ['mail', 'system'], permissions: [...permissions] } } } };
+	});
+}
+async function mountPage(grants: readonly string[], options: { resolved?: boolean } = {}) {
+	const view = await renderAsUser(Page, {}, { email: 'member@example.test', userId: 101, isAdmin: false, accountType: 'member' });
+	setGrants(grants);
+	if (options.resolved !== false) sessionResolved.set(true);
+	return view;
+}
+function pendingDevice(overrides: Partial<client.OfflinePendingDevice> = {}): client.OfflinePendingDevice {
+	return { id: 501, user_id: 4242, platform: 'desktop', device_name: 'Field Laptop', offline_approval: 'pending', last_seen_at: '2026-01-15T10:30:00.000Z', ...overrides };
+}
+beforeEach(() => { resetStores(); sessionResolved.set(false); });
+afterEach(() => { cleanup(); resetStores(); sessionResolved.set(false); vi.restoreAllMocks(); });
 describe('/admin/offline', () => {
 	it('opens policy management and the device queue without the retired org-wide switch', async () => {
 		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
 		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
 		const master = vi.spyOn(client, 'adminOfflineGetEnabled').mockResolvedValue(true);
-		const page = render(Page);
+		const page = await mountPage(['mail.offline_policy', 'mam.read']);
 		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
 		expect(master).not.toHaveBeenCalled();
 		expect(page.queryByRole('switch', { name: /enabled org-wide/i })).toBeNull();
 		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
+		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
 		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
 	});
-
 	it('does not present an empty pending-device queue as first-time use', async () => {
 		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
-		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
-		const page = render(Page);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await mountPage(['mail.offline_policy', 'mam.read']);
 		await page.findByRole('button', { name: /new policy/i });
 		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
 		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
 		expect(page.queryByText(/offline mail is enabled/i)).toBeNull();
+		expect(page.queryByRole('combobox')).toBeNull();
+		expect(listDevices).toHaveBeenCalled();
+	});
+	const grantCases: Array<{ label: string; grants: string[]; policy: boolean; devices: boolean; write: boolean }> = [
+		{ label: 'no grants', grants: [], policy: false, devices: false, write: false },
+		{ label: 'policy only', grants: ['mail.offline_policy'], policy: true, devices: false, write: false },
+		{ label: 'device read only', grants: ['mam.read'], policy: false, devices: true, write: false },
+		{ label: 'device write only', grants: ['mam.write'], policy: false, devices: false, write: false },
+		{ label: 'policy and device write', grants: ['mail.offline_policy', 'mam.write'], policy: true, devices: false, write: false },
+		{ label: 'device read and write', grants: ['mam.read', 'mam.write'], policy: false, devices: true, write: true },
+		{ label: 'policy and device read', grants: ['mail.offline_policy', 'mam.read'], policy: true, devices: true, write: false },
+		{ label: 'all grants', grants: ['mail.offline_policy', 'mam.read', 'mam.write'], policy: true, devices: true, write: true },
+	];
+	it.each(grantCases)('honors $label', async ({ grants, policy, devices, write }) => {
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([pendingDevice()]);
+		const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValue(undefined);
+		const page = await mountPage(grants);
+		if (policy) {
+			expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		} else {
+			expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
+			expect(page.queryByRole('tab', { name: /policies/i })).toBeNull();
+		}
+		if (devices) {
+			if (policy) {
+				expect(page.queryByText('Field Laptop')).toBeNull();
+				await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
+			}
+			expect(await page.findByText('Field Laptop')).toBeVisible();
+			expect(page.getByText('User #4242')).toBeVisible();
+			expect(listDevices).toHaveBeenCalled();
+			const approveButton = page.queryByRole('button', { name: /approve/i });
+			if (write) {
+				expect(approveButton).toBeVisible();
+				expect(page.getByRole('button', { name: /deny/i })).toBeVisible();
+			} else {
+				expect(approveButton).toBeNull();
+				expect(page.queryByRole('button', { name: /deny/i })).toBeNull();
+				expect(page.queryByRole('button', { name: /revoke/i })).toBeNull();
+				expect(page.queryByRole('button', { name: /wipe/i })).toBeNull();
+			}
+			if (policy) {
+				await fireEvent.click(page.getByRole('tab', { name: /policies/i }));
+				expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+			}
+		} else {
+			expect(page.queryByRole('tab', { name: /devices/i })).toBeNull();
+			expect(listDevices).not.toHaveBeenCalled();
+		}
+		if (!policy) expect(listPolicies).not.toHaveBeenCalled();
+		expect(approve).not.toHaveBeenCalled();
+	});
+	it('keeps the queue loading and fetch-free until auth initialization completes', async () => {
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await renderAsUser(Page, {}, { email: 'member@example.test', userId: 101, isAdmin: false, accountType: 'member' });
+		setGrants(['mail.offline_policy']);
+		authInitializing.set(true);
+		sessionResolved.set(true);
+		await tick();
+		expect(listPolicies).not.toHaveBeenCalled();
+		expect(listDevices).not.toHaveBeenCalled();
+		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
+		expect(page.queryByText('No devices awaiting approval')).toBeNull();
+		authInitializing.set(false);
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		expect(listDevices).not.toHaveBeenCalled();
+	});
+	const deniedStates: Array<[string, () => void]> = [
+		['unauthenticated', () => authenticated.set(false)],
+		['missing current user', () => user.set(null)],
+		['guest account', () => user.update((current) => (current ? { ...current, accountType: 'guest' as const } : current))],
+		['guest session', () => jmapSession.update((session) => (session ? { ...session, isGuest: true } : session))],
+	];
+	it.each(deniedStates)('gives no access or requests when %s', async (_name, apply) => {
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await renderAsUser(Page, {}, { email: 'member@example.test', userId: 101, isAdmin: false, accountType: 'member' });
+		setGrants(['mail.offline_policy', 'mam.read']);
+		apply();
+		await tick();
+		sessionResolved.set(true);
+		await tick();
+		await Promise.resolve();
+		expect(listPolicies).not.toHaveBeenCalled();
+		expect(listDevices).not.toHaveBeenCalled();
+		expect(page.queryAllByRole('tab')).toHaveLength(0);
+		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
+		expect(page.queryByText('No devices awaiting approval')).toBeNull();
+	});
+	it('shows private-data-free loading while a signed-in member awaits session resolution', async () => {
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await renderAsUser(Page, {}, { email: 'member@example.test', userId: 101, isAdmin: false, accountType: 'member' });
+		setGrants(['mail.offline_policy', 'mam.read']);
+		await tick();
+		expect(page.queryAllByRole('tab')).toHaveLength(0);
+		expect(page.queryByRole('alert')).toBeNull();
+		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
+		expect(page.queryByText('No devices awaiting approval')).toBeNull();
+		expect(listPolicies).not.toHaveBeenCalled();
+		expect(listDevices).not.toHaveBeenCalled();
+		sessionResolved.set(true);
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+	});
+	it('shows policy-only loading then a 5xx error and recovers on one retry read', async () => {
+		const first = deferred<client.OfflinePolicy[]>();
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockImplementationOnce(() => first.promise).mockRejectedValueOnce(httpError(503)).mockResolvedValueOnce([]);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await mountPage(['mail.offline_policy']);
+		await vi.waitFor(() => expect(listPolicies).toHaveBeenCalledTimes(1));
+		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
+		first.resolve([]);
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		expect(listDevices).not.toHaveBeenCalled();
+		setGrants([]);
+		await tick();
+		setGrants(['mail.offline_policy']);
+		await vi.waitFor(() => expect(listPolicies).toHaveBeenCalledTimes(2));
+		await tick();
+		expect(listPolicies).toHaveBeenCalledTimes(2);
+		expect((await page.findAllByRole('alert')).length).toBeGreaterThan(0);
+		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
+		await fireEvent.click(page.getByRole('button', { name: /retry|try again/i }));
+		await vi.waitFor(() => expect(listPolicies).toHaveBeenCalledTimes(3));
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		await tick();
+		expect(listPolicies).toHaveBeenCalledTimes(3);
+		expect(listDevices).not.toHaveBeenCalled();
+	});
+	it('ignores a long policy response after a grant revocation and A-B-A reactivation', async () => {
+		const stale = deferred<client.OfflinePolicy[]>();
+		const fresh = deferred<client.OfflinePolicy[]>();
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockImplementationOnce(() => stale.promise).mockImplementationOnce(() => fresh.promise);
+		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await mountPage(['mail.offline_policy']);
+		await vi.waitFor(() => expect(listPolicies).toHaveBeenCalledTimes(1));
+		setGrants([]);
+		setGrants(['mail.offline_policy']);
+		await vi.waitFor(() => expect(listPolicies).toHaveBeenCalledTimes(2));
+		fresh.resolve([]);
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		stale.resolve([{ id: 900, name: 'Stale Policy', scope_type: 'global', scope_id: null, enabled: true, max_offline_days: 1, require_approval: false, background_sync_allowed: false, automatic_network_max: 'never', attachment_prefetch_max: 'never', wipe_on_logout: 'never', priority: 1 }]);
+		await tick();
+		await Promise.resolve();
+		await tick();
+		expect(page.queryByText('Stale Policy')).toBeNull();
+		expect(page.getByRole('button', { name: /new policy/i })).toBeVisible();
+	});
+	it('invalidates both panels and blocks automatic retry after a typed 403 read', async () => {
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockRejectedValue(httpError(403));
+		const page = await mountPage(['mail.offline_policy', 'mam.read']);
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
+		await vi.waitFor(() => expect(listDevices).toHaveBeenCalled());
+		expect((await page.findAllByRole('alert')).length).toBeGreaterThan(0);
+		expect(page.queryByRole('button', { name: /new policy/i })).toBeNull();
+		expect(page.queryByText('No devices awaiting approval')).toBeNull();
+		const policyCalls = listPolicies.mock.calls.length;
+		const deviceCalls = listDevices.mock.calls.length;
+		await tick();
+		await Promise.resolve();
+		await tick();
+		expect(listPolicies).toHaveBeenCalledTimes(policyCalls);
+		expect(listDevices).toHaveBeenCalledTimes(deviceCalls);
+	});
+	it.each(['disabled', 'unknown', 'history'] as const)('shows only the pending-empty explanation when capability is %s', async (state) => {
+		const master = state === 'disabled' ? vi.spyOn(client, 'adminOfflineGetEnabled').mockResolvedValue(false) : vi.spyOn(client, 'adminOfflineGetEnabled').mockRejectedValue(new Error('unavailable'));
+		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await mountPage(['mam.read'], { resolved: false });
+		if (state !== 'unknown') {
+			jmapSession.update((current) => {
+				if (!current?.effectiveCapabilities) throw new Error('missing synthetic capabilities');
+				return { ...current, effectiveCapabilities: { ...current.effectiveCapabilities, offline: {
+					approvalState: state === 'history' ? 'approved' : 'pending',
+					allowed: state === 'history', requireApproval: true, maxOfflineDays: 7, wipeOnLogout: 'always'
+				} } };
+			});
+		}
+		sessionResolved.set(true);
+		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
+		expect(master).not.toHaveBeenCalled();
+		expect(page.queryByText(/offline mail is enabled/i)).toBeNull();
+		expect(page.queryByRole('combobox')).toBeNull();
+	});
+
+	it.each([401, 403])('retires both panels when policy read loses authority (%i)', async (status) => {
+		const policies = vi.spyOn(client, 'adminOfflinePolicyList').mockRejectedValue(httpError(status));
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await mountPage(['mail.offline_policy', 'mam.read', 'mam.write']);
+		expect(await page.findByRole('alert')).toBeVisible();
+		expect(page.queryByRole('tab')).toBeNull();
+		expect(page.queryByRole('button', { name: /retry|new policy/i })).toBeNull();
+		await tick();
+		expect(policies).toHaveBeenCalledTimes(1);
+		expect(pending).not.toHaveBeenCalled();
+	});
+
+	it('keeps the approval receipt while refresh is unavailable and retries only the read', async () => {
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice()]).mockRejectedValueOnce(httpError(503)).mockResolvedValueOnce([]);
+		const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValue(undefined);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
+		await vi.waitFor(() => expect(pending).toHaveBeenCalledTimes(2));
+		expect(await page.findByRole('alert')).toBeVisible();
+		expect(page.getByRole('status')).toHaveTextContent(/approved/i);
+		expect(page.queryByText('No devices awaiting approval')).toBeNull();
+		expect(page.queryByText('Field Laptop')).toBeNull();
+		await fireEvent.click(page.getByRole('button', { name: /retry|try again/i }));
+		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
+		expect(pending).toHaveBeenCalledTimes(3);
+		expect(approve).toHaveBeenCalledExactlyOnceWith(501);
 	});
 });
