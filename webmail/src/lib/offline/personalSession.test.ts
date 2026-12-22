@@ -2,10 +2,10 @@
 // A shared device, a delegated mailbox and a cached response grant no personal access.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
-import type { JmapSession } from '$lib/types/jmap';
+import type { JmapAccount, JmapSession } from '$lib/types/jmap';
 import type { OfflineStore } from './store';
 import {
-	acceptsPersonalDiscovery, beginPersonalOperation, captureMailLogin, captureMailRequest,
+	acceptsPersonalDiscovery, allowsDelegatedMail, beginPersonalOperation, captureMailLogin, captureMailRequest,
 	controlLogin, endMailLogin, mailAuthorityRevision, mailLoginGeneration, pairedDiscovery, personalLease,
 	publishMailPolicy, registerPersonalMailbox, rotateMailCredentials, setMailLock,
 	readPersonalIssues, resolvePersonalIssue, setPersonalIssueView, updateMailIdentity, verifyPersonalLease
@@ -75,6 +75,173 @@ async function admitted(target = store) {
 	await vi.waitFor(() => expect(get(personalLease)).not.toBeNull());
 	return get(personalLease)!;
 }
+
+// #756.9. The server's JMAP discovery and Gate::Mutate / Gate::Submit
+// distinguish permission to change mail from permission to submit it.
+const vendor = 'urn:setjoin:params:jmap:mail';
+const submission = 'urn:ietf:params:jmap:submission';
+
+function delegated(grants = ['full_access']): JmapAccount {
+	return {
+		name: 'shared', isPersonal: false, isReadOnly: !grants.includes('full_access'),
+		accountCapabilities: { [mail]: {}, [vendor]: { delegateGrants: grants }, [submission]: {} }
+	};
+}
+
+async function withDelegates(response: JmapSession, registration = discovery()) {
+	const paired = await pairedDiscovery(async () => response, captureMailRequest());
+	expect(paired).toBe(response);
+	expect(publishMailPolicy(paired!, registration)).toBe(true);
+	dispose = registerPersonalMailbox(registration, store, () => true);
+	await vi.waitFor(() => expect(get(personalLease)).not.toBeNull());
+	return get(personalLease)!;
+}
+
+describe('delegated offline mail admission', () => {
+	it('uses only the paired response and snapshots grants before exposing it to callers', async () => {
+		const response = discovery();
+		const rights = ['send_as'];
+		response.accounts['1'] = delegated(rights);
+		response.accounts['2'] = delegated();
+		const paired = await pairedDiscovery(async () => response, captureMailRequest());
+		expect(paired).toBe(response);
+		rights[0] = 'full_access';
+		response.accounts['1'].isReadOnly = false;
+		delete response.accounts['2'];
+		const registration = discovery();
+		registration.accounts['1'] = delegated();
+		registration.accounts['3'] = delegated();
+		expect(publishMailPolicy(paired!, registration)).toBe(true);
+		dispose = registerPersonalMailbox(registration, store, () => true);
+		await vi.waitFor(() => expect(get(personalLease)).not.toBeNull());
+		const lease = get(personalLease)!;
+		expect(allowsDelegatedMail(lease, '1', false)).toBe(false);
+		expect(allowsDelegatedMail(lease, '1', true)).toBe(true);
+		expect(allowsDelegatedMail(lease, '2', false)).toBe(true);
+		expect(allowsDelegatedMail(lease, '3', true)).toBe(false);
+		expect(allowsDelegatedMail(lease, '3', true, registration)).toBe(false);
+		expect(allowsDelegatedMail({ ...lease }, '2', false)).toBe(false);
+	});
+
+	it('requires the right for this operation in both discoveries and isolates withdrawn neighbors', async () => {
+		const paired = discovery();
+		const fresh = discovery();
+		const max = '9223372036854775807';
+		const full = delegated();
+		const noSend = delegated();
+		delete noSend.accountCapabilities[submission];
+		Object.assign(paired.accounts, {
+			'1': full, '2': delegated(['read', 'send_as']), '3': delegated(['send_on_behalf']),
+			'4': delegated(['read']), '5': noSend, '6': { ...full, isReadOnly: true }, [max]: full
+		});
+		Object.assign(fresh.accounts, {
+			'1': delegated(['read']), '2': full, '3': delegated(['send_on_behalf']),
+			'4': full, '5': full, '6': full, [max]: full
+		});
+		const lease = await withDelegates(paired);
+		const permissions = (id: string, latest?: JmapSession) =>
+			[allowsDelegatedMail(lease, id, false, latest), allowsDelegatedMail(lease, id, true, latest)];
+		expect(permissions('1')).toEqual([true, true]);
+		expect(permissions('1', fresh)).toEqual([false, false]);
+		expect(permissions('2', fresh)).toEqual([false, true]);
+		expect(permissions('3', fresh)).toEqual([false, true]);
+		expect(permissions('4', fresh)).toEqual([false, false]);
+		expect(permissions('5', fresh)).toEqual([true, false]);
+		expect(allowsDelegatedMail(lease, '6', false)).toBe(false);
+		expect(permissions(max, fresh)).toEqual([true, true]);
+		delete fresh.accounts[max].accountCapabilities[submission];
+		expect(permissions(max, fresh)).toEqual([true, false]);
+		expect(lease.isCurrent()).toBe(true);
+	});
+
+	it('refuses primary overrides and noncanonical target IDs even when present in accounts', async () => {
+		const response = discovery();
+		const invalid = ['', '0', '-1', '+1', '01', ' 1', '1 ', '1.0', '9223372036854775808'];
+		for (const id of [...invalid, '1']) response.accounts[id] = delegated();
+		const lease = await withDelegates(response);
+		for (const id of [...invalid, '42', 1 as never]) {
+			expect(allowsDelegatedMail(lease, id, false)).toBe(false);
+			expect(allowsDelegatedMail(lease, id, true)).toBe(false);
+		}
+		expect(allowsDelegatedMail(lease, '1', false)).toBe(true);
+	});
+
+	it('refuses missing, malformed and inherited evidence on either side of replay', async () => {
+		const full = delegated();
+		const caps = full.accountCapabilities;
+		const malformed: JmapAccount[] = [
+			{ ...full, isPersonal: true },
+			{ ...full, accountCapabilities: { [vendor]: caps[vendor], [submission]: {} } },
+			{ ...full, accountCapabilities: { [mail]: {}, [submission]: {} } },
+			{ ...full, accountCapabilities: { ...caps, [mail]: [] } },
+			{ ...full, accountCapabilities: Object.create(caps) },
+			{ ...full, accountCapabilities: { ...caps, [vendor]: Object.create(caps[vendor] as object) } },
+			Object.create(full) as JmapAccount,
+			...['full_access', [], ['full_access', 1], ['full_access', 'unknown']].map(delegateGrants => ({
+				...full, accountCapabilities: { ...caps, [vendor]: { delegateGrants } }
+			})),
+		];
+		const invalid = discovery();
+		const valid = discovery();
+		invalid.accounts['77'] = delegated();
+		valid.accounts['77'] = delegated();
+		for (const [index, account] of malformed.entries()) {
+			invalid.accounts[String(index + 1)] = account;
+			valid.accounts[String(index + 1)] = delegated();
+		}
+		const restricted = await withDelegates(invalid);
+		expect(allowsDelegatedMail(restricted, '77', true, valid)).toBe(true);
+		for (const index of malformed.keys()) {
+			const id = String(index + 1);
+			expect(allowsDelegatedMail(restricted, id, false)).toBe(false);
+			expect(allowsDelegatedMail(restricted, id, true, valid)).toBe(false);
+		}
+		const allowed = await withDelegates(valid);
+		for (const index of malformed.keys()) {
+			const id = String(index + 1);
+			expect(allowsDelegatedMail(allowed, id, false, invalid)).toBe(false);
+			expect(allowsDelegatedMail(allowed, id, true, invalid)).toBe(false);
+		}
+		expect(allowsDelegatedMail(allowed, '1', true, valid)).toBe(true);
+	});
+
+	it('rechecks the actor, primary, origin and offline policy on the fresh session', async () => {
+		const response = discovery();
+		response.accounts['1'] = delegated();
+		const lease = await withDelegates(response);
+		const disabled = discovery();
+		disabled.accounts['1'] = delegated();
+		disabled.effectiveCapabilities!.offline = undefined;
+		const inherited = discovery();
+		delete inherited.accounts['1'];
+		Object.setPrototypeOf(inherited.accounts, { '1': delegated() });
+		for (const fresh of [
+			discovery(), disabled, inherited, { ...response, isGuest: true }, { ...response, username: 'other@example.test' },
+			{ ...response, apiUrl: origin + ':444/jmap' }, { ...response, primaryAccounts: { [mail]: '9' } },
+			{ ...response, accounts: { '42': response.accounts['42'] } }
+		]) {
+			expect(allowsDelegatedMail(lease, '1', true, fresh)).toBe(false);
+		}
+		expect(allowsDelegatedMail(lease, '1', true, response)).toBe(true);
+	});
+
+	it('never carries target rights across a lock or a new login for the same shared mailbox', async () => {
+		const response = discovery();
+		response.accounts['1'] = delegated();
+		const first = await withDelegates(response);
+		setMailLock(true);
+		expect(allowsDelegatedMail(first, '1', true, response)).toBe(false);
+		updateMailIdentity({ ...member, userId: 20 }, true, false);
+		setMailLock(false);
+		const next = discovery();
+		next.accounts['1'] = delegated(['send_as']);
+		const second = await withDelegates(next);
+		expect(allowsDelegatedMail(first, '1', true, discovery())).toBe(false);
+		expect(allowsDelegatedMail(second, '1', false, response)).toBe(false);
+		expect(allowsDelegatedMail(second, '1', true, next)).toBe(true);
+		expect(get(personalLease)).toBe(second);
+	});
+});
 
 describe('personal mailbox admission', () => {
 	it('binds just the verified primary, rechecks pairing and permits no forged lease', async () => {
