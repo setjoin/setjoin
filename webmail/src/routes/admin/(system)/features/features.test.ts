@@ -108,17 +108,29 @@ const unknown = toggle({
 
 let rows: TestToggle[];
 
-function allowConfig() {
-	jmapSession.set({
-		accounts: { a1: { name: 'admin@test', isPrimary: true } },
+function configSession(authorized = true) {
+	return {
+		username: 'operator@example.test', apiUrl: '/jmap', downloadUrl: '/download',
+		uploadUrl: '/upload', eventSourceUrl: '/events', state: 'fixture',
+		accounts: { a1: { name: 'operator@example.test', isPersonal: true, accountCapabilities: {} } },
 		primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
 		capabilities: {
 			'urn:ietf:params:jmap:core': {},
 			'urn:setjoin:params:jmap:mail': {
-				admin: { consoles: ['system'], permissions: ['system.config'] }
+				admin: { consoles: ['system'], permissions: authorized ? ['system.config'] : [] }
 			}
 		}
-	} as never);
+	};
+}
+
+function allowConfig() {
+	// A verified refresh returns the discovery document, not a methodResponses envelope.
+	const session = configSession();
+	jmapSession.set(session);
+	vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+		if (String(input) !== '/.well-known/jmap') throw new Error('Unexpected fixture request');
+		return Response.json(session);
+	}));
 }
 
 async function renderConfigured() {
@@ -384,6 +396,21 @@ describe('admin feature registry UI', () => {
 		await screen.findByText('The reloaded server state does not match the requested registry mode.');
 		expect(screen.getByRole('dialog', { name: 'Registry mode' })).toBeInTheDocument();
 		expect(screen.getByText('Observe')).toBeInTheDocument();
+	});
+
+	it('withholds a success claim when the confirmed change loses read-back permissions', async () => {
+		await renderConfigured();
+		const refresh = vi.fn(async () => Response.json(configSession(false)));
+		vi.stubGlobal('fetch', refresh);
+		await fireEvent.click(screen.getByRole('switch', { name: /feature\.imap/i }));
+		await fillAuditReason();
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		const notice = await screen.findByText(/configuration permission is no longer available/i);
+		expect(notice).not.toHaveTextContent(/no changes were applied/i);
+		expect(api.set).toHaveBeenCalledOnce();
+		expect(refresh).toHaveBeenCalledOnce();
+		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		expect(api.set).toHaveBeenCalledOnce();
 	});
 
 	it('reports a partially applied preset and preserves the audit dialog', async () => {
