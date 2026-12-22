@@ -64,7 +64,8 @@ pub async fn effective_caps(
 
 #[derive(Default)]
 pub struct Settings {
-    pub deleted_days: i32,
+    /// None means unavailable. An explicit zero disables scheduled purging.
+    pub deleted_days: Option<i32>,
     pub spam_days: i32,
     pub brand_name: String,
     pub brand_logo: String,
@@ -75,7 +76,6 @@ pub struct Settings {
 pub async fn settings(tx_factory: &TxFactory, read: &ReadCapability) -> Settings {
     let mailbox = read.mailbox().get();
     let mut s = Settings {
-        deleted_days: 30,
         spam_days: 30,
         ..Default::default()
     };
@@ -83,11 +83,17 @@ pub async fn settings(tx_factory: &TxFactory, read: &ReadCapability) -> Settings
         .run_mailbox_read_contract(read, &sql::SESSION_PURGE_DAYS, &[&mailbox])
         .await
     {
-        if let Some(row) = rows.first() {
+        if let [row] = rows.as_slice() {
+            s.deleted_days = row.try_get::<_, Option<i32>>(0).ok().flatten();
+        }
+    }
+    // A malformed spam setting must not hide a known deleted-items interval.
+    if let Ok(rows) = tx_factory
+        .run_mailbox_read_contract(read, &sql::SESSION_SPAM_PURGE_DAYS, &[&mailbox])
+        .await
+    {
+        if let [row] = rows.as_slice() {
             if let Ok(v) = row.try_get(0) {
-                s.deleted_days = v;
-            }
-            if let Ok(v) = row.try_get(1) {
                 s.spam_days = v;
             }
         }

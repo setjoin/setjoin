@@ -1009,8 +1009,11 @@ pub async fn seed(c: &Client, fx: &mut Fx, seed: Seed) -> Result<(), BoxError> {
                 ("deleted_items_purge_days", global),
                 ("spam_purge_days", Some(spam)),
             ] {
-                c.query_typed("DELETE FROM system_config WHERE key=$1", &[(&key, Type::TEXT)])
-                    .await?;
+                c.query_typed(
+                    "DELETE FROM system_config WHERE key=$1",
+                    &[(&key, Type::TEXT)],
+                )
+                .await?;
                 if let Some(raw) = value {
                     c.query_typed(
                         "INSERT INTO system_config(key,value) VALUES ($1,$2::text::jsonb)",
