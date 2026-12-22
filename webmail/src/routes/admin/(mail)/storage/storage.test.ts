@@ -95,6 +95,7 @@ describe('admin storage workflows', () => {
 		api.status.mockRejectedValueOnce(new Error('status unavailable'));
 		api.list.mockRejectedValueOnce(new Error('scan unavailable'));
 		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('scan unavailable'));
 		expect(screen.queryByText('Loading cluster status…')).not.toBeInTheDocument();
 	});

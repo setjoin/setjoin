@@ -1174,6 +1174,17 @@ const de: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.recovery_review.retry_status": "Clusterstatus erneut versuchen",
+  "admin.recovery_review.retry_scans": "Scanliste erneut versuchen",
+  "admin.recovery_review.loading_scans": "Scans werden geladen…",
+  "admin.recovery_review.last_updated": "Zuletzt aktualisiert {time}",
+  "admin.recovery_review.poll_failed": "Scan konnte nicht aktualisiert werden. Zuletzt um {time} als laufend bestätigt.",
+  "admin.recovery_review.retry_poll": "Scanstatus erneut versuchen",
+  "admin.recovery_review.retrying_poll": "Scanstatus wird erneut versucht…",
+  "admin.recovery_review.waiting": "Scanstatus wird geprüft…",
+  "admin.recovery_review.uncertain": "Scanstatus nicht bestätigt. Prüfen Sie vor einem neuen Start die Scanliste.",
+  "admin.recovery_review.unavailable": "Scandetails nicht verfügbar.",
+  "admin.recovery_review.denied": "Kein Zugriff auf Speicherberichte.",
   "admin.sidebar.title": "Verwaltung",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",

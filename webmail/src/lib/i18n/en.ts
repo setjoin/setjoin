@@ -1174,6 +1174,17 @@ const en: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.recovery_review.retry_status": "Retry cluster status",
+  "admin.recovery_review.retry_scans": "Retry scan list",
+  "admin.recovery_review.loading_scans": "Loading scans…",
+  "admin.recovery_review.last_updated": "Last updated {time}",
+  "admin.recovery_review.poll_failed": "Cannot update the scan. Last confirmed running at {time}.",
+  "admin.recovery_review.retry_poll": "Retry scan status",
+  "admin.recovery_review.retrying_poll": "Retrying scan status…",
+  "admin.recovery_review.waiting": "Checking scan status…",
+  "admin.recovery_review.uncertain": "Scan status is unconfirmed. Check the scan list before starting another scan.",
+  "admin.recovery_review.unavailable": "Scan details unavailable.",
+  "admin.recovery_review.denied": "Access to storage reports is unavailable.",
   "admin.sidebar.title": "Admin",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",

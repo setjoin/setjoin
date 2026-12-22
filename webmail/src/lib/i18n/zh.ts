@@ -1088,6 +1088,17 @@ const zh: Record<string, string> = {
   // ═══════════════════════════════════════════
 
   // ── B1: Admin Sidebar ──
+  "admin.recovery_review.retry_status": "重试集群状态",
+  "admin.recovery_review.retry_scans": "重试扫描列表",
+  "admin.recovery_review.loading_scans": "正在加载扫描…",
+  "admin.recovery_review.last_updated": "最后更新于 {time}",
+  "admin.recovery_review.poll_failed": "扫描进度更新失败。上次确认运行时间为 {time}。",
+  "admin.recovery_review.retry_poll": "重试扫描状态",
+  "admin.recovery_review.retrying_poll": "正在重试扫描状态…",
+  "admin.recovery_review.waiting": "正在核对扫描状态…",
+  "admin.recovery_review.uncertain": "尚未确认扫描状态。请先核对扫描清单，再启动新扫描。",
+  "admin.recovery_review.unavailable": "扫描详情暂不可用。",
+  "admin.recovery_review.denied": "当前无法查看存储报告。",
   "admin.sidebar.title": "管理后台",
   "admin.sidebar.dashboard": "仪表盘",
   "admin.sidebar.system": "系统",

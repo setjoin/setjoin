@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteDate } from 'svelte/reactivity';
 	import { formatBytes } from '$lib/utils/display';
 	import {
 		Card, Table, Tabs, Badge, Button, Dialog, Progress,
@@ -12,7 +13,8 @@
 	import { parseError } from '$lib/errors';
 	import { isUnavailableError } from '$lib/admin/unavailable';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { derived } from 'svelte/store';
+	import { adminConsoles, adminPermissions, authGeneration, user, hasPermission } from '$lib/stores/auth';
 	import {
 		adminStorageStatus,
 		adminStorageDRScanStart,
@@ -27,14 +29,38 @@
 
 	let status = $state<StorageStatus | null>(null);
 	let scans = $state<DRScan[]>([]);
-	let activeScan = $state<DRScan | null>(null);
-	let loading = $state(false);
-	let error = $state('');
-	let unavailableError = $state<unknown>(null);
+	let trackedScanId = $state<number | null>(null);
+	let trackedScan = $state<DRScan | null>(null);
+	let selectedScan = $state<DRScan | null>(null);
+	let lastUpdatedAt = $state<number | null>(null);
+	let selectedRequest = 0;
+	let detailsLoading = $state(false);
+	let detailsError = $state('');
+	let scope = 0;
+	let canView = $state(false);
+	let denied = $state(false);
+	let statusLoading = $state(false);
+	let scansLoading = $state(false);
+	let scansLoaded = $state(false);
+	let statusError = $state('');
+	let scansError = $state('');
+	let statusUnavailableError = $state<unknown>(null);
+	let scansUnavailableError = $state<unknown>(null);
+	let pollError = $state('');
+	let pollRetrying = $state(false);
+	let starting = $state(false);
 	let tab = $state<'status' | 'dr'>('status');
-	let pollInterval: ReturnType<typeof setInterval> | null = null;
 	let pendingReconcileScan = $state<DRScan | null>(null);
 	let reconciling = $state(false);
+	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	let pollingScanId: number | null = null;
+	let pollSequence = 0;
+	let inflightSequence: number | null = null;
+	let statusLoadSequence = 0;
+	let scansLoadSequence = 0;
+	let mounted = false;
+
+	const POLL_INTERVAL_MS = 3000;
 
 	const TAB_ITEMS: TabItem[] = [
 		{ id: 'status', label: 'Cluster status' },
@@ -59,81 +85,302 @@
 		{ key: 'actions', label: '', sortable: false },
 	];
 
+	function leaveScope() {
+		scope++;
+		stopPolling();
+		scansLoadSequence++;
+		statusLoadSequence++;
+		trackedScan = selectedScan = pendingReconcileScan = null;
+		trackedScanId = lastUpdatedAt = null;
+		status = null;
+		scans = [];
+		statusUnavailableError = scansUnavailableError = null;
+		pollError = statusError = scansError = detailsError = '';
+		scansLoaded = starting = reconciling = pollRetrying = detailsLoading = false;
+		scansLoading = statusLoading = false;
+		selectedRequest++;
+	}
+
+	function lostRead(e: unknown) {
+		const code = (e as { status?: number } | null)?.status;
+		if (code !== 401 && code !== 403) return false;
+		leaveScope();
+		denied = true;
+		canView = false;
+		return true;
+	}
+
 	onMount(() => {
-		loadStatus();
-		loadScans();
+		mounted = true;
+		// Both status and scan GETs have the mail-console gate. The two
+		// mutations have the separate system.config requirement.
+		const stop = derived(
+			[adminPermissions, adminConsoles, authGeneration, user],
+			([permissions, consoles, generation, actor]) => {
+				const readable = consoles.includes('mail') && [
+					'domains.read', 'queue.read', 'reports.read', 'mail.pipeline', 'mail.security'
+				].some((name) => hasPermission(permissions, name));
+				return readable ? JSON.stringify([generation, actor?.userId, actor?.email]) : '';
+			}
+		).subscribe((owner) => {
+			leaveScope();
+			canView = Boolean(owner);
+			denied = !canView;
+			if (canView) {
+				void loadStatus();
+				void loadScans();
+			}
+		});
 		return () => {
-			if (pollInterval) clearInterval(pollInterval);
+			mounted = false;
+			stop();
+			leaveScope();
 		};
 	});
 
+	function closeHistory() {
+		selectedRequest++;
+		selectedScan = null;
+		detailsLoading = false;
+		detailsError = '';
+	}
+
+	async function showHistory(scan: DRScan) {
+		if (!canView || scan.status === 'running') return;
+		const request = ++selectedRequest;
+		selectedScan = scan;
+		detailsError = '';
+		detailsLoading = !Array.isArray(scan.details);
+		if (!detailsLoading) return;
+		try {
+			const result = await adminStorageDRScanGet(scan.id);
+			if (!mounted || request !== selectedRequest) return;
+			if (result.id !== scan.id || result.status === 'running') {
+				detailsError = t('admin.recovery_review.unavailable');
+				return;
+			}
+			selectedScan = result;
+		} catch (e) {
+			if (mounted && request === selectedRequest && !lostRead(e)) {
+				detailsError = t('admin.recovery_review.unavailable');
+			}
+		} finally {
+			if (request === selectedRequest) detailsLoading = false;
+		}
+	}
+
 	async function loadStatus() {
+		if (!canView) return;
+		const request = ++statusLoadSequence;
+		statusLoading = true;
 		try {
-			status = await adminStorageStatus();
-			unavailableError = null;
-			error = '';
+			const next = await adminStorageStatus();
+			if (!mounted || request !== statusLoadSequence) return;
+			status = next;
+			statusUnavailableError = null;
+			statusError = '';
 		} catch (e) {
+			if (!mounted || request !== statusLoadSequence) return;
+			if (lostRead(e)) return;
 			if (isUnavailableError(e)) {
-				unavailableError = e;
-				error = '';
+				statusUnavailableError = e;
+				statusError = '';
 			} else {
-				error = parseError(e).message;
+				statusError = parseError(e).message;
+				statusUnavailableError = null;
 			}
+		} finally {
+			if (mounted && request === statusLoadSequence) statusLoading = false;
 		}
 	}
 
-	async function loadScans() {
+	async function loadScans(confirmedTerminal?: DRScan) {
+		if (!canView) return;
+		const request = ++scansLoadSequence;
+		scansLoading = true;
 		try {
-			scans = await adminStorageDRScanList();
-			const running = scans.find(s => s.status === 'running');
+			let list = await adminStorageDRScanList();
+			if (!mounted || request !== scansLoadSequence) return;
+			if (!Array.isArray(list) || list.some((r) => !Number.isSafeInteger(r.id) || r.id <= 0 ||
+					!['running','completed','failed'].includes(r.status))) {
+				scansError = t('admin.recovery_review.uncertain');
+				return;
+			}
+			if (confirmedTerminal) {
+				const existing = list.find((s) => s.id === confirmedTerminal.id);
+				const terminal =
+					existing && confirmedTerminal.details === undefined && existing.details !== undefined
+						? { ...confirmedTerminal, details: existing.details }
+						: confirmedTerminal;
+				list = existing
+					? list.map((s) => (s.id === confirmedTerminal.id ? terminal : s))
+					: [terminal, ...list];
+			}
+			scans = list;
+			scansLoaded = true;
+			scansError = '';
+			scansUnavailableError = null;
+
+			const running = list.find((s) => s.status === 'running') ?? null;
 			if (running) {
-				activeScan = running;
-				startPolling();
-			} else if (activeScan?.status === 'running') {
-				activeScan = scans.find(s => s.id === activeScan!.id) || null;
+				if (trackedScanId !== running.id) {
+					stopPolling();
+					trackedScanId = running.id;
+					trackedScan = running;
+					lastUpdatedAt = Date.now();
+					pollError = '';
+				} else if (!trackedScan) {
+					trackedScan = running;
+					lastUpdatedAt = Date.now();
+				}
+				if (!pollError) ensurePolling(running.id);
+				return;
 			}
+
+			if (trackedScanId !== null) {
+				const trackedResult = list.find((s) => s.id === trackedScanId);
+				if (trackedResult) {
+					stopPolling();
+					trackedScanId = null;
+					trackedScan = null;
+					pollError = '';
+					return;
+				}
+				if (!pollError && trackedScan?.status === 'running') ensurePolling(trackedScanId);
+				return;
+			}
+
+			stopPolling();
 		} catch (e) {
+			if (!mounted || request !== scansLoadSequence) return;
+			if (lostRead(e)) return;
 			if (isUnavailableError(e)) {
-				if (!unavailableError) unavailableError = e;
+				scansUnavailableError = e;
+				scansError = '';
 			} else {
-				error = parseError(e).message;
+				scansError = parseError(e).message;
+				scansUnavailableError = null;
 			}
+		} finally {
+			if (mounted && request === scansLoadSequence) scansLoading = false;
 		}
 	}
 
-	function retryLoad() {
-		unavailableError = null;
-		error = '';
-		void loadStatus();
-		void loadScans();
+	function stopPolling() {
+		pollSequence += 1;
+		pollingScanId = null;
+		if (pollTimer !== null) {
+			clearInterval(pollTimer);
+			pollTimer = null;
+		}
 	}
 
-	function startPolling() {
-		if (pollInterval) clearInterval(pollInterval);
-		pollInterval = setInterval(async () => {
-			if (activeScan) {
-				try {
-					const updated = await adminStorageDRScanGet(activeScan.id);
-					activeScan = updated;
-					if (updated.status !== 'running') {
-						clearInterval(pollInterval!);
-						pollInterval = null;
-						await loadScans();
-					}
-				} catch { /* ignore */ }
+	function ensurePolling(scanId: number) {
+		if (!mounted || !canView || trackedScanId !== scanId) return;
+		if (pollTimer !== null && pollingScanId === scanId) return;
+		stopPolling();
+		pollingScanId = scanId;
+		const sequence = pollSequence;
+		pollTimer = setInterval(() => {
+			void pollTrackedScan(scanId, sequence);
+		}, POLL_INTERVAL_MS);
+	}
+
+	async function pollTrackedScan(scanId: number, sequence: number): Promise<void> {
+		if (!mounted || sequence !== pollSequence || trackedScanId !== scanId) return;
+		if (!canView) {
+			stopPolling();
+			return;
+		}
+		if (inflightSequence === sequence) return;
+		inflightSequence = sequence;
+		try {
+			const updated = await adminStorageDRScanGet(scanId);
+			if (!mounted || sequence !== pollSequence || trackedScanId !== scanId) return;
+			if (!canView) {
+				stopPolling();
+				return;
 			}
-		}, 3000);
+			if (updated.id !== scanId || !['running', 'failed', 'completed'].includes(updated.status)) {
+				pollError = t('admin.recovery_review.uncertain');
+				stopPolling();
+				return;
+			}
+			trackedScan = updated;
+			lastUpdatedAt = Date.now();
+			pollError = '';
+			if (updated.status !== 'running') {
+				if (!selectedScan || selectedScan.id === updated.id) {
+					selectedRequest++;
+					detailsError = '';
+					detailsLoading = false;
+					selectedScan = updated;
+				}
+				scans = scans.some((s) => s.id === updated.id)
+					? scans.map((s) => (s.id === updated.id ? updated : s))
+					: [updated, ...scans];
+				stopPolling();
+				trackedScanId = null;
+				trackedScan = null;
+				await loadScans(updated);
+			}
+		} catch (e) {
+			if (!mounted || sequence !== pollSequence || trackedScanId !== scanId) return;
+			if (!canView) {
+				stopPolling();
+				return;
+			}
+			if (lostRead(e)) return;
+			pollError = parseError(e).message;
+			stopPolling();
+		} finally {
+			if (inflightSequence === sequence) inflightSequence = null;
+		}
+	}
+
+	async function retryTrackedScan() {
+		if (trackedScanId === null || pollRetrying || !mounted || !canView) return;
+		const scanId = trackedScanId;
+		pollRetrying = true;
+		try {
+			ensurePolling(scanId);
+			await pollTrackedScan(scanId, pollSequence);
+		} finally {
+			pollRetrying = false;
+		}
 	}
 
 	async function startDRScan() {
-		loading = true;
+		if (!canView || !scansLoaded || scansLoading || scansError || scansUnavailableError || starting || trackedScanId !== null || scans.some((s) => s.status === 'running')) return;
+		if (!hasPermission($adminPermissions, 'system.config')) return;
+		starting = true;
+		const owner = scope;
+		let startedId: number | null = null;
 		try {
 			const res = await adminStorageDRScanStart();
-			activeScan = await adminStorageDRScanGet(res.id);
-			startPolling();
-			await loadScans();
-		} catch (e) { error = parseError(e).message; }
-		finally { loading = false; }
+			if (owner !== scope) return;
+			if (!Number.isSafeInteger(res.id) || res.id <= 0) {
+				scansError = t('admin.recovery_review.uncertain');
+				return;
+			}
+			startedId = res.id;
+			if (!mounted || !hasPermission($adminPermissions, 'system.config')) return;
+			stopPolling();
+			trackedScanId = res.id;
+			trackedScan = null;
+			lastUpdatedAt = Date.now();
+			pollError = '';
+			ensurePolling(res.id);
+			await pollTrackedScan(res.id, pollSequence);
+			if (mounted && owner === scope && hasPermission($adminPermissions, 'system.config') && trackedScanId !== null) await loadScans();
+		} catch (e) {
+			if (!mounted) return;
+			if (owner !== scope) return;
+			if (startedId === null) scansError = t('admin.recovery_review.uncertain');
+			else if (hasPermission($adminPermissions, 'system.config')) pollError = parseError(e).message;
+		} finally {
+			if (owner === scope) starting = false;
+		}
 	}
 
 	function reconcileScan(scan: DRScan) {
@@ -141,22 +388,28 @@
 	}
 
 	async function confirmReconcile() {
-		if (!pendingReconcileScan || reconciling) return;
+		if (!pendingReconcileScan || reconciling || !hasPermission($adminPermissions, 'system.config')) return;
 		const scan = pendingReconcileScan;
+		const owner = scope;
 		reconciling = true;
 		try {
 			const res = await adminStorageDRScanReconcile(scan.id);
+			if (!mounted || owner !== scope || !hasPermission($adminPermissions, 'system.config')) return;
 			pendingReconcileScan = null;
 			await loadScans();
-			if (activeScan?.id === scan.id) {
-				activeScan = await adminStorageDRScanGet(scan.id);
+			if (!mounted || owner !== scope) return;
+			if (selectedScan?.id === scan.id) {
+				const refreshed = scans.find((s) => s.id === scan.id);
+				if (refreshed) await showHistory(refreshed);
+				if (!mounted || owner !== scope) return;
 			}
 			showToast(`Re-imported ${res.reimported} objects.`);
 		} catch (e) {
-			error = parseError(e).message;
+			if (!mounted || owner !== scope || !hasPermission($adminPermissions, 'system.config')) return;
+			scansError = parseError(e).message;
 			pendingReconcileScan = null;
 		} finally {
-			reconciling = false;
+			if (owner === scope) reconciling = false;
 		}
 	}
 
@@ -193,15 +446,36 @@
 <h2 class="sr-only">{tab === 'status' ? 'Cluster status' : 'Disaster recovery'}</h2>
 <Tabs items={TAB_ITEMS} active={tab} onChange={(id: string) => (tab = id as 'status' | 'dr')} />
 
-{#if unavailableError}
-	<AdminUnavailableState error={unavailableError} onRetry={retryLoad} />
-{:else if error}
-	<p class="storage-error" role="alert">{error}</p>
+{#if denied}
+	<p class="storage-error" role="alert">{t('admin.recovery_review.denied')}</p>
+{/if}
+{#if statusUnavailableError}
+	<AdminUnavailableState error={statusUnavailableError} onRetry={loadStatus} />
+{/if}
+{#if statusError || scansError}
+	<div class="storage-error" role="alert">
+		{#if statusError}
+			<div class="storage-error-row">
+				<span>{statusError}</span>
+				<Button variant="secondary" size="sm" onclick={loadStatus} disabled={statusLoading}>
+					{t('admin.recovery_review.retry_status')}
+				</Button>
+			</div>
+		{/if}
+		{#if scansError}
+			<div class="storage-error-row">
+				<span>{scansError}</span>
+				<Button variant="secondary" size="sm" onclick={() => { void loadScans(); }} disabled={scansLoading}>
+					{t('admin.recovery_review.retry_scans')}
+				</Button>
+			</div>
+		{/if}
+	</div>
 {/if}
 
 {#if tab === 'status'}
 	{#if !status}
-		{#if !unavailableError && !error}
+		{#if statusLoading}
 			<div class="storage-loading">
 				<Spinner size={28} />
 				<div>Loading cluster status…</div>
@@ -319,8 +593,13 @@
 {:else}
 	<Card title="Disaster recovery scans">
 		{#snippet actions()}
-			<Button variant="primary" size="sm" onclick={startDRScan} disabled={loading || activeScan?.status === 'running' || !hasPermission($adminPermissions, 'system.config')}>
-				{loading ? 'Starting…' : 'Start DR scan'}
+			<Button
+				variant="primary"
+				size="sm"
+				onclick={startDRScan}
+				disabled={!canView || !scansLoaded || scansLoading || !!scansError || !!scansUnavailableError || starting || trackedScanId !== null || scans.some((s) => s.status === 'running') || !hasPermission($adminPermissions, 'system.config')}
+			>
+				{starting ? 'Starting…' : 'Start DR scan'}
 			</Button>
 		{/snippet}
 		{#snippet children()}
@@ -328,21 +607,50 @@
 		{/snippet}
 	</Card>
 
-	{#if activeScan?.status === 'running'}
-		{@const a = activeScan}
+	{#if scansUnavailableError}
+		<AdminUnavailableState error={scansUnavailableError} onRetry={() => { void loadScans(); }} />
+	{:else if scansLoading && scans.length === 0 && !scansError}
+		<div class="storage-loading">
+			<Spinner size={28} />
+			<div>{t('admin.recovery_review.loading_scans')}</div>
+		</div>
+	{/if}
+
+	{#if trackedScanId !== null}
 		<div class="card-stack">
-			<Card title={`Scan #${a.id} in progress`}>
+			<Card title={`Scan #${trackedScan ? trackedScan.id : trackedScanId} in progress`}>
 				{#snippet children()}
-					<Progress value={100} label="Scan in progress" />
-					<p class="scan-progress-meta">Scanned: {a.totalScanned.toLocaleString()} objects</p>
+					{#if trackedScan}
+						<Progress value={0} label="Scan in progress" indeterminate={true} />
+						<p class="scan-progress-meta">Scanned: {trackedScan.totalScanned.toLocaleString()} objects</p>
+						{#if lastUpdatedAt}
+							<p class="scan-progress-meta">{t('admin.recovery_review.last_updated', { time: new SvelteDate(lastUpdatedAt).toLocaleString() })}</p>
+						{/if}
+					{/if}
+					{#if !trackedScan && !pollError}
+						<p role="status">{t('admin.recovery_review.waiting')}</p>
+					{/if}
+					{#if pollError}
+						<div class="scan-poll-error" role="alert">
+							<span>{trackedScan ? t('admin.recovery_review.poll_failed', { time: lastUpdatedAt ? new SvelteDate(lastUpdatedAt).toLocaleString() : '—' }) : t('admin.recovery_review.uncertain')}</span>
+							<Button
+								variant="secondary"
+								size="sm"
+								onclick={retryTrackedScan}
+								disabled={pollRetrying || trackedScanId === null || !canView}
+							>
+								{pollRetrying ? t('admin.recovery_review.retrying_poll') : t('admin.recovery_review.retry_poll')}
+							</Button>
+						</div>
+					{/if}
 				{/snippet}
 			</Card>
 		</div>
 	{/if}
 
-	{#if scans.length === 0}
+	{#if trackedScanId === null && scansLoaded && scans.length === 0 && !scansError && !scansUnavailableError}
 		<EmptyState title="No DR scans yet. Start one to verify blob storage integrity." watermark={true} />
-	{:else}
+	{:else if scans.length > 0}
 		<div class="card-stack">
 			<Card flush={true}>
 				{#snippet children()}
@@ -368,7 +676,7 @@
 									{#if scan.status === 'completed' && scan.orphanedCount > 0 && scan.reimportedCount === 0}
 										<Button variant="primary" size="sm" onclick={() => reconcileScan(scan)} disabled={!hasPermission($adminPermissions, 'system.config')}>Reconcile</Button>
 									{/if}
-									<Button variant="ghost" size="sm" onclick={() => { activeScan = scan; }}>Details</Button>
+									<Button variant="ghost" size="sm" onclick={() => showHistory(scan)} disabled={scan.status === 'running'}>Details</Button>
 								</div>
 							{/if}
 						{/snippet}
@@ -378,12 +686,12 @@
 		</div>
 	{/if}
 
-	{#if activeScan && activeScan.status !== 'running'}
-		{@const a = activeScan}
+	{#if selectedScan && selectedScan.status !== 'running'}
+		{@const a = selectedScan}
 		<div class="card-stack">
 			<Card title={`Scan #${a.id} details`}>
 				{#snippet actions()}
-					<Button variant="ghost" size="sm" onclick={() => (activeScan = null)}>Close</Button>
+					<Button variant="ghost" size="sm" onclick={closeHistory}>Close</Button>
 				{/snippet}
 				{#snippet children()}
 					<dl class="kv">
@@ -393,11 +701,16 @@
 						<div><dt>Missing</dt><dd>{a.missingCount}</dd></div>
 						<div><dt>Reimported</dt><dd>{a.reimportedCount}</dd></div>
 					</dl>
-					{#if a.details && a.details.length > 0}
+					{#if detailsLoading}
+						<p role="status">{t('admin.recovery_review.waiting')}</p>
+					{:else if detailsError}
+						<p role="alert">{detailsError}</p>
+						<Button variant="secondary" size="sm" onclick={() => showHistory(a)}>{t('common.retry')}</Button>
+					{:else if a.details && a.details.length > 0}
 						<details class="scan-details">
 							<summary>Show {a.details.length} details</summary>
 							<ul class="detail-list">
-								{#each a.details as d}
+								{#each a.details as d, index (index)}
 									<li class="detail-row">
 										<code class="mono">{d.sha256}</code>
 										<Badge variant={issueVariant(d.issue)} label={d.issue} />
@@ -464,6 +777,17 @@
 		border-radius: var(--radius-sm);
 		padding: 8px 12px;
 		margin: 12px 0;
+	}
+
+	.storage-error-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-3);
+	}
+
+	.storage-error-row + .storage-error-row {
+		margin-top: var(--space-2);
 	}
 
 	.storage-loading {
@@ -634,6 +958,20 @@
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
+	}
+	.scan-poll-error {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+		margin-top: var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-sm);
+		color: var(--danger-fg);
+		background: var(--danger-bg);
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
 	}
 
 	.scan-actions {
