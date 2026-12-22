@@ -4,7 +4,7 @@
 -- point of jmap_email_* is mailbox-scoped (R1/R3) — divergent ids prove a stray
 -- user_id = p_mailbox_id predicate would match zero rows and fail, not pass.
 BEGIN;
-SELECT plan(43);
+SELECT plan(54);
 
 -- Primary account (owning user has a DIVERGENT id from the mailbox).
 CREATE TEMP TABLE _acct AS SELECT mk_account('emluser') AS mb_id;
@@ -435,6 +435,29 @@ SELECT is(
       repeat('c', 64))::JSONB)
    -> 'notCreated' -> 'att-ghost' ->> 'type'),
   'invalidAttachments', 'an unknown blobId is refused with a clear SetError');
+
+-- #924. Only a genuine boolean admits this discriminator. Exercise the
+-- existing query directly, including a text filter and an otherwise fast list.
+SELECT mk_account('all-mail-types') AS types_box \gset
+SELECT jmap_email_state AS before_query FROM mailboxes WHERE id=:types_box \gset
+SELECT throws_ok(
+    format('SELECT jmap_email_query(%s,%L::jsonb)', :types_box, jsonb_build_object('inAllMail', supplied)),
+    'BZ040', NULL::text, 'malformed inAllMail rejected: ' || kind)
+FROM (VALUES
+    ('null', 'null'::jsonb), ('string true', '"true"'), ('string false', '"false"'),
+    ('zero', '0'), ('one', '1'), ('array', '[]'), ('object', '{}')
+) AS invalid(kind,supplied);
+SELECT throws_ok(
+    format('SELECT jmap_email_query(%s,%L::jsonb)', :types_box, '{"inAllMail":"true","text":"compass"}'),
+    'BZ040', NULL::text, 'text cannot conceal a malformed All Mail value');
+SELECT throws_ok(
+    format('SELECT jmap_email_query(%s,%L::jsonb)', :types_box,
+           jsonb_build_object('inAllMail',1,'inMailbox',get_tag_id('Inbox',:types_box)::text)),
+    'BZ040', NULL::text, 'numeric label scope cannot conceal a malformed All Mail value');
+SELECT throws_ok($$SELECT jmap_email_query(-1,'{"inAllMail":"invalid"}')$$,
+                 'BZ006','Account not found','mailbox admission precedes filter validation');
+SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id=:types_box), :before_query::bigint,
+          'failed reads must not advance the mailbox state');
 
 SELECT * FROM finish();
 ROLLBACK;
