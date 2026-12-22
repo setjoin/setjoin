@@ -61,8 +61,22 @@ and Playwright skip reason, with its own command and prerequisites under
 installation result must come from that dedicated lane. The live gateway browser
 run sets `E2E_CSP_REQUIRE_GATEWAY_HEADER=1` so `csp.spec.ts` checks the actual
 `Content-Security-Policy` response header; the standalone static CSP run checks
-only the meta policy and always starts a fresh loopback server through
+the meta policy and the standalone response matrix using a fresh loopback server through
 `scripts/ci/playwright-supported.sh`.
+
+## Continuation document
+
+For the [auth compatibility check](../../server/bins/auth/DOX.md#continuation-compatibility),
+run `npm run build` then `npm run test:e2e:csp -- --retries=0` from `webmail/`.
+The [spec](csp.spec.ts) loads the [checked template](fixtures/handoffDocument.ts)
+from the same checkout and intercepts the entire loopback origin. No provider
+receives a request. Test the form and a blank document separately, each with
+script execution on and off. Only the historical controls must report the
+two old directive errors. The current documents must be clean. Require one
+automatic submission with scripting, one keyboard submission without it,
+the same two inert fields and no Referer. An unregistered inline marker must
+remain inert in its own negative control. The compiled HTTP suite checks
+the actual responses separately. Preserve the original failed results.
 
 ## CI posture & graduation criteria
 

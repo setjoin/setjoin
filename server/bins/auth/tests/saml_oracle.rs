@@ -1,9 +1,9 @@
 //! SAML SP login, assertion handling and active-session link management.
 use crate::saml::*;
-#[path="saml_oracle/public.rs"]
-mod public;
 #[path = "saml_oracle/link_begin.rs"]
 mod link_begin;
+#[path = "saml_oracle/public.rs"]
+mod public;
 #[path = "saml_oracle/unlink.rs"]
 mod unlink;
 #[tokio::test]
@@ -12,14 +12,17 @@ async fn disabled_saml_routes_are_native_not_found() {
     let auth = auth_server(Arc::new(AuthServer::new_with_worker(
         setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap(),
         setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
-    ))).await;
+    )))
+    .await;
     for (method, path) in [
         ("GET", "/auth/saml/missing/login"),
         ("GET", "/auth/saml/missing/metadata"),
         ("POST", "/auth/saml/missing/acs"),
     ] {
-        let response = request(auth.addr,method,path,String::new(),&[]).await.unwrap();
-        verify(path,response,not_found()).unwrap();
+        let response = request(auth.addr, method, path, String::new(), &[])
+            .await
+            .unwrap();
+        verify(path, response, not_found()).unwrap();
     }
     auth.close().await;
 }
@@ -32,6 +35,51 @@ async fn login_redirect_success() {
 #[tokio::test]
 async fn login_post_success() {
     public::login("post").await.unwrap();
+}
+
+#[tokio::test]
+async fn handoff_direct_get() -> Result<(), Err> {
+    public::handoff(flows::LoginRoute::Direct, "GET").await
+}
+
+#[tokio::test]
+async fn handoff_direct_head() -> Result<(), Err> {
+    public::handoff(flows::LoginRoute::Direct, "HEAD").await
+}
+
+#[tokio::test]
+async fn handoff_direct_link() -> Result<(), Err> {
+    link_begin::post_handoff(flows::LoginRoute::Direct).await
+}
+
+#[tokio::test]
+async fn handoff_combined_get() -> Result<(), Err> {
+    public::handoff(flows::LoginRoute::CoLocated, "GET").await
+}
+
+#[tokio::test]
+async fn handoff_combined_head() -> Result<(), Err> {
+    public::handoff(flows::LoginRoute::CoLocated, "HEAD").await
+}
+
+#[tokio::test]
+async fn handoff_combined_link() -> Result<(), Err> {
+    link_begin::post_handoff(flows::LoginRoute::CoLocated).await
+}
+
+#[tokio::test]
+async fn handoff_remote_get() -> Result<(), Err> {
+    public::handoff(flows::LoginRoute::Remote, "GET").await
+}
+
+#[tokio::test]
+async fn handoff_remote_head() -> Result<(), Err> {
+    public::handoff(flows::LoginRoute::Remote, "HEAD").await
+}
+
+#[tokio::test]
+async fn handoff_remote_link() -> Result<(), Err> {
+    link_begin::post_handoff(flows::LoginRoute::Remote).await
 }
 
 #[tokio::test]
@@ -168,4 +216,4 @@ async fn metadata_ssrf_private_literal_and_dns() {
 
 unlink_floor!(unlink_floor_invalid_owner, "invalid-owner");
 
-unlink_floor!(unlink_releases_owned_realtime_connections,"realtime");
+unlink_floor!(unlink_releases_owned_realtime_connections, "realtime");
