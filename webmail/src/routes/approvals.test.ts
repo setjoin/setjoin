@@ -412,6 +412,25 @@ describe('Approvals App', () => {
 		expect(screen.getByRole('option')).toHaveTextContent('Cancelled');
 	});
 
+	it('retains each request comment draft when switching without submitting', async () => {
+		vi.useRealTimers();
+		const first = PENDING_ROW;
+		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		const onDecision = vi.fn(async () => Response.json({ status: 'applied' }));
+		mockFetch({ pendingForMe: [first, second], onDecision });
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(first.subject));
+		const firstComment = screen.getByLabelText('Comment');
+		await fireEvent.input(firstComment, { target: { value: 'Confirm role duration before approval' } });
+		expect(firstComment).toHaveValue('Confirm role duration before approval');
+		await fireEvent.click(screen.getByText(second.subject));
+		expect(screen.getByLabelText('Comment')).toHaveValue('');
+		await fireEvent.click(screen.getByText(first.subject));
+		expect(screen.getByLabelText('Comment')).toHaveValue('Confirm role duration before approval');
+		expect(screen.getByRole('button', { name: `Approve: ${first.subject}` })).toBeEnabled();
+		expect(onDecision).not.toHaveBeenCalled();
+	});
+
 	it('i18n keys resolve in en, de, zh — no missing-key fallback', () => {
 		for (const key of APPROVAL_KEYS) {
 			// en

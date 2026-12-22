@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ChatApp from './ChatApp.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
 import type { Conversation } from '$lib/chat/api';
@@ -306,6 +306,33 @@ describe('ChatApp', () => {
 		await waitFor(() => expect(screen.getByText('random')).toBeTruthy());
 		await fireEvent.click(screen.getByText('Join'));
 		await waitFor(() => expect(joinChannel).toHaveBeenCalledWith(5));
+	});
+
+	it('clears stale browse rows and offers local retry after reopening with a failed load', async () => {
+		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
+		browseChannels
+			.mockResolvedValueOnce([{ channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false }])
+			.mockRejectedValueOnce(new Error('browse failed'))
+			.mockResolvedValueOnce([{ channelId: 6, name: 'fresh', topic: null, memberCount: 2, joined: false }]);
+		render(ChatApp);
+		await waitFor(() => expect(screen.getByText('No channels yet')).toBeTruthy());
+
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Browse channels' })[0]);
+		await waitFor(() => expect(screen.getByText('random')).toBeTruthy());
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Browse channels' })[0]);
+		await waitFor(() => expect(browseChannels).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByText('random')).toBeNull());
+		const dialog = screen.getByRole('dialog');
+		expect(await within(dialog).findByRole('alert')).toBeVisible();
+		expect(dialog.textContent).not.toMatch(/no public channels|nothing to show/i);
+		const retry = within(dialog).getByRole('button', { name: /retry|try again|reload/i });
+		await fireEvent.click(retry);
+		await waitFor(() => expect(browseChannels).toHaveBeenCalledTimes(3));
+		await waitFor(() => expect(screen.getByText('fresh')).toBeTruthy());
+		expect(screen.queryByText('random')).toBeNull();
 	});
 
 	it('opens a DM from numeric user ids', async () => {

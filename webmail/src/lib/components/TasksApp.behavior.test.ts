@@ -644,4 +644,26 @@ describe('TasksApp behavior', () => {
 		expect(screen.queryByText(/create your first task/i)).toBeNull();
 		expect(screen.queryByText(/no tasks match/i)).toBeNull();
 	});
+
+	it('confirms deleting a personal task, shows its exact title, and preserves focus on cancel', async () => {
+		render(TasksApp);
+		const deleteButton = await screen.findByRole('button', { name: 'Delete task — Prepare launch' });
+		await vi.waitFor(() => expect(deleteButton).toBeEnabled());
+		deleteButton.focus();
+		expect(deleteButton).toHaveFocus();
+		await fireEvent.click(deleteButton);
+
+		const dialog = screen.getByRole('dialog');
+		const title = within(dialog).getByText(/(?:^|[^\w])Prepare launch(?:$|[^\w])/);
+		expect(title).toBeVisible();
+		expect(within(dialog).queryByText(/Notify support/)).toBeNull();
+		expect(h.deleteTask).not.toHaveBeenCalled();
+		expect(h.showToast).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await vi.waitFor(() => expect(deleteButton).toHaveFocus());
+		expect(h.deleteTask).not.toHaveBeenCalled();
+		expect(h.showToast).not.toHaveBeenCalled();
+	});
 });
