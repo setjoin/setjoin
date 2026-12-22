@@ -247,6 +247,15 @@ describe('createReceiptTracker', () => {
     expect(tracker.job).toMatchObject({ id: '55', status: 'pending' });
     expect(tracker.notice).not.toBe('');
     expect(tracker.notice).not.toContain('raw upload failure');
+    read.mockResolvedValueOnce(fresh);
+    await tracker.check();
+    expect(tracker.createdId).toBe('55');
+    expect(tracker.uploadIssue).toBe(true);
+    expect(tracker.step).toBe('blocked');
+    read.mockResolvedValueOnce(job('completed', '55'));
+    await tracker.check();
+    expect(tracker.job?.id).toBe('55');
+    expect(tracker.uploadIssue).toBe(true);
     await tracker.start({ source_type: 'imap|ics' }, file, null, () => true);
     expect(post).toHaveBeenCalledTimes(1);
   });
@@ -262,6 +271,10 @@ describe('createReceiptTracker', () => {
     expect(tracker.createdId).toBe('55'); expect(tracker.step).toBe('blocked');
     expect(tracker.stale).toBe(true); expect(tracker.job).toMatchObject({ id: '55', status: 'pending' });
     expect(tracker.job?.id).not.toBe('42');
+    await tracker.check();
+    expect(tracker.job?.id).toBe('55');
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
     await tracker.start({ source_type: 'imap' }, null, null, () => true);
     expect(post).toHaveBeenCalledTimes(1);
   });

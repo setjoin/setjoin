@@ -13,7 +13,7 @@ const completedIcs = {
 	status: 'completed',
 	id: '42',
 	sources: ['ics'],
-	progress: { 'ics.imported': 8, 'ics.skipped': 2 },
+	progress: { ics: { imported: 8, skipped: 2 } },
 } as const;
 
 const calendarImported = /imported\s+8\b/i;
@@ -70,6 +70,7 @@ describe('migration latest receipt', () => {
 	});
 
 	it.each([
+		['flat progress keys', { ...completedIcs, progress: { 'ics.imported': 8 } }],
 		['hidden legacy completion', { status: 'none' }],
 		['legacy completion shape', { status: 'completed', progress: { ics: { imported: 8, skipped: 2 } } }],
 	])('treats a %s without projection as unavailable', async (_label: string, body: unknown) => {
