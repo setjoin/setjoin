@@ -339,6 +339,16 @@ impl ThreatAdapter for RecordingThreat {
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// Observe the real listener without repopulating the cache while waiting.
+// A missing subscription or notification must fail on the first attempt.
+async fn wait_for_group_cache(resolver: &GroupResolver, expected: usize, phase: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while resolver.cached_len() != expected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(resolver.cached_len(), expected, "{phase}");
+}
+
 #[tokio::test]
 async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalidation() {
     let _serial = SERIAL.lock().await;
@@ -615,17 +625,21 @@ async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalida
 
     // Live LISTEN invalidation proof (per-user AND user_id IS NULL -> all:true).
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let listen_task = tokio::spawn(resolver.clone().listen(db.dsn.clone(), stop_rx));
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // #887. The completed concurrent reads fill the two-entry LRU. The
+    // listener clears it only after LISTEN succeeds (subscribe-before-refresh).
+    assert_eq!(resolver.cached_len(), 2, "pre-subscription cache");
+    let listen_task = tokio::spawn(resolver.clone().listen(db.direct.clone(), stop_rx));
+    wait_for_group_cache(&resolver, 0, "initial LISTEN refresh").await;
 
     // Populate cache for a1 & a2
     assert_eq!(resolver.resolve(a1.user).await.unwrap().ca_groups.len(), 1);
-    assert_eq!(resolver.resolve(a2.user).await.unwrap().ca_groups.len(), 0);
+    let unaffected = resolver.resolve(a2.user).await.unwrap();
+    assert_eq!(unaffected.ca_groups.len(), 0);
     assert_eq!(resolver.cached_len(), 2);
 
     // Wave 2.1 (#548): app_notify unconditionally writes notify_intents; record
     // cursor before mutations and flush the emitted intents for ListenHub/LISTEN.
-    let mut since_intent_id: i64 = owner
+    let since_intent_id: i64 = owner
         .query_one(
             "SELECT COALESCE(MAX(id), 0)::bigint FROM public.notify_intents \
               WHERE channel = 'group_membership_changed'",
@@ -643,8 +657,13 @@ async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalida
         )
         .await
         .unwrap();
-    since_intent_id = flush_group_membership_intents!(&owner, since_intent_id);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let user_intent_id = flush_group_membership_intents!(&owner, since_intent_id);
+    assert!(user_intent_id > since_intent_id, "no per-user intent");
+    wait_for_group_cache(&resolver, 1, "per-user invalidation").await;
+    assert!(
+        Arc::ptr_eq(&unaffected, &resolver.resolve(a2.user).await.unwrap()),
+        "the unrelated membership must remain cached"
+    );
     assert_eq!(
         resolver.resolve(a1.user).await.unwrap().ca_groups.len(),
         0,
@@ -652,7 +671,6 @@ async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalida
     );
 
     // Group-wide invalidation (user_id IS NULL): soft-delete dir_static -> emits {"all":true} -> invalidate_all()
-    let _ = resolver.resolve(a2.user).await.unwrap();
     assert_eq!(resolver.cached_len(), 2);
     owner
         .execute(
@@ -661,8 +679,9 @@ async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalida
         )
         .await
         .unwrap();
-    let _ = flush_group_membership_intents!(&owner, since_intent_id);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let global_intent_id = flush_group_membership_intents!(&owner, user_intent_id);
+    assert!(global_intent_id > user_intent_id, "no group-wide intent");
+    wait_for_group_cache(&resolver, 0, "group-wide invalidation").await;
     assert_eq!(
         resolver.cached_len(),
         0,
@@ -671,8 +690,14 @@ async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalida
     let m_after = resolver.resolve(a1.user).await.unwrap();
     assert!(!m_after.has_directory_group(DirectoryGroupId::new(dir_static).unwrap()));
 
-    let _ = stop_tx.send(());
-    let _ = listen_task.await;
+    assert!(stop_tx.send(()).is_ok(), "listener exited before shutdown");
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), listen_task).await,
+            Ok(Ok(()))
+        ),
+        "group listener failed to stop cleanly"
+    );
 
     // Fail-closed proof: unreachable DB returns Err(GroupResolveError::Unavailable), NEVER empty Vec!
     let bad_pool = AppPool::from_dsn(
