@@ -4,7 +4,7 @@
 use crate::fake_imap;
 use fake_imap::{folder, message, FakeImap};
 use setjoin_admin_adapters::migration_runner::{
-    Batch, Checkpoint, Dialer, ImapConfig, ImapConnector,
+    Batch, Change, Checkpoint, Dialer, ImapConfig, ImapConnector,
 };
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -49,7 +49,19 @@ async fn all(c: &mut ImapConnector) -> Result<Vec<Batch>, String> {
 
 #[tokio::test]
 async fn pages_folders_and_tags() {
-    let many: Vec<_> = (1..=205).map(|u| message(u, "bulk", "x")).collect();
+    let many: Vec<_> = (1..=205)
+        .map(|uid| {
+            let mut m = message(uid, "bulk", "x");
+            m.flags = match uid {
+                100 => vec![r"\sEeN", r"\Seen"],
+                101 => vec![r"\fLAgGed"],
+                200 => vec![r"\Flagged", r"\Seen"],
+                201 => vec![r"\SeenLater", r"\FlaggedExtra", r"\Deleted", r"\Draft"],
+                _ => vec![],
+            };
+            m
+        })
+        .collect();
     let server = FakeImap::start(
         "127.0.0.1:0",
         "alice",
@@ -95,6 +107,21 @@ async fn pages_folders_and_tags() {
     assert_eq!(batches[1].items[0].tags, ["Sent"]);
     assert_eq!(batches[2].items[0].tags, ["Projects"]);
     assert_eq!(batches[2].items[0].folder_path, ["Work", "Projects"]);
+    for (uid, item) in (1u32..=205).zip(batches[2..].iter().flat_map(|batch| &batch.items)) {
+        assert_eq!(item.uid, uid);
+        let expected = match uid {
+            100 => (true, false),
+            101 => (false, true),
+            200 => (true, true),
+            _ => (false, false),
+        };
+        assert_eq!(
+            (item.flags.is_read, item.flags.is_flagged),
+            expected,
+            "UID {uid}"
+        );
+        assert_eq!(item.change, Change::Upsert);
+    }
 }
 
 #[tokio::test]

@@ -244,6 +244,27 @@ describe('i18n framework', () => {
 			expect(() => formatDate('not a date')).toThrow(RangeError);
 		});
 
+		it('keeps a calendar day independent of the viewer time zone', () => {
+			setLocale('de');
+			expect(formatDate('2024-02-29', 'long')).toBe('29. Februar 2024');
+			setLocale('zh');
+			expect(formatDate('2027-01-01', 'long')).toBe('2027年1月1日');
+			setLocale('en');
+			expect(formatDate('2026-12-31')).toBe('Dec 31, 2026');
+		});
+
+		it('uses the local date of an instant regardless of how it was supplied', () => {
+			setLocale('en');
+			for (const timestamp of ['2027-01-01T00:15:00Z', '2026-12-31T11:30:00-07:00']) {
+				const instant = new Date(timestamp);
+				const expected = instant.toLocaleDateString('en-US', { dateStyle: 'medium' });
+				expect(formatDate(timestamp)).toBe(expected);
+				expect(formatDate(instant)).toBe(expected);
+				expect(formatDate(instant.getTime())).toBe(expected);
+			}
+			expect(() => formatDate('not-a-date')).toThrow(RangeError);
+		});
+
 		it('formats dates from timestamp', () => {
 			setLocale('en');
 			const date = new Date(2026, 4, 31);

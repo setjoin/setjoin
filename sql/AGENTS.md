@@ -10,6 +10,8 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Features / Capabilities](DOX.md#features--capabilities) — domain schemas, reducers, RLS, blob GC, notify, and partitioning contracts in [DOX.md](DOX.md).
 - [App entitlements](DOX.md#app-entitlements-b8) — scoped mailbox capabilities, user authority and V003 upgrade checks.
 - [Compliance holds](DOX.md#rust-compliance-ediscovery-289) cover partition-aware references and V004 retirement.
+- [V006 identity entry points](DOX.md#v006-identity-entry-points) cover source-bound SCIM and historical address reports.
+- [V007 deleted-items retention](DOX.md#deleted-items-retention-v007) covers the shared days resolver, elapsed-time boundary, protected rows and worker-only sweep.
 - [V005 retired entry points](DOX.md#v005-retired-entry-points) cover migration checkpoints, device preferences and timer history.
 - [Live RLS coverage](DOX.md#live-rls-coverage) — ordered DDL, denial and legitimate writer tests.
 - [Authentication and threat reducers](DOX.md#authentication-and-threat-reducers) — lockout, recovery, device and sign-in authority, worker grants, and pgTAP coverage.

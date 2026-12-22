@@ -8,12 +8,13 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 ## Layout and ownership
 
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
-  - [setjoind](bins/setjoind/DOX.md) is the sole server executable. It runs HTTP, [auth](bins/auth/DOX.md), protocol listeners and workers together or by subsystem. The auth package is a library. Other binaries include [mailctl](bins/mailctl/DOX.md) and asrbot.
+  - [setjoind](bins/setjoind/DOX.md) is the sole server executable. It runs HTTP, [auth](bins/auth/DOX.md), protocol listeners and workers together or by subsystem. The auth package is a library. Other binaries include [mailctl](bins/mailctl/DOX.md) with [upgrade and rollback checks](bins/mailctl/DOX.md#direct-database-commands-354) and asrbot.
   - [HTTP wire](crates/http-wire/DOX.md) shares bounded readers, byte ranges and JSON/XML escaping, checks complete JSON documents and builds RFC 9457 responses using [Edge](crates/edge-contract/DOX.md) types. Use [strict JSON decoding](crates/contracts/DOX.md#json-documents-760) and [strict UUID parsing](crates/contracts/DOX.md#uuid-identifiers-760). [Transactional reads](crates/pg/DOX.md#complete-query-results-760) must finish before a success response.
-  - [HTTP adapters](crates/http-adapters/DOX.md) bind requests to domain interfaces. [Administration](crates/admin-adapters/DOX.md) supplies account, directory and platform handlers. [Workers](crates/worker-adapters/DOX.md) bind leased jobs and worker stores. Keep route order and process lifetime in `bins/setjoind`.
+  - [HTTP adapters](crates/http-adapters/DOX.md) bind requests to domain interfaces. [Administration](crates/admin-adapters/DOX.md) supplies account, directory and platform handlers and [mail migration](crates/domains/mailboxes/RUNNER_EXCHANGE.md). [Workers](crates/worker-adapters/DOX.md) bind leased jobs and worker stores. Keep route order and process lifetime in `bins/setjoind`.
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `mime`, `spam`, `certificates`, `calendar-format`; `domains/*`; `protocols/*`).
   - [Schema](crates/schema/DOX.md) embeds the canonical migration catalog for mailctl and setjoind. [Boot](crates/boot/DOX.md) and [locked package admission](bins/mailctl/DOX.md#package-verification-and-schema-handoff-778) check the current schema generation, complete ledger and clean switch registry.
   - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and GC. [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
+  - [Public API reader](crates/domains/static/DOX.md#routes) and [offline Exchange reports](bins/mailctl/DOX.md#offline-tools-355) own the generated HTML and its keyboard behavior.
   - [Conformance](tests/conformance/DOX.md) and `tests/sql-contracts` — live protocol assertions, shared fixtures and PostgreSQL verification (`DOX.md#conformance-harness-contract`).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 - `tools/bench-mark-read/` — standalone benchmark package; see [benchmark details](DOX.md#benchmark-details).
@@ -21,6 +22,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 ## Local contracts
 
+- [Deleted-items discovery](crates/domains/jmap/DOX.md#deleted-items-discovery) and the [scheduled worker](crates/worker-adapters/DOX.md#deleted-items-sweep) share [V007 retention rules](../sql/DOX.md#deleted-items-retention-v007).
 - [CalDAV](crates/domains/calendar/DOX.md#caldav-http-slice-426) and [CardDAV](crates/domains/calendar/carddav.DOX.md) withhold partial results and sync tokens on failed reads. Resolve the saved ETag before committing a PUT. Validate CalDAV destruction in the interactive transaction before committing DELETE.
 - [JMAP batch validation](crates/domains/jmap/DOX.md#http-push-and-synchronization-685) checks all requested capabilities and limits before any HTTP or WebSocket method runs. Test both transports and the [committed effects](tests/conformance/jmap/README.md).
 - [Personal rule preview](crates/domains/rules/DOX.md#personal-rule-preview) checks primary ownership and reads through the mailbox role. The returned exception must also work during delivery and sweeps.

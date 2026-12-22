@@ -554,7 +554,7 @@ atomically projects committed UIDs into legacy `resume_cursor.uids`;
 every resumable connector now implements the mandatory `SourceSession` seam:
 the adapter owns source identity plus provider-native closed page/candidate
 serialization, while the orchestrator applies and commits exactly one bounded
-page before acknowledging the next read. IMAP uses UID ranges/UIDVALIDITY, EWS
+page before acknowledging the next read. IMAP uses UID ranges/UIDVALIDITY and [initial read and flagged state](crates/domains/mailboxes/RUNNER_EXCHANGE.md). EWS
 durable scopes use stable folder IDs while the reducer atomically dual-projects
 legacy display-name delta keys, and M365 retains per-category Graph links;
 cancellation interrupts source reads and bounded-joins the producer, while
@@ -943,7 +943,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 - **Per-sender remote-image trust (WAVE-5 #5, V091)**: `user_image_allow(user_id, sender)` — EXACT-ADDRESS grain (not domain: a domain grain would trust every local-part at a shared big provider off one opt-in), FORCE RLS self policy copying V078 `focus_sender_overrides`'s shape. `internal/user/image_allow.go` (`GET/POST /settings/trusted-senders`, `DELETE /settings/trusted-senders/{sender}`), every statement via `dbscope.RunUserScoped` + an explicit `user_id=$1` predicate (R1–R3). Ungates the webmail's remote-image FETCH only — HTML always still passes DOMPurify sanitize.
 - Soft-delete / Trash / permanent purge lifecycle (`jmap_email_set_destroy`, `jmap_email_purge`)
 - Deleted-items recovery (`jmap_email_query_deleted`, `jmap_email_recover`)
-- Auto-purge of soft-deleted messages >30 days (`purge_deleted_messages` cron)
+- [Session discovery](crates/domains/jmap/DOX.md#deleted-items-discovery) and the [scheduled sweep](crates/worker-adapters/DOX.md#deleted-items-sweep) share the effective deleted-items interval. Zero disables scheduled removal. Unknown values retain mail and leave the interval absent from discovery.
 
 **Outbound send**
 - `send` reducer (`sql/reducers/send.sql`): authorization, send-as delegation, DLP check, local delivery, SMTP outbound queue, identity rules (signature injection, auto-BCC)
@@ -1445,7 +1445,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
     (`recover(CommitObservation)`). No database driver is linked here.
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and supervised cleanup. See [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
-  - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
+  - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface, bundled API reader and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
     adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).
   - `crates/pg` (`setjoin-pg`) — capability pools, direct listeners and standalone
@@ -1460,7 +1460,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 
 ### Domain, binary, and foundation crate ownership index
 
-- `bins/mailctl` — operator CLI, backups, migration rehearsals and process checks: [contract](bins/mailctl/DOX.md) (#352–#355).
+- `bins/mailctl` — operator CLI, offline Exchange reports, backups, migration rehearsals and process checks: [contract](bins/mailctl/DOX.md) (#352–#355).
 - `crates/push` (`setjoin-push`) — shared push transports; [contract](crates/push/DOX.md) (#354).
 - `crates/schema` (`setjoin-schema`) — embedded canonical SQL catalog; [contract](crates/schema/DOX.md) (#354).
 - `crates/backup` (`setjoin-backup`) — backup formats and transports; [contract](crates/backup/DOX.md) (#355).
@@ -1470,7 +1470,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - F16 defaults ON with qualified replays; [family contract](crates/domains/blobs/DOX.md).
 - `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format. See [contract](crates/domains/office/DOX.md).
 - Authenticated Drive user scope: [foundation contract](crates/pg/DOX.md#authenticated-user-scope), used by F15.
-- [Direct database tests](bins/mailctl/DOX.md#direct-database-commands-354) verify V003 through V005 retirements, including rollback and unchanged migration, device and timer data. Fixture restoration releases partition locks between DDL statements.
+- [Direct database tests](bins/mailctl/DOX.md#direct-database-commands-354) verify V003 through V006 retirements, including rollback and unchanged migration, device, timer and quarantine data. Fixture restoration releases partition locks between DDL statements.
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
 - `crates/domains/chat` (`setjoin-chat`, #266) — F12 slices and compliance adapters; [contract](crates/domains/chat/DOX.md).
 - Shared [UUID, JSON, command digest, CSV and timestamp formats](crates/contracts/DOX.md) (#266, #682).

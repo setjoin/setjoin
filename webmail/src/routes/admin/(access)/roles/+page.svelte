@@ -362,7 +362,7 @@
 		background: var(--surface-input);
 	}
 	.sj-muted {
-		color: var(--color-text-muted, var(--text-tertiary));
+		color: var(--text-caption);
 		font-size: var(--text-sm);
 	}
 	.sj-assign-form {

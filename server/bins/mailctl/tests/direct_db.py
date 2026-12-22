@@ -18,6 +18,7 @@ from pathlib import Path
 
 from backup_support import clean_dsn, pg_env, reset_public_fixture
 from db_snapshot import diff, snapshot
+from deleted_retention import before_ledger
 from direct_cases import cases
 from direct_checks import CATALOG, SCHEMA_LATEST, verify
 from push_service import Service
@@ -51,12 +52,13 @@ def prepare_schema(case):
     if case.get("schema_fault"):
         version = case["schema_from"] + 1
         after_drop = ""
-        if version == 5 or "retiring_oids" in case:
+        if version in (5, 6) or "retiring_oids" in case:
             # #756.19. Require every original routine to exist before the CLI
             # starts and to be gone when the ledger trigger forces rollback.
             oids = case["retiring_oids"]
-            assert isinstance(oids, list) and version in (4, 5)
-            assert len(oids) in ({1} if version == 4 else {1, 3})
+            sizes = {4: {1}, 5: {1, 3}, 6: {1, 2}}
+            assert isinstance(oids, list) and version in sizes
+            assert len(oids) in sizes[version]
             assert all(type(oid) is int and 0 < oid < 2**32 for oid in oids)
             assert len(set(oids)) == len(oids)
             targets = ",".join(map(str, oids))
@@ -65,6 +67,9 @@ def prepare_schema(case):
             after_drop = f"""IF EXISTS (SELECT {match}) THEN
                 RAISE EXCEPTION 'schema ledger insert preceded routine retirement';
             END IF;"""
+        if version == 7:
+            # V007 replaces the sweep in place. Its OID must survive both paths.
+            after_drop = before_ledger(case["retention_oid"])
         setup.extend(
             [
                 f"""CREATE FUNCTION gofree_mctl3_schema_fail() RETURNS trigger LANGUAGE plpgsql

@@ -43,6 +43,22 @@ describe('Input', () => {
 		expect(input).toHaveAttribute('aria-describedby', `${input.id}-error`);
 	});
 
+	it('keeps external descriptions alongside the current hint or error without duplicate IDs', async () => {
+		const { rerender } = render(Input, {
+			props: {
+				id: 'announcement',
+				label: 'Confirmation',
+				'aria-describedby': 'effect detail effect',
+				hint: 'Read the instructions.'
+			}
+		});
+		const field = screen.getByLabelText('Confirmation');
+		expect(field).toHaveAttribute('aria-describedby', 'effect detail announcement-hint');
+		await rerender({ error: 'Check the confirmation.' });
+		expect(field).toHaveAttribute('aria-describedby', 'effect detail announcement-error');
+		expect(field).toHaveAttribute('aria-invalid', 'true');
+	});
+
 	it('applies lg and mono classes', () => {
 		render(Input, { props: { label: 'IMAP host', size: 'lg', mono: true } });
 		const input = screen.getByLabelText('IMAP host');

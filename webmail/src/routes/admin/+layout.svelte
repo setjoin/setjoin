@@ -3,12 +3,13 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { authenticated, user, logout, authInitializing, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { sessionResolved } from '$lib/stores/session';
+	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { isGuestSession, jmapSession, loadSessionStore, sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
 	import { CONSOLES, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
 	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
-	import { SidebarItem, IconButton, Spinner } from '$lib/components/ui';
+	import { SidebarItem, IconButton, ListSkeleton, Spinner } from '$lib/components/ui';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import AssistDrawer from '$lib/components/admin/AssistDrawer.svelte';
 
@@ -17,6 +18,7 @@
 	let mobileOpen = $state(false);
 	let activeConsole = $state<ConsoleId | null>(null);
 	let assistOpen = $state(false);
+	let retryingSession = $state(false);
 	let sidebarEl = $state<HTMLElement | null>(null);
 	let hamburgerEl = $state<HTMLButtonElement | null>(null);
 
@@ -65,17 +67,24 @@
 	// Keep active console in sync with the current URL.
 	$effect(() => {
 		const resolved = consoleForPath(page.url.pathname);
-		if (resolved) {
-			activeConsole = resolved;
-		} else if ($adminConsoles.length > 0) {
-			activeConsole = $adminConsoles[0];
-		}
+		activeConsole = resolved && $adminConsoles.includes(resolved) ? resolved : $adminConsoles[0] ?? null;
 	});
 
 	// Route guard — redirect unauthenticated users, users with zero consoles,
 	// and users navigating to a console they cannot see (S6 layer 1 UX).
 	const selfService = $derived(page.url.pathname === '/admin/my-roles');
-	const canRenderRoute = $derived(selfService || allowedPath(page.url.pathname, $adminConsoles));
+	const member = $derived($authenticated && $user !== null && $user.accountType !== 'guest' && !$isGuestSession);
+	const canRenderRoute = $derived(allowedPath(page.url.pathname, $adminConsoles));
+
+	async function retrySession() {
+		if (retryingSession) return;
+		retryingSession = true;
+		try {
+			await loadSessionStore();
+		} finally {
+			retryingSession = false;
+		}
+	}
 	$effect(() => {
 		if ($authInitializing) return;
 		if (!$authenticated) { goto('/'); return; }
@@ -141,12 +150,30 @@
 	);
 </script>
 
+{#snippet personalRoles()}
+	<a class="roles-back" href="/apps">{t('admin.jit.back_to_apps')}</a>
+	{#if !$jmapSession}
+		<ErrorFallback title={t('admin.jit.session_failed')} onRetry={() => void retrySession()} />
+	{:else if $user}
+		{#key authIdentity($user)}
+			{@render children()}
+		{/key}
+	{/if}
+{/snippet}
+
 {#if $authInitializing}
 	<div class="loading-screen">
 		<Spinner size={28} />
 		<p>{t('common.loading')}</p>
 	</div>
-{:else if $authenticated && $adminConsoles.length > 0 && canRenderRoute}
+{:else if selfService && member && (!$sessionResolved || retryingSession)}
+	<ListSkeleton label={t('common.loading')} rows={3} />
+{:else if selfService && member && (!$jmapSession || !canRenderRoute)}
+	<!-- A personal role assignment never confers the Access console. -->
+	<div class="sj-admin-main">
+		{@render personalRoles()}
+	</div>
+{:else if $authenticated && (!selfService || member) && $adminConsoles.length > 0 && canRenderRoute}
 	<div class="admin-layout">
 		<!-- ── Mobile hamburger ── -->
 		<button
@@ -229,7 +256,11 @@
 		<!-- ── Main content ── -->
 		<main class="admin-content">
 			<div class="sj-admin-main">
-				{@render children()}
+				{#if selfService}
+					{@render personalRoles()}
+				{:else}
+					{@render children()}
+				{/if}
 			</div>
 		</main>
 
@@ -251,6 +282,19 @@
 {/if}
 
 <style>
+	.roles-back {
+		display: inline-flex;
+		align-items: center;
+		min-height: var(--touch-target-min);
+		margin-inline: var(--space-4);
+		color: var(--link);
+		font-size: var(--text-sm);
+	}
+	.roles-back:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
 	.admin-layout {
 		display: flex;
 		height: 100%;
@@ -476,6 +520,7 @@
 	}
 
 	@media (forced-colors: active) {
+		.roles-back:focus-visible,
 		.hamburger:focus-visible,
 		.console-tab:focus-visible,
 		.assist-toggle-btn:focus-visible {

@@ -511,13 +511,53 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 - **`jmap_email_set_destroy()`** — two-step: move to Trash first; if already in Trash, soft-delete (`is_deleted = TRUE`).
 - **`jmap_email_query_deleted()`** — lists soft-deleted messages for recovery UI with pagination.
 - **`jmap_email_recover()`** — restores soft-deleted messages to Inbox with quota re-check.
-- **`jmap_email_purge()`** — hard-deletes soft-deleted messages; dedup-safe (orphans blob only if `ref_count` drops to zero via trigger).
-- **`purge_deleted_messages()`** — cron: auto-hard-deletes messages soft-deleted >30 days ago (per-row exception handling so one failure doesn't stop the batch).
+- **`jmap_email_purge()`** handles an explicit purge in the authorized mailbox. GC rechecks raw references globally before reclaiming objects.
+- **`purge_deleted_messages()`** handles [scheduled deleted-items retention](#deleted-items-retention-v007) under the worker role.
 - **`append_email_change(p_mailbox_id, p_state_seq, p_message_id, p_op)`** (`reducers/append_change.sql`) — appends one row to `jmap_changes_journal` in the same txn as the state bump. `NULL` message_id → stores `message_id=0, op='resync'` sentinel (forces `cannotCalculateChanges`/BZ011 on the next read path). Deps: `jmap_changes_journal` (V042). Thin 5-arg shim over the generic `append_change(p_mailbox_id, p_datatype, p_state_seq, p_entity_id, p_op, p_collection_id DEFAULT NULL, p_resource_uid DEFAULT NULL)` (V095 generalized to all datatypes; V098 added the two trailing collection columns). The 5-arg signature was DROP'd so the 5-arg callers resolve to the 7-param-all-defaulted function; only the CalendarEvent/ContactCard journal triggers pass `p_collection_id`/`p_resource_uid` (V098).
 - **`caldav_changes(p_mailbox_id, p_datatype, p_collection_id, p_since_token)`** (`reducers/caldav_changes.sql`, A4 wave 3) — the RFC 6578 per-collection sync-collection delta for the CalDAV/CardDAV bridges. Same future/pruned/resync-sentinel guards as `jmap_entity_changes` (returns `resync=true` instead of raising BZ011 — the handler renders `DAV:valid-sync-token` 403), but filtered to one `collection_id` and shaped for WebDAV: `{newToken, resync, changed:[{uid,etag}], removed:[uid]}`. created/updated → the LIVE row's uid+etag (`calendar_events`/`contacts` joined to `calendars`/`addressbooks` scoped by `p_mailbox_id`, R1); destroyed → uid from `jmap_changes_journal.resource_uid` (the live row is gone). Token = `entity_state(mailbox, datatype)` — mailbox-wide, so it may advance with no change to a given collection (RFC 6578-legal). Run under `CallScoped` (GUC == `$1`). Datatypes: `CalendarEvent` (collection = calendar_id) / `ContactCard` (collection = addressbook_id, resource_uid = vcard_uid). Deps: `jmap_changes_journal` (V098 collection_id/resource_uid), `entity_state`.
 - **`prune_changes_journal(p_max_window_days, p_high_water)`** (`reducers/prune_changes_journal.sql`) — daily cron: deletes `jmap_changes_journal` rows older than `GREATEST(p_max_window_days, 30)` days (F7 retention invariant + RFC 8620 §5.3 30-day floor), then caps per-mailbox row count at `p_high_water` (covers All-window/`offline_window_days IS NULL` accounts). SECURITY DEFINER (cross-tenant DELETE; mirrors `ca_signin_log_prune` pattern). **F7 contract:** journal retention is clamped to `>= MAX(configured offline window)` and the RFC 8620 30-day floor. If an operator ever sets a client offline window LARGER than journal retention, that client's `Email/changes` beyond retention returns `cannotCalculateChanges` (BZ011) → the client falls back to a full windowed resync — slower but never lossy. Never shrink retention below the largest window in use.
 - **Full-text search — plain GIN + tsquery (2026-07-04 queue-B #2).** The former pre-cut search ParadeDB/BM25 migration never ran against the live baseline (no `pg_search` extension anywhere); `jmap_email.sql`'s `text`/`body` filters and `jmap_thread.sql`'s `jmap_search_snippet_get()` were nonetheless rewritten to the ParadeDB-only `@@@`/`paradedb.score`/`paradedb.snippet` syntax with no fallback, so every full-text search threw `schema "paradedb" does not exist` on any real deployment. Reverted to the still-live `messages_{body,subject,from}_tsv_idx` GIN indexes (`V001__baseline.sql:9186/9242/9473`) + plain tsquery: `@@ websearch_to_tsquery('simple', …)`, ranked by summed `ts_rank(...)` (a plain-Postgres relevance signal, not BM25 — a documented product-quality tradeoff, not a defect); `jmap_search_snippet_get()` highlights via `ts_headline('simple', …)`. Test: `tests/fulltext_search.pg` (replaces the vacuous always-skip `pg_search_bm25.pg`). Same revert applied to `internal/kql/sql.go` (`plainto_tsquery`) and the admin `admin_ediscovery.go`/`admin_content_search.go` legacy keyword search (`websearch_to_tsquery`) — eDiscovery/content-search recall is lexeme/tokenized match (Exchange KQL parity), not BM25 relevance or CJK substring match (the `'simple'` config tokenizes a CJK run as one token, like an email address at '@' — an exact-token match works, a substring/partial match does not; `tests/fulltext_search.pg`'s CJK assertions pin this honestly).
 All functions in `reducers/jmap_email.sql`.
+
+### Deleted items retention (V007)
+
+[V007](dbschema/V007__deleted_message_retention.sql) delivers the
+[days resolver](reducers/effective_deleted_purge_days.sql), the
+[deadline predicate](reducers/deleted_message_purge_due.sql) and the
+[scheduled sweep](reducers/jmap_email.sql). Keep the canonical definitions
+and forward migration consistent. The migration changes no stored setting
+or mail. Preserve the worker-only exceptions for the sweep and deadline
+predicate when [provisioning roles](../scripts/provision-roles.sql).
+
+`mailboxes.deleted_purge_days` takes precedence. Only SQL NULL inherits
+`system_config.deleted_items_purge_days`. The initial seed is 30. Accept
+unencrypted whole JSON numbers and nonempty ASCII digit strings from 0
+through 2147483647. An explicit zero disables this sweep. A negative
+override or an unavailable, encrypted or malformed inherited value makes
+the interval unknown. Keep the messages and omit the deleted-days field
+from [session discovery](../server/crates/domains/jmap/DOX.md#deleted-items-discovery).
+Independent compliance expiry, approved mailbox lifecycle operations and
+authorized manual purges retain their own rules.
+
+Eligibility begins exactly after the configured number of elapsed 24-hour
+days from a finite `deleted_at`. Exclude protected rows before selecting up
+to 1,000 candidates by deletion time, mailbox, message ID and receipt time.
+An empty pass takes no mailbox write lock. Lock the setting, then mailboxes
+in ID order, and recheck the current message version and its protections.
+Recovery or a newer deletion timestamp invalidates the old candidate.
+Check the complete partition key and mailbox again on DELETE.
+
+Protect message and mailbox holds, the active detached-retained window,
+hold policies and infinite or unexpired tags. An outstanding external-send
+approval binds the mailbox, source ID and receipt instant. If the first
+two match but the receipt time is unreadable, retain the candidate.
+Skip a litigation refusal (`BZ015`). Other errors roll back the batch.
+Only actual removals contribute raw references for the final global check.
+Leave object reclamation to [blob GC](reducers/blob_gc.sql).
+
+Use the [value and clock cases](tests/deleted_items_window.pg) and
+[transactional sweep cases](tests/deleted_items_retention.pg) on disposable
+synthetic databases. Keep the original [hold regression](tests/purge_deleted_messages.pg).
 
 ### JMAP Mailbox (RFC 8621 §2)
 
@@ -1105,7 +1145,7 @@ All auth cases run through `sql/tests/*.pg` with the shared fixtures. They cover
 
 ### SCIM provisioning
 
-- **`scim_upsert_user()`** (`reducers/scim_upsert_user.sql`) — idempotent user upsert matched by `scim_external_id`: resolves/creates domain, resolves department by name, resolves manager by external ID, creates primary mailbox on new user.
+- **`identity_source_scim_apply()`** ([reducer](reducers/identity_source_scim_apply.sql)) applies a person under the enabled source, expected generation, request ID and external subject. A guest collision returns a blocked candidate (BZ231) without a link or new mailbox. Direct provisioning still rejects this collision with BZ221. [V006](#v006-identity-entry-points) removes the unscoped predecessor.
 - **`scim_upsert_group()`** (`reducers/scim_upsert_group.sql`) — idempotent distribution group upsert: creates a `personal`-type mailbox plus a `distribution_groups` row (the satellite row is the sole group signal; the `type` column carries no role information).
 - **`scim_apply_group_members()`** (`reducers/scim_apply_group_members.sql`) — set-replace SCIM-sourced memberships (delete removed + insert new) in a single transaction.
 - **`scim_disable_user()`** (`reducers/scim_disable_user.sql`) — soft-disable a user by external id (`enabled=FALSE`). Session revocation is the **Go gateway's** job (`revokeSessions` → authserver `POST /auth/scim/disable`), not an in-DB notify — fired by both the DELETE-soft and the SCIM PATCH `active=false` paths (the shared `disableUserByID` seam).
@@ -1447,6 +1487,24 @@ Focused authority tests:
 `mail_comments.pg`, `mail_work_notifications.pg`, `mail_work_business_time.pg`,
 `mail_work_digest_delivery.pg`, `mail_work_internal_actions.pg`, `mail_drafts.pg`, and
 `identity_source_rebind.pg`.
+
+### V006 identity entry points
+
+[V006](dbschema/V006__retire_legacy_identity_entries.sql) retires the eleven-argument
+`scim_upsert_user` and the one-time V249 `identity_address_overlap_backfill()`
+report. Move external writers to [source-bound provisioning](#scim-provisioning).
+Finish any outstanding historical reconciliation first. Inspect external and
+dynamic callers separately. Neither old entry point is available after upgrade.
+
+An installed V005 requires the current SCIM writer, `provision_account` and
+`resolve_identity`, even when a predecessor is already absent. A fresh V001
+supplies the report before reducer replay. V006 removes it without running it.
+Claims, admission triggers, forced RLS, existing quarantine facts and explicit
+operator release remain in force. An ambiguous or quarantined address still
+resolves to nobody. Reconcile unexpected signatures, grants, bodies, default
+expressions or dependencies before retrying. Stored references include comments.
+Only the two historical comments in the verified provisioning body are expected.
+See the [rollback tests](../server/bins/mailctl/DOX.md#direct-database-commands-354).
 
 ### V005 retired entry points
 

@@ -86,7 +86,10 @@ only synthetic credentials. Do not run against an existing operator config.
 
 `tests/process.py` accepts `commands`, `accounts`, `wire` and `self-test`
 followed by the absolute binary path. The three input files `cases.json`,
-`cases-b.json` and `cases-c.json` supply 274, 984 and 31 invocations.
+`cases-b.json` and `cases-c.json` supply 274, 984 and 31 cases.
+The A0 report case also runs in Simplified Chinese with the same collector
+input and timestamp in a fresh directory. Both languages check the exact
+warning, HTML, report JSON and manifest digests.
 The command checks use loopback HTTP peers and verify the method, route,
 authorization, content type, audit and idempotency headers, exact request
 bytes, exit code, streams and file effects. Host, port and HTTP transport
@@ -141,6 +144,14 @@ Retry on the same database. Compare current writers and stored checkpoints,
 device preferences, tags and scheduled work on every path. See the
 [V005 contract](../../../sql/DOX.md#v005-retired-entry-points).
 
+The [V006 checks](tests/retired_identity.py) exercise the same CLI from V001
+through V005. V005 runs with and without the [old SCIM writer](tests/v005_identity_predecessor.sql).
+Only rolled-back predecessor checks exercise historical guest collisions and
+overlap reports. A normal upgrade must preserve the [synthetic claims and
+quarantine](tests/v005_identity_sentinels.sql), address resolution, triggers,
+current writers and their grants. Force a failure after both drops, verify
+rollback and retry on the same database. See the [V006 contract](../../../sql/DOX.md#v006-identity-entry-points).
+
 SCIM uses `scim_token_create` and `scim_token_list` under `DB_DSN`.
 The 32-byte token appears as lowercase hex only on stdout. Check both printed
 copies, the cost-10 bcrypt verifier, the SHA-256 lookup, source, policy and
@@ -188,6 +199,12 @@ grammar. Entitlements bind purpose-specific Ed25519 roots, installation,
 channel and time. Keep canonical signed JSON separate from console rendering.
 Replacement checks the displaced inode before deletion and restores an
 intervening target on a race. Preserve that entry on rollback failure.
+
+Exchange HTML reports are self-contained. A0 uses English or Simplified
+Chinese and V1 uses Simplified Chinese. Keep one main region and a device
+viewport. Wrap long fields and confine horizontal scrolling to the named,
+keyboard-focusable results area. Preserve row order, displayed values,
+assessment decisions and the digest of the input evidence.
 
 Exchange A0 reports cannot be imported. V1 validates registry, catalog,
 support cell, collector, artifact digests and probe denominator before

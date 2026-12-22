@@ -57,6 +57,13 @@ impl Change {
     }
 }
 
+/// Initial mail state, excluded from the raw version and operation identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailFlags {
+    pub is_read: bool,
+    pub is_flagged: bool,
+}
+
 /// Go's `SourceObject`.
 #[derive(Clone, Debug)]
 pub struct SourceItem {
@@ -70,8 +77,41 @@ pub struct SourceItem {
     pub vcf: String,
     pub folder_path: Vec<String>,
     pub tags: Vec<String>,
+    pub flags: MailFlags,
     pub uid: u32,
     pub uid_validity: u32,
+}
+
+struct MailPayload<'a> {
+    to: &'a str,
+    cc: &'a str,
+    bcc: &'a str,
+    size: i64,
+    flags: MailFlags,
+}
+
+impl SourceItem {
+    fn mail_payload<'a>(
+        &self,
+        fields: Option<&'a setjoin_mailboxes::mimeutil::ImportFields>,
+    ) -> MailPayload<'a> {
+        match fields {
+            Some(f) if self.change != Change::Delete => MailPayload {
+                to: &f.to_json,
+                cc: &f.cc_json,
+                bcc: &f.bcc_json,
+                size: self.raw.len() as i64,
+                flags: self.flags,
+            },
+            _ => MailPayload {
+                to: "[]",
+                cc: "[]",
+                bcc: "[]",
+                size: 0,
+                flags: MailFlags::default(),
+            },
+        }
+    }
 }
 
 /// The cursor a closed page proposes (Go's `SourceCheckpointSnapshot`).
@@ -1643,8 +1683,8 @@ impl Inner {
                 (&strings.body_text, Type::TEXT),
                 (&strings.body_html, Type::TEXT),
                 (&size, Type::INT8),
-                (&false, Type::BOOL),
-                (&false, Type::BOOL),
+                (&item.flags.is_read, Type::BOOL),
+                (&item.flags.is_flagged, Type::BOOL),
                 (&reference, Type::TEXT),
             ],
         )
@@ -1672,18 +1712,17 @@ impl Inner {
             Some((s, f)) => (Some(s), Some(f)),
             None => (None, None),
         };
-        let arr = "[]".to_owned();
-        let size = item.raw.len() as i64;
-        let (to, cc, bcc) = match fields {
-            Some(f) => (f.to_json.as_str(), f.cc_json.as_str(), f.bcc_json.as_str()),
-            None => (arr.as_str(), arr.as_str(), arr.as_str()),
-        };
-        // Go passes the empty arrays for a tombstone and the parsed lists otherwise.
-        let size = if fields.is_some() { size } else { 0 };
+        let MailPayload {
+            to,
+            cc,
+            bcc,
+            size,
+            flags,
+        } = item.mail_payload(fields);
         let rows = db
             .query(
                 "SELECT migration_apply_mail_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
-                 $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19,$20,false,false,$21,NULL)::text",
+                 $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,NULL)::text",
                 &[
                     (&id, Type::INT8),
                     (&operation, Type::TEXT),
@@ -1705,6 +1744,8 @@ impl Inner {
                     (&strings.map(|s| s.body_text.as_str()), Type::TEXT),
                     (&strings.map(|s| s.body_html.as_str()), Type::TEXT),
                     (&size, Type::INT8),
+                    (&flags.is_read, Type::BOOL),
+                    (&flags.is_flagged, Type::BOOL),
                     (&raw_ref, Type::TEXT),
                 ],
             )
@@ -1783,8 +1824,49 @@ mod tests {
             vcf: String::new(),
             folder_path: vec![],
             tags: vec![],
+            flags: MailFlags::default(),
             uid,
             uid_validity: 100,
+        }
+    }
+
+    #[test]
+    fn tombstone_ignores_stale_mail_data_and_source_flags() {
+        use setjoin_mailboxes::mimeutil::ImportFields;
+
+        let mut source = item(8, "same-raw");
+        source.raw = b"To: one@test.invalid\r\nCc: two@test.invalid\r\nBcc: three@test.invalid\r\n\r\nmessage".to_vec();
+        let fields = ImportFields::parse(&source.raw);
+        let original = operation_id(7, &source);
+        source.flags = MailFlags {
+            is_read: true,
+            is_flagged: true,
+        };
+        assert_eq!(operation_id(7, &source), original);
+        for change in [Change::Upsert, Change::Move] {
+            source.change = change;
+            let present = source.mail_payload(Some(&fields));
+            assert_eq!(present.size, source.raw.len() as i64);
+            assert!(present.flags.is_read && present.flags.is_flagged);
+            assert!(present.to.contains("one@test.invalid"));
+            assert!(present.cc.contains("two@test.invalid"));
+            assert!(present.bcc.contains("three@test.invalid"));
+        }
+
+        source.change = Change::Upsert;
+        let upsert_without_fields = source.mail_payload(None);
+        source.change = Change::Move;
+        let move_without_fields = source.mail_payload(None);
+        source.change = Change::Delete;
+        for removed in [
+            upsert_without_fields,
+            move_without_fields,
+            source.mail_payload(None),
+            source.mail_payload(Some(&fields)),
+        ] {
+            assert_eq!(removed.size, 0);
+            assert!(!removed.flags.is_read && !removed.flags.is_flagged);
+            assert_eq!([removed.to, removed.cc, removed.bcc], ["[]"; 3]);
         }
     }
 
