@@ -1,6 +1,14 @@
-import { expect, test } from './fixtures/test';
+import { expect, test, type Page } from './fixtures/test';
 import { reloadAfterServiceWorkerControl } from './helpers';
 import { bookingRequestStatus, arrangePendingBooking, bookingPage, createBookingPage, deleteBookingPage, firstBookingSlot, setBookingFeature } from './booking-fixtures';
+
+function countWrites(page: Page, operation: 'confirm' | 'cancel') {
+  let requests = 0;
+  page.on('request', (req) => {
+    if (req.method() === 'POST' && req.url().endsWith(`/api/public/booking/${operation}`)) requests++;
+  });
+  return () => requests;
+}
 
 test.describe('Booking confirmation and cancellation @user', () => {
   let adminToken = '';
@@ -25,7 +33,7 @@ test.describe('Booking confirmation and cancellation @user', () => {
 
   test('confirms a reducer-arranged pending request, cancels it, and reloads to single-use invalid', async ({ page, request, allowExpectedErrors }) => {
     allowExpectedErrors({
-      reason: 'Reloading a single-use booking verify URL intentionally returns HTTP 409',
+      reason: 'Reopening the original single-use booking link intentionally returns HTTP 409',
       http: { status: 409, method: 'POST', url: /\/api\/public\/booking\/confirm$/ },
     });
     const suffix = `${Date.now()}`;
@@ -50,6 +58,7 @@ test.describe('Booking confirmation and cancellation @user', () => {
       verifyToken,
     });
 
+    const confirmations = countWrites(page, 'confirm');
     const confirmAck = page.waitForResponse((r) =>
       r.url().endsWith('/api/public/booking/confirm') && r.request().method() === 'POST',
     );
@@ -57,23 +66,38 @@ test.describe('Booking confirmation and cancellation @user', () => {
     expect((await confirmAck).status()).toBe(200);
     await expect(page.getByText('Your booking is confirmed. A calendar invite is on its way.')).toBeVisible();
 
+    await expect(page).toHaveURL(/\/book\/confirm$/);
+    const cancellations = countWrites(page, 'cancel');
+    const open = page.getByRole('button', { name: 'Cancel this booking', exact: true });
+    const review = page.getByRole('dialog', { name: 'Cancel this booking?' });
+    await open.click();
+    await expect(review).toContainText('Cancellation cannot be undone.');
+    await review.getByRole('button', { name: 'Go back' }).click();
+    await expect(open).toBeFocused();
+    expect(cancellations()).toBe(0);
+    await open.click();
     const cancelAck = page.waitForResponse((r) =>
       r.url().endsWith('/api/public/booking/cancel') && r.request().method() === 'POST',
     );
-    await page.getByRole('button', { name: 'Cancel this booking', exact: true }).click();
+    await review.getByRole('button', { name: 'Confirm cancellation' }).click();
     expect((await cancelAck).status()).toBe(200);
     await expect(page.getByText('This booking has been cancelled.')).toBeVisible();
+    expect(cancellations()).toBe(1);
     await expect.poll(() => bookingRequestStatus(created.slug, email)).toBe('cancelled');
 
-    // Reloading the original verify URL proves the token is single-use and
-    // exercises the route's persisted invalid state, not only in-memory UI.
-    let reloadConfirm: ReturnType<typeof page.waitForResponse>;
-    page = await reloadAfterServiceWorkerControl(page, (reopened) => {
-      reloadConfirm = reopened.waitForResponse((r) =>
-        r.url().endsWith('/api/public/booking/confirm') && r.request().method() === 'POST',
-      );
-    });
-    expect((await reloadConfirm!).status()).toBe(409);
+    // Reloading the cleaned landing must not repeat either write.
+    page = await reloadAfterServiceWorkerControl(page);
+    await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
+    expect(confirmations()).toBe(1);
+    expect(cancellations()).toBe(1);
+
+    // Reopening the original link must still exercise the single-use 409.
+    const reloadConfirm = page.waitForResponse((r) =>
+      r.url().endsWith('/api/public/booking/confirm') && r.request().method() === 'POST',
+    );
+    await page.goto(`/book/confirm?token=${encodeURIComponent(verifyToken)}`);
+    expect((await reloadConfirm).status()).toBe(409);
+    expect(confirmations()).toBe(2);
     await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
   });
 
@@ -98,11 +122,22 @@ test.describe('Booking confirmation and cancellation @user', () => {
     expect((await badVerify).status()).toBe(409);
     await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
 
+    const cancellations = countWrites(page, 'cancel');
+    await page.goto(`/book/confirm?cancel=e2e-invalid-cancel-${Date.now()}`);
+    const review = page.getByRole('dialog', { name: 'Cancel this booking?' });
+    await expect(review).toContainText('booking email');
+    await expect(page).toHaveURL(/\/book\/confirm$/);
+    await page.keyboard.press('Escape');
+    const open = page.getByRole('button', { name: 'Cancel this booking', exact: true });
+    await expect(open).toBeFocused();
+    expect(cancellations()).toBe(0);
+    await open.click();
     const badCancel = page.waitForResponse((r) =>
       r.url().endsWith('/api/public/booking/cancel') && r.request().method() === 'POST',
     );
-    await page.goto(`/book/confirm?cancel=e2e-invalid-cancel-${Date.now()}`);
+    await review.getByRole('button', { name: 'Confirm cancellation' }).click();
     expect((await badCancel).status()).toBe(409);
+    expect(cancellations()).toBe(1);
     await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
   });
 });
