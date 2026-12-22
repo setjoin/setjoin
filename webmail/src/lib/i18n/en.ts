@@ -1121,6 +1121,7 @@ const en: Record<string, string> = {
   // ── Common ──
   "common.loading": "Loading...",
   "common.error": "An error occurred",
+  "approvalDelegation.load_failed": "Could not load approval delegation settings.",
   "common.retry": "Retry",
   "common.dismiss": "Dismiss",
   "toast.action_failed": "Action could not be completed. Please try again.",

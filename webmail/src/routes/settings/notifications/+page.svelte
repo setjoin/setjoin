@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { logger } from '$lib/logger';
@@ -26,7 +26,15 @@
 	let loading = $state(true);
 	let error = $state('');
 
-	const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+	function weekNames(lang: string) {
+		const short = new Intl.DateTimeFormat(lang, { weekday: 'short', timeZone: 'UTC' });
+		const full = new Intl.DateTimeFormat(lang, { weekday: 'long', timeZone: 'UTC' });
+		return Array.from({ length: 7 }, (_, i) => {
+			const mondayFirst = Date.UTC(2024, 0, 1 + i);
+			return { short: short.format(mondayFirst), full: full.format(mondayFirst) };
+		});
+	}
+	const dayNames = $derived(weekNames($locale));
 	const dayMasks = [1, 2, 4, 8, 16, 32, 64];
 
 	let edit = $state({
@@ -215,15 +223,18 @@
 			</div>
 
 			<div class="sj-form-group">
-				<span class="sj-field-label">{t('settings.notif_dnd_days')}</span>
-				<div class="sj-day-chips">
+				<span class="sj-field-label" id="sj-dnd-days-label">{t('settings.notif_dnd_days')}</span>
+				<div class="sj-day-chips" role="group" aria-labelledby="sj-dnd-days-label">
 					{#each dayNames as day, i}
 						<button
+							type="button"
 							class="sj-chip"
 							class:sj-chip-active={dayChecked(dayMasks[i])}
+							aria-pressed={dayChecked(dayMasks[i])}
+							aria-label={day.full}
 							onclick={() => toggleDay(dayMasks[i])}
 						>
-							{day}
+							{day.short}
 						</button>
 					{/each}
 				</div>

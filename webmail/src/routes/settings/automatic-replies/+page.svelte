@@ -88,6 +88,7 @@
 	});
 
 	async function save() {
+		if (saving) return;
 		error = '';
 
 		// Client-side guard for the inverted-range case the reducer rejects (BZ047). The
@@ -98,6 +99,7 @@
 		}
 
 		saving = true;
+		const submittedSnapshot = snapshot();
 		const body: AutoReplyWire = {
 			enabled,
 			subject,
@@ -120,7 +122,7 @@
 					return data.detail || t('autoReply.save_failed');
 				}
 			});
-			savedSnapshot = snapshot();
+			savedSnapshot = submittedSnapshot;
 			showToast(t('autoReply.saved'));
 		} catch (e) {
 			error = parseError(e).message;

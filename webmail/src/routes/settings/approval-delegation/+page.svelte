@@ -37,8 +37,11 @@
 	let searching = $state(false);
 
 	let loading = $state(true);
+	let loaded = $state(false);
+	let loadInFlight = false;
 	let saving = $state(false);
 	let error = $state('');
+	let loadError = $state('');
 	let savedSnapshot = $state<string | null>(null);
 
 	function snapshot(): string {
@@ -48,7 +51,14 @@
 	const isDirty = $derived(!loading && savedSnapshot !== null && snapshot() !== savedSnapshot);
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
-	onMount(async () => {
+	async function load() {
+		if (loadInFlight) return;
+		loadInFlight = true;
+		loading = true;
+		loaded = false;
+		loadError = '';
+		error = '';
+		savedSnapshot = null;
 		try {
 			await loadSession();
 			setDirectoryAccountId('-1');
@@ -59,12 +69,19 @@
 			delegateEmail = data.delegate_email ?? '';
 			startsAt = data.starts_at ?? '';
 			endsAt = data.ends_at ?? '';
+			savedSnapshot = snapshot();
+			loaded = true;
 		} catch (e) {
-			error = parseError(e).message;
+			loadError = t('approvalDelegation.load_failed');
 			logger.error('settings/approval-delegation: failed to load', e);
+		} finally {
+			loading = false;
+			loadInFlight = false;
 		}
-		loading = false;
-		savedSnapshot = snapshot();
+	}
+
+	onMount(() => {
+		void load();
 	});
 
 	async function runSearch() {
@@ -91,6 +108,7 @@
 	}
 
 	async function save() {
+		if (!loaded || loading || saving) return;
 		error = '';
 
 		if (enabled) {
@@ -111,6 +129,7 @@
 		}
 
 		saving = true;
+		const submittedSnapshot = snapshot();
 		const body: DelegationWire = {
 			enabled,
 			delegate_user_id: enabled ? delegateId : 0,
@@ -129,7 +148,7 @@
 					return data.detail || t('approvalDelegation.save_failed');
 				}
 			});
-			savedSnapshot = snapshot();
+			savedSnapshot = submittedSnapshot;
 			showToast(t('approvalDelegation.saved'));
 		} catch (e) {
 			error = parseError(e).message;
@@ -145,6 +164,15 @@
 	<Card title={t('approvalDelegation.card_title')}>
 		{#if loading}
 			<Spinner />
+		{:else if !loaded}
+			<div class="sj-ad-stack">
+				<p class="sj-ad-error" role="alert">{loadError}</p>
+				<div class="sj-ad-actions">
+					<Button variant="secondary" size="sm" onclick={load}>
+						{t('common.retry')}
+					</Button>
+				</div>
+			</div>
 		{:else}
 			<div class="sj-ad-stack">
 				<Switch
