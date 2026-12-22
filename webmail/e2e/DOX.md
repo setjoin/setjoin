@@ -44,6 +44,14 @@ or a single result without a valid first attempt counts as a failure in the
 summary. Multiple results count once per case in the retry column, even if
 the final attempt passed. Either condition fails the matrix.
 
+Each executed phase needs at least one pass and an empty report-level
+`errors` array. Playwright must report zero flaky and unexpected cases.
+Its `expected` and `skipped` counts must match the individual passes and
+skips respectively. When a verdict accompanies the reports, the summary
+reconciles its total inventory, pass and skip counts with each phase.
+It reports inconsistencies without copying runner errors into the summary.
+Discovery lists still require no execution statistics.
+
 A non-empty narrowed report,
 an extra project, or a same-title pass in another project fails closed. Every
 main-phase skip must match the manifest. Native and not-applicable exclusions
@@ -86,7 +94,8 @@ gate and is intentionally absent from the default protocol `all` lane. Use
 ## Offline nightly review
 
 Use the [nightly checker](../scripts/check-browser-nightlies.mjs) to
-recount the seven UTC dates ending on the date you supply. Run from
+recount the seven UTC dates ending on the date you supply. Use
+`YYYY-MM-DD` with a four-digit year throughout the window. Run from
 `webmail/` with Node 26. The command reads local files and prints JSON.
 It never starts a browser, contacts a service, changes branch protection
 or records an administrator decision.
@@ -121,6 +130,13 @@ from `run_started_at` to the completed attempt's `updated_at`. The
 matrix time in `timing.json` is a separate value. A gap, ambiguous night,
 failed run, missing or mismatched report, retry or overrun resets the
 streak. Declared main skips remain separate from passes.
+
+The six browser invocations run in order. The checker rejects overlapping
+or reordered phases, allowing for sub-millisecond differences in recorded
+start times. Both the combined durations and the span from first start to
+last finish must fit the recorded matrix time, with less than one extra
+second for the runner's whole-second timestamps. This rounding margin
+does not extend the 35-minute workflow budget.
 
 Exit 1 means hold. Exit 2 means invalid arguments or an unreadable index.
 Exit 0 means seven qualifying nights are ready for administrator review.

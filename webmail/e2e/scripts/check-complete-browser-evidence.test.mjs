@@ -9,6 +9,17 @@ import { verifyCompleteBrowserEvidence } from './check-complete-browser-evidence
 
 function reportFor(cases, listed = false) {
   return {
+    // Discovery has no executed outcomes. Playwright counts only expected
+    // passes in stats.expected, unlike the verdict's full inventory count.
+    ...(!listed && {
+      errors: [],
+      stats: {
+        startTime: '2026-12-20T04:01:00.000Z', duration: 1000,
+        expected: cases.filter((item) => item.status === 'passed').length,
+        skipped: cases.filter((item) => item.status === 'skipped').length,
+        unexpected: 0, flaky: 0,
+      },
+    }),
     suites: cases.map((item) => ({
       specs: [{
         file: item.file,
@@ -132,9 +143,74 @@ test('complete-browser evidence accepts the exact source/project inventory', () 
   const data = fixture();
   const verdict = run(data);
   assert.equal(verdict.status, 'pass');
+  assert.deepEqual(verdict.phases.main, { expected: 4, passed: 2, skipped: 2 });
   assert.equal(verdict.phases['user-parallel'].expected, 2);
   assert.equal(verdict.phases['user-parallel'].passed, 2);
   assert.equal(verdict.phases['user-parallel'].skipped, 0);
+});
+
+// #797. A retained run must also satisfy the nightly report checks even
+// when every individually selected case has its expected first result.
+for (const [name, phase, change] of [
+  ['a runner error', 'meet', (r) => { r.errors.push({ message: 'private runner diagnostic' }); }],
+  ['missing errors', 'main', (r) => { delete r.errors; }],
+  ['malformed errors', 'ca', (r) => { r.errors = {}; }],
+  ['a missing stats object', 'csp', (r) => { delete r.stats; }],
+  ['a reported failure', 'onboarding', (r) => { r.stats.unexpected = 1; }],
+  ['a reported flake', 'user-parallel', (r) => { r.stats.flaky = 1; }],
+  ['string zero', 'meet', (r) => { r.stats.unexpected = '0'; }],
+  ['boolean false', 'ca', (r) => { r.stats.flaky = false; }],
+  ['skips counted as passes', 'main', (r) => { r.stats.expected = 4; }],
+  ['underreported skips', 'main', (r) => { r.stats.skipped = 1; }],
+  ['swapped classifications with the same total', 'main', (r) => {
+    r.stats.expected = 3;
+    r.stats.skipped = 1;
+  }],
+  ...['unexpected', 'flaky', 'expected', 'skipped'].map((key) =>
+    ['missing stats.' + key, 'user-parallel', (r) => { delete r.stats[key]; }]),
+]) {
+  test('browser verdict rejects ' + name, () => {
+    const data = fixture();
+    const report = reportFor(data.cases[phase]);
+    change(report);
+    writeJSON(data.reports[phase], report);
+    assert.throws(() => run(data), (error) => {
+      assert.match(error.message, new RegExp(phase + '.*(report|error|stats|count)', 'i'));
+      assert.doesNotMatch(error.message, /private runner diagnostic/);
+      return true;
+    });
+  });
+}
+
+test('declared skips cannot replace every actual pass in main', () => {
+  const data = fixture();
+  const manifest = JSON.parse(fs.readFileSync(data.manifestPath, 'utf8'));
+  for (const entry of data.cases.main.filter((item) => item.status === 'passed')) {
+    entry.status = 'skipped';
+    manifest.mainSkipRules.push({
+      file: entry.file, project: entry.project, title: entry.title, type: 'not-applicable', reason: 'fixture boundary',
+    });
+  }
+  writeJSON(data.manifestPath, manifest);
+  assert.throws(() => run(data, { main: data.cases.main }), /main.*(pass|report|count)/i);
+});
+
+test('the verifier CLI cannot publish a passing verdict after a runner error', () => {
+  const data = fixture();
+  const report = reportFor(data.cases.meet);
+  report.errors.push({ message: 'private runner diagnostic' });
+  writeJSON(data.reports.meet, report);
+  const script = fileURLToPath(new URL('./check-complete-browser-evidence.mjs', import.meta.url));
+  const verdict = path.join(data.root, 'verdict.json');
+  const result = spawnSync(process.execPath, [
+    script, data.reports.main, data.reports['user-parallel'], data.reports.ca,
+    data.reports.meet, data.reports.onboarding, data.reports.csp, verdict, data.manifestPath,
+  ], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /FAIL.*meet/i);
+  assert.doesNotMatch(result.stdout + result.stderr, /private runner diagnostic/);
+  assert.equal(fs.existsSync(verdict), false);
 });
 
 // #707 requires a single initial result for every selected case, including

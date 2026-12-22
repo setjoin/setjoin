@@ -6,7 +6,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 
 - [Stack and phase evidence](DOX.md#stack) and [local ports, cleanup and self-tests](DOX.md#local-stack-checks)
 - [Browser coverage details](DOX.md#browser-coverage-details)
-- [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria) and [offline nightly review](DOX.md#offline-nightly-review)
+- [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria) and [nightly dates and phase timing](DOX.md#offline-nightly-review)
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures and isolated policy setup](DOX.md#seeded-fixtures-fixturesseedsql)
 - [Approval workflows](DOX.md#approval-workflows) — isolated held mail, signed confirmation and policy persistence

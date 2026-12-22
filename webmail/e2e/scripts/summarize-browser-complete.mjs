@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PHASES, flattenPlaywrightReport } from './playwright-report.mjs';
+import { phaseReportIssue } from './check-complete-browser-evidence.mjs';
 
 export { PHASES };
 export const TARGET_RUNTIME_MS = 35 * 60 * 1000;
@@ -29,8 +30,9 @@ export function formatDuration(ms) {
 	return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
 }
 
-function summarizePhase(phase, reportPath, verdictPhase, timingData) {
+function summarizePhase(phase, reportPath, verdict, timingData) {
 	const parsed = readOptionalJson(reportPath);
+	const verdictPhase = verdict.data?.phases?.[phase];
 	const timingMs =
 		typeof timingData?.phasesMs?.[phase] === 'number' && Number.isFinite(timingData.phasesMs[phase])
 			? timingData.phasesMs[phase]
@@ -41,7 +43,7 @@ function summarizePhase(phase, reportPath, verdictPhase, timingData) {
 		return {
 			phase,
 			state: parsed.state,
-			expected: verdictPhase?.expected ?? 0,
+			expected: Number.isSafeInteger(verdictPhase?.expected) && verdictPhase.expected > 0 ? verdictPhase.expected : 0,
 			passed: 0,
 			skipped: 0,
 			failed: 0,
@@ -81,10 +83,23 @@ function summarizePhase(phase, reportPath, verdictPhase, timingData) {
 				? parsed.data.stats.duration
 				: fallbackDurationMs;
 
+	// A genuine failure or retry keeps its per-case diagnostics. Before
+	// calling clean results a pass, reconcile both sources of totals.
+	let issue = null;
+	if (expected > 0 && failed === 0 && retryFlakes === 0) {
+		issue = phaseReportIssue(parsed.data, passed, skipped);
+		if (!issue && verdict.state === 'ok' && (
+			verdictPhase?.expected !== expected || verdictPhase.passed !== passed || verdictPhase.skipped !== skipped
+		)) {
+			issue = 'the verdict counts disagree with the report';
+		}
+	}
+
 	return {
 		phase,
-		state: expected > 0 ? 'ok' : 'empty',
-		expected: verdictPhase?.expected ?? expected,
+		state: expected === 0 ? 'empty' : issue ? 'inconsistent' : 'ok',
+		...(issue && { issue }),
+		expected,
 		passed,
 		skipped,
 		failed,
@@ -122,7 +137,7 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 	const timing = readOptionalJson(path.join(resolvedDir, 'timing.json'));
 	const timingData = timing.state === 'ok' ? timing.data : null;
 	const phases = PHASES.map((phase) =>
-		summarizePhase(phase, path.join(resolvedDir, `${phase}.json`), verdict.data?.phases?.[phase], timingData),
+		summarizePhase(phase, path.join(resolvedDir, `${phase}.json`), verdict, timingData),
 	);
 
 	const totals = phases.reduce(
@@ -179,6 +194,7 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 		'',
 		`Browser matrix ${matrixMs === null ? 'estimate' : 'duration'} was ${formatDuration(wallClockMs)}.`,
 		...invalidAttempts,
+		...phases.filter((item) => item.issue).map((item) => `- Check \`${item.phase}\` because ${item.issue}.`),
 		'',
 		'### Merge-Queue Graduation Criteria (`#707`)',
 		`- [ ] Workflow runtime within ${formatDuration(TARGET_RUNTIME_MS)} budget (${budgetStatus})`,

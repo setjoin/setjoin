@@ -28,8 +28,31 @@ function normalizeFile(file) {
   return String(file).replaceAll('\\', '/').replace(/^\.\//, '');
 }
 
+function readExecution(file) {
+  const report = readJSON(file, 'Playwright report');
+  const tests = flattenPlaywrightReport(report, { requireInitialAttempt: true });
+  return { report, tests };
+}
+
 export function readTests(file) {
-  return flattenPlaywrightReport(readJSON(file, 'Playwright report'), { requireInitialAttempt: true });
+  return readExecution(file).tests;
+}
+
+// #797. Check executed reports against the same outcome counts as the
+// archived nightly review. Never include runner diagnostics in the summary.
+export function phaseReportIssue(report, passed, skipped) {
+  if (!Array.isArray(report?.errors) || report.errors.length !== 0) {
+    return 'the report needs an empty errors array';
+  }
+  const stats = report.stats;
+  if (stats?.unexpected !== 0 || stats.flaky !== 0) {
+    return 'the report must show zero unexpected and flaky tests';
+  }
+  if (stats.expected !== passed || stats.skipped !== skipped) {
+    return 'the report counts disagree with the individual results';
+  }
+  if (passed === 0) return 'the report contains no passing cases';
+  return null;
 }
 
 function testKey(test) {
@@ -224,28 +247,24 @@ export function verifyCompleteBrowserEvidence({ reportPaths, manifestPath = DEFA
   const manifest = readJSON(manifestPath, 'browser coverage manifest');
   validateManifest(manifest, manifestPath);
   const reports = {};
-  const expected = {};
+  const summary = {};
   for (const phase of PHASES) {
-    reports[phase] = readTests(reportPaths[phase]);
-    expected[phase] = readExpectedInventory(phase, manifest.phases[phase], manifestPath);
-    compareInventory(phase, reports[phase], expected[phase], manifest.phases[phase]);
-    assertStatuses(phase, reports[phase]);
-  }
-  for (const phase of PHASES.filter((name) => name !== 'main')) {
-    const skipped = reports[phase].filter((test) => test.status === 'skipped');
-    if (skipped.length > 0) {
+    const { report, tests } = readExecution(reportPaths[phase]);
+    const inventory = readExpectedInventory(phase, manifest.phases[phase], manifestPath);
+    compareInventory(phase, tests, inventory, manifest.phases[phase]);
+    assertStatuses(phase, tests);
+    const skipped = tests.filter((test) => test.status === 'skipped');
+    if (phase !== 'main' && skipped.length > 0) {
       fail(`${phase} phase unexpectedly skipped tests: ${JSON.stringify(skipped, null, 2)}`);
     }
+    const passed = tests.length - skipped.length;
+    const issue = phaseReportIssue(report, passed, skipped.length);
+    if (issue) fail(`${phase} evidence failed because ${issue}`);
+    reports[phase] = tests;
+    summary[phase] = { expected: inventory.length, passed, skipped: skipped.length };
   }
   verifyMainSkips(reports.main, reports, manifest);
 
-  const summary = Object.fromEntries(
-    PHASES.map((phase) => [phase, {
-      expected: expected[phase].length,
-      passed: reports[phase].filter((test) => test.status === 'passed').length,
-      skipped: reports[phase].filter((test) => test.status === 'skipped').length,
-    }]),
-  );
   const verdict = {
     status: 'pass',
     manifest: path.relative(path.resolve(manifestPath, '..', '..', '..'), manifestPath),
