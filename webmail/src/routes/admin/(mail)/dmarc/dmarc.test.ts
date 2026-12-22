@@ -239,4 +239,30 @@ describe('admin DMARC monitor page', () => {
 		expect(screen.getByText('No trend data available')).toBeInTheDocument();
 		expect(screen.getByText('No recent failures')).toBeInTheDocument();
 	});
+
+	it('exposes trend dates and per-day counts in an accessible data list', async () => {
+		render(DmarcPage);
+		await screen.findByTitle('2026-09-14: Pass 5, Fail 2, None 1');
+
+		// A trend point must be readable as text, not only through the bar's
+		// hover title, so touch and keyboard users can read the exact values.
+		expect(screen.getAllByText('2026-09-14').length).toBeGreaterThan(0);
+		expect(screen.getAllByText('2026-09-15').length).toBeGreaterThan(0);
+
+		// The dates and counts must be exposed through a table/list role, not
+		// only through a title attribute on the colored bars.
+		const trendData = [
+			...screen.queryAllByRole('table'),
+			...screen.queryAllByRole('list'),
+		].filter(
+			(node) =>
+				node.textContent?.includes('2026-09-14') &&
+				node.textContent?.includes('2026-09-15'),
+		);
+		expect(trendData.length).toBeGreaterThan(0);
+		for (const dataList of trendData) {
+			expect(dataList).toHaveTextContent(/2026-09-14.*5.*2.*1/);
+			expect(dataList).toHaveTextContent(/2026-09-15.*1.*0.*0/);
+		}
+	});
 });

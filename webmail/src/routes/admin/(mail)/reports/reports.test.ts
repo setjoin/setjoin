@@ -54,4 +54,24 @@ describe('mail-flow reports', () => {
 		render(Page);
 		await waitFor(() => expect(screen.getByText('No data yet.')).toBeInTheDocument());
 	});
+
+	it('lists each day\'s received, sent, and bounced values in an accessible table', async () => {
+		api.summary.mockResolvedValue(full);
+		render(Page);
+		await waitFor(() => expect(screen.getByText('1,234')).toBeInTheDocument());
+
+		const receivedHeader = screen.getByRole('columnheader', { name: /received/i });
+		expect(screen.getByRole('columnheader', { name: /sent/i })).toBeInTheDocument();
+		expect(screen.getByRole('columnheader', { name: /bounced/i })).toBeInTheDocument();
+		expect(receivedHeader.closest('table')).not.toBeNull();
+
+		const dayRow = screen.getAllByRole('row').find((row) => row.textContent?.includes('07-21'));
+		expect(dayRow).toBeDefined();
+		const values = screen
+			.getAllByRole('cell')
+			.filter((cell) => dayRow?.contains(cell))
+			.map((cell) => cell.textContent?.trim());
+
+		expect(values).toEqual(expect.arrayContaining(['6', '4', '1']));
+	});
 });
