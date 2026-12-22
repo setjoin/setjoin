@@ -86,7 +86,10 @@ only synthetic credentials. Do not run against an existing operator config.
 
 `tests/process.py` accepts `commands`, `accounts`, `wire` and `self-test`
 followed by the absolute binary path. The three input files `cases.json`,
-`cases-b.json` and `cases-c.json` supply 274, 984 and 31 invocations.
+`cases-b.json` and `cases-c.json` supply 274, 984 and 31 cases.
+The A0 report case also runs in Simplified Chinese with the same collector
+input and timestamp in a fresh directory. Both languages check the exact
+warning, HTML, report JSON and manifest digests.
 The command checks use loopback HTTP peers and verify the method, route,
 authorization, content type, audit and idempotency headers, exact request
 bytes, exit code, streams and file effects. Host, port and HTTP transport
@@ -196,6 +199,12 @@ grammar. Entitlements bind purpose-specific Ed25519 roots, installation,
 channel and time. Keep canonical signed JSON separate from console rendering.
 Replacement checks the displaced inode before deletion and restores an
 intervening target on a race. Preserve that entry on rollback failure.
+
+Exchange HTML reports are self-contained. A0 uses English or Simplified
+Chinese and V1 uses Simplified Chinese. Keep one main region and a device
+viewport. Wrap long fields and confine horizontal scrolling to the named,
+keyboard-focusable results area. Preserve row order, displayed values,
+assessment decisions and the digest of the input evidence.
 
 Exchange A0 reports cannot be imported. V1 validates registry, catalog,
 support cell, collector, artifact digests and probe denominator before
