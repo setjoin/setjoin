@@ -4,7 +4,7 @@
 #
 # For every CREATE TABLE matching *_queue|*_jobs across the dbschema corpus
 # (baseline + forward migrations), assert the failure contract (sql/
-# AGENTS.md → Queue failure contract): attempt_count, next_attempt_at, last_error,
+# DOX.md → Queue failure contract): attempt_count, next_attempt_at, last_error,
 # and a status column. A table NOT on the waiver ALLOWLIST that is missing any
 # contract column FAILS the build. Also asserts the shared retry reducer
 # (settle_job.sql) exists — converged queues route their failure branches through
@@ -17,7 +17,7 @@
 #
 # DBSCHEMA_DIR / REDUCERS_DIR may be overridden (absolute dirs) by the self-test.
 # Usage: scripts/guards/check-queue-contract.sh  (0=clean, 1=violation).
-# Wired into scripts/test.sh; self-tested by scripts/guards/check-queue-contract-selftest.sh.
+# scripts/run-guards.sh runs check-queue-contract-selftest.sh before this guard.
 # ──────────────────────────────────────────────────────────────────────────
 source "$(dirname "$0")/../_base.sh"
 
@@ -100,7 +100,7 @@ for t in $tables; do
     fail=1
     echo ""
     echo "  CONTRACT VIOLATION: table '$t' is missing:$missing"
-    echo "  → add the column(s) (see sql/AGENTS.md → Queue failure"
+    echo "  → add the column(s) (see sql/DOX.md → Queue failure"
     echo "    contract) or, if genuinely exempt, add '$t' to ALLOWLIST in"
     echo "    scripts/guards/check-queue-contract.sh with a one-line reason."
   fi
