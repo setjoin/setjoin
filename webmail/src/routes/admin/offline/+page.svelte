@@ -43,7 +43,7 @@
 		});
 		return available;
 	});
-	const state = $derived(activeTab === 'policies' ? policyState : deviceState);
+	const panelState = $derived(activeTab === 'policies' ? policyState : deviceState);
 
 	function reset() {
 		epoch += 1;
@@ -187,13 +187,13 @@
 		{#if activeTab === 'devices' && deviceOutcome}
 			<p class="sj-offline-page__status" role="status">{deviceOutcome}</p>
 		{/if}
-		{#if state === 'loading' || state === 'idle'}
+		{#if panelState === 'loading' || panelState === 'idle'}
 			<ListSkeleton rows={3} label={activeTab === 'policies' ? t('admin.offline_review.parent_loading_policies') : t('admin.offline_review.parent_loading_devices')} />
-		{:else if state === 'unconfirmed'}
+		{:else if panelState === 'unconfirmed'}
 			<ErrorFallback title={t('admin.offline_review.parent_unconfirmed_title')} description={t('admin.offline_review.parent_unconfirmed_body')} onRetry={() => void load('devices', true)} surface="admin" />
-		{:else if state === 'unavailable'}
+		{:else if panelState === 'unavailable'}
 			<ErrorFallback title={t('admin.offline_review.parent_unavailable_title')} description={t('admin.offline_review.parent_unavailable_body')} onRetry={() => void load(activeTab, true)} surface="admin" />
-		{:else if state === 'error'}
+		{:else if panelState === 'error'}
 			<ErrorFallback title={t('admin.offline_review.parent_error_title')} description={t('admin.offline_review.parent_error_body')} onRetry={() => void load(activeTab, true)} surface="admin" />
 		{:else if activeTab === 'policies'}
 			{#key epoch}

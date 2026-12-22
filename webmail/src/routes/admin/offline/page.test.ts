@@ -268,4 +268,33 @@ describe('/admin/offline', () => {
 		expect(pending).toHaveBeenCalledTimes(3);
 		expect(approve).toHaveBeenCalledExactlyOnceWith(501);
 	});
+
+	it('does not start an approval from the stale DOM after a same-turn grant loss', async () => {
+		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([pendingDevice()]);
+		const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValue(undefined);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		const button = await page.findByRole('button', { name: /approve offline/i });
+		setGrants(['mam.read']);
+		setGrants(['mam.read', 'mam.write']);
+		button.click();
+		await tick();
+		expect(approve).not.toHaveBeenCalled();
+		expect(await page.findByRole('button', { name: /approve offline/i })).toBeEnabled();
+	});
+
+	it('discards an old device receipt and any follow-up read after account replacement', async () => {
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice()]).mockResolvedValue([]);
+		const delayed = deferred<void>();
+		vi.spyOn(client, 'adminOfflineApproveDevice').mockImplementationOnce(() => delayed.promise);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
+		user.set({ userId: 202, email: 'other@example.test', isAdmin: false, hasMailbox: true });
+		await page.findByText('No devices awaiting approval');
+		delayed.resolve();
+		await tick();
+		expect(pending).toHaveBeenCalledTimes(2);
+		expect(page.queryByText('Field Laptop')).toBeNull();
+		expect(page.queryByText(/User #4242/)).toBeNull();
+	});
 });

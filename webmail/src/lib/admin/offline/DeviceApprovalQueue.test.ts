@@ -441,4 +441,31 @@ describe('DeviceApprovalQueue', () => {
     await page.rerender({ devices: [], loading: false, error: '', canWrite: true, onChanged });
     await vi.waitFor(() => expect(page.queryByText('alice@corp.example')).toBeNull());
   });
+
+  it('keeps focus and rejects repeated gestures or dismissal during a denial', async () => {
+    let reject: (reason: Error) => void = () => {};
+    const deny = vi.spyOn(client, 'adminOfflineDenyDevice')
+      .mockImplementationOnce(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
+    const view = render(DeviceApprovalQueue, {
+      devices: [dev()], canWrite: true, loading: false, error: ''
+    });
+    await fireEvent.click(view.getByRole('button', { name: /deny offline/i }));
+    const dialog = view.getByRole('dialog');
+    const cancel = within(dialog).getByRole('button', { name: /^cancel$/i });
+    await vi.waitFor(() => expect(cancel).toHaveFocus());
+    const submit = within(dialog).getByRole('button', { name: /^deny$/i });
+    await fireEvent.click(submit);
+    await vi.waitFor(() => expect(dialog).toHaveFocus());
+    expect(within(dialog).queryByRole('button', { name: /^close$/i })).toBeNull();
+    await fireEvent.keyDown(dialog, { key: 'Escape' });
+    const backdrop = dialog.parentElement;
+    if (!backdrop) throw new Error('missing backdrop');
+    await fireEvent.mouseDown(backdrop);
+    submit.click();
+    expect(deny).toHaveBeenCalledExactlyOnceWith(5);
+    expect(view.getByRole('dialog')).toBeVisible();
+    reject(typedConflict());
+    expect(await within(dialog).findByRole('alert')).toBeVisible();
+    await vi.waitFor(() => expect(cancel).toHaveFocus());
+  });
 });

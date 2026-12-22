@@ -361,7 +361,7 @@
 <!-- ── Loading skeleton ───────────────────────────────────────────────────────── -->
 {:else if loading}
 	<div class="sj-daq__skeletons" aria-hidden="true">
-		{#each [1, 2, 3, 4, 5] as _}
+		{#each [1, 2, 3, 4, 5] as item (item)}
 			<div class="sj-daq__skeleton-row"></div>
 		{/each}
 	</div>
@@ -474,7 +474,8 @@
 			{/each}
 		</div>
 	{:else}
-		<!-- Wide-viewport table -->
+		<!-- Keyboard users need a tab stop to scroll this named table region. -->
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 		<div class="sj-daq__table-wrap" role="region" aria-label={t('admin.offline_review.queue_table_region')} tabindex="0">
 			<table class="sj-daq__table">
 				<thead>
@@ -766,7 +767,7 @@
 		flex-direction: column;
 		gap: var(--space-0-5);
 		min-width: 0;
-		flex: 1 1 15rem;
+		flex: 1 1 28ch;
 	}
 	.sj-daq__header-right {
 		display: flex;
@@ -835,7 +836,7 @@
 		color: var(--text-caption);
 		font-family: var(--font-sans);
 		text-align: center;
-		max-width: 22.5rem;
+		max-width: 42ch;
 	}
 
 	/* Table */

@@ -162,15 +162,15 @@
 
 <style>
   .key-cell, .value-cell { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .policy-table { width: 100%; min-width: 40rem; border-collapse: collapse; color: inherit; background: var(--surface-card); }
+  .policy-table { width: 100%; min-width: 74ch; border-collapse: collapse; color: inherit; background: var(--surface-card); }
   .table-scroll { max-width: 100%; overflow-x: auto; min-width: 0; border: thin solid var(--border-default); border-radius: var(--radius-md); }
   .table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: calc(-1 * var(--space-1)); box-shadow: var(--focus-ring); }
   th, td { text-align: start; padding: var(--space-2); border-block-end: thin solid var(--border-default); vertical-align: top; }
   th { font-size: var(--text-sm); white-space: nowrap; }
   th:last-child, td:last-child { border-inline-end: 0; }
   .mono { font-family: var(--font-mono); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
-  .key-cell { min-width: 10rem; }
-  .value-cell { min-width: 12rem; }
+  .key-cell { min-width: 18ch; }
+  .value-cell { min-width: 23ch; }
   .muted, .readonly, .empty-value { color: var(--text-secondary); font-size: var(--text-sm); }
   .empty-value { font-style: italic; }
   .empty-state, .read-only-note { margin: 0; padding: var(--space-3); color: var(--text-secondary); font-size: var(--text-sm); }
