@@ -333,6 +333,55 @@ describe("booking dates and in-flight selection (#897)", () => {
     expect(screen.queryByRole("button", { name: /^(Book|Retry)$/ })).toBeNull();
     expect(submitBooking).toHaveBeenCalledOnce();
   });
+
+  it("keeps a conflicting draft through a failed refresh and recovers via reads only", async () => {
+    getBookingSlots
+      .mockResolvedValueOnce([localSlot(9, 14)])
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce([localSlot(10, 10)]);
+    submitBooking.mockRejectedValueOnce(new BookingSlotGoneError());
+    await startBooking();
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.queryByRole("button", { name: /Mar(?:ch)? 9/ })).toBeNull();
+    expect(screen.getByText(/just taken/i)).toBeVisible();
+    await fireEvent.click(retry);
+    await fireEvent.click(await screen.findByRole("button", { name: /Mar(?:ch)? 10/ }));
+    expect(screen.getByLabelText("Email")).toHaveValue("booker@example.test");
+    expect(screen.getByLabelText("Purpose")).toHaveValue("Planning");
+    expect(submitBooking).toHaveBeenCalledOnce();
+  });
+
+  it("does not carry a late submission into another booking page", async () => {
+    const pending = Promise.withResolvers<void>();
+    submitBooking.mockReturnValueOnce(pending.promise);
+    const previous = render(PublicBookingPage);
+    await fireEvent.click(await screen.findByRole("button", { name: /Mar(?:ch)? 9/ }));
+    await fillDetails();
+    await fireEvent.click(screen.getByRole("button", { name: "Book" }));
+    previous.unmount();
+    (page as { params: Record<string, string> }).params = { slug: "other-page" };
+    getBookingPage.mockResolvedValueOnce({ ...META, slug: "other-page", title: "Other page" });
+    render(PublicBookingPage);
+    await screen.findByText("Other page");
+    pending.resolve();
+    await pending.promise;
+    expect(screen.queryByText(/confirmation link/i)).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: /Mar(?:ch)? 10/ }));
+    expect(screen.getByLabelText("Email")).toHaveValue("");
+    expect(submitBooking).toHaveBeenCalledOnce();
+  });
+
+  it("fails closed on an unusable schedule zone without claiming an empty week", async () => {
+    getBookingPage.mockResolvedValueOnce({ ...META, timezone: "Invalid/Zone" });
+    render(PublicBookingPage);
+    await screen.findByRole("alert");
+    expect(getBookingSlots).not.toHaveBeenCalled();
+    expect(screen.queryByText(/no times available|just taken/i)).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByRole("button", { name: /Mar(?:ch)? 9/ });
+    expect(getBookingSlots).toHaveBeenCalledOnce();
+  });
 });
 
 describe("/book/confirm (email-verification + cancel landing)", () => {
@@ -496,5 +545,42 @@ describe("/book/confirm (email-verification + cancel landing)", () => {
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/time is no longer available/i));
     expect(screen.getByRole("status")).not.toHaveTextContent(/expired|sample-verify/i);
     expect(confirmBooking).toHaveBeenCalledOnce();
+  });
+
+  it("labels cancellation progress and success separately, without retaining the link in history", async () => {
+    const before = window.location.href;
+    const pending = Promise.withResolvers<void>();
+    try {
+      history.replaceState(history.state, "", "/book/confirm?cancel=sample");
+      page.url.searchParams.set("cancel", "sample");
+      cancelBooking.mockReset().mockReturnValueOnce(pending.promise);
+      render(ConfirmPage);
+      expect(window.location.search).toBe("");
+      await fireEvent.click(screen.getByRole("button", { name: "Confirm cancellation" }));
+      expect(document.title).toContain("Cancelling booking");
+      expect(screen.getByRole("heading", { name: "Cancelling booking" })).toBeVisible();
+      expect(screen.getByRole("status")).toHaveTextContent(/cancelling/i);
+      pending.resolve();
+      await screen.findByRole("heading", { name: "Booking cancelled" });
+      expect(document.title).toContain("Booking cancelled");
+      expect(screen.getByRole("status")).toHaveTextContent(/has been cancelled/i);
+      expect(screen.queryByRole("button", { name: /undo/i })).toBeNull();
+      expect(cancelBooking).toHaveBeenCalledOnce();
+    } finally {
+      pending.resolve();
+      history.replaceState(history.state, "", before);
+    }
+  });
+
+  it.each([404, 409])("does not infer expiry or a temporary outage from an unclassified %i link refusal", async (code) => {
+    page.url.searchParams.set("token", "sample");
+    confirmBooking.mockRejectedValueOnce(code === 404
+      ? new BookingNotFoundError()
+      : Object.assign(new Error("private response"), { status: code }));
+    render(ConfirmPage);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/latest booking email/i));
+    expect(screen.getByRole("status")).toHaveTextContent(/organizer/i);
+    expect(document.body).not.toHaveTextContent(/private response|expired|temporarily|is confirmed|has been cancelled/i);
+    expect(cancelBooking).not.toHaveBeenCalled();
   });
 });

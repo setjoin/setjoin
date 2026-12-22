@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	BookingNotFoundError,
+	getBookingPage,
+	getBookingSlots,
 	BookingSlotGoneError,
 	BookingTokenInvalidError,
 	cancelBooking,
@@ -89,5 +92,36 @@ describe('public booking write receipts (#897)', () => {
 		expect(fetch).toHaveBeenCalledOnce();
 		await expect(run()).rejects.toBeInstanceOf(Error);
 		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
+	it('distinguishes a private or unavailable page from a valid empty response', async () => {
+		vi.mocked(fetch)
+			.mockResolvedValueOnce(new Response(null, { status: 404 }))
+			.mockResolvedValueOnce(Response.json([]))
+			.mockResolvedValueOnce(Response.json([{ start: 'broken', end: submission.start }]));
+		await expect(getBookingPage('sample')).rejects.toBeInstanceOf(BookingNotFoundError);
+		await expect(getBookingSlots('sample', '2026-03-07', '2026-03-14')).resolves.toEqual([]);
+		await expect(getBookingSlots('sample', '2026-03-07', '2026-03-14')).rejects.toBeInstanceOf(Error);
+		expect(fetch).toHaveBeenCalledTimes(3);
+	});
+
+	it('accepts nullable description data and a confirmed booking without a cancellation action', async () => {
+		const metadata = {
+			slug: 'sample', title: 'Review', description: null, durationMinutes: 30, timezone: 'UTC',
+			questions: [], ownerName: '',
+		};
+		vi.mocked(fetch)
+			.mockResolvedValueOnce(Response.json(metadata))
+			.mockResolvedValueOnce(Response.json({ ok: true, cancelToken: ' ' }));
+		await expect(getBookingPage('sample')).resolves.toEqual({ ...metadata, description: '' });
+		await expect(confirmBooking('sample-verify')).resolves.toEqual({ ok: true });
+	});
+
+	it('does not redirect the public client when an operation is refused', async () => {
+		const before = location.href;
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 401 }));
+		await expect(cancelBooking('sample-cancel')).rejects.toMatchObject({ status: 401 });
+		expect(location.href).toBe(before);
+		expect(fetch).toHaveBeenCalledOnce();
 	});
 });
