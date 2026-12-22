@@ -113,10 +113,10 @@ describe('MigrationReceipt presentation', () => {
 
 	it('offers resume, cancel and refresh when paused', async () => {
 		const callbacks = await mount(makeReceipt('paused', ['ics'], { ics: { imported: 4, skipped: 2 } }));
-		expect(screen.queryByRole('button', { name: /^pause$/i })).toBeNull();
+		expect(screen.queryByRole('button', { name: /^pause migration$/i })).toBeNull();
 		expect(screen.queryByRole('button', { name: /^start another migration$/i })).toBeNull();
-		await fireEvent.click(screen.getByRole('button', { name: /^resume$/i }));
-		await fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /^resume migration$/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /^cancel migration$/i }));
 		await fireEvent.click(screen.getByRole('button', { name: /^refresh$/i }));
 		expect(callbacks.onControl).toHaveBeenNthCalledWith(1, 'resume');
 		expect(callbacks.onControl).toHaveBeenNthCalledWith(2, 'cancel');
@@ -128,9 +128,9 @@ describe('MigrationReceipt presentation', () => {
 		'offers only another read for terminal %s',
 		async (status) => {
 			const callbacks = await mount(makeReceipt(status, ['ics'], { ics: { imported: 4, skipped: 2 } }));
-			expect(screen.queryByRole('button', { name: /^pause$/i })).toBeNull();
-			expect(screen.queryByRole('button', { name: /^resume$/i })).toBeNull();
-			expect(screen.queryByRole('button', { name: /^cancel$/i })).toBeNull();
+			expect(screen.queryByRole('button', { name: /^pause migration$/i })).toBeNull();
+			expect(screen.queryByRole('button', { name: /^resume migration$/i })).toBeNull();
+			expect(screen.queryByRole('button', { name: /^cancel migration$/i })).toBeNull();
 			await fireEvent.click(screen.getByRole('button', { name: /^start another migration$/i }));
 			expect(callbacks.onAnother).toHaveBeenCalledTimes(1);
 			expect(callbacks.onControl).not.toHaveBeenCalled();
@@ -143,8 +143,8 @@ describe('MigrationReceipt presentation', () => {
 			true,
 		);
 		const controls = [
-			screen.getByRole('button', { name: /^resume$/i }),
-			screen.getByRole('button', { name: /^cancel$/i }),
+			screen.getByRole('button', { name: /^resume migration$/i }),
+			screen.getByRole('button', { name: /^cancel migration$/i }),
 			screen.getByRole('button', { name: /^refresh$/i }),
 		];
 		for (const control of controls) {
