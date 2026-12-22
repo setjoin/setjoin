@@ -271,7 +271,7 @@ impl Tracking<'_> {
 <form method="post" action="{}" id="SAMLRequestForm">
 <input type="hidden" name="SAMLRequest" value="{}" />
 <input type="hidden" name="RelayState" value="{}" />
-<button id="SAMLSubmitButton" type="submit" value="Submit">
+<button id="SAMLSubmitButton" type="submit" value="Submit" aria-label="Submit">
 <svg aria-hidden="true" width="5em" height="28" viewBox="0 0 64 28">
 <path d="M20 14h24m-9-9 9 9-9 9" stroke="currentColor" stroke-width="2" fill="none"/>
 </svg><br>Submit</button>
