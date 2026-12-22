@@ -1,71 +1,286 @@
 <svelte:options runes={true} />
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { Card, Button, Input, Textarea, showToast } from '$lib/components/ui';
+	import Dialog from '$lib/components/ui/Dialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import { emailTemplateList, emailTemplateSet, emailTemplateDelete } from '$lib/jmap/emailTemplates';
 	import type { EmailTemplate } from '$lib/types/jmap';
 
+	type SavePayload = { name: string; subject: string; bodyHtml: string };
+	type SwitchPrompt = { run: () => void; trigger: HTMLElement | null };
+	type ReplacePrompt = { existing: EmailTemplate; payload: SavePayload; trigger: HTMLElement | null };
+	type DeletePrompt = { template: EmailTemplate; trigger: HTMLElement | null };
+
 	let templates = $state<EmailTemplate[]>([]);
 	let loading = $state(true);
+	let loaded = $state(false);
+	let loadError = $state('');
 	let editing = $state<EmailTemplate | null>(null);
+	let baseline = $state<EmailTemplate | null>(null);
 	let saving = $state(false);
 	let formError = $state('');
+	let deleting = $state(false);
+	let switchPrompt = $state<SwitchPrompt | null>(null);
+	let replacePrompt = $state<ReplacePrompt | null>(null);
+	let deletePrompt = $state<DeletePrompt | null>(null);
 
-	async function load() {
-		loading = true;
-		try {
-			templates = await emailTemplateList();
-		} catch {
-			showToast(t('templates.save_failed'));
-		} finally {
-			loading = false;
+	let loadSeq = 0;
+	let editorEpoch = 0;
+	let disposed = false;
+
+	const dirty = $derived(
+		editing !== null &&
+			baseline !== null &&
+			(editing.name !== baseline.name ||
+				editing.subject !== baseline.subject ||
+				editing.bodyHtml !== baseline.bodyHtml)
+	);
+
+	function isDeleteConfirmed(value: unknown, id: string): boolean {
+		if (!value || typeof value !== 'object') return false;
+		const receipt = value as Record<string, unknown>;
+		return receipt.deleted === true && String(receipt.id) === String(id);
+	}
+
+	function asTemplateRow(value: unknown): EmailTemplate | null {
+		if (!value || typeof value !== 'object') return null;
+		const row = value as Record<string, unknown>;
+		if (
+			(typeof row.id !== 'string' && typeof row.id !== 'number') ||
+			typeof row.name !== 'string' ||
+			typeof row.subject !== 'string' ||
+			typeof row.bodyHtml !== 'string'
+		) {
+			return null;
+		}
+		return {
+			id: String(row.id),
+			name: row.name,
+			subject: row.subject,
+			bodyHtml: row.bodyHtml,
+		};
+	}
+
+	function closeEditor() {
+		editorEpoch += 1;
+		editing = null;
+		baseline = null;
+		formError = '';
+	}
+
+	async function restoreFocus(trigger: HTMLElement | null) {
+		await tick();
+		if (trigger?.isConnected) {
+			trigger.focus();
 		}
 	}
-	onMount(load);
 
-	function startNew() {
-		formError = '';
-		editing = { id: '', name: '', subject: '', bodyHtml: '' };
+	async function focusAfterDelete(trigger: HTMLElement | null) {
+		await tick();
+		if (trigger?.isConnected) {
+			trigger.focus();
+			return;
+		}
+		const fallback = document.querySelector<HTMLElement>('[data-testid="tpl-new-btn"]');
+		fallback?.focus();
 	}
-	function startEdit(tpl: EmailTemplate) {
-		formError = '';
-		editing = { ...tpl };
+
+	async function load() {
+		const seq = ++loadSeq;
+		loading = true;
+		loadError = '';
+		try {
+			const rows = await emailTemplateList();
+			if (disposed || seq !== loadSeq) return;
+			templates = rows;
+			const editingId = editing?.id ?? '';
+			if (editing && editingId !== '' && !rows.some((tpl) => tpl.id === editingId)) {
+				closeEditor();
+			}
+			loaded = true;
+		} catch {
+			if (disposed || seq !== loadSeq) return;
+			loadError = t('templates.load_failed');
+		} finally {
+			if (!disposed && seq === loadSeq) loading = false;
+		}
 	}
+
+	onMount(() => {
+		void load();
+		return () => {
+			disposed = true;
+			loadSeq += 1;
+			editorEpoch += 1;
+		};
+	});
+
+	function applySavedRow(row: EmailTemplate, name: string) {
+		const index = templates.findIndex((tpl) => tpl.name === name);
+		if (index >= 0) {
+			templates = templates.map((tpl, i) => (i === index ? row : tpl));
+			return;
+		}
+		if (templates.some((tpl) => tpl.id === row.id)) return;
+		templates = [...templates, row];
+	}
+
+	function beginNew() {
+		editorEpoch += 1;
+		formError = '';
+		const draft: EmailTemplate = { id: '', name: '', subject: '', bodyHtml: '' };
+		editing = draft;
+		baseline = { ...draft };
+	}
+
+	function beginEdit(tpl: EmailTemplate) {
+		editorEpoch += 1;
+		formError = '';
+		const draft = { ...tpl };
+		editing = draft;
+		baseline = { ...draft };
+	}
+
+	function requestSwitch(run: () => void, trigger: HTMLElement | null) {
+		if (switchPrompt) return;
+		if (dirty) {
+			switchPrompt = { run, trigger };
+			return;
+		}
+		run();
+	}
+
+	function startNew(trigger: HTMLElement | null) {
+		if (deletePrompt || replacePrompt || switchPrompt) return;
+		requestSwitch(beginNew, trigger);
+	}
+
+	function startEdit(tpl: EmailTemplate, trigger: HTMLElement | null) {
+		if (deletePrompt || replacePrompt || switchPrompt) return;
+		requestSwitch(() => beginEdit(tpl), trigger);
+	}
+
+	function staySwitch() {
+		const pending = switchPrompt;
+		if (!pending) return;
+		switchPrompt = null;
+		void restoreFocus(pending.trigger);
+	}
+
+	function discardSwitch() {
+		const pending = switchPrompt;
+		if (!pending) return;
+		switchPrompt = null;
+		pending.run();
+	}
+
 	function cancel() {
-		editing = null;
-		formError = '';
+		closeEditor();
 	}
 
-	async function save() {
-		if (!editing) return;
+	function requestSave(trigger: HTMLElement | null) {
+		if (!editing || saving || switchPrompt || replacePrompt || deletePrompt) return;
 		formError = '';
 		const name = editing.name.trim();
 		if (!name) {
 			formError = t('templates.name_required');
 			return;
 		}
+		const payload: SavePayload = { name, subject: editing.subject, bodyHtml: editing.bodyHtml };
+		const editingId = editing.id;
+		const existing = templates.find((tpl) => tpl.name === name && tpl.id !== editingId);
+		if (existing) {
+			replacePrompt = { existing: { ...existing }, payload, trigger };
+			return;
+		}
+		void performSave(payload);
+	}
+
+	async function performSave(payload: SavePayload) {
+		if (saving) return;
+		const epoch = editorEpoch;
 		saving = true;
+		formError = '';
 		try {
-			// body_html is stored verbatim; the compose editor sanitizes on insert.
-			await emailTemplateSet(name, editing.subject, editing.bodyHtml);
-			editing = null;
+			// bodyHtml is stored verbatim; sanitization happens when inserted in Compose.
+			const created: unknown = await emailTemplateSet(payload.name, payload.subject, payload.bodyHtml);
+			if (disposed) return;
+			if (editorEpoch === epoch) {
+				closeEditor();
+			}
+			const createdRow = asTemplateRow(created);
+			if (createdRow && createdRow.name === payload.name) {
+				applySavedRow(createdRow, payload.name);
+			}
 			await load();
 			showToast(t('templates.title'));
 		} catch (e) {
-			formError = e instanceof Error ? e.message : t('templates.save_failed');
+			if (disposed) return;
+			if (editorEpoch === epoch) {
+				formError = e instanceof Error ? e.message : t('templates.save_failed');
+			} else {
+				showToast(t('templates.save_failed'));
+			}
 		} finally {
 			saving = false;
 		}
 	}
 
-	async function remove(tpl: EmailTemplate) {
+	function confirmReplace() {
+		const pending = replacePrompt;
+		if (!pending) return;
+		replacePrompt = null;
+		void performSave(pending.payload);
+	}
+
+	function cancelReplace() {
+		const pending = replacePrompt;
+		if (!pending) return;
+		replacePrompt = null;
+		void restoreFocus(pending.trigger);
+	}
+
+	function startDelete(tpl: EmailTemplate, trigger: HTMLElement | null) {
+		if (deletePrompt || deleting || switchPrompt || replacePrompt) return;
+		deletePrompt = { template: { ...tpl }, trigger };
+	}
+
+	function cancelDelete() {
+		const pending = deletePrompt;
+		if (!pending || deleting) return;
+		deletePrompt = null;
+		void restoreFocus(pending.trigger);
+	}
+
+	async function confirmDelete() {
+		const pending = deletePrompt;
+		if (!pending || deleting) return;
+		deleting = true;
+		const target = pending.template;
+		const trigger = pending.trigger;
 		try {
-			await emailTemplateDelete(tpl.id);
+			const receipt: unknown = await emailTemplateDelete(target.id);
+			if (disposed) return;
+			if (!isDeleteConfirmed(receipt, target.id)) {
+				deletePrompt = null;
+				showToast(t('templates.delete_failed'));
+				void focusAfterDelete(trigger);
+				return;
+			}
+			deletePrompt = null;
+			if (editing && editing.id === target.id) closeEditor();
+			templates = templates.filter((tpl) => tpl.id !== target.id);
+			void focusAfterDelete(trigger);
 			await load();
 		} catch {
-			showToast(t('templates.save_failed'));
+			if (disposed) return;
+			deletePrompt = null;
+			showToast(t('templates.delete_failed'));
+			void focusAfterDelete(trigger);
+		} finally {
+			deleting = false;
 		}
 	}
 </script>
@@ -73,25 +288,50 @@
 <div class="sj-tpl-page">
 	<Card title={t('templates.title')}>
 		{#snippet actions()}
-			<Button size="sm" variant="primary" data-testid="tpl-new-btn" onclick={startNew}>
+			<Button size="sm" variant="primary" data-testid="tpl-new-btn" onclick={(event) => startNew(event.currentTarget)}>
 				<Icon name="Plus" size={14} />{t('templates.new')}
 			</Button>
 		{/snippet}
 		{#snippet children()}
 			<p class="sj-tpl-subtitle">{t('templates.subtitle')}</p>
 
-			{#if !loading}
+			{#if loading && !loaded}
+				<p class="sj-tpl-loading" role="status">{t('templates.loading')}</p>
+			{:else if !loaded}
+				{#if loadError}
+					<div class="sj-tpl-load-error" role="alert">
+						<p>{loadError}</p>
+						<Button size="sm" variant="secondary" onclick={() => void load()}>{t('templates.retry')}</Button>
+					</div>
+				{/if}
+			{:else}
+				{#if loadError}
+					<div class="sj-tpl-load-error" role="alert">
+						<p>{loadError}</p>
+						<Button size="sm" variant="secondary" onclick={() => void load()}>{t('templates.retry')}</Button>
+					</div>
+				{/if}
 				{#if templates.length === 0}
-					<p class="sj-tpl-empty">{t('templates.empty')}</p>
+					{#if !loadError}
+						<p class="sj-tpl-empty">{t('templates.empty')}</p>
+					{/if}
 				{:else}
 					<ul class="sj-tpl-list">
 						{#each templates as tpl (tpl.id)}
 							<li class="sj-tpl-row">
 								<Icon name="FileText" size={16} strokeWidth={1.75} />
 								<span class="sj-tpl-name">{tpl.name}</span>
+								<span class="sj-tpl-id">{tpl.id}</span>
 								<span class="sj-tpl-summary">{tpl.subject}</span>
-								<Button size="sm" variant="ghost" onclick={() => startEdit(tpl)}>{t('templates.edit')}</Button>
-								<Button size="sm" variant="ghost" data-testid={`tpl-delete-${tpl.id}`} onclick={() => remove(tpl)}>
+								<Button size="sm" variant="ghost" onclick={(event) => startEdit(tpl, event.currentTarget)}>{t('templates.edit')}</Button>
+								<Button
+									size="sm"
+									variant="ghost"
+									class="sj-tpl-delete-btn"
+									data-testid={`tpl-delete-${tpl.id}`}
+									aria-label={`${t('templates.delete')} ${tpl.name} (${tpl.id})`}
+									onclick={(event) => startDelete(tpl, event.currentTarget)}
+								>
 									<Icon name="Trash2" size={14} />
 								</Button>
 							</li>
@@ -112,7 +352,7 @@
 
 					<div class="sj-tpl-editor-actions">
 						<Button size="sm" variant="ghost" onclick={cancel}>{t('templates.cancel')}</Button>
-						<Button size="sm" variant="primary" data-testid="tpl-save-btn" disabled={saving} onclick={save}>
+						<Button size="sm" variant="primary" data-testid="tpl-save-btn" disabled={saving} onclick={(event) => requestSave(event.currentTarget)}>
 							{t('templates.save')}
 						</Button>
 					</div>
@@ -120,17 +360,73 @@
 			{/if}
 		{/snippet}
 	</Card>
+
+	{#if switchPrompt}
+		<Dialog open title={t('templates.unsaved_title')} onClose={staySwitch}>
+			{#snippet children()}
+				<p>{t('templates.unsaved_message')}</p>
+			{/snippet}
+			{#snippet footer()}
+				<Button size="sm" variant="primary" onclick={staySwitch}>{t('templates.stay')}</Button>
+				<Button size="sm" variant="danger" onclick={discardSwitch}>{t('templates.discard')}</Button>
+			{/snippet}
+		</Dialog>
+	{/if}
+
+	{#if replacePrompt}
+		<Dialog open title={t('templates.replace_title')} onClose={cancelReplace}>
+			{#snippet children()}
+				<p>{t('templates.replace_warning')}</p>
+				<div class="sj-tpl-confirm-record">
+					<span class="sj-tpl-confirm-name">{replacePrompt.existing.name}</span>
+					<span class="sj-tpl-confirm-id">{replacePrompt.existing.id}</span>
+				</div>
+			{/snippet}
+			{#snippet footer()}
+				<Button size="sm" variant="ghost" onclick={cancelReplace}>{t('templates.cancel')}</Button>
+				<Button size="sm" variant="primary" onclick={confirmReplace}>{t('templates.replace')}</Button>
+			{/snippet}
+		</Dialog>
+	{/if}
+
+	{#if deletePrompt}
+		<Dialog open title={t('templates.delete')} onClose={cancelDelete}>
+			{#snippet children()}
+				<p>{t('templates.delete_warning')}</p>
+				<div class="sj-tpl-confirm-record">
+					<span class="sj-tpl-confirm-name">{deletePrompt.template.name}</span>
+					<span class="sj-tpl-confirm-id">{deletePrompt.template.id}</span>
+				</div>
+			{/snippet}
+			{#snippet footer()}
+				<Button size="sm" variant="ghost" disabled={deleting} onclick={cancelDelete}>{t('templates.cancel')}</Button>
+				<Button size="sm" variant="danger" disabled={deleting} onclick={confirmDelete}>{t('templates.delete')}</Button>
+			{/snippet}
+		</Dialog>
+	{/if}
 </div>
 
 <style>
 	.sj-tpl-page { max-width: 720px; margin: 0 auto; padding: 24px clamp(12px, 3vw, 24px); }
 	.sj-tpl-subtitle { font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 16px; }
+	.sj-tpl-loading { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
+	.sj-tpl-load-error { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); margin-bottom: var(--space-3); padding: var(--space-3); border: 1px solid var(--danger-solid); border-radius: var(--radius-md); }
+	.sj-tpl-load-error p { margin: 0; font-size: var(--text-sm); color: var(--danger-solid); }
 	.sj-tpl-empty { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
 	.sj-tpl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 	.sj-tpl-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
 	.sj-tpl-name { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); }
+	.sj-tpl-id { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-caption); }
 	.sj-tpl-summary { flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--text-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.sj-tpl-editor { margin-top: 16px; display: flex; flex-direction: column; gap: 12px; border-top: 1px solid var(--border-subtle); padding-top: 16px; }
 	.sj-tpl-error { font-size: var(--text-sm); color: var(--danger-solid); margin: 0; }
 	.sj-tpl-editor-actions { display: flex; gap: 8px; justify-content: flex-end; }
+	.sj-tpl-confirm-record { display: flex; flex-direction: column; gap: var(--space-1); margin: var(--space-3) 0 0; padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--surface-hover); }
+	.sj-tpl-confirm-name { font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--text-primary); overflow-wrap: anywhere; }
+	.sj-tpl-confirm-id { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-caption); overflow-wrap: anywhere; }
+	.sj-tpl-row :global(.sj-tpl-delete-btn) { min-width: 44px; min-height: 44px; padding: 0; }
+
+	@media (pointer: coarse) {
+		.sj-tpl-page :global(.sj-btn) { min-height: 44px; }
+	}
 </style>
