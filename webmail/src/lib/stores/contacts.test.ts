@@ -100,6 +100,67 @@ describe('contacts store — find & merge duplicates', () => {
 		expect(client.contactGet).not.toHaveBeenCalled();
 	});
 
+	it('publishes neither half of a cluster when a participant is missing', async () => {
+		vi.mocked(client.contactGet).mockResolvedValueOnce([{ id: '1', displayName: 'Ann A' }]);
+		await expect(findDuplicates()).rejects.toThrow();
+		expect(get(duplicates)).toEqual([]);
+		expect(get(duplicateContacts)).toEqual({});
+	});
+
+	it('does not leak old duplicate details or follow up a retired query after reset', async () => {
+		const details = Promise.withResolvers<Awaited<ReturnType<typeof client.contactGet>>>();
+		vi.mocked(client.contactGet).mockReturnValueOnce(details.promise);
+		const old = findDuplicates();
+		await vi.waitFor(() => expect(client.contactGet).toHaveBeenCalled());
+		reset();
+		details.resolve([{ id: '1' }, { id: '2' }]);
+		await old;
+		expect(get(duplicates)).toEqual([]);
+		expect(get(duplicateContacts)).toEqual({});
+
+		const query = Promise.withResolvers<{ ids: string[] }>();
+		vi.mocked(client.contactQuery).mockReturnValueOnce(query.promise);
+		vi.mocked(client.contactGet).mockClear();
+		const loading = loadContacts('book');
+		reset();
+		query.resolve({ ids: ['1'] });
+		await loading;
+		expect(client.contactGet).not.toHaveBeenCalled();
+	});
+
+	it('does not let an older duplicate search replace the new selection', async () => {
+		const delayed = Promise.withResolvers<Awaited<ReturnType<typeof client.contactFindDuplicates>>>();
+		vi.mocked(client.contactFindDuplicates).mockReturnValueOnce(delayed.promise).mockResolvedValueOnce([]);
+		const old = findDuplicates();
+		await findDuplicates();
+		delayed.resolve([{ email: 'a@x.test', contactIds: ['1', '2'] }]);
+		await old;
+		expect(get(duplicates)).toEqual([]);
+		expect(get(duplicateContacts)).toEqual({});
+	});
+
+	it('never offers the committed pair again after duplicate reconciliation fails', async () => {
+		selectedAddressBookId.set('book');
+		await findDuplicates();
+		vi.mocked(client.contactFindDuplicates).mockRejectedValueOnce(new Error('reload failed'));
+		await expect(merge('1', '2')).resolves.toEqual({ refreshFailed: true });
+		expect(get(duplicates)).toEqual([]);
+		expect(get(duplicateContacts)).toEqual({});
+		expect(client.contactMerge).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not reread contacts for the next session when a merge resolves late', async () => {
+		const receipt = Promise.withResolvers<void>();
+		vi.mocked(client.contactMerge).mockReturnValueOnce(receipt.promise);
+		const operation = merge('1', '2');
+		reset();
+		selectedAddressBookId.set('other');
+		receipt.resolve();
+		await operation;
+		expect(client.contactQuery).not.toHaveBeenCalled();
+		expect(client.contactFindDuplicates).not.toHaveBeenCalled();
+	});
+
 	it('merge calls the client with keep/drop ids then refreshes list + re-detects', async () => {
 		selectedAddressBookId.set('ab-1');
 		await merge('1', '2');

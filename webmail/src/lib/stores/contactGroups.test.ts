@@ -55,8 +55,40 @@ describe('contactGroups store', () => {
   });
 
   it('deleteGroup sends a destroy', async () => {
+    vi.mocked(client.contactGroupSet).mockResolvedValueOnce({ destroyed: ['1'] });
+    vi.mocked(client.contactGroupQuery).mockResolvedValueOnce({ ids: [] });
     await deleteGroup('1');
     expect(client.contactGroupSet).toHaveBeenCalledWith(null, null, ['1']);
+    expect(get(contactGroups)).toEqual([]);
+  });
+
+  it('does not accept missing, mismatched or rejected group deletion receipts', async () => {
+    for (const reply of [
+      {}, { destroyed: [2] }, { destroyed: ['1'], notDestroyed: { '1': { type: 'notFound' } } }
+    ]) {
+      vi.mocked(client.contactGroupSet).mockResolvedValueOnce(reply as never);
+      await expect(deleteGroup('1')).rejects.toThrow();
+    }
+    expect(client.contactGroupQuery).not.toHaveBeenCalled();
+  });
+
+  it('retires the confirmed group even if reloading groups fails, without replaying deletion', async () => {
+    await loadGroups();
+    vi.mocked(client.contactGroupSet).mockResolvedValueOnce({ destroyed: [1] } as never);
+    vi.mocked(client.contactGroupQuery).mockRejectedValueOnce(new Error('offline'));
+    await expect(deleteGroup('1')).resolves.toEqual({ refreshFailed: true });
+    expect(get(contactGroups)).toEqual([]);
+    expect(client.contactGroupSet).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not refresh another session after a late group receipt', async () => {
+    const receipt = Promise.withResolvers<{ destroyed: string[] }>();
+    vi.mocked(client.contactGroupSet).mockReturnValueOnce(receipt.promise);
+    const deleting = deleteGroup('1');
+    resetGroups();
+    receipt.resolve({ destroyed: ['1'] });
+    await deleting;
+    expect(client.contactGroupQuery).not.toHaveBeenCalled();
   });
 
   it('setMembers sends a members patch', async () => {
