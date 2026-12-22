@@ -35,6 +35,15 @@ config excludes individual Node unit files and keeps Playwright's default
 browser test matching. `npm run test:e2e:discovery` runs the six manifest
 selectors with a `node:test` import guard and requires clean JSON. The PR
 self-test includes this source-only check before its browser fixtures.
+
+The [verifier](scripts/check-complete-browser-evidence.mjs) and
+[step summary](scripts/summarize-browser-complete.mjs) require exactly one
+result with numeric `retry: 0` for each selected case, including declared
+main skips. Discovery lists cases without running them. A missing result
+or a single result without a valid first attempt counts as a failure in the
+summary. Multiple results count once per case in the retry column, even if
+the final attempt passed. Either condition fails the matrix.
+
 A non-empty narrowed report,
 an extra project, or a same-title pass in another project fails closed. Every
 main-phase skip must match the manifest. Native and not-applicable exclusions
@@ -60,6 +69,14 @@ Promoting `browser-complete.yml` into the merge queue (`#707`) requires all four
 2. Zero retry-flakes across all 6 phases (enforced by `check-complete-browser-evidence.mjs`);
 3. Total wall-clock runtime within the GitHub-hosted runner budget (`<= 35` minutes);
 4. Explicit human repository-administrator approval and GitHub ruleset update (`#707`).
+
+The step summary runs before artifact upload. Its total covers the browser
+matrix. A recorded matrix time over 35 minutes already exceeds the workflow
+budget. With no valid matrix time, the summary labels the supplied duration,
+`BROWSER_COMPLETE_WALL_SECONDS` or the sum of phase durations as an estimate.
+Estimates cannot establish a pass or an overrun. The workflow checkbox stays
+open in the step summary. Use [offline nightly review](#offline-nightly-review)
+to measure the completed run. A passing matrix alone earns no scheduled credit.
 
 The full link-protect SMTP/Safe Browsing flow is an external credential/service
 gate and is intentionally absent from the default protocol `all` lane. Use
