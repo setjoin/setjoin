@@ -38,4 +38,86 @@ describe('AssistDrawer', () => {
 		await fireEvent.click(suggestions[0]);
 		await waitFor(() => expect(screen.getByText('assistant unavailable')).toBeInTheDocument());
 	});
+
+	function liveStatus(): string {
+		return screen
+			.queryAllByRole('status')
+			.map((node) => `${node.textContent ?? ''} ${node.getAttribute('aria-label') ?? ''}`)
+			.join(' ')
+			.trim();
+	}
+
+	it('announces pending and then confirmed for a delayed response', async () => {
+		let resolveResponse: (value: { content: string }) => void = () => {};
+		const delayed = new Promise<{ content: string }>((resolve) => {
+			resolveResponse = resolve;
+		});
+		assistComplete.mockReturnValueOnce(delayed);
+		render(AssistDrawer, { open: true });
+		const input = screen.getByPlaceholderText('Ask about alerts, queue, threats…');
+		await fireEvent.input(input, { target: { value: 'Summarize the queue' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		let pendingText = '';
+		await waitFor(() => {
+			pendingText = liveStatus();
+			expect(pendingText).toMatch(/sending|thinking|waiting|pending|loading|working|request|asking|responding|processing|generating|in progress/i);
+		});
+		resolveResponse({ content: 'Queue is clear' });
+		await waitFor(() => expect(screen.getByText('Queue is clear')).toBeInTheDocument());
+		await waitFor(() => {
+			const settledText = liveStatus();
+			expect(settledText).not.toBe('');
+			expect(settledText).not.toBe(pendingText);
+			expect(settledText).toMatch(/reply|replied|responded|response|received|ready|complete|done|success|finish|answered|deliver|confirm/i);
+		});
+	});
+
+	it('announces pending and then failure for a rejected delayed response', async () => {
+		let rejectResponse: (reason: Error) => void = () => {};
+		const delayed = new Promise<{ content: string }>((_, reject) => {
+			rejectResponse = reject;
+		});
+		assistComplete.mockReturnValueOnce(delayed);
+		render(AssistDrawer, { open: true });
+		const input = screen.getByPlaceholderText('Ask about alerts, queue, threats…');
+		await fireEvent.input(input, { target: { value: 'Summarize the queue' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		let pendingText = '';
+		await waitFor(() => {
+			pendingText = liveStatus();
+			expect(pendingText).toMatch(/sending|thinking|waiting|pending|loading|working|request|asking|responding|processing|generating|in progress/i);
+		});
+		rejectResponse(new Error('assistant unavailable'));
+		await waitFor(() => expect(screen.getByText('assistant unavailable')).toBeInTheDocument());
+		await waitFor(() => {
+			const settledText = liveStatus();
+			expect(settledText).not.toBe('');
+			expect(settledText).not.toBe(pendingText);
+			expect(settledText).toMatch(/fail|error|unavailable|problem|wrong|reject|unable|unsuccess|could not/i);
+		});
+	});
+
+	it('returns focus to the opener when a pending request is closed', async () => {
+		assistComplete.mockReturnValueOnce(new Promise<{ content: string }>(() => {}));
+		const trigger = document.createElement('button');
+		trigger.type = 'button';
+		trigger.textContent = 'Open assist';
+		document.body.appendChild(trigger);
+		try {
+			const onClose = vi.fn();
+			const { rerender } = render(AssistDrawer, { open: false, onClose });
+			trigger.focus();
+			await rerender({ open: true, onClose });
+			const input = screen.getByPlaceholderText('Ask about alerts, queue, threats…');
+			await fireEvent.input(input, { target: { value: 'Dismiss while waiting' } });
+			await fireEvent.keyDown(input, { key: 'Enter' });
+			await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+			expect(onClose).toHaveBeenCalledTimes(1);
+			await rerender({ open: false, onClose });
+			expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+			await waitFor(() => expect(document.activeElement).toBe(trigger));
+		} finally {
+			trigger.remove();
+		}
+	});
 });
