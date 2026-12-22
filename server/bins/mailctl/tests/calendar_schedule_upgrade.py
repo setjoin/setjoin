@@ -221,7 +221,8 @@ def snapshot(dsn, *, version, historical=False):
         )
         if signature == AVAIL:
             _require(
-                _settings(row["settings"]) == {
+                _settings(row["settings"])
+                == {
                     "search_path": ["pg_catalog", "public"],
                     "timezone": "UTC",
                 },
