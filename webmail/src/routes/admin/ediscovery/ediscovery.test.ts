@@ -772,6 +772,38 @@ describe('admin eDiscovery', () => {
 		expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
 	});
 
+	it.each([
+		{ subject: '   ', id: 914, mailbox: 'blank-subject-914-spaces@example.test' },
+		{ subject: '\t\n ', id: 915, mailbox: 'blank-subject-914-tabs@example.test' },
+	])('labels a whitespace-only subject with (no subject) in evidence and both confirmations for $mailbox', async ({ subject, id, mailbox }) => {
+		const keyword = 'blank-subject-914';
+		const blankRows: Row[] = [{ id, subject, from: 'custodian@example.test', mailbox, receivedAt: '2026-02-01T00:00:00Z' }];
+		await renderPage();
+		await chooseCase();
+		api.fetch.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(job({ keywords: keyword }, blankRows));
+		await fireEvent.input(screen.getByPlaceholderText('Keywords (body/subject search)'), { target: { value: keyword } });
+		await startSearch();
+		expect(await screen.findByText('(no subject)')).toBeVisible();
+		expect(screen.getByText('1 results (complete)')).toBeInTheDocument();
+		const applied = await screen.findByText('Applied filters');
+		expect(applied.parentElement).toHaveTextContent(`Case Alpha (#7) · Keywords ${keyword}`);
+		const checkbox = screen.getByRole('checkbox', {
+			name: (accessibleName) => accessibleName.includes('(no subject)') && accessibleName.includes(mailbox),
+		});
+		expect(checkbox).toBeEnabled();
+		await fireEvent.click(checkbox);
+		await fireEvent.click(screen.getByRole('button', { name: 'Hold (1)' }));
+		const holdDialog = await screen.findByRole('dialog');
+		expect(within(holdDialog).getByText(/\(no subject\)/)).toBeVisible();
+		await fireEvent.click(within(holdDialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Export (1)' }));
+		const exportDialog = await screen.findByRole('dialog');
+		expect(within(exportDialog).getByText(/\(no subject\)/)).toBeVisible();
+		await fireEvent.click(within(exportDialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.fetch).toHaveBeenCalledTimes(3);
+	});
 	it('restores focus to the export trigger when Cancel closes the dialog without a request', async () => {
 		await renderPage(); await chooseCase();
 		api.fetch.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(job());
