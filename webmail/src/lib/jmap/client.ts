@@ -3,7 +3,7 @@ import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
 import { hasCapability } from "$lib/native";
 import { deviceBlock } from "$lib/stores/deviceBlock";
-import { validateAvailabilityQuery, checkedAvailability } from "./calendarAvailability";
+import { validateAvailabilityQuery, checkedAvailability, isPositiveBigIntId } from "./calendarAvailability";
 import type {
   JmapSession,
   JmapMethodCall,
@@ -305,13 +305,23 @@ function parseJmapResponse(body: unknown): JmapResponse {
 }
 
 export async function loadSession(
-  options?: { fresh?: boolean; stillCurrent?: () => boolean },
+  options?: {
+    fresh?: boolean;
+    stillCurrent?: () => boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<JmapSession> {
   const generation = authGeneration;
   let loaded: JmapSession;
   try {
     const res = await httpRequest("/.well-known/jmap", {
-      ...(options?.fresh ? { cache: "no-store", stillCurrent: options.stillCurrent } : {}),
+      ...(options?.fresh
+        ? {
+            cache: "no-store",
+            stillCurrent: options.stillCurrent,
+            ...(options.signal ? { signal: options.signal } : {}),
+          }
+        : {}),
       loginRedirect: null,
       unauthorizedMessage: "Session load failed",
       onError: () => "Session load failed",
@@ -1125,23 +1135,13 @@ export async function galSearch(
   );
 }
 
-const MAX_JMAP_BIGINT_TEXT = "9223372036854775807";
 const MAX_DIRECTORY_SEARCH_TEXT = 200;
-
-function isCanonicalPositiveBigInt(value: unknown): value is string {
-  if (typeof value !== "string" || !/^[1-9][0-9]*$/.test(value)) return false;
-  if (value.length !== MAX_JMAP_BIGINT_TEXT.length) {
-    return value.length < MAX_JMAP_BIGINT_TEXT.length;
-  }
-  return value <= MAX_JMAP_BIGINT_TEXT;
-}
 
 function checkedDirectoryAddresses(value: unknown): DirectoryAddress[] {
   if (!Array.isArray(value)) {
     throw new Error("JMAP error: malformed directory addresses");
   }
   const seen = new Set<string>();
-  let primarySeen = false;
   return value.map((raw, position) => {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
       throw new Error("JMAP error: malformed directory address");
@@ -1167,11 +1167,13 @@ function checkedDirectoryAddresses(value: unknown): DirectoryAddress[] {
     if (typeof isPrimary !== "boolean") {
       throw new Error("JMAP error: malformed directory address");
     }
-    if (isPrimary) {
-      if (primarySeen || position !== 0) {
-        throw new Error("JMAP error: malformed directory address set");
-      }
-      primarySeen = true;
+    // directory_address_set retains each mailbox alias's own primary flag.
+    // Only the user's primary address has a reserved position in the list.
+    if (
+      (type === "primary" && (position !== 0 || !isPrimary)) ||
+      (type === "upn" && isPrimary)
+    ) {
+      throw new Error("JMAP error: malformed directory address set");
     }
     seen.add(email);
     return { email, type, isPrimary };
@@ -1184,7 +1186,7 @@ function checkedDirectoryCard(raw: unknown): ContactCard {
   }
   const record = raw as Record<string, unknown>;
   const id = record.id;
-  if (!isCanonicalPositiveBigInt(id)) {
+  if (!isPositiveBigIntId(id)) {
     throw new Error("JMAP error: malformed directory card id");
   }
   const email = record.email;
@@ -1211,7 +1213,7 @@ export async function calendarDirectorySearch(
   signal?: AbortSignal,
   stillCurrent?: () => boolean,
 ): Promise<ContactCard[]> {
-  if (!isCanonicalPositiveBigInt(accountId)) {
+  if (!isPositiveBigIntId(accountId)) {
     throw new Error("Invalid primary account id");
   }
   if (typeof text !== "string") {

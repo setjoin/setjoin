@@ -155,14 +155,10 @@ function compareInstants(left: ParsedInstant, right: ParsedInstant): number {
   return leftFraction < rightFraction ? -1 : 1;
 }
 
-function isPositiveBigIntId(value: unknown): value is string {
+export function isPositiveBigIntId(value: unknown): value is string {
   if (typeof value !== 'string' || !POSITIVE_ID_PATTERN.test(value)) return false;
   if (value.length !== MAX_BIGINT_ID.length) return value.length < MAX_BIGINT_ID.length;
   return value <= MAX_BIGINT_ID;
-}
-
-function isValidAccountId(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.trim() === value;
 }
 
 function isIanaTimeZone(value: unknown): value is string {
@@ -191,7 +187,7 @@ function isOrdinal(value: unknown, count: number): value is number {
 }
 
 function checkAvailabilityQuery(accountId: string, value: unknown): CheckedQuery {
-  if (!isValidAccountId(accountId)) {
+  if (!isPositiveBigIntId(accountId)) {
     throw new Error('A verified primary calendar account is required.');
   }
   if (!isRecord(value) || !hasExactKeys(value, QUERY_KEYS)) {
@@ -374,7 +370,7 @@ function checkSlot(
   const score = value.score;
   if (typeof score !== 'number' || !Number.isFinite(score)) return null;
   const contiguous = value.contiguousFreeMinutes;
-  if (typeof contiguous !== 'number' || !Number.isFinite(contiguous)) return null;
+  if (typeof contiguous !== 'number' || !Number.isInteger(contiguous)) return null;
   const windowMinutes = (expectedWindow.end.epochSeconds - expectedWindow.start.epochSeconds) / 60;
   if (contiguous < query.durationMinutes || contiguous > windowMinutes) return null;
   for (const span of checkedWindow.busy) {

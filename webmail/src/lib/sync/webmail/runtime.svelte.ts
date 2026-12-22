@@ -19,7 +19,19 @@ let activeCoordinator: SyncCoordinator | null = null;
 let activeMode: WebmailTransportMode | null = null;
 let teardownWired = false;
 
+// Views can outlive a transport. Keep only their callbacks between sessions.
+type MailboxObserver = { notify: () => void; off?: () => void };
+const mailboxObservers = new Set<MailboxObserver>();
+
+function detachMailboxInvalidations(): void {
+	for (const observer of mailboxObservers) {
+		observer.off?.();
+		observer.off = undefined;
+	}
+}
+
 function teardownRuntime(): void {
+	detachMailboxInvalidations();
 	activeCoordinator?.dispose();
 	activeCoordinator = null;
 	activeTransport?.disconnect();
@@ -86,26 +98,36 @@ export function getWebmailSyncCoordinator(mode: WebmailTransportMode = 'member')
 	) {
 		return activeCoordinator;
 	}
+	detachMailboxInvalidations();
 	activeCoordinator?.dispose();
 	activeTransport?.disconnect();
 	activeMode = mode;
 	activeTransport = new WebmailWakeupTransport({ mode });
-	activeCoordinator = new SyncCoordinator({
+	const coordinator = new SyncCoordinator({
 		transport: activeTransport,
 		critical: getSharedCriticalActivity(),
 	});
-	return activeCoordinator;
+	activeCoordinator = coordinator;
+	for (const observer of mailboxObservers) {
+		observer.off = coordinator.onMailboxInvalidated(observer.notify);
+	}
+	return coordinator;
 }
 /**
  * Subscribes to synchronous mailbox-invalidation notifications from the live
  * Webmail SyncCoordinator singleton and returns an idempotent teardown.
  */
 export function subscribeMailboxInvalidated(handler: () => void): () => void {
-	const coordinator =
-		activeCoordinator && !activeCoordinator.disposed
-			? activeCoordinator
-			: getWebmailSyncCoordinator();
-	return coordinator.onMailboxInvalidated(handler);
+	const coordinator = activeCoordinator && !activeCoordinator.disposed
+		? activeCoordinator
+		: getWebmailSyncCoordinator();
+	const observer: MailboxObserver = { notify: () => handler() };
+	observer.off = coordinator.onMailboxInvalidated(observer.notify);
+	mailboxObservers.add(observer);
+	return () => {
+		if (mailboxObservers.delete(observer)) observer.off?.();
+		observer.off = undefined;
+	};
 }
 
 /** Test-only reset for the Webmail SyncCoordinator singleton. */

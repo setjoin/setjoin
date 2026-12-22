@@ -1,3 +1,4 @@
+import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { writable, derived } from 'svelte/store';
 import {
 	calendarGet,
@@ -357,35 +358,45 @@ function hasAccountCapability(
 	return !!capabilities && Object.prototype.hasOwnProperty.call(capabilities, capability);
 }
 
-function primaryCalendarAccountId(
+type CalendarActor = {
+	readonly accountId: string;
+	readonly username: string;
+};
+
+function calendarActorAccountId(
 	session: Awaited<ReturnType<typeof loadSession>>,
-	requiredCapabilities: readonly string[]
+	actor: CalendarActor
 ): string {
 	const accountId = session.primaryAccounts?.[CALENDAR_CAPABILITY];
-	if (typeof accountId !== 'string' || accountId.length === 0) {
+	if (!isPositiveBigIntId(accountId) || actor.accountId !== accountId ||
+		session.primaryAccounts?.[CONTACTS_CAPABILITY] !== accountId) {
 		throw new Error('Primary calendar account is unavailable');
 	}
 	const account = session.accounts?.[accountId];
-	if (!account || account.isPersonal !== true) {
-		throw new Error('Primary calendar account is unavailable');
+	const apps = session.effectiveCapabilities?.apps;
+	if (!account || account.isPersonal !== true ||
+		!hasAccountCapability(account, CALENDAR_CAPABILITY) ||
+		!hasAccountCapability(account, CONTACTS_CAPABILITY) ||
+		apps?.calendar !== true || apps.contacts !== true) {
+		throw new Error('Calendar and contacts capabilities are unavailable');
 	}
-	for (const capability of requiredCapabilities) {
-		if (!hasAccountCapability(account, capability)) {
-			throw new Error('Primary calendar account is unavailable');
-		}
+	if (typeof actor.username !== 'string' || !actor.username.trim() ||
+		actor.username !== session.username) {
+		throw new Error('Calendar account identity does not match');
 	}
 	return accountId;
 }
 
 export async function readCalendarAvailability(
 	query: AvailabilityQuery,
-	signal?: AbortSignal,
-	stillCurrent?: () => boolean
+	signal: AbortSignal | undefined,
+	stillCurrent: (() => boolean) | undefined,
+	actor: CalendarActor
 ): Promise<AvailabilityResult> {
 	assertStillCurrent(stillCurrent, signal);
-	const session = await loadSession({ fresh: true, stillCurrent });
+	const session = await loadSession({ fresh: true, signal, stillCurrent });
 	assertStillCurrent(stillCurrent, signal);
-	const accountId = primaryCalendarAccountId(session, [CALENDAR_CAPABILITY]);
+	const accountId = calendarActorAccountId(session, actor);
 	const result = await calendarEventQueryAvailability(accountId, query, signal, stillCurrent);
 	assertStillCurrent(stillCurrent, signal);
 	return result;
@@ -393,22 +404,17 @@ export async function readCalendarAvailability(
 
 export async function searchCalendarPeople(
 	text: string,
-	signal?: AbortSignal,
-	stillCurrent?: () => boolean
+	signal: AbortSignal | undefined,
+	stillCurrent: (() => boolean) | undefined,
+	actor: CalendarActor
 ): Promise<ContactCard[]> {
 	if (typeof text !== 'string' || text.trim().length === 0) {
 		throw new Error('Enter a name to search the directory');
 	}
 	assertStillCurrent(stillCurrent, signal);
-	const session = await loadSession({ fresh: true, stillCurrent });
+	const session = await loadSession({ fresh: true, signal, stillCurrent });
 	assertStillCurrent(stillCurrent, signal);
-	const accountId = primaryCalendarAccountId(session, [
-		CALENDAR_CAPABILITY,
-		CONTACTS_CAPABILITY
-	]);
-	if (session.primaryAccounts?.[CONTACTS_CAPABILITY] !== accountId) {
-		throw new Error('Primary contacts account does not match the primary calendar account');
-	}
+	const accountId = calendarActorAccountId(session, actor);
 	const people = await calendarDirectorySearch(accountId, text, signal, stillCurrent);
 	assertStillCurrent(stillCurrent, signal);
 	return people;

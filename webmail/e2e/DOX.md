@@ -220,7 +220,8 @@ PR Chromium project and the serial member project. It opens a fresh context
 with a synthetic calendar, directory and JMAP responses. Pick a known alias,
 then let the next read withhold availability for the exact selected window.
 The picker must keep the draft unchanged and withdraw the recommendation.
-An unexpected method, update or request fails the test. No account setup,
+One dispatcher checks origin and method before serving any fixture. An unexpected
+method, update or request fails the test. No account setup,
 event creation or invitation is needed.
 
 ## Calendar import receipts

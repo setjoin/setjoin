@@ -1610,7 +1610,7 @@
 			directorySearching = true;
 			void (async () => {
 				try {
-					const cards = await searchCalendarPeople(text, controller.signal, currentSearch);
+					const cards = await searchCalendarPeople(text, controller.signal, currentSearch, { accountId, username: session?.username ?? '' });
 					if (!currentSearch()) return;
 					if (Array.isArray(cards)) {
 						const seenCards = new SvelteSet<string>();
@@ -1962,7 +1962,7 @@
 		};
 		try {
 			if (!current()) return;
-			const response = await readCalendarAvailability(query, controller.signal, current);
+			const response = await readCalendarAvailability(query, controller.signal, current, { accountId, username: session?.username ?? '' });
 			if (!current()) return;
 			const result = validateAvailabilityResult(response, query, accountId);
 			if (!result) {
@@ -2042,7 +2042,7 @@
 		};
 		try {
 			if (!current()) return;
-			const response = await readCalendarAvailability(query, controller.signal, current);
+			const response = await readCalendarAvailability(query, controller.signal, current, { accountId, username: session?.username ?? '' });
 			if (!current()) return;
 			const result = validateAvailabilityResult(response, query, accountId);
 			if (!result) {
