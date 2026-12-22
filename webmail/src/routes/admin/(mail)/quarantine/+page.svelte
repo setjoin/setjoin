@@ -85,11 +85,14 @@
 	</div>
 
 	<div class="sj-toolbar">
-		<select class="sj-select" bind:value={status} onchange={loadItems}>
-			<option value="active">Active</option>
-			<option value="released">Released</option>
-			<option value="rejected">Rejected</option>
-		</select>
+		<label class="sj-filter-field" for="quarantine-quarantine-status">
+			<span>{t('admin.filter.quarantine_status')}</span>
+			<select id="quarantine-quarantine-status" class="sj-select" bind:value={status} onchange={loadItems}>
+				<option value="active">Active</option>
+				<option value="released">Released</option>
+				<option value="rejected">Rejected</option>
+			</select>
+		</label>
 		<input class="sj-input" type="search" placeholder="Search by from or subject…" bind:value={query} oninput={loadItems} />
 	</div>
 
@@ -160,13 +163,13 @@
 	.sj-page-head-left h1 { margin: 0; font-size: clamp(20px, 16px + 1.2vw, 24px); font-weight: 600; letter-spacing: var(--tracking-display); color: var(--text-primary); }
 	.sj-page-head-left p { margin: 4px 0 0; font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-stats-row { display: flex; gap: 8px; margin-bottom: 12px; }
-	.sj-toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
+	.sj-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-bottom: 12px; }
 	.sj-select { height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
 	.sj-select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-input { flex: 1; height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); max-width: 320px; }
 	.sj-input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-table { width: 100%; border-collapse: collapse; }
-	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; border-bottom: 1px solid var(--border-default); white-space: nowrap; }
+	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); white-space: nowrap; }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }
 	.sj-actions { display: flex; gap: 4px; white-space: nowrap; }
 	.sj-preview-toggle { display: flex; justify-content: flex-end; margin: 8px 0 0; }

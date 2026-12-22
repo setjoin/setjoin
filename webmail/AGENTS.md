@@ -16,7 +16,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - [3. Local Contracts](DOX.md#3-local-contracts)
   - [Svelte 5 runes (all files)](DOX.md#svelte-5-runes-all-files)
   - [TypeScript](DOX.md#typescript)
-  - [Accessibility](DOX.md#accessibility)
+  - [Accessibility](DOX.md#accessibility) covers visible filter labels, status text and forced colors.
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)

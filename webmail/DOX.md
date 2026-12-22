@@ -47,6 +47,12 @@ This area is the entire browser-side product: user mail client, PIM (calendar/co
 - Prefer `<button>` over clickable `<div>`. If a `<div>` must be clickable, add `role="button" tabindex="0"` and a keypress handler.
 - Never put `onclick` directly on `<li>` — wrap content in a `<div role="button">` inside the `<li>`.
 - Every `<label>` needs a `for=` matching an `id` on its control.
+- Keep a translated, visible label on native date and selection filters.
+  Use the shared form styles in [app.css](src/app.css) with
+  `sj-filter-field`. A placeholder or selected option does not identify
+  the field after editing. Keep read-critical hints on the caption or
+  secondary foreground. Use system selection colors and a separate
+  focus outline in forced colors. Show security check results in words.
 - Modal overlays handle `Escape`. Focus trap + return on close. The shared
   `$lib/actions/focusTrap` owns nesting with an active-trap stack: only the
   topmost trap may contain focus or handle Tab/Escape, and destroying it

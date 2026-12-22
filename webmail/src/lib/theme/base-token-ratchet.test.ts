@@ -61,7 +61,6 @@ function countBaseTokens(rel: string): number {
 const BASELINE: Record<string, number> = {
 	'app.css': 1,
 	'lib/components/PimShell.svelte': 1,
-	'lib/components/TasksApp.svelte': 1,
 	'lib/components/admin/BreakGlassBanner.svelte': 3,
 	'lib/components/admin/BreakGlassImpactCard.svelte': 4,
 	'lib/components/admin/SignInTrace.svelte': 3,
@@ -89,8 +88,6 @@ const BASELINE: Record<string, number> = {
 	'routes/admin/(identity)/conditional-access/why/+page.svelte': 3,
 	'routes/admin/(identity)/device-lockdown/+page.svelte': 1,
 	'routes/admin/(mail)/dmarc/+page.svelte': 1,
-	'routes/admin/mam/devices/+page.svelte': 3,
-	'routes/admin/mam/devices/[id]/+page.svelte': 6
 };
 
 const files = collectFiles(srcDir);

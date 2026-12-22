@@ -1317,7 +1317,7 @@
 	.identity-tabs { display: flex; gap: var(--space-1); overflow-x: auto; border-bottom: 1px solid var(--border-default); scrollbar-width: thin; }
 	.identity-tabs a { min-height: 44px; display: inline-flex; align-items: center; padding: 0 var(--space-3); color: var(--text-secondary); text-decoration: none; white-space: nowrap; border-bottom: 2px solid transparent; }
 	.identity-tabs a.active { color: var(--text-primary); border-bottom-color: var(--indigo-600); font-weight: var(--weight-medium); }
-	.identity-tabs a:focus-visible, .text-link:focus-visible, .primary-link:focus-visible, .master-list a:focus-visible { outline: var(--focus-ring); outline-offset: -2px; }
+	.identity-tabs a:focus-visible, .text-link:focus-visible, .primary-link:focus-visible, .master-list a:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
 	.identity-overflow { display: none; }
 	.flag-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--surface-card); }
 	.flag-strip > div { display: grid; gap: var(--space-1); }
@@ -1402,6 +1402,20 @@
 
 	@media (forced-colors: active) {
 		.identity-tabs a.active, .wizard-progress .current { border-color: Highlight; }
+
+		.identity-tabs a.active {
+			background: Highlight;
+			color: HighlightText;
+			text-decoration: underline;
+			text-underline-offset: var(--space-1);
+		}
+
+		.identity-tabs a:focus-visible {
+			outline: 2px solid CanvasText;
+			outline-offset: -2px;
+		}
+
+		.identity-tabs a.active:focus-visible { outline-color: HighlightText; }
 	}
 
 	@media (prefers-reduced-motion: reduce) {

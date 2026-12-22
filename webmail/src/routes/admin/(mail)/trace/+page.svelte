@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { t } from '$lib/i18n';
 	import { onMount } from 'svelte';
 	import { adminTraceSearch, adminTraceExport, adminTraceTimeline, type TraceRecord, type TraceResponse, type TraceTimeline } from '$lib/admin/client';
 	import { Card, Badge, Button, Input, EmptyState, Spinner, Pagination } from '$lib/components/ui';
@@ -87,8 +88,14 @@
 				<select class="sj-select" aria-label="Filter by event" bind:value={filters.event}>
 					{#each eventOptions as opt}<option value={opt}>{opt || 'All events'}</option>{/each}
 				</select>
-				<input class="sj-dt" type="datetime-local" bind:value={filters.dateFrom} />
-				<input class="sj-dt" type="datetime-local" bind:value={filters.dateTo} />
+				<label class="sj-filter-field" for="trace-start-datetime">
+					<span>{t('admin.filter.start_datetime')}</span>
+					<input id="trace-start-datetime" class="sj-dt" type="datetime-local" bind:value={filters.dateFrom} />
+				</label>
+				<label class="sj-filter-field" for="trace-end-datetime">
+					<span>{t('admin.filter.end_datetime')}</span>
+					<input id="trace-end-datetime" class="sj-dt" type="datetime-local" bind:value={filters.dateTo} />
+				</label>
 				<Button variant="primary" size="sm" onclick={() => { offset = 0; search(); }} disabled={loading}>Search</Button>
 			</div>
 		{/snippet}
@@ -161,12 +168,12 @@
 	.sj-dt { height: var(--control-height); padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
 	.sj-dt:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-table { width: 100%; border-collapse: collapse; }
-	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; border-bottom: 1px solid var(--border-default); }
+	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }
 	.sj-mono { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); }
 	.alert { padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; font-size: var(--text-sm); }
 	.alert-danger { background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-fg); }
-	.sj-msgid-btn { background: none; border: none; padding: 0; cursor: pointer; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--accent); text-decoration: underline; text-underline-offset: 2px; text-decoration-color: transparent; }
+	.sj-msgid-btn { background: none; border: none; padding: 0; cursor: pointer; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--link); text-decoration: underline; text-underline-offset: 2px; text-decoration-color: transparent; }
 	.sj-msgid-btn:hover { text-decoration-color: var(--accent); }
 	.sj-msgid-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.sj-row-expanded td { background: var(--surface-raised); }

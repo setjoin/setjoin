@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { t } from '$lib/i18n';
 	import { onMount } from 'svelte';
 	import {
 		adminRetentionPolicies, adminRetentionCreate, adminRetentionUpdate, adminRetentionDelete,
@@ -138,10 +139,13 @@
 		<Card>
 			{#snippet actions()}
 				<div class="sj-card-actions">
-					<select class="sj-select-sm" onchange={(e) => { const v = (e.target as HTMLSelectElement).value; if (v) loadTemplate(v); (e.target as HTMLSelectElement).value = ''; }}>
-						<option value="">Load template…</option>
-						{#each TEMPLATES as tmpl (tmpl.name)}<option value={tmpl.name}>{tmpl.name}</option>{/each}
-					</select>
+					<label class="sj-filter-field" for="retention-retention-template">
+						<span>{t('admin.filter.retention_template')}</span>
+						<select id="retention-retention-template" class="sj-select-sm" onchange={(e) => { const v = (e.target as HTMLSelectElement).value; if (v) loadTemplate(v); (e.target as HTMLSelectElement).value = ''; }}>
+							<option value="">Load template…</option>
+							{#each TEMPLATES as tmpl (tmpl.name)}<option value={tmpl.name}>{tmpl.name}</option>{/each}
+						</select>
+					</label>
 					<Button variant="primary" size="sm" disabled={!hasPermission($adminPermissions, 'compliance.write')} onclick={openCreate}>New policy</Button>
 				</div>
 			{/snippet}
@@ -226,16 +230,16 @@
 	.sj-page-head-left p { margin: 4px 0 0; font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-form { display: flex; flex-direction: column; gap: 12px; }
 	.sj-hint { font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 12px; }
-	.sj-hint-sm { font-size: var(--text-xs); color: var(--text-tertiary); margin: -8px 0 4px; }
+	.sj-hint-sm { font-size: var(--text-xs); color: var(--text-caption); margin: -8px 0 4px; }
 	.sj-btn-row { display: flex; gap: 12px; margin-top: 8px; }
-	.sj-card-actions { display: flex; gap: 8px; align-items: center; }
+	.sj-card-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
 	.sj-select-sm { height: var(--control-height-sm); padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-xs); }
 	.sj-select-sm:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-table { width: 100%; border-collapse: collapse; }
-	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; border-bottom: 1px solid var(--border-default); }
+	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }
 	.sj-policy-name { font-weight: 500; }
-	.sj-policy-desc { font-size: var(--text-xs); color: var(--text-tertiary); }
+	.sj-policy-desc { font-size: var(--text-xs); color: var(--text-caption); }
 	.sj-actions { display: flex; gap: 4px; }
 	.sj-form-row { display: flex; gap: 12px; align-items: center; }
 	.sj-result { margin-top: 8px; padding: 8px 12px; background: var(--surface-sunken); border-radius: var(--radius-md); font-size: var(--text-sm); }
