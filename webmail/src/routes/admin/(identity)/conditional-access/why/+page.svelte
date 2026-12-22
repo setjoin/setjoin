@@ -46,6 +46,13 @@
 	// aria-live announces
 	let announce = $state('');
 
+	type LookupRequest =
+		| { kind: 'user'; user: string; since: string }
+		| { kind: 'correlation'; correlationId: string };
+
+	let lastRequest: LookupRequest | null = null;
+	let requestGeneration = 0;
+
 	// ── Deep-link: ?correlation_id= ──
 	// ponytail: runs on mount after the DOM is ready so scrollIntoView works.
 	onMount(async () => {
@@ -58,12 +65,17 @@
 	});
 
 	async function lookupCorrelation(corrId: string) {
+		const generation = ++requestGeneration;
+		lastRequest = { kind: 'correlation', correlationId: corrId };
 		phase = 'loading';
+		errMsg = '';
 		announce = '';
 		try {
 			const res = await adminFetch(`/admin/conditional-access/why-lookup?correlation_id=${encodeURIComponent(corrId)}`);
+			if (generation !== requestGeneration) return;
 			if (!res.ok) throw new Error(String(res.status));
 			const data = await res.json();
+			if (generation !== requestGeneration) return;
 			records = Array.isArray(data) ? data : (data.records ?? []);
 			if (!records.length) {
 				phase = 'zero_signins';
@@ -78,46 +90,68 @@
 				expandedId = match.id;
 				announce = t('admin.conditional_access.why.announce_correlation', { id: corrId });
 				await tick();
+				if (generation !== requestGeneration) return;
 				const el = document.querySelector(`[data-signin-id="${match.id}"]`) as HTMLElement | null;
 				el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 				el?.focus();
 			}
 		} catch (e) {
+			if (generation !== requestGeneration) return;
 			errMsg = parseError(e).message;
 			phase = 'error';
 		}
 	}
 
 	async function lookup() {
-		if (!query.trim()) return;
+		const user = query.trim();
+		if (!user) return;
+		await lookupUser(user, timeWindow);
+	}
+
+	async function lookupUser(user: string, since: string) {
+		const generation = ++requestGeneration;
+		lastRequest = { kind: 'user', user, since };
 		phase = 'loading';
 		errMsg = '';
 		announce = '';
 		try {
 			// Backend contract (admin_ca_why.go): user=<id|email>, since=<24h|7d|30d>,
 			// optional correlation_id. `since` also accepts empty (defaults 7d).
-			const params = new URLSearchParams({ user: query.trim(), since: timeWindow });
+			const params = new URLSearchParams({ user, since });
 			// The server distinguishes an unresolvable user (404 {found:false})
 			// from found-but-empty (200 + []); admit the 404 past the transport's
 			// throw-on-non-OK seam so the dedicated warning-tone not-found state
 			// below stays reachable (other non-OK statuses still throw → error).
 			const res = await adminFetch(`/admin/conditional-access/why-lookup?${params}`, { allowStatuses: [404] });
+			if (generation !== requestGeneration) return;
 			if (res.status === 404) {
 				phase = 'not_found';
 				return;
 			}
 			if (!res.ok) throw new Error(String(res.status));
 			const data = await res.json();
+			if (generation !== requestGeneration) return;
 			records = Array.isArray(data) ? data : (data.records ?? []);
-			foundUser = query.trim();
+			foundUser = user;
 			if (!records.length) {
 				phase = 'zero_signins';
 			} else {
 				phase = 'result';
 			}
 		} catch (e) {
+			if (generation !== requestGeneration) return;
 			errMsg = parseError(e).message;
 			phase = 'error';
+		}
+	}
+
+	async function retryLookup() {
+		const request = lastRequest;
+		if (!request) return;
+		if (request.kind === 'correlation') {
+			await lookupCorrelation(request.correlationId);
+		} else {
+			await lookupUser(request.user, request.since);
 		}
 	}
 
@@ -198,7 +232,7 @@
 		<div role="alert" data-testid="error-state" class="why-error">
 			<span>{t('admin.conditional_access.why.load_error')}</span>
 			{#if errMsg}<span class="why-err-detail">{errMsg}</span>{/if}
-			<Button variant="secondary" size="sm" onclick={lookup}>{t('common.retry')}</Button>
+			<Button variant="secondary" size="sm" onclick={retryLookup}>{t('common.retry')}</Button>
 		</div>
 
 	{:else if phase === 'not_found'}
