@@ -199,4 +199,59 @@ describe('DNS and outbound TLS policy page', () => {
 		const staleVerification = screen.queryByText('mx-result.test');
 		expect(staleVerification).not.toBeInTheDocument();
 	});
+	it('retries the outbound TLS policy locally after the initial GET fails', async () => {
+		api.adminGetTLSPolicy
+			.mockRejectedValueOnce(new Error('TLS policy service unavailable for retry'))
+			.mockResolvedValueOnce({
+				enforce_domains: ['cobalt-policy.example.test'],
+				skip_domains: ['cobalt-skip.example.test'],
+				global_mode: 'opportunistic',
+				pqc_enabled: true,
+			});
+		render(DNSPage);
+		expect(await screen.findByText('TLS policy service unavailable for retry')).toBeInTheDocument();
+		const retry = await screen.findByRole('button', { name: /retry/i });
+		await fireEvent.click(retry);
+		await waitFor(() => expect(api.adminGetTLSPolicy).toHaveBeenCalledTimes(2));
+		expect(await screen.findByText('cobalt-policy.example.test')).toBeInTheDocument();
+		expect(await screen.findByRole('button', { name: 'Save Policy' })).toBeEnabled();
+		expect(screen.queryByText('TLS policy service unavailable for retry')).not.toBeInTheDocument();
+	});
+
+	it('keeps a conflicting enforce/skip entry available for correction and names the conflicting list', async () => {
+		api.adminGetTLSPolicy.mockResolvedValueOnce({
+			enforce_domains: ['harbor-policy.example.test'],
+			skip_domains: ['meadow-policy.example.test'],
+			global_mode: 'opportunistic',
+			pqc_enabled: true,
+		});
+		render(DNSPage);
+		await screen.findByText('harbor-policy.example.test');
+		const skipInput = screen.getByLabelText('Skip Domains') as HTMLInputElement;
+		await fireEvent.input(skipInput, { target: { value: 'harbor-policy.example.test' } });
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Add' })[1]);
+
+		expect(skipInput).toHaveValue('harbor-policy.example.test');
+		expect(await screen.findByRole('alert')).toHaveTextContent(/enforce/i);
+		expect(api.adminPutTLSPolicy).not.toHaveBeenCalled();
+		expect(screen.getByText('meadow-policy.example.test')).toBeInTheDocument();
+	});
+
+	it('rejects re-adding an existing enforce domain with an accessible status and no policy write', async () => {
+		api.adminGetTLSPolicy.mockResolvedValueOnce({
+			enforce_domains: ['station-policy.example.test'],
+			skip_domains: ['valley-policy.example.test'],
+			global_mode: 'opportunistic',
+			pqc_enabled: true,
+		});
+		render(DNSPage);
+		await screen.findByText('station-policy.example.test');
+		const enforceInput = screen.getByLabelText('Enforce Domains') as HTMLInputElement;
+		await fireEvent.input(enforceInput, { target: { value: 'station-policy.example.test' } });
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Add' })[0]);
+
+		expect(enforceInput).toHaveValue('station-policy.example.test');
+		expect(await screen.findByRole('alert')).toHaveTextContent(/already|duplicate|exist|present|in enforce/i);
+		expect(api.adminPutTLSPolicy).not.toHaveBeenCalled();
+	});
 });
