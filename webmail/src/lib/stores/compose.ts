@@ -92,6 +92,7 @@ function createComposeStore() {
 	const store = writable<ComposeState>({ sessions: [] });
 	const { subscribe, set, update } = store;
 	const snapshotReaders = new Map<number, ComposeSnapshotReader>();
+	const closeRequests = new Map<number, () => void>();
 
 	function snapshotFromOpts(opts: ComposeOpts): ComposeLiveSnapshot {
 		return {
@@ -115,6 +116,16 @@ function createComposeStore() {
 		};
 	}
 
+	const close = (id?: number) => {
+		update((s) => {
+			const target = id ?? s.sessions.find((x) => !x.minimized)?.id;
+			if (target !== undefined) {
+				snapshotReaders.delete(target);
+				closeRequests.delete(target);
+			}
+			return { sessions: s.sessions.filter((x) => x.id !== target) };
+		});
+	};
 	return {
 		subscribe,
 		/**
@@ -136,12 +147,25 @@ function createComposeStore() {
 		},
 		/** Close a session. No id → close the current maximized one (single-window
 		 *  back-compat for the Escape / close-button call sites). */
-		close(id?: number) {
-			update((s) => {
-				const target = id ?? s.sessions.find((x) => !x.minimized)?.id;
-				if (target !== undefined) snapshotReaders.delete(target);
-				return { sessions: s.sessions.filter((x) => x.id !== target) };
-			});
+		close,
+		/** Register the live close-request handler for a mounted ComposeScreen. */
+		registerCloseRequest(sessionId: number, callback: () => void): () => void {
+			closeRequests.set(sessionId, callback);
+			return () => {
+				if (closeRequests.get(sessionId) === callback) {
+					closeRequests.delete(sessionId);
+				}
+			};
+		},
+		/** Forward a user close request to a mounted screen; fall back to closing
+		 *  clean/unmounted sessions directly. */
+		requestClose(id: number) {
+			const callback = closeRequests.get(id);
+			if (callback) {
+				callback();
+				return;
+			}
+			close(id);
 		},
 		/** Register a live state reader for a mounted ComposeScreen session. */
 		registerSnapshotReader(sessionId: number, reader: ComposeSnapshotReader): () => void {
@@ -190,6 +214,7 @@ function createComposeStore() {
 		/** Close every session (test teardown / hard reset). */
 		reset() {
 			snapshotReaders.clear();
+			closeRequests.clear();
 			set({ sessions: [] });
 		}
 	};
