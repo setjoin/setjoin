@@ -125,9 +125,9 @@
 		}
 	}
 
-	function isActive(path: string): boolean {
-		if (path === '/admin') return page.url.pathname === '/admin';
-		return page.url.pathname.startsWith(path);
+	function matchesPath(pathname: string, path: string): boolean {
+		if (path === '/admin') return pathname === '/admin';
+		return pathname === path || pathname.startsWith(`${path}/`);
 	}
 
 	function consoleLabel(id: ConsoleId): string {
@@ -149,6 +149,17 @@
 	let sidebarItems = $derived(
 		(activeConsoleDef?.items ?? []).filter((i) => hasItemPermission(i.perm))
 	);
+
+	// Exactly one current item: the longest visible path matching on a segment boundary.
+	let activePath = $derived.by(() => {
+		const pathname = page.url.pathname;
+		let match: string | null = null;
+		for (const item of sidebarItems) {
+			if (!matchesPath(pathname, item.path)) continue;
+			if (match === null || item.path.length > match.length) match = item.path;
+		}
+		return match;
+	});
 </script>
 
 {#snippet personalRoles()}
@@ -213,14 +224,13 @@
 					<button
 						class="console-tab"
 						class:console-tab--active={isActiveC}
+						aria-current={isActiveC ? 'true' : undefined}
 						aria-label={consoleLabel(c.id)}
-						title={consoleLabel(c.id)}
+
 						onclick={() => switchConsole(c.id)}
 					>
 						<Icon name={c.icon} size={16} strokeWidth={1.75} />
-						{#if isActiveC}
-							<span class="console-tab-label">{consoleLabel(c.id)}</span>
-						{/if}
+						<span class="console-tab-label">{consoleLabel(c.id)}</span>
 					</button>
 				{/each}
 			</div>
@@ -230,7 +240,7 @@
 					{#snippet sideIcon()}<Icon name={item.icon} size={16} strokeWidth={1.75} />{/snippet}
 					<SidebarItem
 						label={t(item.label)}
-						active={isActive(item.path)}
+						active={item.path === activePath}
 						onclick={() => {
 							goto(item.path);
 							mobileOpen = false;
@@ -386,16 +396,18 @@
 	/* ── Console switcher tabs ── */
 	.console-switcher {
 		display: flex;
-		gap: 2px;
-		padding: 10px 8px 4px;
+		flex-direction: column;
+		gap: var(--space-1);
+		padding: var(--space-2);
 		border-bottom: 1px solid var(--border-default);
 	}
 
 	.console-tab {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 6px 8px;
+		gap: var(--space-2);
+		width: 100%;
+		padding: var(--space-1) var(--space-2);
 		border: none;
 		border-radius: var(--radius-sm);
 		background: transparent;
@@ -404,7 +416,8 @@
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		white-space: nowrap;
+		text-align: left;
+		white-space: normal;
 		transition: background var(--duration-fast) var(--ease-out),
 		            color var(--duration-fast) var(--ease-out);
 	}
@@ -425,8 +438,9 @@
 	}
 
 	.console-tab-label {
-		overflow: hidden;
-		text-overflow: ellipsis;
+		flex: 1;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 
 	/* ── Nav ── */

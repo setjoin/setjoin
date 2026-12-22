@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, mount, tick, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
@@ -10,6 +11,21 @@ import type { ConsoleId } from '$lib/admin/consoles';
 import type { JmapSession } from '$lib/types/jmap';
 import AdminLayout from './+layout.svelte';
 import MyRolesPage from './(access)/my-roles/+page.svelte';
+const initialPath = Object.getOwnPropertyDescriptor(page.url, 'pathname');
+afterAll(() => {
+	if (initialPath) Object.defineProperty(page.url, 'pathname', initialPath);
+	else Reflect.deleteProperty(page.url, 'pathname');
+});
+
+const routePath = new SvelteMap<string, string>();
+// Make the mocked page URL reactive so route changes in tests drive layout effects.
+Object.defineProperty(page.url, 'pathname', {
+	configurable: true,
+	get: () => routePath.get('pathname') ?? '/inbox',
+	set: (value: string) => {
+		routePath.set('pathname', value);
+	},
+});
 
 const selfService = '/admin/my-roles';
 const member: AuthUser = { email: 'member@example.test', userId: 17, isAdmin: false, hasMailbox: true };
