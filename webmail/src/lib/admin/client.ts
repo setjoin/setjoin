@@ -2678,7 +2678,7 @@ export interface MAMDevice {
   compliance_status: string;
   last_checkin_at: string | null;
   wipe_requested: boolean;
-  created_at: string;
+  created_at: string | null;
 }
 
 export interface MAMDeviceListResponse {
@@ -2704,11 +2704,11 @@ export interface MAMPolicyListResponse {
 }
 
 export interface MAMDeviceEvent {
-  id: number;
+  id?: number;
   device_id: number;
   event_type: string;
   severity: string;
-  details: Record<string, unknown> | null;
+  details?: Record<string, unknown> | null;
   occurred_at: string;
 }
 
