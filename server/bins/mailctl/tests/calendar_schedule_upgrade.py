@@ -26,11 +26,16 @@ _CANONICAL = {
 }
 
 
+def _require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
 def _canonical_source(signature):
     """Exact canonical prosrc body from the approved reducer source."""
     file_name, marker = _CANONICAL[signature]
     text = (REDUCERS / file_name).read_text(encoding="utf-8")
-    assert text.count(marker) == 1
+    _require(text.count(marker) == 1, "canonical reducer marker must be unique")
     return text.split(marker, 1)[1].split("AS $$", 1)[1].split("$$", 1)[0]
 
 
@@ -93,10 +98,16 @@ def before_ledger(version, find_oid, availability_oid=None):
     version is 8 or 9; find_oid is the preserved V007 FIND OID;
     availability_oid is its prior OID when present before V009, else None.
     """
-    assert version in (8, 9)
-    assert type(find_oid) is int and 0 < find_oid < 2**32
+    _require(version in (8, 9), "unsupported calendar fault version")
+    _require(
+        type(find_oid) is int and 0 < find_oid < 2**32,
+        "invalid calendar find routine identifier",
+    )
     if availability_oid is not None:
-        assert type(availability_oid) is int and 0 < availability_oid < 2**32
+        _require(
+            type(availability_oid) is int and 0 < availability_oid < 2**32,
+            "invalid calendar availability routine identifier",
+        )
     find_ref = f"{find_oid}::oid"
     parts = [_delivered(FIND, find_ref, _digest(FIND), "setjoin_owner", False, "v")]
     if version == 8:
@@ -130,7 +141,7 @@ END IF;"""
 
 def snapshot(dsn, *, version, historical=False):
     """SELECT-only snapshot of V007/V008/V009 calendar routines and ledger."""
-    assert version >= 7
+    _require(version >= 7, "calendar snapshot version below supported baseline")
     query = f"""SELECT json_build_object(
       'ledger', (SELECT COALESCE(json_agg(version ORDER BY version), '[]'::json)
                  FROM public.schema_migrations),
@@ -162,44 +173,65 @@ def snapshot(dsn, *, version, historical=False):
     )"""
     state = json.loads(sql(dsn, query))
     if version >= 9:
-        assert state["worker_schema_create"] is False, (
-            "V009 worker retained CREATE on public schema"
+        _require(
+            state["worker_schema_create"] is False,
+            "V009 worker retained CREATE on public schema",
         )
-    assert state["ledger"] == list(range(1, version + 1)), "unexpected migration ledger"
+    _require(
+        state["ledger"] == list(range(1, version + 1)),
+        "unexpected migration ledger",
+    )
     contracts = {FIND: ("setjoin_owner", True, "v")}
     if version >= 9 or not historical:
         contracts[AVAIL] = ("setjoin_worker", False, "s")
     found = {}
     for row in state["functions"]:
         signature = row["signature"]
-        assert signature in contracts and signature not in found, (
-            "unexpected or duplicate calendar routine"
+        _require(
+            signature in contracts and signature not in found,
+            "unexpected or duplicate calendar routine",
         )
         owner, invoker, volatile = contracts[signature]
-        assert row["exact"] and row["kind"] == "f"
-        assert row["owner"] == owner
-        assert row["invoker"] is invoker
-        assert (row["language"], row["volatile"], row["result"]) == (
-            "plpgsql",
-            volatile,
-            "jsonb",
+        _require(
+            row["exact"] and row["kind"] == "f",
+            "calendar routine signature identity or kind mismatch",
+        )
+        _require(row["owner"] == owner, "calendar routine owner mismatch")
+        _require(row["invoker"] is invoker, "calendar routine security mode mismatch")
+        _require(
+            (row["language"], row["volatile"], row["result"])
+            == ("plpgsql", volatile, "jsonb"),
+            "calendar routine language, volatility or result mismatch",
         )
         row["acl"].sort()
-        assert row["acl"] == [[r, owner, "EXECUTE", False] for r in sorted(ROLES)]
-        assert (
+        _require(
+            row["acl"] == [[r, owner, "EXECUTE", False] for r in sorted(ROLES)],
+            "calendar routine ACL mismatch",
+        )
+        _require(
             row["app"] is True
             and row["worker"] is True
-            and row["owner_execute"] is True
+            and row["owner_execute"] is True,
+            "calendar routine execute privileges mismatch",
         )
         prior = historical and version == 7 and signature == FIND
-        assert row["digest"] == (OLD_FIND if prior else _digest(signature))
+        _require(
+            row["digest"] == (OLD_FIND if prior else _digest(signature)),
+            "calendar routine source digest mismatch",
+        )
         if signature == AVAIL:
-            assert _settings(row["settings"]) == {
-                "search_path": ["pg_catalog", "public"],
-                "timezone": "UTC",
-            }
+            _require(
+                _settings(row["settings"]) == {
+                    "search_path": ["pg_catalog", "public"],
+                    "timezone": "UTC",
+                },
+                "calendar availability settings mismatch",
+            )
         found[signature] = row
-    assert set(found) == set(contracts), "unexpected calendar overload or shadow schema"
+    _require(
+        set(found) == set(contracts),
+        "unexpected calendar overload or shadow schema",
+    )
     return {
         "version": version,
         "ledger": state["ledger"],
@@ -216,6 +248,9 @@ def verify_step(dsn, before, *, latest, historical, applied):
         historical=historical and not applied,
     )
     for name, entry in before["functions"].items():
-        assert entry["oid"] == installed["functions"][name]["oid"]
+        _require(
+            entry["oid"] == installed["functions"][name]["oid"],
+            "calendar routine identifier changed across upgrade",
+        )
     if not applied:
-        assert installed == before, "calendar predecessor changed on failed upgrade"
+        _require(installed == before, "calendar predecessor changed on failed upgrade")
