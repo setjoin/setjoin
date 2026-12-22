@@ -118,6 +118,9 @@ def before_ledger(version, find_oid, availability_oid=None):
             _delivered(AVAIL, avail_ref, _digest(AVAIL), "setjoin_worker", True, "s")
         )
         parts.append(_settings_guard(avail_ref))
+        parts.append(
+            "pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE') IS NOT FALSE"
+        )
         message = "V009"
     joined = "\n   OR ".join(parts)
     return f"""IF {joined} THEN
@@ -131,6 +134,9 @@ def snapshot(dsn, *, version, historical=False):
     query = f"""SELECT json_build_object(
       'ledger', (SELECT COALESCE(json_agg(version ORDER BY version), '[]'::json)
                  FROM public.schema_migrations),
+      'worker_schema_create', pg_catalog.has_schema_privilege(
+        'setjoin_worker', 'public', 'CREATE'
+      ),
       'functions', (
         WITH family(signature) AS (VALUES ('{FIND}'), ('{AVAIL}'))
         SELECT COALESCE(json_agg(json_build_object(
@@ -155,6 +161,10 @@ def snapshot(dsn, *, version, historical=False):
       )
     )"""
     state = json.loads(sql(dsn, query))
+    if version >= 9:
+        assert state["worker_schema_create"] is False, (
+            "V009 worker retained CREATE on public schema"
+        )
     assert state["ledger"] == list(range(1, version + 1)), "unexpected migration ledger"
     contracts = {FIND: ("setjoin_owner", True, "v")}
     if version >= 9 or not historical:
