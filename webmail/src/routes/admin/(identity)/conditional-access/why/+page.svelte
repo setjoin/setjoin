@@ -5,9 +5,9 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
+	import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
 	import { page } from '$app/stores';
-	import { tick } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
@@ -72,7 +72,7 @@
 			? ('rows' in value ? (value.found === true ? value.rows : null) : value.records)
 			: null;
 		if (!Array.isArray(rows)) throw invalid();
-		const seen = new Set<string>();
+		const seen = new SvelteSet<string>();
 		return rows.map((row): SignInRecord => {
 			if (!rowObject(row)) throw invalid();
 			const id = typeof row.id === 'string' ? row.id :
@@ -124,7 +124,7 @@
 		try {
 			let res: Response;
 			if (user) {
-				const params = new URLSearchParams({ user, since });
+				const params = new SvelteURLSearchParams({ user, since });
 				if (correlationId) params.set('correlation_id', correlationId);
 				res = await adminFetch(endpoint + params, { allowStatuses: [404] });
 			} else {
