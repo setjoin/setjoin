@@ -178,6 +178,7 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 	function stubPolicyFetch(
 		put: { status: number; body: unknown },
 		withGlobalRow = true,
+		failFirstRead = false,
 	): CapturedCall[] {
 		const calls: CapturedCall[] = [];
 		vi.stubGlobal(
@@ -189,6 +190,10 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 				if (url.includes('/api/user/notification-preferences')) {
 					if (method === 'PUT') {
 						return jsonResponse(put.body, put.status >= 200 && put.status < 300);
+					}
+					if (failFirstRead) {
+						failFirstRead = false;
+						return jsonResponse({}, false);
 					}
 					return jsonResponse({ preferences: withGlobalRow ? [globalPrefsRow] : [] });
 				}
@@ -281,5 +286,38 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 		expect(putCall(calls).body).toMatchObject({
 			preferences: expect.objectContaining({ read_receipt_policy: 'always' }),
 		});
+	});
+	it('blocks fabricated defaults and retries the failed read before saving with verified preferences', async () => {
+		const calls = stubPolicyFetch({ status: 200, body: { status: 'ok' } }, true, true);
+		const reads = () => calls.filter((c) =>
+			c.method === 'GET' && c.url.includes('/api/user/notification-preferences')
+		).length;
+		render(PrivacyPage);
+
+		await screen.findByText('Request failed (500)');
+		expect(
+			await screen.findByRole('switch', { name: 'Show External labels and warnings' })
+		).toBeEnabled();
+
+		const receipts = await screen.findByLabelText('Read receipts');
+		expect(receipts).toBeDisabled();
+		expect(reads()).toBe(1);
+		expect(calls.some((call) => call.method === 'PUT')).toBe(false);
+		await fireEvent.click(await screen.findByRole('button', { name: /retry|try again/i }));
+		await waitFor(() => expect(reads()).toBe(2));
+		await waitFor(() => expect(screen.queryByText('Request failed (500)')).toBeNull());
+
+		const select = (await screen.findByLabelText('Read receipts')) as HTMLSelectElement;
+		await fireEvent.change(select, { target: { value: 'always' } });
+
+		await waitFor(() => expect(calls.some((call) => call.method === 'PUT')).toBe(true));
+		expect(putCall(calls).body).toEqual({
+			preferences: {
+				...globalPrefsRow,
+				read_receipt_policy: 'always',
+			},
+		});
+		expect(select).toHaveValue('always');
+		await screen.findByText('Saved');
 	});
 });
