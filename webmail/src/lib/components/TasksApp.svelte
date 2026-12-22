@@ -2,6 +2,8 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, tick } from 'svelte';
+	import { get } from 'svelte/store';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 
 	import { loadSession, galSearch, taskActivityList, taskCommentCreate } from '$lib/jmap/client';
@@ -65,8 +67,8 @@
 				: ''
 	);
 
-	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown) {
-		if (!cause || !alive || !actionTargetEquals(target, currentActionTarget())) return;
+	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown, access: number | null) {
+		if (!cause || !alive || !actionTargetEquals(target, currentActionTarget()) || !isTargetAccessible(target, access)) return;
 		const message = parseError(cause).message;
 		if (target.kind === 'personal') personalRefreshError = message;
 		else listRefreshError = { listId: target.listId, message };
@@ -169,6 +171,18 @@
 		if (!alive || !next) return;
 		listRefreshError = { listId: next.listId, message: parseError(next.cause).message };
 	});
+	let knownListIds = new SvelteSet<string>();
+	const listAccessEpochs: Record<string, number> = Object.create(null);
+	let offTaskLists: (() => void) | null = taskLists.subscribe((lists) => {
+		if (!alive) return;
+		const nextIds = new SvelteSet(lists.map((list) => list.id));
+		const removed: string[] = [];
+		for (const listId of knownListIds) {
+			if (!nextIds.has(listId)) removed.push(listId);
+		}
+		knownListIds = nextIds;
+		for (const listId of removed) retireListScope(listId);
+	});
 	const taskActions = new TasksActionCoordinator({
 		async create(target, data) {
 			return target.kind === 'list'
@@ -248,6 +262,8 @@
 		offListTasks = null;
 		offListLoadError?.();
 		offListLoadError = null;
+		offTaskLists?.();
+		offTaskLists = null;
 		if (assigneeTimer) clearTimeout(assigneeTimer);
 		if (mentionTimer) clearTimeout(mentionTimer);
 		assigneeSearchSeq += 1;
@@ -256,13 +272,25 @@
 
 	// ── Activity feed + comments (QoL #17) ──
 	async function loadActivity(taskId: string) {
+		const epoch = modalEpoch;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const target = modalActionTarget;
+		const targetAccess = target ? captureTargetAccess(target) : null;
+		const isCurrent = () =>
+			alive && showModal && modalMode === 'detail' && modalEpoch === epoch &&
+			editingTask?.id === taskId && !coordinator.disposed && coordinator.sessionGeneration === generation &&
+			(!target || isTargetAccessible(target, targetAccess));
 		activityLoading = true;
 		try {
-			activity = await taskActivityList(taskId);
+			const next = await taskActivityList(taskId);
+			if (!isCurrent()) return;
+			activity = next;
 		} catch (e) {
+			if (!isCurrent()) return;
 			error = parseError(e).message;
 		} finally {
-			activityLoading = false;
+			if (alive && (modalEpoch === epoch || !showModal)) activityLoading = false;
 		}
 	}
 
@@ -386,17 +414,29 @@
 	async function submitComment() {
 		const body = commentBody.trim();
 		if (!body || commentSaving || !editingTask) return;
+		const taskId = editingTask.id;
+		const epoch = modalEpoch;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const target = modalActionTarget;
+		const targetAccess = target ? captureTargetAccess(target) : null;
+		const isCurrent = () =>
+			alive && showModal && modalMode === 'detail' && modalEpoch === epoch &&
+			editingTask?.id === taskId && !coordinator.disposed && coordinator.sessionGeneration === generation &&
+			(!target || isTargetAccessible(target, targetAccess));
 		commentSaving = true;
 		try {
-			await taskCommentCreate(editingTask.id, body, commentMentions);
+			await taskCommentCreate(taskId, body, commentMentions);
+			if (!isCurrent()) return;
 			commentBody = '';
 			commentMentions = [];
 			closeMentionSuggestions();
-			await loadActivity(editingTask.id);
+			await loadActivity(taskId);
 		} catch (e) {
+			if (!isCurrent()) return;
 			error = parseError(e).message;
 		} finally {
-			commentSaving = false;
+			if (alive && (modalEpoch === epoch || !showModal)) commentSaving = false;
 		}
 	}
 
@@ -671,6 +711,7 @@
 	type PendingTaskDelete = {
 		task: Task;
 		target: ActionTarget;
+		access: number | null;
 		scopeKey: string;
 		sessionGeneration: number;
 		returnFocus: HTMLElement | null;
@@ -790,6 +831,7 @@
 	async function saveTask() {
 		const target = modalActionTarget;
 		if (!target || taskActions.isTaskBusy(target, modalTaskId)) return;
+		const targetAccess = captureTargetAccess(target);
 		const operationEpoch = modalEpoch;
 		formErrors = {};
 		formServerError = '';
@@ -800,7 +842,7 @@
 		if (!result.valid) { formErrors = result.errors; return; }
 		const session = modalMode === 'create' ? getWebmailSyncCoordinator('member') : null;
 		const generation = session?.sessionGeneration;
-		const ownsRead = () => alive && (!session || (!session.disposed && session.sessionGeneration === generation));
+		const ownsRead = () => alive && (!session || (!session.disposed && session.sessionGeneration === generation)) && isTargetAccessible(target, targetAccess);
 		const ownsDialog = () => ownsRead() && modalEpoch === operationEpoch && actionTargetEquals(target, currentActionTarget());
 		try {
 			const data: Partial<Task> = {
@@ -829,7 +871,7 @@
 				if (ownsDialog()) closeModal();
 				// A later dialog owns its own form, while the board still owns this read.
 				const issue = await created.refresh;
-				if (ownsRead()) reportRefreshErrorIfCurrent(created.target, issue);
+				if (ownsRead()) reportRefreshErrorIfCurrent(created.target, issue, targetAccess);
 			} else if (modalMode === 'edit' && editingTask) {
 				// Update path uses NULLIF(...,'') so a present '' clears the parent
 				// (back to top-level); the reducer rejects self/cross-tenant parents.
@@ -837,7 +879,7 @@
 				const updated = await taskActions.update(target, editingTask.id, data);
 				if (ownsDialog()) {
 					closeModal();
-					reportRefreshErrorIfCurrent(target, updated.refreshError);
+					reportRefreshErrorIfCurrent(target, updated.refreshError, targetAccess);
 				}
 			}
 		} catch (e) {
@@ -867,6 +909,7 @@
 		if (!alive) return false;
 		const coordinator = getWebmailSyncCoordinator('member');
 		if (coordinator.disposed || coordinator.sessionGeneration !== pending.sessionGeneration) return false;
+		if (!isTargetAccessible(pending.target, pending.access)) return false;
 		const target = currentActionTarget();
 		if (!target || !actionTargetEquals(pending.target, target)) return false;
 		const current = boardTasks.find((task) => task.id === pending.task.id);
@@ -884,6 +927,7 @@
 		pendingDeleteTask = {
 			task,
 			target,
+			access: captureTargetAccess(target),
 			scopeKey,
 			sessionGeneration: coordinator.sessionGeneration,
 			returnFocus: returnFocus && returnFocus.isConnected ? returnFocus : null,
@@ -916,26 +960,28 @@
 		deletingTask = true;
 		const target = pending.target;
 		const task = pending.task;
+		const access = pending.access;
 		// The restore action belongs to this session, even after leaving Tasks.
 		const coordinator = getWebmailSyncCoordinator('member');
 		const generation = coordinator.sessionGeneration;
 		const sameSession = () => !coordinator.disposed && coordinator.sessionGeneration === generation;
+		const belongsToTarget = () => sameSession() && isTargetAccessible(target, access);
 		try {
 			const completion = await taskActions.remove(target, task);
-			if (!sameSession()) return;
+			if (!belongsToTarget()) return;
 			const recipe = completion.value;
-			reportRefreshErrorIfCurrent(target, completion.refreshError);
+			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 			showToast('Task deleted', {
 				actionLabel: 'Restore copy',
 				onAction: async () => {
-					if (!sameSession()) return;
+					if (!belongsToTarget()) return;
 					try {
 						const restored = await taskActions.restoreCopy(recipe);
-						if (!sameSession()) return;
-						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError);
+						if (!belongsToTarget()) return;
+						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError, access);
 						showToast('Task copy restored', { variant: 'success' });
 					} catch (restoreError) {
-						if (!sameSession()) return;
+						if (!belongsToTarget()) return;
 						showToast(parseError(restoreError).message, { variant: 'danger', durationMs: 8000 });
 						throw restoreError;
 					}
@@ -943,7 +989,7 @@
 			});
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
 		} finally {
 			if (pendingDeleteTask === pending) pendingDeleteTask = null;
 			deletingTask = false;
@@ -959,12 +1005,13 @@
 	async function moveStatus(task: Task, newStatus: Task['status']) {
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, task.id)) return;
+		const access = captureTargetAccess(target);
 		try {
 			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move');
-			reportRefreshErrorIfCurrent(target, completion.refreshError);
+			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
 		}
 	}
 
@@ -976,12 +1023,13 @@
 	async function applyReorder(id: string, patch: Partial<Task>) {
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, id)) return;
+		const access = captureTargetAccess(target);
 		try {
 			const completion = await taskActions.update(target, id, patch, 'reorder');
-			reportRefreshErrorIfCurrent(target, completion.refreshError);
+			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
 		}
 	}
 
@@ -1068,6 +1116,60 @@
 		return { done: items.filter((i) => i.done).length, total: items.length };
 	}
 
+	function captureTargetAccess(target: ActionTarget): number | null {
+		return target.kind === 'list' ? (listAccessEpochs[target.listId] ?? 0) : null;
+	}
+
+	function isTargetAccessible(target: ActionTarget, access: number | null): boolean {
+		if (target.kind !== 'list') return true;
+		if (access === null || (listAccessEpochs[target.listId] ?? 0) !== access) return false;
+		return get(taskLists).some((list) => list.id === target.listId);
+	}
+
+	function retireTaskModal(): void {
+		closeModal();
+		form = {
+			title: '',
+			description: '',
+			status: 'needs-action',
+			priority: 0,
+			startAt: '',
+			dueAt: '',
+			reminderAt: '',
+			categories: [],
+			assignee: '',
+			assigneeName: '',
+			recurrenceRule: '',
+			parentId: '',
+			checklist: []
+		};
+		formErrors = {};
+		formServerError = '';
+		formServerErrorElement = null;
+		checklistDraft = '';
+		activity = [];
+		activityLoading = false;
+		commentBody = '';
+		commentMentions = [];
+		commentSaving = false;
+	}
+
+	function retireListScope(listId: string): void {
+		listAccessEpochs[listId] = (listAccessEpochs[listId] ?? 0) + 1;
+		nextListRefreshSeq(listId);
+		if (listRefreshError?.listId === listId) listRefreshError = null;
+		const modalTarget = modalActionTarget;
+		if (modalTarget?.kind === 'list' && modalTarget.listId === listId) retireTaskModal();
+		const pendingTask = pendingDeleteTask;
+		if (pendingTask && pendingTask.target.kind === 'list' && pendingTask.target.listId === listId) {
+			pendingDeleteTask = null;
+		}
+		if (pendingDeleteList?.id === listId) pendingDeleteList = null;
+		if (membersDialogList?.id === listId) membersDialogList = null;
+		if (showListDialog && listDialogMode === 'rename' && listDialogListId === listId) closeListDialog();
+		const active = captureActionTarget($activeView);
+		if (active?.kind === 'list' && active.listId === listId) draggingId = null;
+	}
 	const statusColumns: Task['status'][] = ['needs-action', 'in-progress', 'completed', 'cancelled'];
 
 	function clearFilters() {
