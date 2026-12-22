@@ -1005,7 +1005,13 @@
 										onclick={() => openDetailModal(task)}
 										role="button"
 										tabindex="0"
-										onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
+										onkeydown={(e) => {
+											if (e.target !== e.currentTarget) return;
+											if (e.key === 'Enter' || e.key === ' ') {
+												e.preventDefault();
+												openDetailModal(task);
+											}
+										}}
 									>
 										<div class="card-header">
 											<span class="priority-dot" style="background: {priorityColor(task.priority)}" title={priorityLabel(task.priority)}></span>
@@ -1064,7 +1070,13 @@
 									ondragover={(e) => e.preventDefault()}
 									ondrop={(e) => { e.preventDefault(); reorderBefore(task, listVisible); }}
 									onclick={() => openDetailModal(task)}
-									onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
+									onkeydown={(e) => {
+										if (e.target !== e.currentTarget) return;
+										if (e.key === 'Enter' || e.key === ' ') {
+											e.preventDefault();
+											openDetailModal(task);
+										}
+									}}
 									role="button"
 									tabindex="0"
 									class="list-row"
