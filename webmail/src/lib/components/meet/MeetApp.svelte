@@ -32,14 +32,15 @@
 	import { DisconnectReason } from 'livekit-client';
 	import * as meetApi from '$lib/meet/api';
 	import { MeetError, type Meeting } from '$lib/meet/api';
+	import { meetingCode } from '$lib/meet/links';
 	import { MeetStore } from '$lib/meet/store.svelte';
 	import type { PresentationCleanup } from '$lib/meet/presentationStore.svelte';
 	import { subscribeEvent } from '$lib/jmap/websocket';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { effectiveCaps, isGuestSession } from '$lib/stores/session';
-	import { user } from '$lib/stores/auth';
+	import { authIdentity, registerAuthSessionTeardown, user } from '$lib/stores/auth';
 	import { Button, Input, EmptyState, Spinner, Badge, showToast } from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { locale, localeCode, t } from '$lib/i18n';
 	import PreJoin from './PreJoin.svelte';
 	import LobbyWaiting from './LobbyWaiting.svelte';
 	import LobbyPanel from './LobbyPanel.svelte';
@@ -122,8 +123,58 @@
 		store.breakoutAssignments = map;
 	});
 
+	const formId = $props.id();
+	const account = $derived($user ? authIdentity($user) : null);
+	const canCreate = $derived(
+		(!$isGuestSession && $user?.accountType !== 'guest') || $effectiveCaps.allowMeetCreate
+	);
+	let creating = $state(false);
+	let checkState = $state<'none' | 'needed' | 'checking' | 'checked' | 'failed'>('none');
+	let createdId = $state<number | null>(null);
+	let titleError = $state('');
+	let invalidLink = $state(false);
+	const busy = $derived(creating || checkState === 'checking' || store.view === 'loading');
+	let attempt = 0;
+
+	function resetLanding() {
+		attempt++;
+		creating = false;
+		checkState = 'none';
+		createdId = null;
+		titleError = '';
+		invalidLink = false;
+		createTitle = '';
+		joinLinkInput = '';
+	}
+
+	$effect(() => {
+		void account;
+		void canCreate;
+		untrack(resetLanding);
+	});
+	const stopTeardown = registerAuthSessionTeardown(resetLanding);
+	onDestroy(() => {
+		stopTeardown();
+		attempt++;
+	});
+
+	function landingAttempt() {
+		const id = ++attempt;
+		const owner = account;
+		const path = page.url.pathname;
+		const slug = page.url.searchParams.get('slug');
+		const opened = store.openGeneration;
+		return () => id === attempt && canCreate && account === owner && path === page.url.pathname &&
+			slug === page.url.searchParams.get('slug') && store.openGeneration === opened;
+	}
+
+	function refused(error: unknown): boolean {
+		return error instanceof MeetError && error.status >= 400 && error.status < 500 &&
+			error.status !== 408 && error.status !== 409;
+	}
+
 	function errText(e: unknown): string {
-		return e instanceof MeetError ? e.detail : t('common.error');
+		return e instanceof MeetError && refused(e) ? e.detail : t('meet.app.creationUnknown');
 	}
 
 	/** B3 Task 9: the whiteboard's INITIAL theme — no reactive theme store
@@ -134,40 +185,88 @@
 		return typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 	}
 
-	// createMeeting/joinByLink/extractSlug are thin landing-page glue (a
-	// create-then-navigate / join-then-navigate form flow tightly bound to
-	// the local createTitle/joinLinkInput fields) — not part of the meeting/
-	// view/push slice, so they stay here and call into the store only at
-	// their final navigation step.
 	async function createMeeting(): Promise<void> {
-		const title = createTitle.trim() || t('meet.app.titlePlaceholder');
-		try {
-			const created = await meetApi.createMeeting({ title });
-			createTitle = '';
-			await store.loadMeetings();
-			await store.openMeeting(created.meetingId);
-		} catch (e) {
-			showToast(errText(e));
+		if (!canCreate || busy || checkState !== 'none' || store.view !== 'landing') return;
+		const title = createTitle.trim();
+		if (!title) {
+			titleError = t('meet.app.titleRequired');
+			await tick();
+			document.getElementById(formId + '-title')?.focus();
+			return;
 		}
+		const current = landingAttempt();
+		titleError = '';
+		creating = true;
+		let result: meetApi.CreateMeetingResult;
+		try {
+			result = await meetApi.createMeeting({ title });
+		} catch (e) {
+			if (!current()) return;
+			showToast(errText(e));
+			if (refused(e)) titleError = errText(e);
+			else checkState = 'needed';
+			return;
+		} finally {
+			if (current()) creating = false;
+		}
+		if (!current()) return;
+		// Creation has committed. Opening that meeting is a separate read.
+		createdId = result.meetingId;
+		createTitle = '';
+		showToast(t('meet.app.created'));
+		await openCreated();
 	}
 
-	/** design #14: `/meet?slug=…` is the ONE canonical in-app deep-link shape. */
-	function extractSlug(raw: string): string {
-		const trimmed = raw.trim();
+	async function openCreated() {
+		const id = createdId;
+		if (!id || busy) return;
+		await store.openMeeting(id);
+		if (createdId === id && store.view !== 'error') createdId = null;
+	}
+
+	async function checkMeetings() {
+		if (!canCreate || busy || checkState === 'none') return;
+		const current = landingAttempt();
+		checkState = 'checking';
 		try {
-			const url = new URL(trimmed, location.href);
-			const slug = url.searchParams.get('slug');
-			if (slug) return slug;
+			const list = await meetApi.listMeetings();
+			if (!current()) return;
+			store.meetings = list;
+			checkState = 'checked';
 		} catch {
-			/* not a URL — treat the raw input as a bare slug */
+			if (current()) checkState = 'failed';
 		}
-		return trimmed;
 	}
 
 	async function joinByLink(): Promise<void> {
-		const slug = extractSlug(joinLinkInput);
-		if (!slug) return;
+		if (busy || store.view !== 'landing') return;
+		const slug = meetingCode(joinLinkInput, location.origin);
+		invalidLink = !slug;
+		if (!slug) {
+			await tick();
+			document.getElementById(formId + '-link')?.focus();
+			return;
+		}
 		await store.openBySlug(slug);
+	}
+
+	const meetingClock = $derived.by(() => {
+		void $locale;
+		return new Intl.DateTimeFormat(localeCode(), {
+			dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
+		});
+	});
+
+	function sessionLabel(m: Meeting) {
+		const session = t('meet.app.session', { id: String(m.meetingId) });
+		const ended = m.state === 'ended';
+		const stamp = ended ? m.endedAt : m.scheduledStart;
+		const instant = Date.parse(stamp || m.createdAt);
+		if (!Number.isFinite(instant)) return session;
+		const when = { time: meetingClock.format(instant) };
+		const label = !stamp ? t('meet.app.createdAt', when)
+			: ended ? t('meet.app.endedAt', when) : t('meet.app.scheduledAt', when);
+		return session + ' · ' + label;
 	}
 
 	// doStartRecording/doStopRecording/doStartCaptions/doStopCaptions/doEnd/
@@ -396,6 +495,7 @@
 		// (re-open on every slug CHANGE, the knock-toast Open action) is
 		// unchanged.
 		untrack(() => {
+			resetLanding();
 			if (slug) void store.openBySlug(slug);
 			else void store.loadMeetings();
 		});
@@ -409,24 +509,44 @@
 {#if store.view === 'landing' || store.view === 'loading'}
 	<div class="meet-app__landing">
 		<header class="meet-app__landing-head">
-			{#if !$isGuestSession || $effectiveCaps.allowMeetCreate}
-				<div class="meet-app__create">
-					<Input placeholder={t('meet.app.titlePlaceholder')} bind:value={createTitle} />
-					<Button variant="primary" onclick={createMeeting}>{t('meet.app.newMeeting')}</Button>
-				</div>
+			{#if canCreate}
+				<form class="meet-app__create" novalidate onsubmit={(e) => { e.preventDefault(); void createMeeting(); }}>
+					<Input id={formId + '-title'} label={t('meet.app.titlePlaceholder')}
+						placeholder={t('meet.app.titlePlaceholder')} bind:value={createTitle} required
+						disabled={busy || checkState !== 'none'} error={titleError || undefined} oninput={() => (titleError = '')} />
+					<Button type="submit" variant="primary" disabled={busy || checkState !== 'none'}>{t('meet.app.newMeeting')}</Button>
+				</form>
 			{/if}
-			<div class="meet-app__join">
-				<Input placeholder={t('meet.app.joinByLinkPlaceholder')} bind:value={joinLinkInput} />
-				<Button variant="secondary" onclick={joinByLink}>{t('meet.app.joinByLink')}</Button>
-			</div>
+			<form class="meet-app__join" novalidate onsubmit={(e) => { e.preventDefault(); void joinByLink(); }}>
+				<Input id={formId + '-link'} label={t('meet.app.linkLabel')} hint={t('meet.app.joinHint')}
+					placeholder={t('meet.app.joinByLinkPlaceholder')} bind:value={joinLinkInput} required
+					disabled={busy} error={invalidLink ? t('meet.app.invalidLink') : undefined} oninput={() => (invalidLink = false)} />
+				<Button type="submit" variant="secondary" disabled={busy}>{t('meet.app.joinByLink')}</Button>
+			</form>
 		</header>
+
+		{#if creating}
+			<p class="meet-app__notice" role="status">{t('meet.app.creating')}</p>
+		{:else if canCreate && checkState !== 'none'}
+			<div class="meet-app__check">
+				<p class="meet-app__notice" role="alert">
+					{t(checkState === 'failed' ? 'meet.app.checkFailed' : 'meet.app.creationUnknown')}
+				</p>
+				<Button variant="secondary" disabled={busy} onclick={checkMeetings}>
+					{checkState === 'checking' ? t('common.loading') : t('meet.app.checkMeetings')}
+				</Button>
+				{#if checkState === 'checked'}
+					<Button variant="secondary" disabled={busy} onclick={resetLanding}>{t('meet.app.startDifferent')}</Button>
+				{/if}
+			</div>
+		{/if}
 
 		{#if store.view === 'loading'}
 			<div class="meet-app__loading"><Spinner /></div>
 		{:else if store.meetings.length === 0}
 			<EmptyState
 				title={t(
-					$isGuestSession && !$effectiveCaps.allowMeetCreate
+					!canCreate
 						? 'meet.app.emptyJoinOnly'
 						: 'meet.app.empty'
 				)}
@@ -436,9 +556,15 @@
 				<h3>{t('meet.app.upcoming')}</h3>
 				<ul class="meet-app__list" role="list">
 					{#each store.meetings.filter((m) => m.state !== 'ended') as m (m.meetingId)}
+						{@const session = sessionLabel(m)}
 						<li class="meet-app__row">
-							<span>{m.title}</span>
-							<Button variant="primary" size="sm" onclick={() => store.openMeeting(m.meetingId)}>{t('meet.app.join')}</Button>
+							<span class="meet-app__item">
+								<span>{m.title}</span>
+								<span class="meet-app__when">{session}</span>
+							</span>
+							<Button variant="primary" size="sm" disabled={busy}
+								aria-label={t('meet.app.joinSession', { title: m.title, session })}
+								onclick={() => store.openMeeting(m.meetingId)}>{t('meet.app.join')}</Button>
 						</li>
 					{/each}
 				</ul>
@@ -448,8 +574,12 @@
 						<li>
 							<!-- D-2: Recent rows open the ended view (getMeeting is
 							     post-end capable via meeting_attendee_role). -->
-							<button type="button" class="meet-app__row meet-app__row--link" onclick={() => void store.openEndedMeeting(m.meetingId)}>
-								<span>{m.title}</span>
+							<button type="button" class="meet-app__row meet-app__row--link" disabled={busy}
+								onclick={() => void store.openEndedMeeting(m.meetingId)}>
+								<span class="meet-app__item">
+									<span>{m.title}</span>
+									<span class="meet-app__when">{sessionLabel(m)}</span>
+								</span>
 								<Badge variant="neutral" label={t('meet.app.ended')} />
 							</button>
 						</li>
@@ -513,9 +643,12 @@
 		<p class="meet-app__removed-detail">{t('meet.app.removedBody')}</p>
 	</div>
 {:else if store.view === 'error'}
-	<EmptyState title={store.errorMessage}>
+	<EmptyState title={createdId ? t('meet.app.createdReadFailed') : store.errorMessage}>
 		{#snippet action()}
-			<Button variant="secondary" onclick={() => store.teardownRoom()}>{t('common.close')}</Button>
+			{#if createdId}
+				<Button variant="primary" onclick={openCreated}>{t('meet.app.openCreated')}</Button>
+			{/if}
+			<Button variant="secondary" onclick={() => { createdId = null; store.teardownRoom(); }}>{t('common.close')}</Button>
 		{/snippet}
 	</EmptyState>
 {:else if store.view === 'in-room' && store.room && store.meeting}
@@ -703,6 +836,9 @@
 
 <style>
 	.meet-app__landing {
+		height: 100%;
+		overflow-y: auto;
+		overflow-wrap: anywhere;
 		max-width: 720px;
 		margin: 0 auto;
 		padding: var(--space-4);
@@ -711,14 +847,49 @@
 		gap: var(--space-4);
 	}
 	.meet-app__landing-head {
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-2);
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+		gap: var(--space-4);
 	}
 	.meet-app__create,
 	.meet-app__join {
 		display: flex;
+		flex-direction: column;
+		align-items: stretch;
+		min-width: 0;
 		gap: var(--space-2);
+	}
+	.meet-app__landing :global(.sj-input) {
+		min-width: 0;
+	}
+	.meet-app__landing :global(.sj-btn) {
+		white-space: normal;
+		overflow-wrap: anywhere;
+		height: auto;
+		min-height: var(--control-height);
+	}
+	.meet-app__landing-head :global(.sj-btn) {
+		margin-top: auto;
+		align-self: flex-start;
+	}
+	.meet-app__notice {
+		flex-basis: 100%;
+		margin: 0;
+		color: var(--text-primary);
+	}
+	.meet-app__check {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+	}
+	.meet-app__item {
+		display: grid;
+		min-width: 0;
+		gap: var(--space-1);
+	}
+	.meet-app__when {
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 	}
 	.meet-app__loading {
 		display: flex;
@@ -733,6 +904,7 @@
 	.meet-app__row {
 		display: flex;
 		align-items: center;
+		gap: var(--space-3);
 		justify-content: space-between;
 		padding: var(--space-2) 0;
 		border-bottom: 1px solid var(--border-subtle);
@@ -747,6 +919,22 @@
 		text-align: left;
 		cursor: pointer;
 	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.meet-app__landing :global(.sj-btn),
+		.meet-app__row--link {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.meet-app__row--link:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+	}
+
 	.meet-app__ended {
 		display: flex;
 		flex-direction: column;

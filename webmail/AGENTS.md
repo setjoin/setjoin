@@ -21,14 +21,16 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
   - [e2e suite](DOX.md#e2e-suite), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
-  - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api)
+  - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
+  - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
+  - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links
   - [i18n](DOX.md#i18n)
   - [App/feature gating](DOX.md#appfeature-gating)
   - [Native bridge (C0)](DOX.md#native-bridge-c0)
   - [Dependency policy](DOX.md#dependency-policy)
   - [Commit discipline](DOX.md#commit-discipline)
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
-  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte)
+  - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — guest Meet links wait for discovery before mounting
   - [Login (`src/routes/+page.svelte`)](DOX.md#login-srcroutespagesvelte)
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte)
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)
@@ -41,7 +43,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1)
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
   - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only)
-  - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording)
+  - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording) — joining by link, checking creation receipts and leaving the public wait
   - [Apps launcher (`src/routes/apps/+page.svelte`)](DOX.md#apps-launcher-srcroutesappspagesvelte)
   - [Downloads (`src/routes/downloads/+page.svelte`)](DOX.md#downloads-srcroutesdownloadspagesvelte)
   - [User settings and live personal rule previews](DOX.md#user-settings)
