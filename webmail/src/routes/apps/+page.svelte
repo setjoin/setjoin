@@ -164,7 +164,7 @@
 			{:else}
 				<div class="apps-grid">
 					{#each visibleApps as app (app.id)}
-						<a href={app.path} class="app-tile" style="--tile-accent: {app.accent};">
+						<a href={app.path} class="app-tile" style:--tile-accent={app.accent}>
 							<span class="app-accent-bar"></span>
 							<span class="app-icon"><Icon name={app.icon} size={26} /></span>
 							<span class="app-name">{app.name}</span>
@@ -259,7 +259,7 @@
 	}
 
 	.logout-error {
-		color: var(--danger);
+		color: var(--danger-fg);
 		font-size: var(--text-xs);
 		overflow-wrap: anywhere;
 	}
@@ -398,8 +398,8 @@
 	/* ---- mobile ---- */
 	@media (max-width: 767px), (pointer: coarse) {
 		.apps-page :global(.sj-btn) {
-			min-width: 44px;
-			min-height: 44px;
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
 		}
 	}
 

@@ -78,8 +78,16 @@
 	const scope = $derived({ identity: accountIdentity, generation: $authGeneration });
 	type Section = 'devices' | 'score' | 'account' | 'passkeys' | 'history' |
 		'sessions' | 'preview' | 'smime' | 'contacts' | 'certificate';
-	let phases = $state<Partial<Record<Section, 'pending' | 'failed' | 'ready'>>>({});
+	let phases = $state<Partial<Record<Section, 'pending' | 'retrying' | 'failed' | 'ready'>>>({});
 	const revisions: Partial<Record<Section, number>> = {};
+
+	function reading(section: Section) {
+		return phases[section] === 'pending' || phases[section] === 'retrying';
+	}
+
+	function retryVisible(section: Section) {
+		return phases[section] === 'failed' || phases[section] === 'retrying';
+	}
 
 	type Admission = { scope: typeof scope; signal: AbortSignal };
 	let admission = $state.raw<Admission | null>(null);
@@ -185,26 +193,6 @@
 	// secrets/tokens. UX fence only — the server's tuple binding is the
 	// enforcement.
 	let mfaGeneration = 0;
-	$effect.pre(() => {
-		void scope;
-		mfaGeneration += 1;
-		heldReauthToken = '';
-		reauthOpen = false;
-		pendingReauth = null;
-		totpSetup = { secret: '', provisioningUri: '' };
-		totpConfirmCode = '';
-		totpLoading = false;
-		totpEnabled = null;
-		clearRemoval();
-		recoveryCodes = [];
-		recoveryBusy = false;
-		recoveryError = '';
-		uvPasskeyEnrolled = null;
-		return () => {
-			mfaGeneration += 1;
-			resetOverview();
-		};
-	});
 
 	// Possession first, password fallback only for the C2/C3 cohorts:
 	// webauthn_uv (UV passkey enrolled) and totp (enabled authenticator) are
@@ -293,7 +281,7 @@
 	);
 
 	let smimeCerts: SmimeCert[] = $state([]);
-	const smimeLoading = $derived(phases.smime === 'pending');
+	const smimeLoading = $derived(reading('smime'));
 	const smimeError = $derived(phases.smime === 'failed' ? smimeRes.error || t('security.certs.failed') : '');
 	let smimeUploading = $state(false);
 	let smimeUploadError = $state('');
@@ -304,7 +292,7 @@
 
 	// ── Client cert status (Task E — mTLS cert shown as read-only security card) ──
 	let certStatus = $state<CertStatus | undefined>(undefined);
-	const certLoading = $derived(phases.certificate === 'pending');
+	const certLoading = $derived(reading('certificate'));
 	const certError = $derived(phases.certificate === 'failed');
 
 	// ── Task 12 state ──
@@ -312,7 +300,7 @@
 	// Sign-ins — mutable; seeded from props for test injection, updated by loadSignIns in real use.
 	// ponytail: $derived for prop-seed; separate $state for mutations avoids Svelte 5 prop-capture warnings.
 	let _signIns: SignIn[] = $state([]);
-	const _signInsLoading = $derived(phases.history === 'pending');
+	const _signInsLoading = $derived(reading('history'));
 	const _signInsError = $derived(phases.history === 'failed');
 	let _total = $state(0);
 	let _failedDistinct = $state<FailedDistinct | null>(null);
@@ -340,7 +328,7 @@
 	let secureToken = $state('');
 	let secureCommitting = $state(false);
 	let secureError = $state(false);
-	const secureListLoading = $derived(!initSecureListError && (phases.preview === 'pending' || !phases.preview));
+	const secureListLoading = $derived(!initSecureListError && (reading('preview') || !phases.preview));
 	const secureListError = $derived(initSecureListError || phases.preview === 'failed');
 	const canSecure = $derived(admitted && secureToken === 'SECURE' && phases.preview === 'ready' &&
 		!secureListError && !secureCommitting);
@@ -394,7 +382,7 @@
 	}
 
 	let contactCerts: ContactCert[] = $state([]);
-	const contactCertsLoading = $derived(phases.contacts === 'pending');
+	const contactCertsLoading = $derived(reading('contacts'));
 	const contactCertsError = $derived(phases.contacts === 'failed' ? contactCertsRes.error || t('security.certs.failed') : '');
 	let contactCertImporting = $state(false);
 	let contactCertImportError = $state('');
@@ -505,6 +493,7 @@
 	}
 
 	function loadSessions() {
+		if (reading('sessions')) return;
 		return readSection('sessions', signal => sessionsRes.load({ signal }), data => {
 			if (!validSessions(data.sessions)) return false;
 			_sessions = data.sessions;
@@ -823,13 +812,14 @@
 		if (!isCurrent(access)) return;
 		const revision = (revisions[section] ?? 0) + 1;
 		revisions[section] = revision;
-		phases[section] = 'pending';
+		phases[section] = retryVisible(section) ? 'retrying' : 'pending';
 		const data = await read(access.signal).catch(() => null);
 		if (!isCurrent(access) || revisions[section] !== revision) return;
 		phases[section] = data != null && publish(data) ? 'ready' : 'failed';
 	}
 
 	function loadDevices() {
+		if (reading('devices')) return;
 		return readSection('devices', signal => devicesRes.load({ signal }), data => {
 			if (!validDevices(data.devices)) return false;
 			devices = data.devices;
@@ -838,6 +828,7 @@
 	}
 
 	function loadScore() {
+		if (reading('score')) return;
 		return readSection('score', signal => scoreRes.load({ signal }), data => {
 			if (!validScore(data)) return false;
 			score = data;
@@ -912,19 +903,41 @@
 		void loadContactCerts();
 		void loadCertStatus();
 	}
+
+	// A pre-effect runs synchronously. Declare all state it clears first.
+	$effect.pre(() => {
+		void scope;
+		mfaGeneration += 1;
+		heldReauthToken = '';
+		reauthOpen = false;
+		pendingReauth = null;
+		totpSetup = { secret: '', provisioningUri: '' };
+		totpConfirmCode = '';
+		totpLoading = false;
+		totpEnabled = null;
+		clearRemoval();
+		recoveryCodes = [];
+		recoveryBusy = false;
+		recoveryError = '';
+		uvPasskeyEnrolled = null;
+		return () => {
+			mfaGeneration += 1;
+			resetOverview();
+		};
+	});
 </script>
 
 {#key scope}
 	<SecurityBootstrap start={startReads} unavailable={() => { unavailable = scope; }} />
 {/key}
 
-{#snippet unavailableRead(message: string, retry: () => void, detail = '')}
-	<div role="alert" class="sj-error-bed">
+{#snippet unavailableRead(message: string, retry: () => void, detail = '', pending = '')}
+	<div role={pending ? 'status' : 'alert'} class="sj-error-bed" class:sj-retrying={!!pending}>
 		<div>
-			<span>{message}</span>
-			{#if detail}<div>{detail}</div>{/if}
+			<span>{pending || message}</span>
+			{#if !pending && detail}<div>{detail}</div>{/if}
 		</div>
-		<Button variant="secondary" size="sm" onclick={retry}>{t('common.retry')}</Button>
+		<Button variant="secondary" size="sm" onclick={retry} disabled={!!pending}>{t('common.retry')}</Button>
 	</div>
 {/snippet}
 
@@ -939,8 +952,9 @@
 	{:else if unavailable === scope}
 		<p class="sj-error" role="alert">{t('security.session_unavailable')}</p>
 	{:else}
-		{#if phases.score === 'failed'}
-			{@render unavailableRead(t('security.score.failed'), loadScore, scoreRes.error)}
+		{#if retryVisible('score')}
+			{@render unavailableRead(t('security.score.failed'), loadScore, scoreRes.error,
+				reading('score') ? t('security.score.loading') : '')}
 		{:else if phases.score === 'ready' && score}
 			<Card title={t('security.score.title')}>
 				<div class="sj-score-layout">
@@ -972,8 +986,9 @@
 
 		{#if activeTab === 'devices'}
 			<h2 class="sj-section-title" tabindex="-1" bind:this={overviewTitle}>{t('security.devices.heading')}</h2>
-			{#if phases.devices === 'failed'}
-				{@render unavailableRead(t('security.devices.failed'), loadDevices, devicesRes.error)}
+			{#if retryVisible('devices')}
+				{@render unavailableRead(t('security.devices.failed'), loadDevices, devicesRes.error,
+					reading('devices') ? t('security.devices.loading') : '')}
 			{:else if phases.devices !== 'ready'}
 				<p class="sj-loading" role="status">{t('security.devices.loading')}</p>
 			{:else if devices.length === 0}
@@ -1096,8 +1111,9 @@
 			<section class="sj-sessions-section">
 				<h2 class="sj-section-title">{t('security.sessions.heading')}</h2>
 				{#if !sessionsKnown}
-					{#if phases.sessions === 'failed'}
-						{@render unavailableRead(t('security.sessions.failed'), loadSessions, sessionsRes.error)}
+					{#if retryVisible('sessions')}
+						{@render unavailableRead(t('security.sessions.failed'), loadSessions, sessionsRes.error,
+							reading('sessions') ? t('security.sessions.loading') : '')}
 					{:else}
 						<p class="sj-loading" role="status">{t('security.sessions.loading')}</p>
 					{/if}
@@ -1146,7 +1162,7 @@
 				<h2 class="sj-section-title" tabindex="-1" bind:this={overviewTitle}>{t('security.authenticator.heading')}</h2>
 				{#if phases.passkeys === 'failed'}
 					{@render unavailableRead(t('settings.passkeys.failed'), loadPasskeys)}
-				{:else if phases.passkeys === 'pending'}
+				{:else if reading('passkeys')}
 					<p class="sj-loading" role="status">{t('settings.passkeys.loading')}</p>
 				{/if}
 
@@ -1809,7 +1825,7 @@
 		gap: 8px;
 		margin-top: 12px;
 		padding-top: 12px;
-		border-top: 1px solid var(--border);
+		border-top: 1px solid var(--border-default);
 	}
 
 	.sj-totp-remove-form .sj-totp-row {
@@ -1921,7 +1937,7 @@
 		padding: 12px 16px;
 		border-bottom: 1px solid var(--border-subtle);
 		font-size: var(--text-sm);
-		min-height: 44px; /* a11y: 44px touch target */
+		min-height: var(--touch-target-min);
 	}
 
 	.sj-signin-row:last-child, .sj-session-row:last-child {
@@ -1967,7 +1983,7 @@
 		color: var(--text-primary);
 		cursor: pointer;
 		margin-bottom: 12px;
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 	}
 
 	.sj-skeleton-list {
@@ -2007,6 +2023,11 @@
 		font-size: var(--text-sm);
 	}
 
+	.sj-retrying {
+		background: var(--surface-sunken);
+		color: var(--text-primary);
+	}
+
 	.sj-effect-list {
 		padding-left: 20px;
 		margin: 8px 0;
@@ -2031,7 +2052,7 @@
 		font-size: var(--text-xs);
 		cursor: pointer;
 		text-decoration: underline;
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 	}
 
 	.sj-field__label {

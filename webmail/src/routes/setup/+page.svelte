@@ -111,7 +111,7 @@
 
 	.setup-brand { text-align: center; margin-bottom: var(--space-5); }
 	.setup-wordmark {
-		font: var(--weight-bold) var(--text-3xl)/var(--leading-tight) var(--font-display);
+		font: var(--weight-bold) var(--text-3xl)/var(--leading-tight) var(--font-sans);
 		letter-spacing: -0.02em;
 		margin: 0;
 	}

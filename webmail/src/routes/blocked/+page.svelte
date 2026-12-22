@@ -557,7 +557,7 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-1);
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 		padding: var(--space-2);
 		border-radius: var(--radius-sm);
 		color: var(--link);
@@ -608,7 +608,7 @@
 
 	.bl-page :global(.sj-btn) {
 		height: auto;
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
@@ -630,7 +630,7 @@
 		color: var(--link);
 		text-decoration: none;
 		padding: 4px 0;
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -667,8 +667,8 @@
 		cursor: pointer;
 		color: var(--text-caption);
 		border-radius: var(--radius-sm);
-		min-height: 44px;
-		min-width: 44px;
+		min-height: var(--touch-target-min);
+		min-width: var(--touch-target-min);
 		justify-content: center;
 	}
 
@@ -749,7 +749,7 @@
 		color: var(--text-secondary);
 		text-decoration: none;
 		padding: 4px 0;
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 		display: flex;
 		align-items: center;
 		justify-content: center;

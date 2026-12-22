@@ -209,6 +209,7 @@ describe('security settings — mutation workflows', () => {
 
 	function securityReads(fail?: 'devices' | 'security-score' | 'sessions') {
 		const attempts = { devices: 0, 'security-score': 0, sessions: 0 };
+		const pending = Promise.withResolvers<void>();
 		const data = {
 			devices: { devices: [
 				{ device_name: 'Office laptop', platform: '', trust_tier: 'trusted', last_seen: '2026-04-19T14:37:00Z' },
@@ -228,22 +229,24 @@ describe('security settings — mutation workflows', () => {
 			if (section && isGet(init)) {
 				attempts[section]++;
 				if (section === fail && attempts[section] === 1) return json({}, 503);
+				if (section === fail && attempts[section] === 2) await pending.promise;
 				return json(data[section]);
 			}
 			return undefined as never;
 		});
-		return { attempts, calls };
+		return { attempts, calls, finishRetry: () => pending.resolve() };
 	}
 
 	it.each(['devices', 'security-score', 'sessions'] as const)(
 		'retries only %s and leaves independent account tools accessible',
 		async (failed) => {
-			const { attempts, calls } = securityReads(failed);
+			const { attempts, calls, finishRetry } = securityReads(failed);
 			render(Page);
 			const history = await screen.findByRole('tab', { name: 'Login history' });
 			await waitFor(() => expect(attempts.sessions).toBe(1));
 			if (failed === 'sessions') {
 				await fireEvent.click(history);
+				expect(await screen.findByText(/could not load active sessions/i)).toBeVisible();
 				expect(screen.queryByTestId('sessions-only-current')).toBeNull();
 				await fireEvent.click(screen.getByTestId('revoke-all-trigger'));
 				const dialog = screen.getByRole('dialog');
@@ -252,21 +255,30 @@ describe('security settings — mutation workflows', () => {
 				await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 				expect(calls.some((call) => !isGet(call.init))).toBe(false);
 			} else if (failed === 'devices') {
+				expect(await screen.findByText(/could not load login devices/i)).toBeVisible();
 				expect(screen.queryByText('No devices found.')).toBeNull();
-				expect(screen.getByText('Security score')).toBeVisible();
+				expect(await screen.findByText('Security score')).toBeVisible();
 			} else {
-				expect(screen.getByText('Office laptop')).toBeVisible();
+				expect(await screen.findByText(/could not load the security score/i)).toBeVisible();
+				expect(await screen.findByText('Office laptop')).toBeVisible();
 			}
 			expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
 			await fireEvent.click(screen.getByRole('tab', { name: 'Authenticator' }));
-			expect(screen.getByRole('button', { name: 'Set up authenticator' })).toBeVisible();
+			expect(await screen.findByRole('button', { name: 'Set up authenticator' })).toBeVisible();
 			await fireEvent.click(screen.getByRole('tab', { name: failed === 'sessions' ? 'Login history' : 'Login devices' }));
-			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			const retry = screen.getByRole('button', { name: 'Retry' });
+			retry.click();
+			retry.click();
+			await waitFor(() => expect(retry).toBeDisabled());
+			expect(retry.closest('[role="status"]')).toHaveTextContent(/loading/i);
+			await waitFor(() => expect(attempts[failed]).toBe(2));
+			finishRetry();
 			await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull());
 			expect(attempts).toEqual({ devices: 1, 'security-score': 1, sessions: 1, [failed]: 2 });
 			if (failed === 'sessions') expect(screen.getByTestId('sessions-only-current')).toBeVisible();
 			else {
 				expect(screen.getByText('Security score')).toBeVisible();
+				expect(screen.getByText(/^70\s*\/\s*100$/)).toBeVisible();
 				expect(screen.getByText('Office laptop')).toBeVisible();
 			}
 		}
@@ -355,12 +367,13 @@ describe('security settings — mutation workflows', () => {
 
 	it('revokes a remote session, announces it, and reloads the session list', async () => {
 		let sessionReads = 0;
+		const receipt = Promise.withResolvers<Response>();
 		const { calls } = installFetch(async (url, init) => {
 			if (url.endsWith('/api/user/sessions') && isGet(init)) {
 				sessionReads += 1;
-			return json({ sessions: sessionReads === 1 ? [{ id: 'remote', current: false, device: 'Firefox', location: 'Paris' }] : [] });
+				return json({ sessions: sessionReads === 1 ? [{ id: 'remote', current: false, device: 'Firefox', location: 'Paris' }] : [] });
 			}
-			if (url.endsWith('/api/user/sessions/remote') && init?.method === 'DELETE') return json({ status: 'revoked' });
+			if (url.endsWith('/api/user/sessions/remote') && init?.method === 'DELETE') return receipt.promise;
 			return undefined as never;
 		});
 		render(Page, { props: { initialTab: 'history', initialSignIns: [], initialLoading: false } as never });
@@ -368,8 +381,13 @@ describe('security settings — mutation workflows', () => {
 		await fireEvent.click(screen.getByTestId('session-revoke-remote'));
 		await fireEvent.click(screen.getByText('Sign out', { selector: '[role="dialog"] button' }));
 		await waitFor(() => expect(calls.some((call) => call.url.endsWith('/sessions/remote') && call.init?.method === 'DELETE')).toBe(true));
-		expect(screen.getByTestId('security-live').textContent).toContain('Firefox');
+		expect(screen.getByTestId('security-live').textContent).toBe('');
+		expect(sessionReads).toBe(1);
+		receipt.resolve(json({ status: 'revoked' }));
+		await waitFor(() => expect(screen.getByTestId('security-live').textContent).toContain('Firefox'));
+		await waitFor(() => expect(screen.queryByTestId('session-revoke-remote')).toBeNull());
 		expect(sessionReads).toBe(2);
+		expect(calls.filter(call => call.init?.method === 'DELETE')).toHaveLength(1);
 		expect(mocks.goto).not.toHaveBeenCalled();
 	});
 

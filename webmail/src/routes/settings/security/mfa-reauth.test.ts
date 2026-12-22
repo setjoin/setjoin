@@ -308,7 +308,10 @@ describe('security settings — v7 §3.1 method-aware reauth handoff', () => {
 		mocks.authGeneration.update((n) => n + 1);
 		await waitFor(() => expect(screen.queryByText('MINE-ONLY')).toBeNull());
 		expect(screen.queryByTestId('mfa-reauth-form')).toBeNull();
-		expect(screen.getByText('Set up authenticator')).toBeInTheDocument();
+		// New credentials require a fresh session probe and factor metadata.
+		expect(await screen.findByText('Set up authenticator')).toBeInTheDocument();
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Set up authenticator' })).toBeEnabled());
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
 	});
 
 	it('AUTH-GENERATION FENCING: an account identity change drops the displayed secret and closes the handoff (§3.1)', async () => {
