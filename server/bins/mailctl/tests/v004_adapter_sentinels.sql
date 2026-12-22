@@ -99,8 +99,8 @@ INSERT INTO scheduled_actions (id,action_kind,mailbox_id,fire_at,payload)
 SELECT '00000000-0000-4000-8000-000000070541','snooze',mailbox_id,'9999-01-03 00:00:00+00',
        jsonb_build_object('message_id',id,'received_at',received_at)
   FROM messages WHERE mailbox_id=70512 AND id=70533;
-INSERT INTO work_items (id,kind,payload,run_at)
-VALUES (70542,'fixture.v005','{"fixture":true}','9999-01-04 00:00:00+00');
+INSERT INTO work_items (kind,payload,run_at)
+VALUES ('fixture.v005','{"fixture":true}','9999-01-04 00:00:00+00');
 INSERT INTO migration_jobs (id,user_id,target_mailbox_id,source_type,status,resume_cursor)
 SELECT 70551,user_id,mailbox_id,'imap','paused','{"uids":{"Other":7},"delta":{"Team":"retained"}}'
   FROM account_scope(70511);

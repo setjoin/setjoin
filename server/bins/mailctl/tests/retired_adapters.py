@@ -135,7 +135,10 @@ def snapshot(dsn, *, legacy, applied=False):
     timer = data["timers"][0]
     assert timer["action_kind"] == "snooze" and timer["mailbox_id"] == 70512
     assert timer["payload"]["message_id"] == 70533
-    assert any(job["id"] == 70542 for job in data["work"])
+    # Keep the database-generated identity in the full before/after snapshot.
+    jobs = [job for job in data["work"] if job["kind"] == "fixture.v005"]
+    assert len(jobs) == 1 and jobs[0]["id"] > 0
+    assert jobs[0]["payload"] == {"fixture": True} and jobs[0]["status"] == "pending"
     assert data["outbox"] == 0
     return {
         "routines": routines(dsn, legacy=legacy, applied=applied),
