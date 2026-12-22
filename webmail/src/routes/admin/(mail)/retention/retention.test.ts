@@ -193,7 +193,9 @@ describe('admin retention workflows', () => {
 
 	it('creates from a template and verifies an existing permanent policy edit against the same scope', async () => {
 		await renderPage();
-		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'HR 1-Year' } });
+		const template = screen.getByRole('combobox', { name: 'Retention template' });
+		await fireEvent.change(template, { target: { value: 'HR 1-Year' } });
+		expect(template).toHaveAccessibleName('Retention template');
 		let dialog = screen.getByRole('dialog');
 		expect(within(dialog).getByLabelText('Name')).toHaveValue('HR 1-Year');
 		api.policies.mockResolvedValueOnce([...policies, {
@@ -278,7 +280,7 @@ describe('admin retention workflows', () => {
 
 	it('never reports an unverified creation as confirmed and retries only the read', async () => {
 		await renderPage();
-		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'HR 1-Year' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Retention template' }), { target: { value: 'HR 1-Year' } });
 		const dialog = screen.getByRole('dialog');
 		await fireEvent.click(action(dialog, 'Save'));
 		const area = inCard('Retention policies');

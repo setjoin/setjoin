@@ -488,7 +488,7 @@ export interface RetentionPolicy {
   name: string;
   description?: string;
   retainDays: number | null; // null = forever
-  action: "delete" | "hold";
+  action: "delete" | "hold" | "archive";
   isDefault: boolean;
   domainId?: number;
   createdAt: string;
@@ -497,56 +497,78 @@ export interface RetentionPolicy {
 export interface LogRetentionSettings {
   messageTraceDays: number | null;
   mailboxAuditLogDays: number | null;
-  authEventDays: number;
+  authEventDays: number | null;
+  webhookDeliveryDays: number | null;
 }
 
-export async function adminRetentionPolicies(): Promise<RetentionPolicy[]> {
-  const res = await adminFetch("/admin/retention/policies");
+type RetentionRequest = { signal?: AbortSignal; stillCurrent?: () => boolean };
+
+function requireReceipt(response: Response, status: number): void {
+  if (response.status !== status) throw new Error("Unconfirmed retention response");
+}
+
+export async function adminRetentionPolicies(request?: RetentionRequest): Promise<RetentionPolicy[]> {
+  const res = await adminFetch("/admin/retention/policies", request);
+  requireReceipt(res, 200);
   return (await res.json()) as RetentionPolicy[];
 }
 
 export async function adminRetentionCreate(
   data: Omit<RetentionPolicy, "id" | "createdAt">,
+  request?: RetentionRequest,
 ): Promise<{ id: number }> {
   const res = await adminFetch("/admin/retention/policies", {
+    ...request,
     method: "POST",
     body: JSON.stringify(data),
   });
-  return (await res.json()) as { id: number };
+  requireReceipt(res, 201);
+  const result = await res.json();
+  if (!Number.isSafeInteger(result?.id) || result.id <= 0) throw new Error("Unconfirmed policy ID");
+  return { id: result.id };
 }
 
 export async function adminRetentionUpdate(
   id: number,
   patch: Partial<Omit<RetentionPolicy, "id" | "createdAt">>,
+  request?: RetentionRequest,
 ): Promise<void> {
-  await adminFetch(`/admin/retention/policies/${id}`, {
+  const response = await adminFetch(`/admin/retention/policies/${id}`, {
+    ...request,
     method: "PUT",
     body: JSON.stringify(patch),
   });
+  requireReceipt(response, 204);
 }
 
-export async function adminRetentionDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/retention/policies/${id}`, { method: "DELETE" });
+export async function adminRetentionDelete(id: number, request?: RetentionRequest): Promise<void> {
+  const response = await adminFetch(`/admin/retention/policies/${id}`, { ...request, method: "DELETE" });
+  requireReceipt(response, 204);
 }
 
-export async function adminLogRetention(): Promise<LogRetentionSettings> {
-  const res = await adminFetch("/admin/retention/logs");
+export async function adminLogRetention(request?: RetentionRequest): Promise<LogRetentionSettings> {
+  const res = await adminFetch("/admin/retention/logs", request);
+  requireReceipt(res, 200);
   return (await res.json()) as LogRetentionSettings;
 }
 
 export async function adminLogRetentionSet(
   settings: LogRetentionSettings,
+  request?: RetentionRequest,
 ): Promise<void> {
-  await adminFetch("/admin/retention/logs", {
+  const response = await adminFetch("/admin/retention/logs", {
+    ...request,
     method: "PUT",
     body: JSON.stringify(settings),
   });
+  requireReceipt(response, 204);
 }
 
-export async function adminRetentionPrune(): Promise<
+export async function adminRetentionPrune(request?: RetentionRequest): Promise<
   { table: string; deleted: number }[]
 > {
-  const res = await adminFetch("/admin/retention/prune", { method: "POST" });
+  const res = await adminFetch("/admin/retention/prune", { ...request, method: "POST" });
+  requireReceipt(res, 200);
   return (await res.json()) as { table: string; deleted: number }[];
 }
 
@@ -634,8 +656,9 @@ export interface ConfigItem {
   encrypted: boolean;
 }
 
-export async function adminConfigGet(key: string): Promise<ConfigItem> {
-  const res = await adminFetch(`/admin/system/config/${adminPathSegment(key)}`);
+export async function adminConfigGet(key: string, request?: RetentionRequest): Promise<ConfigItem> {
+  const res = await adminFetch(`/admin/system/config/${adminPathSegment(key)}`, request);
+  if (request) requireReceipt(res, 200);
   return (await res.json()) as ConfigItem;
 }
 
@@ -643,11 +666,15 @@ export async function adminConfigSet(
   key: string,
   value: unknown,
   encrypted = false,
+  options: RetentionRequest & { requireNoContent?: boolean } = {},
 ): Promise<void> {
-  await adminFetch(`/admin/system/config/${adminPathSegment(key)}`, {
+  const { requireNoContent, ...request } = options;
+  const res = await adminFetch(`/admin/system/config/${adminPathSegment(key)}`, {
+    ...request,
     method: "PUT",
     body: JSON.stringify({ value, encrypted }),
   });
+  if (requireNoContent) requireReceipt(res, 204);
 }
 
 // ── Auth Methods ──

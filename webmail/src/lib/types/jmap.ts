@@ -78,7 +78,8 @@ export interface JmapSession {
   username: string;
   capabilities: Record<string, unknown>;
   branding?: BrandingConfig;
-  purgeConfig?: { deletedPurgeDays: number; spamPurgeDays: number };
+  /** Missing deleted-mail days are unknown. An explicit zero means configured off. */
+  purgeConfig?: { deletedPurgeDays?: number; spamPurgeDays: number };
   effectiveCapabilities?: EffectiveCapabilitiesPayload;
   dengbao?: { sodMode: boolean; sodClass: string };
   /** Org-configured IT helpdesk email (system_config: help_email). Present only when set. */

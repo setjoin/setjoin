@@ -211,8 +211,12 @@ describe('Recover deleted items page', () => {
 		await screen.findByText('Report 1');
 		const navigation = () => within(screen.getByRole('navigation', { name: 'Deleted mail pages' }));
 		expect(screen.getByText('1–100 of 101')).toBeVisible();
-		await fireEvent.click(screen.getByLabelText(/Select all.*page/i));
-		expect(screen.getByLabelText(/Report 100$/)).toBeChecked();
+		const table = screen.getByRole('table') as HTMLTableElement;
+		expect(table.tBodies[0].rows).toHaveLength(100);
+		const header = within(table.tHead!);
+		await fireEvent.click(header.getByRole('checkbox', { name: /Select all.*page/i }));
+		const hundredth = within(table.tBodies[0].rows[99]);
+		expect(hundredth.getByRole('checkbox', { name: /Report 100$/ })).toBeChecked();
 		expect(screen.queryByText('Report 101')).toBeNull();
 		await fireEvent.click(navigation().getByRole('button', { name: 'Next page' }));
 		await screen.findByText('Report 101');

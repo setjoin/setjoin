@@ -385,12 +385,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(mail)/retention/+page.svelte": {
-		"occurrences": [
-			"{#each pruneResult as r}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/rules/+page.svelte": {
 		"occurrences": [
 			"{#each dlpTestResults as r}"
