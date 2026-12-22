@@ -260,6 +260,8 @@
 	const HOURS = Array.from({length: 24}, (_, i) => i);
 
 	// Scheduling assistant state
+	const SEARCH_DAYS = 7;
+	const SLOT_LIMIT = 20;
 	let showSchedulingModal = $state(false);
 	let schedulingLoading = $state(false);
 	let schedulingError = $state('');
@@ -270,6 +272,7 @@
 	let freeSlots = $state<FreeSlot[]>([]);
 	let schedulingStartDate = $state('');
 	let schedulingEndDate = $state('');
+	let checkedDates = $state<{ from: number; through: number; next: number | null } | null>(null);
 	let schedulingSeq = 0;
 	let optionsOpen = $state(false);
 	let dayList = $state<Date | null>(null);
@@ -1122,7 +1125,7 @@
 			return;
 		}
 		const to = new SvelteDate(from.getTime());
-		to.setDate(to.getDate() + 7);
+		to.setDate(to.getDate() + SEARCH_DAYS);
 		openSchedule(from, to, form.attendees || $user?.email || '');
 	}
 
@@ -1133,8 +1136,7 @@
 		schedulingDuration = 30;
 		schedulingWorkStart = workStart;
 		schedulingWorkEnd = workEnd;
-		freeSlots = [];
-		schedulingError = '';
+		resetScheduleResults();
 		showSchedulingModal = true;
 	}
 
@@ -1344,17 +1346,34 @@
 		schedulingSeq++;
 		schedulingError = '';
 		schedulingLoading = false;
+		checkedDates = null;
 		freeSlots = [];
 	}
+
+	// Never reuse another account's results or its continuation date.
+	$effect(() => {
+		void $jmapSession;
+		void $user;
+		resetScheduleResults();
+	});
 
 	function closeSchedulingModal() {
 		showSchedulingModal = false;
 		resetScheduleResults();
 	}
 
-	async function handleFindFreeSlots() {
-		if (schedulingLoading) return;
-		resetScheduleResults();
+	function minutesSinceMidnight(time: string) {
+		const [hours, minutes] = time.split(':').map(Number);
+		return hours * 60 + minutes;
+	}
+
+	async function handleFindFreeSlots(continueSearch = false) {
+		const next = continueSearch ? checkedDates?.next : null;
+		if (schedulingLoading || (continueSearch && next == null)) return;
+		// Keep the previous page until its replacement succeeds, so a failed
+		// continuation can be retried without reloading the preceding dates.
+		if (continueSearch) schedulingError = '';
+		else resetScheduleResults();
 		const attendees = schedulingAttendees.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 		if (!attendees.length) {
 			schedulingError = t('calendar.scheduling.email_required');
@@ -1378,6 +1397,10 @@
 			schedulingError = t('calendar.scheduling.invalid');
 			return;
 		}
+		if (minutesSinceMidnight(schedulingWorkEnd) - minutesSinceMidnight(schedulingWorkStart) < schedulingDuration) {
+			schedulingError = t('calendar.scheduling.short_workday', { n: String(schedulingDuration) });
+			return;
+		}
 		const seq = schedulingSeq;
 		const current = () => alive && seq === schedulingSeq && session === $jmapSession && self === $user?.email.toLowerCase();
 		schedulingLoading = true;
@@ -1386,9 +1409,14 @@
 			// to exact instants, including offset changes, before asking the
 			// server for its ranked slots within the window.
 			const slots: FreeSlot[] = [];
-			const day = new SvelteDate(start.getTime());
+			const day = new SvelteDate(next ?? start.getTime());
 			day.setHours(0, 0, 0, 0);
-			while (day < end && slots.length < 20) {
+			const first = day.getTime();
+			let through = first;
+			// Count even dates with no usable interval. Keep work bounded for
+			// arbitrarily long ranges and advance by local dates across DST.
+			for (let i = 0; i < SEARCH_DAYS && day < end && slots.length < SLOT_LIMIT; i++) {
+				through = day.getTime();
 				const key = localDayKey(day);
 				const opens = readLocalMinute(`${key}T${schedulingWorkStart}`);
 				const closes = readLocalMinute(`${key}T${schedulingWorkEnd}`);
@@ -1402,13 +1430,18 @@
 					const result = await findFreeSlots({
 						userIds: [mailbox], start: from.toISOString(), end: to.toISOString(),
 						durationMinutes: schedulingDuration, workingStartTime: '00:00',
-						workingEndTime: '24:00', maxSlots: 20 - slots.length
+						workingEndTime: '24:00', maxSlots: SLOT_LIMIT - slots.length
 					});
 					if (!current()) return;
 					slots.push(...result);
 				}
 				day.setDate(day.getDate() + 1);
 			}
+			// The editor's default range can end exactly at the next workday's
+			// opening time. Don't offer a page that cannot fit any meeting.
+			const nextOpen = readLocalMinute(`${localDayKey(day)}T${schedulingWorkStart}`);
+			const hasMore = day < end && (!nextOpen || end.getTime() - nextOpen.getTime() >= schedulingDuration * 60000);
+			checkedDates = { from: first, through, next: hasMore ? day.getTime() : null };
 			freeSlots = slots;
 			if (!slots.length) schedulingError = t('calendar.scheduling.none');
 		} catch (e) {
@@ -1611,7 +1644,7 @@
 									style="background:{eventColor(ev)};color:{contrastColor(eventColor(ev))}"
 									onclick={() => { selectedCell = cell.date; openDetailModal(ev); }}
 								>
-									{ev.title || t('calendar.untitled')}{#if !ev.isAllDay} {formatTime(ev.start)}{/if}
+									{ev.title || t('calendar.untitled')}{#if !ev.isAllDay}{' '}{formatTime(ev.start)}{/if}
 								</button>
 							{/each}
 							{#each cell.tasks.slice(0, Math.max(0, 3 - cell.events.length)) as task (task.id)}
@@ -2149,12 +2182,27 @@
 	</form>
 
 	{#snippet footer()}
-		<Button type="button" variant="primary" size="md" disabled={schedulingLoading} onclick={handleFindFreeSlots}>
+		<Button type="button" variant="primary" size="md" disabled={schedulingLoading} onclick={() => handleFindFreeSlots()}>
 			{schedulingLoading ? t('calendar.scheduling.searching') : t('calendar.scheduling.find')}
 		</Button>
+		{#if checkedDates?.next != null}
+			<Button variant="secondary" disabled={schedulingLoading} onclick={() => handleFindFreeSlots(true)}>
+				{t('calendar.scheduling.next')}
+			</Button>
+		{/if}
 		<Button type="button" variant="secondary" size="md" onclick={closeSchedulingModal}>{t('common.cancel')}</Button>
 	{/snippet}
 
+	{#if checkedDates}
+		{@const dates = new Intl.DateTimeFormat(dateLocale, { dateStyle: 'medium' })}
+		{@const from = dates.format(checkedDates.from)}
+		<p role="status" class="schedule-zone">
+			{t('calendar.scheduling.checked', { dates: checkedDates.from === checkedDates.through ? from : from + ' – ' + dates.format(checkedDates.through) })}
+			{#if freeSlots.length === SLOT_LIMIT}
+				{t('calendar.scheduling.limit', { n: String(SLOT_LIMIT) })}
+			{/if}
+		</p>
+	{/if}
 	{#if schedulingError}
 		<div class="sched-error" role="alert">{schedulingError}</div>
 	{/if}
@@ -2165,6 +2213,7 @@
 				<button
 					type="button"
 					class="slot-item"
+					disabled={schedulingLoading}
 					onclick={() => createFromSlot(slot)}
 				>
 					<div class="slot-time">

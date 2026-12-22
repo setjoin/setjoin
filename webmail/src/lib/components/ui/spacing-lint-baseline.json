@@ -935,9 +935,6 @@
 	"lib/components/calendar/RoomFinder.svelte": [
 		"min-width: 22rem"
 	],
-	"lib/components/calendar/ShareCalendarDialog.svelte": [
-		"min-width: 24rem"
-	],
 	"lib/components/chat/ChannelList.svelte": [
 		"gap: 2px",
 		"gap: 4px",
