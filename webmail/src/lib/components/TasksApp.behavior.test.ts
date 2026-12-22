@@ -428,9 +428,11 @@ describe('TasksApp behavior', () => {
 		h.viewMode.set('kanban');
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByRole('list', { name: 'To Do' })).toBeTruthy());
-		expect(screen.getByRole('list', { name: 'In Progress' })).toBeTruthy();
-		expect(screen.getByRole('list', { name: 'Done' })).toBeTruthy();
-		expect(screen.getByRole('list', { name: 'Cancelled' })).toBeTruthy();
+		expect(screen.getByRole('group', { name: 'In Progress' })).toHaveTextContent('0');
+		expect(screen.queryByRole('list', { name: 'In Progress' })).toBeNull();
+		expect(within(screen.getByRole('list', { name: 'Done' })).getByRole('listitem')).toHaveTextContent('Notify support');
+		expect(screen.getByRole('group', { name: 'Cancelled' })).toHaveTextContent('0');
+		expect(screen.queryByRole('list', { name: 'Cancelled' })).toBeNull();
 		expect(screen.getByText('1/1')).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: 'Start — Prepare launch' }));
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'in-progress' }));
