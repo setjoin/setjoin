@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import type { AuthUser } from '$lib/stores/auth';
 
 // The page + the shared MfaReauthHandoff component import these from the auth
@@ -109,6 +109,120 @@ describe('security settings — mutation workflows', () => {
 
 	afterEach(() => vi.unstubAllGlobals());
 
+	function securityReads(fail?: 'devices' | 'security-score' | 'sessions') {
+		const attempts = { devices: 0, 'security-score': 0, sessions: 0 };
+		const data = {
+			devices: { devices: [
+				{ device_name: 'Office laptop', platform: '', trust_tier: 'trusted', last_seen: '2026-04-19T14:37:00Z' },
+				{ device_name: 'Tablet', platform: 'Linux', trust_tier: 'trusted', last_seen: '2026-04-19T11:00:00Z' }
+			] },
+			'security-score': { score: 70, checks: [
+				{ name: 'TOTP enabled', pass: false, points: 0, action: 'Enable two-factor authentication' },
+				{ name: 'Backup codes', pass: true, points: 15, remaining: 3 },
+				{ name: 'No recent failed logins', pass: false, points: 0, recent_fails: 1 },
+				{ name: 'Device count <= 5', pass: true, points: 5, device_count: 2 }
+			] },
+			sessions: { sessions: [{ id: 'self', current: true, device: 'This browser' }] }
+		};
+		const { calls } = installFetch(async (url, init) => {
+			const section = (['devices', 'security-score', 'sessions'] as const)
+				.find((key) => url.endsWith('/api/user/' + key));
+			if (section && isGet(init)) {
+				attempts[section]++;
+				if (section === fail && attempts[section] === 1) return json({}, 503);
+				return json(data[section]);
+			}
+			return undefined as never;
+		});
+		return { attempts, calls };
+	}
+
+	it.each(['devices', 'security-score', 'sessions'] as const)(
+		'retries only %s and leaves independent account tools accessible',
+		async (failed) => {
+			const { attempts, calls } = securityReads(failed);
+			render(Page);
+			const history = await screen.findByRole('tab', { name: 'Login history' });
+			await waitFor(() => expect(attempts.sessions).toBe(1));
+			if (failed === 'sessions') {
+				await fireEvent.click(history);
+				expect(screen.queryByTestId('sessions-only-current')).toBeNull();
+				await fireEvent.click(screen.getByTestId('revoke-all-trigger'));
+				const dialog = screen.getByRole('dialog');
+				expect(dialog).not.toHaveTextContent(/\b0\b/);
+				expect(dialog).toHaveTextContent(/including this one/i);
+				await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+				expect(calls.some((call) => !isGet(call.init))).toBe(false);
+			} else if (failed === 'devices') {
+				expect(screen.queryByText('No devices found.')).toBeNull();
+				expect(screen.getByText('Security score')).toBeVisible();
+			} else {
+				expect(screen.getByText('Office laptop')).toBeVisible();
+			}
+			expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+			await fireEvent.click(screen.getByRole('tab', { name: 'Authenticator' }));
+			expect(screen.getByRole('button', { name: 'Set up authenticator' })).toBeVisible();
+			await fireEvent.click(screen.getByRole('tab', { name: failed === 'sessions' ? 'Login history' : 'Login devices' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull());
+			expect(attempts).toEqual({ devices: 1, 'security-score': 1, sessions: 1, [failed]: 2 });
+			if (failed === 'sessions') expect(screen.getByTestId('sessions-only-current')).toBeVisible();
+			else {
+				expect(screen.getByText('Security score')).toBeVisible();
+				expect(screen.getByText('Office laptop')).toBeVisible();
+			}
+		}
+	);
+
+	it('reports score and check outcomes in text and navigates to the corresponding action without changing it', async () => {
+		securityReads();
+		render(Page);
+		await screen.findByText('Security score');
+		expect(screen.getByText(/^70\s*\/\s*100$/)).toBeVisible();
+		expect(screen.getAllByText('Passed')).toHaveLength(2);
+		expect(screen.getAllByText('Needs attention')).toHaveLength(2);
+		expect(screen.queryByText('TOTP enabled')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: /set up authenticator/i }));
+		expect(screen.getByRole('tab', { name: 'Authenticator' })).toHaveAttribute('aria-selected', 'true');
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+	});
+
+	it('displays an explicit unknown platform beside the independent trust and time fields', async () => {
+		securityReads();
+		render(Page);
+		const name = await screen.findByText('Office laptop');
+		const device = name.closest('tr,li,article')!;
+		expect(device).toHaveTextContent(/unknown/i);
+		expect(device).toHaveTextContent(/trusted/i);
+		expect(device).toHaveTextContent(/\d{1,2}:\d{2}/);
+		expect(screen.getByText('Linux')).toBeVisible();
+	});
+
+	it('links the confirmation to both consequences, its instruction, and the current failure', async () => {
+		const { calls } = installFetch(async (url) => {
+			if (url.endsWith('/api/user/sign-ins/secure-account')) return json({}, 500);
+			return undefined as never;
+		});
+		render(Page, { props: { initialTab: 'history', initialSignIns: [], initialSessions: [], initialLoading: false } as never });
+		const trigger = screen.getByTestId('secure-account-trigger');
+		await fireEvent.click(trigger);
+		const field = screen.getByTestId('secure-account-type');
+		expect(field).toHaveAccessibleDescription(/sign out all other active sessions/i);
+		expect(field).toHaveAccessibleDescription(/require a password change/i);
+		expect(field).toHaveAccessibleDescription(/SECURE/);
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+		expect(calls.some((call) => !isGet(call.init))).toBe(false);
+		await fireEvent.click(trigger);
+		const confirmation = screen.getByTestId('secure-account-type');
+		await fireEvent.input(confirmation, { target: { value: 'SECURE' } });
+		await waitFor(() => expect(screen.getByTestId('secure-account-confirm')).toBeEnabled());
+		await fireEvent.click(screen.getByTestId('secure-account-confirm'));
+		await waitFor(() => expect(confirmation).toHaveAccessibleDescription(/account has not been changed/i));
+		expect(confirmation).toHaveAccessibleDescription(/sign out all other active sessions/i);
+		expect(confirmation).toHaveAccessibleDescription(/SECURE/);
+		expect(calls.filter((call) => call.init?.method === 'POST')).toHaveLength(1);
+	});
+
 	it('revokes a remote session, announces it, and reloads the session list', async () => {
 		let sessionReads = 0;
 		const { calls } = installFetch(async (url, init) => {
@@ -116,7 +230,7 @@ describe('security settings — mutation workflows', () => {
 				sessionReads += 1;
 				return json({ sessions: sessionReads === 1 ? [{ id: 'remote', device: 'Firefox', location: 'Paris' }] : [] });
 			}
-			if (url.endsWith('/api/user/sessions/remote') && init?.method === 'DELETE') return json({});
+			if (url.endsWith('/api/user/sessions/remote') && init?.method === 'DELETE') return json({ status: 'revoked' });
 			return undefined as never;
 		});
 		render(Page, { props: { initialTab: 'history', initialSignIns: [], initialLoading: false } as never });
@@ -128,23 +242,42 @@ describe('security settings — mutation workflows', () => {
 		expect(sessionReads).toBe(2);
 	});
 
-	it('redirects after revoking the current session and after revoke-all succeeds', async () => {
-		installFetch(async (url, init) => {
-			if (url.endsWith('/api/user/sessions/current') && init?.method === 'DELETE') return json({});
-			if (url.endsWith('/api/user/sessions/revoke-all') && init?.method === 'POST') return json({});
+	it.each(['current', 'all'])('reaches the sign-in page after a confirmed %s revocation', async (target) => {
+		const receipt = Promise.withResolvers<Response>();
+		const current = target === 'current';
+		const endpoint = current ? '/api/user/sessions/current' : '/api/user/sessions/revoke-all';
+		const method = current ? 'DELETE' : 'POST';
+		const { calls } = installFetch(async (url, init) => {
+			if (url.endsWith(endpoint) && init?.method === method) return receipt.promise;
 			return undefined as never;
 		});
+		const replace = vi.fn();
+		vi.stubGlobal('location', { ...window.location, replace });
 		render(Page, { props: {
 			initialTab: 'history', initialSignIns: [], initialLoading: false,
 			initialSessions: [{ id: 'current', current: true, device: 'This browser' }],
 		} as never });
-		await fireEvent.click(screen.getByTestId('session-revoke-current'));
-		await fireEvent.click(screen.getByText('Sign out', { selector: '[role="dialog"] button' }));
-		await waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/login'));
-		mocks.goto.mockClear();
+		await fireEvent.click(screen.getByTestId(current ? 'session-revoke-current' : 'revoke-all-trigger'));
+		expect(calls.some((call) => !isGet(call.init))).toBe(false);
+		await fireEvent.click(current ? screen.getByText('Sign out', { selector: '[role="dialog"] button' })
+			: screen.getByTestId('revoke-all-confirm'));
+		await waitFor(() => expect(calls.some((call) => call.url.endsWith(endpoint) && call.init?.method === method)).toBe(true));
+		expect(replace).not.toHaveBeenCalled();
+		receipt.resolve(json({ status: current ? 'revoked' : 'revoked-all' }));
+		await waitFor(() => expect(replace).toHaveBeenCalledExactlyOnceWith('/?reason=session_revoked'));
+		expect(calls.filter((call) => !isGet(call.init))).toHaveLength(1);
+	});
+
+	it.each([{}, { status: 'revoked' }])('rejects an incomplete or wrong global revocation receipt', async (body) => {
+		const replace = vi.fn();
+		vi.stubGlobal('location', { ...window.location, replace });
+		installFetch(async (url) => url.endsWith('/api/user/sessions/revoke-all') ? json(body) : undefined as never);
+		render(Page, { props: { initialTab: 'history', initialSignIns: [], initialLoading: false, initialSessions: [] } as never });
 		await fireEvent.click(screen.getByTestId('revoke-all-trigger'));
 		await fireEvent.click(screen.getByTestId('revoke-all-confirm'));
-		await waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/login'));
+		expect(await screen.findByText(/could not sign out everywhere/i)).toBeVisible();
+		expect(replace).not.toHaveBeenCalled();
+		expect(mocks.goto).not.toHaveBeenCalled();
 	});
 
 	it('shows safe failure feedback when session mutation and secure-account calls fail', async () => {

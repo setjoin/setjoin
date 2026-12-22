@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/svelte/svelte5';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import AppsPage from './+page.svelte';
-import { jmapSession } from '$lib/stores/session';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
 import { user } from '$lib/stores/auth';
 import type { JmapSession } from '$lib/types/jmap';
 
@@ -35,6 +36,7 @@ function sessionWith(apps: Partial<Record<string, boolean>>): JmapSession {
 
 describe('apps launcher gating', () => {
   beforeEach(() => {
+    sessionResolved.set(false);
     jmapSession.set(null);
     user.set({ email: 'a@b.com', isAdmin: false } as never);
   });
@@ -90,5 +92,70 @@ describe('apps launcher gating', () => {
     expect(screen.getByText('SetJoin')).toBeVisible();
     expect(screen.queryByText('集合')).toBeNull();
     expect(screen.getByText('Workspace')).toBeVisible();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    setLocale('en');
+    sessionResolved.set(false);
+  });
+
+  it('keeps all tiles hidden while reading permissions, then retries without treating a failure as zero access', async () => {
+    const first = Promise.withResolvers<Response>();
+    const read = vi.fn().mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(Response.json(sessionWith({ calendar: true })));
+    vi.stubGlobal('fetch', read);
+    user.update((u) => u && { ...u, isAdmin: true });
+    render(AppsPage);
+    expect(screen.getByRole('status')).toHaveTextContent(/loading/i);
+    expect(screen.queryByText('No apps available')).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    first.resolve(Response.json({}, { status: 503 }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/apps/i);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText('No apps available')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Calendar')).toBeVisible();
+    expect(screen.getByText('Admin')).toBeVisible();
+    expect(screen.queryByText('Mail')).toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps retry available after another invalid permissions response', async () => {
+    const invalid = sessionWith({});
+    delete invalid.effectiveCapabilities;
+    jmapSession.set(invalid);
+    sessionResolved.set(true);
+    const read = vi.fn().mockResolvedValueOnce(Response.json(invalid))
+      .mockResolvedValueOnce(Response.json(sessionWith({})));
+    vi.stubGlobal('fetch', read);
+    render(AppsPage);
+    expect(screen.queryByText('No apps available')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/apps/i);
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('No apps available')).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the guest surface limited to its supported and enabled apps', () => {
+    user.update((u) => u && { ...u, accountType: 'guest' });
+    jmapSession.set({ ...sessionWith({ mail: true, chat: true, drive: true }), isGuest: true });
+    render(AppsPage);
+    expect(screen.getByText('Chat')).toBeVisible();
+    expect(screen.queryByText('Mail')).toBeNull();
+    expect(screen.queryByText('Drive')).toBeNull();
+    expect(screen.queryByText('Meet')).toBeNull();
+  });
+
+  it('localizes sign out without changing the configured brand', () => {
+    setLocale('zh');
+    const doc = sessionWith({});
+    doc.branding = { name: 'Workspace North', logoUrl: '' };
+    jmapSession.set(doc);
+    render(AppsPage);
+    expect(screen.getByText('Workspace North')).toBeVisible();
+    expect(screen.getByText('工作台')).toBeVisible();
+    expect(screen.getByRole('button', { name: '退出登录' })).toBeVisible();
   });
 });

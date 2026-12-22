@@ -1231,6 +1231,21 @@ describe('auth store', () => {
 				expect(creds).toEqual([]);
 			});
 
+			it.each([{}, { credentials: null }, { credentials: [{}] }])(
+				'rejects an unconfirmed passkey list when the settings display requires metadata',
+				async (reply) => {
+					vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(reply)));
+					const { fetchPasskeyCredentials } = await import('./auth');
+					await expect(fetchPasskeyCredentials({ requireList: true })).rejects.toThrow('Failed to load passkeys');
+				}
+			);
+
+			it('accepts a confirmed empty list in strict settings mode', async () => {
+				vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ credentials: [] })));
+				const { fetchPasskeyCredentials } = await import('./auth');
+				await expect(fetchPasskeyCredentials({ requireList: true })).resolves.toEqual([]);
+			});
+
 			it('throws on non-ok response', async () => {
 				const mockFetch = vi.fn().mockResolvedValue({
 					ok: false,

@@ -80,6 +80,46 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 
 	afterEach(() => vi.unstubAllGlobals());
 
+	it('retries the failed passkey list without starting a new enrollment', async () => {
+		mocks.fetchPasskeyCredentials.mockRejectedValueOnce(new Error('Unavailable'));
+		render(Page);
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		expect(screen.queryByText(/no passkeys/i)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
+		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+	});
+
+	it('does not repeat a successful enrollment when only its list refresh failed', async () => {
+		mocks.fetchPasskeyCredentials.mockResolvedValueOnce([])
+			.mockRejectedValueOnce(new Error('Unavailable'))
+			.mockResolvedValueOnce([{ id: 'fixture', device_name: 'Office laptop', created_at: '2026-05-01T12:00:00Z' }]);
+		mocks.enrollPasskey.mockResolvedValueOnce(undefined);
+		render(Page);
+		const add = await screen.findByText('Add passkey');
+		await waitFor(() => expect(add.closest('button')).toBeEnabled());
+		await fireEvent.click(add);
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText(/Office laptop/)).toBeVisible();
+		expect(mocks.enrollPasskey).toHaveBeenCalledTimes(1);
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(3);
+	});
+
+	it('discards an old identity’s delayed passkey metadata', async () => {
+		const pending = Promise.withResolvers<unknown[]>();
+		mocks.fetchPasskeyCredentials.mockReturnValueOnce(pending.promise);
+		render(Page);
+		await waitFor(() => expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(1));
+		mocks.user.update((user) => user && { ...user, userId: 83 });
+		await waitFor(() => expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2));
+		pending.resolve([{ id: 'old', device_name: 'Retired laptop', created_at: '2026-05-01T12:00:00Z' }]);
+		await pending.promise;
+		await waitFor(() => expect(screen.getByText(/no passkeys/i)).toBeVisible());
+		expect(screen.queryByText(/Retired laptop/)).toBeNull();
+	});
+
 	it('PASSKEY REGISTRATION: a gated begin opens the handoff, and the fresh proof retries with the token', async () => {
 		mocks.enrollPasskey
 			.mockRejectedValueOnce(new ReauthRequiredError())

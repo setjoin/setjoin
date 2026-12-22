@@ -903,6 +903,14 @@ describe('Login Page — 401 session_expired notice & OIDC continuation guard (A
 		expect(screen.getByRole('status')).toHaveTextContent('Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.');
 	});
 
+	it('identifies a confirmed session revocation separately from expiration', () => {
+		mockPage.url.searchParams = new URLSearchParams('reason=session_revoked');
+		render(LoginPage);
+		expect(screen.getByRole('status')).toHaveTextContent(/signed out/i);
+		expect(screen.getByLabelText('Email')).toBeEnabled();
+		expect(screen.queryByText(/session expired/i)).toBeNull();
+	});
+
 	it('ignores non-matching reason values without rendering or interpolating them', () => {
 		mockPage.url.searchParams = new URLSearchParams('reason=evil_banner_<script>');
 		render(LoginPage);

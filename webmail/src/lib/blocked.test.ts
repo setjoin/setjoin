@@ -9,9 +9,9 @@ describe('blockedCopy', () => {
 		// a plain browser cannot prove → must offer the native install, not a futile retry
 		expect(c.actions.some((a) => a.id === 'install_app' || a.id === 'request_approval')).toBe(true);
 	});
-	it('native shell not-approved → request approval is primary', () => {
+	it('offers support without claiming that a native bridge includes approval', () => {
 		const c = blockedCopy(/*native*/ true);
-		expect(c.actions[0].id).toBe('request_approval');
+		expect(c.actions.map((a) => a.id)).toEqual(['contact_admin']);
 		expect(c.actions[0].primary).toBe(true);
 	});
 });
