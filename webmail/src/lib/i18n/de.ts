@@ -414,6 +414,7 @@ const de: Record<string, string> = {
   "compose.sensitivity": "Vertraulichkeit",
   "compose.read_receipt": "Lesebestätigung",
   "compose.flag_follow_up": "Zur Nachverfolgung markieren",
+  "privacy.review_invalid_preferences": "Die Benachrichtigungseinstellungen konnten nicht geprüft werden. Versuchen Sie es erneut, bevor Sie die Lesebestätigungen ändern.",
   "privacy.card_title": "Datenschutz",
   "privacy.read_receipt_label": "Lesebestätigungen",
   "privacy.read_receipt_desc":

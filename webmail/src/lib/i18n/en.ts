@@ -399,6 +399,7 @@ const en: Record<string, string> = {
   "compose.sensitivity": "Sensitivity",
   "compose.read_receipt": "Read receipt",
   "compose.flag_follow_up": "Flag for follow-up",
+  "privacy.review_invalid_preferences": "Could not verify your notification settings. Try again before changing read receipts.",
   "privacy.card_title": "Privacy",
   "privacy.read_receipt_label": "Read receipts",
   "privacy.read_receipt_desc":

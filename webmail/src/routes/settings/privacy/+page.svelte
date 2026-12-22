@@ -34,6 +34,45 @@
 		userEnabled?: boolean;
 	}
 
+	function isReceiptPolicy(value: unknown): value is ReceiptPolicy {
+		return value === 'ask' || value === 'always' || value === 'never';
+	}
+
+	function isNotificationPrefs(value: unknown): value is NotificationPrefs {
+		if (typeof value !== 'object' || value === null) return false;
+		const row = value as Record<string, unknown>;
+		return (
+			(row.device_fingerprint === undefined ||
+				(typeof row.device_fingerprint === 'string' && row.device_fingerprint.trim().length > 0)) &&
+			typeof row.push_enabled === 'boolean' &&
+			typeof row.push_sound === 'string' &&
+			typeof row.stop_push_when_desktop_online === 'boolean' &&
+			(row.dnd_start === undefined ||
+				row.dnd_start === null ||
+				typeof row.dnd_start === 'string') &&
+			(row.dnd_end === undefined ||
+				row.dnd_end === null ||
+				typeof row.dnd_end === 'string') &&
+			Number.isInteger(row.dnd_days) &&
+			typeof row.mail_notifications === 'string' &&
+			typeof row.calendar_reminders === 'boolean' &&
+			typeof row.task_reminders === 'boolean' &&
+			isReceiptPolicy(row.read_receipt_policy)
+		);
+	}
+
+	function isNotificationPrefsResponse(
+		data: unknown
+	): data is NotificationPrefsResponse & { preferences: NotificationPrefs[] } {
+		if (typeof data !== 'object' || data === null) return false;
+		const response = data as { preferences?: unknown };
+		return (
+			Array.isArray(response.preferences) &&
+			response.preferences.every(isNotificationPrefs) &&
+			response.preferences.filter((row: NotificationPrefs) => !row.device_fingerprint).length <= 1
+		);
+	}
+
 	// Both settings resources run through the shared settings-resource
 	// composable, which wraps the $lib/http seam (timeout/abort/401 handling,
 	// typed errors) with per-instance pending/error state, supersede protection
@@ -54,6 +93,8 @@
 	let policy: ReceiptPolicy = $state('ask');
 	let loading = $state(true);
 	let error = $state('');
+	let prefsVerified = $state(false);
+	let bootstrapSignal: AbortSignal | undefined;
 	let externalLabelsEnabled = $state(true);
 	let externalLabelsLoaded = $state(false);
 	let externalLabelsSaving = $state(false);
@@ -88,32 +129,46 @@
 	// WP5: authenticated mount bootstrap — the protected preference loads run
 	// only after a proven session; an unproven page settles its loading state
 	// and unmount aborts in-flight work (cleanup below).
+	async function loadNotificationPrefs(signal: AbortSignal | undefined) {
+		if (!signal || signal.aborted || prefsRes.pending || prefsRes.saving) return;
+		prefsVerified = false;
+		error = '';
+		const prefsData = await prefsRes.load({ signal });
+		if (signal.aborted) return;
+		if (!prefsData) {
+			error = prefsRes.error || t('privacy.review_invalid_preferences');
+			return;
+		}
+		if (!isNotificationPrefsResponse(prefsData)) {
+			error = t('privacy.review_invalid_preferences');
+			logger.error('settings/privacy: invalid notification preferences response', 'malformed payload');
+			return;
+		}
+		const global = prefsData.preferences.find(
+			(p: NotificationPrefs) => !p.device_fingerprint
+		);
+		globalPrefs = global ?? null;
+		policy = global?.read_receipt_policy ?? 'ask';
+		prefsVerified = true;
+	}
+
 	authedBootstrap(
 		async (signal) => {
+			bootstrapSignal = signal;
 			imageTrust
 				.ensureLoaded()
 				.catch(() => {})
 				.finally(() => (trustSettled = true));
-			const prefsData = await prefsRes.load({ signal });
-			if (prefsData) {
-				const global = (prefsData.preferences ?? []).find(
-					(p: NotificationPrefs) => !p.device_fingerprint
-				);
-				if (global) {
-					globalPrefs = global;
-					if (
-						global.read_receipt_policy === 'ask' ||
-						global.read_receipt_policy === 'always' ||
-						global.read_receipt_policy === 'never'
-					) {
-						policy = global.read_receipt_policy;
-					}
-				}
-			} else if (prefsRes.error) {
-				error = prefsRes.error;
-				logger.error('settings/privacy: failed to load', prefsRes.error);
+			await loadNotificationPrefs(signal);
+			if (signal.aborted) {
+				loading = false;
+				return;
 			}
 			const externalData = await externalSenderRes.load({ signal });
+			if (signal.aborted) {
+				loading = false;
+				return;
+			}
 			if (externalData) {
 				externalLabelsEnabled = externalData.userEnabled !== false;
 				externalLabelsLoaded = true;
@@ -154,6 +209,8 @@
 	}
 
 	async function savePolicy(next: ReceiptPolicy) {
+		const signal = bootstrapSignal;
+		if (!signal || signal.aborted || !prefsVerified || prefsRes.pending || prefsRes.saving || !isReceiptPolicy(next)) return;
 		const prev = policy;
 		policy = next;
 		error = '';
@@ -194,13 +251,16 @@
 				const data = (await res.json().catch(() => ({}))) as { error?: unknown };
 				return typeof data.error === 'string' && data.error ? data.error : t('privacy.save_failed');
 			},
+			signal,
 		});
+		if (signal.aborted) return;
 		if (result.ok) {
 			globalPrefs = { ...base, device_fingerprint: undefined, read_receipt_policy: next };
+			policy = next;
 			showToast(t('settings.saved'));
 		} else {
-			error = prefsRes.saveError;
 			policy = prev;
+			error = prefsRes.saveError;
 		}
 	}
 </script>
@@ -235,12 +295,23 @@
 					id="sj-read-receipt-policy"
 					options={policyOptions}
 					value={policy}
+					disabled={!prefsVerified || prefsRes.pending || prefsRes.saving}
 					onchange={(e: Event) =>
 						savePolicy((e.currentTarget as HTMLSelectElement).value as ReceiptPolicy)}
 				/>
 			</div>
 			{#if error}
 				<p class="sj-error" role="alert">{error}</p>
+			{/if}
+			{#if !prefsVerified && error}
+				<Button
+					size="sm"
+					variant="ghost"
+					disabled={prefsRes.pending}
+					onclick={() => loadNotificationPrefs(bootstrapSignal)}
+				>
+					{t('common.retry')}
+				</Button>
 			{/if}
 		{/if}
 	</Card>

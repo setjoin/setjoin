@@ -379,6 +379,7 @@ const zh: Record<string, string> = {
   "compose.sensitivity": "敏感度",
   "compose.read_receipt": "已读回执",
   "compose.flag_follow_up": "标记待跟进",
+  "privacy.review_invalid_preferences": "无法核实通知设置，请重试后再更改已读回执。",
   "privacy.card_title": "隐私",
   "privacy.read_receipt_label": "已读回执",
   "privacy.read_receipt_desc":
