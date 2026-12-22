@@ -731,6 +731,11 @@ const zh: Record<string, string> = {
   "tasks.board.completed": "已完成",
   "tasks.board.cancelled": "已取消",
 
+  "tasks.keyboard.mention_toggle": "提及建议",
+  "tasks.keyboard.mention_status_open": "提及建议已打开。有 {count} 条建议。",
+  "tasks.keyboard.mention_status_active": "已选择第 {position} 条建议，共 {count} 条：",
+  "tasks.keyboard.mention_status_closed": "提及建议已关闭。",
+  "tasks.compact.scope": "范围",
   "tasks.title": "任务",
   "tasks.kanban": "看板",
   "tasks.list": "列表",

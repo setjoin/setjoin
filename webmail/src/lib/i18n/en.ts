@@ -770,6 +770,11 @@ const en: Record<string, string> = {
   "tasks.board.completed": "Done",
   "tasks.board.cancelled": "Cancelled",
 
+  "tasks.keyboard.mention_toggle": "Mention suggestions",
+  "tasks.keyboard.mention_status_open": "Mention suggestions open. {count} suggestions available.",
+  "tasks.keyboard.mention_status_active": "Selected suggestion {position} of {count}:",
+  "tasks.keyboard.mention_status_closed": "Mention suggestions closed.",
+  "tasks.compact.scope": "Scope",
   "tasks.title": "Tasks",
   "tasks.kanban": "Kanban",
   "tasks.list": "List",

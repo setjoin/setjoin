@@ -795,6 +795,11 @@ const de: Record<string, string> = {
   "tasks.board.completed": "Erledigt",
   "tasks.board.cancelled": "Abgebrochen",
 
+  "tasks.keyboard.mention_toggle": "Erwähnungsvorschläge",
+  "tasks.keyboard.mention_status_open": "Erwähnungsvorschläge geöffnet. {count} Vorschläge verfügbar.",
+  "tasks.keyboard.mention_status_active": "Ausgewählter Vorschlag {position} von {count}:",
+  "tasks.keyboard.mention_status_closed": "Erwähnungsvorschläge geschlossen.",
+  "tasks.compact.scope": "Bereich",
   "tasks.title": "Aufgaben",
   "tasks.kanban": "Kanban",
   "tasks.list": "Liste",

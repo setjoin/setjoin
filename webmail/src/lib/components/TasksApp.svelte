@@ -14,6 +14,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import PimShell from '$lib/components/PimShell.svelte';
 	import TaskListMembersDialog from '$lib/components/TaskListMembersDialog.svelte';
+	import { registerEscapeLayer } from '$lib/actions/focusTrap';
 	import { t } from '$lib/i18n';
 	import {
 		tasks, viewMode, searchText, statusFilter,
@@ -35,6 +36,19 @@
 		captureActionTarget,
 		type ActionTarget,
 	} from '$lib/tasks/actionCoordinator.svelte';
+	const uid = $props.id();
+	const assigneeListboxId = `tasks-assignee-listbox-${uid}`;
+	const mentionListboxId = `tasks-mention-listbox-${uid}`;
+	const commentEditorId = `tasks-comment-${uid}`;
+	const mentionStatusId = `${commentEditorId}-status`;
+
+	function assigneeOptionId(index: number): string {
+		return `${assigneeListboxId}-option-${index}`;
+	}
+
+	function mentionOptionId(index: number): string {
+		return `${mentionListboxId}-option-${index}`;
+	}
 
 	// Session and list setup precede the initial personal query. Until that
 	// query settles, an empty store cannot establish an empty or filtered list.
@@ -104,6 +118,8 @@
 	let assigneeResults = $state<ContactCard[]>([]);
 	let assigneeShow = $state(false);
 	let assigneeTimer: ReturnType<typeof setTimeout> | null = null;
+	let assigneeActiveIndex = $state(-1);
+	let assigneeSearchSeq = 0;
 
 	// Activity feed / comments (QoL #17) — shown in the detail modal.
 	let activity = $state<TaskActivity[]>([]);
@@ -115,7 +131,24 @@
 	let mentionShow = $state(false);
 	let mentionTimer: ReturnType<typeof setTimeout> | null = null;
 	let mentionStart = $state(-1); // index of the '@' currently being completed
+	let mentionActiveIndex = $state(-1);
+	let mentionSearchSeq = 0;
 	let commentTextarea = $state<HTMLTextAreaElement | null>(null);
+	const assigneeOpen = $derived(assigneeShow && assigneeResults.length > 0);
+	const mentionOpen = $derived(mentionShow && mentionResults.length > 0);
+	const mentionStatusText = $derived.by(() => {
+		if (!mentionOpen) return t('tasks.keyboard.mention_status_closed');
+		const openText = t('tasks.keyboard.mention_status_open', { count: String(mentionResults.length) });
+		const active = mentionActiveIndex >= 0 ? mentionResults[mentionActiveIndex] : undefined;
+		if (!active) return openText;
+		const name = active.displayName || active.email || active.emails?.[0]?.address || '';
+		if (!name) return openText;
+		const activeText = t('tasks.keyboard.mention_status_active', {
+			position: String(mentionActiveIndex + 1),
+			count: String(mentionResults.length),
+		});
+		return `${openText} ${activeText} ${name}`;
+	});
 
 	let mounted = $state(false);
 	let alive = true;
@@ -217,6 +250,8 @@
 		offListLoadError = null;
 		if (assigneeTimer) clearTimeout(assigneeTimer);
 		if (mentionTimer) clearTimeout(mentionTimer);
+		assigneeSearchSeq += 1;
+		mentionSearchSeq += 1;
 	});
 
 	// ── Activity feed + comments (QoL #17) ──
@@ -234,26 +269,93 @@
 	// '@'-mention: reuse the same debounced galSearch the assignee picker uses,
 	// with a caret-position trigger over the plain-text comment box (ponytail:
 	// no TipTap Mention — that's coupled to the rich compose editor).
-	function onCommentInput(e: Event) {
-		const ta = e.currentTarget as HTMLTextAreaElement;
-		commentTextarea = ta; // captured for caret math in pickMention (no bind:this on the primitive)
-		commentBody = ta.value;
-		const caret = ta.selectionStart ?? commentBody.length;
-		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
-		if (!m) { mentionShow = false; mentionStart = -1; return; }
-		mentionStart = caret - m[1].length - 1;
-		const q = m[1];
+	function closeMentionSuggestions() {
 		if (mentionTimer) clearTimeout(mentionTimer);
-		if (q.length < 1) { mentionResults = []; mentionShow = false; return; }
+		mentionTimer = null;
+		mentionSearchSeq += 1;
+		mentionShow = false;
+		mentionResults = [];
+		mentionActiveIndex = -1;
+		mentionStart = -1;
+	}
+
+	function scheduleMentionSearch(q: string, epoch: number, taskId: string | undefined) {
+		if (mentionTimer) clearTimeout(mentionTimer);
+		const seq = ++mentionSearchSeq;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
 		mentionTimer = setTimeout(async () => {
+			mentionTimer = null;
+			const current = () =>
+				alive && seq === mentionSearchSeq && showModal && modalMode === 'detail' &&
+				modalEpoch === epoch && editingTask?.id === taskId &&
+				!coordinator.disposed && coordinator.sessionGeneration === generation;
+			if (!current()) return;
 			try {
-				mentionResults = await galSearch(q, 8);
-				mentionShow = mentionResults.length > 0;
+				const results = await galSearch(q, 8);
+				if (!current()) return;
+				mentionResults = results;
+				mentionActiveIndex = -1;
+				mentionShow = results.length > 0;
 			} catch {
+				if (!current()) return;
 				mentionResults = [];
+				mentionActiveIndex = -1;
 				mentionShow = false;
 			}
 		}, 200);
+	}
+
+	function onCommentInput(e: Event & { currentTarget: EventTarget & HTMLTextAreaElement }) {
+		const ta = e.currentTarget;
+		commentTextarea = ta; // captured for caret math in pickMention
+		commentBody = ta.value;
+		const caret = ta.selectionStart ?? commentBody.length;
+		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
+		closeMentionSuggestions();
+		if (!m) return;
+		mentionStart = caret - m[1].length - 1;
+		if (m[1].length < 1) return;
+		scheduleMentionSearch(m[1], modalEpoch, editingTask?.id);
+	}
+
+	function toggleMentionSuggestions() {
+		if (mentionOpen) {
+			closeMentionSuggestions();
+			return;
+		}
+		const ta = commentTextarea;
+		if (!ta) return;
+		ta.focus();
+		const caret = ta.selectionStart ?? commentBody.length;
+		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
+		if (!m || m[1].length < 1) return;
+		mentionStart = caret - m[1].length - 1;
+		scheduleMentionSearch(m[1], modalEpoch, editingTask?.id);
+	}
+
+	function onMentionKeydown(e: KeyboardEvent) {
+		if (!mentionOpen || e.isComposing || e.key === 'Process') return;
+		const count = mentionResults.length;
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			e.stopPropagation();
+			mentionActiveIndex = mentionActiveIndex < 0 ? 0 : (mentionActiveIndex + 1) % count;
+		} else if (e.key === 'ArrowUp') {
+			e.preventDefault();
+			e.stopPropagation();
+			mentionActiveIndex = mentionActiveIndex <= 0 ? count - 1 : mentionActiveIndex - 1;
+		} else if (e.key === 'Enter') {
+			e.preventDefault();
+			e.stopPropagation();
+			const index = mentionActiveIndex >= 0 ? mentionActiveIndex : 0;
+			const c = mentionResults[index];
+			if (c) pickMention(c);
+		} else if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			closeMentionSuggestions();
+		}
 	}
 
 	function pickMention(c: ContactCard) {
@@ -261,10 +363,25 @@
 		if (!addr || mentionStart < 0) return;
 		const name = c.displayName || addr;
 		const caret = commentTextarea?.selectionStart ?? commentBody.length;
-		commentBody = commentBody.slice(0, mentionStart) + '@' + name + ' ' + commentBody.slice(caret);
+		const start = mentionStart;
+		const nextBody = commentBody.slice(0, start) + '@' + name + ' ' + commentBody.slice(caret);
+		const nextCaret = start + name.length + 2;
+		commentBody = nextBody;
 		if (!commentMentions.includes(addr)) commentMentions = [...commentMentions, addr];
-		mentionShow = false; mentionResults = []; mentionStart = -1;
+		closeMentionSuggestions();
+		void tick().then(() => {
+			if (!alive || !showModal || modalMode !== 'detail' || !commentTextarea?.isConnected) return;
+			if (commentTextarea.value !== nextBody) return;
+			commentTextarea.focus();
+			const pos = Math.min(nextCaret, nextBody.length);
+			commentTextarea.setSelectionRange(pos, pos);
+		});
 	}
+
+	$effect(() => {
+		if (!mentionOpen) return;
+		return registerEscapeLayer(closeMentionSuggestions);
+	});
 
 	async function submitComment() {
 		const body = commentBody.trim();
@@ -274,6 +391,7 @@
 			await taskCommentCreate(editingTask.id, body, commentMentions);
 			commentBody = '';
 			commentMentions = [];
+			closeMentionSuggestions();
 			await loadActivity(editingTask.id);
 		} catch (e) {
 			error = parseError(e).message;
@@ -294,21 +412,73 @@
 		return '';
 	}
 
-	function onAssigneeInput(val: string) {
-		form.assignee = val;
-		form.assigneeName = ''; // hand-editing the address invalidates the picked name
+	function closeAssigneeSuggestions() {
 		if (assigneeTimer) clearTimeout(assigneeTimer);
-		const q = val.trim();
-		if (q.length < 2) { assigneeResults = []; assigneeShow = false; return; }
+		assigneeTimer = null;
+		assigneeSearchSeq += 1;
+		assigneeShow = false;
+		assigneeResults = [];
+		assigneeActiveIndex = -1;
+	}
+
+	function scheduleAssigneeSearch(q: string, epoch: number, taskId: string | undefined, mode: 'create' | 'edit' | 'detail') {
+		if (assigneeTimer) clearTimeout(assigneeTimer);
+		const seq = ++assigneeSearchSeq;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
 		assigneeTimer = setTimeout(async () => {
+			assigneeTimer = null;
+			const current = () =>
+				alive && seq === assigneeSearchSeq && showModal && modalEpoch === epoch &&
+				modalMode === mode && editingTask?.id === taskId &&
+				!coordinator.disposed && coordinator.sessionGeneration === generation;
+			if (!current()) return;
 			try {
-				assigneeResults = await galSearch(q, 8);
-				assigneeShow = assigneeResults.length > 0;
+				const results = await galSearch(q, 8);
+				if (!current()) return;
+				assigneeResults = results;
+				assigneeActiveIndex = -1;
+				assigneeShow = results.length > 0;
 			} catch {
+				if (!current()) return;
 				assigneeResults = [];
+				assigneeActiveIndex = -1;
 				assigneeShow = false;
 			}
 		}, 200);
+	}
+
+	function onAssigneeInput(val: string) {
+		form.assignee = val;
+		form.assigneeName = ''; // hand-editing the address invalidates the picked name
+		closeAssigneeSuggestions();
+		const q = val.trim();
+		if (q.length < 2) return;
+		scheduleAssigneeSearch(q, modalEpoch, editingTask?.id, modalMode);
+	}
+
+	function onAssigneeKeydown(e: KeyboardEvent) {
+		if (!assigneeOpen || e.isComposing || e.key === 'Process') return;
+		const count = assigneeResults.length;
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			e.stopPropagation();
+			assigneeActiveIndex = assigneeActiveIndex < 0 ? 0 : (assigneeActiveIndex + 1) % count;
+		} else if (e.key === 'ArrowUp') {
+			e.preventDefault();
+			e.stopPropagation();
+			assigneeActiveIndex = assigneeActiveIndex <= 0 ? count - 1 : assigneeActiveIndex - 1;
+		} else if (e.key === 'Enter') {
+			e.preventDefault();
+			e.stopPropagation();
+			const index = assigneeActiveIndex >= 0 ? assigneeActiveIndex : 0;
+			const c = assigneeResults[index];
+			if (c) pickAssignee(c);
+		} else if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			closeAssigneeSuggestions();
+		}
 	}
 
 	function pickAssignee(c: ContactCard) {
@@ -316,9 +486,13 @@
 		if (!addr) return;
 		form.assignee = addr;
 		form.assigneeName = c.displayName || '';
-		assigneeShow = false;
-		assigneeResults = [];
+		closeAssigneeSuggestions();
 	}
+
+	$effect(() => {
+		if (!assigneeOpen) return;
+		return registerEscapeLayer(closeAssigneeSuggestions);
+	});
 
 	// Recurrence: a preset dropdown <-> RFC-5545 RRULE string (FREQ only). An
 	// unrecognised stored rule shows as "Custom" and is preserved untouched.
@@ -419,6 +593,34 @@
 		{ id: 'delete', label: t('tasks.lists.delete'), destructive: true }
 	];
 
+	const compactListPrefix = 'list:';
+	const compactScopeOptions = $derived([
+		{ value: 'personal', label: t('tasks.title') },
+		{ value: 'assigned', label: t('tasks.assigned.title') },
+		...$taskLists.map((list) => ({ value: `${compactListPrefix}${list.id}`, label: list.name }))
+	]);
+	const compactScopeValue = $derived(
+		$activeView.kind === 'personal'
+			? 'personal'
+			: $activeView.kind === 'assigned'
+				? 'assigned'
+				: `${compactListPrefix}${$activeView.listId}`
+	);
+	const compactManageList = $derived(
+		$activeView.kind === 'list'
+			? ($taskLists.find((list) => list.id === currentListId && list.role === 'owner') ?? null)
+			: null
+	);
+
+	function onCompactScopeChange(value: string) {
+		if (value === 'personal') setActiveView({ kind: 'personal' });
+		else if (value === 'assigned') setActiveView({ kind: 'assigned' });
+		else if (value.startsWith(compactListPrefix)) {
+			const listId = value.slice(compactListPrefix.length);
+			if ($taskLists.some((list) => list.id === listId)) setActiveView({ kind: 'list', listId });
+		}
+	}
+
 	function onListMenuSelect(id: string, list: TaskList) {
 		if (id === 'rename') openRenameListDialog(list);
 		else if (id === 'members') membersDialogList = list;
@@ -518,7 +720,8 @@
 			parentId: '',
 			checklist: []
 		};
-		assigneeResults = []; assigneeShow = false;
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
 		showModal = true;
 	}
 
@@ -544,7 +747,8 @@
 			// Clone so edits don't mutate the store's task object in place.
 			checklist: (task.checklist || []).map((c) => ({ ...c }))
 		};
-		assigneeResults = []; assigneeShow = false;
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
 		showModal = true;
 	}
 
@@ -557,7 +761,8 @@
 		activity = [];
 		commentBody = '';
 		commentMentions = [];
-		mentionShow = false;
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
 		loadActivity(task.id);
 	}
 
@@ -565,10 +770,8 @@
 		modalEpoch += 1;
 		showModal = false;
 		editingTask = null;
-		assigneeShow = false;
-		assigneeResults = [];
-		mentionShow = false;
-		mentionResults = [];
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
 		formServerError = '';
 		modalActionTarget = null;
 	}
@@ -937,6 +1140,26 @@
 
 	<PimShell title={t('tasks.title')}>
 		{#snippet topbarActions()}
+			<div class="compact-scope">
+				<Select
+					aria-label={t('tasks.compact.scope')}
+					value={compactScopeValue}
+					onchange={(e) => onCompactScopeChange((e.currentTarget as HTMLSelectElement).value)}
+					options={compactScopeOptions}
+				/>
+				{#if compactManageList}
+					<Menu
+						label={t('tasks.lists.manageMenu', { name: compactManageList.name })}
+						align="end"
+						items={listMenuItems}
+						onSelect={(id) => { if (compactManageList) onListMenuSelect(id, compactManageList); }}
+					>
+						{#snippet children()}
+							<Icon name="MoreHorizontal" size={14} />
+						{/snippet}
+					</Menu>
+				{/if}
+			</div>
 			{#if $activeView.kind === 'personal'}
 				<Input bind:value={$searchText} placeholder="Search tasks" aria-label="Search tasks" maxlength={255} size="md" />
 			{/if}
@@ -1311,17 +1534,31 @@
 								label={t('tasks.assignee')}
 								value={form.assignee}
 								oninput={(e) => onAssigneeInput(e.currentTarget.value)}
+								onkeydown={onAssigneeKeydown}
+								role="combobox"
+								aria-autocomplete="list"
+								aria-haspopup="listbox"
+								aria-expanded={assigneeOpen}
+								aria-controls={assigneeOpen ? assigneeListboxId : undefined}
+								aria-activedescendant={assigneeOpen && assigneeActiveIndex >= 0 ? assigneeOptionId(assigneeActiveIndex) : undefined}
 								placeholder={t('tasks.assignee_placeholder')}
 								maxlength={320}
 							/>
 							{#if form.assigneeName}
 								<span class="assignee-name">{form.assigneeName}</span>
 							{/if}
-							{#if assigneeShow && assigneeResults.length > 0}
-								<div class="assignee-dropdown" role="listbox">
-									{#each assigneeResults as c (c.id)}
+							{#if assigneeOpen}
+								<div id={assigneeListboxId} class="assignee-dropdown" role="listbox" aria-label={t('tasks.assignee')}>
+									{#each assigneeResults as c, idx (c.id)}
 										{@const addr = c.email || c.emails?.[0]?.address || ''}
-										<button type="button" class="assignee-item" role="option" aria-selected="false" onclick={() => pickAssignee(c)}>
+										<button
+											id={assigneeOptionId(idx)}
+											type="button"
+											class="assignee-item"
+											role="option"
+											aria-selected={assigneeActiveIndex === idx}
+											onclick={() => pickAssignee(c)}
+										>
 											<strong>{c.displayName || addr}</strong>
 											{#if c.displayName}<span>{addr}</span>{/if}
 										</button>
@@ -1483,19 +1720,35 @@
 						{/if}
 
 						<div class="comment-box">
-							<Textarea
-								label={t('tasks.comment_submit')}
+							<label class="field-label comment-label" for={commentEditorId}>{t('tasks.comment_submit')}</label>
+							<textarea
+								id={commentEditorId}
+								class="comment-textarea"
 								value={commentBody}
-								oninput={onCommentInput}
 								rows={2}
-								placeholder={t('tasks.comment_placeholder')}
 								maxlength={5000}
-							/>
-							{#if mentionShow && mentionResults.length > 0}
-								<div class="assignee-dropdown" role="listbox">
-									{#each mentionResults as c (c.id)}
+								placeholder={t('tasks.comment_placeholder')}
+								aria-describedby={mentionStatusId}
+								aria-controls={mentionOpen ? mentionListboxId : undefined}
+								aria-activedescendant={mentionOpen && mentionActiveIndex >= 0 ? mentionOptionId(mentionActiveIndex) : undefined}
+								aria-autocomplete="list"
+								bind:this={commentTextarea}
+								oninput={onCommentInput}
+								onkeydown={onMentionKeydown}
+							></textarea>
+							<span id={mentionStatusId} class="sr-only" role="status" aria-live="polite" aria-atomic="true">{mentionStatusText}</span>
+							{#if mentionOpen}
+								<div id={mentionListboxId} class="assignee-dropdown" role="listbox" aria-label={t('tasks.keyboard.mention_toggle')}>
+									{#each mentionResults as c, idx (c.id)}
 										{@const addr = c.email || c.emails?.[0]?.address || ''}
-										<button type="button" class="assignee-item" role="option" aria-selected="false" onclick={() => pickMention(c)}>
+										<button
+											id={mentionOptionId(idx)}
+											type="button"
+											class="assignee-item"
+											role="option"
+											aria-selected={mentionActiveIndex === idx}
+											onclick={() => pickMention(c)}
+										>
 											<strong>{c.displayName || addr}</strong>
 											{#if c.displayName}<span>{addr}</span>{/if}
 										</button>
@@ -1503,7 +1756,14 @@
 								</div>
 							{/if}
 							<div class="comment-actions">
-								<span class="comment-hint">{t('tasks.comment_mention_hint')}</span>
+								<button
+									type="button"
+									class="comment-mention-toggle"
+									aria-label={t('tasks.keyboard.mention_toggle')}
+									aria-expanded={mentionOpen}
+									aria-controls={mentionOpen ? mentionListboxId : undefined}
+									onclick={toggleMentionSuggestions}
+								>{t('tasks.comment_mention_hint')}</button>
 								<Button variant="primary" size="sm" disabled={commentSaving || !commentBody.trim()} onclick={submitComment}>
 									{t('tasks.comment_submit')}
 								</Button>
@@ -1735,6 +1995,24 @@
 	.view-toggle {
 		display: flex;
 		gap: 2px;
+	}
+
+	.compact-scope {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-width: 0;
+	}
+
+	.compact-scope :global(.sj-select-wrap) {
+		min-width: 0;
+		max-width: min(100%, 24ch);
+	}
+
+	@container (min-width: 768px) {
+		.compact-scope {
+			display: none;
+		}
 	}
 
 	/* — Loading / empty — */
@@ -2340,19 +2618,63 @@
 
 	.comment-box {
 		position: relative;
-		margin-top: 0.5rem;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		margin-top: var(--space-2);
+	}
+
+	.comment-label {
+		display: block;
+	}
+
+	.comment-textarea {
+		width: 100%;
+		box-sizing: border-box;
+		min-height: calc(var(--control-height) * 2);
+		padding: var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		line-height: 1.5;
+		resize: vertical;
+	}
+
+	.comment-textarea:focus-visible {
+		outline: var(--space-0-5) solid var(--text-accent);
+		outline-offset: var(--space-0-5);
+		border-color: var(--accent);
 	}
 
 	.comment-actions {
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
-		gap: 0.5rem;
-		margin-top: 0.4rem;
+		gap: var(--space-2);
+		margin-top: var(--space-1);
 	}
 
-	.comment-hint {
-		font-size: var(--text-xs);
+	.comment-mention-toggle {
+		padding: 0;
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: transparent;
 		color: var(--text-tertiary);
+		font-family: var(--font-sans);
+		font-size: var(--text-xs);
+		text-align: start;
+		cursor: pointer;
+	}
+
+	.comment-mention-toggle:hover {
+		color: var(--text-secondary);
+	}
+
+	.comment-mention-toggle:focus-visible {
+		outline: var(--space-0-5) solid var(--text-accent);
+		outline-offset: var(--space-0-5);
 	}
 </style>

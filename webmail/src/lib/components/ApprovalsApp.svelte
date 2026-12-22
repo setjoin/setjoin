@@ -43,6 +43,7 @@
 	let localOwner = $state($user ? authIdentity($user) : '');
 	let queueEl: HTMLDivElement | null = $state(null);
 	let loadVersion = 0;
+	let accessEpoch = 0;
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	let unregisterTeardown: (() => void) | null = null;
 
@@ -60,6 +61,10 @@
 
 	function isCurrentOwner(owner: string): boolean {
 		return owner !== '' && session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
+	}
+
+	function isOperationCurrent(owner: string, epoch: number): boolean {
+		return epoch === accessEpoch && isCurrentOwner(owner);
 	}
 
 	function omitKey<T>(source: Record<string, T>, key: string): Record<string, T> {
@@ -111,6 +116,7 @@
 	}
 
 	function clearLocalState(clearCount: boolean) {
+		accessEpoch++;
 		loadVersion++;
 		pendingItems = [];
 		myRequests = [];
@@ -165,11 +171,14 @@
 	async function load() {
 		if (!isCurrentOwner(localOwner)) return;
 		const version = ++loadVersion;
+		const epoch = accessEpoch;
 		loading = true;
 		error = '';
 		try {
-			const data = await typedFetch<ApprovalsResponse>('/api/me/approvals');
-			if (version !== loadVersion || !isCurrentOwner(localOwner)) return;
+			const data = await typedFetch<ApprovalsResponse>('/api/me/approvals', {
+				stillCurrent: () => version === loadVersion && isOperationCurrent(localOwner, epoch),
+			});
+			if (version !== loadVersion || epoch !== accessEpoch || !isCurrentOwner(localOwner)) return;
 			const nextPending = (data.pendingForMe ?? []).filter((item) =>
 				isPendingApprovalForUser(item, $user?.email ?? '', $user?.userId)
 			);
@@ -195,9 +204,15 @@
 				void focusQueueAfterLoss(previousIndex);
 			}
 		} catch (e) {
-			if (version === loadVersion && isCurrentOwner(localOwner)) error = parseError(e).message;
+			if (version !== loadVersion || epoch !== accessEpoch || !isCurrentOwner(localOwner)) return;
+			if (e instanceof Error && 'status' in e && (e.status === 401 || e.status === 403)) {
+				clearLocalState(true);
+				error = parseError(e).message;
+				return;
+			}
+			error = parseError(e).message;
 		} finally {
-			if (version === loadVersion && isCurrentOwner(localOwner)) loading = false;
+			if (version === loadVersion && epoch === accessEpoch && isCurrentOwner(localOwner)) loading = false;
 		}
 	}
 
@@ -214,7 +229,7 @@
 	});
 
 	onDestroy(() => {
-		loadVersion++;
+		clearLocalState(false);
 		unregisterTeardown?.();
 		unregisterTeardown = null;
 		if (pollTimer !== null) clearInterval(pollTimer);
@@ -259,6 +274,7 @@
 		const key = String(id);
 		if (Object.hasOwn(pendingById, key) || Object.hasOwn(uncertainById, key)) return;
 		const requestOwner = activeOwner;
+		const requestEpoch = accessEpoch;
 		const draftComment = draftsById[key] ?? '';
 		const releasingMail = action === 'approve' &&
 			(consumerType === 'mail.external_send' || consumerType === 'mail.group_moderation');
@@ -282,14 +298,14 @@
 					return problemFromResponse(response);
 				},
 			});
-			if (!isCurrentOwner(requestOwner)) return;
+			if (!isOperationCurrent(requestOwner, requestEpoch)) return;
 			if (result?.status === decisions[action].status) {
 				finishDecision(id, action, subject);
 			} else {
 				lockUncertain(id, action, t('approvals.decision.unconfirmed'));
 			}
 		} catch (e) {
-			if (!isCurrentOwner(requestOwner)) return;
+			if (!isOperationCurrent(requestOwner, requestEpoch)) return;
 			const code = e instanceof ProblemError ? e.code : '';
 			if (code === (cancel ? 'BZ125' : 'BZ108')) {
 				finishDecision(id, action, subject, true);
@@ -303,7 +319,7 @@
 				lockUncertain(id, action, t('approvals.decision.unconfirmed'));
 			}
 		} finally {
-			if (isCurrentOwner(requestOwner) && pendingById[key] === action) {
+			if (isOperationCurrent(requestOwner, requestEpoch) && pendingById[key] === action) {
 				pendingById = omitKey(pendingById, key);
 			}
 		}
