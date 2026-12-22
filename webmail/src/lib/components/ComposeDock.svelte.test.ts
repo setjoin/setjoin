@@ -67,4 +67,104 @@ describe('ComposeDock — minimized-compose dock (QoL #18)', () => {
 		const inTabOrder = bars.filter((b) => b.getAttribute('tabindex') === '0');
 		expect(inTabOrder).toHaveLength(1);
 	});
+
+	it('restores only the callback-protected minimized draft instead of discarding it', async () => {
+		const protectedDraft = composeStore.open()!;
+		const otherDraft = composeStore.open()!; // minimizes protectedDraft
+		composeStore.minimize(otherDraft);
+		composeStore.setMeta(protectedDraft, { subject: 'Unsaved protected draft' });
+		composeStore.setMeta(otherDraft, { subject: 'Other minimized draft' });
+		let closeRequests = 0;
+		composeStore.registerCloseRequest(protectedDraft, () => {
+			closeRequests += 1;
+			composeStore.restore(protectedDraft);
+		});
+		render(ComposeDock);
+		await tick();
+		const closeButtons = screen.getAllByLabelText('Close');
+		expect(closeButtons).toHaveLength(2);
+		await fireEvent.click(closeButtons[0]!);
+		const sessions = get(composeStore).sessions;
+		expect(closeRequests).toBe(1);
+		expect(sessions.some((s) => s.id === protectedDraft)).toBe(true);
+		expect(sessions.some((s) => s.id === otherDraft)).toBe(true);
+		expect(sessions.find((s) => s.id === protectedDraft)!.minimized).toBe(false);
+		expect(sessions.find((s) => s.id === otherDraft)!.minimized).toBe(true);
+	});
+
+	it('still closes a clean minimized session while another session has a close-request callback', async () => {
+		const protectedDraft = composeStore.open()!;
+		const cleanDraft = composeStore.open()!; // minimizes protectedDraft
+		composeStore.minimize(cleanDraft);
+		composeStore.setMeta(protectedDraft, { subject: 'Protected draft' });
+		composeStore.setMeta(cleanDraft, { subject: 'Clean dock draft' });
+		let protectedRequests = 0;
+		composeStore.registerCloseRequest(protectedDraft, () => {
+			protectedRequests += 1;
+		});
+		render(ComposeDock);
+		await tick();
+		await fireEvent.click(screen.getAllByLabelText('Close')[1]!);
+		const sessions = get(composeStore).sessions;
+		expect(protectedRequests).toBe(0);
+		expect(sessions.some((s) => s.id === cleanDraft)).toBe(false);
+		expect(sessions.some((s) => s.id === protectedDraft)).toBe(true);
+	});
+
+	it('keeps the newer callback when a stale disposer is invoked', async () => {
+		const draft = composeStore.open()!;
+		composeStore.open(); // minimizes draft
+		composeStore.setMeta(draft, { subject: 'Replaced close handler draft' });
+		let staleRequests = 0;
+		let liveRequests = 0;
+		const disposeStale = composeStore.registerCloseRequest(draft, () => {
+			staleRequests += 1;
+		});
+		composeStore.registerCloseRequest(draft, () => {
+			liveRequests += 1;
+			composeStore.restore(draft);
+		});
+		disposeStale();
+		render(ComposeDock);
+		await tick();
+		await fireEvent.click(screen.getByLabelText('Close'));
+		const sessions = get(composeStore).sessions;
+		expect(staleRequests).toBe(0);
+		expect(liveRequests).toBe(1);
+		expect(sessions.some((s) => s.id === draft)).toBe(true);
+		expect(sessions.find((s) => s.id === draft)!.minimized).toBe(false);
+	});
+
+	it('restores fallback closing after a close-request callback is disposed', async () => {
+		const draft = composeStore.open()!;
+		composeStore.open(); // minimizes draft
+		composeStore.setMeta(draft, { subject: 'Explicitly unregistered draft' });
+		let closeRequests = 0;
+		const dispose = composeStore.registerCloseRequest(draft, () => {
+			closeRequests += 1;
+		});
+		dispose();
+		render(ComposeDock);
+		await tick();
+		await fireEvent.click(screen.getByLabelText('Close'));
+		expect(closeRequests).toBe(0);
+		expect(get(composeStore).sessions.some((s) => s.id === draft)).toBe(false);
+	});
+
+	it('drops a close-request callback when its session is unconditionally cleaned up', async () => {
+		const discardedDraft = composeStore.open()!;
+		let staleRequests = 0;
+		composeStore.registerCloseRequest(discardedDraft, () => {
+			staleRequests += 1;
+		});
+		composeStore.close(discardedDraft);
+		const cleanDraft = composeStore.open()!;
+		composeStore.open(); // minimizes cleanDraft
+		composeStore.setMeta(cleanDraft, { subject: 'Fresh clean dock draft' });
+		render(ComposeDock);
+		await tick();
+		await fireEvent.click(screen.getByLabelText('Close'));
+		expect(staleRequests).toBe(0);
+		expect(get(composeStore).sessions.some((s) => s.id === cleanDraft)).toBe(false);
+	});
 });

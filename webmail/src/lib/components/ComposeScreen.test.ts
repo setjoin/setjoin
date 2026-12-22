@@ -139,6 +139,165 @@ describe('ComposeScreen', () => {
 		endMailLogin();
 		user.set(null);
 	});
+	describe('dirty draft exit', () => {
+		const originalSet = emailSetMock.getMockImplementation()!;
+		const originalSubmit = emailSubmissionSetMock.getMockImplementation()!;
+		let unmount: (() => void) | undefined;
+		beforeEach(() => {
+			vi.mocked(emailGet).mockReset();
+			vi.mocked(emailGet).mockResolvedValue([]);
+			emailSetMock.mockReset().mockImplementation(async (create, _update, destroy): Promise<JmapMethodResponse> => {
+				if (destroy) return { destroyed: destroy };
+				if (create?.['draft-1']) return { created: { 'draft-1': { id: 'saved-exit-draft' } } };
+				return { created: { 'email-1': { id: 'staged-exit' } } };
+			});
+			emailSubmissionSetMock.mockClear();
+		});
+		afterEach(() => {
+			unmount?.();
+			unmount = undefined;
+			closeCompose();
+			vi.useRealTimers();
+			emailSetMock.mockReset().mockImplementation(originalSet);
+			emailSubmissionSetMock.mockReset().mockImplementation(originalSubmit);
+		});
+		async function mountDraft(draftId?: string) {
+			if (draftId) {
+				vi.mocked(emailGet).mockResolvedValueOnce([draftEmail(draftId, 'Server subject', 'Server body')]);
+				openCompose({ draftId });
+			} else {
+				openCompose({ to: 'draft-recipient@example.test' });
+			}
+			unmount = render(ComposeScreen).unmount;
+			await screen.findByLabelText('Subject');
+			if (draftId) await waitFor(() => expect(screen.getByLabelText('Subject')).toHaveValue('Server subject'));
+			await tick();
+		}
+		async function editDraft(subject: string, bodyText: string) {
+			await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: subject } });
+			const body = document.querySelector<HTMLElement>('.tiptap-editor');
+			if (!body) throw new Error('Synthetic editor did not mount');
+			const paragraph = document.createElement('p');
+			paragraph.textContent = bodyText;
+			body.replaceChildren(paragraph);
+			await fireEvent.input(body, { inputType: 'insertText', data: bodyText });
+			await tick();
+			expect(body).toHaveTextContent(bodyText);
+			expect(composeStore.collectLiveSnapshots()[0].body).toContain(bodyText);
+		}
+		it.each([
+			{ kind: 'new', action: 'Escape', draftId: undefined },
+			{ kind: 'existing', action: 'close', draftId: 'draft-exit-existing' },
+		] as const)('prompts on immediate $action for a $kind draft and Keep editing preserves subject and body', async ({ draftId, action }) => {
+			await mountDraft(draftId);
+			await editDraft('Unsent subject', 'Unsent body');
+			const compose = screen.getByTestId('compose-screen');
+			if (action === 'Escape') await fireEvent.keyDown(compose, { key: 'Escape' });
+			else await fireEvent.click(screen.getByLabelText('Close'));
+			const prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			for (const name of ['Save and close', 'Keep editing', 'Minimize', 'Discard changes'])
+				expect(within(prompt).getByRole('button', { name })).toBeInTheDocument();
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Keep editing' }));
+			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull());
+			expect(screen.getByLabelText('Subject')).toHaveValue('Unsent subject');
+			expect(document.querySelector('.tiptap-editor')).toHaveTextContent('Unsent body');
+			await waitFor(() => expect(compose.contains(document.activeElement)).toBe(true));
+			expect(emailSetMock).not.toHaveBeenCalled();
+		});
+		it('minimizes and restores a dirty existing draft, then discards it without writing or deleting', async () => {
+			await mountDraft('draft-exit-discard');
+			await editDraft('Keep on minimize', 'Minimized body');
+			await fireEvent.click(screen.getByLabelText('Close'));
+			let prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Minimize' }));
+			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull());
+			expect(screen.getByTestId('compose-screen').style.display).toBe('none');
+			composeStore.restore(get(composeStore).sessions[0].id);
+			await tick();
+			expect(screen.getByTestId('compose-screen').style.display).not.toBe('none');
+			expect(screen.getByLabelText('Subject')).toHaveValue('Keep on minimize');
+			expect(document.querySelector('.tiptap-editor')).toHaveTextContent('Minimized body');
+			await fireEvent.click(screen.getByLabelText('Close'));
+			prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Discard changes' }));
+			await waitFor(() => expect(screen.queryByTestId('compose-screen')).toBeNull());
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+		it('Save and close saves the captured draft once and closes without sending', async () => {
+			await mountDraft();
+			await editDraft('Save subject', 'Save body');
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
+			await waitFor(() => expect(screen.queryByTestId('compose-screen')).toBeNull());
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			const [create, , destroy] = emailSetMock.mock.calls[0];
+			expect(destroy).toBeNull();
+			expect(JSON.stringify(create)).toContain('Save body');
+			expect((create as Record<string, { subject: string }> | null)?.['draft-1']?.subject).toBe('Save subject');
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+		it('keeps a rejected Save and close actionable past 3s and retries to one close', async () => {
+			await mountDraft();
+			vi.useFakeTimers();
+			await editDraft('Retry subject', 'Retry body');
+			let attempts = 0;
+			emailSetMock.mockImplementation(async () => {
+				if (++attempts === 1) throw new Error('save unavailable');
+				return { created: { 'draft-1': { id: 'saved-on-retry' } } };
+			});
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const prompt = screen.getByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
+			await vi.advanceTimersByTimeAsync(0);
+			await tick();
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(prompt).toHaveTextContent(/could not be saved/i);
+			expect(prompt).toHaveTextContent(/kept open/i);
+			await vi.advanceTimersByTimeAsync(3000);
+			const retry = within(prompt).getByRole('button', { name: 'Retry save' });
+			expect(screen.getByLabelText('Subject')).toHaveValue('Retry subject');
+			await fireEvent.click(retry);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(screen.queryByTestId('compose-screen')).toBeNull();
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+		it('focuses a safe prompt control, refuses an unknown write without repeating, and Escape closes only the prompt', async () => {
+			await mountDraft();
+			await editDraft('Unknown subject', 'Unknown body');
+			emailSetMock.mockResolvedValueOnce({ kind: 'unknown' } as MailWriteResult);
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			await waitFor(() => expect(prompt.contains(document.activeElement)).toBe(true));
+			expect(document.activeElement).not.toBe(within(prompt).getByRole('button', { name: 'Discard changes' }));
+			expect(document.activeElement).not.toBe(within(prompt).getByRole('button', { name: 'Save and close' }));
+			await tick();
+			expect(prompt.contains(document.activeElement)).toBe(true);
+			const compose = screen.getByTestId('compose-screen');
+			for (const repeat of [false, true]) await fireEvent.keyDown(compose, { key: 'Enter', ctrlKey: true, repeat });
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
+			await waitFor(() => expect(prompt).toHaveTextContent(/could not be saved/i));
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(compose).toBeInTheDocument();
+			expect(prompt).toHaveTextContent(/kept open/i);
+			expect(within(prompt).queryByRole('button', { name: 'Retry save' })).toBeNull();
+			expect(within(prompt).getByRole('button', { name: 'Save and close' })).toBeDisabled();
+			await fireEvent.keyDown(prompt, { key: 'Escape' });
+			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull());
+			expect(compose).toBeInTheDocument();
+			expect(screen.getByLabelText('Subject')).toHaveValue('Unknown subject');
+			expect(document.querySelector('.tiptap-editor')).toHaveTextContent('Unknown body');
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+	});
 
 	describe('Send and Undo retain the initiating mailbox', () => {
 		beforeEach(() => {
