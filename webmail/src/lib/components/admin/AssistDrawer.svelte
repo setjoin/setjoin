@@ -110,6 +110,9 @@
 	async function send() {
 		const text = inputText.trim();
 		if (!text || busy) return;
+		// The selected preset disappears and the composer becomes disabled.
+		// Keep the key handler reachable while the reply is pending.
+		if (dialogEl?.contains(document.activeElement)) dialogEl.focus({ preventScroll: true });
 		const userMsg: ChatMessage = { id: nextId++, role: 'user', content: text };
 		messages = [...messages, userMsg];
 		inputText = '';
