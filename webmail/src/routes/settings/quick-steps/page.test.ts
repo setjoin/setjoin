@@ -66,4 +66,13 @@ describe('Quick Steps settings page (A2)', () => {
 		await fireEvent.click(screen.getByTestId('qs-delete-2'));
 		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
 	});
+
+	it('shows each quick step action target in its row', async () => {
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		const receiptRow = screen.getByText('File receipt').closest('li');
+		expect(receiptRow).toHaveTextContent('Receipts');
+		const teamRow = screen.getByText('To team').closest('li');
+		expect(teamRow).toHaveTextContent('team@corp.test');
+	});
 });
