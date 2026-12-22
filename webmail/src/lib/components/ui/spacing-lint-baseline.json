@@ -2173,23 +2173,6 @@
 		"padding: 8px 12px",
 		"padding: 8px 12px"
 	],
-	"routes/admin/(mail)/queue/+page.svelte": [
-		"gap: 12px",
-		"gap: 12px",
-		"gap: 4px",
-		"gap: 6px",
-		"gap: 8px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin-bottom: 16px",
-		"margin-top: 14px",
-		"margin: 4px 0 0",
-		"max-width: 220px",
-		"max-width: 260px",
-		"max-width: 980px",
-		"padding: 4px 0",
-		"padding: 8px 12px"
-	],
 	"routes/admin/(mail)/retention/+page.svelte": [
 		"gap: 12px",
 		"gap: 12px",

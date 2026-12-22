@@ -1,324 +1,566 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { untrack } from 'svelte';
+	import { adminPermissions, authenticated, authGeneration, authIdentity, hasPermission, user } from '$lib/stores/auth';
 	import { adminFetch } from '$lib/admin/client';
+	import { getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import { parseError } from '$lib/errors';
-	import { Card, Table, Tabs, Badge, Button, EmptyState, ListSkeleton, showToast } from '$lib/components/ui';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
+	import { Badge, Button, Dialog, EmptyState, ListSkeleton, Table, Tabs, showToast } from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { formatNumber, t } from '$lib/i18n';
 
-	interface QueueItem {
+	type QueueItem = {
 		id: number;
 		messageId: string;
 		fromAddr: string;
 		recipients: string[];
 		status: string;
 		attemptCount: number;
-		nextAttemptAt: string;
 		lastError: string;
 		queuedAt: string;
-		mailboxId: number | null;
-	}
+	};
+	type Summary = {
+		pending: number;
+		deferred: number;
+		bouncedToday: number;
+		stuck: number;
+		oldestMinutes: string;
+	};
+	type Action = 'retry' | 'bounce';
+	type Issue = { id: number; kind: 'refused' | 'unknown' | 'changed'; reason?: string };
 
-	let items = $state<QueueItem[]>([]);
-	let summary = $state({ pending: 0, deferred: 0, bouncedToday: 0, stuck: 0, oldestMinutes: '0 min' });
-	let statusFilter = $state<string>('all');
-	let loading = $state(false);
-	let error = $state('');
-	let retrying = $state<Set<number>>(new Set());
+	const owner = $derived($authenticated && $user?.isAdmin ? $authGeneration + ':' + authIdentity($user) : '');
+	const canWrite = $derived(hasPermission($adminPermissions, 'queue.write'));
+	let statusFilter = $state('all');
+	let queue = $state.raw<{ items: QueueItem[]; summary: Summary } | null>(null);
+	let readError = $state.raw<unknown>(null);
+	let review = $state.raw<QueueItem | null>(null);
+	let writing = $state.raw<{ id: number; action: Action } | null>(null);
+	let issue = $state.raw<Issue | null>(null);
+	let reader: AbortController | undefined;
+	let lifetime = 0;
+	const loading = $derived(!queue && !readError);
+	const bouncing = $derived(writing?.action === 'bounce');
+	const locked = $derived(writing !== null || issue?.kind === 'unknown');
 
-	onMount(async () => {
-		await loadAll();
+	$effect(() => {
+		const actor = owner;
+		untrack(() => {
+			statusFilter = 'all';
+			queue = null;
+			readError = null;
+			review = null;
+			writing = null;
+			issue = null;
+			if (actor) void loadAll();
+		});
+		return () => {
+			lifetime++;
+			reader?.abort();
+		};
 	});
 
+	$effect(() => {
+		if (!canWrite && review && !writing) invalidateReview(review.id);
+	});
+
+	function invalidateReview(id: number) {
+		review = null;
+		issue = { kind: 'changed', id };
+	}
+
 	async function loadAll() {
-		loading = true;
-		error = '';
+		const actor = owner;
+		if (!actor) return;
+		reader?.abort();
+		const controller = new AbortController();
+		reader = controller;
+		const filter = statusFilter;
+		const current = () => !controller.signal.aborted && owner === actor && filter === statusFilter;
+		const previousIssue = issue;
+		if (review && !writing) invalidateReview(review.id);
+		queue = null;
+		readError = null;
 		try {
-			const [sRes, qRes] = await Promise.all([
-				adminFetch('/admin/queue/summary'),
-				adminFetch('/admin/queue?status=' + (statusFilter === 'all' ? '' : statusFilter) + '&limit=100')
+			const options = { signal: controller.signal };
+			const [stats, list] = await Promise.all([
+				adminFetch('/admin/queue/summary', options),
+				adminFetch('/admin/queue?status=' + (filter === 'all' ? '' : filter) + '&limit=100', options)
 			]);
-			summary = await sRes.json();
-			items = await qRes.json();
-		} catch (e) {
-			error = parseError(e).message;
-		} finally {
-			loading = false;
+			const [summary, items]: [Summary, QueueItem[]] = await Promise.all([stats.json(), list.json()]);
+			if (!current()) return;
+			// A rounded 64-bit ID must never become the target of a different write.
+			if (!summary || !Array.isArray(items) || items.some((item) => !Number.isSafeInteger(item.id) || item.id <= 0)) {
+				throw new Error(t('admin.queue.invalid'));
+			}
+			queue = { summary, items };
+			if (issue === previousIssue) issue = null;
+		} catch (error) {
+			// Only our own abort supersedes a read. A timeout is still a visible failure.
+			if (current()) readError = error;
 		}
 	}
 
-	async function retryItem(id: number) {
-		retrying = new Set(retrying).add(id);
+	function changeFilter(id: string) {
+		if (locked || statusFilter === id) return;
+		statusFilter = id;
+		void loadAll();
+	}
+
+	function canRetry(item: QueueItem) {
+		return item.status === 'pending' || item.status === 'deferred';
+	}
+
+	function canBounce(item: QueueItem) {
+		return item.status === 'deferred' || (item.status === 'pending' && item.attemptCount >= 10);
+	}
+
+	function startReview(item: QueueItem) {
+		if (!locked && canWrite && canBounce(item) && queue?.items.includes(item)) review = item;
+	}
+
+	function cancelReview() {
+		if (!writing) review = null;
+	}
+
+	async function submit(item: QueueItem, action: Action) {
+		if (locked) return;
+		// Rows belong to one immutable read. Even a refresh with the same ID invalidates the review.
+		const eligible = action === 'bounce' ? review === item && canBounce(item) : !review && canRetry(item);
+		if (!owner || !canWrite || !eligible || !queue?.items.includes(item)) {
+			invalidateReview(item.id);
+			return;
+		}
+		const actor = owner;
+		const session = lifetime;
+		const id = item.id;
+		const current = () => lifetime === session && owner === actor;
+		writing = { action, id };
+		issue = null;
 		try {
-			await adminFetch(`/admin/queue/${id}/retry`, { method: 'POST' });
-			await loadAll();
-			showToast('Retrying delivery now');
-		} catch (e) {
-			error = parseError(e).message;
+			const response = await adminFetch('/admin/queue/' + id + '/' + action, { method: 'POST' });
+			if (!current()) return;
+			if (response.status !== 204) {
+				issue = { id, kind: 'unknown' };
+				return;
+			}
+			const key = action === 'retry' ? 'admin.queue.scheduled' : 'admin.queue.bounced';
+			showToast(t(key, { id: String(id) }));
+			// A failed follow-up read must not suggest repeating a confirmed command.
+			void loadAll();
+		} catch (error) {
+			if (!current()) return;
+			const status = getUnavailableStatus(error);
+			const refused = status === 400 || status === 403 || status === 404;
+			issue = { id, kind: refused ? 'refused' : 'unknown', reason: errorMessage(error) };
 		} finally {
-			const next = new Set(retrying);
-			next.delete(id);
-			retrying = next;
+			if (current()) {
+				writing = null;
+				review = null;
+			}
 		}
 	}
 
-	async function bounceItem(id: number) {
-		retrying = new Set(retrying).add(id);
-		try {
-			await adminFetch(`/admin/queue/${id}/bounce`, { method: 'POST' });
-			await loadAll();
-			showToast('Released to recipient inbox', { actionLabel: 'Undo', onAction: async () => { await retryItem(id); } });
-		} catch (e) {
-			error = parseError(e).message;
-		} finally {
-			const next = new Set(retrying);
-			next.delete(id);
-			retrying = next;
-		}
+	function errorMessage(error: unknown) {
+		if (error instanceof DOMException && error.name === 'AbortError') return t('admin.queue.timeout');
+		if (error instanceof SyntaxError) return t('admin.queue.invalid');
+		return parseError(error).message;
 	}
 
 	function formatSince(iso: string) {
-		if (!iso) return '';
-		const seconds = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-		if (seconds < 60) return `${seconds}s ago`;
-		if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-		if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
-		return `${Math.floor(seconds / 86400)}d ago`;
+		const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+		if (!Number.isFinite(seconds)) return t('admin.queue.unknown');
+		if (seconds < 60) return t('admin.queue.age.seconds', { n: formatNumber(seconds) });
+		if (seconds < 3600) return t('admin.queue.age.minutes', { n: formatNumber(Math.floor(seconds / 60)) });
+		if (seconds < 86400) return t('admin.queue.age.hours', { n: formatNumber(Math.floor(seconds / 3600)) });
+		return t('admin.queue.age.days', { n: formatNumber(Math.floor(seconds / 86400)) });
 	}
 
-	function truncate(s: string, n: number) {
-		return s.length > n ? s.slice(0, n) + '...' : s;
+	function statusLabel(status: string) {
+		switch (status) {
+			case 'pending':
+			case 'deferred':
+			case 'sending':
+			case 'delivered':
+			case 'bounced':
+				return t('admin.queue.state.' + status);
+			default:
+				return status || t('admin.queue.unknown');
+		}
 	}
 
-	function statusBadgeVariant(status: string): 'info' | 'danger' | 'warning' | 'neutral' {
+	function statusBadgeVariant(status: string): 'info' | 'warning' | 'danger' | 'neutral' {
 		switch (status) {
 			case 'pending': return 'info';
 			case 'deferred': return 'warning';
-			case 'delivered': return 'neutral';
 			case 'bounced': return 'danger';
 			default: return 'neutral';
 		}
 	}
 
-	const tabItems: TabItem[] = $derived([
-		{ id: 'all', label: 'All', count: summary.pending + summary.deferred + summary.bouncedToday + summary.stuck },
-		{ id: 'pending', label: 'Pending', count: summary.pending },
-		{ id: 'deferred', label: 'Deferred', count: summary.deferred },
-		{ id: 'failed', label: 'Failed', count: summary.bouncedToday },
-		{ id: 'held', label: 'Held', count: summary.stuck },
+	const tabs: TabItem[] = $derived([
+		{ id: 'all', label: t('admin.queue.all') },
+		{ id: 'pending', label: t('admin.queue.stats.pending') },
+		{ id: 'deferred', label: t('admin.queue.stats.deferred') },
+		{ id: 'failed', label: t('admin.queue.filter.bounced') },
+		{ id: 'held', label: t('admin.queue.filter.held') }
 	]);
 
-	const COLUMNS: TableColumn[] = [
-		{ key: 'status', label: 'Status', sortable: false },
-		{ key: 'to', label: 'To', sortable: false, mono: true },
-		{ key: 'subject', label: 'Subject', sortable: false },
-		{ key: 'age', label: 'Age', sortable: false, mono: true },
-		{ key: 'detail', label: 'Detail', sortable: false },
-		{ key: 'actions', label: '', sortable: false },
-	];
+	const columns: TableColumn[] = $derived([
+		{ key: 'status', label: t('admin.common.status') },
+		{ key: 'envelope', label: t('admin.queue.envelope') },
+		{ key: 'age', label: t('admin.queue.age') },
+		{ key: 'detail', label: t('admin.queue.detail') },
+		{ key: 'actions', label: t('admin.common.actions') }
+	]);
 </script>
 
-<div class="sj-queue-page">
-	<header class="sj-page-head">
-		<div class="sj-page-head-left">
-			<h1>Mail queue</h1>
-			<p>Outbound deliveries and quarantine holds.</p>
+{#snippet envelope(item: QueueItem)}
+	<div class="envelope">
+		<strong>{t('admin.queue.item', { id: String(item.id) })}</strong>
+		<dl>
+			<div><dt>{t('admin.queue.from')}</dt><dd><bdi>{item.fromAddr || t('admin.queue.noSender')}</bdi></dd></div>
+			<div><dt>{t('admin.queue.to')}</dt><dd><bdi>{item.recipients.join(', ') || t('admin.queue.noRecipients')}</bdi></dd></div>
+		</dl>
+	</div>
+{/snippet}
+
+<div class="queue-page">
+	<header>
+		<div>
+			<h1>{t('admin.queue.title')}</h1>
+			<p>{t('admin.queue.subtitle')}</p>
 		</div>
-		<div class="sj-page-head-right">
-			<Button variant="secondary" size="sm" onclick={loadAll} disabled={loading}>Refresh</Button>
-		</div>
+		<Button variant="secondary" onclick={() => void loadAll()} disabled={loading || bouncing}>
+			{t('admin.common.refresh')}
+		</Button>
 	</header>
 
-	{#if error}
-		<div class="alert alert-danger">{error}</div>
+	<section aria-label={t('admin.queue.filter.status')} class="filters">
+		<Tabs items={tabs} active={statusFilter} disabled={locked} onChange={changeFilter} />
+	</section>
+
+	{#if issue}
+		<div class="action-error" role="alert" data-testid="queue-action-error">
+			<strong>{t(issue.kind === 'unknown' ? 'admin.queue.unknownOutcome' : 'admin.queue.' + issue.kind, { id: String(issue.id) })}</strong>
+			{#if issue.reason}<p>{issue.reason}</p>{/if}
+		</div>
 	{/if}
 
-	<div class="sj-stat-grid">
-		<Card>
-			{#snippet children()}
-				<div class="sj-stat">
-					<span class="sj-stat-label">Pending</span>
-					<span class="sj-stat-value">{summary.pending}</span>
+	{#if readError}
+		{#if isUnavailableError(readError)}
+			<AdminUnavailableState error={readError} onRetry={() => void loadAll()} />
+		{:else}
+			<ErrorFallback
+				error={readError}
+				surface="admin"
+				title={t('admin.queue.loadFailed')}
+				description={errorMessage(readError)}
+				onRetry={() => void loadAll()}
+			/>
+		{/if}
+	{:else if queue}
+		{@const stats = queue.summary}
+		<section aria-label={t('admin.queue.summary')}>
+			<dl class="summary">
+				<div><dt>{t('admin.queue.stats.pending')}</dt><dd>{formatNumber(stats.pending)}</dd></div>
+				<div><dt>{t('admin.queue.stats.deferred')}</dt><dd>{formatNumber(stats.deferred)}</dd></div>
+				<div><dt>{t('admin.queue.stats.bounced')}</dt><dd>{formatNumber(stats.bouncedToday)}</dd></div>
+				<div><dt>{t('admin.queue.stats.held')}</dt><dd>{formatNumber(stats.stuck)}</dd></div>
+				<div>
+					<dt>{t('admin.queue.stats.oldest')}</dt>
+					<dd>{t('admin.queue.stats.elapsed', { n: stats.oldestMinutes.replace(/ min$/, '') })}</dd>
 				</div>
-			{/snippet}
-		</Card>
-		<Card>
-			{#snippet children()}
-				<div class="sj-stat">
-					<span class="sj-stat-label">Deferred</span>
-					<span class="sj-stat-value sj-stat-value--warn">{summary.deferred}</span>
-				</div>
-			{/snippet}
-		</Card>
-		<Card>
-			{#snippet children()}
-				<div class="sj-stat">
-					<span class="sj-stat-label">Bounced (24h)</span>
-					<span class="sj-stat-value">{summary.bouncedToday}</span>
-				</div>
-			{/snippet}
-		</Card>
-		<Card>
-			{#snippet children()}
-				<div class="sj-stat">
-					<span class="sj-stat-label">Stuck (10+)</span>
-					<span class="sj-stat-value sj-stat-value--danger">{summary.stuck}</span>
-				</div>
-			{/snippet}
-		</Card>
-		<Card>
-			{#snippet children()}
-				<div class="sj-stat">
-					<span class="sj-stat-label">Oldest</span>
-					<span class="sj-stat-value">{summary.oldestMinutes}</span>
-				</div>
-			{/snippet}
-		</Card>
-	</div>
+			</dl>
+		</section>
 
-	<Tabs items={tabItems} active={statusFilter} onChange={(id: string) => { statusFilter = id; loadAll(); }} />
-
-	<div class="sj-queue-table-wrap">
-		<Card flush={true}>
-			{#if loading}
-				<ListSkeleton rows={5} variant="table" label={t('loading.admin')} />
-			{:else if items.length === 0}
-				<EmptyState title="Queue is empty." />
-			{:else}
-				{@const rows = items as unknown as Record<string, unknown>[]}
-				<Table columns={COLUMNS} rows={rows}>
-					{#snippet cell(row, col)}
-						{@const item = row as unknown as QueueItem}
-						{#if col.key === 'status'}
-							<Badge variant={statusBadgeVariant(item.status)} dot={true} label={item.status} />
-						{:else if col.key === 'to'}
-							{item.recipients?.slice(0, 2).join(', ') || ''}{item.recipients?.length > 2 ? ' +' + (item.recipients.length - 2) : ''}
-						{:else if col.key === 'subject'}
-							<span class="sj-subject-cell">{truncate(item.fromAddr + ' — ' + (item.recipients?.[0] || ''), 40)}</span>
-						{:else if col.key === 'age'}
-							{formatSince(item.queuedAt)}
-						{:else if col.key === 'detail'}
-							<span class="sj-detail-cell" class:sj-detail-cell--error={!!item.lastError}>
-								{truncate(item.lastError || `tries: ${item.attemptCount}`, 40)}
-							</span>
-						{:else if col.key === 'actions'}
-							<div class="sj-actions">
-								{#if item.status === 'deferred' || (item.attemptCount >= 10 && item.status === 'pending')}
-									<Button variant="secondary" size="sm" onclick={() => retryItem(item.id)} disabled={retrying.has(item.id) || !hasPermission($adminPermissions, 'queue.write')}>
-										{retrying.has(item.id) ? 'Retrying…' : 'Retry'}
-									</Button>
-									<Button variant="ghost" size="sm" onclick={() => bounceItem(item.id)} disabled={retrying.has(item.id) || !hasPermission($adminPermissions, 'queue.write')}>
-										Release
+		{#if queue.items.length === 0}
+			<EmptyState title={t('admin.queue.empty')} />
+		{:else}
+			{#if !canWrite}<p class="hint">{t('admin.queue.readOnly')}</p>{/if}
+			{#if writing?.action === 'retry'}
+				<p role="status">{t('admin.queue.retrying', { id: String(writing.id) })}</p>
+			{/if}
+			<div class="queue-list">
+				<Table
+					{columns}
+					rows={queue.items}
+					rowKey={(item) => String(item.id)}
+					scrollLabel={t('admin.queue.items')}
+				>
+					{#snippet cell(item, column)}
+						{#if column.key === 'status'}
+							<Badge variant={statusBadgeVariant(item.status)} dot={true} label={statusLabel(item.status)} />
+						{:else if column.key === 'envelope'}
+							{@render envelope(item)}
+						{:else if column.key === 'age'}
+							<span class="compact-label" aria-hidden="true">{column.label}</span>
+							<span>{formatSince(item.queuedAt)}</span>
+						{:else if column.key === 'detail'}
+							<div class="detail">
+								<span>{t('admin.queue.attempts', { n: formatNumber(item.attemptCount) })}</span>
+								{#if item.lastError}<bdi>{item.lastError}</bdi>{/if}
+							</div>
+						{:else if column.key === 'actions' && canRetry(item)}
+							<div class="actions">
+								<Button
+									variant="secondary"
+									data-testid={'queue-retry-' + item.id}
+									disabled={locked || !canWrite}
+									onclick={() => void submit(item, 'retry')}
+								>
+									{t('admin.queue.retry')}
+								</Button>
+								{#if canBounce(item)}
+									<Button
+										variant="ghost"
+										data-testid={'queue-bounce-' + item.id}
+										disabled={locked || !canWrite}
+										onclick={() => startReview(item)}
+									>
+										{t('admin.queue.bounce')}
 									</Button>
 								{/if}
 							</div>
 						{/if}
 					{/snippet}
 				</Table>
-			{/if}
-		</Card>
-	</div>
+			</div>
+		{/if}
+	{:else}
+		<ListSkeleton rows={5} variant="table" label={t('loading.admin')} />
+	{/if}
 </div>
 
+{#if review}
+	{@const target = review}
+	<Dialog
+		open={true}
+		title={t('admin.queue.confirm')}
+		focusableBody={true}
+		onClose={bouncing ? undefined : cancelReview}
+	>
+		{#snippet children()}
+			{@render envelope(target)}
+			<p class="consequence">{t('admin.queue.consequence')}</p>
+			{#if bouncing}<p role="status">{t('admin.queue.bouncing')}</p>{/if}
+		{/snippet}
+		{#snippet footer()}
+			<div class="confirmation">
+				<Button variant="secondary" onclick={cancelReview} disabled={bouncing}>{t('common.cancel')}</Button>
+				<Button
+					variant="danger"
+					data-testid="queue-confirm-bounce"
+					disabled={bouncing || !canWrite}
+					onclick={() => void submit(target, 'bounce')}
+				>
+					{t('admin.queue.confirm')}
+				</Button>
+			</div>
+		{/snippet}
+	</Dialog>
+{/if}
+
 <style>
-	.sj-queue-page {
-		max-width: 980px;
+	.queue-page {
+		container-type: inline-size;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--space-4);
+		max-width: 144ch;
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		overflow-wrap: anywhere;
 	}
-	.sj-page-head {
+
+	header {
 		display: flex;
 		align-items: flex-start;
-		gap: 12px;
-		margin-bottom: 16px;
-		flex-wrap: wrap;
+		justify-content: space-between;
+		gap: var(--space-3);
 	}
-	.sj-page-head-left {
-		flex: 1 1 260px;
-		min-width: 0;
-	}
-	.sj-page-head-left h1 {
+
+	header h1 {
 		margin: 0;
-		font-size: clamp(20px, 16px + 1.2vw, 24px);
-		font-weight: 600;
-		letter-spacing: var(--tracking-display);
-		color: var(--text-primary);
-	}
-	.sj-page-head-left p {
-		margin: 4px 0 0;
-		font-size: var(--text-sm);
-		color: var(--text-secondary);
-	}
-	.sj-page-head-right {
-		display: flex;
-		gap: 8px;
-		align-items: center;
-	}
-	.sj-stat-grid {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-		gap: 12px;
-		margin-bottom: 16px;
-	}
-	.sj-stat {
-		padding: 4px 0;
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-	}
-	.sj-stat-label {
-		font-size: var(--text-sm);
-		font-weight: 600;
-		color: var(--text-secondary);
-	}
-	.sj-stat-value {
 		font-size: var(--text-xl);
-		font-weight: 600;
+		letter-spacing: var(--tracking-heading);
+	}
+
+	header p,
+	.hint {
+		margin: var(--space-1) 0 0;
+		color: var(--text-secondary);
+	}
+
+	.filters :global(.tabs) {
+		flex-wrap: wrap;
+		row-gap: var(--space-1);
+	}
+
+	dl,
+	dd {
+		margin: 0;
+	}
+
+	.summary {
+		display: grid;
+		grid-template-columns: repeat(5, minmax(0, 1fr));
+		gap: var(--space-3);
+		padding: var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+	}
+
+	dt,
+	.compact-label,
+	.detail span {
+		color: var(--text-secondary);
+	}
+
+	.summary dd {
+		margin-top: var(--space-1);
+		font-size: var(--text-lg);
+		font-weight: var(--weight-semibold);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.queue-list {
+		min-width: 0;
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+	}
+
+	.envelope,
+	.detail {
+		display: grid;
+		gap: var(--space-1);
+		overflow-wrap: anywhere;
+		white-space: normal;
+		line-height: var(--leading-normal);
+	}
+
+	.envelope {
 		color: var(--text-primary);
-		font-family: var(--font-mono);
 	}
-	.sj-stat-value--warn {
-		color: var(--warning-fg);
+
+	.envelope dl > div {
+		display: grid;
+		grid-template-columns: 6ch minmax(0, 1fr);
+		gap: var(--space-2);
 	}
-	.sj-stat-value--danger {
+
+	.detail bdi {
 		color: var(--danger-fg);
 	}
-	.sj-queue-table-wrap {
-		margin-top: 14px;
-	}
-	.sj-subject-cell {
-		max-width: 220px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		display: block;
-	}
-	.sj-detail-cell {
-		max-width: 260px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		display: block;
-		font-size: var(--text-2xs);
-		font-family: var(--font-mono);
-		color: var(--text-tertiary);
-	}
-	.sj-detail-cell--error {
-		color: var(--danger-fg);
-	}
-	.sj-actions {
+
+	.actions,
+	.confirmation {
 		display: flex;
-		gap: 4px;
+		flex-wrap: wrap;
+		align-items: center;
 		justify-content: flex-end;
+		gap: var(--space-2);
 	}
-	.alert {
-		padding: 8px 12px;
-		border-radius: var(--radius-sm);
-		margin-bottom: 12px;
-		font-size: var(--text-sm);
+
+	.actions {
+		padding-block: var(--space-1);
 	}
-	.alert-danger {
+
+	.compact-label {
+		display: none;
+	}
+
+	.action-error {
+		padding: var(--space-3);
+		border: 1px solid var(--danger-fg);
+		border-radius: var(--radius-md);
 		background: var(--danger-bg);
 		color: var(--danger-fg);
-		border: 1px solid var(--danger-fg);
+	}
+
+	.action-error p {
+		margin: var(--space-1) 0 0;
+	}
+
+	.consequence {
+		margin: var(--space-4) 0 0;
+		color: var(--text-primary);
+	}
+
+	@container (max-width: 870px) {
+		.summary {
+			grid-template-columns: repeat(auto-fit, minmax(min(100%, 15ch), 1fr));
+		}
+
+		.queue-list :global(.sj-table),
+		.queue-list :global(.sj-table tbody) {
+			display: block;
+		}
+
+		.queue-list :global(.sj-table thead) {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip-path: inset(50%);
+		}
+
+		.queue-list :global(.sj-table tbody tr) {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) auto;
+			gap: var(--space-2);
+			padding: var(--space-3);
+			border-bottom: 1px solid var(--border-default);
+		}
+
+		.queue-list :global(.sj-table td) {
+			padding: 0;
+			height: auto;
+			border: none;
+			white-space: normal;
+			grid-column: 1 / -1;
+		}
+
+		.queue-list :global(.sj-table td:first-child) {
+			grid-column: 1;
+			grid-row: 1;
+		}
+
+		.queue-list :global(.sj-table td:nth-child(3)) {
+			grid-column: 2;
+			grid-row: 1;
+		}
+
+		.compact-label {
+			display: inline;
+			margin-inline-end: var(--space-1);
+		}
+
+		.actions {
+			justify-content: flex-start;
+		}
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.queue-page :global(.sj-btn),
+		.filters :global(.tab),
+		.confirmation :global(.sj-btn) {
+			height: auto;
+			min-height: var(--touch-target-min);
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.filters :global([aria-selected="true"]) {
+			background-color: Highlight;
+			color: HighlightText;
+		}
 	}
 </style>
