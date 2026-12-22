@@ -113,11 +113,26 @@ test.describe('Accessibility basics (login page)', () => {
     await expectVisibleFocusOutline(page, emailInput);
     await expectVisibleFocusOutline(page, passwordInput);
 
+    // The static server deliberately answers unknown discovery requests with a 404.
+    // Keep the browser error guard active while exercising the successful form state.
+    const origin = new URL(page.url()).origin;
+    const discovery = new URL('/api/discover?domain=test.local', origin).href;
+    let reads = 0;
+    await page.route(discovery, async (route) => {
+      expect(route.request().method()).toBe('GET');
+      reads += 1;
+      await route.fulfill({ status: 200, json: { url: origin, login_field: 'email' } });
+    });
+    const discovered = page.waitForResponse(discovery);
+
     // Continue stays disabled until both fields have text; populate to test enabled button focus.
     await emailInput.fill('alice@test.local');
     await passwordInput.fill('TestPass123!');
     await expect(continueBtn).toBeEnabled();
+    const response = await discovered;
+    expect(response.status()).toBe(200);
     await expectVisibleFocusOutline(page, continueBtn);
+    expect(reads).toBe(1);
   });
 });
 
