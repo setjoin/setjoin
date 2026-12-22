@@ -125,8 +125,8 @@
 		background: var(--surface-selected);
 	}
 	.chevron {
-		width: var(--space-5);
-		height: var(--space-5);
+		width: var(--control-height-sm);
+		height: var(--control-height-sm);
 		border: none;
 		background: none;
 		cursor: pointer;
@@ -143,10 +143,11 @@
 		box-shadow: var(--focus-ring);
 	}
 	.chevron-placeholder {
-		width: var(--space-5);
+		width: var(--control-height-sm);
 		flex-shrink: 0;
 	}
 	.tree-label {
+		min-height: var(--control-height-sm);
 		border: none;
 		background: none;
 		cursor: pointer;
@@ -179,6 +180,10 @@
 	}
 
 	@media (max-width: 767px), (pointer: coarse) {
+		.chevron-placeholder {
+			width: var(--touch-target-min);
+		}
+
 		.tree-label,
 		.chevron {
 			min-width: var(--touch-target-min);

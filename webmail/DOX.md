@@ -422,7 +422,18 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 - **vCard import**: import button → `fetch('/carddav/.../import')`.
 - **Contact import — CSV + vCard (A4)**: "Import CSV" topbar button opens `CsvImportModal.svelte`, which handles **both** `.csv` and `.vcf` (file `accept=".csv,.vcf,text/csv,text/vcard"`; it branches on the chosen file's extension via a `format` state). **CSV** is the 3-step wizard: step 1 POSTs the file to `/contacts/import/csv/preview` (multipart) for `{headers, mapping, sample}`; step 2 lets the user correct the auto-mapping per target field (firstName/lastName/fullName/email/company/jobTitle/phone/notes, index `-1` = not imported) + a dedupe `strategy` (`skip`/`overwrite`); step 3 POSTs file+`addressBookId`+`strategy`+`mapping` JSON to `/contacts/import/csv`. **vCard** is self-describing → it SKIPS the preview/column-map step (no `mapping`), reusing the same `map` step for just the strategy picker (+ a `contacts.vcf.hint` line), then POSTs file+`addressBookId`+`strategy` to `/contacts/import/vcf`. Both show `{imported, skipped, errors}` and emit `onDone` so ContactsApp refreshes. Backend (Go `internal/contacts` handler → `internal/migration` `ImportCSV`/`ImportVCF`) owns parsing + address-book ownership checks; on `imported>0` the handler bumps the contact state token (`notify_contact_state`) so other sessions / `Contact/changes` see the new rows. Keys: `contacts.import.{title,choose_file}`, `contacts.vcf.hint`.
 - **Personal contact groups (A4)**: a "Groups" sidebar section (non-directory view) lists user-created groups with member counts; "New group" + per-group edit/delete open `ContactGroupModal.svelte` (name + member picker over the `contacts` store list + a free-email input; computes an add/remove member delta on save). Selecting a group filters the main pane to its expanded recipients via `expandGroup`. Backed by the `contactGroups` store and the `ContactGroup/*` JMAP methods. Distinct from admin/SCIM org distribution lists — these are strictly per-mailbox.
-- **Find & merge duplicates**: a "Find duplicates" topbar button (non-directory, non-GAL view) calls the store's `findDuplicates()` and switches the main pane to a duplicates view. Each cluster (contacts sharing an email) renders the involved contacts as radio-selectable cards (default keeper = the fuller card by `completeness()`), a shared-email header, and a **Merge** button. Merge drops the first non-kept member into the keeper (`store.merge(keepId, dropId)`), toasts, then refreshes the list + re-detects; clusters >2 merge one pair and re-detect. Backed by `duplicates`/`duplicateContacts` stores over the `ContactCard/findDuplicates` + `ContactCard/merge` JMAP methods. Labels: `contacts.duplicates.*` (en/de/zh).
+- **Find and merge duplicates** shows a cluster of contacts sharing an address.
+  Review one keeper and one removed entry at a time. A changed cluster or
+  login invalidates confirmation. Check the exact keeper returned by
+  `ContactCard/merge` before reloading. A failed reload after confirmation
+  offers a read retry without repeating the write. Recheck larger groups
+  after each pair. Verify the [JMAP results](src/lib/jmap/client.contract.test.ts)
+  and the [editor](src/lib/components/ContactsApp.test.ts).
+- Narrow views expose address books, groups and the global address list
+  through Browse. On close, distinguish unmodified forms from pending edits.
+  Keep valid inputs when another email or phone needs correction. Confirm
+  the exact contact or group before deletion. Discard old results after a
+  login change, including outstanding loads and confirmations.
 - **View modes**: list vs. grid toggle.
 - **Search**: `searchText` filters contacts; debounced query.
 - **OrgChart** (`OrgChart.svelte`): organizational chart component.
@@ -456,6 +467,11 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 ---
 
 ### Directory (`src/routes/directory/+page.svelte`)
+
+Select a department to load members. Only a successful, empty response
+means the department has no members. Retry a failed page against the same
+department. Ignore late results from earlier selections. In narrow views,
+keep a way back to the tree. See the [directory tests](src/routes/directory/directory.test.ts).
 
 - Standalone directory browser; org-chart + member list view of the company directory.
 - Uses `DirectorySidebar` + `DirectoryMemberList` components and `src/lib/stores/directory.ts`.
