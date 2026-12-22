@@ -286,6 +286,41 @@ describe('personal routing and reconciliation',()=>{
 		expect(await api.pending(lease)).toMatchObject({incomplete:true,rows:[{personal:true,id:1}]});
 		expect(await store.listPendingOps()).toEqual([]);
 	});
+	// #756, Webmail DOX: historical primary edits protect cached messages
+	// without granting any current login the right to replay or settle them.
+	it('withholds unowned null-account handles while preserving the mapped inbound barrier', async () => {
+		const { queue, issues, db, lease, store, api } = setup();
+		const unowned = text(JSON.stringify(action.payload));
+		queue[0].payload = issues[0].payload = unowned;
+		const original = structuredClone({ queue, issues });
+		for (const current of [lease, { ...lease, userId: 23, mailboxId: '42' }, lease]) {
+			expect(await store.pendingMessageIds(current)).toEqual(new Set(['tmp_draft', 'server-id']));
+			expect(await store.pendingMessageIds()).toEqual(new Set(['tmp_draft', 'server-id']));
+			expect(await api.issues(current)).toEqual({ rows: [], incomplete: false });
+			expect({
+				personal: await api.pending(current),
+				legacy: await store.listPendingOps()
+			}).toEqual({ personal: { rows: [], incomplete: false, unsettled: 0 }, legacy: [] });
+		}
+		expect({ queue, issues }).toEqual(original);
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		expect(db.exec).not.toHaveBeenCalled();
+	});
+
+	it('skips only the unowned primary row in a mixed scan and preserves the order of valid neighbors', async () => {
+		const { queue, lease, store, api } = setup();
+		queue.push(
+			{ ...pending, id: 2, payload: text(JSON.stringify(action.payload)) },
+			{ ...pending, id: 3, payload: text(JSON.stringify({ id: 'delegated', patch: {}, acct: '22' })) },
+			{ ...pending, id: 4, payload: text(JSON.stringify({ id: 'quarantine', patch: {} })) }
+		);
+		const mixed = await api.pending(lease);
+		expect(mixed.incomplete).toBe(false);
+		expect(mixed.unsettled).toBe(0);
+		expect(mixed.rows.map(row => [row.id, row.personal])).toEqual([[1, true], [3, false], [4, false]]);
+		expect((await store.listPendingOps()).map(row => row.id)).toEqual([3, 4]);
+	});
+
 	it('keeps explicit and missing-acct legacy disposition isolated; only the original object can settle',async()=>{
 		const { queue, db, lease, store, api } = setup();
 		queue.push({...pending,id:2,payload:text(JSON.stringify({...action.payload,id:'msg-1',acct:'acct-delegate'}))},

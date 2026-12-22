@@ -44,6 +44,12 @@ type Ticket = ReturnType<typeof capture>;
 type Evidence = { ticket: Ticket; serial: symbol; source: Issue | Operation };
 type Columns = Record<string, unknown>;
 
+// Historical null overrides have no known primary. Withhold replay handles
+// in both scans while keeping these edits in the inbound deletion barrier.
+function unownedPrimary(owner: Owner | undefined, payload: Record<string, unknown>): boolean {
+	return !owner && Object.hasOwn(payload, 'acct') && payload.acct === null;
+}
+
 function timestamp() {
 	const at = Date.now();
 	if (!Number.isSafeInteger(at) || at < 0) unavailable();
@@ -284,6 +290,7 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 				try {
 					const { source, owner, data } = operation(record);
 					if (source.status === 'failed' || (owner && !sameOwner(owner, lease))) continue;
+					if (unownedPrimary(owner, data)) continue;
 					const id = key(source, ticket);
 					if (owner) seen.add(id);
 					if (source.status === 'awaiting_receipt') { unsettled++; continue; }
@@ -359,6 +366,7 @@ export function makeQueueStorage(db: OfflineDbBridge) {
 			for (const record of await read(sql.pendingSql)) {
 				try {
 					const { source, owner, data } = operation(record);
+					if (unownedPrimary(owner, data)) continue;
 					if (!owner && source.status === 'pending') rows.push(oldHandle(source, data));
 				} catch {
 					// Ambiguous rows cannot be handed to the compatibility dispatcher.
