@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { test, expect } from './fixtures/test';
 import {
 	HANDOFF_URL,
@@ -102,6 +104,203 @@ test.describe('CSP — script-src hash lockdown (M9)', () => {
 		expect(scriptSrc, `meta script-src regressed after the Drive P3 delta: "${scriptSrc}"`).not.toContain(
 			'unsafe-inline',
 		);
+	});
+});
+
+// Exercise the shipped standalone reader in the static PR lane. All six responses
+// come from this checkout. No gateway, storage state, remote resource or API call.
+test.describe('Public API reference', () => {
+	test.use({
+		viewport: { width: 390, height: 844 },
+		storageState: { cookies: [], origins: [] },
+		offline: true,
+		serviceWorkers: 'block',
+	});
+
+	test.beforeEach(async ({ context, page }, testInfo) => {
+		const root = resolve(testInfo.project.testDir, '../..');
+		const domain = 'server/crates/domains/static';
+		const origin = 'https://docs.invalid';
+		const assets = new Map<string, [string, string]>([
+			['/api/docs', ['text/html; charset=utf-8', domain + '/src/redoc.html']],
+			['/api/redoc.standalone.js', ['application/javascript', 'api/redoc.standalone.js']],
+			['/api/openapi.yaml', ['application/yaml', domain + '/assets/openapi.public.yaml']],
+			['/api/logo.svg', ['image/svg+xml', 'api/logo.svg']],
+			['/api/fonts/ibm-plex-sans-400.woff2', ['font/woff2', 'api/ibm-plex-sans-400.woff2']],
+			['/api/fonts/ibm-plex-sans-500.woff2', ['font/woff2', 'api/ibm-plex-sans-500.woff2']],
+		]);
+		// Mirror the gateway HTTPS policy in http-wire/src/response.rs. The real
+		// response allows HTTPS images, so intercept and reject any external attempt.
+		const policy = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; " +
+			"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; " +
+			"connect-src 'self' wss: https:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; " +
+			"base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';";
+		const loaded = new Set<string>();
+		const unexpected: string[] = [];
+		await context.routeWebSocket('**/*', (socket) => {
+			unexpected.push('WebSocket');
+			return socket.close();
+		});
+		await context.route('**/*', async (route) => {
+			const request = route.request();
+			const url = new URL(request.url());
+			const asset = assets.get(url.pathname);
+			if (request.method() !== 'GET' || url.origin !== origin || !asset) {
+				unexpected.push(request.resourceType());
+				return route.abort('blockedbyclient');
+			}
+			loaded.add(url.pathname);
+			await route.fulfill({
+				contentType: asset[0],
+				headers: { 'content-security-policy': policy },
+				body: await readFile(resolve(root, asset[1])),
+			});
+		});
+		await page.goto(origin + '/api/docs');
+		await expect(page.getByRole('button', { name: 'Navigation' })).toBeVisible();
+		await expect(page.locator('.api-content h1')).toBeVisible();
+		await page.evaluate(() => document.fonts.ready.then(() => undefined));
+		await expect.poll(() => [...loaded].sort()).toEqual([...assets.keys()].sort());
+		await expect(page.locator('redoc img[src^="http"]')).toHaveCount(0);
+		expect(unexpected).toEqual([]);
+	});
+
+	test('keyboard navigation closes on Escape and moves focus to the chosen operation on Space', async ({ page }) => {
+		const toggle = page.getByRole('button', { name: 'Navigation' });
+		const menu = page.locator('#docs-menu');
+		const article = page.locator('.api-content');
+		await toggle.press('Enter');
+		await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+		await expect(article).toHaveJSProperty('inert', true);
+		await expect(menu.getByRole('textbox', { name: 'Search' })).toBeFocused();
+		await expect(menu.getByRole('link', { name: 'API docs by Redocly' })).toBeVisible();
+		await page.keyboard.press('Escape');
+		await expect(menu).toBeHidden();
+		await expect(article).toHaveJSProperty('inert', false);
+		await expect(toggle).toBeFocused();
+
+		// Space must still perform the native action on the disclosure button.
+		await page.keyboard.press('Space');
+		const group = menu.getByRole('menuitem', { name: 'auth', exact: true });
+		await expect(group).toBeVisible();
+		await group.press('Enter');
+		const operation = group.locator('li[data-item-id]').first();
+		await expect(operation).toBeVisible();
+		const id = await operation.getAttribute('data-item-id');
+		expect(id).toBeTruthy();
+		const heading = article.locator('[id=' + JSON.stringify(id) + '] h2').first();
+		await operation.focus();
+		await page.evaluate(() => {
+			window.addEventListener('keydown', (event) => {
+				requestAnimationFrame(() => {
+					document.documentElement.dataset.spacePrevented = String(event.key === ' ' && event.defaultPrevented);
+				});
+			}, { capture: true, once: true });
+		});
+		await page.keyboard.press('Space');
+		await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+		await expect(menu).toBeHidden();
+		await expect(article).toHaveJSProperty('inert', false);
+		await expect(heading).toHaveAttribute('aria-level', '3');
+		await expect(heading).toBeFocused();
+		await expect(page.locator('html')).toHaveAttribute('data-space-prevented', 'true');
+		await expect(heading).toBeInViewport();
+	});
+
+	test('format changes keep a visible focus on the new selector without stealing a later move', async ({ page }) => {
+		const article = page.locator('.api-content');
+		const format = article.getByRole('combobox', { name: 'Content type for Query or export the Drive audit log' });
+		await expect(format).toHaveValue('application/json');
+		await format.evaluate((field) => field.setAttribute('data-original-control', 'true'));
+		await format.focus();
+		await page.keyboard.press('End');
+		await expect(format).toHaveValue('text/csv');
+		await expect(format).not.toHaveAttribute('data-original-control', 'true');
+		await expect(format).toBeFocused();
+		await expect(format.locator('..')).toHaveCSS('outline-style', 'solid');
+		await page.keyboard.press('Home');
+		await expect(format).toHaveValue('application/json');
+		await expect(format).toBeFocused();
+		await expect(format.locator('..')).toHaveCSS('outline-width', '3px');
+		await page.keyboard.press('Tab');
+		await expect(article.locator('button:focus-visible')).toBeFocused();
+
+		// A separate user action during the change owns focus, even after remount.
+		await format.focus();
+		const link = article.locator('a[href]').first();
+		await link.evaluate((element) => {
+			window.addEventListener('change', () => element.focus({ preventScroll: true }), { once: true });
+		});
+		await page.keyboard.press('End');
+		await expect(format).toHaveValue('text/csv');
+		await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+		await expect(link).toBeFocused();
+	});
+
+	test('reference search stays local and opens a matching operation from the keyboard', async ({ page }) => {
+		const requests: string[] = [];
+		page.on('request', (request) => requests.push(request.resourceType()));
+		const toggle = page.getByRole('button', { name: 'Navigation' });
+		const menu = page.locator('#docs-menu');
+		const search = menu.getByRole('textbox', { name: 'Search', exact: true });
+		const results = menu.getByRole('list', { name: 'Search results' });
+		const title = 'Read exact effective and configured access for a Drive node';
+		const heading = page.locator('.api-content h2').filter({ hasText: title });
+		const anchor = await heading.evaluate((element) => {
+			const section = element.closest('[data-section-id]');
+			if (!section?.id) throw new Error('The Drive operation needs a documentation anchor');
+			return decodeURIComponent(section.id);
+		});
+		const operation = results.getByRole('link', { name: /Read exact effective and configured access/ });
+
+		// Searching, clearing and closing should leave the reader in the same place.
+		await page.locator('.api-content h2').filter({ hasText: 'Query or export the Drive audit log' }).scrollIntoViewIfNeeded();
+		const position = await page.evaluate(() => window.scrollY);
+		expect(position).toBeGreaterThan(0);
+		await toggle.press('Enter');
+		await expect(search).toBeFocused();
+		await search.fill('not-an-operation-in-the-public-spec');
+		await expect(menu.getByRole('status')).toHaveText('No results found');
+		await expect(results.getByRole('link')).toHaveCount(0);
+		await menu.getByRole('button', { name: 'Clear search' }).press('Enter');
+		await expect(search).toHaveValue('');
+		await expect(search).toBeFocused();
+		await expect(results).toBeHidden();
+		await page.keyboard.press('Escape');
+		await expect(toggle).toBeFocused();
+		expect(await page.evaluate(() => window.scrollY)).toBe(position);
+
+		await page.keyboard.press('Enter');
+		await search.fill('EXACT EFFECTIVE');
+		await expect(operation).toBeVisible();
+		await search.clear();
+		await expect(results).toBeHidden();
+		await search.fill('reducer-computed capabilities');
+		await expect(operation).toBeVisible();
+		await search.clear();
+		await expect(results).toBeHidden();
+		await search.fill('/api/drive/nodes/{id}/access');
+		await expect(operation).toBeVisible();
+		await expect(operation).toHaveAttribute('href', /^#/);
+		await search.press('ArrowDown');
+		await expect(operation).toBeFocused();
+		await expect(operation).toHaveCSS('outline-style', 'solid');
+		await page.keyboard.press('Enter');
+		await expect(menu).toBeHidden();
+		await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+		await expect(heading).toBeFocused();
+		await expect(heading).toBeInViewport();
+		await expect.poll(() => page.evaluate(() => decodeURIComponent(location.hash.slice(1)))).toBe(anchor);
+
+		// The wide sidebar also indexes the existing top-level tag descriptions.
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await expect(toggle).toBeHidden();
+		await search.fill('SCIM 2.0 provisioning');
+		await expect(results.getByRole('link', { name: 'scim', exact: true })).toBeVisible();
+		await search.press('Escape');
+		await expect(search).toHaveValue('');
+		await expect(search).toBeFocused();
+		expect(requests).toEqual([]);
 	});
 });
 

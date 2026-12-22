@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { t } from '$lib/i18n';
 	import { onMount } from 'svelte';
 	import { parseError } from '$lib/errors';
 	import {
@@ -128,19 +129,25 @@ import Icon from '$lib/components/Icon.svelte';
 {/if}
 
 <div class="filters">
-	<select class="input" style="width:auto" bind:value={filterPlatform}>
-		<option value="">All platforms</option>
-		{#each platforms as p}
-			<option value={p}>{p}</option>
-		{/each}
-	</select>
-	<select class="input" style="width:auto" bind:value={filterCompliance}>
-		<option value="">All statuses</option>
-		<option value="compliant">Compliant</option>
-		<option value="non_compliant">Non-compliant</option>
-		<option value="grace">Grace period</option>
-		<option value="quarantined">Quarantined</option>
-	</select>
+	<label class="sj-filter-field" for="devices-platform">
+		<span>{t('admin.filter.platform')}</span>
+		<select id="devices-platform" class="input" style="width:auto" bind:value={filterPlatform}>
+			<option value="">All platforms</option>
+			{#each platforms as p}
+				<option value={p}>{p}</option>
+			{/each}
+		</select>
+	</label>
+	<label class="sj-filter-field" for="devices-compliance">
+		<span>{t('admin.filter.compliance')}</span>
+		<select id="devices-compliance" class="input" style="width:auto" bind:value={filterCompliance}>
+			<option value="">All statuses</option>
+			<option value="compliant">Compliant</option>
+			<option value="non_compliant">Non-compliant</option>
+			<option value="grace">Grace period</option>
+			<option value="quarantined">Quarantined</option>
+		</select>
+	</label>
 
 	{#if selectedIds.size > 0}
 		<div class="bulk-actions">
@@ -189,13 +196,13 @@ import Icon from '$lib/components/Icon.svelte';
 									checked={selectedIds.has(d.id)}
 									onchange={() => toggleSelect(d.id)} />
 							</td>
-							<td style="font-family:var(--font-mono); font-size:var(--font-size-xs)">{d.id}</td>
+							<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{d.id}</td>
 							<td>
 								<a href="/admin/mam/devices/{d.id}" class="link">{d.device_name || '–'}</a>
 							</td>
 							<td>{d.platform}</td>
-							<td style="font-size:var(--font-size-xs)">{d.os_version || '–'}</td>
-							<td style="font-size:var(--font-size-xs)">{d.app_version || '–'}</td>
+							<td style="font-size:var(--text-sm)">{d.os_version || '–'}</td>
+							<td style="font-size:var(--text-sm)">{d.app_version || '–'}</td>
 							<td>
 								{#if d.compliance_status === 'compliant'}
 									<span class="badge badge-green">Compliant</span>
@@ -209,7 +216,7 @@ import Icon from '$lib/components/Icon.svelte';
 									<span class="badge badge-gray">{d.compliance_status || '–'}</span>
 								{/if}
 							</td>
-							<td style="font-size:var(--font-size-xs); color:var(--gray-500)">
+							<td style="font-size:var(--text-sm); color:var(--text-secondary)">
 								{d.last_checkin_at ? new Date(d.last_checkin_at).toLocaleString() : 'Never'}
 							</td>
 							<td>
@@ -234,8 +241,8 @@ import Icon from '$lib/components/Icon.svelte';
 
 <style>
 	.subtitle {
-		font-size: var(--font-size-sm);
-		color: var(--gray-500);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 		margin-top: 0.15rem;
 	}
 	.header-actions { display: flex; align-items: center; gap: 1rem; }
@@ -247,22 +254,23 @@ import Icon from '$lib/components/Icon.svelte';
 		margin-left: auto;
 	}
 	.bulk-count {
-		font-size: var(--font-size-sm);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		color: var(--gray-700);
+		color: var(--text-primary);
 	}
 	.actions { display: flex; gap: 0.25rem; }
 	.link {
-		color: var(--app-mail);
+		color: var(--link);
 		text-decoration: none;
 		font-weight: var(--weight-medium);
 	}
+	.link:visited { color: var(--link-visited); }
 	.link:hover { text-decoration: underline; }
 	.alert {
 		padding: 0.65rem 1rem;
 		border-radius: var(--radius-md);
 		margin-bottom: 1rem;
-		font-size: var(--font-size-sm);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 	}
 	.alert-danger {

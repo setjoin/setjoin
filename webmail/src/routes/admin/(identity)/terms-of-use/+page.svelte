@@ -276,7 +276,7 @@
 	}
 	.tou-name { max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
 	.tou-actions { display: flex; gap: 4px; }
-	.sj-muted { color: var(--text-tertiary); font-size: var(--text-xs); }
+	.sj-muted { color: var(--text-caption); font-size: var(--text-xs); }
 
 	.sj-form { display: flex; flex-direction: column; gap: 12px; }
 	.tou-version-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
