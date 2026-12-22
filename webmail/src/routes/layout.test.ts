@@ -18,7 +18,7 @@ import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$l
 import { composeStore } from '$lib/stores/compose';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
-import { showToast, clearToasts } from '$lib/components/ui';
+import { Toast, showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { bootstrapLocale, locale, setLocale } from '$lib/i18n';
@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 
 // Import the layout under test
 import Layout from './+layout.svelte';
+import ToastHostFixture from './ToastHostFixture.svelte';
 
 // Mutable page ref provided by the mock in vitest.setup.ts
 const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
@@ -916,6 +917,58 @@ describe('Root Toast mount', () => {
 		clearToasts();
 	});
 
+	it('renders a route-level toast host once inside Layout without duplicating the root toast', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+
+		const onAction = vi.fn();
+		const message = 'Synthetic route toast archived';
+		const { getAllByText, getAllByRole, queryByText, unmount } = render(ToastHostFixture);
+
+		showToast(message, { actionLabel: 'Undo', onAction, durationMs: 0 });
+
+		await waitFor(() => {
+			expect(getAllByText(message).length).toBeGreaterThan(0);
+		});
+
+		expect(getAllByText(message)).toHaveLength(1);
+		const announcements = getAllByRole('status').filter((node) => node.textContent?.includes(message) === true);
+		expect(announcements).toHaveLength(1);
+		const undoButtons = getAllByRole('button', { name: 'Undo' });
+		expect(undoButtons).toHaveLength(1);
+
+		await fireEvent.click(undoButtons[0]);
+		expect(onAction).toHaveBeenCalledTimes(1);
+		await waitFor(() => {
+			expect(queryByText(message)).toBeNull();
+		});
+		unmount();
+	});
+
+	it('keeps a standalone toast host rendering one notification and one live announcement', async () => {
+		const onAction = vi.fn();
+		const message = 'Synthetic standalone toast archived';
+		const { getAllByText, getAllByRole, queryByText, unmount } = render(Toast);
+
+		showToast(message, { actionLabel: 'Undo', onAction, durationMs: 0 });
+
+		await waitFor(() => {
+			expect(getAllByText(message).length).toBeGreaterThan(0);
+		});
+
+		expect(getAllByText(message)).toHaveLength(1);
+		const announcements = getAllByRole('status').filter((node) => node.textContent?.includes(message) === true);
+		expect(announcements).toHaveLength(1);
+		const undoButtons = getAllByRole('button', { name: 'Undo' });
+		expect(undoButtons).toHaveLength(1);
+
+		await fireEvent.click(undoButtons[0]);
+		expect(onAction).toHaveBeenCalledTimes(1);
+		await waitFor(() => {
+			expect(queryByText(message)).toBeNull();
+		});
+		unmount();
+	});
 	it('mounts Toast with live regions on public unauthenticated routes without shell rail inset', async () => {
 		setPathname('/book/alice');
 		setUnauthenticated();
