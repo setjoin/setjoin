@@ -211,17 +211,17 @@ describe("Office provider qualification UI", () => {
     const dialog = screen.getByRole("dialog", {
       name: "Connect an existing Collabora provider",
     });
-    await fireEvent.input(within(dialog).getByLabelText(/proof discovery url/i), {
+    await fireEvent.input(within(dialog).getByLabelText("WOPI discovery URL (HTTPS)"), {
       target: { value: "https://discovery.example.test/v1" },
     });
-    await fireEvent.input(within(dialog).getByLabelText(/wopi public base url/i), {
+    await fireEvent.input(within(dialog).getByLabelText("Public Setjoin WOPI base URL (HTTPS)"), {
       target: { value: "https://wopi.example.test/base" },
     });
-    await fireEvent.input(within(dialog).getByLabelText(/build id/i), {
+    await fireEvent.input(within(dialog).getByLabelText("Exact build ID"), {
       target: { value: "25.04" },
     });
     await fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
-    await fireEvent.input(within(dialog).getByLabelText(/private allow hosts/i), {
+    await fireEvent.input(within(dialog).getByLabelText("Private target hosts (comma separated)"), {
       target: { value: "office.example.test" },
     });
     await fireEvent.input(within(dialog).getByLabelText("Audit reason"), {
@@ -229,14 +229,14 @@ describe("Office provider qualification UI", () => {
     });
     await fireEvent.click(within(dialog).getByRole("button", { name: /back|previous/i }));
     expect(within(dialog).getByRole("heading", { name: "Endpoints" })).toBeInTheDocument();
-    expect(within(dialog).getByLabelText(/proof discovery url/i)).toHaveValue("https://discovery.example.test/v1");
-    expect(within(dialog).getByLabelText(/wopi public base url/i)).toHaveValue("https://wopi.example.test/base");
-    expect(within(dialog).getByLabelText(/build id/i)).toHaveValue("25.04");
-    await fireEvent.input(within(dialog).getByLabelText(/proof discovery url/i), {
+    expect(within(dialog).getByLabelText("WOPI discovery URL (HTTPS)")).toHaveValue("https://discovery.example.test/v1");
+    expect(within(dialog).getByLabelText("Public Setjoin WOPI base URL (HTTPS)")).toHaveValue("https://wopi.example.test/base");
+    expect(within(dialog).getByLabelText("Exact build ID")).toHaveValue("25.04");
+    await fireEvent.input(within(dialog).getByLabelText("WOPI discovery URL (HTTPS)"), {
       target: { value: "https://discovery.example.test/v2" },
     });
     await fireEvent.click(within(dialog).getByRole("button", { name: "Next" }));
-    expect(within(dialog).getByLabelText(/private allow hosts/i)).toHaveValue("office.example.test");
+    expect(within(dialog).getByLabelText("Private target hosts (comma separated)")).toHaveValue("office.example.test");
     expect(within(dialog).getByLabelText("Audit reason")).toHaveValue("correct provider endpoint");
     await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog", { name: "Connect an existing Collabora provider" })).not.toBeInTheDocument();
@@ -250,9 +250,9 @@ describe("Office provider qualification UI", () => {
     const reopened = screen.getByRole("dialog", {
       name: "Connect an existing Collabora provider",
     });
-    expect(within(reopened).getByLabelText(/proof discovery url/i)).toHaveValue("");
+    expect(within(reopened).getByLabelText("WOPI discovery URL (HTTPS)")).toHaveValue("");
     await fireEvent.click(within(reopened).getByRole("button", { name: "Next" }));
-    expect(within(reopened).getByLabelText(/private allow hosts/i)).toHaveValue("");
+    expect(within(reopened).getByLabelText("Private target hosts (comma separated)")).toHaveValue("");
     expect(within(reopened).getByLabelText("Audit reason")).toHaveValue("");
   });
   it("shows the activation target and available build before enabling routing", async () => {
