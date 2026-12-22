@@ -30,7 +30,7 @@
 	let fromAddr = $state('');
 	let dateFrom = $state('');
 	let dateTo = $state('');
-	let filters: HTMLFormElement;
+	let filters = $state<HTMLFormElement>();
 	let applied = $state.raw<Scope | null>(null);
 	let job = $state.raw<ReviewJob | null>(null);
 	let result = $state.raw<Result | null>(null);
