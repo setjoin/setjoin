@@ -91,6 +91,108 @@ fn distinguishes_unused_grant_scopes_from_denials_and_human_rejections() {
 }
 
 #[test]
+fn only_verified_scope_denials_in_the_inclusive_window_count() {
+    let start = NOW - DAY * 14;
+    let grant = Grant {
+        last_used_at: NOW,
+        expires_at: NOW + DAY,
+        ..active()
+    };
+    let denied = |id, at| Event {
+        at,
+        ..audit(id, "chat:read", AuditOutcome::ScopeDeniedBz330)
+    };
+    let first = denied(2, start);
+    let last = denied(4, NOW);
+    // A generic BZ330 lacks the insufficient_scope evidence required by #770.
+    let mut events = [
+        denied(1, start - TICK),
+        first,
+        audit(3, "drive:read", AuditOutcome::Other),
+        last,
+        first,
+        last,
+        Event {
+            at: NOW,
+            ..audit(5, "mail:read", AuditOutcome::Success)
+        },
+    ];
+    for _ in 0..2 {
+        let history = History {
+            from: start - TICK,
+            ..full(&events)
+        };
+        let observed = observe(NOW, grant, history).unwrap();
+        assert_eq!(observed.unused, ["mail:act", "drive:read"]);
+        assert!(
+            observed.signals
+                == [Signals {
+                    scope: "chat:read",
+                    denials: 2,
+                    rejections: 0
+                }]
+        );
+        events.reverse();
+    }
+}
+
+#[test]
+fn rejection_time_and_confirmation_required_usage_have_independent_windows() {
+    // agent_pending_action_stage records use. The human decision has its own decided_at.
+    let start = NOW - DAY * 14;
+    let unused = &["mail:act", "drive:read"][..];
+    let grant = Grant {
+        latest_scope_addition: Some(NOW - DAY * 20),
+        last_used_at: NOW,
+        expires_at: NOW + DAY,
+        idle_ttl_seconds: 30 * 86_400,
+        ..active()
+    };
+    for (at, decision, counted, expected_unused) in [
+        (start - TICK, Decision::HumanRejection, false, unused),
+        (start, Decision::HumanRejection, true, unused),
+        (start, Decision::Other, false, unused),
+        (NOW, Decision::HumanRejection, true, &["drive:read"][..]),
+    ] {
+        let staged = Event {
+            at: at - Duration::from_secs(1),
+            ..audit(1, "mail:act", AuditOutcome::ConfirmationRequired)
+        };
+        let decided = Event {
+            at,
+            source: Source::PendingAction {
+                id: ACTION,
+                decision,
+            },
+            ..rejection()
+        };
+        let read = Event {
+            at: NOW,
+            ..audit(2, "mail:read", AuditOutcome::Success)
+        };
+        let events = [decided, staged, read, decided];
+        let history = History {
+            from: start - Duration::from_secs(2),
+            ..full(&events)
+        };
+        let observed = observe(NOW, grant, history).unwrap();
+        assert_eq!(observed.unused, expected_unused);
+        if counted {
+            assert!(
+                observed.signals
+                    == [Signals {
+                        scope: "mail:act",
+                        denials: 0,
+                        rejections: 1
+                    }]
+            );
+        } else {
+            assert!(observed.signals.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_valid_window_without_any_current_use_never_implies_revocation() {
     let mut g = active();
     let mut other = rejection();
@@ -396,6 +498,41 @@ fn expired_or_disabled_grants_produce_no_telemetry() {
         ..g
     };
     assert!(observe(NOW, valid, full(&[])).is_some());
+}
+
+// ARCH-039 §2 and V001 agent_org_policies_grant_max_ttl_seconds_check cap
+// issuance at 90 days. Adding a scope does not restart the grant lifetime.
+#[test]
+fn grant_lifetime_includes_ninety_days_but_no_extra_microsecond() {
+    let mut grant = Grant {
+        idle_ttl_seconds: 30 * 86_400,
+        ..active()
+    };
+    grant.expires_at = grant.created_at + DAY * 90;
+    let events = [Event {
+        at: grant.last_used_at,
+        ..audit(1, "mail:read", AuditOutcome::Success)
+    }];
+    let observed = observe(NOW, grant, full(&events)).unwrap();
+    assert_eq!(observed.unused, ["mail:act", "drive:read"]);
+    assert!(observed.signals.is_empty());
+    grant.expires_at += TICK;
+    assert!(observe(NOW, grant, full(&events)).is_none());
+}
+
+#[test]
+fn recent_use_cannot_keep_a_grant_alive_past_ninety_days() {
+    let grant = Grant {
+        created_at: NOW - DAY * 90 - TICK,
+        expires_at: NOW + DAY,
+        idle_ttl_seconds: 90 * 86_400,
+        ..active()
+    };
+    let events = [Event {
+        at: grant.last_used_at,
+        ..audit(1, "mail:read", AuditOutcome::Success)
+    }];
+    assert!(observe(NOW, grant, full(&events)).is_none());
 }
 
 // V001 agent_org_policies_grant_idle_ttl_seconds_check is inclusive.
