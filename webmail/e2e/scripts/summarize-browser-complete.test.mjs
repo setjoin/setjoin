@@ -293,7 +293,9 @@ test('a local timing override cannot certify a workflow in the hosted step summa
 	assert.equal(result.status, 0, result.stderr);
 	assert.match(result.stdout, /\*\*PASS\*\*/);
 	assert.match(result.stdout, /matrix estimate.*1\.0s/i);
-	assert.equal(fs.readFileSync(file, 'utf8'), result.stdout);
+	// The CLI appends one extra newline to separate hosted summary entries.
+	assert.match(result.stdout, /\(#707\)\n$/);
+	assert.equal(fs.readFileSync(file, 'utf8'), `${result.stdout}\n`);
 	assertWorkflowPending(result.stdout);
 });
 
