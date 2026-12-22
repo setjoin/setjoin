@@ -991,6 +991,13 @@ const en: Record<string, string> = {
   "login.checking": "Checking…",
   "login.passkey_instead": "Use a passkey instead",
   "login.forgot_password": "Forgot password?",
+  "login.identity": "Signing in to {site} as {email}.",
+  "login.directory_hint": "Enter your full sign-in name, including the domain, in the email field.",
+  "login.password_help": "Contact your administrator through your usual support channel to reset your password. If your organization manages sign-in, use its account recovery process.",
+  "login.threat.restricted": "Sign-in is restricted.",
+  "login.threat.support": "Contact your administrator through your usual support channel for help.",
+  "login.threat.retry_ready": "You can try again now.",
+  "mfa.enter_six_digits": "Enter exactly six digits.",
   "login.footer_self_hosted": "self-hosted with setjoin",
   "login.footer_data_local": "All data stays on your hardware.",
 

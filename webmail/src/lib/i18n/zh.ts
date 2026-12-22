@@ -908,6 +908,13 @@ const zh: Record<string, string> = {
   "login.checking": "验证中…",
   "login.passkey_instead": "改用 Passkey 登录",
   "login.forgot_password": "忘记密码？",
+  "login.identity": "正在以 {email} 登录 {site}。",
+  "login.directory_hint": "请在邮箱栏填写完整的登录名，包括域名。",
+  "login.password_help": "请通过平时使用的支持渠道联系管理员重置密码。如果由单位统一管理登录，请使用单位的账号恢复流程。",
+  "login.threat.restricted": "登录受到限制。",
+  "login.threat.support": "请通过平时使用的支持渠道联系管理员。",
+  "login.threat.retry_ready": "现在可以重试了。",
+  "mfa.enter_six_digits": "请输入完整的六位数字验证码。",
   "login.footer_self_hosted": "由 setjoin 自托管",
   "login.footer_data_local": "所有数据均保存在你的自有硬件上。",
 

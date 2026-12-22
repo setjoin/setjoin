@@ -5,7 +5,6 @@
 	import { Button, Input, Checkbox } from '$lib/components/ui';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { logger } from '$lib/logger';
 	import { onMount, onDestroy } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { typedFetch } from '$lib/http';
@@ -28,14 +27,13 @@
 	let rememberDevice = $state(true);
 
 	let hostname = $derived(typeof window !== 'undefined' ? window.location.hostname : '');
+	const signInSite = typeof window !== 'undefined' ? window.location.origin || window.location.hostname : '';
+	const emailId = $props.id();
+	let passwordHelp = $state(false);
+	let retryReady = $state(false);
 
-	// Auto-discovery
-	let serverURL = $state('');
-	let discoveredServer = $state('');
-	let loginField = $state<'email' | 'upn'>('email');
-	let loginDomainHint = $state('');
-	let loginName = $state('');
-	let showManual = $state(false);
+	// Discovery can suggest a name format. Sign-in always stays on this site.
+	let directoryHint = $state(false);
 	let discoverTimeout: ReturnType<typeof setTimeout> | null = null;
 
 	let discovery: AbortController | null = null;
@@ -54,16 +52,13 @@
 		const request = new AbortController();
 		discovery = request;
 		try {
-			const data = await typedFetch<{ url: string; login_field?: 'email' | 'upn'; login_domain_hint?: string }>(
+			const data = await typedFetch<{ login_field?: 'email' | 'upn' }>(
 				`/api/discover?domain=${encodeURIComponent(domain)}`,
 				{ loginRedirect: null, signal: request.signal }
 			);
 			if (request.signal.aborted) return;
-			discoveredServer = data.url;
-			serverURL = data.url;
-			loginField = data.login_field || 'email';
-			loginDomainHint = data.login_domain_hint || '';
-		} catch { /* discovery failed — user can enter server manually */ }
+			directoryHint = data.login_field === 'upn';
+		} catch { /* The same-site form is usable without a hint. */ }
 		finally {
 			if (discovery === request) discovery = null;
 		}
@@ -71,7 +66,8 @@
 
 	function onEmailInput(value: string) {
 		email = value;
-		discoveredServer = '';
+		directoryHint = false;
+		retryReady = false;
 		cancelDiscovery();
 		if (value.includes('@')) {
 			discoverTimeout = setTimeout(() => discoverServer(value), 500);
@@ -156,22 +152,67 @@
 		totpEnrollmentSecret = '';
 	}
 
-	// Threat state (Task 5 preparation)
-	let threatState = $state<null | { category: string; captchaPrompt?: string; captchaToken?: string; retryAfterSecs?: number }>(null);
+	let alive = true;
+	let threatState = $state<ThreatBlockedError | null>(null);
 	let captchaAnswer = $state('');
 	let countdown = $state(0);
 	let countdownTimer: ReturnType<typeof setInterval> | null = null;
+	const temporaryLimit = $derived(threatState?.category === 'rate_limited' || threatState?.category === 'tarpit_applied');
+	const codeDigits = $derived(totpCode.replaceAll(' ', ''));
+	const validCode = $derived(/^\d{6}$/.test(codeDigits));
+
+	function stopCountdown() {
+		if (countdownTimer !== null) clearInterval(countdownTimer);
+		countdownTimer = null;
+		countdown = 0;
+	}
+
+	async function returnToSignIn(ready = false) {
+		stopCountdown();
+		threatState = null;
+		captchaAnswer = '';
+		retryReady = ready;
+		error = '';
+		await tick();
+		if (alive) document.getElementById(emailId)?.focus();
+	}
+
+	function showChallenge(notice: ThreatBlockedError) {
+		stopCountdown();
+		captchaAnswer = '';
+		threatState = notice;
+		const seconds = notice.retryAfterSecs;
+		if (!temporaryLimit || !seconds || !Number.isFinite(seconds) || seconds <= 0) return;
+		const deadline = Date.now() + seconds * 1000;
+		if (!Number.isFinite(deadline)) return;
+		countdown = Math.ceil(seconds);
+		countdownTimer = setInterval(() => {
+			countdown = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+			if (!countdown) void returnToSignIn(true);
+		}, 1000);
+	}
 
 	onDestroy(() => {
+		alive = false;
+		retireBootstrap();
 		cancelDiscovery();
-		if (countdownTimer) clearInterval(countdownTimer);
+		stopCountdown();
 	});
 
 	function sanitizeTotpCode(e: Event & { currentTarget: EventTarget & HTMLInputElement }) {
 		totpCode = e.currentTarget.value.replace(/[^\d ]/g, '').slice(0, 7);
+		error = '';
+	}
+
+	function validateCodeKey(e: KeyboardEvent) {
+		if (e.key === 'Enter' && !e.isComposing && !validCode && !loading) {
+			e.preventDefault();
+			error = t('mfa.enter_six_digits');
+		}
 	}
 
 	async function finishLoginNavigation() {
+		if (!alive) return;
 		if (oidcOPContinuation) {
 			window.location.assign(oidcOPContinuation);
 			return;
@@ -181,25 +222,28 @@
 
 	async function handleSubmit(e: SubmitEvent) {
 		e.preventDefault();
+		if (loading || bootstrapUvBusy || bootstrapUvRequired || countdown > 0) return;
 		cancelDiscovery();
-		// The TOTP step lives inside the same <form>; an Enter-key submit there
-		// must verify the code, not re-run the password flow.
-		if (mfaEnrollmentRequired) {
-			await handleMFAEnrollmentConfirm();
+		if (mfaEnrollmentRequired || mfaRequired) {
+			if (!mfaToken || (mfaEnrollmentRequired && !totpEnrollmentSecret)) return;
+			if (!validCode) {
+				error = t('mfa.enter_six_digits');
+				return;
+			}
+			await submitCode();
 			return;
 		}
-		if (mfaRequired) {
-			await handleMFAVerify();
-			return;
-		}
+		// A blocked or incomplete challenge must never fall through to ordinary sign-in.
+		const challenge = threatState?.category === 'captcha' ? threatState.captchaToken : undefined;
+		if (threatState && (!challenge || !captchaAnswer.trim())) return;
 		error = '';
+		retryReady = false;
 		loading = true;
-		// A fresh password attempt supersedes any prior bootstrap attempt:
-		// retire its in-flight setup/ceremony responses (§3.1 fencing).
 		retireBootstrap();
-		logger.log('login-form: submit clicked', { email });
 		try {
-			if (forceChange) {
+			if (challenge) {
+				await loginWithCaptcha(email, password, challenge, captchaAnswer.trim(), rememberDevice);
+			} else if (forceChange) {
 				if (newPassword.length < 8) {
 					error = t('login.password_min_length', { min: '8' });
 					return;
@@ -209,63 +253,26 @@
 					return;
 				}
 				await changePassword(password, newPassword);
-				logger.log('login-form: password changed, navigating');
-				await finishLoginNavigation();
 			} else {
-				const result = await login(email, password, rememberDevice);
-				logger.log('login-form: login succeeded', result);
-				await finishLoginNavigation();
+				await login(email, password, rememberDevice);
 			}
-		} catch (err) {
-			logger.error('login-form: login error', err);
-			if (err instanceof ThreatBlockedError) {
-				threatState = { category: err.category, captchaPrompt: err.captchaPrompt, captchaToken: err.captchaToken, retryAfterSecs: err.retryAfterSecs };
-				if (err.retryAfterSecs && err.retryAfterSecs > 0) {
-					countdown = err.retryAfterSecs;
-					if (countdownTimer) clearInterval(countdownTimer);
-					countdownTimer = setInterval(() => {
-						countdown--;
-						if (countdown <= 0 && countdownTimer) {
-							clearInterval(countdownTimer);
-							countdownTimer = null;
-						}
-					}, 1000);
-				}
-			} else if (err instanceof ForcePasswordChangeError) {
-				forceChange = true;
-				error = '';
-			} else if (err instanceof MFAEnrollmentRequiredError) {
-				mfaEnrollmentRequired = true;
-				mfaToken = err.mfaToken;
-				error = '';
-				await beginBootstrapEnrollment(err.mfaToken);
-			} else if (err instanceof MFARequiredError) {
-				mfaRequired = true;
-				mfaToken = err.mfaToken;
-				error = '';
-			} else {
-				error = (err as Error).message;
-			}
-		} finally {
-			loading = false;
-			logger.log('login-form: loading reset');
-		}
-	}
-
-	async function handleCaptchaSubmit() {
-		if (!threatState?.captchaToken) return;
-		error = '';
-		loading = true;
-		try {
-			await loginWithCaptcha(email, password, threatState.captchaToken, captchaAnswer, rememberDevice);
 			await finishLoginNavigation();
 		} catch (err) {
+			if (!alive) return;
 			if (err instanceof ThreatBlockedError) {
-				threatState = { category: err.category, captchaPrompt: err.captchaPrompt, captchaToken: err.captchaToken, retryAfterSecs: err.retryAfterSecs };
+				showChallenge(err);
+			} else if (err instanceof ForcePasswordChangeError) {
+				threatState = null;
+				forceChange = true;
+			} else if (err instanceof MFAEnrollmentRequiredError) {
+				threatState = null;
+				mfaEnrollmentRequired = true;
+				mfaToken = err.mfaToken;
+				await beginBootstrapEnrollment(err.mfaToken);
 			} else if (err instanceof MFARequiredError) {
+				threatState = null;
 				mfaRequired = true;
 				mfaToken = err.mfaToken;
-				error = '';
 			} else {
 				error = (err as Error).message;
 			}
@@ -275,6 +282,7 @@
 	}
 
 	async function handlePasskeyLogin() {
+		if (loading || threatState || bootstrapUvBusy) return;
 		error = '';
 		loading = true;
 		try {
@@ -293,24 +301,15 @@
 		}
 	}
 
-	async function handleMFAVerify() {
+	async function submitCode() {
 		error = '';
 		loading = true;
 		try {
-			await verifyTOTP(totpCode, mfaToken);
-			await finishLoginNavigation();
-		} catch (err) {
-			error = (err as Error).message;
-		} finally {
-			loading = false;
-		}
-	}
-
-	async function handleMFAEnrollmentConfirm() {
-		error = '';
-		loading = true;
-		try {
-			await confirmTOTPEnrollment(totpCode, mfaToken, totpEnrollmentId || undefined);
+			if (mfaEnrollmentRequired) {
+				await confirmTOTPEnrollment(codeDigits, mfaToken, totpEnrollmentId || undefined);
+			} else {
+				await verifyTOTP(codeDigits, mfaToken);
+			}
 			await finishLoginNavigation();
 		} catch (err) {
 			error = (err as Error).message;
@@ -373,6 +372,26 @@
 	}
 </script>
 
+{#snippet verificationCode()}
+	<div aria-live="polite">
+		<Input
+			size="lg"
+			mono
+			aria-label={t('mfa.totp_placeholder')}
+			inputmode="numeric"
+			placeholder={t('mfa.totp_placeholder')}
+			bind:value={totpCode}
+			oninput={sanitizeTotpCode}
+			onkeydown={validateCodeKey}
+			autocomplete="one-time-code"
+			maxlength={7}
+			disabled={loading || (mfaEnrollmentRequired && !totpEnrollmentSecret)}
+			{error}
+			style="text-align:center"
+		/>
+	</div>
+{/snippet}
+
 <div class="sj-login-page">
 	<div class="sj-login-col">
 		<!-- Wordmark -->
@@ -402,6 +421,9 @@
 
 			<!-- Step 1: Password (also handles force-change within the same card) -->
 			<form class="sj-login-form" onsubmit={handleSubmit}>
+				{#if mfaEnrollmentRequired || mfaRequired || threatState}
+					<p class="sj-login-subtitle">{t('login.identity', { email, site: signInSite })}</p>
+				{/if}
 				{#if mfaEnrollmentRequired}
 					<h1 class="sj-login-title">{t('mfa.enroll_title')}</h1>
 					<p class="sj-login-subtitle">{t('mfa.enroll_subtitle')}</p>
@@ -427,29 +449,14 @@
 							<p class="sj-login-subtitle" role="status">{t('mfa.enroll_setting_up')}</p>
 						{/if}
 
-						<Input
-							size="lg"
-							mono
-							aria-label={t('mfa.totp_placeholder')}
-							inputmode="numeric"
-							placeholder={t('mfa.totp_placeholder')}
-							bind:value={totpCode}
-							oninput={sanitizeTotpCode}
-							autocomplete="one-time-code"
-							maxlength={7}
-							style="text-align:center"
-						/>
+						{@render verificationCode()}
 
-						{#if error}
-							<p class="sj-login-error" role="alert">{error}</p>
-						{/if}
-
-						<Button size="lg" variant="primary" disabled={!totpEnrollmentSecret || totpCode.replace(/\D/g, '').length < 6 || loading} type="button" onclick={handleMFAEnrollmentConfirm}>
+						<Button size="lg" variant="primary" disabled={!totpEnrollmentSecret || !validCode || loading} type="submit">
 							{loading ? t('mfa.verifying') : t('mfa.enroll_confirm')}
 						</Button>
 					{/if}
 
-					<button type="button" class="sj-login-link" onclick={() => { retireBootstrap(); mfaEnrollmentRequired = false; mfaToken = ''; totpCode = ''; error = ''; }}>
+					<button type="button" class="sj-login-link" disabled={loading && !!totpEnrollmentSecret} onclick={() => { retireBootstrap(); mfaEnrollmentRequired = false; mfaToken = ''; totpCode = ''; error = ''; }}>
 						{t('mfa.back')}
 					</button>
 
@@ -457,65 +464,65 @@
 					<h1 class="sj-login-title">{t('mfa.totp_title')}</h1>
 					<p class="sj-login-subtitle">{t('mfa.totp_subtitle')}</p>
 
-					<Input
-						size="lg"
-						mono
-						aria-label={t('mfa.totp_placeholder')}
-						inputmode="numeric"
-						placeholder={t('mfa.totp_placeholder')}
-						bind:value={totpCode}
-						oninput={sanitizeTotpCode}
-						autocomplete="one-time-code"
-						maxlength={7}
-						style="text-align:center"
-					/>
+					{@render verificationCode()}
 
-					{#if error}
-						<p class="sj-login-error" role="alert">{error}</p>
-					{/if}
-
-					<Button size="lg" variant="primary" disabled={totpCode.replace(/\D/g, '').length < 6 || loading} type="button" onclick={handleMFAVerify}>
+					<Button size="lg" variant="primary" disabled={!validCode || loading} type="submit">
 						{loading ? t('mfa.verifying') : t('mfa.sign_in')}
 					</Button>
 
-					<button type="button" class="sj-login-link" onclick={handlePasskeyLogin}>
+					<button type="button" class="sj-login-link" disabled={loading} onclick={handlePasskeyLogin}>
 						{t('login.passkey_instead')}
 					</button>
 
-					<button type="button" class="sj-login-link" onclick={() => { mfaRequired = false; error = ''; }}>
+					<button type="button" class="sj-login-link" disabled={loading} onclick={() => { mfaRequired = false; mfaToken = ''; totpCode = ''; error = ''; }}>
 						{t('mfa.back')}
 					</button>
 
 				{:else if threatState?.category === 'captcha'}
 					<h1 class="sj-login-title">{t('login.threat.captcha_title')}</h1>
-					<p class="sj-login-subtitle">{threatState.captchaPrompt}</p>
+					<p class="sj-login-subtitle">{threatState.captchaPrompt || t('login.threat.support')}</p>
 
-					<Input label={t('login.captcha_answer')} size="lg" type="text" inputmode="numeric" bind:value={captchaAnswer} />
+					<Input label={t('login.captcha_answer')} size="lg" type="text" inputmode="numeric" bind:value={captchaAnswer} disabled={loading} />
 
-					<Button size="lg" variant="primary" disabled={!captchaAnswer || loading} onclick={handleCaptchaSubmit}>
-						{t('login.captcha_submit')}
+					<Button type="submit" size="lg" variant="primary" disabled={!threatState.captchaToken || !captchaAnswer.trim() || loading}>
+						{loading ? t('login.checking') : t('login.captcha_submit')}
 					</Button>
 
 					{#if error}
 						<p class="sj-login-error" role="alert">{error}</p>
 					{/if}
 
-				{:else if threatState?.category === 'rate_limited' || threatState?.category === 'tarpit_applied'}
+					<button type="button" class="sj-login-link" disabled={loading} onclick={() => returnToSignIn()}>
+						{t('mfa.back')}
+					</button>
+
+				{:else if temporaryLimit}
 					<p class="sj-login-error" role="alert">{t('login.threat.rate_limited')}</p>
 					{#if countdown > 0}
 						<p class="sj-login-subtitle">{t('login.threat.retry_countdown', { secs: String(countdown) })}</p>
+					{:else}
+						<button type="button" class="sj-login-link" onclick={() => returnToSignIn()}>
+							{t('mfa.back')}
+						</button>
 					{/if}
 
-				{:else if threatState?.category === 'blocked' || threatState?.category === 'geo_blocked'}
-					<p class="sj-login-error" role="alert">{t('login.threat.blocked')}</p>
+				{:else if threatState}
+					<p class="sj-login-error" role="alert">
+						{t(threatState.category === 'geo_blocked' || threatState.category === 'blocked' ? 'login.threat.blocked' : 'login.threat.restricted')}
+					</p>
+					<p class="sj-login-subtitle">{t('login.threat.support')}</p>
 
 				{:else}
 					<h1 class="sj-login-title">{forceChange ? t('login.change_password') : t('login.title')}</h1>
-					{#if !forceChange && hostname}
-						<p class="sj-login-subtitle">{t('login.subtitle', { host: hostname })}</p>
+					{#if signInSite}
+						<p class="sj-login-subtitle">{t('login.subtitle', { host: signInSite })}</p>
+					{/if}
+					{#if retryReady}
+						<p class="sj-login-subtitle" role="status">{t('login.threat.retry_ready')}</p>
 					{/if}
 
 					<Input
+						id={emailId}
 						label={t('login.email')}
 						size="lg"
 						type="email"
@@ -523,21 +530,11 @@
 						oninput={(e) => onEmailInput((e.currentTarget as HTMLInputElement).value)}
 						autocomplete="username"
 						required
-						disabled={forceChange}
+						disabled={forceChange || loading}
 					/>
 
-					{#if discoveredServer}
-						<div class="sj-discovery-badge">{t('login.server_found', { server: discoveredServer })}</div>
-					{/if}
-
-					{#if loginField === 'upn' && discoveredServer}
-						<Input
-							label={t('login.login_name')}
-							size="md"
-							type="text"
-							placeholder={loginDomainHint || ''}
-							bind:value={loginName}
-						/>
+					{#if directoryHint}
+						<div class="sj-discovery-badge">{t('login.directory_hint')}</div>
 					{/if}
 
 					<Input
@@ -583,9 +580,13 @@
 					</Button>
 
 					{#if !forceChange}
-						<a href="/auth/forgot-password/begin" class="sj-login-link">{t('login.forgot_password')}</a>
+						<button type="button" class="sj-login-link" aria-expanded={passwordHelp}
+							onclick={() => passwordHelp = !passwordHelp}>{t('login.forgot_password')}</button>
+						{#if passwordHelp}
+							<p class="sj-login-subtitle">{t('login.password_help')}</p>
+						{/if}
 
-						<button type="button" class="sj-login-link" onclick={handlePasskeyLogin}>
+						<button type="button" class="sj-login-link" disabled={loading} onclick={handlePasskeyLogin}>
 							{t('login.passkey_instead')}
 						</button>
 
@@ -600,15 +601,6 @@
 								{/each}
 							</div>
 						</div>
-					{/if}
-
-					{#if !forceChange}
-						<button type="button" class="sj-login-link" onclick={() => showManual = !showManual}>
-							{showManual ? t('login.hide') : t('login.manual_setup')}
-						</button>
-						{#if showManual}
-							<Input label={t('login.server_url')} size="md" type="url" bind:value={serverURL} placeholder="https://mail.company.com" />
-						{/if}
 					{/if}
 
 					{#if forceChange}
@@ -641,6 +633,8 @@
 
 	.sj-login-col {
 		width: min(360px, 100%);
+		min-width: 0;
+		overflow-wrap: anywhere;
 		display: flex;
 		flex-direction: column;
 		gap: 20px;
@@ -731,6 +725,30 @@
 
 	.sj-login-link:hover {
 		text-decoration: underline;
+	}
+
+	.sj-login-link:focus-visible,
+	.sj-login-sso-btn:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
+	@media (forced-colors: active) {
+		.sj-login-link:focus-visible,
+		.sj-login-sso-btn:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-login-link,
+		.sj-login-sso-btn,
+		.sj-login-form :global(.sj-btn),
+		.sj-login-form :global(.sj-input),
+		.sj-login-form :global(.sj-check) {
+			min-height: max(var(--row-height), 2.75rem);
+		}
 	}
 
 	/* ── SSO ── */

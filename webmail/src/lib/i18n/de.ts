@@ -986,6 +986,13 @@ const de: Record<string, string> = {
   "login.checking": "Prüfen…",
   "login.passkey_instead": "Stattdessen Passkey verwenden",
   "login.forgot_password": "Passwort vergessen?",
+  "login.identity": "Anmeldung bei {site} als {email}.",
+  "login.directory_hint": "Geben Sie im E-Mail-Feld Ihren vollständigen Anmeldenamen einschließlich Domäne ein.",
+  "login.password_help": "Wenden Sie sich über Ihren üblichen Supportkanal an die IT-Administration, um Ihr Passwort zurückzusetzen. Bei zentraler Anmeldung nutzen Sie die Kontowiederherstellung Ihrer Organisation.",
+  "login.threat.restricted": "Die Anmeldung ist eingeschränkt.",
+  "login.threat.support": "Wenden Sie sich über Ihren üblichen Supportkanal an die IT-Administration.",
+  "login.threat.retry_ready": "Sie können es jetzt erneut versuchen.",
+  "mfa.enter_six_digits": "Geben Sie genau sechs Ziffern ein.",
   "login.footer_self_hosted": "selbst gehostet mit setjoin",
   "login.footer_data_local": "Alle Daten verbleiben auf Ihrer Hardware.",
 
