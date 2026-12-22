@@ -915,9 +915,21 @@ mod deleted_items {
     }
 
     async fn cleanup(owner: &Client, ids: (i64, i64)) -> Result<(), BoxError> {
-        for sql in PROBE.cleanup {
-            owner.batch_execute(&substitute(sql, ids)).await?;
-        }
+        // The deferred primary-mailbox check must see the paired user deletion
+        // in this same transaction, as it does in the catalog fixture above.
+        let sql = PROBE.cleanup.join(";\n");
+        owner.batch_execute(&substitute(&sql, ids)).await?;
+        let removed = owner
+            .query_one(
+                "SELECT NOT EXISTS (SELECT FROM public.mailboxes WHERE id=$1)
+                    AND NOT EXISTS (SELECT FROM public.users WHERE id=$2)
+                    AND NOT EXISTS (SELECT FROM public.domains WHERE name='gofree-cron.test')
+                    AND NOT EXISTS (SELECT FROM public.worker_schedules WHERE task_name=$3)
+                    AND NOT EXISTS (SELECT FROM public.orphaned_message_blobs WHERE raw_ref LIKE 'ret922-cron-%')",
+                &[&ids.1, &ids.0, &TASK],
+            )
+            .await?;
+        assert!(removed.get::<_, bool>(0), "temporary sweep state remained");
         Ok(())
     }
 
