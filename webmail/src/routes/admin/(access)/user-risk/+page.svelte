@@ -67,7 +67,6 @@
 			? filtered
 			: filtered.filter((r) => selectedKeys.has(String(r.user_id)))
 	);
-	const bulkCount = $derived(bulkTargets.length);
 
 	const COLUMNS: TableColumn[] = [
 		{ key: 'email',      label: t('risk.col_user'),    sortable: false },

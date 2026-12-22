@@ -48,7 +48,7 @@ describe('user-risk dashboard', () => {
 	});
 
 	it('high-risk level badge carries text (not color-only) and shows showing-of count', async () => {
-		const many = Array.from({ length: 30 }, (_, i) => ({ user_id: i, email: `u${i}@c`, score: 95, level: 'high', signals: [], updated_at: '2026-06-23T00:00:00Z' }));
+		const many = Array.from({ length: 30 }, (_, i) => ({ user_id: i + 1, email: `u${i}@c`, score: 95, level: 'high', signals: [], updated_at: '2026-06-23T00:00:00Z' }));
 		mockFetch(() => ({ ok: true, status: 200, headers: new Headers(), json: async () => many }));
 		const { findByText, getAllByText } = render(Risk);
 		expect((await findByText(/showing 25 of 30/i))).toBeTruthy(); // risk.showing_of, pagination honesty
@@ -306,6 +306,7 @@ describe('user-risk dashboard', () => {
 			updated_at: '2026-06-23T00:06:00Z',
 		};
 		const resetIds: string[] = [];
+		let reads = 0;
 		let failOnce = true;
 		const resetIdFor = (url: string): string | null => {
 			const parts = new URL(url, 'https://example.test').pathname.split('/');
@@ -328,6 +329,7 @@ describe('user-risk dashboard', () => {
 				}
 				return { ok: true, status: 204 };
 			}
+			reads += 1;
 			return response([okRow, failedRow]);
 		});
 
@@ -343,10 +345,11 @@ describe('user-risk dashboard', () => {
 		await waitFor(() => expect(resetIds).toHaveLength(2));
 
 		await waitFor(() => {
+			expect(reads).toBe(2);
 			expect((getByRole('checkbox', { name: /risk-bulk-ok-909@example.test/i }) as HTMLInputElement).checked).toBe(false);
+			expect((getByRole('checkbox', { name: /risk-bulk-fail-909@example.test/i }) as HTMLInputElement).checked).toBe(true);
+			expect(container.querySelector('[data-batch-toolbar="true"]')?.textContent).toContain('1 selected');
 		});
-		expect((getByRole('checkbox', { name: /risk-bulk-fail-909@example.test/i }) as HTMLInputElement).checked).toBe(true);
-		expect(container.querySelector('[data-batch-toolbar="true"]')?.textContent).toContain('1 selected');
 
 		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
 		dialog = await findByRole('dialog');
