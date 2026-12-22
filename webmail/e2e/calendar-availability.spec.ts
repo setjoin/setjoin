@@ -8,7 +8,7 @@ const WINDOW_END = '2026-06-17T08:00:00.000Z';
 const SLOT_START = '2026-06-17T02:00:00.000Z';
 const SLOT_END = '2026-06-17T02:30:00.000Z';
 const EMPTY_LIST = { accountId: ACCOUNT_ID, state: 'state-1', list: [], notFound: [], ids: [], hasMoreChanges: false, position: 0, queryState: 'state-1', total: 0 };
-const EMPTY_READ_METHODS = new Set(['Mailbox/get', 'Mailbox/query', 'Email/get', 'Email/query', 'Identity/get', 'CalendarEvent/get', 'CalendarEvent/query', 'CalendarEvent/changes', 'ContactCard/get', 'ContactCard/query', 'ContactCard/changes', 'Calendar/delegateList', 'Task/query', 'Task/get', 'TaskList/get', 'TaskList/tasks', 'Calendar/changes', 'CalendarEvent/queryChanges']);
+const EMPTY_READ_METHODS = new Set(['Mailbox/get', 'Mailbox/query', 'Email/get', 'Email/query', 'Identity/get', 'Reminder/get', 'CalendarEvent/get', 'CalendarEvent/query', 'CalendarEvent/changes', 'ContactCard/get', 'ContactCard/query', 'ContactCard/changes', 'Calendar/delegateList', 'Task/query', 'Task/get', 'TaskList/get', 'TaskList/tasks', 'Calendar/changes', 'CalendarEvent/queryChanges']);
 type JmapResponse = [string, Record<string, unknown>, string];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
