@@ -263,7 +263,27 @@ fn hold(x:&mut Observed,raw:&str,grant:&Value)->Result<Expected,Err>{
     let token=raw.split_once("&token=").and_then(|(_,v)|v.split_once('"')).map(|(t,_)|t).ok_or("no continuation")?;
     if URL_SAFE_NO_PAD.decode(token)?.len()!=32{return Err("invalid link continuation".into())}
     let next=format!("/auth/oidc/link/complete?provider=idfed2&token={token}");
-    let page=format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={next}"></head><body><a href="{next}">Continue</a></body></html>"#);
+    let page=format!(r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url={next}">
+<title>Continue linking your account</title>
+</head>
+<body>
+<main>
+<h1>Continue linking your account</h1>
+<p>If this page does not continue automatically, use the link below.</p>
+<svg width="9em" height="4em">
+<a href="{next}" aria-label="Continue">
+<rect x=".5em" y=".5em" width="8em" height="3em" rx=".375em" fill="Canvas" stroke="LinkText" stroke-width="2"/>
+<text x="50%" y="50%" dy=".35em" text-anchor="middle" fill="LinkText">Continue</text>
+</a>
+</svg>
+</main>
+</body>
+</html>"#);
     let row=&x.after["held"][0];
     let expires=row["expires_at"].as_str().ok_or("missing held assertion deadline")?.parse::<jiff::Timestamp>()?;
     if !(x.started..=jiff::Timestamp::now().as_second()).contains(&(expires.as_second()-120)){return Err("held assertion deadline".into())}

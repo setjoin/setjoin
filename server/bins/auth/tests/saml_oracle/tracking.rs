@@ -257,12 +257,29 @@ impl Tracking<'_> {
         }
         xml.replace_range(first..last, "");
         let html = format!(
-            concat!(
-                r#"<!DOCTYPE html><html><body><form method="post" action="{}" id="SAMLRequestForm">"#,
-                r#"<input type="hidden" name="SAMLRequest" value="{}" /><input type="hidden" name="RelayState" value="{}" />"#,
-                r#"<input id="SAMLSubmitButton" type="submit" value="Submit" /></form>"#,
-                r#"<script>document.getElementById('SAMLSubmitButton').style.visibility="hidden";document.getElementById('SAMLRequestForm').submit();</script></body></html>"#
-            ),
+            r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Continue to your identity provider</title>
+</head>
+<body>
+<main>
+<h1>Continue to your identity provider</h1>
+<p>If this page does not continue automatically, select Submit.</p>
+<form method="post" action="{}" id="SAMLRequestForm">
+<input type="hidden" name="SAMLRequest" value="{}" />
+<input type="hidden" name="RelayState" value="{}" />
+<button id="SAMLSubmitButton" type="submit" value="Submit">
+<svg aria-hidden="true" width="5em" height="28" viewBox="0 0 64 28">
+<path d="M20 14h24m-9-9 9 9-9 9" stroke="currentColor" stroke-width="2" fill="none"/>
+</svg><br>Submit</button>
+</form>
+<script>document.getElementById('SAMLSubmitButton').style.visibility="hidden";document.getElementById('SAMLRequestForm').submit();</script>
+</main>
+</body>
+</html>"#,
             DESTINATION, encoded, relay
         );
         let csp="default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;";

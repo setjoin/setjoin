@@ -374,13 +374,47 @@ async fn consent(env:&Env,id:&str,head:bool)->Result<Expected,Err>{
     let csrf=URL_SAFE_NO_PAD.encode(hmac::sign(&key,binding.as_bytes()).as_ref());
     let email:String=env.c.query_one("SELECT email FROM users WHERE id=$1",&[&env.a.user]).await?.get(0);
     let page=format!(r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Authorize sign-in</title></head><body>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorize sign-in</title>
+<style>
+body {{ margin: 0; font: 1rem/1.5 system-ui, sans-serif; color: #20212a; background: #fff; }}
+main {{ max-width: 32rem; margin: 8vh auto; padding: 0 20px; overflow-wrap: anywhere; }}
+h1 {{ font-size: 1.5rem; line-height: 1.25; margin: 0 0 16px; }}
+p {{ margin: 0 0 24px; }}
+button {{
+    background: #4f46e5;
+    color: #fff;
+    font: inherit;
+    font-weight: 600;
+    border: 2px solid #4f46e5;
+    border-radius: 8px;
+    padding: 10px 24px;
+    cursor: pointer;
+}}
+button:hover {{ background: #4338ca; }}
+button:active {{ background: #3730a3; }}
+button:focus-visible {{ outline: 3px solid #4338ca; outline-offset: 4px; }}
+@media (forced-colors: active) {{
+    button {{ border-color: ButtonText; }}
+    button:focus-visible {{ outline-color: Highlight; }}
+}}
+</style>
+</head>
+<body>
+<main>
+<h1>Authorize sign-in</h1>
 <form method="post" action="/auth/oidc/op/complete">
-<p>Allow <b>{CLIENT}</b> to sign you in as {email}?</p>
+<p>Allow <b dir="auto">{CLIENT}</b> to sign you in as <bdi>{email}</bdi>?</p>
 <input type="hidden" name="id" value="{id}">
 <input type="hidden" name="csrf" value="{csrf}">
 <button type="submit">Continue</button>
-</form></body></html>
+</form>
+</main>
+</body>
+</html>
 "#);
     Ok((200,json!({"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-frame-options":"DENY",
         "content-security-policy":"frame-ancestors 'none'; form-action 'self'","x-content-type-options":"nosniff"}),

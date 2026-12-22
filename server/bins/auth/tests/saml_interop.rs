@@ -358,7 +358,27 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
             &[&REG,&continuation,&account.user]).await.map_err(|e|e.to_string())?.get(0);
         assert_eq!(held,1);
         let clear=|relay:&str|format!("saml_{relay}=; Path={acs_path}; Max-Age=0; HttpOnly");
-        let page=format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={next}"></head><body><a href="{next}">Continue</a></body></html>"#);
+        let page=format!(r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url={next}">
+<title>Continue linking your account</title>
+</head>
+<body>
+<main>
+<h1>Continue linking your account</h1>
+<p>If this page does not continue automatically, use the link below.</p>
+<svg width="9em" height="4em">
+<a href="{next}" aria-label="Continue">
+<rect x=".5em" y=".5em" width="8em" height="3em" rx=".375em" fill="Canvas" stroke="LinkText" stroke-width="2"/>
+<text x="50%" y="50%" dy=".35em" text-anchor="middle" fill="LinkText">Continue</text>
+</a>
+</svg>
+</main>
+</body>
+</html>"#);
         verify(&acs_path,posted,(200,json!({"content-type":"text/html; charset=utf-8","cache-control":"no-store",
             "referrer-policy":"no-referrer","content-security-policy":"default-src 'none'","set-cookie":[clear(&relay)]}),json!(page))).map_err(|e|e.to_string())?;
         let done = request(sp_addr, "GET", &next, String::new(), &[("cookie", &format!("{flow}; access_token={token}"))]).await.map_err(|e| e.to_string())?;
