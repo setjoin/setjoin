@@ -585,6 +585,49 @@ the database session time zone. The ranked array can include conflicts.
 daylight saving transitions and interval boundaries. The [JMAP cases](../server/bins/setjoind/tests/jmap_family_369.rs)
 check the same method over HTTP and WebSocket.
 
+#### Verified calendar availability
+
+[calendar_query_availability](reducers/calendar_query_availability.sql)
+is a stable, worker-owned `SECURITY DEFINER` read with a fixed search path
+and UTC clock calculations. Revoke public execution through the existing
+ownership helper. The [personal JMAP method](../server/crates/domains/jmap/DOX.md#personal-calendar-availability)
+uses the scoped app connection. Require both transaction-local identity
+settings to match the first two arguments, then check mailbox scope,
+primary ownership, member eligibility, lifecycle and Calendar entitlement.
+A caller refusal is `BZ002`. Invalid arguments are `BZ040`.
+
+Resolve self directly even when hidden from the directory. Resolve peers
+only for callers with Contacts. Use the visible organization directory
+across local domains, then the enabled primary personal mailbox, current
+lifecycle, Calendar entitlement and personal calendars. With
+`sharing.defaults` off, eligible peers follow existing organization-wide
+free/busy visibility. With it on, require at least `freebusy` through
+`calendar_effective_acl` on every read. Withheld, unmatched and unresolved
+positions all produce the same `unknown` row. Never emit peer identifiers,
+event details or an explanation specific to the target.
+
+Use half-open intervals. Clip and merge overlapping or touching busy spans.
+Tentative events block even when marked transparent. Cancelled events and
+transparent confirmed events leave time free. Expand supported date-level
+rules in UTC, selecting positions over complete frequency periods. Match
+exceptions by calendar, UID and exact original instant. Apply RDATE,
+EXDATE and moved occurrences at their actual instants. A legacy
+`recurrence_id` without a matching `recurrence_override`, an orphaned
+exception or uncertain timing leaves that person’s page unknown.
+
+Bound candidate rows and in-window occurrences to 4,096 each per person,
+expansion to 36,600 UTC dates and merged busy spans to 256 per person.
+Over-budget coverage is unknown. Never publish a partial busy list.
+Rank only fully verified common openings at a 15-minute stride. Finish
+the first window reaching 20 cumulative openings, then order checked
+suggestions by score descending and start ascending and return at most 20.
+The read books nothing and changes no calendar state.
+[Isolated pgTAP](tests/calendar_query_availability.pg) exercises the app role,
+scope settings, directory and sharing transitions, recurrence and limits.
+Keep the older slot tests and compare the installed definition with the
+canonical reducer during upgrade verification.
+
+
 ### Self-service booking pages (feature #6; `reducers/booking_pages.sql`, `dbschema/V113__booking_pages.sql`)
 
 `feature.booking_pages` DEFAULT OFF. Tables `booking_pages` (owner config) / `booking_requests` (booker state machine — `pending`→`confirmed`/`cancelled`/`expired`), both with the V080-shape per-mailbox FORCE-RLS backstop (`booking_requests` denormalizes `mailbox_id` from its parent page so it can carry the SAME simple policy, instead of a correlated-subquery policy). BZ codes: `BZ134` page not found/disabled/not owned · `BZ135` invalid date range / missing required answer / event-creation failure · `BZ136` slot no longer open (double-booking / confirm-time re-check) · `BZ137` verify/cancel token invalid/expired/already-used · `BZ138` allocated for a future explicit daily-cap-reached signal, **not raised in v1** (the cap is enforced by silently excluding that day's slots from `booking_slots`, not by an error).

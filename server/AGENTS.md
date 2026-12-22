@@ -23,6 +23,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 - [CalDAV](crates/domains/calendar/DOX.md#caldav-http-slice-426) and [CardDAV](crates/domains/calendar/carddav.DOX.md) withhold partial results and sync tokens on failed reads. Resolve the saved ETag before committing a PUT. Validate CalDAV destruction in the interactive transaction before committing DELETE.
 - [JMAP batch validation](crates/domains/jmap/DOX.md#http-push-and-synchronization-685) checks all requested capabilities and limits before any HTTP or WebSocket method runs. Test both transports and the [committed effects](tests/conformance/jmap/README.md).
+- [Personal calendar availability](crates/domains/jmap/DOX.md#personal-calendar-availability) uses the verified primary account. Test both mounted transports and the [database projection](../sql/DOX.md#verified-calendar-availability).
 - [Personal rule preview](crates/domains/rules/DOX.md#personal-rule-preview) checks primary ownership and reads through the mailbox role. The returned exception must also work during delivery and sweeps.
 - [Drive and sharing](crates/domains/drive/DOX.md) bind the actor to each command. [Version saves](../sql/DOX.md#drive-version-checkouts) enforce per-ref checkouts in PostgreSQL. Verify mounted HTTP and database effects with `suite_drive`.
 - [MAM writes](crates/domains/devices/DOX.md#slice-mam-311-default-on) commit policy, required evidence and notification together. Verify both COMMIT cuts in `suite_admin`.

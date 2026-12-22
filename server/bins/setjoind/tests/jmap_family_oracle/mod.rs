@@ -906,7 +906,10 @@ async fn cleanup(
                 &[&fx.f.user, &peer, &fx.f.domain],
             )
             .await?;
-        assert_eq!(removed, 1, "the extra calendar fixture owner must be removed");
+        assert_eq!(
+            removed, 1,
+            "the extra calendar fixture owner must be removed"
+        );
     }
     fixture::remove(owner, &fx.a).await?;
     fixture::remove(owner, &fx.f).await?;
