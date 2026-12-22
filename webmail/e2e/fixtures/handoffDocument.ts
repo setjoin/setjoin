@@ -23,9 +23,9 @@ export const HISTORICAL_RESPONSE_HEADERS: Record<string, string> = {
 	'content-security-policy': HISTORICAL_OBSOLETE_CSP,
 };
 export const HISTORICAL_REFLECTED_XSS_CONSOLE =
-	/^(?=.*\breflected-xss\b)(?=.*(?:content.security.policy|CSP))(?=.*(?:deprecated|ignored|removed|obsolete|unrecognized|not supported)).+$/i;
+	/^Unrecognized Content-Security-Policy directive 'reflected-xss'\.$/;
 export const HISTORICAL_REFERRER_CONSOLE =
-	/^(?=.*\breferrer\b)(?=.*(?:content.security.policy|CSP))(?=.*(?:deprecated|ignored|removed|obsolete|unrecognized|not supported)).+$/i;
+	/^Unrecognized Content-Security-Policy directive 'referrer'\.$/;
 
 const IDENTITY_SAML_SOURCE = readFileSync(
 	resolve(process.cwd(), '../server/crates/domains/identity/src/saml.rs'),

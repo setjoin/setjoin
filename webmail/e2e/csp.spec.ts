@@ -111,6 +111,7 @@ async function routeHandoffDocument(
 	context: BrowserContext,
 	headers: Record<string, string>,
 	body: string,
+	posts?: string[],
 ): Promise<string[]> {
 	const unexpected: string[] = [];
 	let gets = 0;
@@ -135,7 +136,9 @@ async function routeHandoffDocument(
 			if (fields['content-type'] !== 'application/x-www-form-urlencoded') unexpected.push('media type');
 			const expectedReferer = headers === HISTORICAL_RESPONSE_HEADERS ? HANDOFF_URL : undefined;
 			if (fields.referer !== expectedReferer) unexpected.push('referrer');
-			await route.fulfill({ status: 204, body: '' });
+			const submitted = request.postData();
+			await route.fulfill({ status: 204 });
+			if (posts) posts.push(submitted === HANDOFF_POST_BODY ? HANDOFF_POST_BODY : 'different fields');
 			return;
 		}
 		unexpected.push('unmatched request');
@@ -152,16 +155,6 @@ function consoleErrorReceipt(page: Page): string[] {
 		if (message.type() === 'error') errors.push(message.text());
 	});
 	return errors;
-}
-
-function postReceipt(page: Page): string[] {
-	const bodies: string[] = [];
-	page.on('request', (request) => {
-		if (request.method() === 'POST' && request.url() === HANDOFF_POST_URL) {
-			bodies.push(request.postData() ?? '');
-		}
-	});
-	return bodies;
 }
 
 function expectCorrectedHandoffHeaders(headers: Record<string, string>): void {
@@ -209,9 +202,10 @@ function defineUserHandoffTests(javaScriptEnabled: boolean): void {
 
 	test(`candidate handoff page presents corrected policy and form (${mode})`, async ({ context, page }) => {
 		const errors = consoleErrorReceipt(page);
-		const posts = postReceipt(page);
-		const unexpected = await routeHandoffDocument(context, CURRENT_RESPONSE_HEADERS, HANDOFF_HTML);
-		const response = await page.goto(HANDOFF_URL, { waitUntil: 'domcontentloaded' });
+		const posts: string[] = [];
+		const unexpected = await routeHandoffDocument(context, CURRENT_RESPONSE_HEADERS, HANDOFF_HTML, posts);
+		// The page submits while parsing. Wait for the document commit, then the exact form receipt.
+		const response = await page.goto(HANDOFF_URL, { waitUntil: 'commit' });
 		if (!response) throw new Error('Handoff navigation returned no response');
 		expectCorrectedHandoffHeaders(response.headers());
 		await expectHandoffForm(page, javaScriptEnabled, posts);
@@ -246,9 +240,10 @@ function defineUserHandoffTests(javaScriptEnabled: boolean): void {
 			},
 		);
 		const errors = consoleErrorReceipt(page);
-		const posts = postReceipt(page);
-		const unexpected = await routeHandoffDocument(context, HISTORICAL_RESPONSE_HEADERS, HANDOFF_HTML);
-		const response = await page.goto(HANDOFF_URL, { waitUntil: 'domcontentloaded' });
+		const posts: string[] = [];
+		const unexpected = await routeHandoffDocument(context, HISTORICAL_RESPONSE_HEADERS, HANDOFF_HTML, posts);
+		// The page submits while parsing. Wait for the document commit, then the exact form receipt.
+		const response = await page.goto(HANDOFF_URL, { waitUntil: 'commit' });
 		if (!response) throw new Error('Historical handoff navigation returned no response');
 		expectHistoricalHandoffHeaders(response.headers());
 		await expectHandoffForm(page, javaScriptEnabled, posts);
@@ -288,6 +283,21 @@ test.describe('@user SAML handoff document response compatibility', () => {
 	test.describe('JavaScript enabled', () => {
 		test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block', javaScriptEnabled: true });
 		defineUserHandoffTests(true);
+
+		test('candidate policy permits only the registered continuation script', async ({ context, page, allowExpectedErrors }) => {
+			const refusal = /^Executing inline script violates the following Content Security Policy directive: .+script-src .+The action has been blocked\.$/s;
+			allowExpectedErrors({ consoleError: refusal, reason: 'Inert unregistered script must be refused' });
+			const errors = consoleErrorReceipt(page);
+			const marker = '<!DOCTYPE html><html><body><script>document.title="unexpected";</script></body></html>';
+			const unexpected = await routeHandoffDocument(context, CURRENT_RESPONSE_HEADERS, marker);
+			const response = await page.goto(HANDOFF_URL, { waitUntil: 'domcontentloaded' });
+			if (!response) throw new Error('No policy control document');
+			expectCorrectedHandoffHeaders(response.headers());
+			await expect.poll(() => errors.length).toBe(1);
+			expect(errors[0]).toMatch(refusal);
+			await expect(page).toHaveTitle('');
+			expect(unexpected).toEqual([]);
+		});
 	});
 	test.describe('JavaScript disabled', () => {
 		test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block', javaScriptEnabled: false });
