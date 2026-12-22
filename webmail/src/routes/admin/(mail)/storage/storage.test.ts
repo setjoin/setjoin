@@ -121,4 +121,67 @@ describe('admin storage workflows', () => {
 		await waitFor(() => expect(screen.getByText('功能已关闭')).toBeInTheDocument());
 		expect(screen.getByRole('link', { name: '打开功能开关' })).toHaveAttribute('href', '/admin/features');
 	});
+
+	it('keeps tracking the running scan when older completed scan details are opened', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const running = { ...completed, id: 9, status: 'running', totalScanned: 10, orphanedCount: 0, missingCount: 0, details: [] };
+			api.list.mockResolvedValue([completed, running]);
+			api.get.mockResolvedValueOnce({ ...running, totalScanned: 25 });
+			const rendered = await renderPage();
+			unmount = rendered.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+
+			const oldRow = screen.getByText('#4').closest('tr');
+			if (!oldRow) throw new Error('expected completed scan row');
+			await fireEvent.click(within(oldRow).getByRole('button', { name: 'Details' }));
+			expect(screen.getByText('abc')).toBeInTheDocument();
+			expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+			expect(await screen.findByText(/25 objects/)).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+			expect(api.start).not.toHaveBeenCalled();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps a failed scan poll visible after an unrelated status refresh succeeds', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const running = { ...completed, id: 9, status: 'running', totalScanned: 40, orphanedCount: 0, missingCount: 0, details: [] };
+			api.list.mockResolvedValue([running]);
+			api.get.mockRejectedValueOnce(new Error('scan poll interrupted'));
+			const rendered = await renderPage();
+			unmount = rendered.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			await vi.advanceTimersByTimeAsync(3000);
+			const pollAlert = await screen.findByRole('alert');
+			expect(pollAlert).toHaveTextContent(/scan|poll|refresh|update/i);
+			expect(screen.getByText(/40 objects/)).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+
+			api.status.mockResolvedValueOnce({ ...status, objects: { count: 1500 } });
+			await fireEvent.click(screen.getByRole('tab', { name: 'Cluster status' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+			await waitFor(() => expect(screen.getByText('1,500')).toBeInTheDocument());
+
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			expect(await screen.findByRole('alert')).toHaveTextContent(/scan|poll|refresh|update/i);
+			expect(screen.getByText(/40 objects/)).toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
 });
