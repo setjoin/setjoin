@@ -14,8 +14,10 @@ const vcfFile = () => new File(['vcf'], 'private-contacts.vcf', { type: 'text/vc
 const base = {
 	projection: 'latest', status: 'fetching', id: '9007199254740993',
 	sources: ['imap', 'ics', 'vcf'],
-	progress: { 'connector.items_done': 1, 'connector.items_failed': 0, 'connector.imported': 1,
-		'ics.imported': 2, 'ics.skipped': 0, 'vcf.imported': 1, 'vcf.skipped': 0 },
+	progress: {
+		connector: { items_done: 1, items_failed: 0, imported: 1 },
+		ics: { imported: 2, skipped: 0 }, vcf: { imported: 1, skipped: 0 }
+	},
 };
 
 beforeEach(() => httpRequest.mockReset());
@@ -46,10 +48,11 @@ describe('readReceipt', () => {
 		['duplicate sources', () => json({ ...base, sources: ['imap', 'imap'] })],
 		['unordered sources', () => json({ ...base, sources: ['ics', 'imap'] })],
 		['unknown source', () => json({ ...base, sources: ['imap', 'exchange'] })],
+		['flat counter key', () => json({ ...base, progress: { 'connector.items_done': 1 } })],
 		['unknown progress key', () => json({ ...base, progress: { percent: 50 } })],
-		['negative count', () => json({ ...base, progress: { 'connector.items_done': -1 } })],
-		['fractional count', () => json({ ...base, progress: { 'connector.items_done': 0.5 } })],
-		['unsafe count', () => json({ ...base, progress: { 'connector.items_done': 9007199254740992 } })],
+		['negative count', () => json({ ...base, progress: { connector: { items_done: -1 } } })],
+		['fractional count', () => json({ ...base, progress: { connector: { items_done: 0.5 } } })],
+		['unsafe count', () => json({ ...base, progress: { connector: { items_done: 9007199254740992 } } })],
 		['malformed JSON', () => raw('not-json')],
 		['non-200 reply', () => json(base, 201)],
 	])('rejects malformed projection %s without replay', async (_name, make) => {

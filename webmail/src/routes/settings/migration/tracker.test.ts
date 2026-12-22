@@ -205,4 +205,102 @@ describe('createReceiptTracker', () => {
     expect(tracker.job).toBeNull(); expect(tracker.step).not.toBe('job');
     expect(tracker.notice).not.toContain('raw denial');
   });
+  it('keeps the created id and upload warning through later status failures', async () => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, none);
+    read.mockResolvedValueOnce(none);
+    post.mockResolvedValueOnce('55');
+    const pendingUpload = deferred<void>();
+    upload.mockReturnValueOnce(pendingUpload.promise);
+    const file = new File(['ics'], 'calendar.ics', { type: 'text/calendar' });
+    const running = tracker.start({ source_type: 'imap|ics' }, file, null, () => true);
+    await flush();
+    read.mockResolvedValueOnce(job('pending', '55'));
+    pendingUpload.reject(httpError(503, 'raw upload failure'));
+    await running; await flush();
+    expect(tracker.createdId).toBe('55');
+    expect(tracker.uploadIssue).toBe(true);
+    expect(tracker.job).toMatchObject({ id: '55', status: 'pending' });
+    expect(tracker.notice).not.toContain('raw upload failure');
+    read.mockRejectedValueOnce(httpError(500, 'raw status failure'));
+    await tracker.check();
+    expect(tracker.step).toBe('blocked'); expect(tracker.stale).toBe(true);
+    expect(tracker.createdId).toBe('55'); expect(tracker.uploadIssue).toBe(true);
+    expect(tracker.job).toMatchObject({ id: '55', status: 'pending' });
+    expect(tracker.notice).not.toContain('raw status failure');
+  });
+  it.each<[string, LatestReceipt]>([
+    ['none after upload', none],
+    ['a different job after upload', job('completed', '99')],
+  ])('keeps the earlier created id and upload warning when the post-upload read is %s', async (_label, fresh) => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, none);
+    read.mockResolvedValueOnce(none).mockResolvedValueOnce(fresh);
+    post.mockResolvedValueOnce('55');
+    upload.mockRejectedValueOnce(httpError(503, 'raw upload failure'));
+    const file = new File(['ics'], 'calendar.ics', { type: 'text/calendar' });
+    await tracker.start({ source_type: 'imap|ics' }, file, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(tracker.createdId).toBe('55');
+    expect(tracker.uploadIssue).toBe(true);
+    expect(tracker.step).toBe('blocked'); expect(tracker.stale).toBe(true);
+    expect(tracker.job).toMatchObject({ id: '55', status: 'pending' });
+    expect(tracker.notice).not.toBe('');
+    expect(tracker.notice).not.toContain('raw upload failure');
+    await tracker.start({ source_type: 'imap|ics' }, file, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+  it('ignores a stale previous terminal response after fresh setup and a new create', async () => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, job('completed', '42'));
+    read.mockResolvedValue(job('completed', '42'));
+    await tracker.another();
+    expect(tracker.step).toBe('setup'); expect(tracker.job).toBeNull(); expect(tracker.createdId).toBe('');
+    post.mockResolvedValueOnce('55');
+    await tracker.start({ source_type: 'imap' }, null, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(tracker.createdId).toBe('55'); expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true); expect(tracker.job).toMatchObject({ id: '55', status: 'pending' });
+    expect(tracker.job?.id).not.toBe('42');
+    await tracker.start({ source_type: 'imap' }, null, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+  it.each<[string, Error]>([
+    ['unknown 500', httpError(500, 'raw server failure')],
+    ['lost response', new Error('raw transport failure')],
+  ])('locks create on %s without raw notice or automatic retry', async (_label, failure) => {
+    const { tracker, onClearInputs } = makeTracker();
+    await attachWith(tracker, none);
+    read.mockResolvedValueOnce(none);
+    post.mockRejectedValueOnce(failure);
+    await tracker.start({ source_type: 'imap' }, null, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(tracker.step).toBe('blocked'); expect(tracker.stale).toBe(true);
+    expect(tracker.createdId).toBe(''); expect(tracker.job).toBeNull();
+    expect(tracker.notice).not.toBe(''); expect(tracker.notice).not.toContain('raw');
+    expect(onClearInputs).toHaveBeenCalled();
+    await tracker.start({ source_type: 'imap' }, null, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+    read.mockResolvedValue(job('pending', '9'));
+    await tracker.check();
+    expect(tracker.step).toBe('job'); expect(tracker.job?.id).toBe('9');
+  });
+  it.each<[string, LatestReceipt]>([
+    ['none', none],
+    ['a different job', job('paused', '8')],
+  ])('locks an acknowledged control when the follow-up read is %s', async (_label, after) => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, job('fetching', '7'));
+    read.mockResolvedValueOnce(job('fetching', '7')).mockResolvedValueOnce(after);
+    control.mockResolvedValueOnce(undefined);
+    await tracker.control('pause');
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(control.mock.calls[0]?.[0]).toBe('pause');
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(tracker.step).toBe('blocked'); expect(tracker.stale).toBe(true); expect(tracker.busy).toBe(false);
+    expect(tracker.job).toMatchObject({ id: '7', status: 'fetching' });
+    expect(tracker.notice).not.toBe('');
+    await tracker.control('pause');
+    expect(control).toHaveBeenCalledTimes(1);
+  });
 });

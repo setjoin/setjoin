@@ -1,37 +1,53 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 
 const admin = vi.hoisted(() => ({ globalConfig: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ getGlobalSourceConfig: admin.globalConfig }));
+import { sessionResolved } from '$lib/stores/session';
 import Page from './+page.svelte';
 
-function response(body: unknown, ok = true, text = '') {
-	return { ok, json: async () => body, text: async () => text } as Response;
+function response(body: unknown, status = 200) {
+	return Response.json(body, { status });
+}
+
+const none = { projection: 'latest', status: 'none' };
+function receipt(status: string, id = '42') {
+	return response({ projection: 'latest', status, id, sources: ['imap'], progress: {} });
+}
+
+async function mount(isAdmin = false) {
+	const result = await renderAsUser(Page, {}, { isAdmin, userId: 71, accountType: 'member' });
+	await screen.findByLabelText('IMAP server');
+	return result;
 }
 
 describe('migration settings workflows', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		resetStores();
+		sessionResolved.set(true);
 		admin.globalConfig.mockImplementation(async (type: string) => type === 'imap'
 			? { host: 'imap.default.test', port: 993, tls_mode: 'starttls' }
 			: null);
-		vi.stubGlobal('fetch', vi.fn(async () => response({ status: 'none' })));
-		vi.stubGlobal('clearInterval', vi.fn());
-		vi.stubGlobal('setInterval', vi.fn(() => 17));
+		vi.stubGlobal('fetch', vi.fn(async () => response(none)));
 	});
-	afterEach(() => { resetStores(); vi.unstubAllGlobals(); });
+	afterEach(() => { resetStores(); sessionResolved.set(false); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 	it('tests IMAP, uploads optional data, and starts with exact connection settings', async () => {
+		const timers = vi.spyOn(globalThis, 'setTimeout');
+		let started = false;
 		vi.mocked(fetch).mockImplementation(async (input, init) => {
 			const url = String(input);
 			if (url.endsWith('/test-imap')) return response({ success: true });
-			if (url.includes('/upload?')) return response({});
-			if (url === '/auth/me/migration' && init?.method === 'POST') return response({ id: 42 });
-			return response({ status: 'none' });
+			if (url.includes('/upload?')) return response({ ics_size: 3, vcf_size: 3 });
+			if (url === '/auth/me/migration' && init?.method === 'POST') {
+				started = true;
+				return response({ id: 42, status: 'pending' }, 201);
+			}
+			return started ? receipt('fetching') : response(none);
 		});
-		await renderAsUser(Page, {}, { isAdmin: true });
+		await mount(true);
 		await vi.waitFor(() => expect(screen.getByLabelText('IMAP server')).toHaveValue('imap.default.test'));
 		await fireEvent.input(screen.getByLabelText('Username / Email'), { target: { value: 'alice@old.test' } });
 		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'secret' } });
@@ -43,114 +59,131 @@ describe('migration settings workflows', () => {
 		await fireEvent.change(screen.getByLabelText('Contacts file (.vcf)'), { target: { files: [new File(['vcf'], 'contacts.vcf')] } });
 		await fireEvent.change(screen.getByLabelText('When duplicate found:'), { target: { value: 'overwrite' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Start migration' }));
-		expect(await screen.findByText('Migration in progress')).toBeInTheDocument();
+		expect(await screen.findByText('Fetching items')).toBeInTheDocument();
 
 		const create = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === '/auth/me/migration' && init?.method === 'POST');
 		expect(JSON.parse(String(create?.[1]?.body))).toEqual(expect.objectContaining({
-			source_type: 'imap', conflict_strategy: 'overwrite',
+			source_type: 'imap|ics|vcf', conflict_strategy: 'overwrite',
 			imap_config: expect.objectContaining({ host: 'imap.default.test', port: 993, tls_mode: 'starttls' }),
 		}));
 		expect(fetch).toHaveBeenCalledWith('/auth/me/migration/upload?job_id=42', expect.objectContaining({ method: 'POST' }));
-		expect(setInterval).toHaveBeenCalled();
+		expect(timers.mock.calls.some((args) => args[1] === 2000)).toBe(true);
 	});
 
 	it('covers failed connection, thrown connection error, and custom-port selection', async () => {
 		vi.mocked(fetch)
-			.mockImplementationOnce(async () => response({ status: 'none' }))
+			.mockImplementationOnce(async () => response(none))
 			.mockImplementationOnce(async () => response({ success: false, error: 'denied' }))
 			.mockRejectedValueOnce(new Error('network down'));
-		render(Page);
+		await mount();
 		await fireEvent.input(screen.getByLabelText('IMAP server'), { target: { value: 'imap.test' } });
 		await fireEvent.change(screen.getByLabelText('Port'), { target: { value: 'other' } });
 		await fireEvent.input(await screen.findByLabelText('Custom port'), { target: { value: '1993' } });
 		await fireEvent.input(screen.getByLabelText('Username / Email'), { target: { value: 'alice' } });
 		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'secret' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
-		expect(await screen.findByText('Failed: denied')).toBeInTheDocument();
+		expect(await screen.findByRole('alert')).toHaveTextContent(/could not verify/i);
+		expect(screen.queryByText(/denied/i)).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
-		expect(await screen.findByText('Error: network down')).toBeInTheDocument();
+		await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/could not verify/i);
+		expect(screen.queryByText(/network down/i)).toBeNull();
 	});
 
 	it('starts the EWS path and allows returning from upload', async () => {
 		vi.mocked(fetch).mockImplementation(async (input, init) => {
-			if (String(input) === '/auth/me/migration' && init?.method === 'POST') return response({ id: 7 });
-			return response({ status: 'none' });
+			if (String(input) === '/auth/me/migration' && init?.method === 'POST') return response({ id: 7, status: 'pending' }, 201);
+			return response(none);
 		});
-		render(Page);
+		await mount();
 		await fireEvent.click(screen.getByRole('button', { name: 'Exchange EWS' }));
 		await fireEvent.input(await screen.findByLabelText('Server URL'), { target: { value: 'https://ews.test/EWS' } });
 		await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'ACME\\alice' } });
 		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'secret' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Next: Upload data' }));
+		expect(screen.queryByLabelText('Calendar file (.ics)')).toBeNull();
 		await fireEvent.click(screen.getByRole('button', { name: 'Back' }));
 		expect(screen.getByLabelText('Server URL')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Next: Upload data' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Start migration' }));
+		await screen.findByText(/created job 7/i);
 		const create = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url) === '/auth/me/migration' && init?.method === 'POST');
 		expect(JSON.parse(String(create?.[1]?.body))).toEqual(expect.objectContaining({ source_type: 'ews', ews_config: expect.objectContaining({ server_url: 'https://ews.test/EWS' }) }));
 	});
 
 	it('renders both Microsoft 365 configuration outcomes', async () => {
 		admin.globalConfig.mockImplementation(async (type: string) => type === 'm365' ? null : null);
-		const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
+		const { unmount } = await mount(true);
 		await fireEvent.click(screen.getByRole('button', { name: 'Microsoft 365' }));
 		expect(await screen.findByText(/has not been configured yet/i)).toBeInTheDocument();
 		unmount();
 		admin.globalConfig.mockImplementation(async (type: string) => type === 'm365' ? { configured: true } : null);
-		await renderAsUser(Page, {}, { isAdmin: true });
+		await mount(true);
 		await fireEvent.click(screen.getByRole('button', { name: 'Microsoft 365' }));
 		expect(await screen.findByText(/administrator has configured Microsoft 365/i)).toBeInTheDocument();
 	});
 
-	it('restores a completed job and reports imported/skipped totals', async () => {
-		vi.mocked(fetch).mockResolvedValue(response({ status: 'completed', progress: { ics: { imported: 8, skipped: 2 } }, error_log: [] }));
-		render(Page);
-		expect(await screen.findByText('Mail imported: 8')).toBeInTheDocument();
-		expect(screen.getByText('Skipped: 2')).toBeInTheDocument();
+	it('restores a completed job and reports imported/skipped totals under the correct category', async () => {
+		vi.mocked(fetch).mockResolvedValueOnce(response({
+			projection: 'latest', id: '73', status: 'completed', sources: ['ics'],
+			progress: { ics: { imported: 8, skipped: 2 } }
+		}));
+		await renderAsUser(Page);
+		const group = (await screen.findByRole('heading', { name: 'Calendar' })).closest('li');
+		expect(group).toHaveTextContent(/Imported 8/);
+		expect(group).toHaveTextContent(/Skipped 2/);
+		expect(screen.queryByRole('heading', { name: 'Mail' })).toBeNull();
 	});
 
-	it('controls a paused job and surfaces resume/cancel failures', async () => {
+	it('controls a running job and requires a status check after lost resume and cancel replies', async () => {
+		let phase = 'fetching';
+		const posts: string[] = [];
 		vi.mocked(fetch).mockImplementation(async (input, init) => {
 			const url = String(input);
-			if (url.endsWith('/resume')) throw new Error('resume unavailable');
-			if (url.endsWith('/cancel')) throw new Error('cancel unavailable');
-			if (url.endsWith('/test-imap')) return response({ success: true });
-			if (url === '/auth/me/migration' && init?.method === 'POST') return response({ id: 9 });
-			if (!init?.method) return response({ status: 'none' });
-			return response({});
+			if (init?.method === 'POST') {
+				posts.push(url);
+				if (url.endsWith('/pause')) { phase = 'paused'; return new Response(null, { status: 202 }); }
+				throw new Error('private service detail');
+			}
+			return receipt(phase);
 		});
-		render(Page);
-		await fireEvent.input(screen.getByLabelText('IMAP server'), { target: { value: 'imap.test' } });
-		await fireEvent.input(screen.getByLabelText('Username / Email'), { target: { value: 'alice' } });
-		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'secret' } });
-		await fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
-		await screen.findByText('Connection successful');
-		await fireEvent.click(screen.getByRole('button', { name: 'Next: Upload data' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Start migration' }));
-		await screen.findByText('Migration in progress');
-		await fireEvent.click(screen.getByRole('button', { name: 'Pause migration' }));
-		expect(await screen.findByRole('button', { name: 'Resume migration' })).toBeInTheDocument();
-		await fireEvent.click(screen.getByRole('button', { name: 'Resume migration' }));
-		expect(await screen.findByText('resume unavailable')).toBeInTheDocument();
+		await renderAsUser(Page);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Pause migration' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Resume migration' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/not confirmed/i);
+		expect(screen.queryByText(/private service detail/i)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel migration' }));
+		expect(posts).toHaveLength(2);
+		const keep = await screen.findByRole('button', { name: 'Keep job' });
+		await fireEvent.click(keep);
+		expect(posts).toHaveLength(2);
 		await fireEvent.click(screen.getByRole('button', { name: 'Cancel migration' }));
-		expect(await screen.findByText('cancel unavailable')).toBeInTheDocument();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel job' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/not confirmed/i);
+		expect(posts).toEqual(['pause', 'resume', 'cancel'].map((op) => '/auth/me/migration/' + op));
+		expect(screen.queryByText(/private service detail/i)).toBeNull();
 	});
 
-	it('surfaces failed-job and polling errors without losing the page', async () => {
-		vi.mocked(fetch).mockResolvedValueOnce(response({ status: 'failed', progress: 'invalid', error_log: ['source rejected'] }));
-		const { unmount } = render(Page);
-		expect(await screen.findByRole('alert')).toHaveTextContent('source rejected');
+	it('shows a safe terminal failure and handles status errors without losing the page', async () => {
+		vi.mocked(fetch).mockResolvedValueOnce(receipt('failed'));
+		const { unmount } = await renderAsUser(Page);
+		expect(await screen.findByText('Migration failed')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Cancel migration' })).toBeNull();
 		unmount();
 		vi.mocked(fetch).mockRejectedValue(new Error('status offline'));
-		render(Page);
-		expect(await screen.findByRole('alert')).toHaveTextContent('status offline');
+		await renderAsUser(Page);
+		expect(await screen.findByRole('alert')).toHaveTextContent(/unable to check/i);
+		expect(screen.queryByText('status offline')).toBeNull();
+		expect(screen.getByText('Data migration')).toBeVisible();
 	});
+
 	it('invalidates a successful IMAP connection test when the host changes', async () => {
 		vi.mocked(fetch).mockImplementation(async (input) => {
 			if (String(input).endsWith('/test-imap')) return response({ success: true });
-			return response({ status: 'none' });
+			return response(none);
 		});
-		await renderAsUser(Page, {}, { isAdmin: true });
+		await mount(true);
 		await vi.waitFor(() => expect(screen.getByLabelText('IMAP server')).toHaveValue('imap.default.test'));
 		const host = screen.getByLabelText('IMAP server');
 		await fireEvent.input(host, { target: { value: 'imap.original.test' } });
@@ -170,9 +203,9 @@ describe('migration settings workflows', () => {
 		const pendingTest = new Promise<Response>((resolve) => { resolveTest = resolve; });
 		vi.mocked(fetch).mockImplementation(async (input) => {
 			if (String(input).endsWith('/test-imap')) return pendingTest;
-			return response({ status: 'none' });
+			return response(none);
 		});
-		await renderAsUser(Page, {}, { isAdmin: true });
+		await mount(true);
 		await vi.waitFor(() => expect(screen.getByLabelText('IMAP server')).toHaveValue('imap.default.test'));
 		await fireEvent.input(screen.getByLabelText('IMAP server'), { target: { value: 'imap.before.test' } });
 		await fireEvent.input(screen.getByLabelText('Username / Email'), { target: { value: 'newcomer@example.test' } });

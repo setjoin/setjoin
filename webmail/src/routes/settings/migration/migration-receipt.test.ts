@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
 import Page from './+page.svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { user } from '$lib/stores/auth';
-import { sessionResolved } from '$lib/stores/session';
+import { authGeneration, user } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 
 const none = { projection: 'latest', status: 'none' } as const;
 
@@ -112,5 +113,96 @@ describe('migration latest receipt', () => {
 		expect(await screen.findByLabelText('IMAP server')).toBeVisible();
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 		expect(String(fetchMock.mock.calls[1][0])).toBe('/auth/me/migration?projection=latest');
+	});
+	it('aborts overlapping delayed reads and ignores the late response', async () => {
+		let releaseFirst: (value: Response) => void = () => {};
+		let firstSignal: AbortSignal | undefined;
+		fetchMock.mockImplementationOnce((_input, init) => {
+			firstSignal = init?.signal ?? undefined;
+			return new Promise<Response>((resolve) => { releaseFirst = resolve; });
+		});
+		fetchMock.mockImplementation(async () => httpJson(none));
+		await mountPage();
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+		expect(firstSignal?.aborted).toBe(false);
+		authGeneration.update((n) => n + 1);
+		expect(await screen.findByLabelText('IMAP server')).toBeVisible();
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		expect(firstSignal?.aborted).toBe(true);
+		releaseFirst(httpJson(completedIcs));
+		await waitFor(() => expect(screen.queryByRole('heading', { name: 'Calendar' })).toBeNull());
+		expect(screen.getByLabelText('IMAP server')).toBeVisible();
+	});
+
+	it('clears and re-reads when auth generation advances for the same user id', async () => {
+		fetchMock.mockImplementation(async () => httpJson(completedIcs));
+		await mountPage();
+		expect(await screen.findByRole('heading', { name: 'Calendar' })).toBeVisible();
+		let releaseSecond: (value: Response) => void = () => {};
+		fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { releaseSecond = resolve; }));
+		authGeneration.update((n) => n + 1);
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		expect(screen.queryByRole('heading', { name: 'Calendar' })).toBeNull();
+		releaseSecond(httpJson(none));
+		expect(await screen.findByLabelText('IMAP server')).toBeVisible();
+	});
+
+	it('closes a member view when the JMAP session reports a guest', async () => {
+		sessionResolved.set(false);
+		await renderAsUser(Page, {}, { isAdmin: false, userId: 71, accountType: 'member' });
+		const old = get(jmapSession);
+		if (!old) throw new Error('missing synthetic member');
+		jmapSession.set({ ...old, isGuest: true });
+		sessionResolved.set(true);
+		await screen.findByRole('alert');
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(screen.queryByLabelText('IMAP server')).toBeNull();
+		expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
+	});
+
+	it('aborts and restarts when the current session is replaced A-B-A in one turn', async () => {
+		let releaseFirst: (value: Response) => void = () => {};
+		let firstSignal: AbortSignal | undefined;
+		fetchMock.mockImplementationOnce((_input, init) => {
+			firstSignal = init?.signal ?? undefined;
+			return new Promise<Response>((resolve) => { releaseFirst = resolve; });
+		});
+		fetchMock.mockImplementation(async () => httpJson(none));
+		await mountPage();
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+		const original = get(user);
+		if (original === null) throw new Error('expected a signed-in user');
+		user.set({ ...original, email: 'sample-b@example.test', userId: 72 });
+		user.set(original);
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		expect(firstSignal?.aborted).toBe(true);
+		releaseFirst(httpJson(completedIcs));
+		expect(await screen.findByLabelText('IMAP server')).toBeVisible();
+		await waitFor(() => expect(screen.queryByRole('heading', { name: 'Calendar' })).toBeNull());
+	});
+
+	it('does not fetch until a signed-in member session is resolved', async () => {
+		sessionResolved.set(false);
+		await renderAsUser(Page, {}, { isAdmin: false, userId: 71, accountType: 'member' });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(screen.queryByLabelText('IMAP server')).toBeNull();
+		expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
+		sessionResolved.set(true);
+		expect(await screen.findByLabelText('IMAP server')).toBeVisible();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('clears the prior receipt and denies when the latest read is forbidden', async () => {
+		fetchMock.mockImplementationOnce(async () => httpJson(completedIcs));
+		fetchMock.mockImplementationOnce(async () => httpJson({ error: 'raw denied' }, 403));
+		await mountPage();
+		expect(await screen.findByRole('heading', { name: 'Calendar' })).toBeVisible();
+		authGeneration.update((n) => n + 1);
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('heading', { name: 'Calendar' })).toBeNull());
+		expect(screen.queryByLabelText('IMAP server')).toBeNull();
+		expect(screen.queryByText(/raw denied/i)).toBeNull();
 	});
 });
