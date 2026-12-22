@@ -280,6 +280,10 @@ The contact photo journey checks both a confirmed edit and a rejected edit after
 - The parallel contact journey checks the local photo preview, the save response and the decoded photo after reload. It removes the created contact with `ContactCard/set`. The 401 recovery case starts in a separate browser session and expires only that context. A slow mutation stays intercepted through its response.
 - The inline-image spec checks the uploaded path, authenticated download, exact PNG bytes and decoded width in both copies of a self-send. The inline-image and trusted-sender specs use the real service worker. Both assert an empty iframe sandbox. When tracing, only Chromium's exact refusal to execute the Playwright DOM snapshot in that opaque frame is expected. A local PNG responds at the test sender's image URL. The test counts requests before consent, after consent, after reload and after removal.
 
+## Device selection
+
+[The static registry fixtures](mam-selection.spec.ts) run with empty browser storage and blocked service workers. Check equal-size filter changes, one named link per registry entry, read-only users, keyboard selection and cancellation. No device command leaves the test. Keep the [real registry smoke](mam-devices.spec.ts) for authorized wire data and navigation in the disposable stack. The Webmail owner also checks narrow and landscape layouts, mixed simulated receipts and interrupted reads before release. Keep the fixture source, revision, screenshots, recorded actions and focus observations.
+
 ## Helpers (helpers.ts)
 
 `psql(sql)` · `loginAs(page, email, pw)` / `loginAsUser` / `loginAsAdmin` (cookie via real `/auth/login`; reuses a matching cookie — rate-limit friendly; installs fresh cookies against the configured `E2E_SERVER` origin, never a hard-coded hostname) · `apiToken(request, email, pw)` (Bearer for direct API calls) · `setFeature(request, adminToken, key, enabled)` (real toggle flip + hot reload; settle ~1s).
