@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ApprovalsPage from './approvals/+page.svelte';
 import { t } from '$lib/i18n';
 import { approvalsCount } from '$lib/stores/approvals.svelte';
@@ -464,5 +465,52 @@ describe('Approvals App', () => {
 			expect(zh[key], `zh missing key: ${key}`).toBeDefined();
 			expect(zh[key], `zh key falls back: ${key}`).not.toBe(key);
 		}
+	});
+
+	it('filters ID-only, email-only, conflicting, and unsupported rows from the approval queue and badge count', async () => {
+		const baseRow = {
+			consumerType: 'mail.external_send',
+			status: 'pending',
+			approverKind: 'user',
+			approverRef: 42,
+			createdAt: new Date().toISOString(),
+			expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+		};
+		const pendingForMe = [
+			{ ...baseRow, id: 801, subject: 'ID-only self', requesterUserId: 42 },
+			{ ...baseRow, id: 802, subject: 'Email-only self', requesterEmail: ' ALICE@Test.Local ' },
+			{ ...baseRow, id: 803, subject: 'External sender' },
+			{ ...baseRow, id: 804, subject: 'Another requester', requesterUserId: 7, requesterEmail: 'other@example.test' },
+			{ ...baseRow, id: 805, subject: 'Group moderation', consumerType: 'mail.group_moderation' },
+			{ ...baseRow, id: 806, subject: 'Unsupported consumer', consumerType: 'identity.transition' },
+			{ ...baseRow, id: 807, subject: 'Conflicting ID self', requesterUserId: 42, requesterEmail: 'other@example.test' },
+			{ ...baseRow, id: 808, subject: 'Conflicting email self', requesterUserId: 7, requesterEmail: SELF_EMAIL },
+		];
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/me/approvals') && method === 'GET') {
+				return { ok: true, status: 200, json: async () => ({ pendingForMe, myRequests: [] }), text: async () => '' };
+			}
+			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+		}));
+		const signedInUser = { email: SELF_EMAIL, userId: 42, isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(signedInUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: signedInUser });
+
+		render(ApprovalsPage);
+
+		await waitFor(() => expect(screen.getByText('External sender')).toBeInTheDocument());
+		expect(screen.getAllByRole('option')).toHaveLength(3);
+		expect(screen.queryByText('ID-only self')).not.toBeInTheDocument();
+		expect(screen.queryByText('Email-only self')).not.toBeInTheDocument();
+		expect(screen.queryByText('Conflicting ID self')).not.toBeInTheDocument();
+		expect(screen.queryByText('Conflicting email self')).not.toBeInTheDocument();
+		expect(screen.queryByText('Unsupported consumer')).not.toBeInTheDocument();
+		expect(screen.getByText('Another requester')).toBeInTheDocument();
+		expect(screen.getByText('Group moderation')).toBeInTheDocument();
+		expect(approvalsCount.count).toBe(3);
 	});
 });

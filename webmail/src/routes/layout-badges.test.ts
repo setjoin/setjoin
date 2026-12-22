@@ -203,4 +203,111 @@ describe('Layout lazy rail badge hydration (#700)', () => {
 		);
 		expect(probed).toHaveLength(0);
 	});
+
+	it('filters self by requesterUserId or normalized email for the idle approvals badge', async () => {
+		const mockFetch = vi.fn(async (input: string) => {
+			if (input === '/api/me/approvals') {
+				return new Response(
+					JSON.stringify({
+						pendingForMe: [
+							{ id: 11, consumerType: 'mail.external_send', requesterUserId: 42, status: 'pending' },
+							{ id: 12, consumerType: 'mail.external_send', requesterEmail: ' Operator@Example.TEST ', status: 'pending' },
+							{ id: 13, consumerType: 'mail.external_send', status: 'pending' },
+							{ id: 14, consumerType: 'mail.external_send', requesterUserId: 7, requesterEmail: 'other@example.test', status: 'pending' },
+							{ id: 15, consumerType: 'mail.group_moderation', status: 'pending' },
+							{ id: 16, consumerType: 'system_upgrade', status: 'pending' },
+						],
+						myRequests: [],
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		});
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'operator@example.test', userId: 42, isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: false }));
+		sessionResolved.set(true);
+
+		const { container } = render(Layout);
+
+		expect(mockFetch.mock.calls.filter(([u]) => u === '/api/me/approvals')).toHaveLength(0);
+
+		await vi.advanceTimersByTimeAsync(250);
+
+		await waitFor(() => {
+			expect(approvalsCount.count).toBe(3);
+			const badges = Array.from(container.querySelectorAll('.sj-rail-badge')).map((el) => el.textContent?.trim());
+			expect(badges).toContain('3');
+		});
+	});
+
+	it('keeps a newer queue publication over a delayed idle approvals read', async () => {
+		let resolveApprovals!: (value: Response) => void;
+		const delayed = new Promise<Response>((resolve) => {
+			resolveApprovals = resolve;
+		});
+		const mockFetch = vi.fn((input: string) => {
+			if (input === '/api/me/approvals') return delayed;
+			return Promise.resolve(new Response('{}', { status: 200 }));
+		});
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'operator@example.test', userId: 42, isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: false }));
+		sessionResolved.set(true);
+
+		render(Layout);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(mockFetch.mock.calls.filter(([u]) => u === '/api/me/approvals')).toHaveLength(1);
+
+		approvalsCount.setForGeneration(approvalsCount.generation, 5);
+		resolveApprovals(new Response(JSON.stringify({
+			pendingForMe: [
+				{ id: 21, consumerType: 'mail.external_send', status: 'pending' },
+				{ id: 22, consumerType: 'mail.external_send', status: 'pending' },
+			],
+			myRequests: [],
+		}), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(approvalsCount.count).toBe(5);
+	});
+
+	it('keeps the guest no-approvals-probe control when approvals and chat are enabled', async () => {
+		const mockFetch = vi.fn(async (input: string) => {
+			if (input === '/api/chat/conversations') {
+				return new Response(
+					JSON.stringify({ conversations: [], attachmentsEnabled: true }),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response('{}', { status: 200 });
+		});
+		vi.stubGlobal('fetch', mockFetch);
+
+		const guestUser = { email: 'operator@example.test', userId: 42, isAdmin: false, hasMailbox: false, accountType: 'guest' as const };
+		authenticated.set(true);
+		user.set(guestUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: guestUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: true }, true));
+		sessionResolved.set(true);
+		mockPage.url.pathname = '/meet';
+
+		render(Layout);
+		await vi.advanceTimersByTimeAsync(500);
+
+		const approvalsCalls = mockFetch.mock.calls.filter(([u]) => u === '/api/me/approvals');
+		expect(approvalsCalls).toHaveLength(0);
+	});
 });

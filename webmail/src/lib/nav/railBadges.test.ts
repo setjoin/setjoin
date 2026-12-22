@@ -30,6 +30,27 @@ describe('countPendingApprovals', () => {
 		];
 		expect(countPendingApprovals(items, 'alice@example.com')).toBe(2);
 	});
+
+	it('excludes numeric ID and normalized email self matches while keeping eligible external senders', () => {
+		const items: ApprovalRequest[] = [
+			makeApproval({ id: 1, requesterUserId: 42, requesterEmail: undefined }),
+			makeApproval({ id: 2, requesterUserId: undefined, requesterEmail: ' Operator@Example.TEST ' }),
+			makeApproval({ id: 3, requesterUserId: undefined, requesterEmail: undefined }),
+			makeApproval({ id: 4, requesterUserId: 7, requesterEmail: 'other@example.test' }),
+			makeApproval({ id: 5, consumerType: 'mail.group_moderation', requesterUserId: undefined, requesterEmail: undefined }),
+			makeApproval({ id: 6, requesterUserId: 42, requesterEmail: 'other@example.test' }),
+			makeApproval({ id: 7, requesterUserId: 7, requesterEmail: 'operator@example.test' }),
+		];
+		expect(countPendingApprovals(items, 'operator@example.test', 42)).toBe(3);
+	});
+
+	it('does not treat missing requester identity values as an identity match', () => {
+		const items = [
+			makeApproval({ id: 1, requesterUserId: undefined, requesterEmail: undefined }),
+			makeApproval({ id: 2, requesterUserId: undefined, requesterEmail: '' }),
+		];
+		expect(countPendingApprovals(items, '', undefined)).toBe(2);
+	});
 });
 
 describe('scheduleIdle', () => {
@@ -232,5 +253,30 @@ describe('scheduleRailBadgeHydration', () => {
 		});
 		await vi.runAllTimersAsync();
 		expect(fetchAgentPending).toHaveBeenCalledTimes(1);
+	});
+
+	it('filters self by ID or normalized email and keeps external senders and group moderation', async () => {
+		const onApprovalsCount = vi.fn();
+		scheduleRailBadgeHydration({
+			approvalsEnabled: true,
+			chatEnabled: false,
+			guestSession: false,
+			userEmail: 'operator@example.test',
+			userId: 42,
+			fetchApprovals: vi.fn().mockResolvedValue({
+				pendingForMe: [
+					makeApproval({ id: 1, requesterUserId: 42, requesterEmail: undefined }),
+					makeApproval({ id: 2, requesterUserId: undefined, requesterEmail: ' Operator@Example.TEST ' }),
+					makeApproval({ id: 3, requesterUserId: undefined, requesterEmail: undefined }),
+					makeApproval({ id: 4, requesterUserId: 7, requesterEmail: 'other@example.test' }),
+					makeApproval({ id: 5, consumerType: 'mail.group_moderation', requesterUserId: undefined, requesterEmail: undefined }),
+					{ ...makeApproval({ id: 6, requesterUserId: undefined, requesterEmail: undefined }), consumerType: 'identity.transition' },
+				],
+				myRequests: [],
+			}),
+			onApprovalsCount,
+		});
+		await vi.runAllTimersAsync();
+		expect(onApprovalsCount).toHaveBeenCalledExactlyOnceWith(3);
 	});
 });
