@@ -185,7 +185,7 @@ describe('/admin/conditional-access/why page', () => {
 			'No sign-ins for alice@example.com in the last 7d.'
 		);
 
-		// Widen flips 7d -> 30d and re-looks-up; a second widen clamps at 30d.
+		// At the 30-day maximum, report the limit and never issue another widening request.
 		await fireEvent.click(within(screen.getByTestId('zero-signins-state')).getByRole('button'));
 		await waitFor(() =>
 			expect(api.adminFetch).toHaveBeenLastCalledWith(
@@ -193,14 +193,82 @@ describe('/admin/conditional-access/why page', () => {
 				{ allowStatuses: [404] }
 			)
 		);
-		await fireEvent.click(within(screen.getByTestId('zero-signins-state')).getByRole('button'));
-		await waitFor(() =>
-			expect(api.adminFetch).toHaveBeenLastCalledWith(
-				'/admin/conditional-access/why-lookup?user=alice%40example.com&since=30d',
-				{ allowStatuses: [404] }
-			)
+		const limit = await screen.findByTestId('zero-signins-state');
+		expect(limit).toHaveTextContent(/30.day limit/i);
+		expect(within(limit).queryByRole('button', { name: 'Widen the window' })).toBeNull();
+		expect(api.adminFetch).toHaveBeenCalledTimes(2);
+		expect(api.adminFetch).toHaveBeenLastCalledWith(
+			'/admin/conditional-access/why-lookup?user=alice%40example.com&since=30d',
+			{ allowStatuses: [404] }
 		);
 	});
+
+	it('reads the service rows and keeps the applied user, correlation and time together', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 13, user_id: 71, occurred_at: '2026-09-15T11:00:00Z', correlation_id: 'example-13',
+				decision: 'blocked', report_only: false, matched_policy_id: null, evaluated: []
+			}]
+		}));
+		render(WhyPage);
+		const person = screen.getByLabelText('User (email or ID)');
+		const since = screen.getByLabelText('Time window');
+		const correlation = screen.getByLabelText('Correlation ID (optional)');
+		await fireEvent.input(person, { target: { value: '71' } });
+		await fireEvent.input(correlation, { target: { value: 'example-13' } });
+		await fireEvent.change(since, { target: { value: '24h' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		const row = await screen.findByTestId('signin-record');
+		expect(row).toHaveTextContent('2026-09-15T11:00:00Z');
+		expect(row).toHaveAttribute('data-signin-id', '13');
+		expect(api.adminFetch).toHaveBeenCalledExactlyOnceWith(
+			'/admin/conditional-access/why-lookup?user=71&since=24h&correlation_id=example-13',
+			{ allowStatuses: [404] }
+		);
+		await fireEvent.input(person, { target: { value: '72' } });
+		await fireEvent.input(correlation, { target: { value: 'changed' } });
+		await fireEvent.change(since, { target: { value: '30d' } });
+		const applied = screen.getByTestId('lookup-scope');
+		expect(applied).toHaveTextContent('71');
+		expect(applied).toHaveTextContent('example-13');
+		expect(applied).toHaveTextContent('Last 24 hours');
+		expect(applied).not.toHaveTextContent('changed');
+		expect(api.adminFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('preserves a manual correlation window across retry and explains the upper bound', async () => {
+		api.adminFetch.mockRejectedValueOnce(new Error('Temporary failure'))
+			.mockResolvedValueOnce(res({ found: true, rows: [], user_id: 0 }));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('Correlation ID (optional)'), { target: { value: 'link 2' } });
+		const since = screen.getByLabelText('Time window');
+		await fireEvent.change(since, { target: { value: '30d' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		const failure = await screen.findByTestId('error-state');
+		await fireEvent.change(since, { target: { value: '24h' } });
+		await fireEvent.click(within(failure).getByRole('button', { name: 'Retry' }));
+		const empty = await screen.findByTestId('zero-signins-state');
+		expect(api.adminFetch.mock.calls).toEqual([
+			['/admin/conditional-access/why-lookup?correlation_id=link%202&since=30d'],
+			['/admin/conditional-access/why-lookup?correlation_id=link%202&since=30d']
+		]);
+		expect(empty).toHaveTextContent('link 2');
+		expect(empty).toHaveTextContent(/30.day limit/i);
+		expect(within(empty).queryByRole('button', { name: 'Widen the window' })).toBeNull();
+	});
+
+	it.each([{}, { found: true, rows: null }, { found: true, rows: [{}] }])(
+		'keeps malformed evidence distinct from an empty trace',
+		async (payload) => {
+			api.adminFetch.mockResolvedValueOnce(res(payload));
+			render(WhyPage);
+			await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+			expect(await screen.findByTestId('error-state')).toBeVisible();
+			expect(screen.queryByTestId('zero-signins-state')).toBeNull();
+		}
+	);
 
 	it('renders the error state with the transport message and recovers on Retry', async () => {
 		api.adminFetch.mockRejectedValueOnce(new Error('Request failed (503)'));
