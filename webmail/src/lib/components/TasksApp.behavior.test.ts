@@ -919,4 +919,94 @@ describe('TasksApp behavior', () => {
 		expect(document.activeElement).toBe(editor);
 		expect(screen.getByRole('dialog', { name: 'Prepare launch' })).toBeVisible();
 	});
+
+	it('clears a withdrawn shared-list detail and its private mention suggestions', async () => {
+		const list = { id: 'harbor-detail-91', name: 'Harbor Detail 91', role: 'owner', members: [] };
+		const listTask = { ...parent, id: 'harbor-detail-task-91', title: 'Harbor review 91' };
+		h.taskLists.set([list]);
+		h.listTasks.set([listTask]);
+		h.activeView.set({ kind: 'list', listId: list.id });
+		const searches = Promise.withResolvers<Array<{ id: string; displayName: string; email: string }>>();
+		h.galSearch.mockReturnValueOnce(searches.promise);
+		render(TasksApp);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'View task — Harbor review 91' }));
+		const detail = screen.getByRole('dialog', { name: 'Harbor review 91' });
+		const editor = within(detail).getByRole('textbox', { name: 'Comment' });
+		await fireEvent.input(editor, { target: { value: 'Ping @Ha', selectionStart: 8 } });
+		await vi.waitFor(() => expect(h.galSearch).toHaveBeenCalledWith('Ha', 8));
+
+		h.taskLists.set([]);
+		h.listTasks.set([]);
+		h.activeView.set({ kind: 'personal' });
+		await settled();
+		searches.resolve([{ id: 'harbor-contact-91', displayName: 'Harbor Contact 91', email: 'harbor.contact.91@example.test' }]);
+		await settled();
+
+		expect(screen.queryByRole('dialog', { name: 'Harbor review 91' })).toBeNull();
+		expect(screen.queryByRole('textbox', { name: 'Comment' })).toBeNull();
+		expect(screen.queryByRole('listbox')).toBeNull();
+		expect(screen.queryByRole('option', { name: /Harbor Contact 91/ })).toBeNull();
+		expect(screen.getByRole('button', { name: 'View task — Prepare launch' })).toBeVisible();
+	});
+
+	it('retires a shared-list draft, pending update, and restore recipe after same-ID withdrawal and reaccess', async () => {
+		const list = { id: 'harbor-draft-91', name: 'Harbor Draft 91', role: 'owner', members: [] };
+		const listTask = { ...parent, id: 'harbor-draft-task-91', title: 'Harbor draft task 91' };
+		h.taskLists.set([list]);
+		h.listTasks.set([listTask]);
+		h.activeView.set({ kind: 'list', listId: list.id });
+		const update = Promise.withResolvers<void>();
+		h.updateListTask.mockReturnValueOnce(update.promise);
+		h.createListTask.mockResolvedValue('harbor-restored-91');
+		render(TasksApp);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit task — Harbor draft task 91' }));
+		const editor = screen.getByRole('dialog', { name: 'Edit task' });
+		await fireEvent.input(within(editor).getByLabelText('Title'), { target: { value: 'Stale Harbor draft 91' } });
+		await fireEvent.click(within(editor).getByRole('button', { name: 'Save' }));
+		expect(h.updateListTask).toHaveBeenCalledWith(list.id, listTask.id, expect.objectContaining({ title: 'Stale Harbor draft 91' }), false);
+		expect(within(editor).getByRole('button', { name: 'Saving...' })).toBeDisabled();
+
+		h.taskLists.set([]);
+		h.listTasks.set([]);
+		h.activeView.set({ kind: 'personal' });
+		await settled();
+		expect(screen.queryByRole('dialog', { name: 'Edit task' })).toBeNull();
+		expect(screen.queryByDisplayValue('Stale Harbor draft 91')).toBeNull();
+
+		h.taskLists.set([{ ...list, name: 'Harbor Reappeared 91' }]);
+		h.listTasks.set([{ ...listTask, title: 'Harbor fresh task 91' }]);
+		h.activeView.set({ kind: 'list', listId: list.id });
+		await settled();
+		expect(screen.queryByRole('dialog', { name: 'Edit task' })).toBeNull();
+		expect(screen.queryByDisplayValue('Stale Harbor draft 91')).toBeNull();
+		expect(screen.getByText('Harbor fresh task 91')).toBeVisible();
+
+		update.reject(new Error('stale list edit failed 91'));
+		await settled();
+		expect(screen.queryByText('stale list edit failed 91')).toBeNull();
+		expect(h.updateListTask).toHaveBeenCalledTimes(1);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete task — Harbor fresh task 91' }));
+		const confirm = screen.getByRole('dialog', { name: 'Delete task — Harbor fresh task 91' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteListTask).toHaveBeenCalledWith(list.id, listTask.id, false));
+		await vi.waitFor(() => expect(h.showToast).toHaveBeenCalledWith('Task deleted', expect.objectContaining({ onAction: expect.any(Function) })));
+		const restoreAction = h.showToast.mock.calls.at(-1)?.[1]?.onAction;
+		if (typeof restoreAction !== 'function') throw new Error('Expected a restore action for the deleted shared-list task');
+
+		h.taskLists.set([]);
+		h.listTasks.set([]);
+		h.activeView.set({ kind: 'personal' });
+		await settled();
+		h.taskLists.set([list]);
+		h.listTasks.set([{ ...listTask, title: 'Harbor restored target 91' }]);
+		h.activeView.set({ kind: 'list', listId: list.id });
+		await settled();
+		await restoreAction();
+
+		expect(h.createListTask).not.toHaveBeenCalled();
+		expect(h.updateListTask).toHaveBeenCalledTimes(1);
+	});
 });
