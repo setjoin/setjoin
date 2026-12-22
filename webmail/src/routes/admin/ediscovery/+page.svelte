@@ -474,7 +474,7 @@
 	.error { color: var(--danger-fg); }
 
 	@media (max-width: 48rem), (pointer: coarse) {
-		select, form :global(input) { min-height: var(--touch-target-min); }
+		select, form :global(input), form :global(button), .result-bar :global(button) { min-height: var(--touch-target-min); }
 	}
 
 	@media (forced-colors: active) {

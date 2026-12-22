@@ -1331,8 +1331,6 @@ const de: Record<string, string> = {
   "admin.content_review.keywords_placeholder": "Stichwörter (Text-/Betreffsuche)",
   "admin.content_review.from_label": "Absenderadresse",
   "admin.content_review.from_placeholder": "Absenderadresse",
-  "admin.content_review.from_date": "Von Datum",
-  "admin.content_review.to_date": "Bis Datum",
   "admin.content_review.search": "Suchen",
   "admin.content_review.searching": "Suche läuft…",
   "admin.content_review.intro": "Geben Sie Stichwörter ein und klicken Sie auf Suchen, um Nachrichten in allen Postfächern zu finden.",

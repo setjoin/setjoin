@@ -1231,8 +1231,6 @@ const zh: Record<string, string> = {
   "admin.content_review.keywords_placeholder": "关键词（正文/主题搜索）",
   "admin.content_review.from_label": "发件人地址",
   "admin.content_review.from_placeholder": "发件人地址",
-  "admin.content_review.from_date": "开始日期",
-  "admin.content_review.to_date": "结束日期",
   "admin.content_review.search": "搜索",
   "admin.content_review.searching": "正在搜索…",
   "admin.content_review.intro": "输入关键词并点击搜索，以查找所有邮箱中的邮件。",

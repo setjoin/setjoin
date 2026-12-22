@@ -1328,8 +1328,6 @@ const en: Record<string, string> = {
   "admin.content_review.keywords_placeholder": "Keywords (body/subject search)",
   "admin.content_review.from_label": "From address",
   "admin.content_review.from_placeholder": "From address",
-  "admin.content_review.from_date": "From date",
-  "admin.content_review.to_date": "To date",
   "admin.content_review.search": "Search",
   "admin.content_review.searching": "Searching…",
   "admin.content_review.intro": "Enter keywords and click Search to find messages across all mailboxes.",

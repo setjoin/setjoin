@@ -329,18 +329,20 @@
       {/if}
     {/snippet}
     {#snippet footer()}
-      {#if receipt}
-        <Button variant='primary' onclick={finishCommitted}>{t('admin.content_review.done')}</Button>
-      {:else if actionState === 'reconciled'}
-        <Button variant='primary' onclick={() => void returnToReviewed()}>{t('admin.content_review.return_results')}</Button>
-      {:else if actionState === 'failed' || actionState === 'checking'}
-        <Button variant='ghost' onclick={() => void checkStatus()} disabled={actionState !== 'failed' || checkLock || actionLock}>{t('admin.content_review.check_status')}</Button>
-        <Button variant='danger' onclick={() => void confirmDelete()} disabled={true}>{t('admin.content_review.confirm_delete')}</Button>
-        <Button variant='ghost' onclick={cancelDialog} disabled={actionState === 'checking'}>{t('admin.content_review.cancel')}</Button>
-      {:else}
-        <Button variant='danger' onclick={() => void confirmDelete()} disabled={!canConfirm()}>{t('admin.content_review.confirm_delete')}</Button>
-        <Button variant='ghost' onclick={cancelDialog} disabled={actionState === 'submitting'}>{t('admin.content_review.cancel')}</Button>
-      {/if}
+      <div class='sj-review-actions'>
+        {#if receipt}
+          <Button variant='primary' onclick={finishCommitted}>{t('admin.content_review.done')}</Button>
+        {:else if actionState === 'reconciled'}
+          <Button variant='primary' onclick={() => void returnToReviewed()}>{t('admin.content_review.return_results')}</Button>
+        {:else if actionState === 'failed' || actionState === 'checking'}
+          <Button variant='ghost' onclick={() => void checkStatus()} disabled={actionState !== 'failed' || checkLock || actionLock}>{t('admin.content_review.check_status')}</Button>
+          <Button variant='danger' onclick={() => void confirmDelete()} disabled={true}>{t('admin.content_review.confirm_delete')}</Button>
+          <Button variant='ghost' onclick={cancelDialog} disabled={actionState === 'checking'}>{t('admin.content_review.cancel')}</Button>
+        {:else}
+          <Button variant='danger' onclick={() => void confirmDelete()} disabled={!canConfirm()}>{t('admin.content_review.confirm_delete')}</Button>
+          <Button variant='ghost' onclick={cancelDialog} disabled={actionState === 'submitting'}>{t('admin.content_review.cancel')}</Button>
+        {/if}
+      </div>
     {/snippet}
   </Dialog>
 </div>
@@ -370,11 +372,16 @@
   .sj-receipt p, .sj-reconcile p { margin: var(--space-1) 0; }
   .sj-applied { font-size: var(--text-sm); color: var(--text-secondary); }
   .sj-toolbar { align-items: center; }
+  .sj-review-actions { display: flex; justify-content: flex-end; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+  .sj-review-actions :global(button) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; height: auto; min-height: var(--control-height); }
   .alert-danger { color: var(--danger-fg); }
 
   @media (max-width: 48rem) {
     .sj-search-form { display: grid; grid-template-columns: minmax(0, 1fr); }
-    .sj-date-field input { min-height: var(--touch-target-min); }
+  }
+  @media (max-width: 48rem), (pointer: coarse) {
+    .sj-search-form :global(input), .sj-search-form :global(button), .sj-toolbar :global(button),
+    .sj-review-actions :global(button) { min-height: var(--touch-target-min); }
   }
 
   @media (forced-colors: active) {
