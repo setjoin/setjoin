@@ -1,6 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { test, expect } from './fixtures/test';
+import {
+	HANDOFF_URL,
+	HANDOFF_POST_URL,
+	HANDOFF_HTML,
+	HANDOFF_BLANK_HTML,
+	CURRENT_RESPONSE_HEADERS,
+	HISTORICAL_RESPONSE_HEADERS,
+	HISTORICAL_OBSOLETE_CSP,
+	EXPECTED_CORRECTED_CSP,
+	EXPECTED_REFERRER_POLICY,
+	HISTORICAL_REFLECTED_XSS_CONSOLE,
+	HISTORICAL_REFERRER_CONSOLE,
+} from './fixtures/handoffDocument';
+import type { BrowserContext, Page } from './fixtures/test';
 
 // M9 CSP confirmation — live browser proof that the SvelteKit <meta> CSP locks
 // script-src to hashes WITHOUT breaking hydration.
@@ -287,5 +301,205 @@ test.describe('Public API reference', () => {
 		await expect(search).toHaveValue('');
 		await expect(search).toBeFocused();
 		expect(requests).toEqual([]);
+	});
+});
+
+const HANDOFF_POST_BODY = 'SAMLRequest=sample-request&RelayState=sample-state';
+
+async function routeHandoffDocument(
+	context: BrowserContext,
+	headers: Record<string, string>,
+	body: string,
+	posts?: string[],
+): Promise<string[]> {
+	const unexpected: string[] = [];
+	let gets = 0;
+	context.on('page', () => unexpected.push('new page'));
+	await context.routeWebSocket('**/*', async (socket) => {
+		unexpected.push('socket');
+		await socket.close();
+	});
+	await context.route('**/*', async (route) => {
+		const request = route.request();
+		if (request.method() === 'GET' && request.url() === HANDOFF_URL && ++gets === 1) {
+			await route.fulfill({
+				status: 200,
+				headers,
+				contentType: 'text/html; charset=utf-8',
+				body,
+			});
+			return;
+		}
+		if (body === HANDOFF_HTML && request.method() === 'POST' && request.url() === HANDOFF_POST_URL) {
+			const fields = await request.allHeaders();
+			if (fields['content-type'] !== 'application/x-www-form-urlencoded') unexpected.push('media type');
+			const expectedReferer = headers === HISTORICAL_RESPONSE_HEADERS ? HANDOFF_URL : undefined;
+			if (fields.referer !== expectedReferer) unexpected.push('referrer');
+			const submitted = request.postData();
+			await route.fulfill({ status: 204 });
+			if (posts) posts.push(submitted === HANDOFF_POST_BODY ? HANDOFF_POST_BODY : 'different fields');
+			return;
+		}
+		unexpected.push('unmatched request');
+		await route.abort('blockedbyclient');
+	});
+	return unexpected;
+}
+
+function consoleErrorReceipt(page: Page): string[] {
+	const errors: string[] = [];
+	page.on('download', () => errors.push('download'));
+	page.on('worker', () => errors.push('worker'));
+	page.on('console', (message) => {
+		if (message.type() === 'error') errors.push(message.text());
+	});
+	return errors;
+}
+
+function expectCorrectedHandoffHeaders(headers: Record<string, string>): void {
+	expect(headers['content-security-policy']).toBe(EXPECTED_CORRECTED_CSP);
+	expect(headers['referrer-policy']).toBe(EXPECTED_REFERRER_POLICY);
+}
+
+function expectHistoricalHandoffHeaders(headers: Record<string, string>): void {
+	expect(headers['content-security-policy']).toBe(HISTORICAL_OBSOLETE_CSP);
+	expect(headers['referrer-policy']).toBeUndefined();
+}
+
+function expectHistoricalConsoleReceipt(errors: readonly string[]): void {
+	expect(errors).toHaveLength(2);
+	expect(errors.filter((text) => HISTORICAL_REFLECTED_XSS_CONSOLE.test(text))).toHaveLength(1);
+	expect(errors.filter((text) => HISTORICAL_REFERRER_CONSOLE.test(text))).toHaveLength(1);
+}
+
+async function expectHandoffForm(
+	page: Page,
+	javaScriptEnabled: boolean,
+	posts: readonly string[],
+): Promise<void> {
+	const button = page.locator('#SAMLSubmitButton');
+	await expect(button).toHaveCount(1);
+	if (javaScriptEnabled) {
+		await expect.poll(() => [...posts]).toEqual([HANDOFF_POST_BODY]);
+		expect([...posts]).toEqual([HANDOFF_POST_BODY]);
+		await expect(button).toHaveCSS('visibility', 'hidden');
+	} else {
+		expect([...posts]).toEqual([]);
+		await expect(button).toBeVisible();
+		await page.keyboard.press('Tab');
+		await expect(button).toBeFocused();
+		await page.keyboard.press('Enter');
+		await expect.poll(() => [...posts]).toEqual([HANDOFF_POST_BODY]);
+	}
+	await expect(page.locator('input[name=SAMLRequest]')).toHaveValue('sample-request');
+	await expect(page.locator('input[name=RelayState]')).toHaveValue('sample-state');
+	expect(posts).toEqual([HANDOFF_POST_BODY]);
+}
+
+function defineUserHandoffTests(javaScriptEnabled: boolean): void {
+	const mode = javaScriptEnabled ? 'JS on' : 'JS off';
+
+	test(`candidate handoff page presents corrected policy and form (${mode})`, async ({ context, page }) => {
+		const errors = consoleErrorReceipt(page);
+		const posts: string[] = [];
+		const unexpected = await routeHandoffDocument(context, CURRENT_RESPONSE_HEADERS, HANDOFF_HTML, posts);
+		// The page submits while parsing. Wait for the document commit, then the exact form receipt.
+		const response = await page.goto(HANDOFF_URL, { waitUntil: 'commit' });
+		if (!response) throw new Error('Handoff navigation returned no response');
+		expectCorrectedHandoffHeaders(response.headers());
+		await expectHandoffForm(page, javaScriptEnabled, posts);
+		expect(unexpected).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
+	test(`candidate blank control keeps corrected policy and no diagnostics (${mode})`, async ({ context, page }) => {
+		const errors = consoleErrorReceipt(page);
+		const unexpected = await routeHandoffDocument(context, CURRENT_RESPONSE_HEADERS, HANDOFF_BLANK_HTML);
+		const response = await page.goto(HANDOFF_URL, { waitUntil: 'domcontentloaded' });
+		if (!response) throw new Error('Blank control navigation returned no response');
+		expectCorrectedHandoffHeaders(response.headers());
+		await expect(page.locator('body')).toBeEmpty();
+		expect(unexpected).toEqual([]);
+		expect(errors).toEqual([]);
+	});
+
+	test(`historical obsolete header records exact two console errors on handoff page (${mode})`, async ({
+		context,
+		page,
+		allowExpectedErrors,
+	}) => {
+		allowExpectedErrors(
+			{
+				reason: 'historical obsolete reflected-xss CSP directive',
+				consoleError: HISTORICAL_REFLECTED_XSS_CONSOLE,
+			},
+			{
+				reason: 'historical obsolete referrer CSP directive',
+				consoleError: HISTORICAL_REFERRER_CONSOLE,
+			},
+		);
+		const errors = consoleErrorReceipt(page);
+		const posts: string[] = [];
+		const unexpected = await routeHandoffDocument(context, HISTORICAL_RESPONSE_HEADERS, HANDOFF_HTML, posts);
+		// The page submits while parsing. Wait for the document commit, then the exact form receipt.
+		const response = await page.goto(HANDOFF_URL, { waitUntil: 'commit' });
+		if (!response) throw new Error('Historical handoff navigation returned no response');
+		expectHistoricalHandoffHeaders(response.headers());
+		await expectHandoffForm(page, javaScriptEnabled, posts);
+		await expect.poll(() => errors.length).toBe(2);
+		expectHistoricalConsoleReceipt(errors);
+		expect(unexpected).toEqual([]);
+	});
+
+	test(`historical obsolete header records exact two console errors on blank control (${mode})`, async ({
+		context,
+		page,
+		allowExpectedErrors,
+	}) => {
+		allowExpectedErrors(
+			{
+				reason: 'historical obsolete reflected-xss CSP directive',
+				consoleError: HISTORICAL_REFLECTED_XSS_CONSOLE,
+			},
+			{
+				reason: 'historical obsolete referrer CSP directive',
+				consoleError: HISTORICAL_REFERRER_CONSOLE,
+			},
+		);
+		const errors = consoleErrorReceipt(page);
+		const unexpected = await routeHandoffDocument(context, HISTORICAL_RESPONSE_HEADERS, HANDOFF_BLANK_HTML);
+		const response = await page.goto(HANDOFF_URL, { waitUntil: 'domcontentloaded' });
+		if (!response) throw new Error('Historical blank navigation returned no response');
+		expectHistoricalHandoffHeaders(response.headers());
+		await expect(page.locator('body')).toBeEmpty();
+		await expect.poll(() => errors.length).toBe(2);
+		expectHistoricalConsoleReceipt(errors);
+		expect(unexpected).toEqual([]);
+	});
+}
+
+test.describe('@user SAML handoff document response compatibility', () => {
+	test.describe('JavaScript enabled', () => {
+		test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block', javaScriptEnabled: true });
+		defineUserHandoffTests(true);
+
+		test('candidate policy permits only the registered continuation script', async ({ context, page, allowExpectedErrors }) => {
+			const refusal = "Executing inline script violates the following Content Security Policy directive 'script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE=''. Either the 'unsafe-inline' keyword, a hash ('sha256-SFayaTHMzzBlyTKfsyjbb40l4vn60wQM9T3US14aZkA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.";
+			allowExpectedErrors({ consoleError: refusal, reason: 'Inert unregistered script must be refused' });
+			const errors = consoleErrorReceipt(page);
+			const marker = '<!DOCTYPE html><html><body><script>document.title="unexpected";</script></body></html>';
+			const unexpected = await routeHandoffDocument(context, CURRENT_RESPONSE_HEADERS, marker);
+			const response = await page.goto(HANDOFF_URL, { waitUntil: 'domcontentloaded' });
+			if (!response) throw new Error('No policy control document');
+			expectCorrectedHandoffHeaders(response.headers());
+			await expect.poll(() => errors.length).toBe(1);
+			expect(errors).toEqual([refusal]);
+			await expect(page).toHaveTitle('');
+			expect(unexpected).toEqual([]);
+		});
+	});
+	test.describe('JavaScript disabled', () => {
+		test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block', javaScriptEnabled: false });
+		defineUserHandoffTests(false);
 	});
 });
