@@ -1373,8 +1373,10 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 					team: [listItem]
 				});
 				const view = render(TasksApp);
-				await screen.findByText('Team Plan');
-				await fireEvent.click(screen.getByText('Team Plan').closest('button')!);
+				const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+				if (!sidebar) throw new Error('Expected PimShell sidebar');
+				await within(sidebar).findByText('Team Plan');
+				await fireEvent.click(within(sidebar).getByText('Team Plan').closest('button')!);
 				await screen.findByText('Team initial task');
 
 				h.setHoldListTaskReads(true);
@@ -1428,8 +1430,10 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 					team: [listItem]
 				});
 				const view = render(TasksApp);
-				await screen.findByText('Team Plan');
-				await fireEvent.click(screen.getByText('Team Plan').closest('button')!);
+				const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+				if (!sidebar) throw new Error('Expected PimShell sidebar');
+				await within(sidebar).findByText('Team Plan');
+				await fireEvent.click(within(sidebar).getByText('Team Plan').closest('button')!);
 				await screen.findByText('Team reverse initial');
 
 				h.setHoldListTaskReads(true);

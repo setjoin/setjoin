@@ -340,4 +340,116 @@ describe('loadLists', () => {
 		await loadLists();
 		expect(get(taskLists).map((l) => l.id)).toEqual(['L1', 'L2']);
 	});
+	it.each([
+		{ status: 403, type: 'forbidden' },
+		{ status: 404, type: 'notFound' }
+	])('withdraws the selected list when TaskList/tasks denies read access', async ({ status, type }) => {
+		taskListGet
+			.mockResolvedValueOnce([listRow('denied-list.test'), listRow('kept-list.test')])
+			.mockResolvedValue([listRow('kept-list.test')]);
+		await loadLists();
+		listTasks.set([taskRow('pending-shared.test')]);
+		listState.set('6');
+		const retainedAssigned = [
+			assignedRow('personal-assigned.test', { listId: null }),
+			assignedRow('kept-assigned.test', { listId: 'kept-list.test', listName: 'kept-list.test' })
+		];
+		assignedTasks.set([
+			retainedAssigned[0],
+			assignedRow('denied-assigned.test', { listId: 'denied-list.test', listName: 'denied-list.test' }),
+			retainedAssigned[1]
+		]);
+		taskAssignedGet.mockResolvedValue(retainedAssigned);
+		taskListTasks.mockRejectedValueOnce(Object.assign(new Error(type), { status, jmapType: type }));
+
+		setActiveView({ kind: 'list', listId: 'denied-list.test' });
+		await vi.waitFor(() => expect(get(activeView)).toEqual({ kind: 'personal' }));
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(assignedTasks).map((task) => task.id)).toEqual([
+			'personal-assigned.test',
+			'kept-assigned.test'
+		]);
+		expect(get(listLoadError)).toBeNull();
+	});
+
+	it('withdraws a selected list removed from a successful summary refresh', async () => {
+		taskListGet
+			.mockResolvedValueOnce([listRow('denied-list.test'), listRow('kept-list.test')])
+			.mockResolvedValue([listRow('kept-list.test')]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: 'denied-list.test' });
+		listTasks.set([taskRow('pending-shared.test')]);
+		listState.set('3');
+		const retainedAssigned = [
+			assignedRow('personal-assigned.test', { listId: null }),
+			assignedRow('kept-assigned.test', { listId: 'kept-list.test', listName: 'kept-list.test' })
+		];
+		assignedTasks.set([
+			retainedAssigned[0],
+			assignedRow('denied-assigned.test', { listId: 'denied-list.test', listName: 'denied-list.test' }),
+			retainedAssigned[1]
+		]);
+		taskAssignedGet.mockResolvedValue(retainedAssigned);
+
+		await loadLists();
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(assignedTasks).map((task) => task.id)).toEqual([
+			'personal-assigned.test',
+			'kept-assigned.test'
+		]);
+	});
+
+	it('does not republish stale rows after a list is withdrawn from summaries', async () => {
+		const pending = Promise.withResolvers<{ state: string; list: Task[] }>();
+		taskListGet
+			.mockResolvedValueOnce([listRow('denied-list.test'), listRow('kept-list.test')])
+			.mockResolvedValue([listRow('kept-list.test')]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: 'denied-list.test' });
+		taskListTasks.mockReturnValueOnce(pending.promise);
+		const reading = loadActiveView();
+		await loadLists();
+
+		pending.resolve({ state: '9', list: [taskRow('stale-shared.test')] });
+		await reading;
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+	});
+
+	it('keeps last usable list rows and summary through a transient failure and retries cleanly', async () => {
+		taskListGet.mockResolvedValue([listRow('denied-list.test'), listRow('kept-list.test')]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: 'denied-list.test' });
+		listTasks.set([taskRow('kept-task.test')]);
+		listState.set('4');
+		taskListTasks.mockRejectedValueOnce(Object.assign(new Error('timeout'), { status: 503 }));
+
+		onTaskListPush('denied-list.test');
+		await vi.waitFor(() => expect(get(listLoadError)?.listId).toBe('denied-list.test'));
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['denied-list.test', 'kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'denied-list.test' });
+		expect(get(listTasks).map((task) => task.id)).toEqual(['kept-task.test']);
+		expect(get(listState)).toBe('4');
+		expect(get(listLoadError)?.listId).toBe('denied-list.test');
+
+		taskListTasks.mockResolvedValueOnce({ state: '5', list: [taskRow('fresh-task.test')] });
+		onTaskListPush('denied-list.test');
+		await vi.waitFor(() => expect(get(listState)).toBe('5'));
+
+		expect(get(listLoadError)).toBeNull();
+		expect(get(listTasks).map((task) => task.id)).toEqual(['fresh-task.test']);
+		expect(get(listState)).toBe('5');
+	});
 });

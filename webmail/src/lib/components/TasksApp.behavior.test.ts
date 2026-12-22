@@ -142,7 +142,9 @@ describe('TasksApp behavior', () => {
 		h.loadTasks.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Start — Prepare launch' }));
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
-		await fireEvent.click(screen.getByText('Team Plan').closest('button')!);
+		const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+		if (!sidebar) throw new Error('Expected PimShell sidebar');
+		await fireEvent.click(within(sidebar).getByText('Team Plan').closest('button')!);
 		expect(h.activeView.value).toEqual({ kind: 'list', listId: 'team' });
 		if (!empty) {
 			h.refreshListTaskTarget.mockRejectedValueOnce(new Error('Team refresh failed'));
@@ -455,20 +457,22 @@ describe('TasksApp behavior', () => {
 			throw new Error('confirm must not be called');
 		});
 		render(TasksApp);
-		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'New list' })).toBeTruthy());
-		expect(screen.getByText('Team Plan')).toBeTruthy();
-		expect(screen.getByText('2')).toBeTruthy();
-		await fireEvent.click(screen.getByText('Team Plan').closest('button')!);
+		const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+		if (!sidebar) throw new Error('Expected PimShell sidebar');
+		await vi.waitFor(() => expect(within(sidebar).getByRole('button', { name: 'New list' })).toBeTruthy());
+		expect(within(sidebar).getByText('Team Plan')).toBeTruthy();
+		expect(within(sidebar).getByText('2')).toBeTruthy();
+		await fireEvent.click(within(sidebar).getByText('Team Plan').closest('button')!);
 		expect(h.setActiveView).toHaveBeenCalledWith({ kind: 'list', listId: 'l1' });
 
-		await fireEvent.click(screen.getByRole('button', { name: 'New list' }));
+		await fireEvent.click(within(sidebar).getByRole('button', { name: 'New list' }));
 		const newListInput = screen.getByRole('dialog', { name: 'New list' }).querySelector('input')!;
 		await fireEvent.input(newListInput, { target: { value: ' Release ' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 		await vi.waitFor(() => expect(h.createTaskList).toHaveBeenCalledWith('Release'));
 		expect(h.setActiveView).toHaveBeenCalledWith({ kind: 'list', listId: 'l2' });
 
-		await fireEvent.click(screen.getByRole('button', { name: 'Manage Team Plan' }));
+		await fireEvent.click(within(sidebar).getByRole('button', { name: 'Manage Team Plan' }));
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
 		const renameInput = screen.getByRole('dialog', { name: 'Rename' }).querySelector('input')!;
 		await fireEvent.input(renameInput, { target: { value: 'Team Roadmap' } });
@@ -476,14 +480,14 @@ describe('TasksApp behavior', () => {
 		await vi.waitFor(() => expect(h.renameTaskList).toHaveBeenCalledWith('l1', 'Team Roadmap'));
 
 		// Cancelling delete Dialog does not delete the shared list
-		await fireEvent.click(screen.getByRole('button', { name: 'Manage Team Plan' }));
+		await fireEvent.click(within(sidebar).getByRole('button', { name: 'Manage Team Plan' }));
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
 		const cancelDialog = await screen.findByRole('dialog');
 		await fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Cancel' }));
 		expect(h.deleteTaskList).not.toHaveBeenCalled();
 
 		// Confirming delete Dialog deletes the shared list without native confirm()
-		await fireEvent.click(screen.getByRole('button', { name: 'Manage Team Plan' }));
+		await fireEvent.click(within(sidebar).getByRole('button', { name: 'Manage Team Plan' }));
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
 		const deleteDialog = await screen.findByRole('dialog');
 		expect(deleteDialog).toHaveTextContent('Team Plan');
