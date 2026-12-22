@@ -116,4 +116,87 @@ describe('DNS and outbound TLS policy page', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
 		expect(await screen.findByText('DNS backend unavailable')).toBeInTheDocument();
 	});
+	it('clears generated records after the domain input changes', async () => {
+		api.adminDNSGenerate.mockResolvedValueOnce({
+			recommendedA: '198.51.100.21 A',
+			mx: '10 mx-result.test',
+			spf: 'v=spf1 mx include:old-result.test -all',
+			dkim: [{ selector: 'sj', record: 'sj._domainkey TXT key' }],
+			dmarc: 'v=DMARC1; p=reject',
+			mtasts: '_mta-sts TXT v=STSv1',
+			tlsa: '_25._tcp TLSA 3 1 1 old',
+			reverseDns: '21.100.51.198.in-addr.arpa PTR mx-result.test',
+		});
+		render(DNSPage);
+		await waitFor(() => expect(api.adminGetTLSPolicy).toHaveBeenCalledOnce());
+		const domain = screen.getByPlaceholderText('example.com');
+		await fireEvent.input(domain, { target: { value: 'alpha.example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
+		expect(await screen.findByText('v=spf1 mx include:old-result.test -all')).toBeInTheDocument();
+
+		await fireEvent.input(domain, { target: { value: 'beta.example.test' } });
+
+		const staleRecord = screen.queryByText('v=spf1 mx include:old-result.test -all');
+		expect(staleRecord).not.toBeInTheDocument();
+	});
+
+	it('does not present an older pending generated guide as the current domain result', async () => {
+		let releaseGenerate!: (records: Awaited<ReturnType<typeof api.adminDNSGenerate>>) => void;
+		api.adminDNSGenerate.mockImplementationOnce(
+			() =>
+				new Promise<Awaited<ReturnType<typeof api.adminDNSGenerate>>>((resolve) => {
+					releaseGenerate = resolve;
+				}),
+		);
+		render(DNSPage);
+		await waitFor(() => expect(api.adminGetTLSPolicy).toHaveBeenCalledOnce());
+		const domain = screen.getByPlaceholderText('example.com');
+		await fireEvent.input(domain, { target: { value: 'alpha.example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
+		await waitFor(() => expect(api.adminDNSGenerate).toHaveBeenCalledWith('alpha.example.test'));
+		await fireEvent.input(domain, { target: { value: 'beta.example.test' } });
+
+		releaseGenerate({
+			recommendedA: '198.51.100.22 A',
+			mx: '10 mx-result.test',
+			spf: 'v=spf1 mx include:pending-result.test -all',
+			dkim: [{ selector: 'sj', record: 'sj._domainkey TXT key' }],
+			dmarc: 'v=DMARC1; p=reject',
+			mtasts: '_mta-sts TXT v=STSv1',
+			tlsa: '_25._tcp TLSA 3 1 1 old',
+			reverseDns: '22.100.51.198.in-addr.arpa PTR mx-result.test',
+		});
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Generate Records' })).toBeEnabled());
+
+		const staleRecord = screen.queryByText('v=spf1 mx include:pending-result.test -all');
+		expect(staleRecord).not.toBeInTheDocument();
+	});
+
+	it('does not present an older pending verification as the current domain result', async () => {
+		let releaseVerify!: (health: Awaited<ReturnType<typeof api.adminDNSVerify>>) => void;
+		api.adminDNSVerify.mockImplementationOnce(
+			() =>
+				new Promise<Awaited<ReturnType<typeof api.adminDNSVerify>>>((resolve) => {
+					releaseVerify = resolve;
+				}),
+		);
+		render(DNSPage);
+		await waitFor(() => expect(api.adminGetTLSPolicy).toHaveBeenCalledOnce());
+		const domain = screen.getByPlaceholderText('example.com');
+		await fireEvent.input(domain, { target: { value: 'alpha.example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Verify DNS' }));
+		await waitFor(() => expect(api.adminDNSVerify).toHaveBeenCalledWith('alpha.example.test'));
+		await fireEvent.input(domain, { target: { value: 'beta.example.test' } });
+
+		releaseVerify({
+			allPass: false,
+			checks: [
+				{ type: 'MX', name: 'legacy-check.test', status: 'pass', value: 'mx-result.test' },
+			],
+		});
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Verify DNS' })).toBeEnabled());
+
+		const staleVerification = screen.queryByText('mx-result.test');
+		expect(staleVerification).not.toBeInTheDocument();
+	});
 });
