@@ -12,6 +12,7 @@ const SUPPORTED_DURATIONS = new Set([15, 30, 45, 60, 90]);
 const POSITIVE_ID_PATTERN = /^[1-9][0-9]*$/;
 const INSTANT_PATTERN =
   /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:[.]([0-9]+))?(Z|[+-][0-9]{2}:[0-9]{2})$/;
+const ZERO_FRACTION_PATTERN = /^0{1,9}$/;
 const MONTH_DAYS: readonly number[] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const QUERY_KEYS = ['personIds', 'windows', 'timeZone', 'durationMinutes'] as const;
 const INTERVAL_KEYS = ['start', 'end'] as const;
@@ -103,7 +104,11 @@ function parseInstant(value: string, minutePrecision: boolean): ParsedInstant | 
   if (month < 1 || month > 12) return null;
   if (day < 1 || day > daysInMonth(year, month)) return null;
   if (hour > 23 || minute > 59 || second > 59) return null;
-  if (minutePrecision && (second !== 0 || hasFraction)) return null;
+  if (minutePrecision) {
+    if (second !== 0 || (hasFraction && !ZERO_FRACTION_PATTERN.test(fractionText))) {
+      return null;
+    }
+  }
   if (zone !== 'Z' && zone.length !== 6) return null;
   let offsetSeconds = 0;
   if (zone !== 'Z') {

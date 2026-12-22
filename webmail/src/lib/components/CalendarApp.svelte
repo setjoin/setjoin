@@ -1740,7 +1740,7 @@
 		rosterLabels = [];
 		if (changed) {
 			pickedStartInstant = '';
-		pickedEndInstant = '';
+			pickedEndInstant = '';
 			resetSchedulingRoster('');
 		} else {
 			abortDirectorySearch(false);
@@ -4009,6 +4009,7 @@
 		color: var(--text-caption);
 		overflow-wrap: anywhere;
 	}
+
 	@media (pointer: coarse) {
 		.roster-search,
 		.roster-chip-remove,
@@ -4016,6 +4017,7 @@
 			min-height: var(--touch-target-min);
 		}
 	}
+
 	@media (forced-colors: active) {
 		.roster-search:focus-visible,
 		.roster-chip-remove:focus-visible,

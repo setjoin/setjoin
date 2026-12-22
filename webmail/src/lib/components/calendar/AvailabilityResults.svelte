@@ -363,17 +363,20 @@
 		font-size: var(--text-2xs);
 		color: var(--text-caption);
 	}
+
 	@media (pointer: coarse) {
 		.roster-slot {
 			min-height: var(--touch-target-min);
 		}
 	}
+
 	@media (max-width: 480px) {
 		.slot-meta {
 			align-items: flex-start;
 			flex-shrink: 1;
 		}
 	}
+
 	@media (forced-colors: active) {
 		.roster-slot:focus-visible {
 			outline: 2px solid Highlight;

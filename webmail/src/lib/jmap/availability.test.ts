@@ -278,6 +278,22 @@ describe("calendar availability and directory client", () => {
 			{ windows: [{ start: "2031-03-03T09:00:30+01:00", end: "2031-03-03T12:00:00+01:00" }] },
 		],
 		[
+			"nonzero fractional minute bound",
+			{
+				windows: [
+					{ start: "2031-03-03T09:00:00.001+01:00", end: "2031-03-03T12:00:00+01:00" },
+				],
+			},
+		],
+		[
+			"overlong zero fractional minute bound",
+			{
+				windows: [
+					{ start: "2031-03-03T09:00:00+01:00", end: "2031-03-03T12:00:00.0000000000+01:00" },
+				],
+			},
+		],
+		[
 			"impossible calendar date",
 			{ windows: [{ start: "2031-02-30T09:00:00+01:00", end: "2031-02-30T12:00:00+01:00" }] },
 		],
@@ -723,6 +739,62 @@ describe("calendar availability and directory client", () => {
 		vi.stubGlobal("fetch", mockFetch);
 
 		await expect(api.calendarEventQueryAvailability(ACCOUNT, knownQuery)).resolves.toEqual(body);
+	});
+
+	it("accepts whole-minute bounds with allowed all-zero fractions", async () => {
+		const windows = [
+			{ start: "2031-03-03T08:00:00.000Z", end: "2031-03-03T11:00:00.000Z" },
+			{ start: "2031-03-03T12:00:00.0Z", end: "2031-03-03T16:00:00.000000000+00:00" },
+		];
+		const query: AvailabilityQuery = { ...knownQuery, windows };
+		const body: AvailabilityBody = {
+			accountId: ACCOUNT,
+			durationMinutes: 30,
+			windows: windows.map((window) => ({
+				...window,
+				people: [known(0), known(1)],
+			})),
+			slots: [
+				{
+					...FREE_SLOT,
+					start: "2031-03-03T09:45:00.000Z",
+					end: "2031-03-03T10:15:00.000Z",
+				},
+			],
+		};
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(reply([["CalendarEvent/queryAvailability", body, "0"]]));
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, query)).resolves.toEqual(body);
+		expect(sentBody(mockFetch).methodCalls[0][1]).toEqual({ accountId: ACCOUNT, ...query });
+	});
+
+	it("rejects a slot overlapping a busy span with a fractional tail", async () => {
+		const busyTail: BusySpan = {
+			start: "2031-03-03T11:14:59.900+01:00",
+			end: "2031-03-03T11:14:59.950+01:00",
+		};
+		const body = knownBody();
+		const windows = body.windows.map((window, index) =>
+			index === 0
+				? {
+						...window,
+						people: window.people.map((person, position) =>
+							position === 1 ? known(1, [PEER_BUSY, busyTail]) : person,
+						),
+					}
+				: window,
+		);
+		const mockFetch = vi
+			.fn()
+			.mockResolvedValue(
+				reply([["CalendarEvent/queryAvailability", knownBody({ windows }), "0"]]),
+			);
+		vi.stubGlobal("fetch", mockFetch);
+
+		await expect(api.calendarEventQueryAvailability(ACCOUNT, knownQuery)).rejects.toThrow();
 	});
 
 	it("accepts a complete twenty-result checked prefix on a relative grid", async () => {
