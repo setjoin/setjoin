@@ -200,7 +200,12 @@ def snapshot(dsn, *, version, historical=False):
             }
         found[signature] = row
     assert set(found) == set(contracts), "unexpected calendar overload or shadow schema"
-    return {"version": version, "ledger": state["ledger"], "functions": found}
+    return {
+        "version": version,
+        "ledger": state["ledger"],
+        "functions": found,
+        "worker_schema_create": state["worker_schema_create"],
+    }
 
 
 def verify_step(dsn, before, *, latest, historical, applied):
