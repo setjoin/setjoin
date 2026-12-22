@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within, cleanup } from '@testing-library/svelte/svelte5';
 import { toasts, clearToasts } from '$lib/components/ui';
 import SignaturesPage from './+page.svelte';
 
@@ -53,10 +53,55 @@ describe('Signatures settings card (Task 3)', () => {
 		});
 	});
 
+	it('names each delete control with a localized action and visible alias_email', async () => {
+		const rows = [
+			{ id: 21, alias_email: 'billing@example.test', signature_html: '<p>Billing team</p>', signature_text: 'Billing team', default_for: 'reply' },
+			{ id: 22, alias_email: 'support@example.test', signature_html: '<p>Support team</p>', signature_text: 'Support team', default_for: 'none' },
+		];
+		vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rows, text: async () => '' });
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		}));
+		render(SignaturesPage);
+		await waitFor(() => expect(screen.getByTestId('sig-delete-21')).toBeInTheDocument());
+		const labelOf = (button: HTMLElement) =>
+			(button.getAttribute('aria-label') ?? button.getAttribute('title') ?? button.textContent ?? '').trim();
+		const billing = screen.getByRole('button', { name: /billing@example\.test/ });
+		const support = screen.getByRole('button', { name: /support@example\.test/ });
+		expect(billing).toBe(screen.getByTestId('sig-delete-21'));
+		expect(support).toBe(screen.getByTestId('sig-delete-22'));
+		const billingLabel = labelOf(billing);
+		const supportLabel = labelOf(support);
+		expect(billingLabel).toContain('billing@example.test');
+		expect(billingLabel.replace('billing@example.test', '').replace(/[^A-Za-z]/g, '').length).toBeGreaterThan(0);
+		expect(billingLabel).not.toContain('Billing team');
+		expect(supportLabel).toContain('support@example.test');
+		expect(supportLabel.replace('support@example.test', '').replace(/[^A-Za-z]/g, '').length).toBeGreaterThan(0);
+		expect(supportLabel).not.toContain('Support team');
+	});
+
+	it('cancels deletion without writing and restores the trigger', async () => {
+		render(SignaturesPage);
+		const button = await screen.findByTestId('sig-delete-2');
+		button.focus();
+		await fireEvent.click(button);
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent(SIGS[1].alias_email);
+		await fireEvent.click(within(dialog).getByRole('button', { name: /cancel/i }));
+		await waitFor(() => expect(button).toHaveFocus());
+		expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+	});
+
 	it('DELETEs a signature', async () => {
 		render(SignaturesPage);
 		await waitFor(() => screen.getByTestId('sig-delete-2'));
 		await fireEvent.click(screen.getByTestId('sig-delete-2'));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent(SIGS[1].alias_email);
+		expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
 		await waitFor(() => {
 			const calls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls;
 			expect(calls.some(([u, i]) =>

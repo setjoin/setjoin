@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { t } from '$lib/i18n';
 import type { QuickStep } from '$lib/types/jmap';
 
 const listQuickSteps = vi.fn();
@@ -60,11 +61,81 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(saveQuickStep).not.toHaveBeenCalled();
 	});
 
-	it('deletes a quick step', async () => {
+	it('deletes a quick step after confirming the dialog', async () => {
+		render(QuickStepsPage);
+		const trigger = await screen.findByTestId('qs-delete-2');
+		await fireEvent.click(trigger);
+		const dialog = await screen.findByRole('dialog');
+		expect(deleteQuickStep).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
+	});
+
+	it('does not delete on cancel or focus movement and returns focus', async () => {
+		render(QuickStepsPage);
+		const trigger = await screen.findByTestId('qs-delete-2');
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const dialog = await screen.findByRole('dialog');
+		const cancel = within(dialog).getByRole('button', { name: /^cancel/i });
+		cancel.focus();
+		expect(deleteQuickStep).not.toHaveBeenCalled();
+		await fireEvent.click(cancel);
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(deleteQuickStep).not.toHaveBeenCalled();
+		await waitFor(() => expect(trigger).toHaveFocus());
+	});
+
+	it('shows only a retry path and no empty state when the initial load fails', async () => {
+		listQuickSteps.mockRejectedValueOnce(new Error('offline'));
+		render(QuickStepsPage);
+		const retry = await screen.findByRole('button', { name: /retry|try again|reload|refresh/i });
+		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
+		expect(screen.queryByText('File receipt')).not.toBeInTheDocument();
+		await fireEvent.click(retry);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		expect(screen.queryByRole('button', { name: /retry|try again|reload|refresh/i })).not.toBeInTheDocument();
+	});
+
+	it('keeps an unsaved draft when opening another quick step and returning', async () => {
+		render(QuickStepsPage);
+		await waitFor(() => screen.getByText('File receipt'));
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[1]);
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: /stay|keep editing/i }));
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+		expect(saveQuickStep).not.toHaveBeenCalled();
+	});
+
+	it('gives icon-only remove buttons accessible names', async () => {
 		render(QuickStepsPage);
 		await waitFor(() => screen.getByTestId('qs-delete-2'));
-		await fireEvent.click(screen.getByTestId('qs-delete-2'));
-		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
+		expect(screen.getByTestId('qs-delete-2')).toHaveAccessibleName(/(delete|remove).*To team/i);
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		const removeButtons = await screen.findAllByTestId(/^qs-remove-action-/);
+		expect(removeButtons).toHaveLength(2);
+		for (const button of removeButtons) {
+			expect(button).toHaveAccessibleName(/(remove|delete)/i);
+		}
+	});
+
+	it('does not submit twice while a save is pending', async () => {
+		let resolveSave!: (id: string) => void;
+		saveQuickStep.mockReturnValueOnce(new Promise<string>((resolve) => {
+			resolveSave = resolve;
+		}));
+		render(QuickStepsPage);
+		await waitFor(() => screen.getByTestId('qs-new-btn'));
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Slow save' } });
+		const saveButton = screen.getByTestId('qs-save-btn');
+		await fireEvent.click(saveButton);
+		await fireEvent.click(saveButton);
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+		resolveSave('99');
+		await waitFor(() => expect(screen.queryByTestId('qs-save-btn')).not.toBeInTheDocument());
 	});
 
 	it('shows each quick step action target in its row', async () => {
