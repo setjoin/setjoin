@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 
 const api = vi.hoisted(() => ({ search: vi.fn(), exportCSV: vi.fn(), timeline: vi.fn(), download: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({
@@ -102,5 +102,49 @@ describe('message trace page', () => {
 		failed.unmount();
 		render(Page);
 		await waitFor(() => expect(screen.getByText('No records found.')).toBeInTheDocument());
+	});
+
+	it('expands one event row and shows one timeline when multiple events share a message', async () => {
+		const sharedMessageId = 'shared-message-abcdefghijklmnopqrstuvwxyz';
+		const sharedRecords = [
+			{ id: 90, messageId: sharedMessageId, event: 'delivered', fromAddr: 'sender@example.test', rcptAddr: 'first-recipient@example.test', details: { route: 'mx-a' }, occurredAt: '2026-07-22T10:00:00Z' },
+			{ id: 91, messageId: sharedMessageId, event: 'bounced', fromAddr: 'sender@example.test', rcptAddr: 'second-recipient@example.test', details: { route: 'mx-b' }, occurredAt: '2026-07-22T10:01:00Z' },
+		];
+		const sharedTimeline = {
+			messageId: sharedMessageId,
+			events: [{ event: 'delivered', rcptAddr: 'first-recipient@example.test', fromAddr: 'sender@example.test', remoteHost: null, details: null, occurredAt: '2026-07-22T10:00:00Z' }],
+			queue: null,
+			multiRecipient: false,
+		};
+		api.search.mockResolvedValueOnce({ records: sharedRecords, total: 2, limit: 50, offset: 0 });
+		api.timeline.mockResolvedValueOnce(sharedTimeline);
+		render(Page);
+
+		const deliveredRow = await screen.findByRole('row', { name: /delivered.*first-recipient@example[.]test/i });
+		const bouncedRow = screen.getByRole('row', { name: /bounced.*second-recipient@example[.]test/i });
+		const deliveredButton = within(deliveredRow).getByRole('button', { name: `Show delivery timeline for ${sharedMessageId}` });
+		const bouncedButton = within(bouncedRow).getByRole('button', { name: `Show delivery timeline for ${sharedMessageId}` });
+
+		await fireEvent.click(deliveredButton);
+
+		await waitFor(() => expect(api.timeline).toHaveBeenCalledTimes(1));
+		expect(api.timeline).toHaveBeenCalledWith(sharedMessageId);
+		await waitFor(() => expect(screen.getAllByRole('list', { name: 'Delivery timeline' })).toHaveLength(1));
+		expect(deliveredButton).toHaveAttribute('aria-expanded', 'true');
+		expect(bouncedButton).toHaveAttribute('aria-expanded', 'false');
+	});
+
+	it('leaves the committed search scope in place when filters are edited without submitting', async () => {
+		render(Page);
+		await screen.findByText('delivered');
+
+		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'draft@example.test' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+
+		expect(api.search).toHaveBeenCalledTimes(1);
+		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
+			from: '', to: '', subject: '', event: '', dateFrom: '', dateTo: '', limit: 50, offset: 0,
+		}));
+		expect(screen.getByText('delivered')).toBeInTheDocument();
 	});
 });
