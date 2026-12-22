@@ -24,7 +24,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
   - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
   - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links
-  - [i18n](DOX.md#i18n)
+  - [i18n and calendar date formatting](DOX.md#i18n)
   - [App/feature gating](DOX.md#appfeature-gating)
   - [Native bridge (C0)](DOX.md#native-bridge-c0)
   - [Dependency policy](DOX.md#dependency-policy)
@@ -33,6 +33,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — guest Meet links wait for discovery before mounting
   - [Login (`src/routes/+page.svelte`)](DOX.md#login-srcroutespagesvelte)
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte)
+  - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — contact editing, merge and deletion receipts

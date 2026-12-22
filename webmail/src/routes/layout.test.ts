@@ -4,7 +4,7 @@
  * Tests the $effect blocks in +layout.svelte:
  * 1. Post-login redirect from '/' → firstEnabledApp
  * 2. Auth guard: unauthenticated → redirect to '/'
- * 3. Auth guard: public routes (/setup, /recover) bypass the guard
+ * 3. Auth guard: public setup bypasses the guard, deleted mail requires a session
  * 4. App route guard: blocked app → redirect to firstEnabledApp
  *
  * Strategy: render the Layout component with controlled store state and
@@ -269,17 +269,34 @@ describe('Auth guard', () => {
 		expect(callsToRoot).toHaveLength(0);
 	});
 
-	it('does NOT redirect when unauthenticated and pathname is "/recover"', async () => {
+	it('waits for authentication before routing a cold deleted-mail visit', async () => {
+		setPathname('/recover');
+		authResolution.set({ state: 'probing', attempt: 1 });
+		const { container } = render(Layout);
+		expect(container.querySelector('.sj-shell-loading')).not.toBeNull();
+		expect(container.querySelector('.sj-unauthenticated-content')).toBeNull();
+		expect(mockGoto).not.toHaveBeenCalled();
+
+		setAuthenticated();
+		await waitFor(() => expect(container.querySelector('.sj-shell-loading')).toBeNull());
+		expect(mockGoto).not.toHaveBeenCalled();
+	});
+
+	it('keeps authentication retry available on a deleted-mail deep link', () => {
+		setPathname('/recover');
+		authInitializing.set(false);
+		authResolution.set({ state: 'unavailable', attempt: 1, cause: 'server' });
+		const { container } = render(Layout);
+		expect(container.querySelector('.sj-auth-unavailable button')).not.toBeNull();
+		expect(mockGoto).not.toHaveBeenCalled();
+	});
+
+	it('redirects anonymous deleted-mail visits to sign in', async () => {
 		setPathname('/recover');
 		setUnauthenticated();
 		render(Layout);
 
-		await vi.runAllTimersAsync().catch(() => {});
-		// goto('/') must not have been called for the recover route
-		const callsToRoot = mockGoto.mock.calls.filter(
-			(args: unknown[]) => args[0] === '/' && (args[1] == null || (args[1] as { replaceState?: boolean }).replaceState !== true)
-		);
-		expect(callsToRoot).toHaveLength(0);
+		await waitFor(() => expect(mockGoto).toHaveBeenCalledWith('/'));
 	});
 
 	it('does NOT redirect when unauthenticated and pathname is "/security-event" (post-wipe landing)', async () => {
