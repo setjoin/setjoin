@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
@@ -760,5 +761,49 @@ describe('admin identity workflows', () => {
 		expect(await screen.findByText('1 of 1 loaded events match the current filters.')).toBeInTheDocument();
 		expect(screen.getByRole('columnheader', { name: 'Action' })).toBeInTheDocument();
 		expect(screen.queryByRole('columnheader', { name: 'Outcome' })).not.toBeInTheDocument();
+	});
+
+	it('keeps the selected conflict and its detail aligned when an earlier response arrives late', async () => {
+		const base = await api.identityConflictDetail('fixture');
+		const firstId = base.id;
+		const secondId = '00000000-0000-0000-0000-000000000005';
+		let resolveFirst!: (value: typeof base) => void;
+		const firstDetail = new Promise<typeof base>((resolve) => { resolveFirst = resolve; });
+		const secondDetail = {
+			...base,
+			id: secondId,
+			evidenceDigest: 'sha256:second-evidence',
+			explanation: 'Second conflict needs proof',
+		};
+		api.identityConflicts.mockResolvedValue([{
+			id: firstId, sourceKey: 'legacy:ad', evidenceClass: 'soft', state: 'pending',
+			generation: '1', explanation: 'First conflict needs proof',
+		}, {
+			id: secondId, sourceKey: 'legacy:ad', evidenceClass: 'soft', state: 'pending',
+			generation: '1', explanation: 'Second conflict needs proof',
+		}]);
+		api.identityConflictDetail.mockReset();
+		api.identityConflictDetail.mockImplementation((id: string) =>
+			id === firstId ? firstDetail : Promise.resolve(secondDetail)
+		);
+		const rendered = await renderIdentityConsole({ initialSection: 'conflicts', selectedId: firstId });
+		await waitFor(() => expect(api.identityConflictDetail).toHaveBeenCalledWith(firstId));
+		await rendered.rerender({ initialSection: 'conflicts', selectedId: secondId });
+		await waitFor(() => expect(api.identityConflictDetail).toHaveBeenCalledWith(secondId));
+		expect(await screen.findByText('sha256:second-evidence')).toBeInTheDocument();
+		const secondLink = screen.getByRole('link', { name: /Second conflict needs proof/ });
+		expect(secondLink).toHaveAttribute('aria-current', 'page');
+		resolveFirst({
+			...base,
+			id: firstId,
+			evidenceDigest: 'sha256:first-evidence',
+			explanation: 'First conflict needs proof',
+		});
+		await firstDetail;
+		await tick();
+		expect(screen.queryByText('sha256:first-evidence')).not.toBeInTheDocument();
+		expect(screen.getByText('sha256:second-evidence')).toBeInTheDocument();
+		expect(secondLink).toHaveAttribute('aria-current', 'page');
+		expect(screen.getByRole('link', { name: /First conflict needs proof/ })).not.toHaveAttribute('aria-current', 'page');
 	});
 });
