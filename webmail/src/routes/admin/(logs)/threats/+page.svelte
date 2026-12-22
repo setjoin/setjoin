@@ -363,7 +363,15 @@
 		>
 			{#snippet cell(row, col)}
 				{@const f = row as unknown as ThreatFlow}
-				{#if col.key === 'country'}
+				{#if col.key === 'time'}
+					<span>{f.time || '—'}</span>
+				{:else if col.key === 'src'}
+					<span>{f.src || '—'}</span>
+				{:else if col.key === 'dst'}
+					<span>{f.dst || '—'}</span>
+				{:else if col.key === 'service'}
+					<span>{f.service || '—'}</span>
+				{:else if col.key === 'country'}
 					{#if f.country}
 						<span class="geo-chip">{f.country}</span>
 					{/if}

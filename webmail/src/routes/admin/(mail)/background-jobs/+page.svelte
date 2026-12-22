@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { onMount, tick } from 'svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { adminFetch } from '$lib/admin/client';
@@ -66,6 +67,18 @@
 	// Per-row inline confirm + retry tracking.
 	let confirming = $state<Set<string>>(new Set());
 	let retrying = $state<Set<string>>(new Set());
+
+	// Disclosure state for abbreviated job labels and error bodies.
+	const expandedDetails = new SvelteSet<string>();
+
+	function detailKey(queueId: QueueId, rowId: string, field: 'item' | 'error'): string {
+		return `${queueId}-${rowId}-${field}`;
+	}
+
+	function toggleDetail(key: string) {
+		if (expandedDetails.has(key)) expandedDetails.delete(key);
+		else expandedDetails.add(key);
+	}
 
 	// Reduced-motion: gate the row-exit animation (D6 Pass 6).
 	let reduceMotion = $state(false);
@@ -431,19 +444,59 @@
 							{#if col.key === 'status'}
 								<Badge variant={normalizedVariant(item.normalized)} dot={true} label={item.status} />
 							{:else if col.key === 'item'}
-								<span class="sj-item-cell" title={item.label || ''}>{truncate(item.label || '', 40)}</span>
+								{@const itemLabel = item.label || ''}
+								{@const itemKey = detailKey(id, item.id, 'item')}
+								<div class="sj-cell">
+									<span class="sj-item-cell" title={itemLabel}>{truncate(itemLabel, 40)}</span>
+									{#if itemLabel.length > 40}
+										<button
+											type="button"
+											class="sj-detail-toggle"
+											aria-expanded={expandedDetails.has(itemKey)}
+											aria-controls={expandedDetails.has(itemKey) ? `sj-detail-${itemKey}` : undefined}
+											onclick={() => toggleDetail(itemKey)}
+										>
+											{expandedDetails.has(itemKey)
+												? t('admin.jobs.detail.hide', { field: t('admin.jobs.col.item') })
+												: t('admin.jobs.detail.show', { field: t('admin.jobs.col.item') })}
+										</button>
+										{#if expandedDetails.has(itemKey)}
+											<p class="sj-detail-panel" id={`sj-detail-${itemKey}`}>{itemLabel}</p>
+										{/if}
+									{/if}
+								</div>
 							{:else if col.key === 'tries'}
 								{item.attemptCount}
 							{:else if col.key === 'age'}
 								{formatSinceIso(item.queuedAt)}
 							{:else if col.key === 'error'}
-								<span
-									class="sj-error-cell"
-									class:sj-error-cell--error={!!item.lastError}
-									title={item.lastError || ''}
-								>
-									{truncate(item.lastError || '—', 48)}
-								</span>
+								{@const errorText = item.lastError || ''}
+								{@const errorKey = detailKey(id, item.id, 'error')}
+								<div class="sj-cell">
+									<span
+										class="sj-error-cell"
+										class:sj-error-cell--error={!!item.lastError}
+										title={item.lastError || ''}
+									>
+										{truncate(item.lastError || '—', 48)}
+									</span>
+									{#if errorText.length > 48}
+										<button
+											type="button"
+											class="sj-detail-toggle"
+											aria-expanded={expandedDetails.has(errorKey)}
+											aria-controls={expandedDetails.has(errorKey) ? `sj-detail-${errorKey}` : undefined}
+											onclick={() => toggleDetail(errorKey)}
+										>
+											{expandedDetails.has(errorKey)
+												? t('admin.jobs.detail.hide', { field: t('admin.jobs.col.error') })
+												: t('admin.jobs.detail.show', { field: t('admin.jobs.col.error') })}
+										</button>
+										{#if expandedDetails.has(errorKey)}
+											<p class="sj-detail-panel" id={`sj-detail-${errorKey}`}>{errorText}</p>
+										{/if}
+									{/if}
+								</div>
 							{:else if col.key === 'actions'}
 								<div class="sj-actions">
 									{#if item.queue === 'journal' && item.normalized === 'dead'}
@@ -707,6 +760,55 @@
 	.sj-error-cell--error {
 		color: var(--danger-fg);
 		font-family: var(--font-mono);
+	}
+	.sj-cell {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		min-width: 0;
+	}
+	.sj-detail-toggle {
+		max-width: 100%;
+		min-height: var(--control-height);
+		padding: 0;
+		border: 0;
+		background: none;
+		color: var(--link);
+		font-family: inherit;
+		font-size: var(--text-sm);
+		text-align: left;
+		text-decoration: underline;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-detail-toggle { min-height: var(--touch-target-min); }
+	}
+	.sj-detail-toggle:hover {
+		color: var(--accent-hover);
+	}
+	.sj-detail-toggle:active {
+		color: var(--accent-active);
+	}
+	.sj-detail-toggle:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+		border-radius: var(--radius-sm);
+	}
+	.sj-detail-panel {
+		max-width: 100%;
+		margin: 0;
+		padding: 0;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		font-size: var(--text-sm);
+		color: var(--text-primary);
+	}
+	@media (forced-colors: active) {
+		.sj-detail-toggle:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 	.sj-empty-sub {
 		font-size: var(--text-sm);

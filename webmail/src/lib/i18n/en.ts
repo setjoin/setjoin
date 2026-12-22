@@ -1121,6 +1121,8 @@ const en: Record<string, string> = {
   // ── Common ──
   "common.loading": "Loading...",
   "common.error": "An error occurred",
+  "admin.jobs.detail.hide": "Hide full {field}",
+  "admin.jobs.detail.show": "Show full {field}",
   "common.retry": "Retry",
   "common.dismiss": "Dismiss",
   "toast.action_failed": "Action could not be completed. Please try again.",

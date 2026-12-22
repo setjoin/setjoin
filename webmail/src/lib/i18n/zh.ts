@@ -1035,6 +1035,8 @@ const zh: Record<string, string> = {
   // ── Common ──
   "common.loading": "加载中...",
   "common.error": "发生错误",
+  "admin.jobs.detail.hide": "收起{field}",
+  "admin.jobs.detail.show": "展开{field}",
   "common.retry": "重试",
   "common.dismiss": "关闭",
   "toast.action_failed": "无法完成该操作，请重试。",

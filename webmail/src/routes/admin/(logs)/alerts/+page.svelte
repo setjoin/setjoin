@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { onMount } from 'svelte';
 	import {
 		Card, Badge, Button,
@@ -16,6 +17,8 @@
 	let alerts = $state<AlertStatus[]>([]);
 	let loading = $state(true);
 	let error = $state('');
+	const pendingAcks = new SvelteSet<string>();
+	const ackErrors = new SvelteMap<string, string>();
 
 	onMount(() => load());
 
@@ -46,18 +49,24 @@
 	}
 
 	async function acknowledge(a: AlertStatus) {
+		const checkName = a.checkName;
+		if (!hasPermission($adminPermissions, 'security.write') || a.suppressed || pendingAcks.has(checkName)) return;
+		ackErrors.delete(checkName);
+		pendingAcks.add(checkName);
 		try {
-			await adminAlertAck(a.checkName);
+			await adminAlertAck(checkName);
 			showToast('Alert acknowledged', {
 				actionLabel: 'Undo',
 				onAction: async () => {
-					await adminAlertUnsuppress(a.checkName);
+					await adminAlertUnsuppress(checkName);
 					await load();
 				},
 			});
 			await load();
 		} catch (e) {
-			error = parseError(e).message;
+			ackErrors.set(checkName, parseError(e).message);
+		} finally {
+			pendingAcks.delete(checkName);
 		}
 	}
 
@@ -97,13 +106,16 @@
 					<Button
 						variant="ghost"
 						size="sm"
-						disabled={!hasPermission($adminPermissions, 'security.write')}
+						disabled={!hasPermission($adminPermissions, 'security.write') || pendingAcks.has(a.checkName)}
 						onclick={() => acknowledge(a)}
 					>
-						Acknowledge
+						{ackErrors.has(a.checkName) ? t('common.retry') : 'Acknowledge'}
 					</Button>
 				{:else}
 					<span class="alert-suppressed-label">Suppressed</span>
+				{/if}
+				{#if isFiring(a) && ackErrors.has(a.checkName)}
+					<div class="alert-ack-error" role="alert">{ackErrors.get(a.checkName)}</div>
 				{/if}
 			</div>
 		{/each}
@@ -169,6 +181,19 @@
 		font-size: var(--text-2xs);
 		color: var(--text-tertiary);
 		white-space: nowrap;
+	}
+
+	.alert-ack-error {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		flex-basis: 100%;
+		min-width: 0;
+		overflow-wrap: anywhere;
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		color: var(--danger-fg);
+		line-height: var(--leading-normal);
 	}
 
 	.alert-suppressed-label {
