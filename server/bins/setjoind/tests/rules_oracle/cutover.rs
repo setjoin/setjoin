@@ -65,6 +65,64 @@ impl Session {
         self.send(method, path, common::full(body.to_string()))
             .await
     }
+
+    // #754.27 and the Rules HTTP contract. The extra byte is legal JSON
+    // whitespace so the identical command succeeds at the 64 KiB boundary.
+    async fn bounded_admin_write(
+        &self,
+        db: &tokio_postgres::Client,
+        actor: i64,
+        name: &str,
+        method: &str,
+        path: &str,
+        document: &Value,
+    ) -> Result<Answer, BoxError> {
+        const LIMIT: usize = 64 << 10;
+        let mut padded = serde_json::to_vec(document)?;
+        assert!(padded.len() <= LIMIT);
+        padded.resize(LIMIT, b' ');
+        let fixed = common::full([padded.as_slice(), b" "].concat());
+        let frames = [Bytes::copy_from_slice(&padded), Bytes::from_static(b" ")]
+            .map(|chunk| Ok::<_, BoxError>(Frame::data(chunk)));
+        let chunked = StreamBody::new(stream::iter(frames)).boxed();
+        let before = admin_write_state(db, actor, name).await?;
+        assert_eq!(before.0.is_some(), method == "PUT");
+        for (framing, body) in [("fixed", fixed), ("chunked", chunked)] {
+            let problem = self.send(method, path, body).await?.problem(413)?;
+            assert_eq!(
+                problem.r#type.as_deref(),
+                Some("https://setjoin.com/errors/too-large")
+            );
+            assert_eq!(
+                admin_write_state(db, actor, name).await?,
+                before,
+                "{method} {path} changed state on {framing} overflow"
+            );
+        }
+        self.send(method, path, common::full(padded)).await
+    }
+}
+
+// Names are unique to this fixture. A personal rule instantiated from the
+// template can share its name and must stay outside the transport projection.
+async fn admin_write_state(
+    db: &tokio_postgres::Client,
+    actor: i64,
+    name: &str,
+) -> Result<(Option<String>, i64), BoxError> {
+    let row = db
+        .query_one(
+            "SELECT (SELECT to_jsonb(r)::text FROM public.rules r
+                       WHERE r.mailbox_id IS NULL AND r.is_transport_rule AND r.name=$1
+                     UNION ALL
+                     SELECT to_jsonb(t)::text FROM public.rule_templates t
+                       WHERE NOT t.is_system AND t.name=$1),
+                    (SELECT count(*) FROM public.admin_audit_log
+                       WHERE user_id=$2 AND target_type IN ('rule','rule_template'))",
+            &[&name, &actor],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
 }
 
 async fn check_unsaved_previews(
@@ -380,29 +438,50 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(promoted.body["conditions"], convert["conditions"]);
         assert_eq!(admin.send("DELETE", &promotion, common::full("")).await?.status, StatusCode::NO_CONTENT);
 
-        let transport = admin.json("POST", "/api/admin/rules", json!({
-            "name":transport_name,"isTransportRule":true,"enabled":true,"priority":7,
+        let draft = json!({
+            "name":transport_name,"isTransportRule":true,"enabled":true,"priority":7,"stopProcessing":true,
             "conditions":{"field":"size_bytes","op":"gt_bytes","value":123},"actions":[{"type":"flag"}]
-        })).await?;
+        });
+        let transport = admin.bounded_admin_write(
+            &owner, account.user, &transport_name, "POST", "/api/admin/rules", &draft,
+        ).await?;
         assert_eq!(transport.status, StatusCode::CREATED);
         let transport_path = format!("/api/admin/rules/{}", transport.body["id"]);
         admin.json("PUT", &transport_path, json!({"actions":null})).await?.problem(400)?;
-        assert_eq!(admin.json("PUT", &transport_path, json!({"enabled":false,"priority":0})).await?.status, StatusCode::NO_CONTENT);
+        let edit = admin.json("PUT", &transport_path, json!({"runOn":"both"})).await?;
+        assert_eq!(edit.status, StatusCode::NO_CONTENT);
+        let edited = admin.send("GET", &transport_path, common::full("")).await?;
+        assert_eq!(edited.status, StatusCode::OK);
+        assert_eq!(edited.body["enabled"], true);
+        assert_eq!(edited.body["priority"], 7);
+        assert_eq!(edited.body["runOn"], "both");
+        let toggle = admin.bounded_admin_write(
+            &owner, account.user, &transport_name, "PUT", &transport_path,
+            &json!({"enabled":false,"priority":0}),
+        ).await?;
+        assert_eq!(toggle.status, StatusCode::NO_CONTENT);
         let transport = admin.send("GET", &transport_path, common::full("")).await?;
+        assert_eq!(transport.status, StatusCode::OK);
         assert!(transport.body.get("mailboxId").is_none());
         assert_eq!(transport.body["enabled"], false);
         assert_eq!(transport.body["priority"], 0);
         assert_eq!(transport.body["conditions"]["value"], 123);
+        assert_eq!(transport.body["runOn"], "both");
+        for key in ["name", "isTransportRule", "stopProcessing", "conditions", "actions"] {
+            assert_eq!(transport.body[key], draft[key], "transport field {key}");
+        }
 
         let template = json!({
-            "name":template_name,"category":"general","sortOrder":5,
+            "name":template_name,"category":"general","sortOrder":5,"description":"Factures reçues",
             "conditions":{"operator":"AND","conditions":[{"field":"subject","op":"contains","value":"{{word}}"}]},
             "parameters":[{"key":"word","label":"Subject","type":"text","required":true}],
             "actions":[{"type":"mark_read"}]
         });
         let templates = "/api/admin/rule-templates";
         scoped_admin.json("POST", templates, template.clone()).await?.problem(403)?;
-        let created = admin.json("POST", templates, template).await?;
+        let created = admin.bounded_admin_write(
+            &owner, account.user, &template_name, "POST", templates, &template,
+        ).await?;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
         let target = format!("{templates}/{}", created.body["id"]);
         let instantiated = admin.json("POST",
@@ -439,11 +518,35 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(list.status, StatusCode::OK);
         assert!(visible(&list.body), "per-user visibility takes precedence over the global override");
         scoped_admin.json("POST", &format!("{target}/visibility"), json!({"hidden":true})).await?.problem(403)?;
-        assert_eq!(admin.json("PUT", &target, json!({"enabled":false,"sortOrder":0})).await?.status, StatusCode::NO_CONTENT);
+        let toggle = admin.bounded_admin_write(
+            &owner, account.user, &template_name, "PUT", &target,
+            &json!({"enabled":false,"sortOrder":0}),
+        ).await?;
+        assert_eq!(toggle.status, StatusCode::NO_CONTENT);
         let item = admin.send("GET", &target, common::full("")).await?;
+        assert_eq!(item.status, StatusCode::OK);
         assert_eq!(item.body["name"], template_name);
         assert_eq!(item.body["enabled"], false);
         assert_eq!(item.body["sortOrder"], 0);
+        for key in ["description", "category", "conditions", "parameters", "actions"] {
+            assert_eq!(item.body[key], template[key], "template field {key}");
+        }
+        // Omission above preserves the text. Explicit null clears storage but
+        // reads as an empty string. A later string must replace the null.
+        let mut expected = item.body;
+        for description in [None, Some("Revised description")] {
+            let edit = admin.json("PUT", &target, json!({"description":description})).await?;
+            assert_eq!(edit.status, StatusCode::NO_CONTENT);
+            let stored: Option<String> = owner.query_one(
+                "SELECT description FROM public.rule_templates WHERE id=$1 AND name=$2 AND NOT is_system",
+                &[&template_id, &template_name],
+            ).await?.try_get(0)?;
+            assert_eq!(stored.as_deref(), description);
+            expected["description"] = json!(description.unwrap_or_default());
+            let updated = admin.send("GET", &target, common::full("")).await?;
+            assert_eq!(updated.status, StatusCode::OK);
+            assert_eq!(updated.body, expected);
+        }
         assert_eq!(admin.send("DELETE", &target, common::full("")).await?.status, StatusCode::NO_CONTENT);
         owner.execute(
             "UPDATE public.admin_role_groups SET permissions=ARRAY['mail.pipeline','mail.security']
