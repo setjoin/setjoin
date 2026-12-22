@@ -1457,7 +1457,7 @@ write, and under one `migration_jobs` row lock publishes one fully applied close
 page plus its old-readable `resume_cursor` projection. EWS uses stable folder ID
 as the durable scope and display name only for the legacy delta key; IMAP keeps
 canonical `uid`/tolerant `lastUID`, and M365 keeps its category scope. Test:
-`migration_source_identity.pg` (55 assertions).
+[checkpoint and identity cases](tests/migration_source_identity.pg).
 
 ### Connectivity-aware sync E1 (`dbschema/V209`–`V210`)
 
