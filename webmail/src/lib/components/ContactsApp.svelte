@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, tick, untrack } from 'svelte';
+	import { get } from 'svelte/store';
 	import { captureMailLogin } from '$lib/offline/personalSession';
 
 	import { loadSession, uploadBlob } from '$lib/jmap/client';
@@ -701,7 +702,12 @@
 		const other = cluster.contactIds.find((candidate) => candidate !== id);
 		const keep = $duplicateContacts[id];
 		const drop = other && $duplicateContacts[other];
-		if (keep && drop) openReview({ kind: 'merge', cluster, keep, drop, book: $selectedAddressBookId });
+		if (!keep || !drop) return;
+		openReview({
+			kind: 'merge',
+			cluster: { email: cluster.email, contactIds: [...cluster.contactIds] },
+			keep, drop, book: $selectedAddressBookId
+		});
 	}
 
 	function reviewContact() {
@@ -710,14 +716,20 @@
 
 	function currentReview(target: Review) {
 		if (!active() || target !== review || directoryMode) return false;
-		if (target.kind === 'group') return $contactGroups.includes(target.group);
-		if (!personal || target.book !== $selectedAddressBookId) return false;
+		if (target.kind === 'group') return get(contactGroups).includes(target.group);
+		if (!personal || target.book !== get(selectedAddressBookId)) return false;
 		if (target.kind === 'contact') {
-			return editingContact === target.contact && $contacts.includes(target.contact);
+			return editingContact === target.contact && get(contacts).includes(target.contact);
 		}
-		return showDuplicates && $duplicates.includes(target.cluster) &&
-			keepFor(target.cluster) === target.keep.id && $duplicateContacts[target.keep.id] === target.keep &&
-			$duplicateContacts[target.drop.id] === target.drop && target.keep.id !== target.drop.id;
+		// Read synchronously at the decision boundary, even before a keyed row has re-rendered.
+		const latest = get(duplicates).find((entry) => entry.email === target.cluster.email);
+		const cards = get(duplicateContacts);
+		if (!showDuplicates || !latest || latest.contactIds.length !== target.cluster.contactIds.length ||
+			!latest.contactIds.every((id, index) => id === target.cluster.contactIds[index])) return false;
+		const keeper = keepFor(latest);
+		const other = latest.contactIds.find((id) => id !== keeper);
+		return keeper === target.keep.id && other === target.drop.id &&
+			cards[keeper] === target.keep && cards[other] === target.drop;
 	}
 
 	function cancelReview() {
@@ -1036,12 +1048,12 @@
 							<p>{t('contacts.group.loadFailed')}</p>
 							{#if group}<Button variant="secondary" onclick={() => void selectGroup(group)}>{t('common.retry')}</Button>{/if}
 						</div>
-					{:else if !selectedGroupId && refreshError}
+					{:else if !selectedGroupId && refreshError && !acting}
 						<div class="contacts-error" role="alert">
 							<p>{refreshError}</p>
 							<Button variant="secondary" onclick={() => void refreshContacts()}>{t('common.retry')}</Button>
 						</div>
-					{:else if selectedGroupId ? groupLoading : loading}
+					{:else if selectedGroupId ? groupLoading : loading || acting}
 					<div class="loading-state">
 						<ListSkeleton rows={6} variant={$viewMode === 'grid' ? 'grid' : 'list'} label={t('loading.contacts')} />
 					</div>
