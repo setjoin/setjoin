@@ -582,6 +582,11 @@
 	}
 
 	@media (forced-colors: active) {
+		.console-tab--active {
+			border-inline-start: 2px solid Highlight;
+			text-decoration: underline;
+		}
+
 		.roles-back:focus-visible,
 		.hamburger:focus-visible,
 		.console-tab:focus-visible,
