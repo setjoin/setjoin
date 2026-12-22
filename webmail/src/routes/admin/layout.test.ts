@@ -198,4 +198,17 @@ describe('authenticated my-roles entry', () => {
 		expect(screen.queryByText('Audit operator')).not.toBeInTheDocument();
 		expectNoConsole();
 	});
+
+	it('returns focus to the menu trigger after an unfocused touch-style open and Escape', async () => {
+		jmapSession.set(session(['access']));
+		stubFetchRoutes([[/\/api\/admin\/me\/roles$/, []]]);
+		open();
+		const trigger = await screen.findByRole('button', { name: /open admin menu/i });
+		await fireEvent.click(trigger);
+		const drawer = await screen.findByRole('dialog');
+		expect(drawer).toHaveFocus();
+		await fireEvent.keyDown(drawer, { key: 'Escape' });
+		await tick();
+		expect(trigger).toHaveFocus();
+	});
 });
