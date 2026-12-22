@@ -157,6 +157,127 @@ describe('admin sharing console', () => {
 		expect(screen.getByText('admin@test.local')).toBeInTheDocument();
 		expect(screen.getByText(/user 42/)).toBeInTheDocument();
 	});
+
+	function stubAuditSelectionFetch(options: {
+		users: (url: string) => Promise<unknown[]>;
+		audit: (url: string) => unknown[];
+	}) {
+		const calls: { url: string; method: string }[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				const method = init?.method ?? 'GET';
+				calls.push({ url, method });
+				const ok = (body: unknown) =>
+					Promise.resolve({ ok: true, status: 200, json: async () => body, text: async () => '' });
+				if (url.includes('/api/admin/sharing/defaults') && method === 'GET') return ok(DEFAULTS);
+				if (url.includes('/api/admin/sharing/audit') && method === 'GET') return ok(options.audit(url));
+				if (url.includes('/api/admin/users') && method === 'GET') {
+					return options.users(url).then((body) => ({
+						ok: true,
+						status: 200,
+						json: async () => body,
+						text: async () => ''
+					}));
+				}
+				if (url.includes('/api/admin/domains')) return ok([{ id: 1, name: 'test.local' }]);
+				if (url.includes('/api/admin/distribution-groups') || url.includes('/api/admin/departments/tree')) return ok([]);
+				throw new Error('Unexpected sharing request');
+			})
+		);
+		return calls;
+	}
+
+	it('selects same-name audit users by email, switches without mixing, and removes the identity filter', async () => {
+		const users = [
+			{ id: 7101, email: 'alex.one@example.test', displayName: 'Alex Same' },
+			{ id: 7102, email: 'alex.two@example.test', displayName: 'Alex Same' }
+		];
+		const auditFor = (url: string): unknown[] => {
+			if (url.includes('7101')) {
+				return [{ id: 9101, occurredAt: '2026-07-03 12:34:00', userEmail: 'alex.one@example.test', action: 'sharing_default.created', targetType: 'user', targetId: 7101, userId: 7101 }];
+			}
+			if (url.includes('7102')) {
+				return [{ id: 9102, occurredAt: '2026-07-03 12:35:00', userEmail: 'alex.two@example.test', action: 'sharing_default.created', targetType: 'user', targetId: 7102, userId: 7102 }];
+			}
+			return [];
+		};
+		const calls = stubAuditSelectionFetch({
+			users: () => Promise.resolve(users),
+			audit: auditFor
+		});
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit' }));
+		const filter = screen.getByLabelText('Filter by user');
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+		const first = await screen.findByRole('button', { name: /alex\.one@example\.test/ });
+		const second = await screen.findByRole('button', { name: /alex\.two@example\.test/ });
+		expect(first).toBeInTheDocument();
+		expect(second).toBeInTheDocument();
+
+		expect(calls.some((c) => c.url.includes('user_id='))).toBe(false);
+		await fireEvent.click(first);
+		await waitFor(() => expect(screen.getByText(/user 7101/)).toBeInTheDocument());
+		expect(screen.queryByText(/user 7102/)).toBeNull();
+		await screen.findByRole('button', { name: /remove|clear|reset/i });
+
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		const secondAgain = await screen.findByRole('button', { name: /alex\.two@example\.test/ });
+		await fireEvent.click(secondAgain);
+		await waitFor(() => expect(screen.getByText(/user 7102/)).toBeInTheDocument());
+		expect(screen.queryByText(/user 7101/)).toBeNull();
+
+		expect(calls.filter((c) => c.url.includes('user_id=')).map((c) => new URL(c.url, location.origin).searchParams.get('user_id'))).toEqual(['7101', '7102']);
+		const remove = await screen.findByRole('button', { name: /remove|clear|reset/i });
+		await fireEvent.click(remove);
+		await waitFor(() => expect(screen.queryByText(/user 7102/)).toBeNull());
+	});
+
+	it('drops an older audit user search after the filter is cleared', async () => {
+		let userSearches = 0;
+		let resolveOldSearch: (users: unknown[]) => void = () => {};
+		const oldSearch = new Promise<unknown[]>((resolve) => {
+			resolveOldSearch = resolve;
+		});
+		const calls = stubAuditSelectionFetch({
+			users: (url) => {
+				if (!decodeURIComponent(url).toLowerCase().includes('alex')) return Promise.resolve([]);
+				userSearches += 1;
+				if (userSearches === 1) return oldSearch;
+				return Promise.resolve([
+					{ id: 7103, email: 'alex.current@example.test', displayName: 'Alex Same' }
+				]);
+			},
+			audit: (url) =>
+				url.includes('7101')
+					? [{ id: 9101, occurredAt: '2026-07-03 12:34:00', userEmail: 'alex.old@example.test', action: 'sharing_default.created', targetType: 'user', targetId: 7101, userId: 7101 }]
+					: []
+		});
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit' }));
+		const filter = screen.getByLabelText('Filter by user');
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await waitFor(() => expect(userSearches).toBe(1));
+
+		await fireEvent.input(filter, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		resolveOldSearch([
+			{ id: 7101, email: 'alex.old@example.test', displayName: 'Alex Same' }
+		]);
+
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await waitFor(() => expect(screen.getByRole('button', { name: /alex\.current@example\.test/ })).toBeInTheDocument());
+		expect(screen.queryByRole('button', { name: /alex\.old@example\.test/ })).toBeNull();
+		expect(screen.queryByText(/user 7101/)).toBeNull();
+		expect(calls.some((c) => c.url.includes('/api/admin/sharing/audit') && c.url.includes('7101'))).toBe(false);
+	});
 });
 
 describe('SharingDefaultEditor', () => {
