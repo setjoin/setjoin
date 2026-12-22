@@ -444,7 +444,8 @@ impl Registration {
             } else {
                 &self.destination
             };
-            let html=format!(r#"<!DOCTYPE html>
+            let html = format!(
+                r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -466,7 +467,10 @@ impl Registration {
 <script>document.getElementById('SAMLSubmitButton').style.visibility="hidden";document.getElementById('SAMLRequestForm').submit();</script>
 </main>
 </body>
-</html>"#,html_attribute(action),html_attribute(&STANDARD.encode(xml)));
+</html>"#,
+                html_attribute(action),
+                html_attribute(&STANDARD.encode(xml))
+            );
             return Ok(Authorization {
                 location: self.destination.clone(),
                 cookie,

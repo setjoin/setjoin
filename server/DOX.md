@@ -1489,7 +1489,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
-- `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
+- `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, [link notices](crates/domains/mail-security/DOX.md#link-notices), scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk and console operations.
@@ -1498,7 +1498,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared MIME parser and quoted-printable encoder. See [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
-- `bins/auth` (`setjoin-auth`, #112) — identity HTTP library for dedicated and combined hosts with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
+- `bins/auth` (`setjoin-auth`, #112) — identity HTTP library and [sign-in documents](bins/auth/DOX.md#sign-in-documents) for dedicated and combined hosts with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
 - `bins/setjoind` (#543, #685) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal, socket handoff, graceful drain and [rule rescue and preview integration tests](bins/setjoind/DOX.md#verification). See the [contract](bins/setjoind/DOX.md).
 - `crates/domains/identity` (`setjoin-identity`, #112) — F21 login/session/token, MFA and connector slices; [contract](crates/domains/identity/DOX.md).
 - Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentication-time-user-transactions-112).

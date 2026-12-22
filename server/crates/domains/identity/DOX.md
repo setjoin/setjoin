@@ -400,6 +400,10 @@ on derived Drive tokens (#495). Reject Android SafetyNet attestation
 
 ## Federation slice map (#339–#341)
 
+The [POST binding](SAML.md) owns the accessible fallback document.
+[Sign-in documents](../../../bins/auth/DOX.md#sign-in-documents) cover
+the accompanying consent and linking pages.
+
 The inventory's `federation-op` (#339) owns OP discovery/metadata, keys,
 namespace mounts `/authorize`, `/oauth/`, callback, completion, userinfo,
 revocation and end-session, including their front-door aliases.

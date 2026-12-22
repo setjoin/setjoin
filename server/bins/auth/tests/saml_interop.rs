@@ -3,8 +3,8 @@
 //! `--pull never`: when it is absent the test fails and says how to fetch it, it never skips.
 //! Proves an SP-initiated link and login end to end, a replay, and an unlinked user.
 use crate::saml::*;
-use tokio::sync::oneshot;
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 
 const IMAGE: &str = "kristophjunge/test-saml-idp@sha256:02a6e56c01f94b9ba3f2151f33acedf4606ac9b7eeb62a874c5a6b032c0fa9cc";
 const REG: i64 = 34602;
@@ -16,15 +16,19 @@ const SOURCE_CLEANUP: &str = "WITH s AS (SELECT x.id FROM identity_sources x WHE
 struct Container(String);
 impl Drop for Container {
     fn drop(&mut self) {
-        let stopped=std::process::Command::new("docker")
-            .args(["stop","--time","5",&self.0]).output().is_ok_and(|o|o.status.success());
-        let removed=std::process::Command::new("docker")
-            .args(["rm",&self.0]).output().is_ok_and(|o|o.status.success());
-        if !(stopped&&removed){
-            if std::thread::panicking(){
-                eprintln!("SAML IdP cleanup failed for {}",self.0);
-            }else{
-                panic!("SAML IdP cleanup failed for {}",self.0);
+        let stopped = std::process::Command::new("docker")
+            .args(["stop", "--time", "5", &self.0])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let removed = std::process::Command::new("docker")
+            .args(["rm", &self.0])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !(stopped && removed) {
+            if std::thread::panicking() {
+                eprintln!("SAML IdP cleanup failed for {}", self.0);
+            } else {
+                panic!("SAML IdP cleanup failed for {}", self.0);
             }
         }
     }
@@ -59,12 +63,12 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
 }
 /// A minimal browser against the IdP: manual cookie jar, no automatic redirects.
 struct Browser {
-    port:u16,
+    port: u16,
     http: reqwest::Client,
     jar: Vec<(String, String)>,
 }
 impl Browser {
-    fn new(port:u16) -> Self {
+    fn new(port: u16) -> Self {
         setjoin_tls::install_default_provider();
         Self {
             port,
@@ -87,10 +91,20 @@ impl Browser {
                     .join("; "),
             );
         }
-        let req=req.build().expect("IdP request");
-        let url=req.url();
-        assert!(url.scheme()=="http" && url.host_str()==Some("127.0.0.1") && url.port()==Some(self.port),"unexpected IdP endpoint");
-        let resp=self.http.execute(req).await.map_err(|e|e.without_url()).expect("IdP request");
+        let req = req.build().expect("IdP request");
+        let url = req.url();
+        assert!(
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.port() == Some(self.port),
+            "unexpected IdP endpoint"
+        );
+        let resp = self
+            .http
+            .execute(req)
+            .await
+            .map_err(|e| e.without_url())
+            .expect("IdP request");
         for c in resp.headers().get_all("set-cookie") {
             let pair = c.to_str().unwrap().split(';').next().unwrap();
             let (k, v) = pair.split_once('=').unwrap();
@@ -246,7 +260,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         String::from_utf8_lossy(&started.stderr)
     );
     let id = std::str::from_utf8(&started.stdout).unwrap().trim();
-    assert!(id.len()==64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
     let _container = Container(id.to_owned());
     let mut browser = Browser::new(idp_port);
     let metadata_url = format!("http://127.0.0.1:{idp_port}/simplesaml/saml2/idp/metadata.php");
@@ -312,8 +326,8 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     let auth = Arc::new(AuthServer::load(exec, config).await.unwrap());
     let sp_addr = sp_listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel::<()>();
-    let serving=tokio::spawn(setjoin_auth::serve_until(auth,sp_listener,None,async{
-        let _=rx.await;
+    let serving = tokio::spawn(setjoin_auth::serve_until(auth, sp_listener, None, async {
+        let _ = rx.await;
     }));
     let audit_base: i64 = c
         .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
@@ -323,7 +337,11 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     let account = setjoin_conformance::fixture::account(&c, "samlacs-interop")
         .await
         .unwrap();
-    let email:String=c.query_one("SELECT email FROM users WHERE id=$1",&[&account.user]).await.unwrap().get(0);
+    let email: String = c
+        .query_one("SELECT email FROM users WHERE id=$1", &[&account.user])
+        .await
+        .unwrap()
+        .get(0);
     let token = flows::access(&c, account.user, "aal2", "gofree-samlacs-interop-session")
         .await
         .unwrap();

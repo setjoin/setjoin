@@ -534,6 +534,16 @@ The session `access_token` cookie stays Strict. See [RP.md](../../crates/domains
 and `suite_serial_auth_3` group `rp_oidclax`.
 
 
+## Sign-in documents
+
+Consent and continuation responses are standalone English documents.
+Keep a descriptive title, device viewport, main region and heading.
+Consent retains the existing choices. Both linking continuations keep
+the same refresh target and visible keyboard link. The [SAML POST
+document](../../crates/domains/identity/SAML.md) explains the manual
+Submit action without changing the form fields or automatic script.
+Keep the response policy and the independent HTML oracles intact.
+
 ## Fail-closed identity reads (#454, #455)
 
 A failed MFA-factor, risk or `feature.user_risk` read, or a failed common-password lookup, refuses
