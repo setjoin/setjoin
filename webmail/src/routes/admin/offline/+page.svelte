@@ -123,6 +123,7 @@
 	function handlers(generation: number) {
 		const current = () => generation === epoch && !locked;
 		return {
+			isCurrent: () => current() && !!access?.write && deviceState === 'ready' && activeTab === 'devices',
 			policies: () => { if (current() && policyState === 'ready') void load('policies', true); },
 			devices: () => {
 				if (!current() || busy || deviceState !== 'ready') return;
@@ -202,7 +203,7 @@
 		{:else}
 			{#key epoch}
 				<DeviceApprovalQueue {devices} loading={false} error="" canWrite={access.write}
-					onRetry={actions.devices} onBusyChange={actions.onBusyChange}
+					isCurrent={actions.isCurrent} onRetry={actions.devices} onBusyChange={actions.onBusyChange}
 					onChanged={actions.onChanged} onDenied={actions.onDenied} onUnconfirmed={actions.onUnconfirmed} />
 			{/key}
 		{/if}

@@ -2390,12 +2390,6 @@
 		"padding: 8px 12px",
 		"padding: 8px 12px"
 	],
-	"routes/admin/mam/policies/+page.svelte": [
-		"gap: 1rem",
-		"margin-bottom: 1rem",
-		"margin-top: 0.15rem",
-		"padding: 0.65rem 1rem"
-	],
 	"routes/agent/confirm/[actionId]/+page.svelte": [
 		"max-width: 720px"
 	],

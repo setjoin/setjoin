@@ -20,11 +20,12 @@
 
   let {
     devices, loading, error, pageSize = 25, canWrite = false,
-    onRetry: retryRequest, onChanged, onBusyChange, onUnconfirmed, onDenied,
+    onRetry: retryRequest, onChanged, onBusyChange, onUnconfirmed, onDenied, isCurrent,
   }: {
     devices: OfflinePendingDevice[]; loading: boolean; error: string; pageSize?: number; canWrite?: boolean;
     onRetry?: () => void; onChanged?: (outcome: string) => void; onBusyChange?: (busy: boolean) => void;
     onUnconfirmed?: (message: string) => void; onDenied?: () => void;
+    isCurrent?: () => boolean;
   } = $props();
 
   $locale;
@@ -153,7 +154,7 @@
       && Boolean(a.wipe_requested) === Boolean(b.wipe_requested) && (a.wipe_acked_at ?? '') === (b.wipe_acked_at ?? '');
   }
   function writableCurrent(device: OfflinePendingDevice): OfflinePendingDevice | null {
-    if (!hasCurrentList || !canWrite || destroyed || unavailableId === device.id) return null;
+    if (!hasCurrentList || !canWrite || destroyed || isCurrent?.() === false || unavailableId === device.id) return null;
     if (!isUsableDevice(device) || !hasVerifiedName(device)) return null;
     const current = devices.find((row) => row.id === device.id);
     return current && sameRecord(current, device) ? current : null;
@@ -203,7 +204,7 @@
   function closeWipe(): void { if (wipeBusy || actionBusy) return; clearWipe(); restoreFocus(); }
 
   function unconfirm(token: number, epoch: number): void {
-    if (destroyed || activeAction !== token || publishEpoch !== epoch) return;
+    if (destroyed || activeAction !== token || publishEpoch !== epoch || isCurrent?.() === false) return;
     const message = t('admin.offline_review.action_unconfirmed');
     unconfirmed = true; actionAlert = message; liveStatus = ''; liveAssertive = message;
     const hadDialog = denyTarget !== null || revokeTarget !== null || wipeTarget !== null;
@@ -253,7 +254,7 @@
       else if (kind === 'deny') result = await adminOfflineDenyDevice(target.id);
       else if (kind === 'revoke') result = await adminOfflineRevokeDevice(target.id);
       else result = await adminOfflineWipeDevice(target.id);
-      if (destroyed || activeAction !== token || publishEpoch !== epoch) return;
+      if (destroyed || activeAction !== token || publishEpoch !== epoch || isCurrent?.() === false) return;
       if (result !== undefined) { unconfirm(token, epoch); return; }
       if (devices !== listRef || !actionAllowed(kind, target)) return;
       const outcome = successOutcome(kind, target);
@@ -261,7 +262,7 @@
       liveStatus = outcome; liveAssertive = ''; actionAlert = '';
       onChanged?.(outcome); restoreFocus();
     } catch (e: unknown) {
-      if (destroyed || activeAction !== token || publishEpoch !== epoch) return;
+      if (destroyed || activeAction !== token || publishEpoch !== epoch || isCurrent?.() === false) return;
       handleFailure(e, kind, target, token, epoch);
     } finally {
       if (activeAction === token && !destroyed && publishEpoch === epoch) {
