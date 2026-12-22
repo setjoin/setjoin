@@ -39,12 +39,12 @@ function record(value: unknown): value is Record<string, unknown> {
 	return prototype === Object.prototype || prototype === null;
 }
 
-/** One claimed action has exactly one outcome, under the expected primary. */
+/** One claimed action has exactly one outcome, for the expected account. */
 export function classifyReceipt(
-	action: QueuedMail, response: JmapMethodResponse, primary: string, resolved: string,
+	action: QueuedMail, response: JmapMethodResponse, account: string, resolved: string,
 ): Disposition | null {
 	if (!record(response) || !Object.hasOwn(response, 'accountId') ||
-		response.accountId !== primary || response.type !== undefined) return null;
+		response.accountId !== account || response.type !== undefined) return null;
 	const mode = action.type === 'emailSetDestroy' ? 'destroyed'
 		: action.type === 'emailSetUpdate' ? 'updated' : 'created';
 	const negative = mode === 'created' ? 'notCreated' : mode === 'updated' ? 'notUpdated' : 'notDestroyed';
