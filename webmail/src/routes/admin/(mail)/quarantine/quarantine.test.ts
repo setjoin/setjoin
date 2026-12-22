@@ -3,6 +3,7 @@ import { renderAsUser, resetStores } from '$lib/test-utils';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 
 import { tick } from 'svelte';
+import { setLocale, switchLocale } from '$lib/i18n';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
 import QuarantinePage from './+page.svelte';
@@ -171,6 +172,35 @@ function service(items = [ITEM, SECOND]) {
 
 describe('Admin quarantine scope and receipts', () => {
 	beforeEach(() => resetStores());
+
+	afterEach(() => setLocale('en'));
+
+	it('reformats the same time in the admin row and open preview without refetching the message', async () => {
+		const api = service([ITEM]);
+		await renderAdmin();
+		const item = await screen.findByRole('row', { name: /You won/ });
+		await fireEvent.click(action(item, 'Preview'));
+		await screen.findByTitle('Message preview');
+		const details = screen.getByRole('dialog');
+		let previous = '';
+		for (const [language, tag] of [['en', 'en-US'], ['de', 'de-DE'], ['zh', 'zh-CN']] as const) {
+			await switchLocale(language);
+			await tick();
+			const expected = new Date(ITEM.quarantinedAt).toLocaleString(tag, {
+				dateStyle: 'medium', timeStyle: 'short', hour12: false
+			}).replace(/\s+/g, ' ');
+			for (const target of [item, details]) {
+				expect(target).toBeInTheDocument();
+				expect(target).toHaveTextContent(ITEM.recipient);
+				expect(target).toHaveTextContent(expected);
+				if (previous) expect(target).not.toHaveTextContent(previous);
+			}
+			previous = expected;
+		}
+		expect(api.rows).toHaveBeenCalledTimes(1);
+		expect(api.preview).toHaveBeenCalledTimes(1);
+		expect(api.write).not.toHaveBeenCalled();
+	});
 
 	it('keeps only the latest term and status after an earlier response body finishes last', async () => {
 		const api = service();

@@ -294,6 +294,34 @@ describe('Member quarantine decisions', () => {
 		setLocale('en');
 	});
 
+	it('reformats the same quarantine time in the member list and open details on a language change', async () => {
+		const api = server([ITEM]);
+		await renderAsUser(QuarantinePage);
+		const item = await screen.findByRole('row', { name: /You won/ });
+		await fireEvent.click(action(item, 'Preview'));
+		// The member route still shows verified metadata when content is unavailable.
+		await screen.findByText(/preview is unavailable/i);
+		const details = screen.getByRole('dialog');
+		let previous = '';
+		for (const [language, tag] of [['en', 'en-US'], ['zh', 'zh-CN'], ['de', 'de-DE']] as const) {
+			await switchLocale(language);
+			await tick();
+			const expected = new Date(ITEM.quarantinedAt).toLocaleString(tag, {
+				dateStyle: 'medium', timeStyle: 'short', hour12: false
+			}).replace(/\s+/g, ' ');
+			for (const target of [item, details]) {
+				expect(target).toBeInTheDocument();
+				expect(target).toHaveTextContent(ITEM.subject);
+				expect(target).toHaveTextContent(expected);
+				if (previous) expect(target).not.toHaveTextContent(previous);
+			}
+			previous = expected;
+		}
+		expect(api.list).toHaveBeenCalledTimes(1);
+		expect(api.preview).toHaveBeenCalledTimes(1);
+		expect(api.write).not.toHaveBeenCalled();
+	});
+
 	it('retries a failed identity probe before any protected read', async () => {
 		const api = server();
 		api.verify.mockResolvedValueOnce(new Response(null, { status: 503 }));

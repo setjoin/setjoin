@@ -392,14 +392,25 @@ describe('Recover deleted items page', () => {
 	});
 
 	it('translates an open purge review, dates and totals without losing the reviewed message', async () => {
+		const deletedAt = EMAIL.deletedAt;
 		const api = mailbox();
+		// Compare the same instant in the test host's zone across live locale switches.
+		const displayTime = (tag: string) => new Date(deletedAt).toLocaleString(tag, {
+			dateStyle: 'medium', timeStyle: 'short', hour12: false
+		}).replace(/\s+/g, ' ');
 		render(RecoverPage);
 		await screen.findByText('Old report');
+		const row = screen.getByRole('row', { name: /Old report/ });
 		await fireEvent.click(button('Purge'));
 		const dialog = screen.getByRole('dialog');
 		const english = dialog.textContent;
+		expect(row).toHaveTextContent(displayTime('en-US'));
+		expect(dialog).toHaveTextContent(displayTime('en-US'));
 		await switchLocale('zh');
 		await tick();
+		expect(row).toHaveTextContent(displayTime('zh-CN'));
+		expect(dialog).toHaveTextContent(displayTime('zh-CN'));
+		expect(dialog).not.toHaveTextContent(displayTime('en-US'));
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/恢复.*邮件/);
 		expect(screen.getByRole('dialog')).toHaveTextContent(/永久.*删除/);
 		expect(screen.getByRole('dialog')).toHaveTextContent('Old report');
@@ -407,6 +418,10 @@ describe('Recover deleted items page', () => {
 		expect(document.body.textContent).toMatch(/17\s*天/);
 		await switchLocale('de');
 		await tick();
+		expect(row).toHaveTextContent(displayTime('de-DE'));
+		expect(dialog).toHaveTextContent(displayTime('de-DE'));
+		expect(dialog).not.toHaveTextContent(displayTime('zh-CN'));
+		expect(api.read).toHaveBeenCalledTimes(1);
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/wiederherstellen/i);
 		expect(screen.getByRole('dialog')).toHaveTextContent('Old report');
 		expect(document.body.textContent).toMatch(/17 Tagen?/);
