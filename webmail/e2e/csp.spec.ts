@@ -285,7 +285,7 @@ test.describe('@user SAML handoff document response compatibility', () => {
 		defineUserHandoffTests(true);
 
 		test('candidate policy permits only the registered continuation script', async ({ context, page, allowExpectedErrors }) => {
-			const refusal = /^Executing inline script violates the following Content Security Policy directive: .+script-src .+The action has been blocked\.$/s;
+			const refusal = "Executing inline script violates the following Content Security Policy directive 'script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE=''. Either the 'unsafe-inline' keyword, a hash ('sha256-SFayaTHMzzBlyTKfsyjbb40l4vn60wQM9T3US14aZkA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.";
 			allowExpectedErrors({ consoleError: refusal, reason: 'Inert unregistered script must be refused' });
 			const errors = consoleErrorReceipt(page);
 			const marker = '<!DOCTYPE html><html><body><script>document.title="unexpected";</script></body></html>';
@@ -294,7 +294,7 @@ test.describe('@user SAML handoff document response compatibility', () => {
 			if (!response) throw new Error('No policy control document');
 			expectCorrectedHandoffHeaders(response.headers());
 			await expect.poll(() => errors.length).toBe(1);
-			expect(errors[0]).toMatch(refusal);
+			expect(errors).toEqual([refusal]);
 			await expect(page).toHaveTitle('');
 			expect(unexpected).toEqual([]);
 		});
