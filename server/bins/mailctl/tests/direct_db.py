@@ -51,10 +51,18 @@ def prepare_schema(case):
     if case.get("schema_fault"):
         version = case["schema_from"] + 1
         after_drop = ""
-        if "retiring_oid" in case:
-            # Verify the fault is late enough to exercise transactional DDL.
-            oid = int(case["retiring_oid"])
-            after_drop = f"""IF EXISTS (SELECT FROM pg_catalog.pg_proc WHERE oid={oid}) THEN
+        if version == 5 or "retiring_oids" in case:
+            # #756.19. Require every original routine to exist before the CLI
+            # starts and to be gone when the ledger trigger forces rollback.
+            oids = case["retiring_oids"]
+            assert isinstance(oids, list) and version in (4, 5)
+            assert len(oids) in ({1} if version == 4 else {1, 3})
+            assert all(type(oid) is int and 0 < oid < 2**32 for oid in oids)
+            assert len(set(oids)) == len(oids)
+            targets = ",".join(map(str, oids))
+            match = f"FROM pg_catalog.pg_proc WHERE oid = ANY (ARRAY[{targets}]::oid[])"
+            assert int(sql(f"SELECT count(*) {match}")) == len(oids)
+            after_drop = f"""IF EXISTS (SELECT {match}) THEN
                 RAISE EXCEPTION 'schema ledger insert preceded routine retirement';
             END IF;"""
         setup.extend(

@@ -1,6 +1,6 @@
 -- pgTAP: offline sync policy, device preferences and mailbox isolation.
 BEGIN;
-SELECT plan(32);
+SELECT plan(34);
 
 SELECT has_column('public','offline_policies','background_sync_allowed',
   'V209 adds policy background authority');
@@ -108,12 +108,25 @@ SELECT ok(pg_get_functiondef(
   LIKE '%FOR UPDATE%',
   'legacy policy wrapper locks preserved V209 fields before delegating');
 
-SELECT offline_device_opt_in(
-  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices),true,7);
-SELECT is((SELECT automatic_network_pref FROM user_devices WHERE id=(SELECT owner_device FROM _devices)),
-  'any','legacy device wrapper preserves V209 preferences');
-SELECT lives_ok($$SELECT offline_device_opt_in(999999999,999999999,true,7)$$,
-  'legacy device wrapper preserves the unknown-mailbox fail-safe');
+-- #756.19. The registered device API supports a full form or opt-in alone.
+SELECT offline_device_set_preferences(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices),
+  false,7,false,'any','unmetered');
+SELECT is((SELECT offline_opt_in FROM user_devices WHERE id=(SELECT owner_device FROM _devices)
+  AND user_id=(SELECT owner_uid FROM _ids)),false,'the full form opts the registered device out');
+SELECT offline_device_set_preferences(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices),
+  true,NULL,NULL,NULL,NULL);
+SELECT is((SELECT jsonb_build_array(offline_opt_in,offline_window_days,background_sync_enabled,
+  automatic_network_pref,attachment_prefetch_pref) FROM user_devices
+  WHERE id=(SELECT owner_device FROM _devices) AND user_id=(SELECT owner_uid FROM _ids)),
+  '[true,7,false,"any","unmetered"]'::jsonb,'enabling opt-in alone preserves the window and scheduling preferences');
+SELECT throws_ok($$SELECT offline_device_set_preferences(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices),true,7,NULL,NULL,NULL)$$,
+  'BZ099',NULL,'a window update requires the complete scheduling preferences');
+SELECT throws_ok($$SELECT offline_device_set_preferences(
+  999999999,(SELECT owner_device FROM _devices),true,7,true,'unmetered','never')$$,
+  'BZ100',NULL,'the current API rejects an unknown mailbox');
 
 UPDATE offline_policies SET enabled=true,max_offline_days=7
  WHERE scope_type='global';

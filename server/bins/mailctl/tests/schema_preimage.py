@@ -13,6 +13,7 @@ from pathlib import Path
 
 import compliance_hold as hold
 import mailbox_entitlement as mailbox
+import retired_adapters as adapters
 from backup_support import (
     clean_dsn,
     pg_env,
@@ -138,7 +139,9 @@ def migration_owner(dsn):
                 sql(dsn, "ALTER ROLE setjoin_owner NOLOGIN PASSWORD NULL")
 
 
-def load_owned_catalog(dsn, catalog, *, v002_wrapper=False, v003_hold=False):
+def load_owned_catalog(
+    dsn, catalog, *, v002_wrapper=False, v003_hold=False, v004_adapters=False
+):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
     # forward SQL. Cluster-global roles were provisioned by the test loader.
@@ -160,10 +163,12 @@ def load_owned_catalog(dsn, catalog, *, v002_wrapper=False, v003_hold=False):
     load(stdin=local)
     for _, filename in catalog:
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
-    if v002_wrapper:
+    if v002_wrapper and catalog[-1][0] == 2:
         mailbox.bootstrap(dsn)
     if v003_hold and catalog[-1][0] == 3:
         hold.bootstrap(dsn)
+    if v004_adapters and catalog[-1][0] == 4:
+        adapters.bootstrap(dsn)
     # Reproduce the fresh install grant phase before the full reducer replay.
     load(stdin=local)
     target = urllib.parse.urlsplit(clean_dsn(dsn))
@@ -183,6 +188,8 @@ def load_owned_catalog(dsn, catalog, *, v002_wrapper=False, v003_hold=False):
         load("--single-transaction", "--file", str(mailbox.PREDECESSOR))
     if v003_hold:
         load("--single-transaction", "--file", str(hold.PREDECESSOR))
+    if v004_adapters:
+        load("--single-transaction", "--file", str(adapters.PREDECESSOR))
     load(stdin=local)
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
@@ -347,11 +354,12 @@ def installed_probes(dsn, owner, checks, version):
 
 
 def exercise_upgrades(binary, dsn, pending, exercise):
-    """Keep both retirement predecessors when the latest catalog advances."""
+    """Keep each retirement predecessor when the latest catalog advances."""
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)
     product = mailbox.product(CATALOG)
     v004 = product and len(CATALOG) >= 4
+    v005 = product and len(CATALOG) >= 5
     prefixes = []
     if product:
         prefixes.append(CATALOG[:2])
@@ -361,6 +369,11 @@ def exercise_upgrades(binary, dsn, pending, exercise):
         assert CATALOG[3] == (4, hold.V004)
         prefixes.append(CATALOG[:3])
         hold.routines(dsn, installed=False)
+    if v005:
+        assert CATALOG[4] == (5, adapters.V005)
+        prefixes.insert(0, CATALOG[:1])
+        prefixes.append(CATALOG[:4])
+        adapters.routines(dsn, installed=False, applied=True)
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
@@ -396,12 +409,23 @@ def exercise_upgrades(binary, dsn, pending, exercise):
         for prefix in prefixes:
             start = prefix[-1][0]
             versions = [v for v, _ in CATALOG[len(prefix) :]]
-            for historical, checks, success in paths:
-                # V002 varied the mailbox wrapper. The hold still existed on
-                # both V002 inputs. V003 now varies only the hold overload.
-                wrapper = product and start == 2 and historical
-                legacy = v004 and (start == 2 or (start == 3 and historical))
-                load_owned_catalog(dsn, prefix, v002_wrapper=wrapper, v003_hold=legacy)
+            # The historical V001 install exercises one real forward apply.
+            # Its earlier steps commit independently, so inject failures only
+            # on the immediate predecessor of each retirement.
+            trials = ((True, [], apply),) if start == 1 else paths
+            for historical, checks, success in trials:
+                wrapper = product and start <= 2 and historical
+                legacy = v004 and (start < 3 or (start == 3 and historical))
+                # V001 supplies the backfill even with current-only V004
+                # replay. Restore the two adapters on both V002/V003 inputs.
+                old_adapters = v005 and (start < 4 or (start == 4 and historical))
+                load_owned_catalog(
+                    dsn,
+                    prefix,
+                    v002_wrapper=wrapper,
+                    v003_hold=legacy,
+                    v004_adapters=old_adapters,
+                )
                 check_catalog(dsn, prefix)
                 if product:
                     before = mailbox.snapshot(dsn)
@@ -410,15 +434,24 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     assert len(names) == 5 + int(wrapper)
                 if v004:
                     holds = hold.routines(dsn, legacy=legacy)
-                if wrapper:
+                if wrapper and start == 2:
                     installed_probes(dsn, owner, mailbox, 3)
                 if legacy and start == 3:
                     installed_probes(dsn, owner, hold, 4)
+                if v005 and start <= 4:
+                    adapters.seed(dsn, legacy=old_adapters)
+                    original = adapters.snapshot(dsn, legacy=old_adapters)
+                    if start == 4 and historical:
+                        installed_probes(dsn, owner, adapters, 5)
                 for case in [*checks, success]:
                     check_catalog(dsn, prefix)
                     step = dict(case, schema_from=start)
                     if start == 3 and legacy and case.get("schema_fault"):
-                        step["retiring_oid"] = int(holds["old"]["routine"]["oid"])
+                        step["retiring_oids"] = [int(holds["old"]["routine"]["oid"])]
+                    if start == 4 and v005 and case.get("schema_fault"):
+                        oids = adapters.retiring_oids(original)
+                        assert len(oids) == (3 if historical else 1)
+                        step["retiring_oids"] = oids
                     exercise(step, owner)
                     applied = case is success
                     if product:
@@ -427,6 +460,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         remaining = {"current": holds["current"]} if applied else holds
                         observed = hold.routines(dsn, legacy=legacy and not applied)
                         assert observed == remaining
+                    if v005 and start <= 4:
+                        adapters.verify_step(dsn, original, applied)
                     check_catalog(dsn, CATALOG if applied else prefix)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
@@ -438,12 +473,16 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             current_catalog = mailbox.snapshot(dsn)
         if v004:
             terminal = hold.routines(dsn)
+        if v005:
+            final = adapters.snapshot(dsn, legacy=False, applied=True)
         exercise(current, owner)
         assert sql(dsn, stamps) == before
         if product:
             mailbox.verify_step(dsn, current_catalog, [])
         if v004:
             assert hold.routines(dsn) == terminal
+        if v005:
+            assert adapters.snapshot(dsn, legacy=False, applied=True) == final
         check_catalog(dsn, CATALOG)
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)

@@ -1470,7 +1470,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - F16 defaults ON with qualified replays; [family contract](crates/domains/blobs/DOX.md).
 - `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format. See [contract](crates/domains/office/DOX.md).
 - Authenticated Drive user scope: [foundation contract](crates/pg/DOX.md#authenticated-user-scope), used by F15.
-- [Direct database tests](bins/mailctl/DOX.md#direct-database-commands-354) verify V003 entitlement and V004 compliance hold retirements, including rollback. Fixture restoration releases partition locks between DDL statements.
+- [Direct database tests](bins/mailctl/DOX.md#direct-database-commands-354) verify V003 through V005 retirements, including rollback and unchanged migration, device and timer data. Fixture restoration releases partition locks between DDL statements.
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
 - `crates/domains/chat` (`setjoin-chat`, #266) — F12 slices and compliance adapters; [contract](crates/domains/chat/DOX.md).
 - Shared [UUID, JSON, command digest, CSV and timestamp formats](crates/contracts/DOX.md) (#266, #682).

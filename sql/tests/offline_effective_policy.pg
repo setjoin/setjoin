@@ -17,7 +17,8 @@ SELECT is(
   (offline_effective_policy((SELECT mb FROM _a),(SELECT id FROM _d)) ->> 'allowed'),
   'true', 'all four gates true ⇒ allowed');
 -- Window = min(user 7, policy 14) = 7.
-SELECT offline_device_opt_in((SELECT mb FROM _a),(SELECT id FROM _d),true,7);
+SELECT offline_device_set_preferences((SELECT mb FROM _a),(SELECT id FROM _d),
+  true,7,true,'unmetered','never');
 SELECT is(
   (offline_effective_policy((SELECT mb FROM _a),(SELECT id FROM _d)) ->> 'maxOfflineDays'),
   '7', 'window = min(user, policy)');
@@ -25,7 +26,8 @@ SELECT is(
 SELECT is(feature_registry_classify('feature.offline_mail'), 'unknown',
   'feature.offline_mail retired in V311');
 -- F4: revoked device ⇒ allowed=false (seed withheld).
-UPDATE user_devices SET offline_approval='revoked' WHERE id=(SELECT id FROM _d);
+UPDATE user_devices SET offline_approval='revoked'
+ WHERE id=(SELECT id FROM _d) AND user_id=(SELECT uid FROM _u);
 SELECT is(
   (offline_effective_policy((SELECT mb FROM _a),(SELECT id FROM _d)) ->> 'allowed'),
   'false', 'F4: revoked ⇒ not allowed (no seed)');
@@ -34,13 +36,15 @@ SELECT is(
   'revoked', 'approvalState surfaced');
 -- Fix 1: group-scoped policy resolves for a member (was silently ignored).
 -- Reset: clear user policy so group policy wins.
-DELETE FROM offline_policies WHERE scope_type='user';
-UPDATE user_devices SET offline_approval='approved' WHERE id=(SELECT id FROM _d);
+DELETE FROM offline_policies WHERE scope_type='user' AND scope_id=(SELECT uid FROM _u);
+UPDATE user_devices SET offline_approval='approved'
+ WHERE id=(SELECT id FROM _d) AND user_id=(SELECT uid FROM _u);
 INSERT INTO offline_policies (name, scope_type, scope_id, enabled, max_offline_days, require_approval, priority)
   VALUES ('grp','group',55999,true,10,false,50);
 INSERT INTO user_group_members (user_id, group_id)
   SELECT uid, 55999 FROM _u ON CONFLICT DO NOTHING;
-SELECT offline_device_opt_in((SELECT mb FROM _a),(SELECT id FROM _d),true,10);
+SELECT offline_device_set_preferences((SELECT mb FROM _a),(SELECT id FROM _d),
+  true,10,true,'unmetered','never');
 SELECT is(
   (offline_effective_policy((SELECT mb FROM _a),(SELECT id FROM _d)) ->> 'allowed'),
   'true', 'Fix 1: group-scoped policy resolves for member');

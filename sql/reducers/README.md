@@ -745,7 +745,7 @@ See `docs/reducer-error-codes.md#BZ139` for the BZ139–BZ150 registry.
 
 | Reducer family | Purpose | Bound / authority |
 |---|---|---|
-| `migration_source_*`, `migration_checkpoint_commit`, `migration_apply_mail_object`, `migration_aux_object_*`, `migration_thread_reconcile_*` | Bind immutable remote objects, atomically apply/checkpoint, and resume bounded reconciliation | One source mailbox/target binding; canonical remote IDs; no terminal success with continuation remaining |
+| `migration_source_*`, `migration_checkpoint_commit_v2`, `migration_apply_mail_object`, `migration_aux_object_*`, `migration_thread_reconcile_*` | Bind immutable remote objects, atomically apply/checkpoint, and resume bounded reconciliation | One source mailbox/target binding; canonical remote IDs; no terminal success with continuation remaining |
 | `imap_membership_uid_*`, `trg_imap_membership_uid_*` | Allocate and repair stable selected-folder IMAP UIDs | Mailbox/tag membership scope; session-pinned mode; bounded progress evidence |
 | `mailbox_lifecycle_*`, `mailbox_retained_list`, `mailbox_purge_*`, `mailbox_*_retention_blockers` | Explicit suspend/resume, detach-retain, reconnect, delayed approved purge and fail-closed blockers | Exact mailbox/user/link generations; legal hold and registered domains always win |
 | `sender_control_*`, `sender_list_*` | Personal sender disclosure and generation-fenced actions | Stable `users.id`; never delegated shared-mail policy |
@@ -761,7 +761,7 @@ See `docs/reducer-error-codes.md#BZ139` for the BZ139–BZ150 registry.
 |---|---|---|
 | `offline_effective_policy_snapshot`, `offline_effective_policy` | Resolve the effective cache policy and return device preferences and scheduling ceilings | User > group > global; priority DESC/id ASC; authenticated mailbox/device; requested values can only narrow policy |
 | `offline_policy_set_v2`, legacy `offline_policy_set` | Canonical admin QoS policy write plus compatibility wrapper | Closed enums, audit and capability notify in one transaction; legacy calls preserve V209 values |
-| `offline_device_set_preferences`, legacy `offline_device_opt_in` | Canonical per-device preference write plus compatibility wrapper | Account-derived owner in the same UPDATE; request bodies cannot choose another device |
+| `offline_device_set_preferences` | Set opt-in alone or supply scheduling preferences and an optional window. [V005](../DOX.md#v005-retired-entry-points) retires the old wrapper. | The UPDATE matches the device and the user from the mailbox scope. |
 | `offline_sync_policy_preview` | Preview the live effective policy through the same resolver | Actor scope is checked before target lookup; unauthorized targets remain opaque |
 
 ## Error Contract

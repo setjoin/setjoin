@@ -132,6 +132,15 @@ five-argument function and records only the expected new ledger entries.
 The [hold contract](../../../sql/DOX.md#rust-compliance-ediscovery-289)
 covers audit failures and partitioned references.
 
+The [V005 checks](tests/retired_adapters.py) exercise the real CLI from V001
+through V004. Earlier inputs restore both [retired adapters](tests/v004_retired_adapters.sql).
+V004 also runs with just the backfill from V001. Before a forced failure on
+the version 5 ledger insert, every targeted routine must already be absent.
+After rollback the same routines, privileges and test data must still exist.
+Retry on the same database. Compare current writers and stored checkpoints,
+device preferences, tags and scheduled work on every path. See the
+[V005 contract](../../../sql/DOX.md#v005-retired-entry-points).
+
 SCIM uses `scim_token_create` and `scim_token_list` under `DB_DSN`.
 The 32-byte token appears as lowercase hex only on stdout. Check both printed
 copies, the cost-10 bcrypt verifier, the SHA-256 lookup, source, policy and

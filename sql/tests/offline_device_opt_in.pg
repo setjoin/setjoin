@@ -1,21 +1,69 @@
--- pgTAP: offline_device_opt_in.pg
+-- #756.19. User settings binds the mailbox and the registered device.
 BEGIN;
-SELECT plan(5);
+SELECT plan(16);
 CREATE TEMP TABLE _a AS SELECT mk_account('odoi') AS mb, mk_account('odoi2') AS mb2;
 CREATE TEMP TABLE _d AS SELECT mk_offline_device((SELECT mb FROM _a),'approved') AS id;
--- Owner can set opt-in.
-SELECT lives_ok($$ SELECT offline_device_opt_in((SELECT mb FROM _a),(SELECT id FROM _d),true,7) $$,
-  'owner sets opt-in');
-SELECT is((SELECT offline_window_days FROM user_devices WHERE id=(SELECT id FROM _d)),
-  7, 'window persisted');
--- A different user's mailbox cannot touch this device (R3): raises BZ100
--- (Fix 2: FOUND check — non-owner match zero rows → loud error, not silent success).
+SELECT mb AS owner_mb, mb2 AS other_mb, (SELECT id FROM _d) AS device_id FROM _a \gset
+SELECT user_id AS owner_uid FROM account_scope(:owner_mb) \gset
+SELECT user_id AS other_uid FROM account_scope(:other_mb) \gset
+
+-- A real success makes the routine audit and notification controls observable.
+UPDATE audit_policy SET level='full' WHERE id=1;
+SET LOCAL app.capture_notify = 'on';
+SELECT lives_ok($$SELECT offline_device_set_preferences(
+  (SELECT mb FROM _a),(SELECT id FROM _d),true,7,false,'any','always')$$,
+  'owner sets opt-in and a window using the full form');
+SELECT is((SELECT jsonb_build_array(offline_opt_in,offline_window_days,background_sync_enabled,
+    automatic_network_pref,attachment_prefetch_pref)
+  FROM user_devices WHERE id=:device_id AND user_id=:owner_uid),
+  '[true,7,false,"any","always"]'::jsonb,'the owner window and scheduling preferences persist');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='offline_device_set_preferences'
+  AND user_id=:owner_uid AND target_type='device' AND target_id=:device_id),
+  1::bigint,'full audit records exactly one owner-bound device write');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(channel,payload::jsonb) ORDER BY seq) FROM _test_notify_log),
+  jsonb_build_array(jsonb_build_array('tag:'||:owner_mb,jsonb_build_object('type','capsChanged'))),
+  'one capability change reaches only the owner mailbox');
+CREATE TEMP TABLE _before_denials AS
+  SELECT to_jsonb(d) AS device,
+    (SELECT count(*) FROM admin_audit_log WHERE action='offline_device_set_preferences'
+       AND user_id IN (:owner_uid,:other_uid)) AS audits,
+    (SELECT count(*) FROM notify_intents WHERE channel IN ('tag:'||:owner_mb,'tag:'||:other_mb,'tag:-1')) AS intents
+  FROM user_devices d WHERE d.id=:device_id AND d.user_id=:owner_uid;
+
+-- Exercise the ownership predicate even with a fixture login that bypasses RLS.
 SELECT throws_ok(
-  $$ SELECT offline_device_opt_in((SELECT mb2 FROM _a),(SELECT id FROM _d),false,1) $$,
+  $$SELECT offline_device_set_preferences((SELECT mb2 FROM _a),(SELECT id FROM _d),false,1,true,'never','never')$$,
   'BZ100', NULL, 'non-owner opt-in raises BZ100 (R3 + Fix 2 FOUND check)');
--- Group-scoped policy: tighter group cap enforces MIN over a more permissive global.
--- Seeds enabled global (30 d) + enabled group (3 d); user is in group 42999.
--- Before fix, MAX(30,3)=30 → LEAST(14,30)=14 (bypass); after fix MIN(30,3)=3 → 3.
+SELECT throws_ok($$SELECT offline_device_set_preferences((SELECT mb FROM _a),-1,false,NULL,NULL,NULL,NULL)$$,
+  'BZ100', NULL, 'a registered mailbox cannot select a missing device');
+SELECT throws_ok($$SELECT offline_device_set_preferences(-1,(SELECT id FROM _d),false,NULL,NULL,NULL,NULL)$$,
+  'BZ100', NULL, 'a missing mailbox cannot change an existing device');
+
+SELECT set_config('app.current_user_id', :'owner_uid', true);
+SELECT set_config('app.current_mailbox_id', :'owner_mb', true);
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM user_devices WHERE id=:device_id AND user_id=:owner_uid),
+  1::bigint, 'the owner sees their device through FORCE RLS');
+SELECT set_config('app.current_user_id', :'other_uid', true);
+SELECT set_config('app.current_mailbox_id', :'other_mb', true);
+SELECT is((SELECT count(*) FROM user_devices WHERE id=:device_id AND user_id=:owner_uid),
+  0::bigint, 'the other user cannot read the device through FORCE RLS');
+SELECT throws_ok(format($$SELECT offline_device_set_preferences(%s,%s,false,NULL,NULL,NULL,NULL)$$,
+  :owner_mb,:device_id),'BZ100',NULL,'a foreign session cannot reuse the owner mailbox and device IDs');
+RESET ROLE;
+SELECT set_config('app.current_user_id', :'owner_uid', true);
+SELECT set_config('app.current_mailbox_id', :'owner_mb', true);
+
+SELECT is((SELECT to_jsonb(d) FROM user_devices d WHERE d.id=:device_id AND d.user_id=:owner_uid),
+  (SELECT device FROM _before_denials),'denials leave the entire owner device unchanged');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='offline_device_set_preferences'
+       AND user_id IN (:owner_uid,:other_uid)),
+  (SELECT audits FROM _before_denials),'denials add no preference audit even at full level');
+SELECT is((SELECT count(*) FROM _test_notify_log),1::bigint,'denials emit no notification');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel IN ('tag:'||:owner_mb,'tag:'||:other_mb,'tag:-1')),
+  (SELECT intents FROM _before_denials),'denials enqueue no capability change');
+
+-- The group policy wins over the global fallback.
 INSERT INTO offline_policies (name, scope_type, scope_id, enabled, max_offline_days, priority)
   VALUES ('test-global', 'global', NULL, true, 30, 10);
 INSERT INTO offline_policies (name, scope_type, scope_id, enabled, max_offline_days, priority)
@@ -23,9 +71,10 @@ INSERT INTO offline_policies (name, scope_type, scope_id, enabled, max_offline_d
 INSERT INTO user_group_members (user_id, group_id)
   SELECT user_id, 42999 FROM mailboxes WHERE id = (SELECT mb FROM _a)
   ON CONFLICT DO NOTHING;
-SELECT lives_ok($$ SELECT offline_device_opt_in((SELECT mb FROM _a),(SELECT id FROM _d),true,14) $$,
+SELECT lives_ok($$SELECT offline_device_set_preferences(
+  (SELECT mb FROM _a),(SELECT id FROM _d),true,14,false,'any','always')$$,
   'group-scoped policy: call succeeds');
-SELECT is((SELECT offline_window_days FROM user_devices WHERE id=(SELECT id FROM _d)),
-  3, 'group-scoped policy: window clamped to tightest cap (group=3, not global=30)');
+SELECT is((SELECT offline_window_days FROM user_devices WHERE id=:device_id AND user_id=:owner_uid),
+  3, 'group-scoped policy clamps the window to three days');
 SELECT finish();
 ROLLBACK;
