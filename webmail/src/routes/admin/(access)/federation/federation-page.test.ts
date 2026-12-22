@@ -62,4 +62,91 @@ describe('federation administration', () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		expect(await screen.findByRole('alert')).toHaveTextContent('federation unavailable');
 	});
+	it('labels each peer toggle with its domain and state, and keeps peers intact when a change fails', async () => {
+		const alpha = {
+			peerDomain: 'alpha-peer.test',
+			scope: 'dm' as const,
+			enabled: true,
+			unackedDepth: 2,
+			lastAckAgeSeconds: 90,
+		};
+		const bravo = {
+			peerDomain: 'bravo-peer.test',
+			scope: 'room' as const,
+			enabled: false,
+			unackedDepth: null,
+			lastAckAgeSeconds: null,
+		};
+		api.list.mockResolvedValue([alpha, bravo]);
+		api.upsert.mockRejectedValueOnce(new Error('peer update rejected'));
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		await screen.findByText(alpha.peerDomain);
+
+		const alphaToggle = screen.getByRole('switch', { name: /alpha-peer\.test/i });
+		const bravoToggle = screen.getByRole('switch', { name: /bravo-peer\.test/i });
+		expect(alphaToggle).not.toBe(bravoToggle);
+		expect(alphaToggle).toBeChecked();
+		expect(bravoToggle).not.toBeChecked();
+
+		await fireEvent.click(bravoToggle);
+		await waitFor(() => expect(api.upsert).toHaveBeenCalledWith(expect.objectContaining({
+			domain: bravo.peerDomain,
+			enabled: true,
+			anchorPem: '',
+		})));
+		expect(await screen.findByRole('alert')).toHaveTextContent('peer update rejected');
+		expect(screen.getByRole('switch', { name: /alpha-peer\.test/i })).toBeChecked();
+		expect(screen.getByRole('switch', { name: /bravo-peer\.test/i })).not.toBeChecked();
+		expect(screen.getByText(alpha.peerDomain)).toBeInTheDocument();
+		expect(screen.getByText(bravo.peerDomain)).toBeInTheDocument();
+	});
+
+	it('names each peer delete action, returns confirmation focus, and deletes only the confirmed peer', async () => {
+		const alpha = {
+			peerDomain: 'alpha-peer.test',
+			scope: 'dm' as const,
+			enabled: false,
+			unackedDepth: null,
+			lastAckAgeSeconds: null,
+		};
+		const bravo = {
+			peerDomain: 'bravo-peer.test',
+			scope: 'room' as const,
+			enabled: false,
+			unackedDepth: null,
+			lastAckAgeSeconds: null,
+		};
+		api.list.mockResolvedValueOnce([alpha, bravo]).mockResolvedValueOnce([bravo]);
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		await screen.findByText(alpha.peerDomain);
+
+		const alphaDelete = screen.getByRole('button', { name: /(delete.*alpha-peer\.test|alpha-peer\.test.*delete)/i });
+		const bravoDelete = screen.getByRole('button', { name: /(delete.*bravo-peer\.test|bravo-peer\.test.*delete)/i });
+		expect(alphaDelete).not.toBe(bravoDelete);
+		alphaDelete.focus();
+		await fireEvent.click(alphaDelete);
+
+		const dialog = screen.getByRole('dialog');
+		expect(dialog).toHaveTextContent(alpha.peerDomain);
+		expect(dialog).not.toHaveTextContent(bravo.peerDomain);
+		const cancel = within(dialog).getByRole('button', { name: 'Cancel' });
+		const confirm = within(dialog).getByRole('button', { name: /delete/i });
+		await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+		expect(confirm).not.toHaveFocus();
+
+		await fireEvent.click(cancel);
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.remove).not.toHaveBeenCalled();
+		expect(screen.getByText(alpha.peerDomain)).toBeInTheDocument();
+		expect(screen.getByText(bravo.peerDomain)).toBeInTheDocument();
+		await waitFor(() => expect(alphaDelete).toHaveFocus());
+
+		await fireEvent.click(alphaDelete);
+		const reopened = screen.getByRole('dialog');
+		await fireEvent.click(within(reopened).getByRole('button', { name: /delete/i }));
+		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(alpha.peerDomain));
+		expect(api.remove).not.toHaveBeenCalledWith(bravo.peerDomain);
+		await waitFor(() => expect(screen.queryByText(alpha.peerDomain)).not.toBeInTheDocument());
+		expect(screen.getByText(bravo.peerDomain)).toBeInTheDocument();
+	});
 });

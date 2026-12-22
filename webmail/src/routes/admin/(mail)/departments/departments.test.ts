@@ -65,4 +65,30 @@ describe('admin department workflows', () => {
 		await waitFor(() => expect(screen.getByText('tree unavailable')).toBeInTheDocument());
 		expect(screen.getByText('directory unavailable')).toBeInTheDocument();
 	});
+
+	it('reverts a failed assignment for the intended member without affecting another member', async () => {
+		api.users.mockResolvedValue([
+			...users,
+			{ id: 10, email: 'second.member@example.test', displayName: 'Second Member', departmentId: 2 },
+		]);
+		api.assign.mockRejectedValueOnce(new Error('assignment rejected'));
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('Second Member')).toBeInTheDocument());
+
+		const selects = screen.getAllByRole('combobox');
+		expect(selects).toHaveLength(2);
+		expect(selects[0]).toHaveValue('1');
+		expect(selects[1]).toHaveValue('2');
+
+		await fireEvent.change(selects[0], { target: { value: '2' } });
+
+		await waitFor(() => {
+			expect(screen.getByText('assignment rejected')).toBeInTheDocument();
+			const memberSelects = screen.getAllByRole('combobox');
+			expect(memberSelects[0]).toHaveValue('1');
+			expect(memberSelects[1]).toHaveValue('2');
+		});
+		expect(api.assign).toHaveBeenCalledTimes(1);
+		expect(api.assign).toHaveBeenCalledWith(9, 2);
+	});
 });
