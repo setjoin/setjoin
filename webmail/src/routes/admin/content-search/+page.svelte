@@ -7,7 +7,7 @@
   import { Input, Button, Dialog } from '$lib/components/ui';
   import EvidenceRows from '../EvidenceRows.svelte';
   import { adminFetch } from '$lib/admin/client';
-  import { adminConsoles, adminPermissions, authGeneration, impersonating, user, hasPermission } from '$lib/stores/auth';
+  import { adminConsoles, adminPermissions, authGeneration, authenticated, impersonating, user, hasPermission } from '$lib/stores/auth';
   import { t } from '$lib/i18n';
   import { readPurge, readSearch, statusOf, type Criteria, type MailRow } from '../evidenceRows';
 
@@ -61,9 +61,9 @@
 
   onMount(() => {
     const unsubscribe = derived(
-      [adminConsoles, adminPermissions, authGeneration, impersonating, user],
-      ([consoles, permissions, generation, imp, currentUser]) => {
-        const canAccess = !!currentUser && consoles.includes('mail') && hasPermission(permissions, 'compliance.write');
+      [adminConsoles, adminPermissions, authGeneration, authenticated, impersonating, user],
+      ([consoles, permissions, generation, signedIn, imp, currentUser]) => {
+        const canAccess = signedIn && !!currentUser && consoles.includes('mail') && hasPermission(permissions, 'compliance.write');
         const login = currentUser?.email ?? '';
         const key = JSON.stringify([generation, currentUser?.userId, login, imp, canAccess]);
         return { key, canAccess, generation, login };
@@ -148,8 +148,8 @@
   }
   function requestCloseDialog() {
     if (actionState === 'submitting' || actionState === 'checking') return;
-    if (actionState === 'failed') {
-      rows = []; selected.clear(); resultState = 'unverified';
+    if (actionState === 'failed' || actionState === 'refresh_failed') {
+      rows = []; selected.clear(); applied = null; resultState = 'unverified';
     }
     void closeDialogAndFocus(actionState !== 'confirm', actionState === 'confirm');
   }
@@ -157,7 +157,7 @@
     if (actionState === 'submitting' || actionState === 'checking') return;
     requestCloseDialog();
   }
-  function finishCommitted() { void closeDialogAndFocus(true, false); }
+  function finishCommitted() { requestCloseDialog(); }
   async function returnToReviewed() { if (actionState !== 'reconciled') return; await closeDialogAndFocus(true, false); }
   function publishPurgeFailure(token: number, scope: Scope, status?: number) {
     if (!isCurrent(token, scope)) return;
@@ -270,6 +270,8 @@
   </div>
   {#if resultState === 'pending' || resultState === 'refreshing'}
     <p role='status'>{t('admin.content_review.searching')}</p>
+  {:else if resultState === 'unverified' && canInteract && !dialogOpen && !alertMessage}
+    <p role='status'>{t('admin.content_review.unverified')}</p>
   {:else if resultState === 'idle' && canInteract}
     <p role='status'>{t('admin.content_review.intro')}</p>
   {/if}
@@ -312,11 +314,11 @@
         <p>{t('admin.content_review.confirm_prompt', { count: String(snapshot.ids.length) })}</p>
         <ul class='sj-selected-list'>
           {#each snapshot.rows as row (row.id)}
-            <li><span>{row.subject}</span><span>{row.mailbox}</span></li>
+            <li><span>{row.subject.trim() || t('admin.result_review.untitled')}</span><span>{row.mailbox}</span></li>
           {/each}
         </ul>
         <Input label={t('admin.content_review.reason_label')} placeholder={t('admin.content_review.reason_placeholder')} value={dialogReason}
-          disabled={actionState !== 'confirm'} oninput={(e) => dialogReason = (e.target as HTMLInputElement).value} />
+          readonly={actionState !== 'confirm'} oninput={(e) => { if (actionState === 'confirm') dialogReason = (e.target as HTMLInputElement).value; }} />
         {#if failureNotice}<div role='alert'>{failureNotice}</div>{/if}
         {#if payloadTooLarge()}<div role='alert'>{t('admin.content_review.oversize')}</div>{/if}
         {#if reconciliationFailed}<p role='alert'>{t('admin.content_review.reconcile_failed')}</p>{/if}

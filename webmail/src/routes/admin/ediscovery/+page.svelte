@@ -6,7 +6,7 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, Dialog, Input, showToast } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
-	import { adminConsoles, adminPermissions, authGeneration, impersonating, user } from '$lib/stores/auth';
+	import { adminConsoles, adminPermissions, authGeneration, authenticated, impersonating, user } from '$lib/stores/auth';
 	import { t } from '$lib/i18n';
 	import EvidenceRows from '../EvidenceRows.svelte';
 	import { id, readCases, readHold, readJob, record, statusOf, type ActiveCase, type Criteria, type MailRow } from '../evidenceRows';
@@ -94,12 +94,12 @@
 
 	onMount(() => {
 		const stop = derived(
-			[adminConsoles, adminPermissions, authGeneration, impersonating, user],
-			([consoles, permissions, generation, delegated, actor]) => ({
-				identity: JSON.stringify([generation, delegated, actor?.userId, actor?.email]),
-				eligible: !!actor && consoles.includes('mail') && mailReader.some((p) => permissions.includes(p)),
-				write: permissions.includes('compliance.write'),
-				export: permissions.includes('mail.export')
+			[adminConsoles, adminPermissions, authGeneration, authenticated, impersonating, user],
+			([consoles, permissions, generation, isAuthenticated, delegated, actor]) => ({
+				identity: JSON.stringify([generation, isAuthenticated, delegated, actor?.userId, actor?.email]),
+				eligible: isAuthenticated && !!actor && consoles.includes('mail') && mailReader.some((p) => permissions.includes(p)),
+				write: isAuthenticated && permissions.includes('compliance.write'),
+				export: isAuthenticated && permissions.includes('mail.export')
 			})
 		).subscribe((next) => {
 			const previous = access;
@@ -136,7 +136,8 @@
 		} catch (failure) {
 			if (!current()) return;
 			const status = statusOf(failure);
-			if (status === 401 || status === 403) withdraw('status_denied');
+			if (status === 401) withdraw('session_unauthorized');
+			else if (status === 403) withdraw('cases_denied');
 			else casesFailed = true;
 		} finally {
 			if (current()) casesLoading = false;
@@ -172,7 +173,6 @@
 		const chosen = cases.find((entry) => entry.id === caseId);
 		if (caseId !== null && !chosen) { error = tr('case_unavailable'); return; }
 		const scope = { ...criteria, caseId, caseName: chosen?.name ?? '' };
-		applied = scope;
 		waiting = 'starting';
 		const controller = new AbortController();
 		request = controller;
@@ -188,12 +188,14 @@
 			const data: unknown = await response.json();
 			if (!current()) return;
 			if (!record(data) || !id(data.id) || data.status !== 'pending') throw new Error();
+			applied = scope;
 			job = { id: data.id, scope };
 			waiting = 'pending';
 			schedule(job, controller);
 		} catch (failure) {
 			if (!current()) return;
 			waiting = null;
+			applied = null;
 			const status = statusOf(failure);
 			if (status === 401) withdraw('session_unauthorized');
 			else error = tr(status === 403 ? 'search_denied' : status === 400 ? 'validation' : 'search_start_failed');
@@ -233,7 +235,8 @@
 			if (!current()) return;
 			waiting = null;
 			const status = statusOf(failure);
-			if (status === 401 || status === 403) { withdraw('status_denied'); return; }
+			if (status === 401) { withdraw('session_unauthorized'); return; }
+			if (status === 403) { withdraw('status_denied'); return; }
 			retryStatus = !received && (status === undefined || status === 429 || status === 503);
 			error = tr(retryStatus ? 'search_transient' : 'search_status_failed');
 		}
@@ -317,7 +320,8 @@
 		} catch (failure) {
 			if (!current()) return;
 			const status = statusOf(failure);
-			if (status === 401 || (!isHold && status === 403)) { withdraw('status_denied'); return; }
+			if (status === 401) { withdraw('session_unauthorized'); return; }
+			if (!isHold && status === 403) { withdraw('export_denied'); return; }
 			if (isHold) {
 				holdBlocked = true;
 				error = tr(status === 403 ? 'hold_denied' : status === 400 ? 'hold_failed' : 'hold_unknown');
@@ -335,7 +339,7 @@
 <div class="evidence">
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	{#if !access.eligible}
-		<p role="status">{tr('no_permission')}</p>
+		{#if !error}<p role="status">{tr('no_permission')}</p>{/if}
 	{:else}
 		<section class="case-picker">
 			<label for="case-select">{tr('case')}</label>
@@ -384,6 +388,8 @@
 				{receipt}
 			{:else if !access.write || !access.export}
 				{tr('search_permissions')}
+			{:else if !casesLoading && !casesFailed && !applied && !job && !error}
+				{tr('intro')}
 			{/if}
 		</div>
 

@@ -46,13 +46,13 @@
 							checked={selected.has(row.id)}
 							{disabled}
 							ariaLabel={t('admin.result_review.select_message', {
-								subject: row.subject || t('admin.result_review.untitled'),
+								subject: row.subject.trim() || t('admin.result_review.untitled'),
 								mailbox: row.mailbox,
 							})}
 							onchange={() => toggle(row.id)}
 						/>
 					</td>
-					<td data-label={t('admin.result_review.subject')}><span class="evidence-rows__text">{row.subject || t('admin.result_review.untitled')}</span></td>
+					<td data-label={t('admin.result_review.subject')}><span class="evidence-rows__text">{row.subject.trim() || t('admin.result_review.untitled')}</span></td>
 					<td data-label={t('admin.result_review.from')}><span class="evidence-rows__text">{row.from}</span></td>
 					<td data-label={t('admin.result_review.mailbox')}><span class="evidence-rows__text">{row.mailbox}</span></td>
 					<td data-label={t('admin.result_review.received')}><span class="evidence-rows__text">{formatDateTime(row.receivedAt)}</span></td>
