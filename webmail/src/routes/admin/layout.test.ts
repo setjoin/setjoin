@@ -211,4 +211,20 @@ describe('authenticated my-roles entry', () => {
 		await tick();
 		expect(trigger).toHaveFocus();
 	});
+
+	it('closes the mobile admin drawer and returns focus to its trigger after switching console', async () => {
+		jmapSession.set(session(['access', 'mail']));
+		open('/admin/roles');
+		const trigger = await screen.findByRole('button', { name: /open admin menu/i });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const drawer = await screen.findByRole('dialog');
+		expect(drawer).toHaveFocus();
+		const mailTab = within(drawer).getByRole('button', { name: /^mail/i });
+		await fireEvent.click(mailTab);
+		expect(goto).toHaveBeenCalledWith('/admin');
+		await tick();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(trigger).toHaveFocus();
+	});
 });
