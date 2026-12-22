@@ -6088,6 +6088,9 @@ const de: Record<string, string> = {
   "meet.waiting.expired": "Deine Anfrage ist abgelaufen.",
   "meet.waiting.ended": "Das Meeting ist beendet.",
   "meet.waiting.askAgain": "Erneut anfragen",
+  "meet.waiting.leave": "Warteraum verlassen",
+  "meet.waiting.leaveHelp": "Verlassen Sie den Warteraum, um Ihren Namen zu ändern und erneut anzufragen. Dies beendet das Warten auf diesem Gerät.",
+  "meet.waiting.leftHere": "Sie warten auf diesem Gerät nicht mehr. Der Gastgeber sieht Ihre bisherige Anfrage möglicherweise weiterhin.",
 
   "meet.chat.guestNotice":
     "Gäste in diesem Meeting können den Chat nicht sehen",

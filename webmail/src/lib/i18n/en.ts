@@ -5904,6 +5904,9 @@ const en: Record<string, string> = {
   "meet.waiting.expired": "Your request has expired.",
   "meet.waiting.ended": "The meeting has ended.",
   "meet.waiting.askAgain": "Ask again",
+  "meet.waiting.leave": "Leave waiting room",
+  "meet.waiting.leaveHelp": "Leave to edit your name and ask again. Leaving stops this device from waiting.",
+  "meet.waiting.leftHere": "You stopped waiting on this device. The host may still see your previous request.",
 
   "meet.chat.guestNotice": "Guests in this meeting can't see chat",
   "meet.qa.tab": "Q&A",

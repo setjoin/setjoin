@@ -1428,9 +1428,6 @@
 		"padding: 2px var(--space-2)",
 		"width: 8px"
 	],
-	"lib/components/meet/PreJoin.svelte": [
-		"max-width: 420px"
-	],
 	"lib/components/meet/PresentationPicker.svelte": [
 		"max-height: 240px",
 		"max-height: 320px",
@@ -2671,10 +2668,6 @@
 		"padding: 8px 16px",
 		"width: 180px",
 		"width: clamp(280px, 40vw, 390px)"
-	],
-	"routes/meet/join/[slug]/+page.svelte": [
-		"max-width: 480px",
-		"padding: clamp(16px, 4vw, 32px) clamp(12px, 4vw, 20px) 48px"
 	],
 	"routes/quarantine/+page.svelte": [
 		"height: 400px",

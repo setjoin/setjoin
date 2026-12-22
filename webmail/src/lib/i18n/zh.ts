@@ -5589,6 +5589,9 @@ const zh: Record<string, string> = {
   "meet.waiting.expired": "你的请求已过期。",
   "meet.waiting.ended": "会议已结束。",
   "meet.waiting.askAgain": "重新申请",
+  "meet.waiting.leave": "退出等候室",
+  "meet.waiting.leaveHelp": "退出后可修改姓名并重新申请。退出仅停止当前设备上的等候。",
+  "meet.waiting.leftHere": "已停止在此设备上等候。主持人仍可能看到您之前的申请。",
 
   "meet.chat.guestNotice": "此会议中的访客无法查看聊天",
   "meet.qa.tab": "问答",
