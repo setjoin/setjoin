@@ -141,6 +141,8 @@
 						{#snippet cell(row, col)}
 							{#if col.key === 'platform'}
 								<Badge variant={platformVariant(String(row.platform))} label={String(row.platform)} />
+							{:else if col.key === 'count'}
+								{String(row.count ?? '')}
 							{/if}
 						{/snippet}
 					</Table>

@@ -1121,6 +1121,7 @@ const de: Record<string, string> = {
   // ── Common ──
   "common.loading": "Lädt...",
   "common.error": "Ein Fehler ist aufgetreten",
+  "settings.health.unknown": "Unbekannt",
   "common.retry": "Erneut versuchen",
   "common.dismiss": "Schließen",
   "toast.action_failed": "Aktion konnte nicht abgeschlossen werden. Bitte erneut versuchen.",

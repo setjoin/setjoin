@@ -39,6 +39,30 @@
 
 	let brandName = $derived('SetJoin');
 	let userEmail = $derived($user?.email ?? '');
+
+	function displayStatus(value: unknown) {
+		const raw = typeof value === 'string' ? value.trim() : '';
+		switch (raw.toLowerCase()) {
+			case 'healthy':
+			case 'connected':
+			case 'ok':
+				return { label: raw, tone: 'ok' };
+			case 'down':
+			case 'error':
+			case 'unhealthy':
+			case 'degraded':
+			case 'unavailable':
+			case 'disconnected':
+			case 'failed':
+				return { label: raw, tone: 'error' };
+			default:
+				return { label: t('settings.health.unknown'), tone: 'unknown' };
+		}
+	}
+
+	let serverStatus = $derived(displayStatus(health?.status));
+	let dbStatus = $derived(displayStatus(health?.db_status));
+	let s3Status = $derived(displayStatus(health?.s3_status));
 </script>
 
 <div class="sj-about-page">
@@ -60,19 +84,15 @@
 			<div class="sj-status-grid">
 				<div class="sj-status-item">
 					<span class="sj-status-label">Server</span>
-					<span class="sj-status-val sj-ok">{health.status || 'healthy'}</span>
+					<span class="sj-status-val" class:sj-ok={serverStatus.tone === 'ok'} class:sj-err={serverStatus.tone === 'error'}>{serverStatus.label}</span>
 				</div>
 				<div class="sj-status-item">
 					<span class="sj-status-label">Database</span>
-					<span class="sj-status-val" class:sj-ok={health.db_status === 'ok'} class:sj-err={health.db_status !== 'ok'}>
-						{health.db_status || 'connected'}
-					</span>
+					<span class="sj-status-val" class:sj-ok={dbStatus.tone === 'ok'} class:sj-err={dbStatus.tone === 'error'}>{dbStatus.label}</span>
 				</div>
 				<div class="sj-status-item">
 					<span class="sj-status-label">Blob Storage</span>
-					<span class="sj-status-val" class:sj-ok={health.s3_status === 'ok'} class:sj-err={health.s3_status !== 'ok'}>
-						{health.s3_status || 'connected'}
-					</span>
+					<span class="sj-status-val" class:sj-ok={s3Status.tone === 'ok'} class:sj-err={s3Status.tone === 'error'}>{s3Status.label}</span>
 				</div>
 				{#if health.uptime}
 					<div class="sj-status-item">

@@ -1035,6 +1035,7 @@ const zh: Record<string, string> = {
   // ── Common ──
   "common.loading": "加载中...",
   "common.error": "发生错误",
+  "settings.health.unknown": "未知",
   "common.retry": "重试",
   "common.dismiss": "关闭",
   "toast.action_failed": "无法完成该操作，请重试。",
