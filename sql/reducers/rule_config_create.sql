@@ -23,6 +23,7 @@ CREATE OR REPLACE FUNCTION rule_config_create(
 ) RETURNS BIGINT AS $$
 DECLARE
     v_id BIGINT;
+    v_after JSONB;
 BEGIN
     IF NULLIF(btrim(COALESCE(p_name, '')), '') IS NULL THEN
         RAISE EXCEPTION 'rule name required'
@@ -54,19 +55,13 @@ BEGIN
     VALUES (p_mailbox_id, p_name, COALESCE(p_enabled, TRUE), COALESCE(p_priority, 0),
             COALESCE(NULLIF(p_run_on, ''), 'server'), COALESCE(p_is_transport, FALSE),
             p_conditions, p_actions, COALESCE(p_stop, FALSE))
-    RETURNING id INTO v_id;
+    RETURNING id, jsonb_build_object('mailbox_id', mailbox_id, 'is_transport_rule', is_transport_rule,
+                                     'enabled', enabled, 'priority', priority)
+    INTO v_id, v_after;
 
-    -- WP3 audit coverage: rule configuration is governance authority (core).
-    -- Minimal metadata only — never the full conditions/actions payloads.
-    PERFORM audit_write(
-        p_actor, 'rule_config_create', 'rule', v_id,
-        NULL,
-        jsonb_build_object('name', p_name,
-                           'mailbox_id', p_mailbox_id,
-                           'is_transport_rule', COALESCE(p_is_transport, FALSE),
-                           'enabled', COALESCE(p_enabled, TRUE),
-                           'priority', COALESCE(p_priority, 0)),
-        NULL, NULL, 'core');
+    -- #754: names and programs stay on the rule, including forwarding rules.
+    PERFORM audit_write(p_actor, 'rule_config_create', 'rule', v_id,
+                        NULL, v_after, NULL, NULL, 'core');
 
     IF NOT COALESCE(p_is_transport, FALSE) THEN
         PERFORM public.rule_personal_changed(p_mailbox_id, p_actor, 'rule.create', v_id);
