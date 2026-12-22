@@ -18,11 +18,36 @@ pub const ADMIN: &[(&str, &str, &str, &str)] = &[
     ("GET", "/admin/rule-templates", "rule_template", "list"),
     ("POST", "/admin/rule-templates", "rule_template", "create"),
     ("GET", "/admin/rule-templates/{id}", "rule_template", "read"),
-    ("PUT", "/admin/rule-templates/{id}", "rule_template", "update"),
-    ("DELETE", "/admin/rule-templates/{id}", "rule_template", "delete"),
-    ("GET", "/admin/rule-templates/{id}/resolve", "rule_template", "resolve"),
-    ("GET", "/admin/rule-templates/{id}/visibility", "rule_template", "visibility_read"),
-    ("POST", "/admin/rule-templates/{id}/visibility", "rule_template", "visibility_set"),
+    (
+        "PUT",
+        "/admin/rule-templates/{id}",
+        "rule_template",
+        "update",
+    ),
+    (
+        "DELETE",
+        "/admin/rule-templates/{id}",
+        "rule_template",
+        "delete",
+    ),
+    (
+        "GET",
+        "/admin/rule-templates/{id}/resolve",
+        "rule_template",
+        "resolve",
+    ),
+    (
+        "GET",
+        "/admin/rule-templates/{id}/visibility",
+        "rule_template",
+        "visibility_read",
+    ),
+    (
+        "POST",
+        "/admin/rule-templates/{id}/visibility",
+        "rule_template",
+        "visibility_set",
+    ),
 ];
 
 pub fn denied(actor: i64, surface: &str, operation: &str) -> Value {

@@ -240,7 +240,11 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
         switched
             .check(
                 &db,
-                &[dlp_denied.clone(), transport_denied.clone(), dlp_access.clone()],
+                &[
+                    dlp_denied.clone(),
+                    transport_denied.clone(),
+                    dlp_access.clone(),
+                ],
             )
             .await,
     );

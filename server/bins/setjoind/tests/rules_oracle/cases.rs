@@ -207,10 +207,15 @@ case!(admin_get_encoded_id, "admin-get", "encoded-id");
 case!(admin_create_foreign, "admin-create", "foreign");
 case!(admin_create_invalid, "admin-create", "invalid");
 case!(admin_create_repeat, "admin-create", "repeat");
+case!(admin_create_defaults, "admin-create", "admin-defaults");
 case!(admin_create_all_states, "admin-create", "all-states");
 case!(admin_create_denied, "admin-create", "denied");
 case!(admin_forwarding_denied, "admin-create", "denied-forwarding");
-case!(admin_forwarding_edit_denied, "admin-forwarding-edit", "denied");
+case!(
+    admin_forwarding_edit_denied,
+    "admin-forwarding-edit",
+    "denied"
+);
 case!(admin_instantiate_denied, "admin-create", "denied-copy");
 case!(admin_mixed_modes_denied, "admin-create", "denied-mixed");
 case!(admin_dlp_denied, "admin-dlp", "denied");
@@ -328,6 +333,18 @@ case!(
 case!(template_create_foreign, "template-create", "foreign");
 case!(template_create_invalid, "template-create", "invalid");
 case!(template_create_repeat, "template-create", "repeat");
+case!(
+    template_create_defaults,
+    "template-create",
+    "template-defaults"
+);
+case!(
+    template_create_omit_enabled,
+    "template-create",
+    "omit-enabled"
+);
+case!(template_create_omit_order, "template-create", "omit-order");
+case!(template_create_false_zero, "template-create", "false-zero");
 case!(template_create_all_states, "template-create", "all-states");
 case!(template_create_scoped, "template-create", "scoped");
 case!(template_create_empty_body, "template-create", "empty-body");
@@ -363,6 +380,16 @@ case!(template_update_scoped, "template-update", "scoped");
 case!(template_update_empty_body, "template-update", "empty-body");
 case!(template_update_null_body, "template-update", "null-body");
 case!(template_update_system, "template-update", "system");
+case!(
+    template_update_system_order,
+    "template-update",
+    "system-order"
+);
+case!(
+    template_update_system_enabled,
+    "template-update",
+    "system-enabled"
+);
 case!(template_update_missing, "template-update", "missing");
 case!(template_update_folded, "template-update", "folded");
 case!(

@@ -31,13 +31,20 @@ fn items(v: &Value) -> Result<&[Value], BoxError> {
     Ok(v.as_array().ok_or("expected row list")?)
 }
 
-fn audit(actor: i64, action: &str, target: &str, id: i64, before: Value, after: Value) -> Value {
+pub(super) fn audit(
+    actor: i64,
+    action: &str,
+    target: &str,
+    id: i64,
+    before: Value,
+    after: Value,
+) -> Value {
     json!({"user_id":actor,"action":action,"target_type":target,"target_id":id,
         "before_state":before,"after_state":after,"ip":null,"notes":null})
 }
 
 fn rule_projection(v: &Value, full: bool) -> Value {
-    let mut out = json!({"name":v["name"],"mailbox_id":v["mailbox_id"],"is_transport_rule":v["is_transport_rule"]});
+    let mut out = json!({"mailbox_id":v["mailbox_id"],"is_transport_rule":v["is_transport_rule"]});
     if full {
         out["enabled"] = v["enabled"].clone();
         out["priority"] = v["priority"].clone();
@@ -46,7 +53,7 @@ fn rule_projection(v: &Value, full: bool) -> Value {
 }
 
 fn template_projection(v: &Value) -> Value {
-    json!({"name":v["name"],"category":v["category"],"enabled":v["enabled"],"sort_order":v["sort_order"]})
+    json!({"enabled":v["enabled"],"sort_order":v["sort_order"]})
 }
 
 struct Problem(u16, &'static str, &'static str);
@@ -387,9 +394,11 @@ impl Call<'_> {
                 stored["actions"] = template["actions"].clone();
                 response["category"] = template["category"].clone();
                 response["name"] = template["name"].clone();
-                new = json!({"name":template["name"],"mailbox_id":self.owner.mailbox,"source":"template"});
+                new = json!({"mailbox_id":self.owner.mailbox,"source":"template"});
             } else {
                 if !personal {
+                    // Admin POST supplies false on omission. A template copy is enabled.
+                    stored["enabled"] = json!(false);
                     stored["mailbox_id"] = body["mailboxId"].clone();
                     stored["is_transport_rule"] = body["isTransportRule"].clone();
                 }
@@ -508,7 +517,7 @@ impl Call<'_> {
         };
         let id = match self.label {
             _ if self.action == "template-create" => 962011 + self.attempt,
-            "system" | "global-show" => 961012,
+            "system" | "system-order" | "system-enabled" | "global-show" => 961012,
             "disabled" => 961013,
             _ => 961011,
         };
@@ -519,9 +528,12 @@ impl Call<'_> {
             "template-create" => {
                 let ts =
                     window.stamp(&row(&after["templates"], "id", &json!(id))?["created_at"])?;
-                let mut v = json!({"id":id,"created_at":ts,"updated_at":ts,"is_system":false});
+                let mut v = json!({
+                    "id":id, "created_at":ts, "updated_at":ts, "is_system":false,
+                    "enabled":true, "sort_order":0
+                });
                 patch(&mut v, &body);
-                new = json!({"name":v["name"],"category":v["category"]});
+                new = template_projection(&v);
                 rows(&mut s["templates"])?.push(v);
                 response = json!({"id":id});
                 "rule_template_create"
@@ -532,8 +544,12 @@ impl Call<'_> {
                 if t["is_system"] == true {
                     // A built-in template can be disabled or reordered. The
                     // template's program and descriptive fields stay intact.
-                    t["enabled"] = body["enabled"].clone();
-                    t["sort_order"] = body["sortOrder"].clone();
+                    if let Some(enabled) = body["enabled"].as_bool() {
+                        t["enabled"] = json!(enabled);
+                    }
+                    if let Some(order) = body["sortOrder"].as_i64() {
+                        t["sort_order"] = json!(order);
+                    }
                 } else {
                     patch(t, &body);
                 }
@@ -543,7 +559,7 @@ impl Call<'_> {
                 "rule_template_update"
             }
             "template-delete" => {
-                old = json!({"name":row(&s["templates"],"id",&json!(id))?["name"]});
+                old = template_projection(row(&s["templates"], "id", &json!(id))?);
                 rows(&mut s["templates"])?.retain(|r| r["id"] != id);
                 rows(&mut s["visibility"])?.retain(|r| r["template_id"] != id);
                 "rule_template_delete"

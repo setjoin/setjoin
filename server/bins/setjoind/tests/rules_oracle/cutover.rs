@@ -1,3 +1,4 @@
+use super::edge_expectations::audit;
 use crate::common::{self, rule_audit, BoxError, TestBody};
 use bytes::Bytes;
 use futures_util::{stream, FutureExt as _};
@@ -394,11 +395,24 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(row.get::<_, Vec<String>>(1), ["rule.create", "rule.delete", "rule.retro_apply", "rule.update", "rule.update", "rule.update"]);
 
         let fwd = "/api/admin/rules?forwarding=1";
+        let mixed = rule_audit::Window::open(&owner).await?;
         admin.json("POST", &format!("{fwd}&from_template=1"), json!({"address":"desk@internal"}))
             .await?.problem(400)?;
+        mixed.check(&owner, &[]).await?;
+        let create = rule_audit::Window::open(&owner).await?;
         let created = admin.json("POST", fwd, json!({"address":"desk@internal","keepOriginal":false})).await?;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
         let forwarding = created.body["id"].as_i64().ok_or("missing forwarding id")?;
+        let enabled = json!({
+            "mailbox_id":account.mailbox, "is_transport_rule":false, "enabled":true, "priority":0
+        });
+        let disabled = json!({
+            "mailbox_id":account.mailbox, "is_transport_rule":false, "enabled":false, "priority":0
+        });
+        let event = |action, before, after| {
+            audit(account.user, action, "rule", forwarding, before, after)
+        };
+        create.check(&owner, &[event("rule_config_create", Value::Null, enabled.clone())]).await?;
         let list = admin.send("GET", fwd, common::full("")).await?;
         assert_eq!(list.headers["x-setjoin-manage-forwarding"], "true");
         let rule = list.body.as_array().ok_or("forwarding list")?.iter()
@@ -406,10 +420,18 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(rule["forwardingKeepOriginal"], false);
         let edit = json!({"address":"next@internal","keepOriginal":true,"observedActions":rule["actions"]});
         let admin_path = format!("/api/admin/rules/{forwarding}");
+        let patch = rule_audit::Window::open(&owner).await?;
         assert_eq!(admin.json("PATCH", &admin_path, edit.clone()).await?.status, StatusCode::NO_CONTENT);
+        patch.check(&owner, &[event("rule_config_update", enabled.clone(), enabled.clone())]).await?;
+        let stale = rule_audit::Window::open(&owner).await?;
         admin.json("PATCH", &admin_path, edit).await?.problem(409)?;
+        stale.check(&owner, &[]).await?;
+        let disable = rule_audit::Window::open(&owner).await?;
         assert_eq!(admin.json("PUT", &admin_path, json!({"enabled":false})).await?.status, StatusCode::NO_CONTENT);
+        disable.check(&owner, &[event("rule_config_update", enabled, disabled)]).await?;
+        let invalid = rule_audit::Window::open(&owner).await?;
         personal.json("PUT", &format!("/api/settings/rules/{forwarding}"), json!({"enabled":true})).await?.problem(400)?;
+        invalid.check(&owner, &[]).await?;
         let audit_count: i64 = owner.query_one(
             "SELECT count(*) FROM public.admin_audit_log WHERE user_id=$1 AND target_type='rule' AND target_id=$2",
             &[&account.user, &forwarding],
@@ -610,7 +632,13 @@ pub async fn run() -> Result<(), BoxError> {
             &[&roles[0], &roles[1]],
         )
         .await?;
-    rule_audit::remove(&mut owner, started.last, &[account.user, scoped.user], "x@test").await?;
+    rule_audit::remove(
+        &mut owner,
+        started.last,
+        &[account.user, scoped.user],
+        "x@test",
+    )
+    .await?;
     assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     for account in [&account, &scoped] {
         fixture::remove(&owner, account).await?;

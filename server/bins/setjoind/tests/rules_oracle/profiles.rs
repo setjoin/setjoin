@@ -197,6 +197,20 @@ pub fn request(
         "system" => {
             path = path.replace("961011", "961012");
         }
+        "system-order" | "system-enabled" => {
+            path = path.replace("961011", "961012");
+            body = if label == "system-order" {
+                r#"{"sortOrder":0}"#
+            } else {
+                r#"{"enabled":false}"#
+            }
+            .into();
+        }
+        "admin-defaults" => remove(&mut body, &["enabled", "priority"]),
+        "template-defaults" => remove(&mut body, &["enabled", "sortOrder"]),
+        "omit-enabled" => remove(&mut body, &["enabled"]),
+        "omit-order" => remove(&mut body, &["sortOrder"]),
+        "false-zero" => set(&mut body, "sortOrder", json!(0)),
         "disabled" => {
             path = path.replace("961011", "961013");
         }
