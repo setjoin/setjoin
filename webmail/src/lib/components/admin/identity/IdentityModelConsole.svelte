@@ -80,6 +80,11 @@
 			fromDate: 'From date', toDate: 'To date', serverFilter: 'Server filter',
 			refreshInventory: 'Refresh inventory', exportCsv: 'Export redacted CSV',
 			noAuditMatches: 'No identity events match this filter',
+			noPeopleMatch: 'No people match',
+			noConflictsMatch: 'No conflicts match',
+			clearFilter: 'Clear filter',
+			retryPersonDetail: 'Retry person detail',
+			retryConflictDetail: 'Retry conflict detail',
 		},
 		zh: {
 			overview: '概览', sources: '身份源', people: '人员', conflicts: '冲突',
@@ -99,6 +104,11 @@
 			fromDate: '开始日期', toDate: '结束日期', serverFilter: '服务端筛选',
 			refreshInventory: '刷新清单', exportCsv: '导出脱敏 CSV',
 			noAuditMatches: '没有符合当前筛选条件的身份事件',
+			noPeopleMatch: '没有符合筛选条件的人员',
+			noConflictsMatch: '没有符合筛选条件的冲突',
+			clearFilter: '清除筛选',
+			retryPersonDetail: '重试人员详情',
+			retryConflictDetail: '重试冲突详情',
 		},
 	} as const;
 
@@ -136,6 +146,9 @@
 	let conflictDetail = $state<IdentityConflictDetail | null>(null);
 	let transitionDetail = $state<IdentityTransitionDetail | null>(null);
 	let filter = $state('');
+	let appliedFilter = $state('');
+	let detailError = $state('');
+	let detailLoading = $state(false);
 	let busy = $state(false);
 	let reason = $state('');
 	// Per-secret values keyed by secret name — a single shared field let a value
@@ -232,6 +245,9 @@
 			personDetail = null;
 			conflictDetail = null;
 			transitionDetail = null;
+			detailError = '';
+			detailLoading = false;
+			appliedFilter = '';
 			void readSection(section, selection);
 		});
 		return () => {
@@ -344,6 +360,8 @@
 		const current = () => generation === readGeneration && section === initialSection && selection === selectedId;
 		loading = true;
 		sectionError = '';
+		detailError = '';
+		detailLoading = false;
 		await loadStatus();
 		if (!current()) return;
 		try {
@@ -368,18 +386,15 @@
 			} else if (section === 'people') {
 				const rows = await adminIdentityPeople(applied);
 				if (!current()) return;
-				const detail = selection ? await adminIdentityPersonDetail(selection) : null;
-				if (!current()) return;
 				people = rows;
-				personDetail = detail;
+				appliedFilter = applied;
+				await loadSelectedDetail(section, selection, current);
 			} else if (section === 'conflicts') {
 				const rows = await adminIdentityConflicts(applied);
 				if (!current()) return;
-				const detail = selection ? await adminIdentityConflictDetail(selection) : null;
-				if (!current()) return;
-				if (detail && detail.id !== selection) throw new Error(t('admin.identity.unconfirmed_conflict'));
 				conflicts = rows;
-				conflictDetail = detail;
+				appliedFilter = applied;
+				await loadSelectedDetail(section, selection, current);
 			} else if (section === 'transitions') {
 				const rows = await adminIdentityTransitions(applied);
 				if (!current()) return;
@@ -396,6 +411,49 @@
 		} finally {
 			if (current()) loading = false;
 		}
+	}
+
+	async function loadSelectedDetail(
+		section: Section,
+		selection: string,
+		current: () => boolean,
+	) {
+		if (!selection || (section !== 'people' && section !== 'conflicts')) return;
+		detailError = '';
+		detailLoading = true;
+		if (section === 'people') personDetail = null;
+		else conflictDetail = null;
+		try {
+			if (section === 'people') {
+				const detail = await adminIdentityPersonDetail(selection);
+				if (!current()) return;
+				if (detail.userId !== selection) throw new Error(t('admin.identity.unconfirmed_person'));
+				personDetail = detail;
+			} else if (section === 'conflicts') {
+				const detail = await adminIdentityConflictDetail(selection);
+				if (!current()) return;
+				if (detail.id !== selection) throw new Error(t('admin.identity.unconfirmed_conflict'));
+				conflictDetail = detail;
+			}
+		} catch (error) {
+			if (current()) detailError = parseError(error).message;
+		} finally {
+			if (current()) detailLoading = false;
+		}
+	}
+
+	async function retryDetail() {
+		const section = initialSection;
+		const selection = selectedId;
+		if (!selection || section === 'overview' || section === 'audit') return;
+		const generation = ++readGeneration;
+		const current = () => generation === readGeneration && section === initialSection && selection === selectedId;
+		await loadSelectedDetail(section, selection, current);
+	}
+
+	function clearFilter() {
+		filter = '';
+		void load();
 	}
 
 	function statusVariant(value: string): 'neutral' | 'success' | 'info' | 'warning' | 'danger' {
@@ -1094,7 +1152,7 @@
 				</aside>
 				<div class="split-detail-main">
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/people">Back to people</a><h3>{detail.displayName ?? detail.email}</h3><p>{detail.email} · Person ID <code>{detail.userId}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/people">{t('admin.identity.back_people')}</a><h3>{detail.displayName ?? detail.email}</h3><p>{detail.email} · Person ID <code>{detail.userId}</code></p></div>
 				<div><Badge variant={detail.enabled ? 'success' : 'danger'} label={detail.enabled ? 'enabled' : 'disabled'} /> {#if detail.protected}<Badge variant="warning" label="protected" />{/if}</div>
 			</div>
 			<div class="detail-grid">
@@ -1156,22 +1214,40 @@
 				</div>
 			</div>
 		{:else}
-			<div class="section-toolbar"><div><h3>People</h3><p>Durable Setjoin people, lifecycle ownership, authentication links, and recovery posture.</p></div></div>
+			<div class="section-toolbar">
+				<div><h3>People</h3><p>Durable Setjoin people, lifecycle ownership, authentication links, and recovery posture.</p></div>
+				{#if selectedId}<a class="text-link" href="/admin/identity/people">{t('admin.identity.back_people')}</a>{/if}
+			</div>
+			{#if selectedId && detailError}
+				<div class="inline-error" role="alert">
+					<span>{detailError}</span>
+					<Button variant="secondary" size="sm" onclick={retryDetail} disabled={detailLoading}>{copy.retryPersonDetail}</Button>
+				</div>
+			{/if}
 			<Input label="Search people" id="identity-people-filter" bind:value={filter} />
 			<div class="action-row"><Button variant="secondary" onclick={load}>Search</Button></div>
-			{#if people.length === 0}<EmptyState title="No normalized people are available" />{:else}
+			{#if people.length === 0}
+				{#if appliedFilter.trim()}
+					<div class="inline-info" role="status">
+						<span>{copy.noPeopleMatch}: <strong>{appliedFilter}</strong></span>
+						<Button variant="secondary" size="sm" onclick={clearFilter}>{copy.clearFilter}</Button>
+					</div>
+				{:else}
+					<EmptyState title="No normalized people are available" />
+				{/if}
+			{:else}
 				<div class="master-list">{#each people as person (person.userId)}<a href={`/admin/identity/people/${person.userId}`}><strong>{person.displayName ?? person.email}</strong><span>{person.email} · ID {person.userId}</span><span><Badge variant={person.lifecycleAuthority === 'local' ? 'neutral' : 'info'} label={person.lifecycleAuthority} /> {person.sourceKey ?? 'Setjoin local'} · {person.activeLinks} active links</span></a>{/each}</div>
 			{/if}
 		{/if}
 
 	{:else if initialSection === 'conflicts'}
-		{#if conflictDetail}
+		{#if conflictDetail || selectedId}
 			{@const detail = conflictDetail}
 			<div class="split-detail">
 				<aside class="desktop-master" aria-label="Conflicts">
 					<div class="master-list">
 						{#each conflicts as conflict (conflict.id)}
-							<a href={`/admin/identity/conflicts/${conflict.id}`} aria-current={conflict.id === detail.id ? 'page' : undefined}>
+							<a href={`/admin/identity/conflicts/${conflict.id}`} aria-current={conflict.id === (detail?.id ?? selectedId) ? 'page' : undefined}>
 								<strong>{conflict.sourceKey}</strong>
 								<span><Badge variant="warning" label={conflict.evidenceClass} /> {conflict.state}</span>
 								<small>{conflict.explanation}</small>
@@ -1180,8 +1256,9 @@
 					</div>
 				</aside>
 				<div class="split-detail-main">
+					{#if detail}
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/conflicts">Back to conflicts</a><h3>Conflict evidence</h3><p>Conflict ID <code>{detail.id}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/conflicts">{t('admin.identity.back_conflicts')}</a><h3>Conflict evidence</h3><p>Conflict ID <code>{detail.id}</code></p></div>
 				<Badge variant={statusVariant(detail.state)} label={detail.state} />
 			</div>
 			{#if detail.candidatePerson?.protected}<div class="inline-warning" role="alert">This candidate is protected. Direct linking is prohibited; use an independently approved transition.</div>{/if}
@@ -1217,13 +1294,33 @@
 					{#if detail.decisionHistory.length === 0}<EmptyState title="No prior decisions" />{:else}<ul class="record-list">{#each detail.decisionHistory as item, i (`${item.decision}-${item.occurredAt}-${i}`)}<li><Badge variant="neutral" label={item.decision} /><span>{item.reason}</span><small>{formatWhen(item.occurredAt)} · actor {item.decidedBy}</small></li>{/each}</ul>{/if}
 				{/snippet}
 			</Card>
+					{:else if detailError}
+						<div class="detail-head">
+							<div><a class="text-link" href="/admin/identity/conflicts">{t('admin.identity.back_conflicts')}</a><h3>Conflict evidence</h3><p>Conflict ID <code>{selectedId}</code></p></div>
+						</div>
+						<div class="inline-error" role="alert">
+							<span>{detailError}</span>
+							<Button variant="secondary" size="sm" onclick={retryDetail} disabled={detailLoading}>{copy.retryConflictDetail}</Button>
+						</div>
+					{:else}
+						<div class="stable-loading" role="status"><Spinner size={16} /> Loading identity data</div>
+					{/if}
 				</div>
 			</div>
 		{:else}
 			<div class="section-toolbar"><div><h3>Conflicts</h3><p>Immutable and soft evidence remain separate. Every decision is single-record, reasoned, and generation-fenced.</p></div></div>
 			<Input label="Search conflicts" id="identity-conflict-filter" bind:value={filter} />
 			<div class="action-row"><Button variant="secondary" onclick={load}>Search</Button></div>
-			{#if conflicts.length === 0}<EmptyState title="No unresolved identity conflicts" />{:else}
+			{#if conflicts.length === 0}
+				{#if appliedFilter.trim()}
+					<div class="inline-info" role="status">
+						<span>{copy.noConflictsMatch}: <strong>{appliedFilter}</strong></span>
+						<Button variant="secondary" size="sm" onclick={clearFilter}>{copy.clearFilter}</Button>
+					</div>
+				{:else}
+					<EmptyState title="No unresolved identity conflicts" />
+				{/if}
+			{:else}
 				<div class="master-list">{#each conflicts as conflict (conflict.id)}<a href={`/admin/identity/conflicts/${conflict.id}`}><strong>{conflict.sourceKey}</strong><span><Badge variant="warning" label={conflict.evidenceClass} /> {conflict.state} · generation {conflict.generation}</span><span>{conflict.explanation}</span><small>Expires {formatWhen(conflict.expiresAt)}</small></a>{/each}</div>
 			{/if}
 		{/if}
