@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import type { AuthUser } from '$lib/stores/auth';
+import { clearToasts } from '$lib/components/ui';
+import { setLocale } from '$lib/i18n';
 
 // The page + the shared MfaReauthHandoff component import these from the auth
 // store; the writable user store is required at render time ($user), so the
@@ -76,8 +78,15 @@ function installFetch(handler?: Handler) {
 			if (response) return response;
 		}
 		if (url.includes('/api/user/devices')) return json({ devices: [] });
-		if (url.includes('/api/user/security-score')) return json(null);
-		if (url.includes('/api/user/login-history')) return json({ items: [], total: 0 });
+		if (url.includes('/api/user/security-score')) return json({ score: 100, checks: [
+			{ name: 'TOTP enabled', pass: true, points: 20 },
+			{ name: 'Backup codes', pass: true, points: 15 },
+			{ name: 'No recent failed logins', pass: true, points: 10 },
+			{ name: 'Device count <= 5', pass: true, points: 5 }
+		] });
+		if (url.includes('/api/user/login-history')) return json({
+			items: [], total: 0, failed_distinct: { count: 0, locations: 0, since: '2026-05-01T10:00:00Z' }
+		});
 		if (url.includes('/api/user/sessions')) return json({ sessions: [] });
 		if (url.includes('/api/user/cert-status')) return json({ status: 'none' });
 		if (url.includes('/auth/me/smime/recipient-certs')) return json({ certs: [] });
@@ -98,6 +107,9 @@ const isGet = (init?: RequestInit): boolean => (init?.method ?? 'GET').toUpperCa
 
 describe('security settings — mutation workflows', () => {
 	beforeEach(() => {
+		mocks.user.set({ email: 'alice@example.com', isAdmin: false, hasMailbox: true });
+		mocks.authGeneration.set(0);
+		mocks.fetchPasskeyCredentials.mockReset().mockResolvedValue([]);
 		mocks.goto.mockReset();
 		mocks.setupTOTP.mockReset();
 		mocks.confirmTOTP.mockReset();
@@ -107,7 +119,93 @@ describe('security settings — mutation workflows', () => {
 		mocks.generateBackupCodes.mockReset();
 	});
 
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => {
+		clearToasts();
+		setLocale('en');
+		vi.unstubAllGlobals();
+	});
+
+	it('does not start protected reads or offer a bypass after an unproven bootstrap', async () => {
+		const { calls } = installFetch(async (url) =>
+			url.endsWith('/.well-known/jmap') ? json({}, 503) : undefined as never);
+		render(Page);
+		expect(await screen.findByText(/could not verify this session/i)).toBeVisible();
+		expect(screen.queryByRole('tab')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		expect(calls.map(call => call.url)).toEqual(['/.well-known/jmap']);
+		expect(mocks.fetchPasskeyCredentials).not.toHaveBeenCalled();
+	});
+
+	it('keeps a slow device read independent and discards its result on account replacement', async () => {
+		const old = Promise.withResolvers<Response>();
+		let devices = 0;
+		const { calls } = installFetch(async (url) => {
+			if (!url.endsWith('/api/user/devices')) return undefined as never;
+			return ++devices === 1 ? old.promise : json({ devices: [{ device_name: 'New device' }] });
+		});
+		render(Page);
+		expect(await screen.findByText('Security score')).toBeVisible();
+		expect(screen.queryByText('No devices found.')).toBeNull();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Login history' }));
+		expect(await screen.findByTestId('signins-empty')).toBeVisible();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Login devices' }));
+		mocks.user.update((u) => u && { ...u, userId: 83 });
+		expect(await screen.findByText('New device')).toBeVisible();
+		old.resolve(json({ devices: [{ device_name: 'Old device' }] }));
+		await old.promise;
+		await waitFor(() => expect(screen.getByText('New device')).toBeVisible());
+		expect(screen.queryByText('Old device')).toBeNull();
+		expect(calls.filter(call => call.url.endsWith('/.well-known/jmap'))).toHaveLength(2);
+	});
+
+	it('rejects malformed success envelopes and never substitutes an empty list or factor', async () => {
+		installFetch(async (url) => {
+			if (url.endsWith('/api/user/security-score')) return json(null);
+			if (url.endsWith('/api/user/devices')) return json({});
+			if (url.endsWith('/api/user/sessions')) return json({ sessions: [{ id: 'other' }] });
+			if (url.includes('/api/user/login-history')) return json({ items: [], total: 0 });
+			if (url.endsWith('/auth/me')) return json({});
+			return undefined as never;
+		});
+		render(Page);
+		expect(await screen.findByText(/could not load.*score/i)).toBeVisible();
+		expect(await screen.findByText(/could not load.*devices/i)).toBeVisible();
+		expect(screen.queryByText('No devices found.')).toBeNull();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Login history' }));
+		expect(await screen.findByTestId('signins-error')).toBeVisible();
+		expect(screen.queryByTestId('signins-empty')).toBeNull();
+		expect(screen.queryByTestId('session-revoke-other')).toBeNull();
+		await fireEvent.click(screen.getByTestId('secure-account-trigger'));
+		expect(await screen.findByTestId('secure-list-error')).toBeVisible();
+		await fireEvent.input(screen.getByTestId('secure-account-type'), { target: { value: 'SECURE' } });
+		expect(screen.getByTestId('secure-account-confirm')).toBeDisabled();
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Authenticator' }));
+		expect(await screen.findByText(/could not confirm.*authenticator/i)).toBeVisible();
+		expect(screen.queryByText('Set up authenticator')).toBeNull();
+		expect(screen.queryByLabelText('Account password')).toBeNull();
+	});
+
+	it('keeps a zero score, labels unknown checks and exposes long client text on request', async () => {
+		const client = 'ExampleAgent'.repeat(24);
+		installFetch(async (url) => {
+			if (url.endsWith('/api/user/security-score')) {
+				return json({ score: 0, checks: [{ name: 'New check', pass: false, points: 0 }] });
+			}
+			if (url.endsWith('/api/user/devices')) return json({ devices: [{ device_name: client }] });
+			return undefined as never;
+		});
+		render(Page);
+		expect(await screen.findByText(/^0\s*\/\s*100$/)).toBeVisible();
+		expect(screen.getByText('New check')).toBeVisible();
+		expect(screen.getByText('Needs attention')).toBeVisible();
+		expect(screen.queryByRole('button', { name: /set up authenticator/i })).toBeNull();
+		const full = await screen.findByText(client);
+		expect(full).not.toBeVisible();
+		await fireEvent.click(screen.getByText(/full client label/i));
+		expect(full).toBeVisible();
+		expect(full.closest('li')).toHaveTextContent(/unknown/i);
+	});
 
 	function securityReads(fail?: 'devices' | 'security-score' | 'sessions') {
 		const attempts = { devices: 0, 'security-score': 0, sessions: 0 };
@@ -187,6 +285,38 @@ describe('security settings — mutation workflows', () => {
 		expect(mocks.setupTOTP).not.toHaveBeenCalled();
 	});
 
+	it('changes language without reloading and focuses the requested section without taking action', async () => {
+		const { attempts, calls } = securityReads();
+		render(Page);
+		await screen.findByText('Office laptop');
+		setLocale('zh');
+		expect(await screen.findByText('安全评分')).toBeVisible();
+		expect(screen.getAllByText('通过')).toHaveLength(2);
+		expect(screen.getAllByText('需要关注')).toHaveLength(2);
+		await fireEvent.click(screen.getByRole('button', { name: '查看登录历史' }));
+		await waitFor(() => expect(screen.getByTestId('signins-empty').parentElement?.querySelector('h2')).toHaveFocus());
+		setLocale('de');
+		expect(await screen.findByRole('tab', { name: 'Anmeldeverlauf' })).toHaveAttribute('aria-selected', 'true');
+		expect(attempts).toEqual({ devices: 1, 'security-score': 1, sessions: 1 });
+		expect(calls.some(c => !isGet(c.init))).toBe(false);
+	});
+
+	it('separates failed passkey metadata from the existing password handoff', async () => {
+		mocks.fetchPasskeyCredentials.mockRejectedValueOnce(new Error('offline'));
+		const { calls } = installFetch();
+		render(Page, { props: { initialTab: 'totp' } });
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		const setup = await screen.findByRole('button', { name: 'Set up authenticator' });
+		expect(setup).toBeDisabled();
+		expect(screen.queryByLabelText('Account password')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(setup).toBeEnabled());
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
+		expect(calls.filter(c => c.url.endsWith('/auth/me'))).toHaveLength(1);
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+		expect(mocks.beginMFAReauth).not.toHaveBeenCalled();
+	});
+
 	it('displays an explicit unknown platform beside the independent trust and time fields', async () => {
 		securityReads();
 		render(Page);
@@ -228,7 +358,7 @@ describe('security settings — mutation workflows', () => {
 		const { calls } = installFetch(async (url, init) => {
 			if (url.endsWith('/api/user/sessions') && isGet(init)) {
 				sessionReads += 1;
-				return json({ sessions: sessionReads === 1 ? [{ id: 'remote', device: 'Firefox', location: 'Paris' }] : [] });
+			return json({ sessions: sessionReads === 1 ? [{ id: 'remote', current: false, device: 'Firefox', location: 'Paris' }] : [] });
 			}
 			if (url.endsWith('/api/user/sessions/remote') && init?.method === 'DELETE') return json({ status: 'revoked' });
 			return undefined as never;
@@ -240,6 +370,7 @@ describe('security settings — mutation workflows', () => {
 		await waitFor(() => expect(calls.some((call) => call.url.endsWith('/sessions/remote') && call.init?.method === 'DELETE')).toBe(true));
 		expect(screen.getByTestId('security-live').textContent).toContain('Firefox');
 		expect(sessionReads).toBe(2);
+		expect(mocks.goto).not.toHaveBeenCalled();
 	});
 
 	it.each(['current', 'all'])('reaches the sign-in page after a confirmed %s revocation', async (target) => {
@@ -259,6 +390,8 @@ describe('security settings — mutation workflows', () => {
 		} as never });
 		await fireEvent.click(screen.getByTestId(current ? 'session-revoke-current' : 'revoke-all-trigger'));
 		expect(calls.some((call) => !isGet(call.init))).toBe(false);
+		await waitFor(() => expect(current ? screen.getByText('Sign out', { selector: '[role="dialog"] button' })
+			: screen.getByTestId('revoke-all-confirm')).toBeEnabled());
 		await fireEvent.click(current ? screen.getByText('Sign out', { selector: '[role="dialog"] button' })
 			: screen.getByTestId('revoke-all-confirm'));
 		await waitFor(() => expect(calls.some((call) => call.url.endsWith(endpoint) && call.init?.method === method)).toBe(true));
@@ -274,6 +407,7 @@ describe('security settings — mutation workflows', () => {
 		installFetch(async (url) => url.endsWith('/api/user/sessions/revoke-all') ? json(body) : undefined as never);
 		render(Page, { props: { initialTab: 'history', initialSignIns: [], initialLoading: false, initialSessions: [] } as never });
 		await fireEvent.click(screen.getByTestId('revoke-all-trigger'));
+		await waitFor(() => expect(screen.getByTestId('revoke-all-confirm')).toBeEnabled());
 		await fireEvent.click(screen.getByTestId('revoke-all-confirm'));
 		expect(await screen.findByText(/could not sign out everywhere/i)).toBeVisible();
 		expect(replace).not.toHaveBeenCalled();
@@ -292,6 +426,7 @@ describe('security settings — mutation workflows', () => {
 			initialSessions: [{ id: 'fail', device: 'Tablet' }],
 		} as never });
 		await fireEvent.click(screen.getByTestId('session-revoke-fail'));
+		await waitFor(() => expect(screen.getByText('Sign out', { selector: '[role="dialog"] button' })).toBeEnabled());
 		await fireEvent.click(screen.getByText('Sign out', { selector: '[role="dialog"] button' }));
 		await waitFor(() => expect(screen.getByText(/could not sign out that session/i)).toBeInTheDocument());
 		await fireEvent.click(screen.getByTestId('revoke-all-trigger'));
@@ -309,7 +444,7 @@ describe('security settings — mutation workflows', () => {
 		installFetch(async (url, init) => {
 			if (url.endsWith('/api/user/sessions') && isGet(init)) return json({ sessions: [
 				{ id: 'self', current: true, device: 'Current' },
-				{ id: 'other', device: 'Phone', last_used_at: '2026-07-20T10:00:00Z' },
+			{ id: 'other', current: false, device: 'Phone', last_used_at: '2026-07-20T10:00:00Z' },
 			] });
 			if (url.endsWith('/api/user/sign-ins/secure-account')) return json({}, 401);
 			return undefined as never;

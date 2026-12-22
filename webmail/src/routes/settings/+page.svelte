@@ -1177,6 +1177,7 @@
 		.sj-security-row :global(.sj-btn),
 		.sj-totp-setup :global(.sj-btn) {
 			height: auto;
+			min-width: 44px;
 			min-height: 44px;
 			white-space: normal;
 			overflow-wrap: anywhere;

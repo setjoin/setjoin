@@ -72,8 +72,15 @@ function installFetch(opts: { totpEnabled?: boolean } = {}) {
 	vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 		const url = String(input);
 		if (url.includes('/api/user/devices')) return json({ devices: [] });
-		if (url.includes('/api/user/security-score')) return json(null);
-		if (url.includes('/api/user/login-history')) return json({ items: [], total: 0 });
+		if (url.includes('/api/user/security-score')) return json({ score: 100, checks: [
+			{ name: 'TOTP enabled', pass: true, points: 20 },
+			{ name: 'Backup codes', pass: true, points: 15 },
+			{ name: 'No recent failed logins', pass: true, points: 10 },
+			{ name: 'Device count <= 5', pass: true, points: 5 }
+		] });
+		if (url.includes('/api/user/login-history')) return json({
+			items: [], total: 0, failed_distinct: { count: 0, locations: 0, since: '2026-05-01T10:00:00Z' }
+		});
 		if (url.includes('/api/user/sessions')) return json({ sessions: [] });
 		if (url.includes('/api/user/cert-status')) return json({ status: 'none' });
 		if (url.includes('/auth/me/smime/recipient-certs')) return json({ certs: [] });
