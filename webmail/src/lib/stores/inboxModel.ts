@@ -175,9 +175,8 @@ export function resolveViewMailbox(view: ViewId, mailboxes: Mailbox[]): Mailbox 
  * 2. Sidebar tag filter (`tagFilter`) wins over the view, **except** that it
  *    does **not** override the Trash view (Trash always shows its own mailbox).
  * 3. Otherwise, resolve the view to a mailbox via `resolveViewMailbox`.
- * 4. All Mail view (`all`) emits **no** `inMailbox` — the coordinator’s
- *    `loadEmails` path treats a missing `inMailbox` as an unfiltered query
- *    (the server-side Trash/Spam exclusion is handled by the reducer).
+ * 4. All Mail uses its own server scope. Labels narrow it, while an explicit
+ *    location (including Trash or Spam) selects that destination instead.
  * 5. Bare text and `from:` search fragments are AND-merged into the filter.
  */
 export function computeListFilter(input: ListFilterInput): Record<string, unknown> {
@@ -212,6 +211,11 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 
 	if (inMailbox) {
 		filter.inMailbox = inMailbox;
+	}
+
+	if (view === 'all') {
+		const role = mailboxes.find(m => m.id === inMailbox)?.role;
+		if (!role || !(LOCATION_ROLES as readonly string[]).includes(role)) filter.inAllMail = true;
 	}
 
 	if (inArchive) {

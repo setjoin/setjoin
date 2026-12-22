@@ -2,6 +2,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts" module>
+	import { t } from '$lib/i18n';
+
 	/** The fixed inbox views — kit canonical list (mail-kit-reference §3) + Archive (A2). */
 	export type ViewId = 'inbox' | 'starred' | 'snoozed' | 'scheduled' | 'drafts' | 'sent' | 'archive' | 'all' | 'trash';
 
@@ -16,6 +18,12 @@
 		{ id: 'all', label: 'All Mail', icon: 'Mail' },
 		{ id: 'trash', label: 'Trash', icon: 'Trash2' },
 	];
+
+	export const SHARED_VIEW_IDS: readonly ViewId[] = ['inbox', 'drafts', 'sent', 'trash'];
+
+	export function viewLabel(view: (typeof VIEWS)[number]): string {
+		return view.id === 'starred' ? t('inbox.view.starred') : t(`tags.${view.label}`);
+	}
 </script>
 
 <script lang="ts">
@@ -23,7 +31,6 @@
 	import { Button, SidebarItem, IconButton, Input, Tooltip, TAG_COLORS } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { userTags, buildTagTree } from '$lib/stores/tagHelpers';
-	import { t } from '$lib/i18n';
 	import type { Mailbox, SavedSearch } from '$lib/types/jmap';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 
@@ -113,7 +120,6 @@
 	}: Props = $props();
 
 	/** The 4 views a shared-mailbox workspace exposes (#13 design pin). */
-	const SHARED_VIEW_IDS: ViewId[] = ['inbox', 'drafts', 'sent', 'trash'];
 	let visibleViews = $derived(
 		sharedContext ? VIEWS.filter((v) => SHARED_VIEW_IDS.includes(v.id)) : VIEWS,
 	);
@@ -247,7 +253,7 @@
 	     Snoozed/Scheduled/Archive/All Mail/Tags/Saved searches — are hidden). -->
 	{#each visibleViews as v (v.id)}
 		<SidebarItem
-			label={v.id === 'starred' ? t('inbox.view.starred') : v.label}
+			label={viewLabel(v)}
 			count={viewCount(v.id)}
 			active={view === v.id && tagFilter === null}
 			onclick={() => onSelectView(v.id)}
@@ -376,7 +382,7 @@
 		}
 	}
 
-	/* Hidden below 1280px (drawer variant) */
+	/* The inbox list provides the compact view selector below this breakpoint. */
 	@media (max-width: 1279px) {
 		.sj-mail-sidebar {
 			display: none;

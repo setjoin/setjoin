@@ -6,7 +6,7 @@ import type { JmapAccount, JmapSession } from '$lib/types/jmap';
 import type { OfflineStore } from './store';
 import {
 	acceptsPersonalDiscovery, allowsDelegatedMail, beginPersonalOperation, captureMailLogin, captureMailRequest,
-	controlLogin, endMailLogin, mailAuthorityRevision, mailLoginGeneration, pairedDiscovery, personalLease,
+	controlLogin, endMailLogin, mailAuthorityRevision, mailLoginGeneration, onlineMailPrimary, pairedDiscovery, personalLease,
 	publishMailPolicy, registerPersonalMailbox, rotateMailCredentials, setMailLock,
 	readPersonalIssues, resolvePersonalIssue, setPersonalIssueView, updateMailIdentity, verifyPersonalLease
 } from './personalSession';
@@ -240,6 +240,28 @@ describe('delegated offline mail admission', () => {
 		expect(allowsDelegatedMail(second, '1', false, response)).toBe(false);
 		expect(allowsDelegatedMail(second, '1', true, next)).toBe(true);
 		expect(get(personalLease)).toBe(second);
+	});
+});
+
+describe('online personal list identity', () => {
+	it('uses only the current member’s declared personal mailbox, independently of cache enrollment', () => {
+		const own = discovery();
+		expect(onlineMailPrimary(own)).toBe('42');
+		expect(get(personalLease)).toBeNull();
+		expect(onlineMailPrimary(null)).toBeNull();
+		expect(onlineMailPrimary({ ...own, username: 'other@example.test' })).toBeNull();
+		expect(onlineMailPrimary({ ...own, isGuest: true })).toBeNull();
+		expect(onlineMailPrimary({ ...own, primaryAccounts: { [mail]: '1' } })).toBeNull();
+		expect(onlineMailPrimary({ ...own, primaryAccounts: {} })).toBeNull();
+		expect(onlineMailPrimary({ ...own, effectiveCapabilities: { apps: {}, features: {} } })).toBeNull();
+		const incomplete = discovery();
+		Reflect.deleteProperty(incomplete, 'username');
+		expect(onlineMailPrimary(incomplete)).toBeNull();
+		expect(onlineMailPrimary({ ...own, accounts: { '42': { ...own.accounts['42'], isPersonal: false } } })).toBeNull();
+		updateMailIdentity({ ...member, accountType: 'guest' }, true, false);
+		expect(onlineMailPrimary(own)).toBeNull();
+		updateMailIdentity({ ...member, userId: 20, email: 'next@example.test' }, true, false);
+		expect(onlineMailPrimary(own)).toBeNull();
 	});
 });
 

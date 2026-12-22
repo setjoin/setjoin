@@ -26,7 +26,7 @@
 	} from './virtualList';
 	import type { Email, Mailbox } from '$lib/types/jmap';
 	import type { MailWorkItem } from '$lib/mail/mailWork';
-	import { t } from '$lib/i18n';
+	import { formatNumber, t } from '$lib/i18n';
 
 	/**
 	 * The message-list action facade (candidate 7 — EmailActionStore seam). The
@@ -62,6 +62,7 @@
 		loadingMore: boolean;
 		hasMore: boolean;
 		remaining: number;
+		emptyTitle?: string;
 		/**
 		 * The action facade (candidate 7). When provided, its members supply the
 		 * row/thread callbacks; the individual props below are the fallback.
@@ -110,6 +111,7 @@
 		loadingMore = false,
 		hasMore = false,
 		remaining = 0,
+		emptyTitle,
 		actions,
 		onOpen: propOnOpen,
 		onArchive: propOnArchive,
@@ -521,7 +523,7 @@
 	{:else if virtualItems.length === 0}
 		<div class="sj-msglist__empty">
 			<EmptyState
-				title="Nothing here. Inbox zero feels good."
+				title={emptyTitle ?? t('inbox.list.empty')}
 				watermark={false}
 			/>
 		</div>
@@ -678,7 +680,7 @@
 					disabled={loadingMore}
 					onclick={onLoadMore}
 				>
-					{loadingMore ? `Loading...` : `Load more (${remaining} remaining)`}
+					{loadingMore ? t('inbox.loading') : t('inbox.list.more', { remaining: formatNumber(remaining) })}
 				</Button>
 			</div>
 		{/if}
@@ -689,6 +691,7 @@
 	.sj-msglist {
 		display: flex;
 		flex-direction: column;
+		min-block-size: 0;
 		height: 100%;
 		overflow: hidden;
 		background: var(--surface-card);
