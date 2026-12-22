@@ -1413,6 +1413,17 @@ describe('CalendarApp', () => {
 			expect(lookup.queryByRole('alert')).toBeNull();
 		});
 
+		it('retires checked times on a duration change even without an input event', async () => {
+			const { availability, search } = await enabledDirectoryMocks();
+			const lookup = await openMultiPersonEditor(availability, search);
+			const duration = lookup.getByLabelText('Duration (min)');
+			await fireEvent.change(duration, { target: { value: '60' } });
+			expect(duration).toHaveValue('60');
+			expect(lookup.queryByRole('button', { name: /10:00.*10:30/ })).toBeNull();
+			expect(availability).toHaveBeenCalledTimes(1);
+			expect(lookup.getByRole('button', { name: 'Find slots' })).toBeEnabled();
+		});
+
 		it('shows the catalog limit for exactly 20 valid slots on a 15-minute grid', async () => {
 			const { availability, search } = await enabledDirectoryMocks();
 			const lookup = await openMultiPersonEditor(availability, search);
@@ -2021,6 +2032,52 @@ describe('CalendarApp', () => {
 			expect(readCalendarEvent).toHaveBeenLastCalledWith('712');
 			expect(createEvent).toHaveBeenCalledTimes(1);
 			expect(createMeeting).toHaveBeenCalledTimes(1);
+		});
+
+		it('confirms a detached meeting only after explicit false, without replaying writes', async () => {
+			const detachEvent = {
+				id: '8991', calendarId: 'cal1', title: 'Detach rehearsal',
+				start: new Date(2026, 5, 17, 9, 0).toISOString(),
+				end: new Date(2026, 5, 17, 10, 0).toISOString(),
+				attendees: [{ email: 'guest@example.test', participationStatus: 'needs-action' }],
+				organizer: { email: 'guest@example.test' },
+			};
+			calendarEvents.events = [{ ...detachEvent, isMeeting: true }];
+			vi.mocked(updateEvent).mockReset()
+				.mockResolvedValueOnce({ updated: { [detachEvent.id]: null } })
+				.mockRejectedValueOnce(new TypeError('Connection interrupted'));
+			vi.mocked(readCalendarEvent).mockReset()
+				.mockResolvedValueOnce(undefined)
+				.mockResolvedValueOnce(detachEvent)
+				.mockResolvedValueOnce({ ...detachEvent, isMeeting: false });
+			const { container } = render(CalendarApp);
+			await fireEvent.click(eventPill(container, detachEvent.title)!);
+			const detail = within(await screen.findByRole('dialog', { name: detachEvent.title }));
+			await fireEvent.click(detail.getByRole('button', { name: /^edit(?: event)?$/i }));
+			const editor = within(screen.getByRole('dialog'));
+			const meet = await editor.findByLabelText('Add setjoin Meet');
+			expect(meet).toBeChecked();
+			await fireEvent.click(meet);
+			await fireEvent.click(editor.getByRole('button', { name: /^save(?: changes)?$/i }));
+			expect(await screen.findByRole('alert')).toHaveTextContent(/unconfirmed/i);
+			expect(screen.queryByRole('button', { name: /retry.*meet/i })).toBeNull();
+			const checkStatus = () => screen.getByRole('button', { name: 'Check meeting status' });
+			for (const expectedRead of [1, 2]) {
+				await fireEvent.click(checkStatus());
+				await waitFor(() => expect(readCalendarEvent).toHaveBeenCalledTimes(expectedRead));
+				await waitFor(() => expect(checkStatus()).toBeEnabled());
+				expect(await screen.findByRole('alert')).toHaveTextContent(/unconfirmed/i);
+				expect(screen.getByRole('dialog')).not.toBeNull();
+				expect(updateEvent).toHaveBeenCalledTimes(2);
+			}
+			await fireEvent.click(checkStatus());
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(vi.mocked(readCalendarEvent).mock.calls).toEqual([['8991'], ['8991'], ['8991']]);
+			expect(updateEvent).toHaveBeenCalledTimes(2);
+			expect(updateEvent).toHaveBeenNthCalledWith(1, '8991', expect.objectContaining({ title: 'Detach rehearsal' }));
+			expect(updateEvent).toHaveBeenNthCalledWith(2, '8991', { isMeeting: false });
+			expect(createEvent).not.toHaveBeenCalled();
+			expect(createMeeting).not.toHaveBeenCalled();
 		});
 
 		it('does not allow another save or close during the second write', async () => {
