@@ -487,6 +487,89 @@ describe('CalendarApp', () => {
 		});
 	});
 
+	describe('scheduling availability (#899)', () => {
+		it('uses the chosen local date and work window and preserves the editor when a slot is picked', async () => {
+			vi.mocked(findFreeSlots).mockResolvedValueOnce([{
+				start: new Date(2026, 5, 21, 14, 15).toISOString(),
+				end: new Date(2026, 5, 21, 14, 45).toISOString(),
+				score: 67, contiguousFreeMinutes: 60, conflictCount: 0,
+			}]);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByText('21'));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Retain this title' } });
+			await fireEvent.input(screen.getByLabelText('Location'), { target: { value: 'Studio' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Add Scheduling Assistant' }));
+			const lookup = within(screen.getByRole('dialog', { name: 'Find a meeting time' }));
+			expect(lookup.getByLabelText('From')).toHaveValue('2026-06-21T09:00');
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-06-21T18:00' } });
+			await fireEvent.input(lookup.getByLabelText('Start of working hours'), { target: { value: '14:15' } });
+			await fireEvent.input(lookup.getByLabelText('End of working hours'), { target: { value: '15:15' } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(findFreeSlots).toHaveBeenCalledWith(expect.objectContaining({
+				userIds: ['93'],
+				start: new Date(2026, 5, 21, 14, 15).toISOString(),
+				end: new Date(2026, 5, 21, 15, 15).toISOString(),
+			}));
+			await fireEvent.click(await lookup.findByRole('button', { name: /14:15.*14:45/ }));
+			expect(screen.getByLabelText('Title')).toHaveValue('Retain this title');
+			expect(screen.getByLabelText('Location')).toHaveValue('Studio');
+			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-21');
+			expect(screen.getAllByLabelText('Time')[0]).toHaveValue('14:15');
+			expect(screen.getAllByLabelText('Time')[1]).toHaveValue('14:45');
+			expect(createEvent).not.toHaveBeenCalled();
+		});
+
+		it.each(['delegated@example.test', 'a@b.com, outside@example.test', '14'])(
+			'never treats an unresolved address or person ID as an available mailbox (%s)', async (attendees) => {
+				render(CalendarApp);
+				await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+				const lookup = within(screen.getByRole('dialog'));
+				await fireEvent.input(lookup.getByLabelText('Attendees (emails)'), { target: { value: attendees } });
+				await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+				expect(findFreeSlots).not.toHaveBeenCalled();
+				expect(lookup.getByRole('alert')).toHaveTextContent(/own calendar/i);
+				expect(lookup.getByLabelText('From')).toBeEnabled();
+				expect(lookup.getByLabelText('Attendees (emails)')).toHaveValue(attendees);
+			}
+		);
+
+		it('does not replace edited criteria with a delayed slot response', async () => {
+			const pending = Promise.withResolvers<Awaited<ReturnType<typeof findFreeSlots>>>();
+			vi.mocked(findFreeSlots).mockReturnValueOnce(pending.promise);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			const lookup = within(screen.getByRole('dialog'));
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			await fireEvent.input(lookup.getByLabelText('From'), { target: { value: '2026-06-16T09:00' } });
+			pending.resolve([{
+				start: '2026-06-15T09:00:00Z', end: '2026-06-15T09:30:00Z',
+				score: 81, contiguousFreeMinutes: 30, conflictCount: 0,
+			}]);
+			await tick();
+			expect(lookup.queryByText(/available slots/i)).toBeNull();
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(lookup.getByRole('alert')).toHaveTextContent(/time range/i);
+			expect(findFreeSlots).toHaveBeenCalledTimes(1);
+		});
+
+		it('recomputes local work boundaries across a time-zone offset change', async () => {
+			selectedDate.set(new Date(2026, 2, 7));
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Find a time' }));
+			const lookup = within(screen.getByRole('dialog'));
+			await fireEvent.input(lookup.getByLabelText('To'), { target: { value: '2026-03-09T00:00' } });
+			await fireEvent.click(lookup.getByRole('button', { name: 'Find slots' }));
+			expect(await lookup.findByRole('alert')).toHaveTextContent(/no slots/i);
+			expect(findFreeSlots).toHaveBeenCalledTimes(2);
+			for (const day of [7, 8]) {
+				expect(findFreeSlots).toHaveBeenCalledWith(expect.objectContaining({
+					start: new Date(2026, 2, day, 9).toISOString(),
+					end: new Date(2026, 2, day, 17).toISOString(),
+				}));
+			}
+		});
+	});
+
 	// ── A3 wiring ──
 
 	it('the event editor renders the RecurrenceEditor (interval/BYDAY/end), not a fixed Repeat select', async () => {
@@ -583,6 +666,49 @@ describe('CalendarApp', () => {
 			await fireEvent.click(screen.getByText('15'));
 			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-15');
 			expect(screen.getByLabelText('End date')).toHaveValue('2026-06-15');
+		});
+
+		it('keeps an all-day entry at the two requested local midnights', async () => {
+			render(CalendarApp);
+			await fireEvent.click(screen.getByText('15'));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Company day' } });
+			await fireEvent.click(screen.getByLabelText('All day'));
+			await fireEvent.input(screen.getByLabelText('End date'), { target: { value: '2026-06-16' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			expect(createEvent).toHaveBeenCalledWith(expect.objectContaining({
+				isAllDay: true,
+				start: new Date(2026, 5, 15).toISOString(),
+				end: new Date(2026, 5, 16).toISOString(),
+			}));
+		});
+
+		it.each([
+			['Title', 0, /title/i], ['Start date', 0, /start date/i],
+			['End date', 0, /end date/i], ['Time', 0, /start time/i], ['Time', 1, /end time/i],
+		] as const)('identifies missing %s input %s while keeping the other fields', async (label, index, message) => {
+			render(CalendarApp);
+			await fireEvent.click(screen.getByText('15'));
+			const title = screen.getByLabelText('Title');
+			await fireEvent.input(title, { target: { value: 'Review' } });
+			await fireEvent.input(screen.getByLabelText('Location'), { target: { value: 'Workshop' } });
+			const field = screen.getAllByLabelText(label)[index];
+			await fireEvent.input(field, { target: { value: '' } });
+			await fireEvent.submit(title.closest('form')!);
+			expect(screen.getByRole('alert')).toHaveTextContent(message);
+			expect(field).toHaveFocus();
+			expect(field).toHaveAttribute('aria-invalid', 'true');
+			expect(screen.getByLabelText('Location')).toHaveValue('Workshop');
+			expect(createEvent).not.toHaveBeenCalled();
+		});
+
+		it('requires a writable destination without trying a read-only calendar', async () => {
+			calendars.set([{ id: 'cal1', name: 'Read only', isReadOnly: true }]);
+			render(CalendarApp);
+			await fireEvent.click(screen.getByText('15'));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Review' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			expect(screen.getByRole('alert')).toHaveTextContent(/writable calendar/i);
+			expect(createEvent).not.toHaveBeenCalled();
 		});
 
 		it('creates a local 23:00 slot ending at midnight on the next day', async () => {
@@ -720,6 +846,19 @@ describe('CalendarApp', () => {
 			expect(createEvent).toHaveBeenCalledTimes(1);
 		});
 
+		it('never requests a meeting when creation did not confirm an event ID', async () => {
+			vi.mocked(createEvent).mockResolvedValueOnce({ created: {} });
+			render(CalendarApp);
+			await fireEvent.click(screen.getByText('15'));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Night shift' } });
+			await fireEvent.click(screen.getByLabelText('Add setjoin Meet'));
+			await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+			expect(await screen.findByRole('alert')).toHaveTextContent(/No event ID/i);
+			expect(screen.queryByRole('button', { name: 'Create' })).toBeNull();
+			expect(screen.queryByRole('button', { name: /retry.*meet/i })).toBeNull();
+			expect(createMeeting).not.toHaveBeenCalled();
+		});
+
 		it('keeps a rejected save actionable in the editor, then accepts a corrected submission', async () => {
 			vi.mocked(createEvent).mockRejectedValueOnce(new Error('Event was refused'));
 			render(CalendarApp);
@@ -764,6 +903,148 @@ describe('CalendarApp', () => {
 			expect(within(detail).queryByRole('button', { name: 'Edit' })).toBeNull();
 			expect(within(detail).queryByRole('button', { name: 'Delete' })).toBeNull();
 			expect(screen.queryByRole('button', { name: 'Share' })).toBeNull();
+		});
+	});
+
+	describe('calendar navigation and inclusive controls (#899)', () => {
+		it('retains the date selected with Enter when switching from month to day', async () => {
+			render(CalendarApp);
+			const cell = screen.getByRole('button', { name: /Create event on .*June 19/ });
+			await fireEvent.keyDown(cell, { key: 'Enter' });
+			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-19');
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(cell).toHaveAttribute('aria-pressed', 'true');
+			await fireEvent.click(screen.getByRole('button', { name: 'Day' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Create event at 12:00' }));
+			expect(screen.getByLabelText('Start date')).toHaveValue('2026-06-19');
+			expect(screen.getAllByLabelText('Time')[0]).toHaveValue('12:00');
+		});
+
+		it('shows midnight and noon on a 24-hour clock', async () => {
+			calendarEvents.events = [{
+				id: '801', calendarId: 'cal1', title: 'First shift',
+				start: '2026-06-15T00:00:00', end: '2026-06-15T12:00:00',
+			}];
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: /First shift/ }));
+			expect(screen.getByRole('dialog')).toHaveTextContent('00:00 – 12:00');
+		});
+
+		it('moves by calendar month from a long month and back, then returns to today', async () => {
+			selectedDate.set(new Date(2026, 0, 31));
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'Next period' }));
+			expect(screen.getByText('February 2026')).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button', { name: 'Previous period' }));
+			expect(screen.getByText('January 2026')).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button', { name: 'Today' }));
+			const today = screen.getByRole('button', { current: 'date' });
+			expect(today).toHaveAttribute('aria-pressed', 'true');
+			expect(today).toHaveAccessibleName(/create event on/i);
+		});
+
+		it.each(['Enter', ' '])('opens the exact due task with %j, with a way back to the day', async (key) => {
+			vi.mocked(fetchTasks).mockResolvedValueOnce([{
+				id: 'task-77', title: 'File report', description: 'Collect feedback first',
+				dueAt: '2026-06-15T15:10:00', priority: 3, status: 'needs-action',
+			} as import('$lib/types/jmap').Task]);
+			render(CalendarApp);
+			const task = await screen.findByRole('button', { name: /File report/ });
+			task.focus();
+			const down = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+			const allowed = task.dispatchEvent(down);
+			await tick();
+			expect(screen.queryByLabelText('Title')).toBeNull();
+			await fireEvent.keyUp(task, { key });
+			if (allowed) await fireEvent.click(task);
+			const detail = screen.getByRole('dialog', { name: 'File report' });
+			expect(detail).toHaveTextContent('Collect feedback first');
+			expect(detail).toHaveTextContent('15:10');
+			await fireEvent.keyDown(detail, { key: 'Escape' });
+			expect(task).toHaveFocus();
+			expect(screen.getByText('June 2026')).toBeInTheDocument();
+		});
+
+		it('opens a fourth event and a task from the full-day list without creating anything', async () => {
+			calendarEvents.events = [1, 2, 3, 4].map((id) => ({
+				id: String(id), title: 'Appointment ' + id, calendarId: 'cal1',
+				start: '2026-06-15T10:00:00', end: '2026-06-15T10:30:00',
+			}));
+			vi.mocked(fetchTasks).mockResolvedValueOnce([{
+				id: 't4', title: 'Package notes', status: 'needs-action', dueAt: '2026-06-15T13:00:00',
+				priority: 3,
+			} as import('$lib/types/jmap').Task]);
+			render(CalendarApp);
+			const more = await screen.findByRole('button', { name: '+2 more' });
+			more.focus();
+			await fireEvent.click(more);
+			const day = within(screen.getByRole('dialog', { name: /all items for .*June 15/i }));
+			expect(day.getAllByRole('button', { name: /Appointment/ })).toHaveLength(4);
+			await fireEvent.click(day.getByRole('button', { name: /Appointment 4/ }));
+			expect(screen.getByRole('dialog', { name: 'Appointment 4' })).toBeInTheDocument();
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			await fireEvent.click(day.getByRole('button', { name: 'Package notes' }));
+			expect(screen.getByRole('dialog', { name: 'Package notes' })).toHaveTextContent('t4');
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(more).toHaveFocus();
+			expect(screen.queryByLabelText('Title')).toBeNull();
+			expect(createEvent).not.toHaveBeenCalled();
+		});
+
+		it('exposes visibility, sharing, work hours and secondary commands in the calendar panel', async () => {
+			render(CalendarApp);
+			const opener = screen.getByLabelText('Calendar options');
+			opener.focus();
+			await fireEvent.click(opener);
+			const panel = within(screen.getByRole('dialog', { name: 'Calendar options' }));
+			await fireEvent.click(panel.getByRole('checkbox', { name: 'Personal' }));
+			expect(toggleCalendarVisibility).toHaveBeenCalledWith('cal1');
+			expect(panel.getByRole('button', { name: 'Share' })).toBeEnabled();
+			expect(panel.getByRole('button', { name: 'Import' })).toBeEnabled();
+			expect(panel.getByRole('button', { name: 'Print' })).toBeEnabled();
+			const work = panel.getByLabelText('Start of working hours');
+			await fireEvent.input(work, { target: { value: '08:15' } });
+			await fireEvent.change(work);
+			expect(localStorage.getItem('sj-cal-work-start')).toBe('08:15');
+			localStorage.removeItem('sj-cal-work-start');
+			localStorage.removeItem('sj-cal-work-end');
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(opener).toHaveFocus();
+			const view = screen.getByLabelText('Calendar view');
+			await fireEvent.change(view, { target: { value: 'day' } });
+			expect(screen.getByRole('button', { name: 'Create event at 14:00' })).toBeEnabled();
+		});
+
+		it('keeps subscription failures and partial results readable without hover', async () => {
+			calendars.set([{ id: 'feed', name: 'Holidays' }, { id: 'team', name: 'Team' }]);
+			calendarSubscriptionsMock.subscriptions = [
+				{ id: 1, calendarId: 'feed', calendarName: 'Holidays', url: 'https://example.test/feed.ics',
+					lastFetchAt: null, lastStatus: 'error', lastError: 'Feed unavailable', refreshIntervalMinutes: 15 },
+				{ id: 2, calendarId: 'team', calendarName: 'Team', url: 'https://example.test/team.ics',
+					lastFetchAt: null, lastStatus: 'partial', lastError: 'One invalid item', refreshIntervalMinutes: 15 },
+			];
+			render(CalendarApp);
+			expect(screen.getByText('Sync failed').parentElement).toHaveTextContent('Feed unavailable');
+			expect(screen.getByText('Partially synced').parentElement).toHaveTextContent('One invalid item');
+		});
+
+		it('updates view names, navigation, editor and month without losing draft values on a language change', async () => {
+			render(CalendarApp);
+			await fireEvent.click(screen.getByRole('button', { name: 'New event' }));
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Keep this title' } });
+			setLocale('zh');
+			await tick();
+			expect(screen.getByRole('dialog', { name: '新建事件' })).toBeInTheDocument();
+			expect(screen.getByLabelText('标题')).toHaveValue('Keep this title');
+			expect(screen.getByLabelText('开始日期')).toHaveValue('2026-06-15');
+			expect(screen.getByRole('button', { name: '工作周' })).toBeInTheDocument();
+			expect(screen.getByText('2026年6月')).toBeInTheDocument();
+			setLocale('de');
+			await tick();
+			expect(screen.getByRole('button', { name: 'Nächster Zeitraum' })).toBeInTheDocument();
+			expect(screen.getByText('Juni 2026')).toBeInTheDocument();
+			expect(screen.getByLabelText('Startdatum')).toHaveValue('2026-06-15');
 		});
 	});
 

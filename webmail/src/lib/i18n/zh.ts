@@ -596,6 +596,7 @@ const zh: Record<string, string> = {
   "calendar.meet.retry": "重试会议更改",
   "calendar.meet.verify": "核对会议状态",
   "calendar.scheduling.zone": "本地时间（{zone}）",
+  "calendar.scheduling.scope": "此处仅能查询自己的日历。其他参与者的时间可手动设置。",
   "calendar.scheduling.unavailable": "这里只能核对你自己的日历。请使用本人的邮箱，或手动设置时间。",
   "calendar.scheduling.invalid": "请选择有效的时段和工作时间，结束时间须晚于开始时间。",
   "calendar.scheduling.none": "这段工作时间内未找到合适的时段。",

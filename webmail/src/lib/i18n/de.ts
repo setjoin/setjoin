@@ -657,6 +657,7 @@ const de: Record<string, string> = {
   "calendar.meet.retry": "Besprechung erneut versuchen",
   "calendar.meet.verify": "Besprechungsstatus prüfen",
   "calendar.scheduling.zone": "Ortszeit ({zone})",
+  "calendar.scheduling.scope": "Hier können Sie nur Ihren eigenen Kalender prüfen. Legen Sie die Zeit für andere Teilnehmende manuell fest.",
   "calendar.scheduling.unavailable": "Hier lässt sich nur Ihr eigener Kalender prüfen. Verwenden Sie Ihre E-Mail-Adresse oder wählen Sie die Zeit manuell.",
   "calendar.scheduling.invalid": "Wählen Sie einen gültigen Zeitraum und gültige Arbeitszeiten. Das Ende muss nach dem Beginn liegen.",
   "calendar.scheduling.none": "In diesen Arbeitszeiten wurden keine Zeitfenster gefunden.",

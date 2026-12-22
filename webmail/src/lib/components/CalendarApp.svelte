@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, tick } from 'svelte';
+	import { SvelteDate } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 
 	import { user } from '$lib/stores/auth';
@@ -165,7 +166,6 @@
 	})();
 	function validTz(tz: string): boolean {
 		if (!tz) return false;
-		// ponytail: locale literal is fine here — output is discarded, this only probes tz validity.
 		try { new Date().toLocaleString(localeCode(), { timeZone: tz }); return true; }
 		catch { return false; }
 	}
@@ -287,6 +287,14 @@
 	function openDay(date: Date) {
 		selectedCell = date;
 		openCreateModal(date, null);
+	}
+
+	function switchView(mode: (typeof views)[number]['value']) {
+		if (selectedCell && $viewMode === 'month') {
+			selectedDate.set(selectedCell);
+			selectedCell = null;
+		}
+		viewMode.set(mode);
 	}
 
 	function dateLabel(date: Date) {
@@ -633,9 +641,9 @@
 	function openCreateModal(date: Date | null, hour: number | null) {
 		modalMode = 'create';
 		editingEvent = null;
-		const start = new Date(date ?? $selectedDate);
+		const start = new SvelteDate((date ?? selectedCell ?? $selectedDate).getTime());
 		start.setHours(hour ?? 9, 0, 0, 0);
-		const end = new Date(start);
+		const end = new SvelteDate(start.getTime());
 		end.setHours(start.getHours() + 1);
 		form = {
 			title: '',
@@ -914,7 +922,7 @@
 		if (!form.title.trim()) invalid('title', 'calendar.editor.title_required');
 		if (!form.startDate) invalid('startDate', 'calendar.editor.start_required');
 		if (!form.endDate) invalid('endDate', 'calendar.editor.end_required');
-		const original = editingEvent?.isAllDay === form.allDay ? editingEvent : null;
+		const original = !!editingEvent?.isAllDay === form.allDay ? editingEvent : null;
 		const start = readLocalMinute(`${form.startDate}T${form.allDay ? '00:00' : form.startTime}`, original?.start);
 		const end = readLocalMinute(`${form.endDate}T${form.allDay ? '00:00' : form.endTime}`, original?.end);
 		if (!start) invalid(form.allDay ? 'startDate' : 'startTime', 'calendar.editor.start_invalid');
@@ -1100,9 +1108,9 @@
 	}
 
 	function openSchedulingModal() {
-		const from = new Date($selectedDate);
+		const from = new SvelteDate((selectedCell ?? $selectedDate).getTime());
 		from.setHours(0, 0, 0, 0);
-		const to = new Date(from);
+		const to = new SvelteDate(from.getTime());
 		to.setDate(to.getDate() + 1);
 		openSchedule(from, to, $user?.email ?? '');
 	}
@@ -1113,7 +1121,7 @@
 			void showDialogError(t('calendar.editor.start_invalid'), form.startDate ? 'startTime' : 'startDate');
 			return;
 		}
-		const to = new Date(from);
+		const to = new SvelteDate(from.getTime());
 		to.setDate(to.getDate() + 7);
 		openSchedule(from, to, form.attendees || $user?.email || '');
 	}
@@ -1378,7 +1386,7 @@
 			// to exact instants, including offset changes, before asking the
 			// server for its ranked slots within the window.
 			const slots: FreeSlot[] = [];
-			const day = new Date(start);
+			const day = new SvelteDate(start.getTime());
 			day.setHours(0, 0, 0, 0);
 			while (day < end && slots.length < 20) {
 				const key = localDayKey(day);
@@ -1535,7 +1543,7 @@
 	{/snippet}
 
 	{#snippet sidebar()}
-		{@render calendarSettings(editorId + '-zone')}
+		{@render calendarSettings('cal-tz2')}
 	{/snippet}
 
 	{#snippet main()}
@@ -1554,11 +1562,16 @@
 				<div class="view-toggle">
 					{#each views as view (view.value)}
 						<Button variant={$viewMode === view.value ? 'primary' : 'ghost'} size="sm"
-							aria-pressed={$viewMode === view.value} onclick={() => viewMode.set(view.value)}>{view.label}</Button>
+							aria-pressed={$viewMode === view.value} onclick={() => switchView(view.value)}>{view.label}</Button>
 					{/each}
 				</div>
 				<div class="compact-view">
-					<Select aria-label={t('calendar.view')} bind:value={$viewMode} options={[...views]} />
+					<Select aria-label={t('calendar.view')} value={$viewMode} options={[...views]}
+						onchange={(e) => {
+							const value = e.currentTarget.value;
+							const view = views.find((entry) => entry.value === value);
+							if (view) switchView(view.value);
+						}} />
 				</div>
 			</div>
 			{#if eventsStore.loading}
@@ -2107,7 +2120,8 @@
 	<p class="schedule-zone">{t('calendar.scheduling.zone', { zone: localZone })}</p>
 	<form oninput={resetScheduleResults} onsubmit={(e) => { e.preventDefault(); handleFindFreeSlots(); }}>
 		<div class="form-group">
-			<Input label={t('calendar.scheduling.attendees')} bind:value={schedulingAttendees} placeholder={t('calendar.attendees_placeholder')} />
+			<Input label={t('calendar.scheduling.attendees')} hint={t('calendar.scheduling.scope')}
+				bind:value={schedulingAttendees} placeholder={t('calendar.attendees_placeholder')} />
 		</div>
 		<div class="form-row">
 			<div class="form-group">
@@ -2419,8 +2433,8 @@
 		overflow-wrap: anywhere;
 	}
 	.cal-dot {
-		width: 10px;
-		height: 10px;
+		width: calc(var(--space-2) + var(--space-0-5));
+		height: calc(var(--space-2) + var(--space-0-5));
 		border-radius: var(--radius-full);
 		flex-shrink: 0;
 	}
@@ -2459,11 +2473,11 @@
 	.opt-group {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: var(--space-1);
 	}
 	.tz2-select {
 		height: var(--control-height);
-		padding: 0 8px;
+		padding: 0 var(--space-2);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		color: var(--text-primary);
@@ -2505,26 +2519,27 @@
 	.compact-view, .compact-tools {
 		display: none;
 	}
+
 	@container (max-width: 1050px) {
 		.wide-tools { display: none; }
 		.compact-tools { display: flex; }
 	}
+
 	@container (max-width: 640px) {
 		.view-toggle { display: none; }
 		.compact-view { display: block; }
 		.toolbar { padding-inline: var(--space-2); }
 	}
+
 	@container (max-width: 460px) {
 		.nav { display: contents; }
-		.nav-title { margin-inline-start: 0; }
-		.compact-view { max-width: 50%; }
 		.toolbar {
 			display: grid;
 			grid-template-columns: auto 1fr auto;
 			gap: var(--space-1);
 		}
-		.nav-title { grid-area: 1 / 1 / 2 / 4; max-width: 50%; overflow-wrap: anywhere; }
-		.compact-view { grid-area: 1 / 1 / 2 / 4; justify-self: end; }
+		.nav-title { grid-area: 1 / 1 / 2 / 4; max-width: 50%; margin-inline-start: 0; overflow-wrap: anywhere; }
+		.compact-view { grid-area: 1 / 1 / 2 / 4; justify-self: end; max-width: 50%; }
 	}
 
 	/* — Error / Loading — */
@@ -2635,13 +2650,15 @@
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
+
 	@container (max-width: 640px) {
 		.month-day { padding: 0; }
 		.month-cell { justify-content: center; }
 		.more-events { text-align: center; }
 	}
+
 	@media (max-width: 767px), (pointer: coarse) {
-		.month-cell, .event-pill, .more-events, .hour-slot, .agenda-item,
+		.month-cell, .event-pill, .more-events, .hour-slot, .time-label, .agenda-item,
 		.calendar-shell :global(.sj-btn), .calendar-shell :global(.sj-iconbtn),
 		.calendar-shell :global(.sj-dialog__close), .tz2-select {
 			min-height: var(--touch-target-min);
@@ -2650,6 +2667,7 @@
 			min-width: var(--touch-target-min);
 		}
 	}
+
 	@media (forced-colors: active) {
 		.month-day, .day-header, .toolbar { border-color: ButtonBorder; }
 		.today .day-num { border: 2px solid CanvasText; }
@@ -2673,7 +2691,7 @@
 		overflow: auto;
 	}
 	.time-gutter {
-		width: 50px;
+		width: calc(var(--space-12) + var(--space-0-5));
 		flex-shrink: 0;
 		border-right: 1px solid var(--border-default);
 		padding-top: var(--space-10);
@@ -2690,13 +2708,13 @@
 		flex: 1;
 		position: relative;
 		border-right: 1px solid var(--border-default);
-		min-width: 100px;
+		min-width: calc(var(--space-12) * 2 + var(--space-1));
 	}
 	.day-column.today {
 		background: var(--surface-selected);
 	}
 	.day-column-header {
-		height: 40px;
+		height: var(--space-10);
 		display: flex;
 		flex-direction: column;
 		align-items: center;
@@ -2714,8 +2732,8 @@
 	.day-number.highlight {
 		background: var(--accent);
 		color: var(--text-inverse);
-		width: 24px;
-		height: 24px;
+		width: var(--space-6);
+		height: var(--space-6);
 		border-radius: var(--radius-full);
 		display: flex;
 		align-items: center;
@@ -2724,7 +2742,7 @@
 	.hour-slot {
 		display: block;
 		width: 100%;
-		height: 40px;
+		height: var(--space-10);
 		border: none;
 		border-bottom: 1px solid var(--border-subtle);
 		background: none;
@@ -2740,9 +2758,9 @@
 	}
 	.timed-event {
 		position: absolute;
-		left: 2px;
-		right: 2px;
-		padding: 2px 6px;
+		left: var(--space-0-5);
+		right: var(--space-0-5);
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-xs);
 		font-size: var(--text-2xs);
 		overflow: hidden;
@@ -2766,16 +2784,16 @@
 		bottom: 0;
 		left: 0;
 		right: 0;
-		height: 6px;
+		height: calc(var(--space-1) + var(--space-0-5));
 		cursor: ns-resize;
 		touch-action: none;
 	}
 	.allday-event {
 		position: absolute;
-		left: 2px;
-		right: 2px;
-		top: 42px;
-		padding: 2px 6px;
+		left: var(--space-0-5);
+		right: var(--space-0-5);
+		top: calc(var(--space-10) + var(--space-0-5));
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-xs);
 		font-size: var(--text-2xs);
 		border: none;
@@ -2819,8 +2837,8 @@
 		background: var(--surface-hover);
 	}
 	.color-bar {
-		width: 4px;
-		border-radius: 2px;
+		width: var(--space-1);
+		border-radius: var(--radius-xs);
 		flex-shrink: 0;
 	}
 	.agenda-info {
@@ -2856,11 +2874,11 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--space-2);
-		margin-top: 4px;
+		margin-top: var(--space-1);
 	}
 	.rsvp-count {
 		font-size: var(--text-xs);
-		padding: 2px 6px;
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-sm);
 		background: var(--surface-sunken);
 		color: var(--text-caption);
@@ -2869,13 +2887,13 @@
 	.rsvp-count.tentative { background: var(--warning-bg); color: var(--warning-fg); }
 	.rsvp-count.declined { background: var(--danger-bg); color: var(--danger-fg); }
 	.attendee-list {
-		margin-top: 4px;
+		margin-top: var(--space-1);
 	}
 	.attendee {
 		display: flex;
 		flex-wrap: wrap;
 		justify-content: space-between;
-		padding: 4px 0;
+		padding: var(--space-1) 0;
 		border-bottom: 1px solid var(--border-subtle);
 	}
 	.attendee-meta {
@@ -2890,7 +2908,7 @@
 	}
 	.rsvp-status {
 		font-size: var(--text-xs);
-		padding: 2px 6px;
+		padding: var(--space-0-5) calc(var(--space-1) + var(--space-0-5));
 		border-radius: var(--radius-sm);
 		text-transform: capitalize;
 	}
@@ -2906,7 +2924,7 @@
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
-		margin-bottom: 4px;
+		margin-bottom: var(--space-1);
 	}
 	.event-color-controls {
 		display: flex;
@@ -2914,8 +2932,8 @@
 		gap: var(--space-2);
 	}
 	.event-color-input {
-		width: 40px;
-		height: 32px;
+		width: var(--space-10);
+		height: var(--control-height);
 		padding: 0;
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-xs);
@@ -2959,7 +2977,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1);
-		padding: 2px var(--space-2);
+		padding: var(--space-0-5) var(--space-2);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-pill, var(--radius-sm));
 		font-size: var(--text-sm);
@@ -3015,7 +3033,7 @@
 		margin-top: var(--space-3);
 		border-top: 1px solid var(--border-default);
 		padding-top: var(--space-3);
-		max-height: 350px;
+		max-height: min(50vh, var(--drawer-width-compact));
 		overflow-y: auto;
 	}
 	.slots-list h3 {
@@ -3036,7 +3054,7 @@
 		border-radius: var(--radius-md);
 		background: var(--surface-card);
 		cursor: pointer;
-		margin-bottom: 6px;
+		margin-bottom: calc(var(--space-1) + var(--space-0-5));
 		text-align: left;
 		font-size: var(--text-xs);
 		transition: border-color var(--duration-fast);
@@ -3054,7 +3072,7 @@
 		display: flex;
 		flex-direction: column;
 		align-items: flex-end;
-		gap: 2px;
+		gap: var(--space-0-5);
 		flex-shrink: 0;
 	}
 	.slot-score {
@@ -3073,7 +3091,7 @@
 		font-size: var(--text-2xs);
 		color: var(--warning-fg);
 		background: var(--warning-bg);
-		border-radius: 3px;
-		padding: 0 4px;
+		border-radius: var(--radius-xs);
+		padding: 0 var(--space-1);
 	}
 </style>

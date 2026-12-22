@@ -34,6 +34,7 @@ import {
 	rsvpOnBehalf,
 	proposeNewTime,
 	findFreeSlots,
+	readCalendarEvent,
 	updateOccurrence,
 	listResources,
 	sendMeetingUpdate,
@@ -115,6 +116,24 @@ describe('calendar store — A3 actions', () => {
 			userIds: ['901'], start: '2020-06-15T00:00:00Z', end: '2020-06-16T00:00:00Z',
 			durationMinutes: 30, maxSlots: 5
 		})).resolves.toEqual(slots);
+	});
+
+	it('distinguishes empty slots from a method error (#899)', async () => {
+		const query = { userIds: ['901'], start: '2026-06-15T00:00:00Z', end: '2026-06-16T00:00:00Z' };
+		await expect(findFreeSlots(query)).resolves.toEqual([]);
+		vi.mocked(client.calendarEventQueryFreeSlots).mockResolvedValueOnce({
+			type: 'invalidArguments', description: 'Invalid work hours'
+		});
+		await expect(findFreeSlots(query)).rejects.toThrow('Invalid work hours');
+	});
+
+	it('verifies a meeting only against the intended calendar event (#899)', async () => {
+		const other = { id: '31', calendarId: '1', start: '2026-06-15T10:00:00Z', isMeeting: true };
+		const target = { ...other, id: '32', isMeeting: false };
+		vi.mocked(client.calendarEventGet).mockResolvedValueOnce([other, target]).mockResolvedValueOnce([other]);
+		await expect(readCalendarEvent('32')).resolves.toEqual(target);
+		await expect(readCalendarEvent('32')).resolves.toBeUndefined();
+		expect(client.calendarEventGet).toHaveBeenCalledWith(['32']);
 	});
 
 	it('updateOccurrence passes the scope through', async () => {

@@ -632,6 +632,7 @@ const en: Record<string, string> = {
   "calendar.meet.retry": "Retry meeting",
   "calendar.meet.verify": "Check meeting status",
   "calendar.scheduling.zone": "Local time ({zone})",
+  "calendar.scheduling.scope": "Checks your own calendar only. You can set a time manually for other attendees.",
   "calendar.scheduling.unavailable": "Only your own calendar can be checked here. Use your own email or set the time manually.",
   "calendar.scheduling.invalid": "Choose a valid time range and working hours. End times must follow start times.",
   "calendar.scheduling.none": "No slots found during these working hours.",
