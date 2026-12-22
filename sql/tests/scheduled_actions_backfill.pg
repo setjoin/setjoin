@@ -1,9 +1,7 @@
--- scheduled_actions_backfill.pg: Task 6 — legacy timer migration + side-channel drop.
--- Asserts (a) tags.timer_type is gone, (b) the subsumed cron wrappers no longer
--- exist, and (c) backfill_scheduled_actions() materializes a `snooze` action for a
--- legacy snooze message_tags row that has no corresponding scheduled_action.
+-- #756.19 and the Scheduled Actions contract in sql/DOX.md. A legacy tag is
+-- informational. Only an explicit snooze schedules or replaces a wake-up.
 BEGIN;
-SELECT plan(8);
+SELECT plan(17);
 
 -- (a) the V025 side-channel is dropped.
 SELECT hasnt_column('tags', 'timer_type', 'tags.timer_type side-channel dropped');
@@ -13,8 +11,7 @@ SELECT hasnt_function('process_message_timers',    'process_message_timers remov
 SELECT hasnt_function('process_snoozed_messages',  'process_snoozed_messages removed');
 SELECT hasnt_function('process_scheduled_messages','process_scheduled_messages removed');
 
--- (c) backfill shape: a legacy snooze message_tags row with a future snooze_until
--- and NO matching scheduled_action gets one created.
+-- (c) A pre-cutover tag by itself must not cause a deferred action.
 INSERT INTO domains (name, is_local) VALUES ('bkf.test', TRUE) ON CONFLICT (name) DO NOTHING;
 INSERT INTO users (id, username, domain_id, email, display_name, password_hash, must_change_password)
 VALUES (196101, 'bkf', (SELECT id FROM domains WHERE name='bkf.test'),
@@ -36,24 +33,44 @@ ON CONFLICT (id, received_at) DO NOTHING;
 INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary, snooze_until)
 SELECT 96101, m.received_at, t.id, 'snooze', FALSE, now() + interval '4 hours'
 FROM tags t, messages m
-WHERE m.id=96101 AND t.mailbox_id=96101 AND t.name='Snoozed' ON CONFLICT DO NOTHING;
+WHERE m.id=96101 AND m.mailbox_id=96101 AND t.mailbox_id=m.mailbox_id AND t.name='Snoozed'
+ON CONFLICT DO NOTHING;
+
+CREATE TEMP VIEW _bkf_tags AS
+  SELECT mt.snooze_until FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
+  WHERE t.mailbox_id=96101 AND t.name='Snoozed' AND t.exclusive_group='snooze'
+    AND mt.message_id=96101 AND mt.received_at=now()-interval '1 hour';
+CREATE TEMP VIEW _bkf_wakes AS
+  SELECT fire_at, status='pending' AND dedup_key IS NULL
+    AND payload=jsonb_build_object('message_id',96101,'received_at',now()-interval '1 hour') AS valid
+  FROM scheduled_actions WHERE action_kind='snooze' AND mailbox_id=96101;
 
 SELECT is(
-  (SELECT count(*) FROM scheduled_actions WHERE action_kind='snooze' AND mailbox_id=96101),
-  0::BIGINT, 'no snooze action exists before backfill');
+  (SELECT array_agg(snooze_until) FROM _bkf_tags), ARRAY[now()+interval '4 hours'],
+  'a single unpaired future snooze tag is present');
+SELECT is((SELECT count(*) FROM _bkf_wakes),0::bigint,'the tag alone enqueues nothing');
 
-SELECT lives_ok($$ SELECT backfill_scheduled_actions() $$, 'backfill runs');
+SELECT lives_ok($$SELECT message_snooze(96101,96101,now()+interval '4 hours')$$,
+  'the owner explicitly schedules the tagged message');
+SELECT is((SELECT array_agg(fire_at) FROM _bkf_wakes),ARRAY[now()+interval '4 hours'],
+  'the owner has one wake-up at the requested time');
+SELECT ok((SELECT bool_and(valid) FROM _bkf_wakes),'the pending action carries the exact message partition key');
 
-SELECT is(
-  (SELECT count(*) FROM scheduled_actions WHERE action_kind='snooze' AND mailbox_id=96101
-     AND (payload->>'message_id')::BIGINT = 96101),
-  1::BIGINT, 'legacy snooze backfilled into scheduled_actions');
+SELECT lives_ok($$SELECT message_snooze(96101,96101,now()+interval '4 hours')$$,
+  'repeating the same explicit snooze succeeds');
+SELECT is((SELECT array_agg(fire_at) FROM _bkf_wakes),ARRAY[now()+interval '4 hours'],
+  'repeating a snooze leaves exactly one wake-up');
+SELECT ok((SELECT bool_and(valid) FROM _bkf_wakes),'the repeated action retains its reference and pending status');
 
--- Idempotent: a second backfill does not duplicate.
-SELECT backfill_scheduled_actions();
-SELECT is(
-  (SELECT count(*) FROM scheduled_actions WHERE action_kind='snooze' AND mailbox_id=96101),
-  1::BIGINT, 'backfill is idempotent (no duplicate)');
+SELECT lives_ok($$SELECT message_snooze(96101,96101,now()+interval '6 hours')$$,
+  'the owner changes the wake-up time');
+SELECT is((SELECT array_agg(fire_at) FROM _bkf_wakes),ARRAY[now()+interval '6 hours'],
+  'the new wake-up replaces the old one');
+SELECT ok((SELECT bool_and(valid) FROM _bkf_wakes),'the replacement is pending for the same partition key');
+SELECT is((SELECT array_agg(snooze_until) FROM _bkf_tags),ARRAY[now()+interval '6 hours'],
+  'a single tag mirrors the replacement time');
+SELECT is((SELECT count(*) FROM scheduled_actions WHERE mailbox_id=96101 AND action_kind IN ('send','dsn')),
+  0::bigint,'snoozing creates no delivery actions');
 
 SELECT * FROM finish();
 ROLLBACK;

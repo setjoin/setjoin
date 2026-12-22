@@ -236,7 +236,7 @@ Allocate the next consecutive version after the last active file in `dbschema/`.
 - V076 collapses `mailboxes.type` to `personal`-only (satellite-table role model).
 - V077 introduced `user_app_entitlements` and the original [B8 entitlement checks](#app-entitlements-b8).
 - V078 adds `messages.list_id` column, `normalize_list_id()` IMMUTABLE helper, partial index `messages_mailbox_list_idx`, and `feature.newsletter_bundles` toggle (B5.1). Also drops old deliver()/import_message() overloads that lacked the `p_list_id` parameter.
-- V080 (A6 — Scheduled Actions) creates the `scheduled_actions` + `scheduled_action_log` tables, the `reminders` ledger + `mailboxes.jmap_reminder_state`, and the `outbound_queue_hot.dedup_key` egress-idempotency column (all in `schema/053_scheduled_actions.sql`); runs the one-shot `backfill_scheduled_actions()` migrating legacy snooze/scheduled `message_tags` rows into `scheduled_actions`; and **drops the V025 `tags.timer_type` side-channel** + the subsumed cron wrappers (`process_message_timers` / `process_snoozed_messages` / `process_scheduled_messages`). The `timer_type` column still ships in `schema/019_tags.sql`/V025 because those run before V080; V080 removes it after the backfill, so a fresh load ends without it.
+- The historical V080 cutover populated scheduled actions once and removed the timer side channel and three older cron entry points. Current installs start at V001 and [remove that backfill in V005](#v005-retired-entry-points) without running it.
 - V081 (Track A — read-receipt privacy) adds `user_notification_prefs.read_receipt_policy TEXT NOT NULL DEFAULT 'ask' CHECK (read_receipt_policy IN ('ask','always','never'))` and the STABLE `get_read_receipt_policy(p_user_id)` resolver (reads the global `device_fingerprint IS NULL` row, default `'ask'`). The reducer `send_read_receipt()` enforces it as a hard gate (see Outbound sending).
 - V082 (A1 — compose parity) adds `user_signatures.default_for TEXT NOT NULL DEFAULT 'none' CHECK (default_for IN ('new','reply','both','none'))` — the new-vs-reply default discriminator. The atomic single-role flip is the `set_signature_default` reducer (see User signatures). The `user_signatures` table is **migration-only** (frozen homes V051 = CREATE TABLE, V082 = this column); it has no `schema/` mirror (see D1 — the hybrid was deferred because V051 is a bare CREATE TABLE that would collide on fresh load), so it is not a convergence target.
 - V083 (A2 — triage parity + Archive + LINK-PROTECT egress) adds: `messages.flag_due_at`/`flag_reminder_at` (follow-up flag instants; A6's scan fires them) + partial reminder index; the `quick_steps` table (per-mailbox action macros) loaded by `reducers/quick_steps.sql` (`quick_step_{list,set,delete,apply}` + the `quick_step_action_allowed` allowlist guard, errors `BZ040`–`BZ043`); and `outbound_queue`/`outbound_queue_hot.forward_unwrap_links BOOLEAN` (set by `apply_action`'s `forward_to` branch; the Go egress un-rewrites link-protect redirects on forward — `linkprotect.UnwrapMessageBody`). The Archive **view** is read-side only: `jmap_email_query`'s `inArchive` filter (no location-group tag); `jmap_email_set_update`/`jmap_email_get` carry the `flagDueAt`/`flagReminderAt` patch+projection. R4 is by `p_mailbox_id` propagation (no native RLS), consistent with the repo's DATABASE_SECURITY model.
@@ -391,10 +391,9 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 | `reducers/offline_device_deny.sql` | `offline_device_deny(p_actor_user_id, p_device_id) RETURNS VOID` — admin deny: `pending → denied` only (an already-approved device cannot be "denied"; use revoke). BZ100 on illegal transition. Notifies user. `-- deps: app_notify`. |
 | `reducers/offline_device_revoke.sql` | `offline_device_revoke(p_actor_user_id, p_device_id) RETURNS VOID` — admin revoke: `approved → revoked`. Pushes `offline.wipe` payload (fast path; durable deny is the `revoked` state itself) on the owner's shared `tag:{mailbox}` channel, which fans out to EVERY connected session — so the payload's `deviceId` is the TARGETING key. It is the canonical `devices.id` (`user_devices.device_id` FK) — the only id the client can read about itself (native secure store `'device_id'` / `X-Device-ID`); pushing `user_devices.id` would match nothing. `webmail/src/lib/offline/wipe.ts` fires the wipe only on the device whose own `devices.id` matches (a sibling no-ops). Guarded: a NULL `device_id` skips the push (durable revoked-state deny still holds) rather than emitting a NULL `deviceId` the client reads as all-devices. An absent `deviceId` is the explicit all-my-devices wipe. BZ100 on illegal transition. `-- deps: app_notify`. |
 | `reducers/offline_device_wipe_ack.sql` | `offline_device_wipe_ack(p_mailbox_id, p_device_id) RETURNS VOID` — user wipe-ack (#2b, V041). Native client confirms it dropped the offline-core `'mail'` store + destroyed its key after receiving an `offline.wipe` push. Sets `user_devices.wipe_acked_at = now()` (audit trail / telemetry only; the durable deny is `offline_approval='revoked'`). `p_device_id` is the canonical `devices.id` the client echoes back from the push (keys `user_devices` on `device_id`, not `id`). R3: `user_id = account_scope(p_mailbox_id).user_id` in the same UPDATE WHERE as `device_id = p_device_id` — no TOCTOU. BZ101 on unknown device or owner mismatch. `-- deps: account_scope`. |
-| `reducers/offline_device_opt_in.sql` | `offline_device_opt_in(p_mailbox_id, p_device_id, p_opt_in, p_window_days) RETURNS VOID` — user per-device offline toggle + window choice. R3: ownership in the WHERE clause (a device of another user matches zero rows; no TOCTOU). Notifies the user's own channel so other tabs refresh. `-- deps: account_scope, app_notify`. |
 | `reducers/offline_effective_policy_snapshot.sql` | Resolve the winning user, group or global offline policy. `syncQoS` carries the device preferences, effective network and attachment ceilings, background admission, and policy sources. |
 | `reducers/offline_policy_set_v2.sql` | Upsert the offline policy including background admission and network/prefetch ceilings. The ten-argument writer preserves those fields under a row lock. V313 removes the charging and rollout columns and former writer signature. |
-| `reducers/offline_device_set_preferences.sql` | Canonical E1 per-device preference write. Account-derived owner scope is in the same UPDATE; the legacy opt-in reducer preserves new fields. |
+| `reducers/offline_device_set_preferences.sql` | Set only opt-in to retain the current window and QoS, or supply the complete form to set a policy-capped window. The UPDATE checks the account-derived user and device together. An unknown mailbox or a missing or foreign device returns BZ100 without an audit or notification. |
 | `reducers/offline_sync_policy_preview.sql` | Admin-only live preview over the same snapshot resolver. Actor scope is checked before target lookup and unauthorized substitutions return opaque BZ002. |
 | `tests/connectivity_aware_sync.pg` | Tests effective MDM and per-device preferences, precedence, preserved settings, cross-user isolation, preview authorization and retired schema fields. |
 | `tests/effective_capabilities.pg` | pgTAP coverage for default-allow, entitlement/global-toggle gates, feature projections including default-on `external_labels`, and account scoping |
@@ -480,7 +479,7 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 - **Reminders surface**: `reminders` ledger (`schema/053`, UNIQUE `(mailbox_id, source_type, source_id, fire_at)` = fire-once), `mailboxes.jmap_reminder_state`. `reducers/reminders_scan.sql` `scan_due_reminders()` (cron `scan-due-reminders` @every 1m) enqueues `remind` actions for due sources (flag branch guarded behind a `messages.flag_due_at` column-exists check until A2 lands; **relative-duration VALARM triggers + RRULE recurrence are DEFERRED** — A6 fires absolute triggers + non-recurring fire-times only). `reducers/reminders_get.sql` `reminders_get()` (Reminder/get). `reducers/reminders_actions.sql` `reminder_dismiss` / `reminder_dismiss_all` / `reminder_snooze` (window actions; owner-scoped R3; `BZ038` not-found/ownership, `BZ039` past-snooze; bump+push via `bump_reminder_state`).
 - **Admin**: `reducers/scheduled_actions_admin.sql` `failed_scheduled_actions(p_limit)` — cross-mailbox observability over terminal-failed actions ("why didn't my scheduled mail send"); admin-gated at the Go route layer (RequireAdmin, same model as `mailbox_effective_type`).
 - **BZ codes**: BZ036 (bad action_kind), BZ037 (fire_at required), BZ038 (reminder not found/ownership), BZ039 (reminder past-snooze).
-- **Backfill / cutover**: `backfill_scheduled_actions()` (in V080) materializes a `scheduled_action` per legacy future snooze/scheduled `message_tags` row. The `tags.timer_type` side-channel + the `process_message_timers`/`process_snoozed_messages`/`process_scheduled_messages` wrappers are dropped by V080.
+- [V005](#v005-retired-entry-points) drops the historical backfill. Use `message_snooze` and `message_schedule` for explicit writes. A tag alone does not authorize creating work.
 
 ### Scheduled send / undo send
 
@@ -1449,15 +1448,26 @@ Focused authority tests:
 `mail_work_digest_delivery.pg`, `mail_work_internal_actions.pg`, `mail_drafts.pg`, and
 `identity_source_rebind.pg`.
 
-R3 checkpoint publication retains the original six-argument
-`migration_checkpoint_commit` for previous binaries and adds
+### V005 retired entry points
+
+[V005](dbschema/V005__retire_legacy_adapters.sql) removes the six-argument
+`migration_checkpoint_commit`, `offline_device_opt_in` and
+`backfill_scheduled_actions()`. Upgrade callers first. V001 supplies the
+backfill before fresh reducer replay. V005 never runs it, changes tags or
+schedules a send. An installed V004 needs both current writers, even when
+one or more obsolete functions are already absent. Reconcile deviations in
+the signatures, function bodies, authority, grants or dependencies before
+retrying. The stored caller check can reject a comment. Check external
+callers and dynamic SQL separately. See the [upgrade tests](../server/bins/mailctl/DOX.md#direct-database-commands-354).
+
+R3 checkpoint publication uses
 `migration_checkpoint_commit_v2(job, durable_scope, legacy_scope, kind, value,
 generation, count)`. V2 validates provider cursor shape, generation-fences the
 write, and under one `migration_jobs` row lock publishes one fully applied closed
-page plus its old-readable `resume_cursor` projection. EWS uses stable folder ID
-as the durable scope and display name only for the legacy delta key; IMAP keeps
-canonical `uid`/tolerant `lastUID`, and M365 keeps its category scope. Test:
-[checkpoint and identity cases](tests/migration_source_identity.pg).
+page and the `resume_cursor` projection that recovery reads. EWS uses a
+stable folder ID for the durable scope and the display name for its delta
+key. IMAP accepts both `uid` and `lastUID`. M365 keeps its category scope.
+See [source identity checks](tests/migration_source_identity.pg).
 
 ### Connectivity-aware sync E1 (`dbschema/V209`–`V210`)
 
@@ -1467,12 +1477,12 @@ attachment-prefetch admission. V210 is the generated finite-registry projection;
 seed-before-projection ordering is required. `offline_effective_policy_snapshot`
 is the single full resolver. `offline_effective_policy` preserves the exact legacy
 five-key JSON while either feature flag is OFF; `offline_sync_policy_preview`
-authorizes the live actor before resolving any requested mailbox/device. Legacy
-`offline_policy_set` and `offline_device_opt_in` signatures remain wrappers that
-preserve V209 fields. Canonical writes are `offline_policy_set_v2` and
-`offline_device_set_preferences`; every device mutation scopes ownership through
-`account_scope` in the same statement. Focused proof:
-`tests/connectivity_aware_sync.pg`.
+authorizes the live actor before resolving any requested mailbox/device.
+`offline_policy_set` still preserves the V209 fields when calling
+`offline_policy_set_v2`. Use `offline_device_set_preferences` for all
+per-device writes. It checks the device against the user resolved through
+`account_scope`. See [policy checks](tests/connectivity_aware_sync.pg)
+and [owner and window checks](tests/offline_device_opt_in.pg).
 
 **R4 durable webhook publication (V211–V212, DEFAULT OFF).** V211 adds the
 fail-closed `webhook_subscriptions.scope` (`self` for every old row) and the
