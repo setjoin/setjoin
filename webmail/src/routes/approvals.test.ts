@@ -275,7 +275,7 @@ describe('Approvals App', () => {
 		expect(onDecision).not.toHaveBeenCalled();
 		await fireEvent.input(expires, { target: { value: initial } });
 		await fireEvent.click(submit);
-		const receipt = await screen.findByRole('status');
+		const receipt = await screen.findByRole('status', { name: `Request approved: ${PENDING_ROW.subject}` });
 		expect(receipt).toHaveTextContent('Request approved');
 		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
 		expect(onDecision).toHaveBeenCalledOnce();
@@ -298,7 +298,7 @@ describe('Approvals App', () => {
 		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeDisabled();
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'No access' } });
 		await fireEvent.click(screen.getByRole('button', { name: /^Deny:/ }));
-		const receipt = await screen.findByRole('status');
+		const receipt = await screen.findByRole('status', { name: `Request denied: ${PENDING_ROW.subject}` });
 		expect(receipt).toHaveTextContent('Request denied');
 		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
 		expect(onDecision).toHaveBeenCalledOnce();
@@ -325,7 +325,7 @@ describe('Approvals App', () => {
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(reads).toBe(2);
 		await fireEvent.click(screen.getByRole('button', { name: /^Approve:/ }));
-		const receipt = await screen.findByRole('status');
+		const receipt = await screen.findByRole('status', { name: `Request approved: ${PENDING_ROW.subject}` });
 		expect(receipt).toHaveTextContent('Request approved');
 		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
 		reply(Response.json(rows));
@@ -384,7 +384,7 @@ describe('Approvals App', () => {
 		await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
 		expect(cancel.mock.calls[0][0]).toMatch(/\/api\/me\/approvals\/2\/cancel$/);
 		expect(cancel.mock.calls[0][1].body).toBeUndefined();
-		const receipt = await screen.findByRole('status');
+		const receipt = await screen.findByRole('status', { name: `${t('approvals.decision.race')}: ${SELF_ROW.subject}` });
 		expect(receipt).toHaveTextContent(t('approvals.decision.race'));
 		expect(receipt).toHaveTextContent(SELF_ROW.subject);
 		expect(screen.queryByRole('button', { name: 'Cancel request' })).not.toBeInTheDocument();

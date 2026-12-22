@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import CalendarApp from './CalendarApp.svelte';
 import ContactsApp from './ContactsApp.svelte';
@@ -1010,6 +1010,9 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				await screen.findByText('Task Initial Item');
 				h.setHoldTaskQueries(true);
 				await fireEvent.click(screen.getByRole('button', { name: 'Delete task — Task Initial Item' }));
+				expect(h.pendingTaskQuery).toHaveLength(0);
+				const confirmDialog = screen.getByRole('dialog', { name: 'Delete task — Task Initial Item' });
+				await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete' }));
 				await waitFor(() => expect(h.pendingTaskQuery).toHaveLength(1));
 				tasks.unmount();
 				if (phase === 'before-feedback-disposed') resetWebmailSyncRuntimeForTests();

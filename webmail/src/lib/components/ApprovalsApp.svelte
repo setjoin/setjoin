@@ -27,6 +27,7 @@
 	let tab = $state<'pending' | 'my_requests'>('pending');
 	let selectedId = $state<number | null>(null);
 	let pendingById = $state<Record<string, ApprovalAction>>({});
+	let uncertainById = $state<Record<string, ApprovalAction>>({});
 	let decideErrorsById = $state<Record<string, string>>({});
 	let draftsById = $state<Record<string, string>>({});
 	let notices = $state<DecisionNotice[]>([]);
@@ -52,11 +53,11 @@
 	});
 	let selectedKey = $derived(selectedId === null ? null : String(selectedId));
 	let selectedDraft = $derived(selectedKey === null ? '' : draftsById[selectedKey] ?? '');
-	let selectedDeciding = $derived(selectedKey === null ? null : pendingById[selectedKey] ?? null);
+	let selectedDeciding = $derived(selectedKey === null ? null : pendingById[selectedKey] ?? uncertainById[selectedKey] ?? null);
 	let selectedDecideError = $derived(selectedKey === null ? '' : decideErrorsById[selectedKey] ?? '');
 
 	function isCurrentOwner(owner: string): boolean {
-		return session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
+		return owner !== '' && session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
 	}
 
 	function omitKey<T>(source: Record<string, T>, key: string): Record<string, T> {
@@ -70,10 +71,16 @@
 		decideErrorsById = { ...decideErrorsById, [String(id)]: message };
 	}
 
+	function lockUncertain(id: number, action: ApprovalAction, message: string) {
+		setDecisionError(id, message);
+		uncertainById = { ...uncertainById, [String(id)]: action };
+	}
+
 	function clearDraftState(id: number) {
 		const key = String(id);
 		draftsById = omitKey(draftsById, key);
 		decideErrorsById = omitKey(decideErrorsById, key);
+		uncertainById = omitKey(uncertainById, key);
 	}
 
 	function showNotice(id: number, message: string) {
@@ -111,6 +118,7 @@
 		selectedId = null;
 		showDetail = false;
 		pendingById = {};
+		uncertainById = {};
 		decideErrorsById = {};
 		draftsById = {};
 		notices = [];
@@ -170,6 +178,7 @@
 				: Math.max(0, previousTabItems.findIndex((item) => item.id === previousSelectedId));
 			pendingItems = nextPending;
 			myRequests = nextMy;
+			uncertainById = {};
 			pruneMissingState(nextPending, nextMy);
 			updateCount();
 			if (previousSelectedId !== null &&
@@ -234,10 +243,10 @@
 	}
 
 	async function handleDecide(action: ApprovalAction, narrowing?: DriveAccessDecisionInput) {
-		if (!selectedRequest) return;
+		if (!selectedRequest || !activeOwner || !isCurrentOwner(activeOwner)) return;
 		const { id, consumerType, subject } = selectedRequest;
 		const key = String(id);
-		if (Object.hasOwn(pendingById, key)) return;
+		if (Object.hasOwn(pendingById, key) || Object.hasOwn(uncertainById, key)) return;
 		const requestOwner = activeOwner;
 		const draftComment = draftsById[key] ?? '';
 		const releasingMail = action === 'approve' &&
@@ -266,7 +275,7 @@
 			if (result?.status === decisions[action].status) {
 				finishDecision(id, action, subject);
 			} else {
-				setDecisionError(id, t('approvals.decision.unconfirmed'));
+				lockUncertain(id, action, t('approvals.decision.unconfirmed'));
 			}
 		} catch (e) {
 			if (!isCurrentOwner(requestOwner)) return;
@@ -278,9 +287,9 @@
 			} else if (releasingMail && code === 'BZ005') {
 				setDecisionError(id, t('approvals.decision.blocked'));
 			} else if (reference) {
-				setDecisionError(id, t('approvals.decision.delivery_unknown', { reference }));
+				lockUncertain(id, action, t('approvals.decision.delivery_unknown', { reference }));
 			} else {
-				setDecisionError(id, t('approvals.decision.unconfirmed'));
+				lockUncertain(id, action, t('approvals.decision.unconfirmed'));
 			}
 		} finally {
 			if (isCurrentOwner(requestOwner) && pendingById[key] === action) {
@@ -290,50 +299,68 @@
 	}
 </script>
 
-<div class="aa-shell" class:aa-shell--detail={showDetail}>
-	<div class="aa-queue" class:aa-queue--hidden={showDetail} bind:this={queueEl}>
-		{#each notices as notice (notice.id)}
-			<p class="aa-notice" role="status">{notice.message}</p>
-		{/each}
-		<ApprovalQueue
-			{pendingItems}
-			{myRequests}
-			{selectedId}
-			{tab}
-			{loading}
-			{error}
-			currentUserEmail={$user?.email ?? ''}
-			onSelect={selectRequest}
-			onTabChange={(newTab) => { tab = newTab; handleBack(); }}
-			onRetry={load}
-		/>
-	</div>
+<div class="aa-page">
+	{#if notices.length}
+		<div class="aa-notices">
+			{#each notices as notice (notice.id)}
+				<p class="aa-notice" role="status" aria-label={notice.message}>{notice.message}</p>
+			{/each}
+		</div>
+	{/if}
+	<div class="aa-shell" class:aa-shell--detail={showDetail}>
+		<div class="aa-queue" class:aa-queue--hidden={showDetail} bind:this={queueEl}>
+			<ApprovalQueue
+				{pendingItems}
+				{myRequests}
+				{selectedId}
+				{tab}
+				{loading}
+				{error}
+				currentUserEmail={$user?.email ?? ''}
+				onSelect={selectRequest}
+				onTabChange={(newTab) => { tab = newTab; handleBack(); }}
+				onRetry={load}
+			/>
+		</div>
 
-	<div class="aa-detail" class:aa-detail--visible={showDetail || selectedRequest !== null}>
-		<ApprovalDetail
-			request={selectedRequest}
-			deciding={selectedDeciding}
-			decideError={selectedDecideError}
-			comment={selectedDraft}
-			{tab}
-			onCommentChange={(v) => {
-				if (selectedKey === null) return;
-				draftsById = v === '' ? omitKey(draftsById, selectedKey) : { ...draftsById, [selectedKey]: v };
-			}}
-			onApprove={(narrowing) => handleDecide('approve', narrowing)}
-			onDeny={() => handleDecide('deny')}
-			onCancel={() => handleDecide('cancel')}
-			onBack={handleBack}
-		/>
+		<div class="aa-detail" class:aa-detail--visible={showDetail || selectedRequest !== null}>
+			<ApprovalDetail
+				request={selectedRequest}
+				deciding={selectedDeciding}
+				decideError={selectedDecideError}
+				comment={selectedDraft}
+				{tab}
+				onCommentChange={(v) => {
+					if (selectedKey === null) return;
+					draftsById = v === '' ? omitKey(draftsById, selectedKey) : { ...draftsById, [selectedKey]: v };
+				}}
+				onApprove={(narrowing) => handleDecide('approve', narrowing)}
+				onDeny={() => handleDecide('deny')}
+				onCancel={() => handleDecide('cancel')}
+				onBack={handleBack}
+			/>
+		</div>
 	</div>
 </div>
 
 <style>
+	.aa-page {
+		display: flex;
+		flex-direction: column;
+		height: 100%;
+		min-height: 0;
+	}
 	.aa-shell {
 		display: flex;
-		height: 100%;
+		flex: 1;
+		min-height: 0;
 		overflow: hidden;
 		background: var(--surface-card);
+	}
+	.aa-notices {
+		max-height: 30%;
+		overflow-y: auto;
+		overflow-wrap: anywhere;
 	}
 	.aa-queue {
 		flex: 0 0 auto;

@@ -249,7 +249,7 @@ describe('Tasks Page - Loading States', () => {
 		});
 	});
 
-	it('deletes a task directly without a confirm() dialog (act-then-undo)', async () => {
+	it('deletes a task after explicit in-app confirmation without native confirm() (act-then-undo)', async () => {
 		const mockTask = { id: 't1', title: 'Task to delete', status: 'needs-action' as const, priority: 0 };
 		tasks.set([mockTask]);
 		setupFetch([mockTask]);
@@ -269,7 +269,11 @@ describe('Tasks Page - Loading States', () => {
 
 		await fireEvent.click(deleteBtn);
 
-		// No confirm dialog — the delete request fires immediately.
+		// Explicit in-app confirmation is required before any Task/set destroy request.
+		expect(confirmMock).not.toHaveBeenCalled();
+		expect(deleteCalls).toBe(0);
+		const confirmDialog = screen.getByRole('dialog', { name: 'Delete task — Task to delete' });
+		await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete' }));
 		expect(confirmMock).not.toHaveBeenCalled();
 		await waitFor(() => {
 			expect(deleteCalls).toBe(1);
