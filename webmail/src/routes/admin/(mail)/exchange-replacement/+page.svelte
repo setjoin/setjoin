@@ -50,30 +50,62 @@
   let deletionReason = $state('');
   let selectedProject = $derived(projects.find((p) => p.id === selectedProjectId) ?? null);
   let latestRun = $derived(runs[0] ?? null);
+  let projectGeneration = 0;
 
   function copy(zh: string, en: string): string {
     return locale === 'zh' ? zh : en;
   }
 
   async function load(): Promise<void> {
+    const generationAtStart = ++projectGeneration;
     loading = true;
     error = '';
     try {
-      [registry, projects] = await Promise.all([adminExchangeRegistry(), adminExchangeProjects()]);
-      selectedProjectId = selectedProjectId ?? projects[0]?.id ?? null;
-      runs = selectedProjectId ? await adminExchangeRuns(selectedProjectId) : [];
+      const [nextRegistry, nextProjects] = await Promise.all([adminExchangeRegistry(), adminExchangeProjects()]);
+      if (generationAtStart !== projectGeneration) return;
+      registry = nextRegistry;
+      projects = nextProjects;
+      const projectId = selectedProjectId ?? projects[0]?.id ?? null;
+      selectedProjectId = projectId;
+      const nextRuns = projectId ? await adminExchangeRuns(projectId) : [];
+      if (generationAtStart !== projectGeneration) return;
+      runs = nextRuns;
       announced = copy('Exchange 替代评估已加载', 'Exchange replacement assessment loaded');
     } catch (cause) {
+      if (generationAtStart !== projectGeneration) return;
       error = parseError(cause).message;
       announced = error;
     } finally {
-      loading = false;
+      if (generationAtStart === projectGeneration) loading = false;
     }
   }
 
   async function selectProject(value: string): Promise<void> {
-    selectedProjectId = Number(value) || null;
-    runs = selectedProjectId ? await adminExchangeRuns(selectedProjectId) : [];
+    const generationAtStart = ++projectGeneration;
+    const projectId = Number(value) || null;
+    selectedProjectId = projectId;
+    runs = [];
+    auditSnapshot = null;
+    error = '';
+    actionError = '';
+    announced = '';
+    if (!projectId) {
+      loading = false;
+      return;
+    }
+    loading = true;
+    try {
+      const nextRuns = await adminExchangeRuns(projectId);
+      if (generationAtStart !== projectGeneration) return;
+      runs = nextRuns;
+      announced = copy('Exchange 替代评估已加载', 'Exchange replacement assessment loaded');
+    } catch (cause) {
+      if (generationAtStart !== projectGeneration) return;
+      error = parseError(cause).message;
+      announced = error;
+    } finally {
+      if (generationAtStart === projectGeneration) loading = false;
+    }
   }
 
   function label(item: { zh: string; en: string }): string {
@@ -91,13 +123,16 @@
   }
 
   async function act(work: () => Promise<unknown>, success: string): Promise<void> {
+    const generationAtStart = projectGeneration;
     actionBusy = true;
     actionError = '';
     try {
       await work();
+      if (generationAtStart !== projectGeneration) return;
       announced = success;
       await load();
     } catch (cause) {
+      if (generationAtStart !== projectGeneration) return;
       actionError = parseError(cause).message;
       announced = actionError;
     } finally {
@@ -163,9 +198,11 @@
   async function resolveClaims(): Promise<void> {
     const run = latestRun;
     if (!run) return;
+    const generationAtStart = projectGeneration;
     await act(async () => {
       await adminExchangeResolveClaims(run.id, run.generation);
-      auditSnapshot = await adminExchangeAudit(run.id);
+      const snapshot = await adminExchangeAudit(run.id);
+      if (generationAtStart === projectGeneration && latestRun?.id === run.id) auditSnapshot = snapshot;
     }, copy('声明快照已解析', 'Claim snapshot resolved'));
   }
 
