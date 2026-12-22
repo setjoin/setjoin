@@ -706,6 +706,11 @@
 	.sj-booking-time-label input[aria-invalid='true'] {
 		border-color: var(--danger-fg);
 	}
+	.sj-booking-time-label input:disabled {
+		color: var(--text-disabled);
+		border-color: var(--border-subtle);
+		cursor: not-allowed;
+	}
 	.sj-booking-time-label input:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
@@ -757,6 +762,10 @@
 
 	@media (forced-colors: active) {
 		.sj-booking-time-label input { border-color: ButtonBorder; }
+		.sj-booking-time-label input:disabled {
+			color: GrayText;
+			border-color: GrayText;
+		}
 		.sj-booking-time-label input:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
