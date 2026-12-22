@@ -72,6 +72,10 @@
 			(a.dateTo ?? '') === b.dateTo;
 	}
 
+	function eventBadgeVariant(ev: string): 'success' | 'info' | 'danger' | 'warning' | 'neutral' {
+		switch (ev) { case 'delivered': return 'success'; case 'received': return 'info'; case 'bounced': return 'danger'; case 'deferred': return 'warning'; default: return 'neutral'; }
+	}
+
 	function fmtDate(iso: string): string {
 		const ms = Date.parse(iso);
 		return Number.isFinite(ms) ? dateTimeFormatter.format(ms) : '—';
