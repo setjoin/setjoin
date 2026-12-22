@@ -360,4 +360,43 @@ describe('WelcomeForm.save + sendTest', () => {
 		expect(form.isDirty).toBe(true);
 		expect(adminPutWelcomeEmail).not.toHaveBeenCalled();
 	});
+
+	it('freezes the submitted snapshot during a delayed save and keeps later edits dirty', async () => {
+		adminGetWelcomeEmail.mockResolvedValue(cfgWith({ subject: 'Original', body_text: 'Original body' }));
+		const form = new WelcomeForm();
+		await form.load();
+		form.setField('subject', 'Synthetic submitted subject 6c1a');
+		form.setField('body_text', 'Synthetic submitted body 6c1a');
+
+		let resolvePut!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			resolvePut = resolve;
+		});
+		adminPutWelcomeEmail.mockReturnValueOnce(pending);
+
+		const saving = form.save();
+		await Promise.resolve();
+		expect(adminPutWelcomeEmail).toHaveBeenCalledTimes(1);
+		const sent = adminPutWelcomeEmail.mock.calls[0][0] as WelcomeEmailConfig;
+		expect(sent.locales.en.subject).toBe('Synthetic submitted subject 6c1a');
+		expect(sent.locales.en.body_text).toBe('Synthetic submitted body 6c1a');
+
+		form.setField('body_text', 'Synthetic later edit 6c1a');
+		expect(form.saving).toBe(true);
+		resolvePut();
+		expect(await saving).toBe(true);
+		expect(form.saving).toBe(false);
+
+		expect(form.saved.locales.en.subject).toBe('Synthetic submitted subject 6c1a');
+		expect(form.saved.locales.en.body_text).toBe('Synthetic submitted body 6c1a');
+		expect(form.cfg.locales.en.body_text).toBe('Synthetic later edit 6c1a');
+		expect(form.isDirty).toBe(true);
+
+		form.setField('body_text', 'Synthetic submitted body 6c1a');
+		expect(form.isDirty).toBe(false);
+		form.setField('subject', 'Synthetic next edit 6c1a');
+		expect(form.isDirty).toBe(true);
+		expect(sent.locales.en.body_text).toBe('Synthetic submitted body 6c1a');
+		expect(adminTestSendWelcomeEmail).not.toHaveBeenCalled();
+	});
 });

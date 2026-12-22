@@ -151,10 +151,34 @@ describe('admin welcome email page', () => {
 		expect(enabled).toBeChecked();
 	});
 
-	it('shows load and action failures without escaping the page', async () => {
-		api.get.mockRejectedValueOnce(new Error('welcome unavailable'));
+	it('shows exact localized safe feedback on load failure and recovers through retry', async () => {
+		const raw = 'welcome unavailable';
+		api.get.mockRejectedValueOnce(new Error(raw));
 		await renderPage();
-		expect(screen.getByRole('alert')).toHaveTextContent('welcome unavailable');
+
+		const expected = 'Could not load welcome email settings. Try again.';
+		const alert = screen.getByRole('alert');
+		expect(alert).toHaveTextContent(expected);
+		expect(alert).not.toHaveTextContent(raw);
+		expect(document.body.textContent ?? '').not.toContain(raw);
+		expect(api.get).toHaveBeenCalledTimes(1);
+
+		const transient = 'synthetic-welcome-retry-failure-9d4e';
+		api.get.mockRejectedValueOnce(new Error(transient));
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+		await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+		const retryAlert = await screen.findByRole('alert');
+		expect(retryAlert).toHaveTextContent(expected);
+		expect(retryAlert).not.toHaveTextContent(transient);
+		expect(document.body.textContent ?? '').not.toContain(transient);
+
+		api.get.mockResolvedValueOnce(structuredClone(config));
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+		expect(await screen.findByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('tab', { name: /^English/ })).toHaveAttribute('aria-selected', 'true');
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
 	});
 
 	it('guards dirty navigation with useUnsavedGuard Dialog instead of native confirm', async () => {
@@ -325,5 +349,59 @@ describe('admin welcome email page', () => {
 		expect(api.get).toHaveBeenCalledTimes(readsBefore);
 		expect(api.put).not.toHaveBeenCalled();
 		expect(api.send).not.toHaveBeenCalled();
+	});
+
+	it('substitutes only supported placeholders and keeps preview HTML source inert', async () => {
+		await renderPage();
+		const readsBefore = api.get.mock.calls.length;
+		const fetchSpy = vi.fn();
+		vi.stubGlobal('fetch', fetchSpy);
+		const hrefBefore = window.location.href;
+
+		const subject = screen.getByLabelText('Subject');
+		const body = screen.getByLabelText('Body (plain text)');
+		const html = screen.getByLabelText('Body (HTML, optional)');
+		await fireEvent.input(subject, {
+			target: {
+				value:
+					'Hi {{DisplayName}}, {{Email}}, {{Username}}, {{OrgName}}, {{WebmailURL}} ' +
+					'{{Unknown}} {{email}} {{Email }}'
+			}
+		});
+		await fireEvent.input(body, {
+			target: { value: 'Plain {{Email}} then {{Broken' }
+		});
+		await fireEvent.input(html, {
+			target: {
+				value:
+					'<p>HTML {{DisplayName}} <img src="https://example.test/tracker.png" alt="tracker">' +
+					'<a href="https://example.test/next">next</a> {{Displayname}} {{Broken</p>'
+			}
+		});
+
+		const preview = await screen.findByRole('region', { name: /preview/i });
+		await waitFor(() => expect(preview.textContent ?? '').not.toContain('{{DisplayName}}'));
+		const text = preview.textContent ?? '';
+		for (const token of ['{{Email}}', '{{Username}}', '{{OrgName}}', '{{WebmailURL}}']) {
+			expect(text).not.toContain(token);
+		}
+		expect(text).toContain('{{Unknown}}');
+		expect(text).toContain('{{email}}');
+		expect(text).toContain('{{Email }}');
+		expect(text).toContain('{{Displayname}}');
+		expect(text).toContain('{{Broken');
+		expect(text).toContain('HTML source');
+		expect(text).toContain('<img src="https://example.test/tracker.png" alt="tracker">');
+		expect(text).toContain('<a href="https://example.test/next">next</a>');
+		expect(within(preview).queryByRole('img')).toBeNull();
+		expect(within(preview).queryByRole('link')).toBeNull();
+
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		expect(api.get).toHaveBeenCalledTimes(readsBefore);
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+		expect(fetchSpy).not.toHaveBeenCalled();
+		expect(nav.goto).not.toHaveBeenCalled();
+		expect(window.location.href).toBe(hrefBefore);
 	});
 });
