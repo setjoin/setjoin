@@ -266,4 +266,40 @@ describe('device-lockdown recovery workflows', () => {
 		await expect(fireEvent.click(screen.getByLabelText(/copy/i))).resolves.toBe(true);
 		expect(await screen.findByText(/manually|select the reference/i)).toBeVisible();
 	});
+	it('shows a local check-again failure for server errors and keeps waiting on 403 and expiry on 401 distinct', async () => {
+		approvalFixture();
+		const read = vi.fn()
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(new Response(null, { status: 503 }))
+			.mockResolvedValueOnce(new Response(null, { status: 403 }))
+			.mockResolvedValueOnce(new Response(null, { status: 500 }))
+			.mockResolvedValueOnce(new Response(null, { status: 401 }));
+		vi.stubGlobal('fetch', read);
+		render(Page);
+		await fireEvent.click(screen.getByTestId('blocked-request-btn'));
+		const check = await screen.findByTestId('blocked-check-again');
+
+		await fireEvent.click(check);
+		expect(await screen.findByText(/could not check/i)).toBeVisible();
+		expect(screen.queryByText(/still restricted/i)).toBeNull();
+		expect(screen.getByTestId('blocked-requested-badge')).toBeVisible();
+		expect(nav.goto).not.toHaveBeenCalled();
+		expect(check).toBeEnabled();
+
+		await fireEvent.click(check);
+		expect(await screen.findByText(/still restricted/i)).toBeVisible();
+		expect(screen.queryByText(/could not check/i)).toBeNull();
+		expect(nav.goto).not.toHaveBeenCalled();
+
+		await fireEvent.click(check);
+		expect(await screen.findByText(/could not check/i)).toBeVisible();
+		expect(screen.queryByText(/still restricted/i)).toBeNull();
+		expect(nav.goto).not.toHaveBeenCalled();
+
+		await fireEvent.click(check);
+		expect(await screen.findByText(/session has expired/i)).toBeVisible();
+		expect(screen.queryByText(/could not check/i)).toBeNull();
+		expect(nav.goto).not.toHaveBeenCalled();
+		expect(read).toHaveBeenCalledTimes(5);
+	});
 });

@@ -354,4 +354,40 @@ describe('login flow — v7 §1.5.1 possession bootstrap handoff', () => {
 		// Recoverable: the passkey step is still offered.
 		expect(screen.getByRole('button', { name: /Use your passkey/ })).toBeInTheDocument();
 	});
+
+	it.each(['success', 'failure'] as const)(
+		'restores a usable sign-in form immediately after Back and ignores a late setup %s',
+		async (outcome) => {
+			const setup = Promise.withResolvers<{ secret: string; enrollmentId: string }>();
+			mocks.login.mockRejectedValueOnce(new mocks.MFAEnrollmentRequiredError('Enrollment', PENDING_TOKEN));
+			mocks.setupTOTPEnrollment.mockReturnValueOnce(setup.promise);
+			render(LoginPage);
+			await submitPassword();
+			await screen.findByText('Preparing authenticator…');
+
+			await fireEvent.click(screen.getByRole('button', { name: /Back to sign in/ }));
+			expect(await screen.findByLabelText('Email')).toBeEnabled();
+			expect(screen.getByLabelText('Password')).toBeEnabled();
+			expect(screen.getByRole('button', { name: /Continue/ })).toBeEnabled();
+
+			if (outcome === 'success') {
+				setup.resolve({ secret: PENDING_TOKEN, enrollmentId: 'retired-setup' });
+				await setup.promise;
+			} else {
+				setup.reject(new Error('Setup unavailable'));
+				await expect(setup.promise).rejects.toThrow('Setup unavailable');
+			}
+
+			expect(screen.getByLabelText('Email')).toBeEnabled();
+			expect(screen.getByLabelText('Password')).toBeEnabled();
+			expect(screen.getByRole('button', { name: /Continue/ })).toBeEnabled();
+			expect(screen.queryByRole('alert')).toBeNull();
+			expect(screen.queryByPlaceholderText('000 000')).toBeNull();
+			expect(screen.queryByText('Preparing authenticator…')).toBeNull();
+			expect(mocks.login).toHaveBeenCalledTimes(1);
+			expect(mocks.setupTOTPEnrollment).toHaveBeenCalledTimes(1);
+			expect(mocks.confirmTOTPEnrollment).not.toHaveBeenCalled();
+			expect(mocks.provePossessionWebAuthn).not.toHaveBeenCalled();
+		}
+	);
 });
