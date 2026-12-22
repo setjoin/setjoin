@@ -71,7 +71,7 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		mocks.provePossessionWebAuthn.mockReset();
 		mocks.fetchPasskeyCredentials.mockReset();
 		mocks.fetchPasskeyCredentials.mockResolvedValue([]);
-		mocks.user.set({ email: 'alice@example.com', isAdmin: false, hasMailbox: true });
+		mocks.user.set({ email: 'alice@example.com', isAdmin: false, hasMailbox: true, totp_enabled: false });
 		mocks.authGeneration.set(0);
 		vi.stubGlobal('fetch', vi.fn(async () =>
 			new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -89,6 +89,33 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
 		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
 		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+	});
+
+	it('waits for a confirmed passkey list and never treats an unresolved read as a password fallback', async () => {
+		const pending = Promise.withResolvers<unknown[]>();
+		mocks.fetchPasskeyCredentials.mockReturnValueOnce(pending.promise);
+		render(Page);
+		expect(await screen.findByText(/loading passkeys/i)).toBeVisible();
+		expect(screen.queryByText(/no passkeys/i)).toBeNull();
+		expect(screen.getByText('Add passkey').closest('button')).toBeDisabled();
+		pending.reject(new Error('offline'));
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		expect(screen.getByText('Add passkey').closest('button')).toBeDisabled();
+		expect(screen.queryByLabelText('Account password')).toBeNull();
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledExactlyOnceWith({ requireList: true });
+		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+	});
+
+	it('does not infer that the authenticator is absent when account metadata is missing', async () => {
+		mocks.user.update((user) => user && { ...user, totp_enabled: undefined });
+		render(Page);
+		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
+		expect(screen.getByText(/could not confirm.*authenticator/i)).toBeVisible();
+		expect(screen.queryByText('Set up authenticator')).toBeNull();
+		expect(screen.queryByText('Disable authenticator')).toBeNull();
+		expect(screen.getByText('Add passkey').closest('button')).toBeDisabled();
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+		expect(mocks.beginMFAReauth).not.toHaveBeenCalled();
 	});
 
 	it('does not repeat a successful enrollment when only its list refresh failed', async () => {

@@ -13,9 +13,12 @@
 
 	// D-I.3: show a flash when redirected here after secure-account
 	const securedFlash = $derived(page.url.searchParams.get('secured') === '1' ? t('security.secured_relogin') : '');
-	const sessionExpiredNotice = $derived(
-		page.url.searchParams.get('reason') === 'session_expired' ? t('login.session_expired_notice') : ''
-	);
+	const sessionNotice = $derived.by(() => {
+		const reason = page.url.searchParams.get('reason');
+		if (reason === 'session_expired') return t('login.session_expired_notice');
+		if (reason === 'session_revoked') return t('login.session_revoked_notice');
+		return '';
+	});
 	const oidcOPContinuation = $derived(
 		parseOIDCOPContinuation(page.url.searchParams.get('continue'))
 	);
@@ -404,8 +407,8 @@
 				<div class="sj-secured-flash" role="status" aria-live="polite">{securedFlash}</div>
 			{/if}
 
-			{#if sessionExpiredNotice}
-				<div class="sj-session-expired-banner" role="status" aria-live="polite">{sessionExpiredNotice}</div>
+			{#if sessionNotice}
+				<div class="sj-session-expired-banner" role="status" aria-live="polite">{sessionNotice}</div>
 			{/if}
 
 			<!-- CA-3b: failed-cert info banner (non-blocking; shown when the browser

@@ -21,6 +21,8 @@ const en: Record<string, string> = {
   "login.email": "Email",
   "login.email_placeholder": "you@example.com",
   "login.password": "Password",
+  "login.session_revoked_notice":
+    "You’ve been signed out. Sign in again to continue.",
   "login.password_placeholder": "Enter your password",
   "login.submit": "Sign In",
   "login.loading": "Signing in...",
@@ -903,6 +905,33 @@ const en: Record<string, string> = {
   "settings.change_password": "Change password",
   "settings.totp_enrolled": "Authenticator app, enrolled {date}",
   "settings.passkey_added": "Added {date} · {device}",
+  "settings.passkeys.loading": "Loading passkeys…",
+  "settings.passkeys.empty": "No passkeys registered.",
+  "settings.passkeys.failed": "Could not load passkeys.",
+  "settings.passkeys.unnamed": "Unnamed device",
+  "settings.passkeys.adding": "Adding passkey…",
+  "settings.passkeys.success": "Passkey added",
+  "settings.passkeys.add_failed": "Could not add the passkey. Try again.",
+  "settings.authenticator.review": "Review account security",
+  "settings.authenticator.unknown":
+    "Could not confirm your authenticator status. Review your account security.",
+  "settings.authenticator.manual":
+    "Enter this setup key manually in your authenticator app. Then enter the code it generates.",
+  "settings.authenticator.setup": "Set up authenticator",
+  "settings.authenticator.setup_failed":
+    "Could not set up your authenticator. Try again.",
+  "settings.authenticator.verify": "Verify & enable",
+  "settings.authenticator.verify_failed": "Could not verify the code. Try again.",
+  "settings.authenticator.enabled": "Authenticator enabled",
+  "settings.authenticator.disable": "Disable authenticator",
+  "settings.authenticator.removing": "Removing…",
+  "settings.authenticator.disabled": "Authenticator disabled",
+  "settings.authenticator.code": "Authenticator or recovery code",
+  "settings.authenticator.confirm": "Type {word} to confirm",
+  "settings.authenticator.support":
+    "If you lost your authenticator and have no recovery codes, contact support to remove it.",
+  "settings.authenticator.remove_failed":
+    "Could not disable the authenticator. Try again.",
   "settings.saved": "Saved",
   "settings.subtitle":
     "Your preferences. Server administration lives in the admin consoles.",

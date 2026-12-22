@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { user, checkAuth, authIdentity, authGeneration } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
@@ -11,8 +11,7 @@
 	import { logger } from '$lib/logger';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
-	import { switchLocale, type Locale } from '$lib/i18n';
-	import { t } from '$lib/i18n';
+	import { formatDate, switchLocale, t, type Locale } from '$lib/i18n';
 	import { Card, Switch, Select, Input, Button, Badge, Avatar, showToast, Toast } from '$lib/components/ui';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
@@ -84,10 +83,13 @@
 	const offlineReasonKey = $derived(offlineReason(offlineCaps, bridgePresent));
 
 	// ── Security state ──
-	let passkeyCreds = $state<PasskeyCredential[]>([]);
-	let passkeysLoading = $state(false);
+	let passkeyCreds = $state.raw<PasskeyCredential[]>([]);
+	let passkeyState = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
+	let addingPasskey = $state(false);
+	let passkeyError = $state(false);
+	let passkeyRequest = 0;
 
-	let totpEnabled = $state(false);
+	let totpEnabled = $state<boolean | null>(null);
 	let totpLoading = $state(false);
 	let totpSetup = $state<{ secret: string; provisioningUri: string; enrollmentId?: string }>({ secret: '', provisioningUri: '' });
 	let totpConfirmCode = $state('');
@@ -113,7 +115,7 @@
 	const accountIdentity = $derived($user ? authIdentity($user) : null);
 	let mfaGeneration = 0;
 	$effect(() => {
-		void accountIdentity;
+		const account = accountIdentity;
 		void $authGeneration;
 		mfaGeneration += 1;
 		heldReauthToken = '';
@@ -121,6 +123,13 @@
 		reauthOperation = null;
 		totpSetup = { secret: '', provisioningUri: '' };
 		totpConfirmCode = '';
+		totpLoading = false;
+		resetRemoval();
+		addingPasskey = false;
+		passkeyError = false;
+		passkeyState = 'idle';
+		passkeyCreds = [];
+		if (account) untrack(() => void loadPasskeys());
 		return () => {
 			mfaGeneration += 1;
 		};
@@ -133,9 +142,10 @@
 		const methods: ReauthProofMethod[] = [];
 		if (passkeyCreds.some((c) => c.uv_capable === true)) methods.push('webauthn_uv');
 		if (totpEnabled) methods.push('totp');
-		if (methods.length === 0) methods.push('password');
+		if (methods.length === 0 && passkeyState === 'ready' && totpEnabled === false) methods.push('password');
 		return methods;
 	});
+	const canAddPasskey = $derived(passkeyState === 'ready' && !addingPasskey && reauthMethods.length > 0 && !reauthOpen);
 
 	// MFA de-enrollment step-up form: password + code (TOTP or recovery) and a
 	// typed confirmation before the server will remove the factor.
@@ -278,7 +288,7 @@
 			displayName = $user?.displayName || ($user?.email?.split('@')[0] ?? '');
 		}
 		// Sync TOTP status from auth store (server-enforced state)
-		totpEnabled = $user?.totp_enabled ?? false;
+		totpEnabled = typeof $user?.totp_enabled === 'boolean' ? $user.totp_enabled : null;
 	});
 
 	$effect(() => {
@@ -304,17 +314,22 @@
 		};
 	});
 
-	onMount(async () => {
-		// Load passkey credentials
+	async function loadPasskeys() {
+		if (!accountIdentity || passkeyState === 'loading') return;
+		const gen = mfaGeneration;
+		const ticket = ++passkeyRequest;
+		const current = () => gen === mfaGeneration && ticket === passkeyRequest;
+		passkeyState = 'loading';
+		passkeyCreds = [];
 		try {
-			passkeysLoading = true;
-			passkeyCreds = await fetchPasskeyCredentials();
-		} catch (err) {
-			logger.error('settings: failed to load passkeys', err);
-		} finally {
-			passkeysLoading = false;
+			const rows = await fetchPasskeyCredentials({ requireList: true });
+			if (!current()) return;
+			passkeyCreds = rows;
+			passkeyState = 'ready';
+		} catch {
+			if (current()) passkeyState = 'error';
 		}
-	});
+	}
 
 	// ── Profile ──
 	async function saveProfile() {
@@ -370,13 +385,13 @@
 	}
 
 	// ── Security ──
-	let passkeyError = $state('');
-
 	async function beginPasskeyEnrollment() {
+		if (!canAddPasskey) return;
 		// Generation fencing: a registration landing after an account identity
 		// change must not refresh the passkey list or clear errors (§3.1).
 		const gen = mfaGeneration;
-		passkeyError = '';
+		addingPasskey = true;
+		passkeyError = false;
 		try {
 			// Gated arm (v7 §3): the grant rides the X-MFA-Reauth header on
 			// begin and the body member on finish; reauth_required surfaces the
@@ -384,8 +399,8 @@
 			await enrollPasskey(heldReauthToken || undefined);
 			if (gen !== mfaGeneration) return;
 			heldReauthToken = '';
-			showToast('Passkey added');
-			passkeyCreds = await fetchPasskeyCredentials();
+			showToast(t('settings.passkeys.success'));
+			await loadPasskeys();
 		} catch (err) {
 			if (gen !== mfaGeneration) return;
 			if (err instanceof ReauthRequiredError) {
@@ -396,8 +411,9 @@
 				reauthOpen = true;
 				return;
 			}
-			passkeyError = parseError(err).message;
-			logger.error('settings: passkey enrollment failed', err);
+			passkeyError = true;
+		} finally {
+			if (gen === mfaGeneration) addingPasskey = false;
 		}
 	}
 
@@ -426,6 +442,7 @@
 	}
 
 	async function handleSetupTOTP() {
+		if (totpEnabled !== false || totpLoading || reauthOpen || !reauthMethods.length) return;
 		// Setup is only offered while no authenticator is enabled on this page,
 		// so the gated arm is a first enrollment (§1.3 totp.enroll).
 		heldReauthToken = '';
@@ -450,13 +467,14 @@
 				reauthOpen = true;
 				return;
 			}
-			totpError = 'Failed to set up TOTP. Please try again.';
+			totpError = 'settings.authenticator.setup_failed';
 		} finally {
-			totpLoading = false;
+			if (gen === mfaGeneration) totpLoading = false;
 		}
 	}
 
 	async function handleConfirmTOTP() {
+		if (totpLoading || reauthOpen || !totpSetup.secret || totpConfirmCode.length < 6) return;
 		await runConfirmWithProof();
 	}
 
@@ -476,7 +494,7 @@
 			totpSetup = { secret: '', provisioningUri: '' };
 			totpConfirmCode = '';
 			heldReauthToken = '';
-			showToast('Authenticator enabled');
+			showToast(t('settings.authenticator.enabled'));
 		} catch (e) {
 			if (gen !== mfaGeneration) return;
 			if (e instanceof ReauthRequiredError) {
@@ -487,21 +505,29 @@
 				reauthOpen = true;
 				return;
 			}
-			totpError = 'Invalid code. Please try again.';
+			totpError = 'settings.authenticator.verify_failed';
 		} finally {
-			totpLoading = false;
+			if (gen === mfaGeneration) totpLoading = false;
 		}
 	}
 
-	function handleRemoveTOTP() {
+	function resetRemoval() {
+		totpRemoveOpen = false;
 		totpRemovePassword = '';
 		totpRemoveCode = '';
 		totpRemoveConfirm = '';
 		totpError = '';
+	}
+
+	function handleRemoveTOTP() {
+		if (totpEnabled !== true || totpLoading || totpRemoveOpen) return;
+		resetRemoval();
 		totpRemoveOpen = true;
 	}
 
 	async function handleConfirmRemoveTOTP() {
+		if (totpLoading || !totpRemoveOpen || !totpRemoveReady || totpEnabled !== true) return;
+		const gen = mfaGeneration;
 		totpLoading = true;
 		totpError = '';
 		try {
@@ -509,14 +535,16 @@
 			// confirmation removal; the server removes factor + recovery codes
 			// in one serialized transaction.
 			const stepUp = await beginTOTPRemoval(totpRemovePassword, totpRemoveCode.trim());
+			if (gen !== mfaGeneration) return;
 			await removeTOTP(stepUp.stepUpToken);
+			if (gen !== mfaGeneration) return;
 			totpEnabled = false;
-			totpRemoveOpen = false;
-			showToast('Authenticator disabled');
+			resetRemoval();
+			showToast(t('settings.authenticator.disabled'));
 		} catch {
-			totpError = 'Failed to remove TOTP. Please try again.';
+			if (gen === mfaGeneration) totpError = 'settings.authenticator.remove_failed';
 		} finally {
-			totpLoading = false;
+			if (gen === mfaGeneration) totpLoading = false;
 		}
 	}
 
@@ -573,14 +601,7 @@
 		}
 	}
 
-	function formatDate(iso: string): string {
-		if (!iso) return '';
-		try {
-			return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-		} catch {
-			return iso;
-		}
-	}
+	const enrolledDate = $derived($user?.totp_enabled_at);
 </script>
 
 <div class="sj-settings-page">
@@ -722,11 +743,23 @@
 		<!-- Security card -->
 		<Card title={t('settings.security_card')}>
 			<!-- Passkey credentials -->
-			{#if passkeyCreds.length > 0}
+			{#if passkeyState === 'loading'}
+				<p class="sj-security-row" role="status">{t('settings.passkeys.loading')}</p>
+			{:else if passkeyState === 'error'}
+				<div class="sj-security-row">
+					<span role="alert">{t('settings.passkeys.failed')}</span>
+					<Button variant="secondary" size="sm" onclick={loadPasskeys}>{t('common.retry')}</Button>
+				</div>
+			{:else if passkeyState === 'ready' && passkeyCreds.length === 0}
+				<p class="sj-security-row">{t('settings.passkeys.empty')}</p>
+			{:else if passkeyState === 'ready'}
 				{#each passkeyCreds as cred, i (`${cred.created_at}-${i}`)}
 					<div class="sj-security-row">
 						<Badge variant="success" dot />
-						<span>{t('settings.passkey_added', { date: formatDate(cred.created_at), device: cred.device_name })}</span>
+						<span>{t('settings.passkey_added', {
+							date: formatDate(cred.created_at),
+							device: cred.device_name.trim() || t('settings.passkeys.unnamed')
+						})}</span>
 					</div>
 				{/each}
 			{/if}
@@ -735,36 +768,41 @@
 			{#if totpEnabled}
 				<div class="sj-security-row">
 					<Badge variant="success" dot />
-					<span>{t('settings.totp_enrolled', { date: formatDate($user?.totp_enabled_at ?? '') })}</span>
+					<span>{enrolledDate && Number.isFinite(Date.parse(enrolledDate))
+						? t('settings.totp_enrolled', { date: formatDate(enrolledDate) })
+						: t('settings.authenticator.enabled')}</span>
 				</div>
+			{:else if accountIdentity && totpEnabled === null}
+				<p class="sj-security-row" role="status">{t('settings.authenticator.unknown')}</p>
 			{/if}
 
 			<!-- TOTP setup -->
 			{#if totpSetup.secret}
 				<div class="sj-totp-setup">
+					<p class="sj-settings-hint">{t('settings.authenticator.manual')}</p>
 					<pre class="sj-mono">{totpSetup.secret}</pre>
-					<Input size="md" label="Verification code" bind:value={totpConfirmCode} mono inputmode="numeric" maxlength={6} />
-					<Button variant="primary" size="sm" onclick={handleConfirmTOTP} disabled={totpLoading || totpConfirmCode.length < 6}>
-						{totpLoading ? 'Verifying…' : 'Verify & enable'}
+					<Input size="md" label={t('mfa.code')} bind:value={totpConfirmCode} mono inputmode="numeric" maxlength={6} />
+					<Button variant="primary" size="sm" onclick={handleConfirmTOTP} disabled={totpLoading || reauthOpen || totpConfirmCode.length < 6}>
+						{totpLoading ? t('mfa.verifying') : t('settings.authenticator.verify')}
 					</Button>
 				</div>
 			{/if}
 
 			<!-- Action buttons -->
 			<div class="sj-security-actions">
-				<Button variant="secondary" size="sm" onclick={beginPasskeyEnrollment} disabled={passkeysLoading}>
-					{t('settings.add_passkey')}
+				<Button variant="secondary" size="sm" onclick={beginPasskeyEnrollment} disabled={!canAddPasskey}>
+					{addingPasskey ? t('settings.passkeys.adding') : t('settings.add_passkey')}
 				</Button>
 				<Button variant="secondary" size="sm" onclick={() => goto('/settings/security')}>
-					{t('settings.change_password')}
+					{t('settings.authenticator.review')}
 				</Button>
-				{#if !totpEnabled && !totpSetup.secret}
-					<Button variant="secondary" size="sm" onclick={handleSetupTOTP} disabled={totpLoading}>
-						Set up authenticator
+				{#if totpEnabled === false && !totpSetup.secret}
+					<Button variant="secondary" size="sm" onclick={handleSetupTOTP} disabled={totpLoading || reauthOpen || !reauthMethods.length}>
+						{totpLoading ? t('mfa.enroll_setting_up') : t('settings.authenticator.setup')}
 					</Button>
 				{:else if totpEnabled}
-					<Button variant="secondary" size="sm" onclick={handleRemoveTOTP} disabled={totpLoading}>
-						Disable authenticator
+					<Button variant="secondary" size="sm" onclick={handleRemoveTOTP} disabled={totpLoading || totpRemoveOpen}>
+						{t('settings.authenticator.disable')}
 					</Button>
 				{/if}
 			</div>
@@ -793,15 +831,15 @@
 			<!-- MFA de-enrollment step-up form -->
 			{#if totpRemoveOpen}
 				<div class="sj-totp-setup" data-testid="totp-remove-form">
-					<Input size="md" label="Password" type="password" bind:value={totpRemovePassword} autocomplete="current-password" />
-					<Input size="md" label="Authenticator or recovery code" bind:value={totpRemoveCode} mono inputmode="numeric" />
-					<Input size="md" label="Type REMOVE to confirm" bind:value={totpRemoveConfirm} />
+					<Input size="md" label={t('login.password')} type="password" bind:value={totpRemovePassword} autocomplete="current-password" />
+					<Input size="md" label={t('settings.authenticator.code')} bind:value={totpRemoveCode} mono />
+					<Input size="md" label={t('settings.authenticator.confirm', { word: 'REMOVE' })} bind:value={totpRemoveConfirm} mono />
 					<p class="sj-settings-hint">
-						Lost your authenticator and have no recovery codes? Self-service removal is unavailable — contact support.
+						{t('settings.authenticator.support')}
 					</p>
 					<div class="sj-security-actions">
-						<Button variant="secondary" size="sm" onclick={() => (totpRemoveOpen = false)} disabled={totpLoading}>
-							Cancel
+						<Button variant="secondary" size="sm" onclick={resetRemoval} disabled={totpLoading}>
+							{t('common.cancel')}
 						</Button>
 						<Button
 							variant="danger"
@@ -810,7 +848,7 @@
 							onclick={handleConfirmRemoveTOTP}
 							disabled={totpLoading || !totpRemoveReady}
 						>
-							{totpLoading ? 'Removing…' : 'Disable authenticator'}
+							{totpLoading ? t('settings.authenticator.removing') : t('settings.authenticator.disable')}
 						</Button>
 					</div>
 				</div>
@@ -819,7 +857,7 @@
 			<!-- v7 §3.1: method-aware fresh-proof handoff for the gated passkey
 			     registration / TOTP enrollment arms — C1 proves with WebAuthn-UV
 			     or TOTP, password only for the C2/C3 cohorts. -->
-			{#if reauthOpen && reauthOperation}
+			{#if reauthOpen && reauthOperation && reauthMethods.length}
 				<MfaReauthHandoff
 					operation={reauthOperation}
 					methods={reauthMethods}
@@ -829,10 +867,10 @@
 			{/if}
 
 			{#if totpError}
-				<p class="sj-settings-error" role="alert">{totpError}</p>
+				<p class="sj-settings-error" role="alert">{t(totpError)}</p>
 			{/if}
 			{#if passkeyError}
-				<p class="sj-settings-error" role="alert">{passkeyError}</p>
+				<p class="sj-settings-error" role="alert">{t('settings.passkeys.add_failed')}</p>
 			{/if}
 		</Card>
 
@@ -1095,6 +1133,8 @@
 	/* ── Security rows ── */
 	.sj-security-row {
 		display: flex;
+		flex-wrap: wrap;
+		overflow-wrap: anywhere;
 		align-items: center;
 		gap: 8px;
 		padding: 4px 0;
@@ -1112,17 +1152,35 @@
 	.sj-totp-setup {
 		display: flex;
 		flex-direction: column;
+		min-width: 0;
 		gap: 8px;
 		padding: 8px 0;
 	}
 
 	.sj-mono {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 		font-family: var(--font-mono);
 		font-size: var(--text-sm);
 		background: var(--surface-sunken);
 		padding: 8px;
 		border-radius: var(--radius-sm);
 		user-select: all;
+	}
+
+	.sj-totp-setup .sj-settings-hint {
+		color: var(--text-secondary);
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-security-actions :global(.sj-btn),
+		.sj-security-row :global(.sj-btn),
+		.sj-totp-setup :global(.sj-btn) {
+			height: auto;
+			min-height: 44px;
+			white-space: normal;
+			overflow-wrap: anywhere;
+		}
 	}
 
 	/* ── Advanced section ── */

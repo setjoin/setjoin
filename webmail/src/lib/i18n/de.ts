@@ -19,6 +19,8 @@ const de: Record<string, string> = {
   "login.email": "E-Mail",
   "login.email_placeholder": "you@example.com",
   "login.password": "Passwort",
+  "login.session_revoked_notice":
+    "Sie wurden abgemeldet. Melden Sie sich erneut an, um fortzufahren.",
   "login.password_placeholder": "Passwort eingeben",
   "login.submit": "Anmelden",
   "login.loading": "Anmeldung läuft...",
@@ -934,6 +936,36 @@ const de: Record<string, string> = {
   "settings.change_password": "Passwort ändern",
   "settings.totp_enrolled": "Authenticator-App, registriert am {date}",
   "settings.passkey_added": "Hinzugefügt am {date} · {device}",
+  "settings.passkeys.loading": "Passkeys werden geladen…",
+  "settings.passkeys.empty": "Keine Passkeys registriert.",
+  "settings.passkeys.failed": "Die Passkeys konnten nicht geladen werden.",
+  "settings.passkeys.unnamed": "Unbenanntes Gerät",
+  "settings.passkeys.adding": "Passkey wird hinzugefügt…",
+  "settings.passkeys.success": "Passkey hinzugefügt",
+  "settings.passkeys.add_failed":
+    "Der Passkey konnte nicht hinzugefügt werden. Versuchen Sie es erneut.",
+  "settings.authenticator.review": "Kontosicherheit prüfen",
+  "settings.authenticator.unknown":
+    "Der Status Ihrer Authenticator-App ist unklar. Prüfen Sie Ihre Kontosicherheit.",
+  "settings.authenticator.manual":
+    "Geben Sie diesen Schlüssel manuell in Ihrer Authenticator-App ein. Geben Sie dann den erzeugten Code ein.",
+  "settings.authenticator.setup": "Authenticator-App einrichten",
+  "settings.authenticator.setup_failed":
+    "Die Authenticator-App konnte nicht eingerichtet werden. Versuchen Sie es erneut.",
+  "settings.authenticator.verify": "Prüfen und aktivieren",
+  "settings.authenticator.verify_failed":
+    "Der Code konnte nicht überprüft werden. Versuchen Sie es erneut.",
+  "settings.authenticator.enabled": "Authenticator-App aktiviert",
+  "settings.authenticator.disable": "Authenticator-App deaktivieren",
+  "settings.authenticator.removing": "Wird entfernt…",
+  "settings.authenticator.disabled": "Authenticator-App deaktiviert",
+  "settings.authenticator.code":
+    "Code aus der Authenticator-App oder Wiederherstellungscode",
+  "settings.authenticator.confirm": "Zur Bestätigung {word} eingeben",
+  "settings.authenticator.support":
+    "Wenn Sie die Authenticator-App verloren haben und keine Wiederherstellungscodes mehr besitzen, wenden Sie sich an den Support.",
+  "settings.authenticator.remove_failed":
+    "Die Authenticator-App konnte nicht deaktiviert werden. Versuchen Sie es erneut.",
   "settings.saved": "Gespeichert",
   "settings.subtitle":
     "Ihre Einstellungen. Die Serververwaltung befindet sich in den Admin-Konsolen.",
