@@ -297,4 +297,118 @@ describe('/admin/offline', () => {
 		expect(page.queryByText('Field Laptop')).toBeNull();
 		expect(page.queryByText(/User #4242/)).toBeNull();
 	});
+
+	function controlled<T>() {
+		let resolve: (value: T) => void = () => {};
+		let reject: (reason?: unknown) => void = () => {};
+		const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+		return { promise, resolve, reject };
+	}
+
+	it('keeps the confirmed receipt visible and focus on the panel when a reload replaces the trigger', async () => {
+		const action = controlled<void>();
+		const reload = controlled<client.OfflinePendingDevice[]>();
+		vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice()])
+			.mockImplementationOnce(() => reload.promise);
+		vi.spyOn(client, 'adminOfflineApproveDevice').mockReturnValue(action.promise);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		const trigger = await page.findByRole('button', { name: /approve offline/i });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		action.resolve();
+		await tick();
+		expect(await page.findByText(/approved offline mail/i)).toBeVisible();
+		expect(page.queryByRole('button', { name: /approve offline/i })).toBeNull();
+		reload.resolve([]);
+		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
+		await tick();
+		const panel = page.container.querySelector<HTMLElement>('.sj-offline-page__panel');
+		expect(panel).not.toBeNull();
+		expect(document.activeElement).toBe(panel);
+		expect(panel?.textContent).toMatch(/approved offline mail/i);
+	});
+
+	it('focuses retry on a 503 reload while preserving the confirmed receipt', async () => {
+		const action = controlled<void>();
+		const reload = controlled<client.OfflinePendingDevice[]>();
+		const retry = controlled<client.OfflinePendingDevice[]>();
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice()])
+			.mockImplementationOnce(() => reload.promise)
+			.mockImplementationOnce(() => retry.promise);
+		vi.spyOn(client, 'adminOfflineApproveDevice').mockReturnValue(action.promise);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
+		action.resolve();
+		await tick();
+		expect(await page.findByText(/approved offline mail/i)).toBeVisible();
+		reload.reject(httpError(503));
+		const retryButton = await page.findByRole('button', { name: /retry|try again/i });
+		expect(await page.findByRole('alert')).toBeVisible();
+		await tick();
+		expect(retryButton).toHaveFocus();
+		expect(page.getByText(/approved offline mail/i)).toBeVisible();
+		expect(page.queryByText('Field Laptop')).toBeNull();
+		await fireEvent.click(retryButton);
+		retry.resolve([]);
+		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
+		await tick();
+		expect(pending).toHaveBeenCalledTimes(3);
+		expect(page.queryByRole('alert')).toBeNull();
+	});
+
+	it.each([401, 403])('clears both panels and modal state when a device action loses authority (%i)', async (status) => {
+		const action = controlled<void>();
+		const policies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([pendingDevice()]);
+		const deny = vi.spyOn(client, 'adminOfflineDenyDevice').mockReturnValue(action.promise);
+		const page = await mountPage(['mail.offline_policy', 'mam.read', 'mam.write']);
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
+		await fireEvent.click(await page.findByRole('button', { name: /deny offline/i }));
+		await fireEvent.click(page.getByRole('button', { name: /^deny$/i }));
+		expect(deny).toHaveBeenCalledExactlyOnceWith(501);
+		action.reject(httpError(status));
+		expect(await page.findByRole('alert')).toBeVisible();
+		await tick();
+		expect(page.queryByRole('dialog')).toBeNull();
+		expect(page.queryByRole('tab')).toBeNull();
+		expect(page.queryByRole('button', { name: /new policy|deny offline|approve offline|retry|try again/i })).toBeNull();
+		expect(page.queryByText('Field Laptop')).toBeNull();
+		expect(page.queryByRole('status')).toBeNull();
+		await tick();
+		expect(pending).toHaveBeenCalledTimes(1);
+		expect(policies).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects duplicate clicks, Enter and dismissal attempts while a modal action is busy', async () => {
+		const action = controlled<void>();
+		const deny = vi.spyOn(client, 'adminOfflineDenyDevice').mockReturnValue(action.promise);
+		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([pendingDevice()]);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		await fireEvent.click(await page.findByRole('button', { name: /deny offline/i }));
+		const dialog = await page.findByRole('dialog');
+		const submit = page.getByRole('button', { name: /^deny$/i });
+		await fireEvent.click(submit);
+		await tick();
+		expect(deny).toHaveBeenCalledExactlyOnceWith(501);
+		expect(dialog).toHaveFocus();
+		expect(page.queryByRole('button', { name: /^close$/i })).toBeNull();
+		expect((page.getByRole('button', { name: /refresh/i }) as HTMLButtonElement).disabled).toBe(true);
+		await fireEvent.click(submit);
+		await fireEvent.keyDown(submit, { key: 'Enter' });
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		const backdrop = dialog.parentElement;
+		expect(backdrop).not.toBeNull();
+		if (!backdrop) throw new Error('missing backdrop');
+		await fireEvent.mouseDown(backdrop);
+		expect(deny).toHaveBeenCalledTimes(1);
+		expect(dialog).toBeVisible();
+		expect(dialog).toHaveFocus();
+		action.reject(Object.assign(new Error('conflict'), { status: 409 }));
+		expect(await page.findByRole('alert')).toBeVisible();
+		await tick(); await tick();
+		expect(page.getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+	});
 });

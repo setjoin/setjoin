@@ -402,6 +402,19 @@ describe('DeviceApprovalQueue', () => {
     expect(getByText(/wiped/i)).toBeTruthy();
   });
 
+  it.each([
+    { label: 'wipe queued', overrides: { wipe_requested: true }, badge: /wipe pending/i },
+    { label: 'wipe acknowledged', overrides: { wipe_acked_at: '2026-06-27T00:00:00Z' }, badge: /wiped/i },
+  ])('APPROVED HISTORY ($label): preserves the wipe badge with canWrite and blocks a repeat wipe', ({ overrides, badge }) => {
+    const wipe = vi.spyOn(client, 'adminOfflineWipeDevice').mockResolvedValue(undefined);
+    const page = render(DeviceApprovalQueue, {
+      devices: [dev({ offline_approval: 'approved', ...overrides })],
+      loading: false, error: '', canWrite: true,
+    });
+    expect(page.getByText(badge)).toBeTruthy();
+    expect(page.queryByRole('button', { name: /remote wipe/i })).toBeNull();
+    expect(wipe).not.toHaveBeenCalled();
+  });
   it('WIPE announce: success toast text matches wipe_requested key', async () => {
     vi.spyOn(client, 'adminOfflineWipeDevice').mockResolvedValue(undefined);
     const page = render(DeviceApprovalQueue, {
