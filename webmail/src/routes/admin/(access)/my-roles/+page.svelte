@@ -2,68 +2,89 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Card, Button, Spinner, EmptyState, Tooltip, showToast } from '$lib/components/ui';
-	import Icon from '$lib/components/Icon.svelte';
-	import { adminConsoles } from '$lib/stores/auth';
-	import {
-		adminMyRoles,
-		adminDeactivateRole,
-		type MyRole,
-		type ActivateResult,
-	} from '$lib/admin/client';
-	import {
-		roleStatus,
-		remainingMs,
-		remainingMinutes,
-		splitWindow,
-		type JitStatus,
-	} from '$lib/admin/jitStatus';
+	import { Card, Button, ListSkeleton, EmptyState, Tooltip, showToast } from '$lib/components/ui';
+	import Icon, { type IconName } from '$lib/components/Icon.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import ActivateRoleDialog from '$lib/components/admin/ActivateRoleDialog.svelte';
-	import { parseError } from '$lib/errors';
-	import { t } from '$lib/i18n';
+	import { adminConsoles } from '$lib/stores/auth';
+	import { adminMyRoles, adminDeactivateRole, type MyRole, type ActivateResult } from '$lib/admin/client';
+	import { roleStatus, remainingMs, remainingMinutes, splitWindow, type JitStatus } from '$lib/admin/jitStatus';
+	import { getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
+	import { formatDateTime, t } from '$lib/i18n';
 
 	let roles = $state<MyRole[]>([]);
 	let loading = $state(true);
-	let error = $state('');
+	let loadError = $state.raw<unknown>(null);
+	let actionError = $state<'activation' | 'deactivation' | null>(null);
 	let now = $state(Date.now());
 	let activateTarget = $state<MyRole | null>(null);
+	let deactivating = $state(false);
+	let pending = $state<MyRole[]>([]);
+	let readVersion = 0;
+	let disposed = false;
 
-	// Tracks which roles were last seen active, so the expiry toast fires once.
-	const wasActive = new Set<number>();
-
-	onMount(load);
-
-	// Live countdown tick. Drives the status flip + the polite live region.
-	$effect(() => {
-		const iv = setInterval(() => (now = Date.now()), 1000);
-		return () => clearInterval(iv);
+	// The layout owns the signed-in identity. Never publish a result after its page is retired.
+	onMount(() => {
+		void load();
+		const tick = setInterval(() => (now = Date.now()), 1000);
+		return () => {
+			disposed = true;
+			clearInterval(tick);
+		};
 	});
 
-	// One-time "window ended" toast when an active role lapses (local clock crossing).
+	const wasActive = new Set<number>();
 	$effect(() => {
 		const n = now;
 		for (const role of roles) {
 			const st = roleStatus(role, n);
-			const isActive = st === 'active' || st === 'expiring';
-			if (isActive) {
+			if (st === 'active' || st === 'expiring') {
 				wasActive.add(role.roleGroupId);
-			} else if (wasActive.has(role.roleGroupId)) {
-				wasActive.delete(role.roleGroupId);
+			} else if (wasActive.delete(role.roleGroupId) && st === 'dormant') {
 				showToast(t('admin.jit.expired_toast', { name: role.name }));
 			}
 		}
 	});
 
-	async function load() {
+	async function load(activated?: MyRole) {
+		const version = ++readVersion;
 		loading = true;
-		error = '';
+		loadError = null;
+		actionError = null;
 		try {
-			roles = await adminMyRoles();
-		} catch (e) {
-			error = parseError(e).message;
+			const assignments = await adminMyRoles();
+			if (disposed || version !== readVersion) return;
+			now = Date.now();
+			roles = assignments;
+			// A pending extension does not replace the end of the current window.
+			pending = pending.filter((request) => assignments.some((r) =>
+				r.roleGroupId === request.roleGroupId && r.eligible &&
+				r.activatedUntil === request.activatedUntil && roleStatus(r, now) !== 'unavailable'
+			));
+			if (activated) {
+				const current = assignments.find((r) => r.roleGroupId === activated.roleGroupId);
+				const status = current && roleStatus(current, now);
+				if (current && (status === 'active' || status === 'expiring')) {
+					showToast(t('admin.jit.activated_toast', { name: current.name }));
+				} else {
+					actionError = 'activation';
+				}
+			}
+		} catch (err) {
+			if (disposed || version !== readVersion) return;
+			loadError = err ?? new Error();
+			roles = [];
+			wasActive.clear();
 		} finally {
-			loading = false;
+			if (!disposed && version === readVersion) loading = false;
 		}
+	}
+
+	function refresh() {
+		if (loading || deactivating) return;
+		activateTarget = null;
+		void load();
 	}
 
 	function fmt(minutes: number): string {
@@ -77,18 +98,23 @@
 				return t('admin.jit.status.standing');
 			case 'dormant':
 				return t('admin.jit.status.dormant');
+			case 'unavailable':
+				return t('admin.jit.status.unavailable');
 			default: {
 				const m = remainingMinutes(role, n);
-				return m < 1 ? t('admin.jit.status.active_lt') : t('admin.jit.status.active', { n: String(m) });
+				return remainingMs(role, n) < 60_000
+					? t('admin.jit.status.active_lt')
+					: t('admin.jit.status.active', { n: String(m) });
 			}
 		}
 	}
 
-	const STATUS_ICON: Record<JitStatus, string> = {
+	const STATUS_ICON: Record<JitStatus, IconName> = {
 		standing: 'ShieldCheck',
 		dormant: 'Moon',
 		active: 'Clock',
 		expiring: 'AlertTriangle',
+		unavailable: 'AlertTriangle',
 	};
 
 	function policyInline(role: MyRole): string {
@@ -100,45 +126,53 @@
 		});
 	}
 
-	// Polite live region: the soonest-expiring active role, refreshed each minute.
-	let liveSummary = $derived.by(() => {
+	const liveSummary = $derived.by(() => {
 		const active = roles.filter((r) => {
 			const s = roleStatus(r, now);
 			return s === 'active' || s === 'expiring';
 		});
-		if (active.length === 0) return t('admin.jit.live_none');
+		if (!active.length) return roles.some((r) => roleStatus(r, now) === 'unavailable')
+			? '' : t('admin.jit.live_none');
 		const soonest = active.reduce((a, b) => (remainingMs(a, now) < remainingMs(b, now) ? a : b));
-		const time = new Date(soonest.activatedUntil!).toLocaleTimeString([], {
-			hour: '2-digit',
-			minute: '2-digit',
-		});
 		return t('admin.jit.live_summary', {
 			name: soonest.name,
-			time,
+			time: formatDateTime(soonest.activatedUntil!),
 			n: String(remainingMinutes(soonest, now)),
 		});
 	});
 
-	// D10 dormant-admin gate: zero live consoles + an eligible role to activate.
-	let dormantAdmin = $derived(
-		$adminConsoles.length === 0 && roles.some((r) => r.eligible && roleStatus(r, now) === 'dormant')
+	const dormantOnly = $derived(
+		$adminConsoles.length === 0 && roles.length > 0 && !pending.length &&
+		roles.every((r) => roleStatus(r, now) === 'dormant')
 	);
-	let firstDormant = $derived(roles.find((r) => r.eligible && roleStatus(r, now) === 'dormant') ?? null);
+	const needsRefresh = $derived(!!actionError || pending.length > 0 ||
+		roles.some((r) => roleStatus(r, now) === 'unavailable'));
 
-	function onActivated(_result: ActivateResult) {
-		const name = activateTarget?.name ?? '';
+	function onActivated(result: ActivateResult) {
+		const target = activateTarget;
+		if (!target || disposed) return;
 		activateTarget = null;
-		showToast(t('admin.jit.activated_toast', { name }));
-		void load();
+		if ('pendingApproval' in result) {
+			pending = [...pending, target];
+			void load();
+		} else {
+			void load(target);
+		}
 	}
 
 	async function deactivate(role: MyRole) {
+		if (deactivating || loading || disposed || actionError) return;
+		deactivating = true;
 		try {
 			await adminDeactivateRole(role.roleGroupId);
+			if (disposed) return;
+			wasActive.delete(role.roleGroupId);
 			showToast(t('admin.jit.deactivated_toast', { name: role.name }));
 			await load();
-		} catch (e) {
-			error = parseError(e).message;
+		} catch {
+			if (!disposed) actionError = 'deactivation';
+		} finally {
+			if (!disposed) deactivating = false;
 		}
 	}
 </script>
@@ -146,90 +180,119 @@
 <div class="sj-admin-page">
 	<header class="sj-admin-head">
 		<h1>{t('admin.jit.my_roles_title')}</h1>
-		<span class="jit-sub">{t('admin.jit.my_roles_subtitle')}</span>
+		<p class="jit-sub">{t('admin.jit.my_roles_subtitle')}</p>
 	</header>
 
-	{#if error}<div class="sj-alert-danger" role="alert">{error}</div>{/if}
-
-	{#if dormantAdmin && firstDormant}
-		<div class="jit-banner">
-			<Icon name="ShieldCheck" size={20} aria-hidden={true} />
-			<div class="jit-banner-text">
-				<strong>{t('admin.jit.banner_title')}</strong>
-				<span class="jit-muted">{t('admin.jit.banner_body')}</span>
-			</div>
-			<Button variant="primary" onclick={() => (activateTarget = firstDormant)}>
-				{t('admin.jit.banner_cta')}
-			</Button>
-		</div>
-	{/if}
-
-	<Card flush={true}>
-		{#if loading}
-			<div class="jit-loading"><Spinner size={20} label={t('common.loading')} /></div>
-		{:else if roles.length === 0}
-			<EmptyState title={t('admin.jit.none_body')} />
+	{#if loading}
+		<ListSkeleton rows={3} label={t('common.loading')} />
+	{:else if loadError !== null}
+		{#if isUnavailableError(loadError)}
+			<AdminUnavailableState error={loadError} onRetry={refresh} />
 		{:else}
-			<ul class="jit-rows">
-				{#each roles as role (role.roleGroupId)}
-					{@const st = roleStatus(role, now)}
-					<li class="jit-row">
-						<div class="jit-row-main">
-							<div class="jit-role-name">
-								<span class="jit-role">{role.name}</span>
+			<ErrorFallback
+				error={loadError}
+				title={getUnavailableStatus(loadError) === 403 ? t('admin.jit.forbidden') : t('admin.jit.load_failed')}
+				onRetry={refresh}
+			/>
+		{/if}
+	{:else}
+		{#if actionError}
+			<p class="jit-error" role="alert">
+				{actionError === 'activation' ? t('admin.jit.activation_unconfirmed') : t('admin.jit.deactivation_unconfirmed')}
+			</p>
+		{/if}
+
+		{#if dormantOnly && !actionError}
+			<div class="jit-banner">
+				<Icon name="ShieldCheck" size={20} aria-hidden={true} />
+				<div class="jit-banner-text">
+					<strong>{t('admin.jit.banner_title')}</strong>
+					<span>{t('admin.jit.banner_body')}</span>
+				</div>
+				{#if roles.length === 1}
+					<Button onclick={() => (activateTarget = roles[0])}>{t('admin.jit.banner_cta')}</Button>
+				{/if}
+			</div>
+		{/if}
+
+		{#each pending as request (request.roleGroupId)}
+			<p class="jit-banner" role="status">{t('admin.jit.pending_approval', { name: request.name })}</p>
+		{/each}
+		{#if needsRefresh}
+			<div class="jit-recheck">
+				<Button variant="secondary" onclick={refresh} disabled={deactivating}>{t('admin.common.refresh')}</Button>
+			</div>
+		{/if}
+		<Card flush={true}>
+			{#if roles.length === 0}
+				<EmptyState title={t('admin.jit.none_body')} />
+			{:else}
+				<ul class="jit-rows">
+					{#each roles as role (role.roleGroupId)}
+						{@const st = roleStatus(role, now)}
+						{@const waiting = pending.some((r) => r.roleGroupId === role.roleGroupId)}
+						<li class="jit-row" data-role-id={role.roleGroupId}>
+							<div class="jit-row-main">
+								<div class="jit-role-name">
+									<span class="jit-role">{role.name}</span>
+									{#if st === 'dormant'}
+										<Tooltip text={t('admin.jit.concept_tip')}>
+											<button type="button" class="jit-info" aria-label={t('admin.jit.concept_aria')}>
+												<Icon name="Info" size={14} aria-hidden={true} />
+											</button>
+										</Tooltip>
+									{/if}
+								</div>
+								{#if role.scope}
+									<span class="jit-meta">{role.scope}</span>
+								{/if}
 								{#if st === 'dormant'}
-									<Tooltip text={t('admin.jit.concept_tip')}>
-										<button type="button" class="jit-info" aria-label={t('admin.jit.concept_aria')}>
-											<Icon name="Info" size={14} aria-hidden={true} />
-										</button>
-									</Tooltip>
+									<span class="jit-meta">{policyInline(role)}</span>
+								{:else if (st === 'active' || st === 'expiring') && role.activatedUntil}
+									<span class="jit-meta">
+										{t('admin.jit.until')}
+										<time datetime={role.activatedUntil}>{formatDateTime(role.activatedUntil)}</time>
+									</span>
 								{/if}
 							</div>
-							{#if role.scope}
-								<span class="jit-meta">{role.scope}</span>
-							{/if}
-							{#if role.eligible && st === 'dormant'}
-								<span class="jit-meta">{policyInline(role)}</span>
-							{/if}
-						</div>
 
-						<span class="jit-status jit-status--{st}">
-							<span class="jit-dot" aria-hidden="true"></span>
-							<Icon name={STATUS_ICON[st] as never} size={13} aria-hidden={true} />
-							{statusLabel(role, st, now)}
-						</span>
+							<span class="jit-status jit-status--{st}">
+								<span class="jit-dot" aria-hidden="true"></span>
+								<Icon name={STATUS_ICON[st]} size={14} aria-hidden={true} />
+								<span>{statusLabel(role, st, now)}</span>
+							</span>
 
-						<div class="jit-action">
 							{#if st === 'standing'}
 								<span class="jit-muted">{t('admin.jit.always_on')}</span>
-							{:else if st === 'dormant'}
-								<Button variant="primary" size="sm" onclick={() => (activateTarget = role)}>
-									<Icon name="Zap" size={14} aria-hidden={true} />
-									{t('admin.jit.activate')}
-								</Button>
-							{:else if st === 'expiring'}
-								<Button variant="primary" size="sm" onclick={() => (activateTarget = role)}>
-									{t('admin.jit.extend')}
-								</Button>
-							{:else}
-								<Button variant="secondary" size="sm" onclick={() => deactivate(role)}>
-									<Icon name="LogOut" size={14} aria-hidden={true} />
-									{t('admin.jit.deactivate')}
-								</Button>
+							{:else if st !== 'unavailable' && !waiting && !actionError}
+								<div class="jit-action">
+									{#if st === 'active'}
+										<Button variant="secondary" disabled={deactivating} onclick={() => void deactivate(role)}>
+											<Icon name="LogOut" size={14} aria-hidden={true} />
+											{t('admin.jit.deactivate')}
+										</Button>
+									{:else}
+										<Button variant="secondary" disabled={deactivating} onclick={() => (activateTarget = role)}>
+											{#if st === 'dormant'}<Icon name="Zap" size={14} aria-hidden={true} />{/if}
+											{st === 'expiring' ? t('admin.jit.extend') : t('admin.jit.activate')}
+										</Button>
+									{/if}
+								</div>
 							{/if}
-						</div>
-					</li>
-				{/each}
-			</ul>
-			<div class="jit-live" aria-live="polite">{liveSummary}</div>
-		{/if}
-	</Card>
+						</li>
+					{/each}
+				</ul>
+				<div class="jit-live" aria-live="polite">{liveSummary}</div>
+			{/if}
+		</Card>
+	{/if}
 </div>
 
 {#if activateTarget}
 	<ActivateRoleDialog
 		role={activateTarget}
 		onClose={() => (activateTarget = null)}
+		onRecheck={refresh}
 		{onActivated}
 	/>
 {/if}
@@ -240,46 +303,44 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
-	.sj-admin-head {
+	.sj-admin-head,
+	.jit-banner-text,
+	.jit-row-main {
 		display: flex;
-		justify-content: space-between;
-		align-items: baseline;
-		gap: var(--space-3);
-		flex-wrap: wrap;
+		flex-direction: column;
+		gap: var(--space-1);
+		min-width: 0;
 	}
-	.jit-sub {
-		color: var(--text-tertiary);
+	.sj-admin-head h1 {
+		font-size: var(--text-xl);
+	}
+	.jit-sub, .jit-muted, .jit-meta, .jit-live {
 		font-size: var(--text-sm);
+		color: var(--text-secondary);
 	}
-	.jit-muted {
-		color: var(--text-tertiary);
+	.jit-banner, .jit-error {
+		padding: var(--space-3) var(--space-4);
+		border-radius: var(--radius-md);
 		font-size: var(--text-sm);
 	}
 	.jit-banner {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: var(--space-3);
-		padding: var(--space-3) var(--space-4);
 		background: var(--accent-subtle);
-		border: 1px solid var(--accent);
-		border-radius: var(--radius-md);
-		color: var(--accent);
+		border: 1px solid var(--border-accent);
+		color: var(--accent-fg-on-subtle);
 	}
 	.jit-banner-text {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
+		flex: 1 1 24ch;
 	}
-	.jit-banner-text strong {
-		color: var(--text-primary);
-		font-size: var(--text-sm);
-	}
-	.jit-loading {
-		display: flex;
-		justify-content: center;
-		padding: var(--space-5);
+	.jit-error {
+		background: var(--danger-bg);
+		color: var(--danger-fg);
 	}
 	.jit-rows {
 		list-style: none;
@@ -289,20 +350,17 @@
 	.jit-row {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: var(--space-3);
 		padding: var(--space-3) var(--space-4);
 		border-bottom: 1px solid var(--border-subtle);
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 	}
 	.jit-row:last-child {
 		border-bottom: none;
 	}
 	.jit-row-main {
-		flex: 1;
-		min-width: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
+		flex: 1 1 25ch;
 	}
 	.jit-role-name {
 		display: flex;
@@ -310,23 +368,20 @@
 		gap: var(--space-1);
 	}
 	.jit-role {
+		min-width: 0;
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
-	}
-	.jit-meta {
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
 	}
 	.jit-info {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 24px;
-		height: 24px;
+		width: var(--space-6);
+		height: var(--space-6);
 		background: none;
 		border: none;
 		cursor: help;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		border-radius: var(--radius-xs);
 	}
 	.jit-info:focus-visible {
@@ -337,49 +392,66 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1);
-		font-size: var(--text-xs);
+		max-width: 100%;
+		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		padding: 3px var(--space-2);
-		border-radius: var(--radius-full, 9999px);
-		border: 1px solid transparent;
-		white-space: nowrap;
-		flex-shrink: 0;
+		padding: var(--space-1) var(--space-2);
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border-default);
+		background: var(--surface-sunken);
+		color: var(--text-secondary);
 	}
 	.jit-dot {
-		width: 7px;
-		height: 7px;
-		border-radius: 50%;
+		width: var(--badge-dot-size);
+		height: var(--badge-dot-size);
+		flex: none;
+		border-radius: var(--radius-full);
 		background: currentcolor;
 	}
 	.jit-status--standing {
 		background: var(--accent-subtle);
-		color: var(--accent);
-		border-color: var(--accent);
-	}
-	.jit-status--dormant {
-		background: var(--surface-sunken);
-		color: var(--text-secondary);
-		border-color: var(--border-default);
+		color: var(--accent-fg-on-subtle);
+		border-color: currentcolor;
 	}
 	.jit-status--active {
 		background: var(--success-bg);
 		color: var(--success-fg);
-		border-color: var(--success-fg);
+		border-color: currentcolor;
 	}
-	.jit-status--expiring {
+	.jit-status--expiring, .jit-status--unavailable {
 		background: var(--warning-bg);
 		color: var(--warning-fg);
-		border-color: var(--warning-fg);
+		border-color: currentcolor;
 	}
 	.jit-action {
-		flex-shrink: 0;
-		display: flex;
-		align-items: center;
+		max-width: 100%;
+	}
+	.sj-admin-page :global(.sj-btn) {
+		max-width: 100%;
+		height: auto;
+		min-height: var(--control-height);
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 	.jit-live {
 		padding: var(--space-2) var(--space-4);
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
-		border-top: 1px dashed var(--border-subtle);
+		border-top: 1px solid var(--border-subtle);
+	}
+	@media (max-width: 767px), (pointer: coarse) {
+		.jit-info {
+			width: var(--touch-target-min);
+			height: var(--touch-target-min);
+		}
+		.sj-admin-page :global(.sj-btn) {
+			min-height: var(--touch-target-min);
+		}
+	}
+	@media (max-width: 767px) {
+		.jit-row-main { flex-basis: 100%; }
+		.jit-row, .jit-banner { padding: var(--space-3); }
+	}
+	@media (forced-colors: active) {
+		.jit-info:focus-visible { outline: 2px solid Highlight; }
+		.jit-status, .jit-banner, .jit-error { border: 1px solid CanvasText; }
 	}
 </style>
