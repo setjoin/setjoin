@@ -1034,9 +1034,14 @@ from a missing response.
 
 Only new verified personal operations carry `_sjOwner`. The value binds the
 enrolled origin, user ID and primary mailbox inside SQLCipher. Never send it
-over JMAP. Preserve historical rows, including a primary override of null,
-without assigning them to the current login. Explicit delegated operations
-remain separate. Plain browsers cannot queue changes. A browser-offline
+over JMAP. Preserve historical rows without assigning them to the current login.
+An unmarked `acct: null` stays in place across reconnects and account changes.
+Neither queue reader issues a replay handle for it. Its temporary and mapped
+message IDs still protect the cache during inbound sync. An absent `acct` key
+retains the existing quarantine path. The legacy dispatcher only sends an
+explicit nonblank account string and passes that delegated target unchanged.
+
+Plain browsers cannot queue changes. A browser-offline
 result means no local write. A submitted message, a local draft, a queued
 submission and a hold for approval require different feedback.
 
@@ -1350,7 +1355,7 @@ Visual parity: check at 360/768/1024/1440px widths, light + dark theme, EN + 中
 ## 7. Child DOX Index
 
 - `DESIGN.md` — the **design contract** for this area: ratifies the M0–M9 decisions (flat-over-glass, indigo-only accent `#4A50D0`, the 4px grid, IBM Plex Sans plus system-first CJK and physically sharded self-hosted Noto fallback, the dot+colour+icon status convention, the AA `--text-caption` rule, the documented inline-style exceptions, and the token-only contract extended to spacing). The "why" behind `src/lib/theme/`.
-- [Browser checks](e2e/DOX.md) cover [calendar import receipts](e2e/DOX.md#calendar-import-receipts), isolated user sessions, [recipient downloads and two-client read synchronization](e2e/DOX.md#recipient-mail-and-read-synchronization), the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery](e2e/DOX.md#stack), [stack cleanup and self-tests](e2e/DOX.md#local-stack-checks), [static asset failure diagnostics](e2e/DOX.md#fail-closed-browser-guard--eslint-rules), [single-attempt onboarding](e2e/DOX.md#first-boot-onboarding), [offline nightly review](e2e/DOX.md#offline-nightly-review), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
+- [Browser checks](e2e/DOX.md) cover [calendar import receipts](e2e/DOX.md#calendar-import-receipts), isolated user sessions, [recipient downloads and two-client read synchronization](e2e/DOX.md#recipient-mail-and-read-synchronization), the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery and first attempts](e2e/DOX.md#stack), [stack cleanup and self-tests](e2e/DOX.md#local-stack-checks), [static asset failure diagnostics](e2e/DOX.md#fail-closed-browser-guard--eslint-rules), [single-attempt onboarding](e2e/DOX.md#first-boot-onboarding), [matrix timing](e2e/DOX.md#ci-posture--graduation-criteria), [offline nightly review](e2e/DOX.md#offline-nightly-review), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
 - [UI primitives](src/lib/components/ui/DOX.md) define keyboard regions, focus behavior and dialog contrast during entry. Mail rows keep their independent controls inside the gridcell.
 - `src/lib/components/ui/AGENTS.md` — the setjoin UI primitive library (`src/lib/components/ui/`): Button, IconButton, Input, Select, Checkbox, Switch, Radio, Textarea, Tag, Badge, Avatar, Card, Tabs, SidebarItem, Menu, Tooltip, Resizer, SplitPane, Dialog, ConfirmDestructive, Toast/toast service, Spinner, ListSkeleton, Progress, EmptyState, Pagination, DateTimePicker, Table, Slider, plus helper modules (avatarHash, tag colors, table sort, pagination math, splitMath, datetime utils, tooltipPosition, toasts service). Token-only styling, scoped styles, Vitest tests.
 - `src/lib/components/mail/` — M3 mail-kit presentational components: `MailRow` (3-line row + hover action cluster), `MailSidebar` (7 fixed views + tag tree), `MessageList` (threaded/flat list shell), `ReadingPane` (toolbar + body + inline reply), `MessageCard` (one collapsible conversation card; owns body render + attachment preview dialog), `SenderCard` (sender people-pane popover). Built on M1 primitives; emit intent via callbacks; receive all data via props.

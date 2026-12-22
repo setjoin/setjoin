@@ -46,20 +46,28 @@ function summarizePhase(phase, reportPath, verdictPhase, timingData) {
 			skipped: 0,
 			failed: 0,
 			retryFlakes: 0,
+			invalidAttempts: 0,
 			durationMs: timingMs ?? 0,
 		};
 	}
 
-	const tests = flattenPlaywrightReport(parsed.data, { allowEmpty: true });
+	const tests = flattenPlaywrightReport(parsed.data, { allowEmpty: true, requireInitialAttempt: true });
 	const expected = tests.length;
 	let passed = 0;
 	let skipped = 0;
 	let failed = 0;
 	let retryFlakes = 0;
+	let invalidAttempts = 0;
 	let fallbackDurationMs = 0;
 
 	for (const testCase of tests) {
 		fallbackDurationMs += testCase.durationMs;
+		// A missing first result or retry number cannot establish a retry flake.
+		if (testCase.retryFlake && testCase.attempts.length <= 1) {
+			invalidAttempts += 1;
+			failed += 1;
+			continue;
+		}
 		if (testCase.status === 'passed') passed += 1;
 		else if (testCase.status === 'skipped') skipped += 1;
 		else failed += 1;
@@ -81,11 +89,19 @@ function summarizePhase(phase, reportPath, verdictPhase, timingData) {
 		skipped,
 		failed,
 		retryFlakes,
+		invalidAttempts,
 		durationMs,
 	};
 }
 
-function resolveWallClockMs(timingData, phases, wallClockSeconds) {
+function recordedMatrixMs(timing) {
+	if (Number.isSafeInteger(timing?.wallClockSeconds) && timing.wallClockSeconds > 0) {
+		return timing.wallClockSeconds * 1000;
+	}
+	return Number.isFinite(timing?.wallClockMs) && timing.wallClockMs > 0 ? timing.wallClockMs : null;
+}
+
+function estimateMatrixMs(phaseDurationMs, wallClockSeconds) {
 	if (typeof wallClockSeconds === 'number' && Number.isFinite(wallClockSeconds) && wallClockSeconds >= 0) {
 		return wallClockSeconds * 1000;
 	}
@@ -93,15 +109,7 @@ function resolveWallClockMs(timingData, phases, wallClockSeconds) {
 	if (process.env.BROWSER_COMPLETE_WALL_SECONDS && Number.isFinite(envSeconds) && envSeconds >= 0) {
 		return envSeconds * 1000;
 	}
-	if (timingData) {
-		if (typeof timingData.wallClockMs === 'number' && Number.isFinite(timingData.wallClockMs)) {
-			return timingData.wallClockMs;
-		}
-		if (typeof timingData.wallClockSeconds === 'number' && Number.isFinite(timingData.wallClockSeconds)) {
-			return timingData.wallClockSeconds * 1000;
-		}
-	}
-	return phases.reduce((acc, item) => acc + item.durationMs, 0);
+	return phaseDurationMs;
 }
 
 /**
@@ -128,7 +136,8 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 		}),
 		{ expected: 0, passed: 0, skipped: 0, failed: 0, retryFlakes: 0, phaseDurationMs: 0 },
 	);
-	const wallClockMs = resolveWallClockMs(timingData, phases, wallClockSeconds);
+	const matrixMs = recordedMatrixMs(timingData);
+	const wallClockMs = matrixMs ?? estimateMatrixMs(totals.phaseDurationMs, wallClockSeconds);
 	totals.wallClockMs = wallClockMs;
 
 	const allPhasesOk = phases.every((item) => item.state === 'ok');
@@ -144,8 +153,14 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 			? 'PASS'
 			: 'FAIL';
 
-	const runtimeWithinBudget = status === 'PASS' && wallClockMs <= TARGET_RUNTIME_MS;
+	// This step runs before upload. Only a completed workflow can establish a pass.
+	const budgetStatus = matrixMs !== null && matrixMs > TARGET_RUNTIME_MS
+		? 'already exceeded by the matrix'
+		: 'pending review of the completed run';
 	const zeroRetryFlakes = status === 'PASS' && totals.retryFlakes === 0;
+	const invalidAttempts = phases
+		.filter((item) => item.invalidAttempts > 0)
+		.map((item) => `- Check \`${item.phase}\` for missing or invalid first attempts (${item.invalidAttempts}). Each case needs one result with numeric \`retry: 0\`.`);
 
 	const rows = phases.map((item) => {
 		if (item.state === 'missing' || item.state === 'invalid' || item.state === 'empty') {
@@ -162,8 +177,11 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 		...rows,
 		`| **Total** | **${totals.passed}** | **${totals.skipped}** | **${totals.failed}** | **${totals.retryFlakes}** | **${formatDuration(wallClockMs)}** |`,
 		'',
+		`Browser matrix ${matrixMs === null ? 'estimate' : 'duration'} was ${formatDuration(wallClockMs)}.`,
+		...invalidAttempts,
+		'',
 		'### Merge-Queue Graduation Criteria (`#707`)',
-		`- [${runtimeWithinBudget ? 'x' : ' '}] Total wall-clock runtime within 35m budget (${formatDuration(wallClockMs)} / ${formatDuration(TARGET_RUNTIME_MS)})`,
+		`- [ ] Workflow runtime within ${formatDuration(TARGET_RUNTIME_MS)} budget (${budgetStatus})`,
 		`- [${zeroRetryFlakes ? 'x' : ' '}] Zero retry-flakes across all 6 phases (${totals.retryFlakes})`,
 		'- [ ] >= 7 consecutive green nightly runs on `main` & human approval (#707)',
 		'',
@@ -175,7 +193,7 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 		phases,
 		totals,
 		graduation: {
-			runtimeWithinBudget,
+			runtimeWithinBudget: false,
 			zeroRetryFlakes,
 		},
 		markdown: lines.join('\n'),
