@@ -379,6 +379,7 @@
   @media (max-width: 48rem) {
     .sj-search-form { display: grid; grid-template-columns: minmax(0, 1fr); }
   }
+
   @media (max-width: 48rem), (pointer: coarse) {
     .sj-search-form :global(input), .sj-search-form :global(button), .sj-toolbar :global(button),
     .sj-review-actions :global(button) { min-height: var(--touch-target-min); }
