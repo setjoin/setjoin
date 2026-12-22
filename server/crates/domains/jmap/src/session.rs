@@ -62,6 +62,18 @@ pub async fn effective_caps(
         })
 }
 
+// Only a single confirmed row can supply an interval. A missing or ambiguous
+// result must leave each setting on its own fallback.
+fn single_row<T, E>(rows: Result<Vec<T>, E>) -> Option<T> {
+    let mut rows = rows.ok()?.into_iter();
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        None
+    } else {
+        Some(row)
+    }
+}
+
 #[derive(Default)]
 pub struct Settings {
     /// None means unavailable. An explicit zero disables scheduled purging.
@@ -75,29 +87,25 @@ pub struct Settings {
 
 pub async fn settings(tx_factory: &TxFactory, read: &ReadCapability) -> Settings {
     let mailbox = read.mailbox().get();
+    let deleted_days = single_row(
+        tx_factory
+            .run_mailbox_read_contract(read, &sql::SESSION_PURGE_DAYS, &[&mailbox])
+            .await,
+    )
+    .and_then(|row| row.try_get::<_, Option<i32>>(0).ok().flatten());
+    // A malformed spam setting must not hide a known deleted-items interval.
+    let spam_days = single_row(
+        tx_factory
+            .run_mailbox_read_contract(read, &sql::SESSION_SPAM_PURGE_DAYS, &[&mailbox])
+            .await,
+    )
+    .and_then(|row| row.try_get(0).ok())
+    .unwrap_or(30);
     let mut s = Settings {
-        spam_days: 30,
+        deleted_days,
+        spam_days,
         ..Default::default()
     };
-    if let Ok(rows) = tx_factory
-        .run_mailbox_read_contract(read, &sql::SESSION_PURGE_DAYS, &[&mailbox])
-        .await
-    {
-        if let [row] = rows.as_slice() {
-            s.deleted_days = row.try_get::<_, Option<i32>>(0).ok().flatten();
-        }
-    }
-    // A malformed spam setting must not hide a known deleted-items interval.
-    if let Ok(rows) = tx_factory
-        .run_mailbox_read_contract(read, &sql::SESSION_SPAM_PURGE_DAYS, &[&mailbox])
-        .await
-    {
-        if let [row] = rows.as_slice() {
-            if let Ok(v) = row.try_get(0) {
-                s.spam_days = v;
-            }
-        }
-    }
     if let Ok(rows) = tx_factory
         .run_mailbox_read_contract(read, &sql::SESSION_BRANDING, &[])
         .await
@@ -225,4 +233,49 @@ pub async fn permissions(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{single_row, StatementFailure};
+
+    type IntervalRows = Result<Vec<Option<i32>>, StatementFailure>;
+
+    #[test]
+    fn single_row_requires_exactly_one_successful_row() {
+        assert_eq!(
+            single_row::<Option<i32>, StatementFailure>(Ok(Vec::new())),
+            None
+        );
+        assert_eq!(
+            single_row::<Option<i32>, StatementFailure>(Ok(vec![Some(0), Some(0)])),
+            None
+        );
+        assert_eq!(
+            single_row::<Option<i32>, StatementFailure>(Ok(vec![Some(14), Some(14)])),
+            None
+        );
+        let failed: IntervalRows = Err(StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "failed session interval read".into(),
+        });
+        assert!(single_row(failed).is_none());
+    }
+
+    #[test]
+    fn single_row_preserves_zero_positive_and_sql_null() {
+        assert_eq!(
+            single_row::<Option<i32>, StatementFailure>(Ok(vec![Some(0)])),
+            Some(Some(0))
+        );
+        assert_eq!(
+            single_row::<Option<i32>, StatementFailure>(Ok(vec![Some(14)])),
+            Some(Some(14))
+        );
+        assert_eq!(
+            single_row::<Option<i32>, StatementFailure>(Ok(vec![None])),
+            Some(None)
+        );
+    }
 }
