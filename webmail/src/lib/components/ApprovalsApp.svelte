@@ -40,6 +40,7 @@
 		| 'approvals.detail.selection_lost'
 		| 'approvals.decision.unconfirmed'
 		| 'approvals.decision.not_yours'
+		| 'approvals.decision.refused'
 		| 'approvals.decision.blocked'
 		| 'approvals.decision.delivery_unknown';
 
@@ -70,7 +71,6 @@
 				discovery.primaryAccounts?.['urn:ietf:params:jmap:mail']]);
 		},
 	);
-	const activeOwner = $derived($approvalOwner);
 	let localOwner = $state('');
 	let stopAccessWatch: (() => void) | null = null;
 	let queueEl: HTMLDivElement | null = $state(null);
@@ -102,7 +102,7 @@
 	let selectedDecideError = $derived(selectedKey === null ? null : decideErrorsByKey[selectedKey] ?? null);
 
 	function isCurrentOwner(owner: string): boolean {
-		return owner !== '' && session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
+		return owner !== '' && session === approvalsCount.generation && localOwner === owner;
 	}
 
 	function isOperationCurrent(owner: string, epoch: number): boolean {
@@ -329,13 +329,13 @@
 
 	async function handleDecide(action: ApprovalAction, narrowing?: DriveAccessDecisionInput) {
 		const request = selectedRequest;
-		if (!request || !activeOwner || !isCurrentOwner(activeOwner)) return;
+		if (!request || !isCurrentOwner(localOwner)) return;
 		if (!isDecisionAllowed(action, request)) return;
 		const { id, consumerType, subject } = request;
 		const key = requestKey(tab, request);
 		if (key !== selectedKey) return;
 		if (Object.hasOwn(pendingByKey, key) || Object.hasOwn(uncertainByKey, key)) return;
-		const requestOwner = activeOwner;
+		const requestOwner = localOwner;
 		const requestEpoch = accessEpoch;
 		const draftComment = draftsByKey[key] ?? '';
 		if (action === 'deny' && !draftComment.trim()) return;
@@ -389,9 +389,11 @@
 				setDecisionError(key, message);
 				showNotice(key, message, subject);
 			} else if (e instanceof Error && 'status' in e && e.status === 403) {
-				// An uncoded denial can mean access changed since the last poll.
-				// Retire the old snapshot now. Only a new read can restore it.
-				clearLocalState(true);
+				// A rejected write does not establish loss of queue read access.
+				// Recheck immediately. A denied read retires all private state.
+				const message: TranslatableMessage = { key: 'approvals.decision.refused' };
+				setDecisionError(key, message);
+				showNotice(key, message, subject);
 				await load();
 			} else if (reference) {
 				lockUncertain(key, action, { key: 'approvals.decision.delivery_unknown', params: { reference } }, subject);

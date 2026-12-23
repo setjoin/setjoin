@@ -4816,6 +4816,7 @@ const en: Record<string, string> = {
   "approvals.decision.unconfirmed": "We could not confirm your decision. Refresh the queue before trying again.",
   "approvals.decision.delivery_unknown": "Delivery is unconfirmed. Check the queue before retrying. Delivery reference {reference}",
   "approvals.decision.race": "This was already decided or has expired",
+  "approvals.decision.refused": "The service refused this change. Check your access before trying again.",
   "approvals.decision.not_yours":
     "You are not authorized to decide this request",
   "approvals.detail.empty_title": "Select a request",

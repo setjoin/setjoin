@@ -4559,6 +4559,7 @@ const zh: Record<string, string> = {
   "approvals.decision.unconfirmed": "无法确认操作结果。请先刷新列表，再重试。",
   "approvals.decision.delivery_unknown": "无法确认投递结果。请先检查列表，再重试。投递参考号 {reference}",
   "approvals.decision.race": "该申请已被决策或已过期",
+  "approvals.decision.refused": "本次操作被拒绝，请核对权限后重试。",
   "approvals.decision.not_yours": "您无权决策此申请",
   "approvals.detail.empty_title": "请选择申请",
   "approvals.detail.empty_body": "选择一个待处理的申请进行审阅和决策",

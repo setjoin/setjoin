@@ -4966,6 +4966,7 @@ const de: Record<string, string> = {
   "approvals.decision.delivery_unknown": "Die Zustellung ist unbestätigt. Prüfen Sie die Liste vor einem weiteren Versuch. Zustellreferenz {reference}",
   "approvals.decision.race":
     "Diese Anfrage wurde bereits entschieden oder ist abgelaufen",
+  "approvals.decision.refused": "Diese Änderung wurde abgelehnt. Prüfen Sie Ihre Berechtigung vor einem neuen Versuch.",
   "approvals.decision.not_yours":
     "Sie sind nicht berechtigt, diese Anfrage zu entscheiden",
   "approvals.detail.empty_title": "Anfrage auswählen",
