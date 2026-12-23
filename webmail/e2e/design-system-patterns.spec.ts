@@ -1851,10 +1851,16 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 		await compose.getByRole('button', { name: 'Close', exact: true }).tap();
 		const prompt = page.getByRole('dialog', { name: 'Unsaved draft' });
 		await expect(prompt).toBeVisible();
+		// Measure the interactive state after the dialog's 0.98 entry transform.
+		await expect(prompt).toHaveCSS('transform', 'none');
+		const hits: Box[] = [];
 		for (const name of ['Save and close', 'Keep editing', 'Minimize', 'Discard changes']) {
 			const action = prompt.getByRole('button', { name, exact: true });
 			const box = await requiredBox(action, name);
 			expect(box.height).toBeGreaterThanOrEqual(44);
+			expect(box.width).toBeGreaterThanOrEqual(44);
+			expect(hits.some((other) => intersects(box, other))).toBe(false);
+			hits.push(box);
 		}
 		const emailSetResponse = page.waitForResponse((response) => response.request().method() === 'POST' &&
 			/\/jmap(?:\?|$)/.test(response.url()) &&
