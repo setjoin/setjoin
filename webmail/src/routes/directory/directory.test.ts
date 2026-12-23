@@ -57,6 +57,42 @@ describe('directory page', () => {
 		directoryTree.mockRejectedValueOnce(new Error('boom'));
 		render(DirectoryPage);
 		expect(await screen.findByText('Failed to load directory. Please try again.')).toBeTruthy();
+		expect(screen.getByRole('alert')).toHaveTextContent('Failed to load directory.');
+		expect(screen.queryByText('No members in this department.')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await fireEvent.click(await screen.findByText('Engineering'));
+		expect(await screen.findByText('No members in this department.')).toBeVisible();
+		expect(screen.getByRole('heading', { name: 'Engineering' })).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Back to departments' }));
+		expect(screen.queryByRole('treeitem', { selected: true })).toBeNull();
+		expect(screen.queryByText('No members in this department.')).toBeNull();
+	});
+
+	it('shows the empty tree without an empty member list', async () => {
+		directoryTree.mockResolvedValueOnce([]);
+		render(DirectoryPage);
+		expect(await screen.findByText('No departments available.')).toBeVisible();
+		expect(screen.queryByText('No members in this department.')).toBeNull();
+		expect(directoryMembers).not.toHaveBeenCalled();
+	});
+
+	it('filters departments without requesting members for an invalid id', async () => {
+		directoryTree.mockResolvedValueOnce([
+			...NODES,
+			{ ...NODES[0], id: '5-tail', name: 'Invalid prefix' },
+			{ ...NODES[0], id: '9007199254740992', name: 'Invalid size' }
+		]);
+		render(DirectoryPage);
+		await screen.findByText('Engineering');
+		expect(screen.queryByRole('button', { name: /Invalid prefix/ })).toBeNull();
+		expect(screen.queryByRole('button', { name: /Invalid size/ })).toBeNull();
+		const filter = screen.getByRole('textbox', { name: 'Search departments' });
+		await fireEvent.input(filter, { target: { value: 'No such department' } });
+		expect(screen.getByText('No matching departments.')).toBeVisible();
+		await fireEvent.input(filter, { target: { value: 'eng' } });
+		expect(screen.getByText('Engineering')).toBeVisible();
+		expect(screen.queryByText('Invalid prefix')).toBeNull();
+		expect(directoryMembers).not.toHaveBeenCalled();
 	});
 
 	it('wires live presence lookup on directory page and omits external/federated members', async () => {

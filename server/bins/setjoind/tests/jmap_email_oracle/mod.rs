@@ -100,15 +100,18 @@ async fn run_case(
     let spec = spec(case);
     let owner = db.connect().await?;
     let mut saved = Vec::new();
-    let config_keys = vec![
+    let mut config_keys = vec![
         "brand_name",
         "brand_logo_url",
         "help_email",
         "apps_caps_strict",
     ];
+    if matches!(spec.seed, Seed::SessionPurge { .. }) {
+        config_keys.extend(["deleted_items_purge_days", "spam_purge_days"]);
+    }
     let config = owner
         .query_typed(
-            "SELECT key,value::text FROM system_config WHERE key=ANY($1::text[])",
+            "SELECT to_jsonb(c)::text FROM system_config c WHERE key=ANY($1::text[])",
             &[(&config_keys, Type::TEXT_ARRAY)],
         )
         .await?;
@@ -210,12 +213,12 @@ async fn run_case(
         )
         .await?;
     for row in config {
-        let key: String = row.get(0);
-        let value: String = row.get(1);
+        // Restore the exact fixture row, including purge-key descriptions and flags.
+        let original: String = row.get(0);
         owner
             .query_typed(
-                "INSERT INTO system_config(key,value) VALUES ($1,$2::text::jsonb)",
-                &[(&key, Type::TEXT), (&value, Type::TEXT)],
+                "INSERT INTO system_config SELECT * FROM jsonb_populate_record(NULL::system_config,$1::text::jsonb)",
+                &[(&original, Type::TEXT)],
             )
             .await?;
     }

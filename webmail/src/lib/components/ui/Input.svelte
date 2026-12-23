@@ -31,15 +31,19 @@
 		value = $bindable(''),
 		id,
 		oninput,
+		'aria-describedby': externalDescription,
 		class: className = '',
 		...rest
 	}: Props = $props();
 
 	const uid = $props.id();
 	const inputId = $derived(id ?? `sj-input-${uid}`);
-	const describedBy = $derived(
-		error ? `${inputId}-error` : hint ? `${inputId}-hint` : undefined
-	);
+	const describedBy = $derived.by(() => {
+		const ids = externalDescription?.split(/\s+/).filter(Boolean) ?? [];
+		if (error) ids.push(inputId + '-error');
+		else if (hint) ids.push(inputId + '-hint');
+		return ids.filter((id, index) => ids.indexOf(id) === index).join(' ') || undefined;
+	});
 
 	// Explicit handler instead of bind:value so `type` can flow through
 	// rest props (Svelte disallows bind:value with a dynamic type attribute).

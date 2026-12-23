@@ -47,10 +47,29 @@ and all variable XML text/attributes are escaped before parsing. Metadata parsin
 is separate from signing; inbound assertion XML has its own parser gate,
 canonicalization, and pinned-key verification (ACS.md).
 
-The immutable Go POST capture is checked with a trusted-key-only strict DSig
-verifier, one locally verified root reference, and full normalized XML/HTML/CSP
-comparison. Redirect captures independently check the original signed query and
-the tracked-request JWT with the SP public key before masking random values.
+The immutable Go POST capture remains historical evidence. The active POST
+oracle verifies the signed request with the trusted fixture key and one
+locally verified root reference, compares the normalized XML and checks the
+full current HTML and CSP independently. The accessible continuation document
+intentionally differs from the captured HTML. It retains the POST destination,
+submitted fields, automatic script bytes and explicit Submit button. Redirect captures
+independently check the original signed query and the tracked-request JWT with
+the SP public key before masking random values.
+
+## POST continuation policy
+
+The 200 HTML response uses `Referrer-Policy: no-referrer`. Its complete
+`Content-Security-Policy` is `default-src 'none'; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE=';`.
+The sole script source is the exact existing automatic submission script.
+The form still sends `SAMLRequest` and `RelayState` to the registered action.
+With scripting off, Submit continues the same form.
+
+Modern Chromium reports the former `reflected-xss block` and
+`referrer no-referrer` directives as unsupported. The separate response
+field expresses the referral policy directly. The explicit `'none'`
+keeps the default source list empty. Preserve the historical captures
+and the other response branches. Check [each affected release](../../../bins/auth/DOX.md#continuation-compatibility)
+against the isolated form and the compiled listeners.
 
 Public adapter parity: percent-decoded IdP path segments select the registration;
 Go's method table runs before registration lookup, retaining 405/Allow for the

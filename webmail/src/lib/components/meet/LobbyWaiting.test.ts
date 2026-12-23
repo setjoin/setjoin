@@ -130,4 +130,32 @@ describe('LobbyWaiting', () => {
 		});
 		await vi.waitFor(() => expect(screen.getByText('ask-again-marker')).toBeTruthy());
 	});
+
+	it('ignores an already pending admission when the waiting component is no longer mounted', async () => {
+		const result = { state: 'admitted', token: String(1), wsPath: '/rtc', expiresAt: 'later' };
+		const pending = Promise.withResolvers<typeof result>();
+		guestPoll.mockReturnValueOnce(pending.promise);
+		const onAdmitted = vi.fn();
+		const { unmount } = render(LobbyWaiting, { slug: 'sample', requestId: 1, secret: String(1), onAdmitted });
+		expect(guestPoll).toHaveBeenCalledOnce();
+		unmount();
+		pending.resolve(result);
+		await pending.promise;
+		expect(onAdmitted).not.toHaveBeenCalled();
+	});
+
+	it('removes the pending polling timer on exit', async () => {
+		vi.useFakeTimers();
+		try {
+			guestPoll.mockResolvedValue({ state: 'pending' });
+			const { unmount } = render(LobbyWaiting, { slug: 'sample', requestId: 1, secret: String(1), onAdmitted: vi.fn() });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(guestPoll).toHaveBeenCalledOnce();
+			unmount();
+			await vi.advanceTimersByTimeAsync(11000);
+			expect(guestPoll).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

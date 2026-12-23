@@ -26,3 +26,20 @@ export function localDayKey(d: Date): string {
 	const day = String(d.getDate()).padStart(2, '0');
 	return `${y}-${m}-${day}`;
 }
+
+/** A datetime-local control has no offset. Use both parts of the same local clock. */
+export function localMinute(date: Date): string {
+	return `${localDayKey(date)}T${date.toTimeString().slice(0, 5)}`;
+}
+
+/** Reject normalized dates and DST gaps. Keep the exact instant (including
+ * seconds and the autumn fold) when an existing value was not edited. */
+export function readLocalMinute(value: string, original?: string): Date | null {
+	if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return null;
+	if (original) {
+		const date = new Date(original);
+		if (localMinute(date) === value) return date;
+	}
+	const date = new Date(value);
+	return localMinute(date) === value ? date : null;
+}
