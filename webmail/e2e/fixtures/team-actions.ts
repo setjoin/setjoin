@@ -31,7 +31,7 @@ export async function teamPage(
 		const method = request.method();
 		if (origin !== base.origin) throw new Error('Unexpected external request in team actions');
 		if (method === 'GET') {
-			if (path === '/' + app || path === '/' + app + '/' ||
+			if (path === '/' + app || path === '/' + app + '/' || path === '/brand/logo-mark.svg' ||
 				/^\/(?:_app|fonts|icons|assets|images)\//.test(path) || /^\/(?:favicon\.(?:ico|svg|png)|manifest\.webmanifest)$/.test(path)) {
 				return route.continue();
 			}
