@@ -427,8 +427,9 @@
 					<Button variant="secondary" type="button" onclick={closeForm} disabled={saving || deleting}>
 						{t('common.cancel')}
 					</Button>
-					<Button variant="primary" type="submit" disabled={controlsDisabled}>
-						{#if saving}<Spinner size={16} />{/if}
+					<Button variant="primary" type="submit" disabled={controlsDisabled}
+						aria-busy={saving} aria-label={t('admin.common.save')}>
+						{#if saving}<span aria-hidden="true"><Spinner size={16} /></span>{/if}
 						{t('admin.common.save')}
 					</Button>
 				</div>
@@ -452,8 +453,9 @@
 		{/snippet}
 		{#snippet footer()}
 			<Button id={deleteCancelId} variant="secondary" onclick={cancelDelete} disabled={deleting}>{t('common.cancel')}</Button>
-			<Button variant="danger" onclick={confirmDelete} disabled={controlsDisabled || deleteLocked}>
-				{#if deleting}<Spinner size={16} />{/if}
+			<Button variant="danger" onclick={confirmDelete} disabled={controlsDisabled || deleteLocked}
+				aria-busy={deleting} aria-label={t('admin.offline.delete.confirm')}>
+				{#if deleting}<span aria-hidden="true"><Spinner size={16} /></span>{/if}
 				{t('admin.offline.delete.confirm')}
 			</Button>
 		{/snippet}

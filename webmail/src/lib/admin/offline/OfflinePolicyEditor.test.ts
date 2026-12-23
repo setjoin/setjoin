@@ -241,6 +241,7 @@ describe('OfflinePolicyEditor — approved delete', () => {
     expect(remove.mock.calls[0]?.[1]?.()).toBe(true);
     expect(within(dialog).getByRole('button', { name: /cancel/i })).toBeDisabled();
     expect(within(dialog).getByRole('button', { name: 'Delete policy' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Delete policy' })).toHaveAttribute('aria-busy', 'true');
     expect(within(dialog).queryByRole('button', { name: t('common.close') })).toBeNull();
     await fireEvent.keyDown(dialog, { key: 'Enter' });
     await fireEvent.keyDown(dialog, { key: 'Escape' });
