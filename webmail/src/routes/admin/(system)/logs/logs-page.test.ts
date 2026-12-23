@@ -100,6 +100,76 @@ describe('admin logs workflows', () => {
 		expect(api.download).not.toHaveBeenCalled();
 	});
 
+	it('keeps authentication draft filters, applied filters and results across System/Auth tab switches', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('tab', { name: /auth/i }));
+		expect(await screen.findByText(KNOWN_ENTRY.email)).toBeInTheDocument();
+
+		await fireEvent.change(screen.getByLabelText(/provider/i), { target: { value: 'webauthn' } });
+		await fireEvent.change(screen.getByLabelText(/event/i), { target: { value: 'mfa_failure' } });
+		await fireEvent.change(screen.getByLabelText(/time scope/i), { target: { value: '24h' } });
+		await fireEvent.input(screen.getByLabelText(/email/i), {
+			target: { value: 'switch@example.test' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: /search/i }));
+		await waitFor(() => {
+			const calls = vi.mocked(api.fetch).mock.calls;
+			expect(calls.length).toBeGreaterThanOrEqual(2);
+			const params = new URLSearchParams(String(calls[calls.length - 1][0]).split('?')[1]);
+			expect(params.get('provider')).toBe('webauthn');
+			expect(params.get('event')).toBe('mfa_failure');
+			expect(params.get('email')).toBe('switch@example.test');
+			expect(params.get('since')).toBe('24h');
+		});
+		const callsBeforeSwitch = vi.mocked(api.fetch).mock.calls.length;
+
+		await fireEvent.click(screen.getByRole('tab', { name: /system/i }));
+		await tick();
+		expect(screen.getByLabelText(/search messages/i)).toBeDisabled();
+		expect(vi.mocked(api.fetch).mock.calls.length).toBe(callsBeforeSwitch);
+
+		await fireEvent.click(screen.getByRole('tab', { name: /auth/i }));
+		await tick();
+		expect(screen.getByLabelText(/provider/i)).toHaveValue('webauthn');
+		expect(screen.getByLabelText(/event/i)).toHaveValue('mfa_failure');
+		expect(screen.getByLabelText(/time scope/i)).toHaveValue('24h');
+		expect(screen.getByLabelText(/email/i)).toHaveValue('switch@example.test');
+		expect(screen.getByText(KNOWN_ENTRY.email)).toBeVisible();
+		expect(vi.mocked(api.fetch).mock.calls.length).toBe(callsBeforeSwitch);
+
+		await fireEvent.click(screen.getByRole('button', { name: /search/i }));
+		await waitFor(() => expect(vi.mocked(api.fetch).mock.calls.length).toBe(callsBeforeSwitch + 1));
+		const lastUrl = String(vi.mocked(api.fetch).mock.calls[callsBeforeSwitch][0]);
+		const params = new URLSearchParams(lastUrl.split('?')[1]);
+		expect(params.get('provider')).toBe('webauthn');
+		expect(params.get('event')).toBe('mfa_failure');
+		expect(params.get('email')).toBe('switch@example.test');
+		expect(params.get('since')).toBe('24h');
+	});
+
+	it('pauses authentication auto-refresh while the System tab is active and resumes it on return', async () => {
+		await renderPage();
+		await fireEvent.click(await screen.findByRole('tab', { name: /auth/i }));
+		await screen.findByText(KNOWN_ENTRY.email);
+		const timer = vi.spyOn(globalThis, 'setInterval').mockReturnValue(41 as never);
+		const clear = vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+		try {
+			await fireEvent.click(screen.getByRole('checkbox', { name: /auto-refresh/i }));
+			expect(timer).toHaveBeenCalledWith(expect.any(Function), 5000);
+
+			await fireEvent.click(screen.getByRole('tab', { name: /system/i }));
+			await tick();
+			expect(clear).toHaveBeenCalledWith(41);
+
+			await fireEvent.click(screen.getByRole('tab', { name: /auth/i }));
+			await tick();
+			expect(timer).toHaveBeenCalledTimes(2);
+		} finally {
+			timer.mockRestore();
+			clear.mockRestore();
+		}
+	});
+
 	it('renders a loading announcement while authentication logs load', async () => {
 		let resolveRead!: (value: Response) => void;
 		const pending = new Promise<Response>((resolve) => {

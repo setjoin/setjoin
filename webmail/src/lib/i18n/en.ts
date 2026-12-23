@@ -1556,6 +1556,7 @@ const en: Record<string, string> = {
   "admin.jobs.title": "Background jobs",
   "admin.jobs.subtitle":
     "Health of every background-job queue. Held mail is never dropped.",
+  "admin.jobs.access_required": "You do not have permission to view background jobs.",
   "admin.jobs.refresh": "Refresh",
   "admin.jobs.verdict.clear":
     "All clear — no failed background jobs · checked {age}",

@@ -16,9 +16,14 @@
 		sent24h?: number;
 		bytes24h?: number;
 	}
+	interface LiveThreat {
+		name: string;
+		count: number;
+	}
 	interface LiveThreats {
 		authFailures?: number;
 		rblBlocks?: number;
+		topVirusNames?: LiveThreat[] | null;
 	}
 	interface LiveSystem {
 		goroutines?: number;
@@ -38,6 +43,7 @@
 	const LIVE_TOP_KEYS = new Set(['timestamp', 'volume', 'threats', 'system']);
 	const VOLUME_KEYS = new Set(['received24h', 'sent24h', 'bytes24h']);
 	const THREAT_KEYS = new Set(['authFailures', 'rblBlocks', 'topVirusNames']);
+	const TOP_VIRUS_KEYS = new Set(['name', 'count']);
 	const SYSTEM_KEYS = new Set(['goroutines']);
 
 	let healthData = $state<HealthResponse | null>(null);
@@ -118,11 +124,17 @@
 		}
 		if (hasOwn(value, 'topVirusNames')) {
 			const names = value.topVirusNames;
-			if (names !== null) {
+			if (names === null) {
+				threats.topVirusNames = null;
+			} else {
 				if (!Array.isArray(names)) return null;
-				for (let index = 0; index < names.length; index += 1) {
-					if (typeof names[index] !== 'string') return null;
+				const parsed: LiveThreat[] = [];
+				for (const entry of names) {
+					if (!isRecord(entry) || !hasOnlyKeys(entry, TOP_VIRUS_KEYS)) return null;
+					if (typeof entry.name !== 'string' || !isCount(entry.count)) return null;
+					parsed.push({ name: entry.name, count: entry.count });
 				}
+				threats.topVirusNames = parsed;
 			}
 		}
 		return threats;

@@ -131,6 +131,68 @@ describe('admin dashboard', () => {
 		}
 	});
 
+	it('accepts the backend topVirusNames [{name,count}] shape without invalidating live metrics', async () => {
+		api.health.mockResolvedValue({ checks: [] });
+		vi.mocked(fetch).mockResolvedValue(res({
+			volume: { received24h: 0, sent24h: 0 },
+			system: { goroutines: 0 },
+			threats: {
+				rblBlocks: 0,
+				authFailures: 0,
+				topVirusNames: [
+					{ name: 'EICAR', count: 2 },
+					{ name: 'Worm.A', count: 1 },
+				],
+			},
+		}));
+		render(Page);
+		await screen.findByText(/received/i);
+		await waitFor(() => {
+			expect(Array.from(document.querySelectorAll('.sj-live-count'), (node) => node.textContent)).toEqual(['0', '0', '0', '0', '0']);
+		});
+		expect(screen.queryByText('Invalid live metrics response')).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('accepts null or empty topVirusNames while keeping live counters', async () => {
+		api.health.mockResolvedValue({ checks: [] });
+		for (const topVirusNames of [null, []]) {
+			vi.mocked(fetch).mockResolvedValue(res({
+				volume: { received24h: 7, sent24h: 5 },
+				system: { goroutines: 3 },
+				threats: { rblBlocks: 2, authFailures: 1, topVirusNames },
+			}));
+			const rendered = render(Page);
+			await waitFor(() => {
+				expect(Array.from(document.querySelectorAll('.sj-live-count'), (node) => node.textContent)).toEqual(['7', '5', '3', '2', '1']);
+			});
+			expect(screen.queryByText('Invalid live metrics response')).toBeNull();
+			rendered.unmount();
+		}
+	});
+
+	it('still rejects malformed topVirusNames entries instead of rendering live metrics', async () => {
+		api.health.mockResolvedValue({ checks: [] });
+		const invalidShapes: unknown[] = [
+			['EICAR'],
+			[{ name: 'EICAR' }],
+			[{ name: 1, count: 2 }],
+			[{ name: 'EICAR', count: -1 }],
+			[{ name: 'EICAR', count: '2' }],
+			[{ name: 'EICAR', count: 2, extra: true }],
+			{ name: 'EICAR', count: 2 },
+		];
+		for (const topVirusNames of invalidShapes) {
+			vi.mocked(fetch).mockResolvedValue(res({
+				threats: { rblBlocks: 1, authFailures: 1, topVirusNames },
+			}));
+			const rendered = render(Page);
+			expect(await screen.findByText('Invalid live metrics response')).toBeInTheDocument();
+			expect(document.querySelectorAll('.sj-live-count')).toHaveLength(0);
+			rendered.unmount();
+		}
+	});
+
 	it('shows unknown state for missing live metrics instead of zero fallbacks', async () => {
 		api.health.mockResolvedValue({ checks: [] });
 		vi.mocked(fetch).mockResolvedValue(res({

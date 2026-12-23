@@ -9,6 +9,9 @@
 
 	let activeTab = $state('system');
 	let messageSearch = $state('');
+	// Mount the authentication panel on first visit, then keep it alive while
+	// switching tabs so its draft/applied filters and results survive the switch.
+	let authVisited = $state(false);
 
 	const canReadAuth = $derived(
 		$adminConsoles.includes('system') &&
@@ -22,11 +25,15 @@
 	]);
 
 	$effect(() => {
-		if (!canReadAuth) activeTab = 'system';
+		if (!canReadAuth) {
+			activeTab = 'system';
+			authVisited = false;
+		}
 	});
 
 	function onTabChange(id: string): void {
 		activeTab = id;
+		if (id === 'auth' && canReadAuth) authVisited = true;
 	}
 </script>
 
@@ -49,8 +56,12 @@
 				/>
 			</div>
 		</section>
-	{:else if canReadAuth}
-		<AuthenticationEventsPanel requireSystem={true} />
+	{/if}
+
+	{#if canReadAuth && authVisited}
+		<div hidden={activeTab !== 'auth'}>
+			<AuthenticationEventsPanel requireSystem={true} active={activeTab === 'auth'} />
+		</div>
 	{/if}
 </div>
 

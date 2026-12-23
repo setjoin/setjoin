@@ -3,6 +3,7 @@ import { fireEvent, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { authGeneration } from '$lib/stores/auth';
 import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ fetch: vi.fn(), download: vi.fn() }));
@@ -358,5 +359,73 @@ describe('Log availability', () => {
 		await flushUi();
 		expect(screen.getByText(newerEntry.email)).toBeInTheDocument();
 		expect(screen.queryByText(olderEntry.email)).toBeNull();
+	});
+
+	it('re-reads with the applied query when authGeneration changes and access remains', async () => {
+		const rotatedEntry = { ...KNOWN_ENTRY, id: 11, email: 'rotated@example.test' };
+		const refreshedEntry = { ...KNOWN_ENTRY, id: 12, email: 'refreshed@example.test' };
+		const pending = deferredResponse();
+		const urls: string[] = [];
+		let authCallCount = 0;
+		api.fetch.mockImplementation((path: string) => {
+			if (path.startsWith('/admin/auth-log')) {
+				urls.push(path);
+				authCallCount += 1;
+				if (authCallCount === 1) return Promise.resolve(response([KNOWN_ENTRY]));
+				if (authCallCount === 2) return Promise.resolve(response([rotatedEntry]));
+				return pending.promise;
+			}
+			return Promise.resolve(response([], false, 404));
+		});
+		await renderWithCapabilities(['system', 'logs'], ['system.config', 'audit.read']);
+		await openAuthenticationTab();
+		expect(await screen.findByText(KNOWN_ENTRY.email)).toBeInTheDocument();
+
+		await fireEvent.input(screen.getByLabelText(/email/i), { target: { value: 'rotated@example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: /search/i }));
+		expect(await screen.findByText(rotatedEntry.email)).toBeInTheDocument();
+		const before = new URL(urls[urls.length - 1], 'https://webmail.test').searchParams;
+		expect(before.get('email')).toBe('rotated@example.test');
+
+		authGeneration.update((n) => n + 1);
+		await vi.waitFor(() => expect(urls.length).toBe(3));
+		await flushUi();
+		expect(screen.queryByText(/no auth log entries/i)).toBeNull();
+		expect(screen.queryByText(rotatedEntry.email)).toBeNull();
+		const after = new URL(urls[2], 'https://webmail.test').searchParams;
+		expect(paramsWithoutLimit(after)).toEqual(paramsWithoutLimit(before));
+
+		pending.resolve(response([refreshedEntry]));
+		await flushUi();
+		expect(await screen.findByText(refreshedEntry.email)).toBeInTheDocument();
+		expect(screen.queryByText(/no auth log entries/i)).toBeNull();
+	});
+
+	it('discards a delayed authentication read that was superseded by an authGeneration reload', async () => {
+		const older = deferredResponse();
+		const newer = deferredResponse();
+		let authCallCount = 0;
+		api.fetch.mockImplementation((path: string) => {
+			if (path.startsWith('/admin/auth-log')) {
+				authCallCount += 1;
+				return authCallCount === 1 ? older.promise : newer.promise;
+			}
+			return Promise.resolve(response([], false, 404));
+		});
+		await renderWithCapabilities(['system', 'logs'], ['system.config', 'audit.read']);
+		await openAuthenticationTab();
+		authGeneration.update((n) => n + 1);
+		await vi.waitFor(() => expect(authCallCount).toBe(2));
+
+		const newerEntry = { ...KNOWN_ENTRY, id: 31, email: 'newer-after-rotation@example.test' };
+		const olderEntry = { ...KNOWN_ENTRY, id: 32, email: 'older-before-rotation@example.test' };
+		newer.resolve(response([newerEntry]));
+		await flushUi();
+		expect(await screen.findByText(newerEntry.email)).toBeInTheDocument();
+		older.resolve(response([olderEntry]));
+		await flushUi();
+		expect(screen.getByText(newerEntry.email)).toBeInTheDocument();
+		expect(screen.queryByText(olderEntry.email)).toBeNull();
+		expect(authCallCount).toBe(2);
 	});
 });

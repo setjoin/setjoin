@@ -1458,6 +1458,7 @@ const zh: Record<string, string> = {
   // Background Jobs console (U8) — full page body
   "admin.jobs.title": "后台任务",
   "admin.jobs.subtitle": "每个后台任务队列的健康状况。被保留的邮件永不丢失。",
+  "admin.jobs.access_required": "你没权限查看后台任务。",
   "admin.jobs.refresh": "刷新",
   "admin.jobs.verdict.clear": "一切正常 — 没有失败的后台任务 · 检查于 {age}",
   "admin.jobs.verdict.action": "需要处理：{summary}",

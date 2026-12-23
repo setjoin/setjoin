@@ -2,8 +2,9 @@
 
 <script lang="ts">
 	import { SvelteSet } from 'svelte/reactivity';
-	import { onMount, tick } from 'svelte';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { onMount, tick, untrack } from 'svelte';
+	import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import { adminFetch } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
 	import { t, locale } from '$lib/i18n';
@@ -34,6 +35,15 @@
 
 	const PAGE_SIZE = 100;
 	const MAX_OFFSET = 1_000_000;
+	// Mirrors the backend jobs DB gate (`jobs_db::MAIL_CONSOLE`): any one of
+	// these permissions authorizes the read routes, not only `queue.read`.
+	const MAIL_CONSOLE_READ_PERMISSIONS = [
+		'domains.read',
+		'queue.read',
+		'reports.read',
+		'mail.pipeline',
+		'mail.security'
+	] as const;
 
 	// Per-section reactive state — never a single global `loading` (D2).
 	interface QueueState {
@@ -108,7 +118,24 @@
 	let now = $state(Date.now());
 
 	const canWrite = $derived(hasPermission($adminPermissions, 'queue.write'));
-	const canRead = $derived(hasPermission($adminPermissions, 'queue.read'));
+	const canRead = $derived(
+		$adminConsoles.includes('mail') &&
+			MAIL_CONSOLE_READ_PERMISSIONS.some((perm) => hasPermission($adminPermissions, perm))
+	);
+	// Identity/generation/authority key. Any change retires the previous snapshot
+	// and reads again, while a loss of read access clears the page explicitly.
+	const readKey = $derived(
+		[
+			$authGeneration,
+			$jmapSession?.username ?? '',
+			$adminConsoles.join(','),
+			$adminPermissions.join(',')
+		].join('|')
+	);
+
+	let mounted = $state(false);
+	let activeReadKey = '';
+	let allSeq = 0;
 
 	// Columns are locale-reactive via the {#key $locale} layout wrap; reference
 	// $locale so the labels recompute on a language switch.
@@ -130,12 +157,62 @@
 	}
 
 	onMount(() => {
-		void loadAll();
+		mounted = true;
 		const id = setInterval(() => (now = Date.now()), 30_000);
 		if (typeof window !== 'undefined' && window.matchMedia) {
 			reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 		}
-		return () => clearInterval(id);
+		return () => {
+			mounted = false;
+			allSeq += 1;
+			for (const queueId of QUEUE_IDS) q[queueId].loadSeq += 1;
+			clearInterval(id);
+		};
+	});
+
+	function resetQueueSnapshot(state: QueueState): void {
+		state.loadSeq += 1;
+		state.summary = null;
+		state.rows = [];
+		state.loading = false;
+		state.error = '';
+		state.stale = false;
+		state.loadedAt = null;
+		state.showAll = false;
+		state.offset = 0;
+		state.appliedStatus = 'attention';
+	}
+
+	/** Invalidate every in-flight read and drop the rendered snapshot. */
+	function resetAll(): void {
+		allSeq += 1;
+		for (const queueId of QUEUE_IDS) resetQueueSnapshot(q[queueId]);
+		checkedAt = null;
+		verdictStale = false;
+		verdictLoadError = false;
+		firstLoadDone = false;
+		confirming.clear();
+		retrying.clear();
+		expandedDetails.clear();
+	}
+
+	$effect(() => {
+		if (!mounted) return;
+		const readable = canRead;
+		const key = readKey;
+		if (!readable) {
+			if (activeReadKey !== '') {
+				activeReadKey = '';
+				untrack(resetAll);
+			}
+			return;
+		}
+		if (key === activeReadKey) return;
+		activeReadKey = key;
+		untrack(() => {
+			resetAll();
+			void loadAll();
+		});
 	});
 
 	function statusParam(state: QueueState): StatusFilter {
@@ -161,14 +238,23 @@
 		const nextOffset = state.offset + PAGE_SIZE;
 		if (nextOffset > MAX_OFFSET) return false;
 		const count = matchingCount(state);
-		if (count === null) return state.rows.length >= PAGE_SIZE;
-		return state.rows.length >= PAGE_SIZE || state.offset + state.rows.length < count;
+		// When the matching total is known, trust it over a full page: a page
+		// that already contains every matching row must not offer Next.
+		if (count !== null) return state.offset + state.rows.length < count;
+		return state.rows.length >= PAGE_SIZE;
+	}
+
+	interface LoadOutcome {
+		ok: boolean;
+		seq: number;
 	}
 
 	/** Load one queue's summary + current page. Keeps the last good snapshot on a refresh failure. */
-	async function loadQueue(id: QueueId): Promise<boolean> {
+	async function loadQueue(id: QueueId): Promise<LoadOutcome> {
 		const state = q[id];
+		if (!canRead || !mounted) return { ok: false, seq: state.loadSeq };
 		const seq = ++state.loadSeq;
+		const key = readKey;
 		const status = statusParam(state);
 		const offset = state.offset;
 		state.loading = true;
@@ -182,15 +268,15 @@
 			const summary = (await sRes.json()) as Summary;
 			const rows = ((await lRes.json()) ?? []) as JobRow[];
 			// Ignore a receipt that is no longer current or arrived after access changed.
-			if (seq !== state.loadSeq || !canRead) return false;
+			if (seq !== state.loadSeq || !canRead || !mounted || key !== readKey) return { ok: false, seq };
 			state.summary = summary;
 			state.rows = rows;
 			state.appliedStatus = status;
 			state.stale = false;
 			state.loadedAt = Date.now();
-			return true;
+			return { ok: true, seq };
 		} catch (e) {
-			if (seq !== state.loadSeq || !canRead) return false;
+			if (seq !== state.loadSeq || !canRead || !mounted || key !== readKey) return { ok: false, seq };
 			const msg = parseError(e).message;
 			if (hadRows) {
 				// PARTIAL (D6): keep the visible data, show a non-blocking stale strip.
@@ -198,15 +284,19 @@
 			} else {
 				state.error = msg || t('admin.jobs.loadError');
 			}
-			return false;
+			return { ok: false, seq };
 		} finally {
 			if (seq === state.loadSeq) state.loading = false;
 		}
 	}
 
 	async function loadAll() {
+		if (!canRead || !mounted) return;
+		const seq = ++allSeq;
+		const key = readKey;
 		const results = await Promise.all(QUEUE_IDS.map((id) => loadQueue(id)));
-		const allOk = results.every(Boolean);
+		if (seq !== allSeq || !canRead || !mounted || key !== readKey) return;
+		const allOk = results.every((result) => result.ok);
 		const anyData = QUEUE_IDS.some((id) => q[id].summary !== null);
 		if (allOk) {
 			checkedAt = Date.now();
@@ -292,8 +382,10 @@
 		state.showAll = !state.showAll;
 		state.offset = 0;
 		clearQueueDetails(id);
-		const ok = await loadQueue(id);
-		if (!ok) {
+		const result = await loadQueue(id);
+		// Only this request may roll its own optimistic state back. If a newer
+		// read superseded it, the newer receipt owns showAll/offset.
+		if (!result.ok && state.loadSeq === result.seq) {
 			// Preserve the last good snapshot and its filter/page when the new view fails.
 			state.showAll = previousShowAll;
 			state.offset = previousOffset;
@@ -309,8 +401,8 @@
 		if (nextOffset === previousOffset || nextOffset > MAX_OFFSET) return;
 		state.offset = nextOffset;
 		clearQueueDetails(id);
-		const ok = await loadQueue(id);
-		if (!ok) state.offset = previousOffset;
+		const result = await loadQueue(id);
+		if (!result.ok && state.loadSeq === result.seq) state.offset = previousOffset;
 	}
 
 	// Jump-to-queue: scroll AND move focus to the section heading (D1/D6).
@@ -395,13 +487,16 @@
 				variant="secondary"
 				size="sm"
 				onclick={loadAll}
-				disabled={QUEUE_IDS.some((id) => q[id].loading)}
+				disabled={!canRead || QUEUE_IDS.some((id) => q[id].loading)}
 			>
 				{t('admin.jobs.refresh')}
 			</Button>
 		</div>
 	</header>
 
+	{#if !canRead}
+		<div class="sj-access" role="status">{t('admin.jobs.access_required')}</div>
+	{:else}
 	<!-- Cross-queue health verdict (D1): role=status + aria-live polite. -->
 	<div
 		class="sj-verdict {hasTrouble ? 'sj-verdict--danger' : 'sj-verdict--ok'}"
@@ -659,6 +754,7 @@
 			</Card>
 		</section>
 	{/each}
+	{/if}
 </div>
 
 <style>
@@ -693,6 +789,15 @@
 		display: flex;
 		gap: 8px;
 		align-items: center;
+	}
+	.sj-access {
+		padding: 12px 14px;
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		line-height: var(--leading-normal);
 	}
 
 	/* Verdict banner — token'd alert surfaces, no raw color (D6 Pass 5). */

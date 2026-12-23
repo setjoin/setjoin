@@ -23,6 +23,8 @@
 
 	interface Props {
 		requireSystem?: boolean;
+		/** False while the hosting tab is hidden; pauses auto-refresh without discarding filters. */
+		active?: boolean;
 	}
 
 	interface AppliedQuery {
@@ -33,7 +35,7 @@
 		limit: number;
 	}
 
-	let { requireSystem = false }: Props = $props();
+	let { requireSystem = false, active = true }: Props = $props();
 
 	const ALL = 'all';
 	const DEFAULT_LIMIT = 200;
@@ -346,16 +348,19 @@
 		if (generation !== lastGeneration) {
 			lastGeneration = generation;
 			retire();
+			// A token rotation still carries the same authorization: re-read the
+			// applied query instead of leaving a cleared, fake-empty list behind.
+			untrack(() => void load(currentQuery()));
 		}
 	});
 
 	$effect(() => {
-		if (!autoRefresh || !eligible) {
+		if (!autoRefresh || !eligible || !active) {
 			stopTimer();
 			return;
 		}
 		timer = setInterval(() => {
-			if (!autoRefresh || !eligible || loading) return;
+			if (!autoRefresh || !eligible || !active || loading) return;
 			void load(currentQuery());
 		}, REFRESH_MS);
 		return () => {

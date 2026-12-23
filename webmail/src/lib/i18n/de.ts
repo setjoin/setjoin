@@ -1559,6 +1559,7 @@ const de: Record<string, string> = {
   "admin.jobs.title": "Hintergrundjobs",
   "admin.jobs.subtitle":
     "Zustand jeder Hintergrundjob-Warteschlange. Zurückgehaltene Mail geht nie verloren.",
+  "admin.jobs.access_required": "Sie haben keine Berechtigung, Hintergrundjobs anzuzeigen.",
   "admin.jobs.refresh": "Aktualisieren",
   "admin.jobs.verdict.clear":
     "Alles in Ordnung — keine fehlgeschlagenen Hintergrundjobs · geprüft {age}",
