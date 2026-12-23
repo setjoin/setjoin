@@ -150,4 +150,64 @@ describe('fetchTasks and loadTasks isolation', () => {
 		await expect(loadTasks()).rejects.toThrow();
 		expect(get(tasks)).toEqual([]);
 	});
+
+	it('reports true only when the current read publishes, including an empty list', async () => {
+		let releaseSuperseded!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseSuperseded = res; }));
+		const superseded = loadTasks({ text: 'superseded-empty' });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		taskQuery.mockResolvedValueOnce([]);
+
+		await expect(loadTasks({ text: 'current-empty' })).resolves.toBe(true);
+		expect(get(tasks)).toEqual([]);
+
+		releaseSuperseded([]);
+		await expect(superseded).resolves.toBe(false);
+		expect(get(tasks)).toEqual([]);
+	});
+
+	it('reports false for aborted or retired reads without publishing', async () => {
+		let releaseAborted!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseAborted = res; }));
+		const controller = new AbortController();
+		tasks.set([mkTask('keep')]);
+		const aborted = loadTasks({ text: 'aborted' }, { signal: controller.signal });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		controller.abort();
+		releaseAborted(['stale-aborted']);
+		await expect(aborted).resolves.toBe(false);
+		expect(taskGet).not.toHaveBeenCalled();
+		expect(get(tasks).map((t) => t.id)).toEqual(['keep']);
+
+		let releaseRetired!: (ids: string[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseRetired = res; }));
+		let active = true;
+		const retired = loadTasks({ text: 'retired' }, { isCurrent: () => active });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(2));
+		active = false;
+		releaseRetired(['stale-retired']);
+		await expect(retired).resolves.toBe(false);
+		expect(taskGet).not.toHaveBeenCalled();
+		expect(get(tasks).map((t) => t.id)).toEqual(['keep']);
+	});
+
+	it('reports false when a taskGet settles late without overwriting a current read', async () => {
+		let releaseQuery!: (ids: string[]) => void;
+		let releaseGet!: (list: Task[]) => void;
+		taskQuery.mockImplementationOnce(() => new Promise<string[]>((res) => { releaseQuery = res; }));
+		taskGet.mockImplementationOnce(() => new Promise<Task[]>((res) => { releaseGet = res; }));
+		const older = loadTasks({ text: 'older' });
+		await vi.waitFor(() => expect(taskQuery).toHaveBeenCalledTimes(1));
+		releaseQuery(['old']);
+		await vi.waitFor(() => expect(taskGet).toHaveBeenCalledTimes(1));
+
+		taskQuery.mockResolvedValueOnce(['fresh']);
+		taskGet.mockResolvedValueOnce([mkTask('fresh')]);
+		await expect(loadTasks({ text: 'fresh' })).resolves.toBe(true);
+		expect(get(tasks).map((t) => t.id)).toEqual(['fresh']);
+
+		releaseGet([mkTask('old')]);
+		await expect(older).resolves.toBe(false);
+		expect(get(tasks).map((t) => t.id)).toEqual(['fresh']);
+	});
 });

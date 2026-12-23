@@ -71,7 +71,7 @@ describe('TasksApp behavior', () => {
 		h.tasks.set([parent, child]); h.viewMode.set('list'); h.searchText.set(''); h.statusFilter.set(null);
 		h.taskLists.set([]); h.activeView.set({ kind: 'personal' }); h.assignedTasks.set([]); h.listTasks.set([]); h.listLoadError.set(null); h.listViewLoading.set(false);
 		for (const mock of Object.values(h)) if (typeof mock === 'function' && 'mockReset' in mock) (mock as ReturnType<typeof vi.fn>).mockReset();
-		h.loadSession.mockResolvedValue({ capabilities: {} }); h.loadTasks.mockResolvedValue(undefined); h.createTask.mockResolvedValue('13');
+		h.loadSession.mockResolvedValue({ capabilities: {} }); h.loadTasks.mockResolvedValue(true); h.createTask.mockResolvedValue('13');
 		h.updateTask.mockResolvedValue(undefined); h.deleteTask.mockResolvedValue(undefined); h.galSearch.mockResolvedValue([]);
 		h.refreshListTaskTarget.mockResolvedValue(undefined);
 		h.taskActivityList.mockResolvedValue([]); h.taskCommentCreate.mockResolvedValue(undefined);
@@ -1569,7 +1569,7 @@ describe('TasksApp behavior', () => {
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
 		await settled();
 		expect(deleteButton).toBeDisabled();
-		h.loadTasks.mockResolvedValueOnce(undefined);
+		h.loadTasks.mockResolvedValueOnce(true);
 		await fireEvent.click(screen.getByRole('button', { name: 'Refresh list' }));
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(3));
 		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
@@ -1579,6 +1579,99 @@ describe('TasksApp behavior', () => {
 		await vi.waitFor(() => expect(h.deleteTask).toHaveBeenCalledTimes(2));
 	});
 
+	async function failPersonalTaskDelete() {
+		h.tasks.set([parent]);
+		h.deleteTask.mockRejectedValueOnce(new Error('task delete failed'));
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await settled();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete task — Prepare launch' }));
+		const confirm = screen.getByRole('dialog', { name: 'Delete task — Prepare launch' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteTask).toHaveBeenCalledTimes(1));
+		await within(confirm).findByRole('alert');
+		return confirm;
+	}
+
+	async function retryPersonalTaskDelete() {
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete task — Prepare launch' }));
+		const confirm = screen.getByRole('dialog', { name: 'Delete task — Prepare launch' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteTask).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(h.showToast).toHaveBeenCalledWith('Task deleted', expect.objectContaining({
+			actionLabel: 'Restore copy', onAction: expect.any(Function),
+		})));
+	}
+
+	it('keeps a personal uncertain delete locked when its check read is superseded before publication', async () => {
+		const confirm = await failPersonalTaskDelete();
+		const checkRead = Promise.withResolvers<boolean>();
+		const newerRead = Promise.withResolvers<boolean>();
+		h.loadTasks.mockReturnValueOnce(checkRead.promise).mockReturnValueOnce(newerRead.promise);
+
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		h.searchText.set('Prepare');
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(3));
+
+		checkRead.resolve(false);
+		await settled();
+		expect(screen.getByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeVisible();
+		expect(within(confirm).getByRole('button', { name: 'Delete' })).toBeDisabled();
+		expect(h.deleteTask).toHaveBeenCalledTimes(1);
+
+		h.loadTasks.mockResolvedValueOnce(true);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(4));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
+		newerRead.resolve(false);
+		await settled();
+		await retryPersonalTaskDelete();
+	});
+
+	it('keeps a personal uncertain delete locked when its check read aborts', async () => {
+		const confirm = await failPersonalTaskDelete();
+		h.loadTasks.mockRejectedValueOnce(Object.assign(new Error('check read cancelled'), { name: 'AbortError' }));
+
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		await settled();
+		expect(screen.getByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeVisible();
+		expect(within(confirm).getByRole('button', { name: 'Delete' })).toBeDisabled();
+		expect(within(confirm).getByRole('button', { name: 'Refresh list' })).toBeEnabled();
+		expect(h.deleteTask).toHaveBeenCalledTimes(1);
+
+		h.loadTasks.mockResolvedValueOnce(true);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
+		await retryPersonalTaskDelete();
+	});
+
+	it('keeps a personal uncertain delete locked when its check read is discarded by a cancelled dialog', async () => {
+		const confirm = await failPersonalTaskDelete();
+		const checkRead = Promise.withResolvers<boolean>();
+		h.loadTasks.mockReturnValueOnce(checkRead.promise);
+
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
+
+		checkRead.resolve(false);
+		await settled();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete task — Prepare launch' }));
+		const reopened = screen.getByRole('dialog', { name: 'Delete task — Prepare launch' });
+		expect(within(reopened).getByRole('button', { name: 'Delete' })).toBeDisabled();
+		expect(within(reopened).getByRole('alert')).toBeVisible();
+		expect(h.deleteTask).toHaveBeenCalledTimes(1);
+
+		h.loadTasks.mockResolvedValueOnce(true);
+		await fireEvent.click(within(reopened).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(3));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
+		await retryPersonalTaskDelete();
+	});
 	it('does not repeat a confirmed copy on a retained restore toast action', async () => {
 		render(TasksApp);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Delete task — Prepare launch' }));
