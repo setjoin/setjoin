@@ -2,8 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ChatApp from './ChatApp.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
-import type { Conversation } from '$lib/chat/api';
-import { ChatError } from '$lib/chat/api';
+import type { BrowseChannel, Conversation } from '$lib/chat/api';
+import { ChatError, ChatReceiptError } from '$lib/chat/api';
 import * as jmap from '$lib/jmap/client';
 import { jmapSession } from '$lib/stores/session';
 import { reset as endLogin, user } from '$lib/stores/auth';
@@ -164,6 +164,9 @@ function refusal(status = 400) {
 
 beforeEach(() => {
 	vi.clearAllMocks();
+	for (const endpoint of [listConversations, listMembers, createChannel, browseChannels, joinChannel, openDM, openFederatedDM]) {
+		endpoint.mockReset();
+	}
 	capturedHandler = null;
 	capturedGuestHandler = null;
 	capturedGuestOpen = null;
@@ -393,6 +396,185 @@ describe('ChatApp', () => {
 		await waitFor(() => expect(browseChannels).toHaveBeenCalledTimes(3));
 		await waitFor(() => expect(screen.getByText('fresh')).toBeTruthy());
 		expect(screen.queryByText('random')).toBeNull();
+	});
+
+	// #901 T22. A 204 applies to exactly one channel. The read after it
+	// cannot turn accepted membership into a second POST.
+	describe('Channel membership', () => {
+		const first = { channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false };
+		const second = { ...first, channelId: 6, name: 'news' };
+		async function browse() {
+			await fireEvent.click(screen.getByRole('button', { name: 'Browse channels' }));
+			return within(await screen.findByRole('dialog'));
+		}
+		async function channel(name: string) {
+			return within((await screen.findByText(name)).closest('li')!);
+		}
+		async function close() {
+			await fireEvent.click(within(screen.getByRole('dialog')).getByText('Close', { selector: 'button' }));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		}
+
+		it('keeps only the current read, distinguishes empty, and exposes timeout as retryable', async () => {
+			verified();
+			const old = Promise.withResolvers<BrowseChannel[]>();
+			browseChannels.mockReturnValueOnce(old.promise)
+				.mockRejectedValueOnce(new DOMException('timeout', 'AbortError'))
+				.mockResolvedValueOnce([]);
+			await emptyChat();
+			const loading = await browse();
+			expect(loading.getByRole('status')).toHaveTextContent('Loading');
+			const signal = browseChannels.mock.calls[0][0].signal as AbortSignal;
+			await close();
+			expect(signal.aborted).toBe(true);
+			const dialog = await browse();
+			expect(await dialog.findByRole('alert')).toHaveTextContent('Could not load public channels');
+			await fireEvent.click(dialog.getByRole('button', { name: /retry/i }));
+			expect(await dialog.findByText('No public channels yet')).toBeVisible();
+			old.resolve([first]);
+			await old.promise;
+			expect(dialog.getByText('No public channels yet')).toBeVisible();
+			expect(dialog.queryByText(first.name)).toBeNull();
+		});
+
+		it('withdraws malformed reads instead of offering a partial list or a false empty state', async () => {
+			verified();
+			browseChannels.mockResolvedValueOnce([first, first]).mockResolvedValueOnce([second, { ...first, joined: null }]);
+			await emptyChat();
+			const dialog = await browse();
+			expect(await dialog.findByRole('alert')).toBeVisible();
+			await fireEvent.click(dialog.getByRole('button', { name: /retry/i }));
+			expect(await dialog.findByRole('alert')).toBeVisible();
+			expect(dialog.queryByText(first.name)).toBeNull();
+			expect(dialog.queryByText(second.name)).toBeNull();
+			expect(dialog.queryByText('No public channels yet')).toBeNull();
+		});
+
+		it('locks each channel independently, preserves a confirmed join through failed refresh and retries refusal', async () => {
+			verified();
+			browseChannels.mockResolvedValue([first, second]);
+			const join5 = Promise.withResolvers<void>();
+			const join6 = Promise.withResolvers<void>();
+			joinChannel.mockReturnValueOnce(join5.promise).mockReturnValueOnce(join6.promise).mockResolvedValueOnce(undefined);
+			await emptyChat();
+			listConversations.mockRejectedValueOnce(new Error('private details'));
+			const dialog = await browse();
+			const random = await channel(first.name);
+			const news = await channel(second.name);
+			const join = random.getByRole('button', { name: /Join/ });
+			await Promise.all([fireEvent.click(join), fireEvent.click(join)]);
+			expect(joinChannel).toHaveBeenCalledTimes(1);
+			expect(joinChannel).toHaveBeenCalledWith(5);
+			expect(random.getByRole('button', { name: /Joining/ })).toBeDisabled();
+			const joinOther = news.getByRole('button', { name: /Join/ });
+			expect(joinOther).toBeEnabled();
+			await fireEvent.click(joinOther);
+			expect(joinChannel).toHaveBeenLastCalledWith(6);
+			join5.resolve();
+			expect(await random.findByText('Joined')).toBeVisible();
+			expect(await dialog.findByRole('alert')).toHaveTextContent('Could not refresh conversations');
+			await fireEvent.click(dialog.getByRole('button', { name: 'Check conversations' }));
+			await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(3));
+			expect(random.getByText('Joined')).toBeVisible();
+			join6.reject(refusal());
+			expect(await news.findByRole('alert')).not.toHaveTextContent('private details');
+			await fireEvent.click(news.getByRole('button', { name: /Join/ }));
+			expect(await news.findByText('Joined')).toBeVisible();
+			expect(joinChannel.mock.calls).toEqual([[5], [6], [6]]);
+		});
+
+		it('keeps pending locks across reopen and ignores reads started before a confirmed join', async () => {
+			verified();
+			const pending = Promise.withResolvers<void>();
+			const earlier = Promise.withResolvers<BrowseChannel[]>();
+			browseChannels.mockResolvedValueOnce([first]).mockResolvedValueOnce([first]).mockReturnValueOnce(earlier.promise);
+			joinChannel.mockReturnValueOnce(pending.promise);
+			await emptyChat();
+			await browse();
+			await fireEvent.click((await channel(first.name)).getByRole('button', { name: /Join/ }));
+			await close();
+			await browse();
+			expect((await channel(first.name)).getByRole('button', { name: /Joining/ })).toBeDisabled();
+			await close();
+			const dialog = await browse();
+			pending.resolve();
+			await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
+			earlier.resolve([first]);
+			expect(await dialog.findByText('Joined')).toBeVisible();
+			expect(joinChannel.mock.calls).toEqual([[5]]);
+		});
+
+		it('requires a fresh membership read after an ambiguous join without replaying it', async () => {
+			verified();
+			browseChannels.mockResolvedValueOnce([first]).mockResolvedValueOnce([{ ...first, joined: true }]);
+			joinChannel.mockRejectedValueOnce(new ChatReceiptError());
+			await emptyChat();
+			const dialog = await browse();
+			await fireEvent.click((await channel(first.name)).getByRole('button', { name: /Join/ }));
+			expect(await dialog.findByRole('alert')).toHaveTextContent('could not be confirmed');
+			await fireEvent.click(dialog.getByRole('button', { name: /Check membership/ }));
+			expect(await dialog.findByText('Joined')).toBeVisible();
+			expect(joinChannel.mock.calls).toEqual([[5]]);
+			expect(browseChannels).toHaveBeenCalledTimes(2);
+		});
+
+		it('leaves an already visible conversation non-actionable even if the browse projection lags', async () => {
+			verified();
+			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 5 })], attachmentsEnabled: true });
+			browseChannels.mockResolvedValue([first]);
+			render(ChatApp);
+			await screen.findByText('eng');
+			await browse();
+			expect((await channel(first.name)).getByText('Joined')).toBeVisible();
+			expect(joinChannel).not.toHaveBeenCalled();
+		});
+	});
+
+	it('preserves form input on channel refusal and confirms only one create while the response is pending', async () => {
+		verified();
+		const attempt = Promise.withResolvers<{ channelId: number }>();
+		createChannel.mockReturnValueOnce(attempt.promise).mockRejectedValueOnce(new ChatReceiptError());
+		await emptyChat();
+		await fireEvent.click(screen.getByText('Create a channel'));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.input(dialog.getByLabelText('Name'), { target: { value: 'Planning' } });
+		await fireEvent.input(dialog.getByLabelText('Topic (optional)'), { target: { value: 'Quarter' } });
+		await fireEvent.change(dialog.getByLabelText('Visibility'), { target: { value: 'private' } });
+		const create = dialog.getByRole('button', { name: 'Create channel' });
+		await Promise.all([fireEvent.click(create), fireEvent.click(create)]);
+		expect(createChannel.mock.calls).toEqual([[{ name: 'Planning', topic: 'Quarter', visibility: 'private' }]]);
+		attempt.reject(refusal());
+		expect(await dialog.findByRole('alert')).toHaveTextContent('Could not create');
+		expect(dialog.getByLabelText('Name')).toHaveValue('Planning');
+		expect(dialog.getByLabelText('Topic (optional)')).toHaveValue('Quarter');
+		expect(dialog.getByLabelText('Visibility')).toHaveValue('private');
+		await fireEvent.click(dialog.getByRole('button', { name: 'Create channel' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('outcome is unclear');
+		expect(dialog.getByRole('button', { name: 'Create channel' })).toBeDisabled();
+		await fireEvent.click(dialog.getByRole('button', { name: 'Check conversations' }));
+		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
+		expect(createChannel).toHaveBeenCalledTimes(2);
+		expect(chatStore.activeChannelId).toBeNull();
+	});
+
+	it('keeps a confirmed creation separate from its failed readback and ignores late navigation', async () => {
+		verified();
+		createChannel.mockResolvedValueOnce({ channelId: 9 });
+		await emptyChat();
+		const retry = Promise.withResolvers<{ conversations: Conversation[]; attachmentsEnabled: boolean }>();
+		listConversations.mockRejectedValueOnce(new Error('private details')).mockReturnValueOnce(retry.promise);
+		await fireEvent.click(screen.getByText('Create a channel'));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.input(dialog.getByLabelText('Name'), { target: { value: 'Planning' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Create channel' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('Saved');
+		expect(dialog.getByRole('button', { name: 'Create channel' })).toBeDisabled();
+		await fireEvent.click(dialog.getByRole('button', { name: 'Check conversations' }));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		retry.resolve({ conversations: [conv({ channelId: 9, name: 'Planning' })], attachmentsEnabled: true });
+		expect(await screen.findByText('Planning')).toBeVisible();
+		expect(chatStore.activeChannelId).toBeNull();
+		expect(createChannel).toHaveBeenCalledTimes(1);
 	});
 
 	// #901 T22. A visible directory person is a user, distinct from mailbox 71.
