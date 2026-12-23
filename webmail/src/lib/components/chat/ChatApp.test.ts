@@ -1411,4 +1411,130 @@ describe('ChatApp', () => {
 		const dialog = await newDm();
 		expect(dialog.queryByRole('searchbox', { name: 'Search by name or email' })).toBeNull();
 	});
+	it('keeps Create Channel inputs after unrelated chat member events', async () => {
+		verified();
+		const applyEvent = vi.spyOn(chatStore, 'applyEvent').mockResolvedValue({ refreshFederationRosterChannelId: null });
+		listConversations
+			.mockResolvedValueOnce({
+				conversations: [conv({ channelId: 1, name: 'eng', memberIds: [42, 43] })],
+				attachmentsEnabled: true,
+			})
+			.mockResolvedValueOnce({
+				conversations: [
+					conv({ channelId: 1, name: 'eng', memberIds: [42, 43] }),
+					conv({ channelId: 9, name: 'Planning', memberIds: [42] }),
+				],
+				attachmentsEnabled: true,
+			});
+		listMembers.mockResolvedValue(members);
+		createChannel.mockResolvedValueOnce({ channelId: 9 });
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
+		await waitFor(() => expect(capturedHandler).not.toBeNull());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New channel' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.input(dialog.getByLabelText('Name'), { target: { value: 'Planning' } });
+		await fireEvent.input(dialog.getByLabelText('Topic (optional)'), { target: { value: 'Quarter' } });
+		await fireEvent.change(dialog.getByLabelText('Visibility'), { target: { value: 'private' } });
+
+		for (const event of ['member_added', 'member_removed']) {
+			capturedHandler!({ '@type': 'ChatEvent', event: { event, channelId: 1 } });
+		}
+		await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+
+		expect(dialog.getByLabelText('Name')).toHaveValue('Planning');
+		expect(dialog.getByLabelText('Topic (optional)')).toHaveValue('Quarter');
+		expect(dialog.getByLabelText('Visibility')).toHaveValue('private');
+		expect(createChannel).not.toHaveBeenCalled();
+		await fireEvent.click(dialog.getByRole('button', { name: 'Create channel' }));
+		expect(createChannel.mock.calls).toEqual([[{ name: 'Planning', topic: 'Quarter', visibility: 'private' }, expect.any(Function)]]);
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(9));
+		expect(listConversations).toHaveBeenCalledTimes(2);
+		applyEvent.mockRestore();
+	});
+
+	it('keeps External address input after unrelated chat member events', async () => {
+		verified();
+		const applyEvent = vi.spyOn(chatStore, 'applyEvent').mockResolvedValue({ refreshFederationRosterChannelId: null });
+		listConversations
+			.mockResolvedValueOnce({
+				conversations: [conv({ channelId: 1, name: 'eng', memberIds: [42, 43] })],
+				attachmentsEnabled: true,
+			})
+			.mockResolvedValueOnce({
+				conversations: [
+					conv({ channelId: 1, name: 'eng', memberIds: [42, 43] }),
+					conv({ channelId: 7, kind: 'dm', name: null, memberIds: [42, 43], hasExternalMembers: false }),
+				],
+				attachmentsEnabled: true,
+			});
+		listMembers.mockResolvedValue(members);
+		openFederatedDM.mockResolvedValueOnce({ channelId: 7 });
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
+		await waitFor(() => expect(capturedHandler).not.toBeNull());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New direct message' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
+		await fireEvent.input(dialog.getByLabelText('Address'), { target: { value: ' sample@example.test ' } });
+
+		for (const event of ['member_added', 'member_removed']) {
+			capturedHandler!({ '@type': 'ChatEvent', event: { event, channelId: 1 } });
+		}
+		await waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+
+		expect(dialog.getByLabelText('Address')).toHaveValue(' sample@example.test ');
+		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
+		expect(openFederatedDM.mock.calls).toEqual([['sample@example.test', expect.any(Function)]]);
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(7));
+		expect(listConversations).toHaveBeenCalledTimes(2);
+		expect(openDM).not.toHaveBeenCalled();
+		applyEvent.mockRestore();
+	});
+
+	it('retires local picker choices when a DM eligibility flag flips without membership changes', async () => {
+		verified({ effectiveCapabilities: { apps: { chat: true }, features: {} } });
+		const dm = conv({ channelId: 2, kind: 'dm', name: 'Direct chat', memberIds: [42, 43], hasExternalMembers: false });
+		listConversations.mockResolvedValue({ conversations: [dm], attachmentsEnabled: true });
+		listMembers.mockResolvedValue(members);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('Direct chat'));
+		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'New direct message' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.click(await dialog.findByRole('button', { name: 'Add Bob' }));
+		expect(dialog.getByRole('button', { name: /Remove Bob/ })).toBeVisible();
+
+		chatStore.conversations = [conv({ ...dm, hasExternalMembers: true })];
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.queryByRole('button', { name: /Remove Bob/ })).toBeNull();
+		expect(openDM).not.toHaveBeenCalled();
+	});
+
+	it('clears a prior refresh error when a manual recheck succeeds without a target channel', async () => {
+		verified();
+		createChannel.mockResolvedValueOnce({ channelId: 9 });
+		await emptyChat();
+		listConversations.mockRejectedValueOnce(new Error('private details'))
+			.mockResolvedValueOnce({ conversations: [], attachmentsEnabled: true });
+		await fireEvent.click(screen.getByText('Create a channel'));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.input(dialog.getByLabelText('Name'), { target: { value: 'Planning' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Create channel' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('Could not refresh conversations');
+		expect(dialog.getByRole('alert')).toHaveTextContent('Saved');
+
+		await fireEvent.click(dialog.getByRole('button', { name: 'Check conversations' }));
+		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(3));
+		await waitFor(() => expect(dialog.getByRole('alert')).not.toHaveTextContent('Could not refresh conversations'));
+
+		expect(dialog.getByRole('alert')).toHaveTextContent('Saved');
+		expect(dialog.getByRole('button', { name: 'Check conversations' })).toBeVisible();
+		expect(chatStore.activeChannelId).toBeNull();
+		expect(createChannel.mock.calls).toEqual([[{ name: 'Planning', topic: '', visibility: 'public' }, expect.any(Function)]]);
+	});
 });

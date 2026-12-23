@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { t } from '$lib/i18n';
@@ -12,6 +13,7 @@ const mockedJmapCall = vi.mocked(jmapCall);
 
 const alex: Participant = { id: 42, name: 'Alex Sample', email: 'alex@example.test' };
 const blair: Participant = { id: 43, name: 'Blair Sample', email: 'blair@example.test' };
+const casey: Participant = { id: 44, name: 'Casey Sample', email: 'casey@example.test' };
 
 function personRow(person: Participant) {
 	return { id: String(person.id), displayName: person.name, email: person.email ?? '' };
@@ -237,5 +239,76 @@ describe('ChatParticipants', () => {
 		await fireEvent.click(getButton(t('chat.dm.submit')));
 		expect(onReview).toHaveBeenCalledTimes(1);
 		expect(onReview).toHaveBeenCalledWith([alex]);
+	});
+
+	it('recovers keyboard focus to the next or previous remaining search result, then the search input', async () => {
+		mockedJmapCall.mockResolvedValueOnce(searchReply([alex, blair, casey]));
+		renderPicker({ known: [] });
+		const searchInput = getInput(t('chat.people.find'));
+		await fireEvent.input(searchInput, { target: { value: 'Sample' } });
+		await fireEvent.click(getButton(t('chat.people.search')));
+		await waitFor(() => expect(queryAdd(alex)).not.toBeNull());
+		expect(mockedJmapCall).toHaveBeenCalledTimes(1);
+		expect(mockedJmapCall).toHaveBeenCalledWith(
+			[['ContactCard/directorySearch', { accountId: '71', query: 'Sample', limit: 20 }, 'people']],
+			undefined,
+			expect.any(AbortSignal),
+			expect.any(Function),
+		);
+
+		const first = getButton(addName(alex));
+		first.focus();
+		expect(document.activeElement).toBe(first);
+		await fireEvent.click(first);
+		await tick();
+		expect(document.activeElement).toBe(getButton(addName(blair)));
+
+		const last = getButton(addName(casey));
+		last.focus();
+		expect(document.activeElement).toBe(last);
+		await fireEvent.click(last);
+		await tick();
+		expect(document.activeElement).toBe(getButton(addName(blair)));
+
+		const remaining = getButton(addName(blair));
+		remaining.focus();
+		expect(document.activeElement).toBe(remaining);
+		await fireEvent.click(remaining);
+		await tick();
+		expect(document.activeElement).toBe(getInput(t('chat.people.find')));
+		expect(queryAdd(alex)).toBeNull();
+		expect(queryAdd(blair)).toBeNull();
+		expect(queryAdd(casey)).toBeNull();
+	});
+
+	it('recovers keyboard focus to the previous or next remaining chip, then the search input', async () => {
+		renderPicker({ known: [alex, blair, casey] });
+		await fireEvent.click(getButton(addName(alex)));
+		await fireEvent.click(getButton(addName(blair)));
+		await fireEvent.click(getButton(addName(casey)));
+		expect(mockedJmapCall).not.toHaveBeenCalled();
+
+		const lastRemove = getButton(removeName(casey));
+		lastRemove.focus();
+		expect(document.activeElement).toBe(lastRemove);
+		await fireEvent.click(lastRemove);
+		await tick();
+		expect(document.activeElement).toBe(getButton(removeName(blair)));
+
+		const firstRemove = getButton(removeName(alex));
+		firstRemove.focus();
+		expect(document.activeElement).toBe(firstRemove);
+		await fireEvent.click(firstRemove);
+		await tick();
+		expect(document.activeElement).toBe(getButton(removeName(blair)));
+
+		const remainingRemove = getButton(removeName(blair));
+		remainingRemove.focus();
+		expect(document.activeElement).toBe(remainingRemove);
+		await fireEvent.click(remainingRemove);
+		await tick();
+		expect(document.activeElement).toBe(getInput(t('chat.people.find')));
+		expect(screen.queryByRole('heading', { name: t('chat.people.selected') })).toBeNull();
+		expect(mockedJmapCall).not.toHaveBeenCalled();
 	});
 });
