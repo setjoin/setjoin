@@ -6,7 +6,7 @@ import type { Conversation } from '$lib/chat/api';
 import { ChatError } from '$lib/chat/api';
 import * as jmap from '$lib/jmap/client';
 import { jmapSession } from '$lib/stores/session';
-import { user } from '$lib/stores/auth';
+import { reset as endLogin, user } from '$lib/stores/auth';
 import { goto } from '$app/navigation';
 
 const createMeeting = vi.fn();
@@ -62,6 +62,7 @@ vi.mock('$lib/chat/api', async () => {
 let capturedHandler: ((envelope: Record<string, unknown>) => void) | null = null;
 let websocketSubscribeCalls = 0;
 vi.mock('$lib/jmap/websocket', () => ({
+	disconnect: vi.fn(),
 	subscribeEvent: (_type: string, handler: (event: Record<string, unknown>) => void) => {
 		websocketSubscribeCalls += 1;
 		capturedHandler = (envelope: Record<string, unknown>) => {
@@ -162,6 +163,7 @@ function refusal(status = 400) {
 }
 
 beforeEach(() => {
+	vi.clearAllMocks();
 	capturedHandler = null;
 	capturedGuestHandler = null;
 	capturedGuestOpen = null;
@@ -512,6 +514,129 @@ describe('ChatApp', () => {
 		await waitFor(() => expect(openDM).toHaveBeenCalledWith([42, 43, 44]));
 		await waitFor(() => expect(chatStore.activeChannelId).toBe(9));
 		expect(chatStore.conversations.find((item) => item.channelId === 2)?.memberIds).toEqual([42, 43]);
+	});
+
+	it.each([
+		['Contacts', { effectiveCapabilities: { apps: { chat: true, contacts: false }, features: {} } }],
+		['an explicit primary mailbox', { primaryAccounts: {} }],
+		['a personal mailbox', { accounts: { '71': { isPersonal: false } } }],
+	] as const)('never probes the directory or accepts guessed IDs without %s', async (_label, over) => {
+		verified(over);
+		const lookup = directory([alex]);
+		await emptyChat();
+		const dialog = await newDm();
+		expect(dialog.queryByRole('searchbox')).toBeNull();
+		expect(dialog.getByText('No verified local members are available.')).toBeVisible();
+		expect(localSubmit(dialog)).toBeDisabled();
+		expect(lookup).not.toHaveBeenCalled();
+		expect(openDM).not.toHaveBeenCalled();
+	});
+
+	it('uses only the active verified roster when Chat is enabled without Contacts', async () => {
+		verified({ effectiveCapabilities: { apps: { chat: true }, features: {} } });
+		const lookup = directory([]);
+		listConversations.mockResolvedValue({ conversations: [conv({ memberIds: [42, 43] })], attachmentsEnabled: true });
+		listMembers.mockResolvedValue(members);
+		openDM.mockResolvedValue({ channelId: 3 });
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await screen.findByTestId('composer-input');
+		await fireEvent.click(screen.getByRole('button', { name: 'New direct message' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		expect(dialog.queryByRole('searchbox')).toBeNull();
+		await fireEvent.click(await dialog.findByRole('button', { name: 'Add Bob' }));
+		await fireEvent.click(localSubmit(dialog));
+		await waitFor(() => expect(openDM).toHaveBeenCalledWith([43]));
+		expect(lookup).not.toHaveBeenCalled();
+	});
+
+	it('drops an old active roster and retires its selection on a membership change', async () => {
+		verified();
+		const late = Promise.withResolvers<typeof members>();
+		const channel = conv({ channelId: 2, name: 'Design', memberIds: [42, 44] });
+		listConversations.mockResolvedValue({ conversations: [conv({ memberIds: [42, 43] }), channel], attachmentsEnabled: true });
+		listMembers.mockReturnValueOnce(late.promise).mockResolvedValue([members[0], { ...members[1], userId: 44, displayName: 'Carol' }]);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await waitFor(() => expect(listMembers).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByText('Design'));
+		await waitFor(() => expect(listMembers).toHaveBeenCalledTimes(2));
+		late.resolve(members);
+		await fireEvent.click(screen.getByRole('button', { name: 'New direct message' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.click(await dialog.findByRole('button', { name: 'Add Carol' }));
+		expect(dialog.queryByText('Bob')).toBeNull();
+		chatStore.conversations = [conv({ ...channel, memberIds: [42] })];
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(openDM).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['a guest session', { isGuest: true }],
+		['a different JMAP owner', { username: 'other@example.test' }],
+		['a disabled app', { effectiveCapabilities: { apps: { contacts: true }, features: {} } }],
+	] as const)('hides member actions for %s', async (_label, over) => {
+		verified(over);
+		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
+		render(ChatApp);
+		await screen.findByText('eng');
+		for (const name of ['New channel', 'New direct message', 'Browse channels']) {
+			expect(screen.queryByRole('button', { name })).toBeNull();
+		}
+	});
+
+	it('invalidates an old search when switching to external and never mixes targets', async () => {
+		verified();
+		const late = Promise.withResolvers<Dir[]>();
+		const lookup = directory(() => late.promise);
+		openFederatedDM.mockRejectedValueOnce(refusal(404));
+		await emptyChat();
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
+		expect(lookup.mock.calls[0][2]?.aborted).toBe(true);
+		late.resolve([alex]);
+		const input = dialog.getByLabelText('Address');
+		await fireEvent.input(input, { target: { value: 'one@example.test,two@example.test' } });
+		expect(dialog.getByRole('button', { name: 'Message externally' })).toBeDisabled();
+		await fireEvent.input(input, { target: { value: ' one@example.test ' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable');
+		expect(input).toHaveValue(' one@example.test ');
+		expect(openFederatedDM).toHaveBeenCalledWith('one@example.test');
+		expect(lookup).toHaveBeenCalledTimes(1);
+		expect(openDM).not.toHaveBeenCalled();
+		await fireEvent.click(dialog.getByRole('button', { name: 'In this organization' }));
+		expect(dialog.queryByText('Alex')).toBeNull();
+		expect(localSubmit(dialog)).toBeDisabled();
+		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
+		expect(dialog.getByLabelText('Address')).toHaveValue('');
+	});
+
+	it('ignores the first login’s late DM after returning as the same actor', async () => {
+		verified();
+		directory([alex]);
+		const late = Promise.withResolvers<{ channelId: number }>();
+		openDM.mockReturnValueOnce(late.promise);
+		await emptyChat();
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex/ }));
+		await fireEvent.click(localSubmit(dialog));
+		expect(openDM).toHaveBeenCalledWith([43]);
+		endLogin();
+		verified();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await screen.findByText('No channels yet');
+		const second = await newDm();
+		const calls = listConversations.mock.calls.length;
+		late.resolve({ channelId: 3 });
+		await late.promise;
+		await fireEvent.input(second.getByRole('searchbox'), { target: { value: 'Jane' } });
+		expect(second.getByRole('searchbox')).toHaveValue('Jane');
+		expect(chatStore.activeChannelId).toBeNull();
+		expect(listConversations).toHaveBeenCalledTimes(calls);
+		expect(second.queryByText('Alex')).toBeNull();
 	});
 
 	// [UX #17, whole-pipeline review] selfUserId used to be resolved by
