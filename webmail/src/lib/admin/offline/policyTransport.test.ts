@@ -93,9 +93,18 @@ describe('offline policy mutation transport', () => {
     requestMock.mockResolvedValueOnce(jsonResponse(201, { id }));
     await expect(adminOfflinePolicyCreate(policyInput)).rejects.toThrow();
     requestMock.mockResolvedValueOnce(jsonResponse(200, { id }));
-    await expect(adminOfflinePolicyUpdate(id, policyInput)).rejects.toThrow();
+    await expect(adminOfflinePolicyUpdate(41, policyInput)).rejects.toThrow();
     expect(requestMock).toHaveBeenCalledTimes(2);
   });
+
+  it.each([0, -1, 1.25, Number.MAX_SAFE_INTEGER + 1, Number.NaN, Number.POSITIVE_INFINITY])(
+    'does not dispatch a policy mutation for invalid target %s',
+    async (id) => {
+      await expect(adminOfflinePolicyUpdate(id, policyInput)).rejects.toThrow();
+      await expect(adminOfflinePolicyDelete(id)).rejects.toThrow();
+      expect(requestMock).not.toHaveBeenCalled();
+    },
+  );
 
   it('returns only the id from the exact 200 update receipt and forwards stillCurrent', async () => {
     requestMock.mockResolvedValueOnce(jsonResponse(200, { id: 41 }));
