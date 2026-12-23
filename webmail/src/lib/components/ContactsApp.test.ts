@@ -355,10 +355,23 @@ describe('ContactsApp', () => {
 			selectedAddressBookId.set(null);
 		});
 
-		it('creates a draft opened before the initial address book selection resolves', async () => {
+		afterEach(() => { vi.unstubAllGlobals(); });
+
+		it('creates exactly one contact with its uploaded photo as the initial book resolves', async () => {
+			const file = new File(['synthetic image'], 'photo.png', { type: 'image/png' });
+			const revoke = vi.fn();
+			vi.stubGlobal('URL', class extends URL {
+				static createObjectURL = vi.fn(() => 'blob:current-contact');
+				static revokeObjectURL = revoke;
+			});
+			vi.mocked(uploadBlob).mockResolvedValueOnce({ blobId: 'first-photo', size: file.size });
 			render(ContactsApp);
 			await fireEvent.click(await screen.findByRole('button', { name: 'New contact' }));
 			const editor = within(screen.getByRole('dialog', { name: 'New contact' }));
+			await fireEvent.change(editor.getByLabelText('Photo'), { target: { files: [file] } });
+			expect(await editor.findByRole('img', { name: 'preview' })).toHaveAttribute('src', 'blob:current-contact');
+			expect(uploadBlob).toHaveBeenCalledTimes(1);
+			expect(createContact).not.toHaveBeenCalled();
 			addressBooks.set([
 				{ id: '42', name: 'Contacts' },
 				{ id: '43', name: 'Archive' }
@@ -372,9 +385,12 @@ describe('ContactsApp', () => {
 			await fireEvent.click(editor.getByRole('button', { name: 'Create' }));
 			await waitFor(() => expect(createContact).toHaveBeenCalledWith(expect.objectContaining({
 				addressbookId: '42',
-				displayName: 'Alex'
+				displayName: 'Alex',
+				avatar: 'first-photo'
 			})));
 			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(createContact).toHaveBeenCalledTimes(1);
+			expect(revoke).toHaveBeenCalledWith('blob:current-contact');
 		});
 
 		it('invalidates the draft when the resolved book changes again', async () => {
