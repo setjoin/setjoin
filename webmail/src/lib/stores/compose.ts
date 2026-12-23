@@ -116,6 +116,13 @@ function createComposeStore() {
 		};
 	}
 
+	// Ignore a late request for a closed editor instead of minimizing its peers.
+	function restore(id: number) {
+		update((s) => {
+			if (!s.sessions.some((session) => session.id === id)) return s;
+			return { sessions: s.sessions.map((x) => ({ ...x, minimized: x.id !== id })) };
+		});
+	}
 	const close = (id?: number) => {
 		update((s) => {
 			const target = id ?? s.sessions.find((x) => !x.minimized)?.id;
@@ -157,15 +164,12 @@ function createComposeStore() {
 				}
 			};
 		},
-		/** Forward a user close request to a mounted screen; fall back to closing
-		 *  clean/unmounted sessions directly. */
+		/** The mounted editor alone can confirm that a draft is clean.
+		 *  If it is still loading, bring it back without losing inputs. */
 		requestClose(id: number) {
-			const callback = closeRequests.get(id);
-			if (callback) {
-				callback();
-				return;
-			}
-			close(id);
+			const handler = closeRequests.get(id);
+			if (handler) handler();
+			else restore(id);
 		},
 		/** Register a live state reader for a mounted ComposeScreen session. */
 		registerSnapshotReader(sessionId: number, reader: ComposeSnapshotReader): () => void {
@@ -191,11 +195,7 @@ function createComposeStore() {
 				return { sessions: s.sessions.map((x) => (x.id === target ? { ...x, minimized: true } : x)) };
 			});
 		},
-		/** Restore a minimized session, minimizing the current maximized one
-		 *  (symmetric swap — the one-maximized invariant holds). */
-		restore(id: number) {
-			update((s) => ({ sessions: s.sessions.map((x) => ({ ...x, minimized: x.id !== id })) }));
-		},
+		restore,
 		/** Merge dock-bar display metadata pushed by a mounted ComposeScreen. Returns
 		 *  the SAME array reference when nothing changed, so a no-op push does not
 		 *  churn subscribers (prevents the meta-effect ↔ store-update feedback loop). */

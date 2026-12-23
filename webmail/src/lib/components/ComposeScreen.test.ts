@@ -910,7 +910,11 @@ describe('ComposeScreen', () => {
 			if (sharedId === null) throw new Error('Expected a shared compose session');
 			const shared = render(ComposeScreen, { props: { session: sessionById(sharedId) } });
 			unmounts.push(shared.unmount);
-			await within(shared.container).findByRole('option', { name: 'shared@example.test' });
+			await waitFor(() => {
+				const from = within(shared.container).getByLabelText('From');
+				expect(from).toHaveValue('s:9200:as');
+				expect(within(from).getByRole('option', { name: 'shared@example.test', selected: true })).toBeVisible();
+			});
 			await waitFor(() => expect(within(shared.container).getByLabelText('From')).toHaveValue('s:9200:as'));
 			await tick();
 			await edit(shared, 'Shared saved subject', 'Shared saved body');
@@ -976,7 +980,11 @@ describe('ComposeScreen', () => {
 			if (reopenedSharedId === null) throw new Error('Expected a reopened shared session');
 			const reopenedShared = render(ComposeScreen, { props: { session: sessionById(reopenedSharedId) } });
 			unmounts.push(reopenedShared.unmount);
-			await within(reopenedShared.container).findByRole('option', { name: 'shared@example.test' });
+			await waitFor(() => {
+				const from = within(reopenedShared.container).getByLabelText('From');
+				expect(from).toHaveValue('s:9200:as');
+				expect(within(from).getByRole('option', { name: 'shared@example.test', selected: true })).toBeVisible();
+			});
 			await waitFor(() => {
 				expect(within(reopenedShared.container).getByLabelText('From')).toHaveValue('s:9200:as');
 				expect(within(reopenedShared.container).getByLabelText('Subject')).toHaveValue('Shared saved subject');

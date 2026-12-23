@@ -106,6 +106,7 @@
 	let draftTimer = $state<ReturnType<typeof setTimeout> | null>(null);
 	let confirmedRevision = $state(0);
 	let pristineRevision = $state(0);
+	let recoveredUnacknowledged = $state(false);
 	let localSaveError = $state(false);
 	let programmaticEditorWrite = false;
 	let exitPromptOpen = $state(false);
@@ -453,6 +454,7 @@
 		exitPromptOpen = false;
 		exitSaveBusy = false;
 		exitSaveOutcome = 'idle';
+		recoveredUnacknowledged = Boolean(opts.isRecoveredSnapshot);
 		pristineRevision = revision;
 		confirmedRevision = revision;
 		compose.galError = false;
@@ -645,7 +647,7 @@
 	}
 
 	function isDirty(): boolean {
-		return revision !== pristineRevision && revision !== confirmedRevision;
+		return recoveredUnacknowledged || (revision !== pristineRevision && revision !== confirmedRevision);
 	}
 
 	function focusDraftAfterPrompt() {
@@ -666,7 +668,16 @@
 
 	function requestClose(source: 'escape' | 'close' | 'dock') {
 		const currentSession = session;
-		if (!currentSession || closed || exitPromptOpen || !mountedLogin()) return;
+		if (!currentSession || closed || !mountedLogin()) return;
+		if (exitPromptOpen) {
+			if (source !== 'dock' || !currentSession.minimized) return;
+			composeStore.restore(currentSession.id);
+			tick().then(() => {
+				if (closed || !exitPromptOpen || !session || session.minimized) return;
+				focusExitKeepEditing();
+			});
+			return;
+		}
 		// A confirmed draft has no local text to discard. Submission state
 		// remains attached to the original draft aliases after close.
 		if (!isDirty() && !exitSaveBusy && !compose.draftSaving && !compose.uploading &&
@@ -686,7 +697,7 @@
 		exitPromptOpen = true;
 		if (currentSession.minimized || source === 'dock') composeStore.restore(currentSession.id);
 		tick().then(() => {
-			if (closed || !exitPromptOpen) return;
+			if (closed || !exitPromptOpen || !session || session.minimized) return;
 			focusExitKeepEditing();
 		});
 	}
@@ -706,9 +717,16 @@
 		exitPromptOpen = false;
 		exitSaveOutcome = 'idle';
 		localSaveError = false;
+		recoveredUnacknowledged = false;
 		resetForm();
 		if (session) composeStore.close(session.id);
 	}
+
+	const exitSaveForbidden = $derived(
+		compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
+		(compose.sharedAccountId !== null && !sharedAccounts.some((a) => a.id === compose.sharedAccountId))
+	);
+	const exitRetryBlocked = $derived(exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
 
 	async function attemptExitSave() {
 		if (exitSaveBusy || !session || closed) return;
@@ -716,8 +734,7 @@
 		const targetSession = session;
 		const targetId = targetSession.id;
 		const current = captureEditor();
-		if (!current() || compose.uploading || compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
-			compose.failedUploads.length > 0 || writeBlocked) {
+		if (!current() || exitRetryBlocked) {
 			if (writeState === 'unknown' || compose.pendingDelivery === 'unknown') {
 				exitSaveOutcome = 'unknown';
 			} else {
@@ -759,7 +776,7 @@
 				exitSaveOutcome = exact ? 'unknown' : 'blocked';
 				localSaveError = true;
 			} else if (outcome === 'failed' && exact) {
-				exitSaveOutcome = 'failed';
+				exitSaveOutcome = exitSaveForbidden ? 'blocked' : 'failed';
 				localSaveError = true;
 			} else {
 				exitSaveOutcome = 'blocked';
@@ -1066,6 +1083,7 @@
 			if (outcome === 'saved') {
 				if (exact) {
 					confirmedRevision = edit;
+					recoveredUnacknowledged = false;
 					localSaveError = false;
 					exitSaveOutcome = 'idle';
 				}
@@ -1275,6 +1293,7 @@
 		editorRef?.clearContent();
 		pristineRevision = revision;
 		confirmedRevision = revision;
+		recoveredUnacknowledged = false;
 	}
 
 	function handleEditorReady(ed: Editor) { tipTapEditor = ed; }
@@ -1308,6 +1327,7 @@
 	function scheduleDraftSave() {
 		if (draftTimer) clearTimeout(draftTimer);
 		if (exitPromptOpen) return;
+		if (recoveredUnacknowledged && revision === pristineRevision) return;
 		const current = captureEditor();
 		draftTimer = setTimeout(() => { void saveDraft(current); }, 5000);
 	}
@@ -2001,7 +2021,7 @@
 	{:else if exitSaveOutcome !== 'idle'}
 		<p class="compose-error-text" role="alert">
 			{exitSaveOutcome === 'unknown' ? t('compose.exit_unknown')
-				: exitSaveOutcome === 'blocked' ? t('compose.exit_blocked')
+				: exitSaveOutcome === 'blocked' || exitSaveForbidden ? t('compose.exit_blocked')
 				: t('compose.exit_saveFailed')}
 		</p>
 	{/if}
@@ -2010,7 +2030,7 @@
 		<Button variant="primary" size="sm" disabled={exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
 			{t('compose.exit_saveAndClose')}
 		</Button>
-		{#if exitSaveOutcome === 'failed'}
+		{#if exitSaveOutcome === 'failed' && !exitRetryBlocked}
 			<Button variant="primary" size="sm" disabled={exitSaveBusy} onclick={() => { void attemptExitSave(); }}>
 				{t('compose.exit_retrySave')}
 			</Button>

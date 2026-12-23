@@ -47,8 +47,9 @@ describe('ComposeDock — minimized-compose dock (QoL #18)', () => {
 		expect(get(composeStore).sessions.find((s) => s.id === a)!.minimized).toBe(false);
 	});
 
-	it('bar close button removes that session', async () => {
+	it('bar close button removes a session confirmed clean by its owner', async () => {
 		const a = composeStore.open()!;
+		composeStore.registerCloseRequest(a, () => composeStore.close(a));
 		composeStore.open(); // minimizes a
 		render(ComposeDock);
 		await tick();
@@ -95,6 +96,7 @@ describe('ComposeDock — minimized-compose dock (QoL #18)', () => {
 	it('still closes a clean minimized session while another session has a close-request callback', async () => {
 		const protectedDraft = composeStore.open()!;
 		const cleanDraft = composeStore.open()!; // minimizes protectedDraft
+		composeStore.registerCloseRequest(cleanDraft, () => composeStore.close(cleanDraft));
 		composeStore.minimize(cleanDraft);
 		composeStore.setMeta(protectedDraft, { subject: 'Protected draft' });
 		composeStore.setMeta(cleanDraft, { subject: 'Clean dock draft' });
