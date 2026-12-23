@@ -1,0 +1,267 @@
+name: Setjoin branch checks
+run-name: Verify combined administrator migration journeys and previously merged personal receipt tests
+on:
+  push:
+    branches: ['codex/sj-check22-mailbox23-active-receipts']
+permissions:
+  contents: read
+  packages: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: '5'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  LANE_JOBS: '4'
+  LANE_SOURCE_SHA: '2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6'
+  GOFREE_AIRGAP_FIXTURE_ROOT: /dev/shm
+jobs:
+  ui-16-job-receipts26-0:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: webmail
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify immutable input
+        run: test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: webmail/package-lock.json
+      - run: npm ci
+      - run: npx --no-install svelte-kit sync
+      - name: Exercise selected UI in UTC
+        env:
+          TZ: UTC
+        run: |
+          set -euo pipefail
+          rc=0
+          npx --no-install vitest run 'src/routes/admin/(mail)/mailboxes/' 'src/routes/admin/(mail)/exchange-replacement/' 'src/routes/admin.test.ts' 'src/lib/admin/' 'src/lib/i18n/' 'src/lib/theme/' 'src/lib/components/ui/spacing-lint.test.ts' 'src/routes/settings/migration/' --reporter=json --outputFile="$RUNNER_TEMP/selected.json" || rc=$?
+          node - "$RUNNER_TEMP/selected.json" "$rc" <<'CHECK'
+          const fs = require('node:fs');
+          const report=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
+          const tests=report.testResults.flatMap(f=>f.assertionResults);
+          const chosen=tests.filter(x=>!['skipped','pending','todo','disabled'].includes(x.status));
+          console.log('Verified selection',JSON.stringify({executed:chosen.length,files:report.numTotalTestSuites,passed:report.numPassedTests,failed:report.numFailedTests,excluded:tests.length-chosen.length}));
+          for(const skip of tests.filter(x=>!chosen.includes(x)))console.log('Excluded case',skip.status,skip.fullName.slice(0,175));
+          for(const f of report.testResults)if(f.message)console.log('Suite error',f.name.split('webmail/').at(-1),f.message.slice(0,650));
+          for(const t of chosen.filter(x=>x.status!=='passed'))console.log('Failure',t.fullName,(t.failureMessages||[]).map(x=>x.slice(0,430)).join(' '));
+          if(process.argv[3]!=='0'||!report.success||!chosen.length||chosen.length!==report.numPassedTests||chosen.some(t=>t.status!=='passed')||chosen.length!==tests.length)process.exitCode=1;
+          CHECK
+          exit "$rc"
+  check-16:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: webmail
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify immutable input
+        run: test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: webmail/package-lock.json
+      - run: npm ci
+      - run: npx --no-install svelte-kit sync
+      - name: TypeScript and Svelte check
+        run: npm run check
+      - name: ESLint
+        if: success() || failure()
+        run: npm run lint
+      - name: Stylelint
+        if: success() || failure()
+        run: npm run lint:css
+  docs-16:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Read changed UI and documentation
+        env:
+          BASE_SHA: 30783d647bd8b29a5862a4e64e1f603526666406
+          LANE_QC_BASE: 30783d647bd8b29a5862a4e64e1f603526666406
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+          git diff --check "$BASE_SHA" HEAD
+          bash scripts/guards/check-agent-context-budget.sh
+          bash scripts/guards/check-agent-docs.sh --base "$BASE_SHA"
+          bash scripts/guards/check-dox-deleted-crates.sh
+  web-observation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: '2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6'
+      - name: Verify the immutable product tree
+        run: test "$(git rev-parse HEAD)" = "2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: webmail/package-lock.json
+
+      - name: Install webmail dependencies
+        working-directory: webmail
+        run: npm ci
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        working-directory: webmail
+        run: |
+          version="$(node -e "const lock = require('./package-lock.json'); console.log(lock.packages['node_modules/@playwright/test'].version)")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium
+        working-directory: webmail
+        run: npx playwright install --with-deps chromium
+
+      - name: Build the pinned production Webmail bundle
+        run: npm run build
+        working-directory: webmail
+      - name: Validate the complete static browser harness
+        working-directory: webmail
+        run: npm run test:e2e:selftest
+      - name: Verify content security policy in Chromium
+        if: success() || failure()
+        working-directory: webmail
+        run: npm run test:e2e:csp -- --retries=0
+      - name: Run the complete static PR roster with the new cases
+        if: success() || failure()
+        working-directory: webmail
+        run: npm run test:e2e:pr -- --retries=0
+      - name: Reject incomplete, missing or repeated browser outcomes
+        if: success() || failure()
+        working-directory: webmail
+        shell: bash
+        run: |
+          node --input-type=module <<'CHECK'
+          import { readFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const required = new Map([
+            ['migration-receipts.spec.ts', 14],
+            ['mailbox-scopes.spec.ts', 12],
+            ['exchange-replacement.spec.ts', 2],
+            ['assessment-history.spec.ts', 2]
+          ]);
+          for (const name of ['csp','pr-browser']) {
+            const report = JSON.parse(readFileSync('./test-results/playwright-'+name+'.json','utf8'));
+            const tests = [], suites = [...report.suites];
+            for (const suite of suites) {
+              suites.push(...(suite.suites || []));
+              for (const spec of suite.specs||[]) {
+                for (const t of spec.tests) tests.push({file:spec.file,title:spec.title,status:t.status,expected:t.expectedStatus,outcomes:t.results.map(r=>r.status)});
+              }
+            }
+            console.log('Browser verification',name,tests.length, JSON.stringify(report.stats));
+            assert(tests.length > 0 && report.errors.length === 0);
+            assert.equal(report.stats.expected,tests.length);
+            for (const test of tests) {
+              assert.equal(test.status,'expected');
+              assert.equal(test.expected,'passed');
+              assert.deepEqual(test.outcomes,['passed']);
+            }
+            if (name === 'pr-browser') for (const [file,count] of required) {
+              const n = tests.filter(t=>t.file===file).length;
+              console.log('Verified browser selection',file,n);
+              assert.equal(n,count);
+            }
+          }
+          CHECK
+      - name: Preserve browser results for synthetic verification
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: migration-admin-browser
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            webmail/test-results/playwright-pr-browser.json
+            webmail/test-results/playwright-csp.json
+  web-coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: '2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6'
+          fetch-depth: 0
+      - name: Verify the immutable product tree
+        run: test "$(git rev-parse HEAD)" = "2c3e3aa6d177805c2fed73f8a75f4bf3465d61a6"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: webmail/package-lock.json
+
+      - name: Install webmail dependencies
+        working-directory: webmail
+        run: npm ci
+
+
+      - name: Run the Webmail coverage suite
+        working-directory: webmail
+        run: npm run test:coverage
+      - name: Enforce the changed source coverage
+        if: always()
+        env:
+          COVERAGE_BASE: '30783d647bd8b29a5862a4e64e1f603526666406'
+        run: node scripts/ci/report-changed-coverage.mjs --mode enforce
+      - name: Check selected Vitest report
+        if: always()
+        working-directory: webmail
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          import assert from 'node:assert/strict'
+          const v=JSON.parse(fs.readFileSync('test-results/vitest.json'))
+          assert(v.success && v.numTotalTests>0 && v.numTotalTests===v.numPassedTests)
+          assert(!v.numFailedTests&&!v.numPendingTests&&!v.numTodoTests)
+          console.log('All Webmail cases passed',v.numTotalTests)
+          JS
+      - name: Keep only the ordinary coverage reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: verified-case-final26
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            webmail/test-results/vitest.json
+            webmail/test-results/changed-coverage.json
+            webmail/coverage/coverage-summary.json
