@@ -396,6 +396,37 @@ mod tests {
     }
 
     #[test]
+    fn calendar_availability_is_a_personal_read_on_both_transports() {
+        let name = "CalendarEvent/queryAvailability";
+        let capability = "urn:ietf:params:jmap:calendars";
+        let args = r#"{"personIds":[null,"9007199254740993"],"durationMinutes":30}"#;
+        let raw = body(capability, name, args);
+        let single = classify(&raw).expect("calendar availability must be registered");
+        let socket =
+            classify_call(name, args, "socket-923").expect("classify the same socket call");
+        for request in [&single, &socket] {
+            assert_eq!(request.method.name, name);
+            assert_eq!(request.method.capability, capability);
+            assert_eq!(request.method.app, "calendar");
+            assert_eq!(request.method.gate.word(), "personal");
+            assert!(request.method.account && !request.method.mutator && !request.method.state);
+            assert_eq!(request.args, args);
+        }
+        assert_eq!(single.client_id, "c1");
+        assert_eq!(socket.client_id, "socket-923");
+        assert_eq!(crate::http::ws_request::metadata(name), Some(capability));
+        assert!(METHOD_METADATA
+            .lines()
+            .any(|row| row == format!("{name}\t{capability}\tcalendar\tpersonal")));
+        assert!(classify(&body("urn:ietf:params:jmap:mail", name, args)).is_none());
+        let reference = r##"{"#personIds":{"resultOf":"p","name":"ContactCard/directorySearch","path":"/list/*/id"}}"##;
+        assert!(classify(&body(capability, name, reference)).is_none());
+        let mut trailing = raw;
+        trailing.extend_from_slice(b"{}");
+        assert!(classify(&trailing).is_none());
+    }
+
+    #[test]
     fn classify_claims_only_registered_single_calls() {
         assert!(classify_with(&body("urn:test", "Test/get", "{}"), test_find).is_some());
         assert!(classify_with(&body("urn:test", "Test/get", "null"), test_find).is_some());
