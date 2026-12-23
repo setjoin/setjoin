@@ -133,7 +133,7 @@
 	.sj-locale-code {
 		display: block;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		margin-top: 2px;
 	}
 
@@ -165,7 +165,7 @@
 	.sj-format-label {
 		font-size: var(--text-xs);
 		font-weight: 500;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 	}

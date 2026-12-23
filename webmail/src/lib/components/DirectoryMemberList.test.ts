@@ -138,6 +138,45 @@ describe('DirectoryMemberList', () => {
 		render(DirectoryMemberList, { props: { departmentId: 0 } });
 		await Promise.resolve();
 		expect(directoryMembers).not.toHaveBeenCalled();
+		expect(screen.getByText(/Choose a department/i)).toBeVisible();
+		expect(screen.queryByText('No members in this department.')).toBeNull();
+	});
+
+	it('retries the same failed page without treating a failed read as an empty department', async () => {
+		directoryMembers
+			.mockResolvedValueOnce({ list: [member()], total: 51, offset: 0 })
+			.mockRejectedValueOnce(new Error('unavailable'))
+			.mockResolvedValueOnce({ list: [member({ id: '51', displayName: 'Last member' })], total: 51, offset: 50 });
+		render(DirectoryMemberList, { props: { departmentId: 9 } });
+		await fireEvent.click(await screen.findByRole('button', { name: 'Next page' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/load members/i);
+		expect(screen.queryByText('No members in this department.')).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('Last member')).toBeVisible();
+		expect(screen.getByText('51–51 of 51')).toBeVisible();
+		expect(directoryMembers.mock.calls).toEqual([[9, 0, 50], [9, 50, 50], [9, 50, 50]]);
+	});
+
+	it('drops stale success and failure when the user changes or clears the department', async () => {
+		const slow = Promise.withResolvers<{ list: DirectoryMember[]; total: number }>();
+		const late = Promise.withResolvers<never>();
+		directoryMembers.mockReturnValueOnce(slow.promise)
+			.mockResolvedValueOnce({ list: [member({ id: '7', displayName: 'Sales member' })], total: 1 })
+			.mockReturnValueOnce(late.promise);
+		const { rerender } = render(DirectoryMemberList, { props: { departmentId: 1 } });
+		await rerender({ departmentId: 2 });
+		expect(await screen.findByText('Sales member')).toBeVisible();
+		slow.resolve({ list: [member()], total: 1 });
+		await slow.promise;
+		expect(screen.queryByText('Alice Smith')).toBeNull();
+		await rerender({ departmentId: 3 });
+		await rerender({ departmentId: 0 });
+		late.reject(new Error('previous department'));
+		await Promise.allSettled([late.promise]);
+		expect(await screen.findByText(/Choose a department/i)).toBeVisible();
+		expect(screen.queryByText('Sales member')).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(directoryMembers.mock.calls).toEqual([[1, 0, 50], [2, 0, 50], [3, 0, 50]]);
 	});
 
 	it('paginates via the M1 Pagination range when total exceeds the page size', async () => {

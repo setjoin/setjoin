@@ -7,6 +7,7 @@
 // test seam applies here too — the plan's "SFU is NOT run in unit tests").
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick as flushUI } from 'svelte';
 import { page } from '$app/state';
 import GuestJoinPage from './[slug]/+page.svelte';
 import { authenticated, authInitializing } from '$lib/stores/auth';
@@ -376,5 +377,85 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		await vi.waitFor(() => expect(guestJoinRequest).toHaveBeenCalledTimes(2));
 		expect(guestJoinRequest).toHaveBeenLastCalledWith('meet-slug-1', 'Alex Guest');
 		await vi.waitFor(() => expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('pending'));
+	});
+});
+
+describe('guest waiting controls (#897)', () => {
+	const admission = { state: 'admitted', token: String(31), wsPath: '/rtc', expiresAt: 'later' };
+	const request = (id: number) => ({ requestId: id, secret: String(id) });
+	const exit = () => screen.getByRole('button', { name: 'Leave waiting room' });
+
+	it('leaves locally, stops the preview and permits a fresh request with an edited name', async () => {
+		const stream = fakeStream();
+		const acquire = vi.fn().mockResolvedValueOnce(stream).mockResolvedValueOnce(fakeStream());
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: acquire } });
+		const earlier = Promise.withResolvers<typeof admission>();
+		guestJoinRequest.mockResolvedValueOnce(request(1)).mockResolvedValueOnce(request(2));
+		guestPoll.mockReturnValueOnce(earlier.promise).mockReturnValue(new Promise(() => {}));
+		render(GuestJoinPage);
+		await fillNameAndSubmit('First name');
+		await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce());
+		await fireEvent.click(exit());
+		for (const track of stream.getTracks()) expect(track.stop).toHaveBeenCalledOnce();
+		expect(screen.queryByTestId('lobby-waiting')).toBeNull();
+		const name = screen.getByLabelText('Your name');
+		expect(name).toHaveValue('First name');
+		expect(name).toHaveFocus();
+		expect(document.body).toHaveTextContent(/host may still see/i);
+		expect(guestJoinRequest).toHaveBeenCalledOnce();
+		await fillNameAndSubmit('Updated name');
+		await vi.waitFor(() => expect(guestPoll).toHaveBeenCalledTimes(2));
+		expect(guestJoinRequest).toHaveBeenCalledTimes(2);
+		expect(guestJoinRequest).toHaveBeenLastCalledWith(page.params.slug, 'Updated name');
+		earlier.resolve(admission);
+		await earlier.promise;
+		expect(roomState.lastRoom).toBeUndefined();
+		expect(screen.getByTestId('lobby-waiting').dataset.state).toBe('pending');
+	});
+
+	it('ignores a replacement request that arrives after leaving the expired state', async () => {
+		const pending = Promise.withResolvers<ReturnType<typeof request>>();
+		guestJoinRequest.mockResolvedValueOnce(request(1)).mockReturnValueOnce(pending.promise);
+		guestPoll.mockResolvedValueOnce({ state: 'expired' }).mockResolvedValue({ state: 'pending' });
+		render(GuestJoinPage);
+		await fillNameAndSubmit('Example');
+		await fireEvent.click(await screen.findByRole('button', { name: 'Ask again' }));
+		await fireEvent.click(exit());
+		pending.resolve(request(2));
+		await pending.promise;
+		expect(screen.getByLabelText('Your name')).toHaveValue('Example');
+		expect(screen.queryByTestId('lobby-waiting')).toBeNull();
+		expect(guestPoll).toHaveBeenCalledOnce();
+	});
+
+	it('preserves the displayed name when the guest leaves after a denial', async () => {
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockResolvedValueOnce({ state: 'denied' });
+		render(GuestJoinPage);
+		await fillNameAndSubmit('Example');
+		await screen.findByText('Your request to join was declined.');
+		await fireEvent.click(exit());
+		expect(screen.getByLabelText('Your name')).toHaveValue('Example');
+		expect(guestJoinRequest).toHaveBeenCalledOnce();
+		expect(roomState.lastRoom).toBeUndefined();
+	});
+
+	it('does not re-enter a room on a delayed reconnect decision after voluntary leave', async () => {
+		const pending = Promise.withResolvers<typeof admission>();
+		guestJoinRequest.mockResolvedValueOnce(request(1));
+		guestPoll.mockResolvedValueOnce(admission).mockReturnValueOnce(pending.promise);
+		render(GuestJoinPage);
+		await fillNameAndSubmit('Example');
+		await screen.findByTestId('leave');
+		const previous = roomState.lastRoom!;
+		previous.emit('disconnected', 'SERVER_SHUTDOWN');
+		await vi.waitFor(() => expect(guestPoll).toHaveBeenCalledTimes(2));
+		await fireEvent.click(screen.getByTestId('leave'));
+		pending.resolve(admission);
+		await pending.promise;
+		await flushUI();
+		expect(roomState.lastRoom).toBe(previous);
+		expect(previous.connect).toHaveBeenCalledOnce();
+		expect(screen.getByLabelText('Your name')).toBeVisible();
 	});
 });

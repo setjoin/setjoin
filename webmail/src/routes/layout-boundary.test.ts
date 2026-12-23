@@ -80,7 +80,7 @@ describe('+layout.svelte <svelte:boundary>', () => {
 	});
 
 	it('contains an unauthenticated route render error and offers Back to sign in', async () => {
-		mockPage.url.pathname = '/recover';
+		mockPage.url.pathname = '/setup';
 		authenticated.set(false);
 		user.set(null);
 		authInitializing.set(false);

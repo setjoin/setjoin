@@ -49,6 +49,24 @@ pub fn session(method: &str, cookie: Option<&str>) -> Expected {
     (302, headers, json!(text))
 }
 
+pub fn head(reply: Reply, started: i64, path: &str) -> Result<(), Err> {
+    Tracking {
+        started,
+        entity: flows::ENTITY,
+        path,
+        post: true,
+        legacy: false,
+        link: None,
+    }
+    .verify_response(reply, true)
+}
+
+fn continuation_headers(cookies: &[String]) -> Value {
+    let csp =
+        "default-src 'none'; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE=';";
+    json!({"content-type":"text/html","content-security-policy":csp,"referrer-policy":"no-referrer","set-cookie":cookies})
+}
+
 pub fn login(
     reply: Reply,
     started: i64,
@@ -68,12 +86,12 @@ pub fn login(
     spec.verify(reply)
 }
 
-pub fn link(reply: Reply, started: i64, id: &str, cookie: &str) -> Result<(), Err> {
+pub fn link(reply: Reply, started: i64, id: &str, cookie: &str, post: bool) -> Result<(), Err> {
     let spec = Tracking {
         started,
         entity: flows::ENTITY,
         path: "/auth/saml/idfed3/link",
-        post: false,
+        post,
         legacy: false,
         link: Some((id, cookie)),
     };
@@ -106,6 +124,10 @@ impl Tracking<'_> {
     }
 
     fn verify(&self, reply: Reply) -> Result<(), Err> {
+        self.verify_response(reply, false)
+    }
+
+    fn verify_response(&self, reply: Reply, head: bool) -> Result<(), Err> {
         let mut cookies = vec![];
         if let Some((_, cookie)) = self.link {
             cookies.push(cookie.to_owned());
@@ -168,6 +190,12 @@ impl Tracking<'_> {
         cookies.push(format!(
             "saml_{relay}={token}; Path={scope}; Max-Age=90; HttpOnly; SameSite=None; Secure"
         ));
+        if head {
+            // HEAD has the same tracked request but no XML or response entity.
+            // The three loopback transports all omit Content-Length.
+            let headers = continuation_headers(&cookies);
+            return verify(self.path, reply, (200, headers, json!("")));
+        }
         let (xml, expected) = if self.post {
             self.post_binding(&reply.2, id, relay, &cookies)?
         } else {
@@ -257,23 +285,32 @@ impl Tracking<'_> {
         }
         xml.replace_range(first..last, "");
         let html = format!(
-            concat!(
-                r#"<!DOCTYPE html><html><body><form method="post" action="{}" id="SAMLRequestForm">"#,
-                r#"<input type="hidden" name="SAMLRequest" value="{}" /><input type="hidden" name="RelayState" value="{}" />"#,
-                r#"<input id="SAMLSubmitButton" type="submit" value="Submit" /></form>"#,
-                r#"<script>document.getElementById('SAMLSubmitButton').style.visibility="hidden";document.getElementById('SAMLRequestForm').submit();</script></body></html>"#
-            ),
+            r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Continue to your identity provider</title>
+</head>
+<body>
+<main>
+<h1>Continue to your identity provider</h1>
+<p>If this page does not continue automatically, select Submit.</p>
+<form method="post" action="{}" id="SAMLRequestForm">
+<input type="hidden" name="SAMLRequest" value="{}" />
+<input type="hidden" name="RelayState" value="{}" />
+<button id="SAMLSubmitButton" type="submit" value="Submit" aria-label="Submit">
+<svg aria-hidden="true" width="5em" height="28" viewBox="0 0 64 28">
+<path d="M20 14h24m-9-9 9 9-9 9" stroke="currentColor" stroke-width="2" fill="none"/>
+</svg><br>Submit</button>
+</form>
+<script>document.getElementById('SAMLSubmitButton').style.visibility="hidden";document.getElementById('SAMLRequestForm').submit();</script>
+</main>
+</body>
+</html>"#,
             DESTINATION, encoded, relay
         );
-        let csp="default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;";
-        Ok((
-            xml,
-            (
-                200,
-                json!({"content-type":"text/html","content-security-policy":csp,"set-cookie":cookies}),
-                json!(html),
-            ),
-        ))
+        Ok((xml, (200, continuation_headers(cookies), json!(html))))
     }
 }
 
