@@ -357,3 +357,28 @@ it('maps known and unknown import failures and blocks further imports after revo
 	await fireEvent.change(fileInput, { target: { files: [syntheticEml('again.eml')] } }); await fireEvent.click(submit);
 	expect(attempts).toBe(1);
 });
+
+// #906 T53. An address or owner replacement is not a reorder. A receipt
+// stays with the submitted mailbox until the operator chooses a new target.
+it('keeps the original import receipt separate from a replacement with the same numeric ID', async () => {
+	let reads = 0;
+	const successor = { ...mailboxes[1], email: 'replacement@example.test', userId: 91 };
+	stubFetchRoutes([
+		['/api/admin/mailboxes?', () => Response.json(++reads === 1 ? mailboxes : [mailboxes[0], successor])],
+		['/api/admin/mailboxes/8/import', () => Response.json({ imported: 1, failed: null })]
+	]);
+	await mount();
+	const dialog = await openDialog('Import');
+	const { pick } = await chooseImportFile(dialog, 'claimed.eml');
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+	expect(await within(dialog).findByText('Imported: 1')).toBeVisible();
+	await waitFor(() => expect(pick).toBeEnabled());
+	expect(reads).toBe(2);
+	expect(pick).toHaveValue('');
+	expect(within(dialog).getByText('second@example.test')).toBeVisible();
+	expect(within(dialog).getByRole('button', { name: 'Import' })).toBeDisabled();
+	await fireEvent.change(pick, { target: { value: '8' } });
+	expect(within(dialog).getByText('replacement@example.test')).toBeVisible();
+	expect(within(dialog).queryByText('Imported: 1')).toBeNull();
+	expect(within(dialog).queryByText('second@example.test')).toBeNull();
+});
