@@ -88,6 +88,10 @@
       #docs-search :focus-visible { outline-offset: -3px; }
       @media screen and (max-width: 50rem) {
         html { --navigation-height: 3rem; scroll-padding-top: var(--navigation-height); }
+        /* While the article is inert, let Redoc align its active group with
+           the scroll origin. Extra padding here makes its scroll observer
+           clear the selected group immediately after it opens. */
+        html:has(#docs-navigation[aria-expanded="true"]) { scroll-padding-top: 0; }
         /* Fixed navigation must not scroll the document when the button gains focus. */
         main:has(> #docs-navigation:not([hidden])) { padding-top: var(--navigation-height); }
         #docs-navigation:not([hidden]) {
