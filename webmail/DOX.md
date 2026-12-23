@@ -350,7 +350,8 @@ returns to the list. Switching folders or accounts clears the old query and
 work filter. Delegated mail keeps the existing four views and grant checks.
 Search, sort field, direction and view controls remain available. Saved searches,
 tags, All Mail and Scheduled use the flat list. The empty list
-identifies Inbox, Drafts, a search or a shared work filter. Clear removes
+identifies Inbox, Drafts, a search or a shared work filter. It reflects the
+last applied query while the next search is being typed. Clear removes
 the relevant condition and returns focus to its controls.
 
 The personal Save search dialog holds the original query and typed name.

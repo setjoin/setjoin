@@ -1518,6 +1518,33 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 		}
 	}
 
+	test.describe('Desktop sidebar rows', () => {
+		test.use({ hasTouch: false });
+
+		test('keeps hidden tag and saved-search actions on the folder row height', async ({ page }) => {
+			await page.setViewportSize({ width: 1440, height: 900 });
+			await installInboxCommandBarMocks(page, { extendedInbox: true });
+			await page.goto('/inbox');
+			const sidebar = page.getByRole('navigation', { name: 'Mail folders' });
+			const folder = sidebar.getByRole('button', { name: 'Drafts', exact: true });
+			await expect(folder).toBeVisible();
+			const height = (await requiredBox(folder, 'Drafts')).height;
+			expect(height).toBe(30);
+			for (const [rowClass, action] of [
+				['.sj-mail-sidebar__tag-row', 'Edit label'],
+				['.sj-mail-sidebar__saved-row', 'Delete saved search'],
+			]) {
+				const row = sidebar.locator(rowClass);
+				const button = row.getByRole('button', { name: action });
+				await expect(button).toHaveCSS('opacity', '0');
+				expect((await requiredBox(row, action)).height).toBe(height);
+				await row.hover();
+				await expect(button).toHaveCSS('opacity', '1');
+				expect((await requiredBox(row, action)).height).toBe(height);
+			}
+		});
+	});
+
 	for (const width of [320, 360, 390, 768, 1279, 1280]) {
 		test('keeps folders, tags, saved searches and authorized shared mail accessible at ' + width, async ({ page }, info) => {
 			await page.setViewportSize({ width, height: 860 });

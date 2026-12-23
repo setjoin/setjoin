@@ -160,7 +160,7 @@
 		if (inSharedContext && mailWorkFilter !== 'all' && store.threadList.length) {
 			return { title: t('inbox.list.work'), action: { label: t('inbox.list.clear_work'), run: clearWorkFilter } };
 		}
-		if (store.rawSearch.trim()) {
+		if (store.appliedSearch) {
 			return { title: t('inbox.list.search'), action: { label: t('inbox.list.clear_search'), run: clearSearchFilter } };
 		}
 		if (!store.tagFilter && store.view === 'drafts') return { title: t('inbox.list.drafts') };
@@ -1053,8 +1053,8 @@
 	}
 
 	function handleSearchEnter() {
-		if (!searchIntentState.preview) return;
-		applySearchIntent(searchIntentState.preview.raw);
+		if (searchIntentState.preview) applySearchIntent(searchIntentState.preview.raw);
+		else if (!store.rawSearch.trim() && store.appliedSearch) clearSearchFilter();
 	}
 
 	// ── Quick-filter chips (#15) ──
@@ -1432,7 +1432,7 @@
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
-			zeroResults={!store.loading && store.totalEmails === 0}
+			zeroResults={!store.loading && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
 			onEdit={(raw) => (store.rawSearch = raw)}
 			onApply={applySearchIntent}
 		/>

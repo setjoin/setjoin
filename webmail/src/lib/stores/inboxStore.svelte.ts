@@ -106,6 +106,8 @@ export class InboxStore {
 	view = $state<ViewId>('inbox');
 	tagFilter = $state<string | null>(null);
 	rawSearch = $state('');
+	/** The query whose result is on screen. Editing the input alone does not run it. */
+	appliedSearch = $state('');
 	/** Flat vs threaded list mode — driven by the topbar Tabs (user intent). */
 	viewMode = $state<'flat' | 'threaded'>('threaded');
 	loading = $state(false);
@@ -242,6 +244,7 @@ export class InboxStore {
 	): Promise<void> {
 		syncExec?.fence?.assertCommitAllowed();
 		const gen = ++this.#loadGen;
+		const query = this.rawSearch.trim();
 		this.#abortController?.abort();
 		const controller = new AbortController();
 		this.#abortController = controller;
@@ -403,6 +406,7 @@ export class InboxStore {
 			}
 			syncExec?.fence?.assertCommitAllowed();
 			this.buildThreads();
+			if (reset && gen === this.#loadGen) this.appliedSearch = query;
 		} catch (e) {
 			if ((e as Error).name === 'AbortError' || (e as Error).name === 'SyncFenceAbortedError') {
 				// swallow — a newer load or revocation fence superseded this one
