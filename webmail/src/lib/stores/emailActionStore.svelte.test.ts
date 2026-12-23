@@ -239,6 +239,46 @@ describe('EmailActionStore.dispatch — trash', () => {
 		expect(host.selectedEmail).toBeNull();
 		expect(snap!.prevMailboxIds).toEqual({ 'mb-inbox': true, 'mb-finance': true });
 	});
+
+	it.each([
+		{
+			scenario: 'the destination disappears',
+			reason: 'destination_missing',
+			mailboxes: () => MAILBOXES.filter((m) => m.role !== 'trash'),
+		},
+		{
+			scenario: 'the destination is renamed',
+			reason: 'destination_ambiguous',
+			mailboxes: () => MAILBOXES.map((m) =>
+				m.role === 'trash' ? { ...m, id: 'mb-trash-renamed' } : m,
+			),
+		},
+		{
+			scenario: 'a competing Trash role appears',
+			reason: 'destination_ambiguous',
+			mailboxes: () => [...MAILBOXES, mb('mb-trash-2', { role: 'trash', name: 'Trash' })],
+		},
+		{
+			scenario: 'a mailbox ID is duplicated anywhere',
+			reason: 'invalid_target',
+			mailboxes: () => [...MAILBOXES, mb('mb-finance', { name: 'Finance duplicate' })],
+		},
+	] as const)('rejects with $reason after discovery when $scenario', async ({ reason, mailboxes }) => {
+		const target = em('e1', { mailboxIds: { 'mb-inbox': true, 'mb-finance': true } });
+		const host = makeHost({ selectedEmail: target });
+		const store = new EmailActionStore(host as never);
+		let finish!: () => void;
+		loadSession.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+		const pending = store.dispatch({ type: 'trash', email: target });
+		await vi.waitFor(() => expect(loadSession).toHaveBeenCalledTimes(1));
+		host.mailboxes = [...mailboxes()];
+		finish();
+		await expect(pending).rejects.toMatchObject({ reason });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(target);
+		expect(target.mailboxIds).toEqual({ 'mb-inbox': true, 'mb-finance': true });
+	});
 });
 
 describe('EmailActionStore.dispatch — snooze', () => {

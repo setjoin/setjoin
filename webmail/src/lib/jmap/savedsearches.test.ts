@@ -77,6 +77,19 @@ describe('savedSearchList guard', () => {
 		]);
 	});
 
+	it.each([null, '', '   '])('does not list saved searches without a usable account id (%s)', async (accountId) => {
+		getAccountIdMock.mockResolvedValueOnce(accountId);
+		await expect(savedSearchList()).rejects.toThrow('Missing account id for saved searches');
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('rejects an empty SavedSearch/list methodResponses array before destructuring', async () => {
+		getAccountIdMock.mockResolvedValueOnce('acct-primary');
+		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses: [] }));
+		await expect(savedSearchList()).rejects.toThrow('SavedSearch/list returned no method responses');
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
 	it.each(invalidSavedSearchListResponses)('rejects a SavedSearch/list response with %s', async (_case, methodResponses) => {
 		getAccountIdMock.mockResolvedValueOnce('acct-primary');
 		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses }));
@@ -175,6 +188,19 @@ describe('savedSearchSet guard', () => {
 			query: 'from:alpha@example.test',
 			position: 2,
 		});
+	});
+
+	it.each([null, '', '   '])('does not create a saved search without a usable account id (%s)', async (accountId) => {
+		getAccountIdMock.mockResolvedValueOnce(accountId);
+		await expect(savedSearchSet('Example saved search', 'proposal', () => true)).rejects.toThrow('Missing account id for saved searches');
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('rejects an empty SavedSearch/set methodResponses array before destructuring', async () => {
+		getAccountIdMock.mockResolvedValueOnce('acct-primary');
+		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses: [] }));
+		await expect(savedSearchSet('Example saved search', 'proposal', () => true)).rejects.toThrow('SavedSearch/set returned no method responses');
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 
 	it.each([

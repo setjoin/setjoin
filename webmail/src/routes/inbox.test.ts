@@ -312,7 +312,7 @@ describe('Inbox Page - Coordinator', () => {
 	it('keeps the last result scope while a search is being typed, then clears it on empty Enter', async () => {
 		setupInboxTest([]);
 		await renderAsUser(InboxPage);
-		const search = await screen.findByRole('textbox', { name: 'Search mail' });
+		const search = await screen.findByPlaceholderText(/Search mail/);
 		expect(await screen.findByText('Your inbox is empty')).toBeVisible();
 		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
 		expect(screen.getByText('Your inbox is empty')).toBeVisible();
@@ -387,7 +387,7 @@ describe('Inbox Page - Coordinator', () => {
 	it.each(['Cancel', 'Escape'])('keeps the search and performs no save on %s', async (action) => {
 		const harness = setupInboxTest();
 		await renderAsUser(InboxPage);
-		const search = await screen.findByRole('textbox', { name: 'Search mail' });
+		const search = await screen.findByPlaceholderText(/Search mail/);
 		await fireEvent.input(search, { target: { value: 'is:unread' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
 		const opener = screen.getByRole('button', { name: 'Save search' });
@@ -466,6 +466,33 @@ describe('Inbox Page - Coordinator', () => {
 		await fireEvent.click(screen.getByText('Hello search'));
 		await waitFor(() => expect(search.value).toBe('hello'));
 		await waitFor(() => expect(harness.mockFetch.mock.calls.length).toBeGreaterThan(callsBeforeReopen));
+	});
+	it('clears the active saved-search label when the filter is cleared and re-entered', async () => {
+		const harness = setupInboxTest([]);
+		await renderAsUser(InboxPage);
+		const search = await screen.findByPlaceholderText(/Search mail/);
+		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Save search' }));
+		const name = screen.getByLabelText('Name this saved search');
+		await fireEvent.input(name, { target: { value: 'Quarterly mail' } });
+		await fireEvent.keyDown(name, { key: 'Enter' });
+		await waitFor(() => expect(screen.queryByLabelText('Name this saved search')).toBeNull());
+
+		await fireEvent.click(await screen.findByText('Quarterly mail'));
+		const savedRow = () => screen.getByRole('button', { name: 'Quarterly mail' });
+		await waitFor(() => expect(savedRow()).toHaveAttribute('aria-current', 'true'));
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Clear search' }));
+		await waitFor(() => expect(search).toHaveValue(''));
+		await waitFor(() => expect(savedRow()).not.toHaveAttribute('aria-current'));
+
+		const callsBefore = harness.mockFetch.mock.calls.length;
+		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		await waitFor(() => expect(harness.mockFetch.mock.calls.length).toBeGreaterThan(callsBefore));
+		expect(savedRow()).not.toHaveAttribute('aria-current');
 	});
 
 	it('archives from the reading pane and restores the same message through undo', async () => {
