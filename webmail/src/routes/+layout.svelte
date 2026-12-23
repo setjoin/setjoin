@@ -1072,12 +1072,14 @@
   .sj-draft-recovery-banner__text {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .sj-draft-recovery-banner__actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-2);
-    flex-shrink: 0;
+    min-width: 0;
   }
 </style>

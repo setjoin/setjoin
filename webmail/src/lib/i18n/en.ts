@@ -7270,6 +7270,7 @@ const en: Record<string, string> = {
 
   "retention.table": "Policy list",
 
+  "admin.table.assign_users": "Assign users",
   "table.selectAllPage": "Select all rows on this page",
   "table.selectRow": "Select row {label}",
   "table.scrollRegion": "Data table",

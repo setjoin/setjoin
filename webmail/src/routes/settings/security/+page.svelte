@@ -1276,13 +1276,15 @@
 			<p class="sj-card-desc">{t('settings.smime.no_certs')}</p>
 			<p class="sj-smime-hint">{t('settings.smime.empty_hint')}</p>
 		{:else}
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="sj-table-region" role="region" tabindex="0" aria-label={t('settings.smime.title')}>
 			<table class="sj-table sj-smime-table">
 				<thead>
 					<tr>
 						<th>{t('settings.smime.label')}</th>
 						<th>{t('settings.smime.expires')}</th>
-						<th></th>
-						<th></th>
+						<th aria-label={t('settings.smime.set_default')}></th>
+						<th aria-label={t('settings.smime.delete')}></th>
 					</tr>
 				</thead>
 				<tbody>
@@ -1316,6 +1318,7 @@
 					{/each}
 				</tbody>
 			</table>
+			</div>
 		{/if}
 
 		<!-- Upload form -->
@@ -1469,13 +1472,15 @@
 		<p class="sj-contacts-cert-empty-title">{t('settings.contacts_certs.empty_title')}</p>
 		<p class="sj-card-desc">{t('settings.contacts_certs.empty_body')}</p>
 	{:else}
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="sj-table-region" role="region" tabindex="0" aria-label={t('settings.contacts_certs.title')}>
 		<table class="sj-table sj-contacts-cert-table">
 			<thead>
 				<tr>
 					<th>{t('settings.contacts_certs.address')}</th>
 					<th>{t('settings.contacts_certs.source')}</th>
 					<th>{t('settings.contacts_certs.expires')}</th>
-					<th></th>
+					<th aria-label={t('settings.contacts_certs.delete')}></th>
 				</tr>
 			</thead>
 			<tbody>
@@ -1515,6 +1520,7 @@
 				{/each}
 			</tbody>
 		</table>
+		</div>
 	{/if}
 
 	<!-- Import form -->
@@ -1733,7 +1739,8 @@
 
 	.sj-section-title:focus,
 	.sj-device-name summary:focus-visible,
-	.sj-link-btn:focus-visible {
+	.sj-link-btn:focus-visible,
+	.sj-table-region:focus-visible {
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
 	}
@@ -1741,7 +1748,8 @@
 	@media (forced-colors: active) {
 		.sj-section-title:focus,
 		.sj-device-name summary:focus-visible,
-		.sj-link-btn:focus-visible {
+		.sj-link-btn:focus-visible,
+		.sj-table-region:focus-visible {
 			outline-color: Highlight;
 		}
 	}
@@ -1760,6 +1768,10 @@
 	}
 
 
+	.sj-table-region {
+		max-width: 100%;
+		overflow-x: auto;
+	}
 	.sj-table {
 		width: 100%;
 		border-collapse: collapse;

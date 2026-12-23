@@ -68,8 +68,10 @@ body {
     --row-height: 44px;
     --sidebar-item-height: 44px;
   }
-  .sj-iconbtn--md { min-width: 44px; min-height: 44px; }
+  .sj-iconbtn--md,
+  .sj-iconbtn--sm { min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
   .sj-btn--md     { min-height: 44px; }
+  .sj-btn--sm     { min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
   .sj-btn--lg     { min-height: 48px; }
   .sj-splitbtn--md .sj-splitbtn__primary,
   .sj-splitbtn--md .sj-splitbtn__trigger { min-height: 44px; }
@@ -93,8 +95,10 @@ body {
     --row-height: 44px;
     --sidebar-item-height: 44px;
   }
-  .sj-iconbtn--md { min-width: 44px; min-height: 44px; }
+  .sj-iconbtn--md,
+  .sj-iconbtn--sm { min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
   .sj-btn--md     { min-height: 44px; }
+  .sj-btn--sm     { min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
   .sj-btn--lg     { min-height: 48px; }
   .sj-splitbtn--md .sj-splitbtn__primary,
   .sj-splitbtn--md .sj-splitbtn__trigger { min-height: 44px; }

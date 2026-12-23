@@ -6899,6 +6899,7 @@ const zh: Record<string, string> = {
 
   "retention.table": "策略列表",
 
+  "admin.table.assign_users": "分配用户",
   "table.selectAllPage": "选择当前页全部行",
   "table.selectRow": "选择行 {label}",
   "table.scrollRegion": "数据表",

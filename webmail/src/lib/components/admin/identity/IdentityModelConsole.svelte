@@ -1331,6 +1331,14 @@
 	.signal-number { margin: 0; font-size: var(--text-3xl); font-weight: var(--weight-semibold); }
 	.action-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-3); }
 	.text-link { color: var(--link); }
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.text-link { display: inline-flex; align-items: center; min-width: var(--touch-target-min); min-height: var(--touch-target-min); padding-inline: var(--space-2); max-width: 100%; overflow-wrap: anywhere; }
+	}
+
+	@media (forced-colors: active) {
+		.text-link:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+	}
 	.primary-link { display: inline-flex; min-height: 44px; align-items: center; padding: 0 var(--space-3); background: var(--indigo-600); color: var(--text-inverse); border-radius: var(--radius-md); text-decoration: none; }
 	.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
 	.audit-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }

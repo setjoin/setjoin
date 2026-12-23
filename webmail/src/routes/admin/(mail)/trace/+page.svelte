@@ -108,6 +108,9 @@
 		{:else if records.length === 0}
 			<EmptyState title="No records found." />
 		{:else}
+			<!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.sidebar.trace')}>
 			<table class="sj-table">
 				<thead><tr><th>Time</th><th>Event</th><th>From</th><th>To</th><th>Message ID</th><th>Details</th></tr></thead>
 				<tbody>
@@ -147,6 +150,7 @@
 					{/each}
 				</tbody>
 			</table>
+			</div>
 			<Pagination page={page} pageSize={limit} total={total}
 				onPageChange={(p) => { offset = (p - 1) * limit; search(); }}
 				onPageSizeChange={(s) => { limit = s; offset = 0; search(); }} />
@@ -167,6 +171,8 @@
 	.sj-select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-dt { height: var(--control-height); padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
 	.sj-table { width: 100%; border-collapse: collapse; }
+	.sj-table-scroll { overflow-x: auto; max-width: 100%; }
+	.sj-table-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }
 	.sj-mono { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); }
@@ -180,4 +186,8 @@
 	.sj-detail-cell { padding: 0 !important; }
 	.sj-detail-loading { display: flex; align-items: center; gap: 8px; padding: 12px 16px; font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-detail-error { padding: 12px 16px; font-size: var(--text-sm); color: var(--danger-fg); margin: 0; }
+
+	@media (forced-colors: active) {
+		.sj-table-scroll:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
+	}
 </style>

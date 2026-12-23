@@ -44,6 +44,20 @@ This area is the entire browser-side product: user mail client, PIM (calendar/co
 
 ### Accessibility
 
+[Page titles](src/lib/nav/pageTitle.ts) identify the current route in the
+active language. Keep user content and identifiers out of tab titles.
+Booking confirmation owns the title when its receipt changes. The loading
+view uses a named busy main landmark. The skip link moves keyboard focus
+to the active content. Mount the shared toast host once in the root layout.
+
+On a coarse pointer or at widths through 767 CSS pixels, small buttons
+and independent links in identity, application and feature navigation
+need a 44 by 44 CSS pixel target. The draft actions can wrap. Keep the
+desktop fine-pointer size. Department, assignment, message trace and
+certificate tables scroll within their own labelled regions. Keyboard
+focus stays visible there. The named headers of [shared tables](src/lib/components/ui/DOX.md#feedback--data-display)
+preserve page selection and distinguish row actions.
+
 - Prefer `<button>` over clickable `<div>`. If a `<div>` must be clickable, add `role="button" tabindex="0"` and a keypress handler.
 - Never put `onclick` directly on `<li>` — wrap content in a `<div role="button">` inside the `<li>`.
 - Every `<label>` needs a `for=` matching an `id` on its control.

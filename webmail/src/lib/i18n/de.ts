@@ -7466,6 +7466,7 @@ const de: Record<string, string> = {
 
   "retention.table": "Liste der Richtlinien",
 
+  "admin.table.assign_users": "Benutzer zuweisen",
   "table.selectAllPage": "Alle Zeilen auf dieser Seite auswählen",
   "table.selectRow": "Zeile {label} auswählen",
   "table.scrollRegion": "Datentabelle",

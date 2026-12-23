@@ -130,6 +130,11 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 ### Feedback & Data Display
 
+For a selectable table, the header names the page selection and row
+checkboxes identify their own records. Empty `actions` and `manage`
+columns receive the localized Actions name. A supplied title takes
+precedence. The card retains its own keyboard scrolling region.
+
 - **Drawer** (`Drawer.svelte`) — shared right-anchored contextual drawer (`compact` 360px / `wide` 480px; full-sheet `100vw` at `<= 767px`). Supports `inline` (Wide push `<aside>`), `overlay` (scrim/light-dismiss `role="dialog"` integrated with shared `focusTrap` Escape stack), and `responsive` (inline `>= 1280px`, overlay `<= 1279px`) modes. CSS class: `.sj-drawer`.
 
 - **FilterBar** (`FilterBar.svelte` + `filterBar.ts`) — structured inline filter bar using dismissible `Tag` chips (`key: value`), `Clear all` control, deterministic `tick()` focus recovery (`nextFocusAfterChipRemoval()`), filter drawer trigger with active-count `Badge`, and polite `role="status"` result-count live region. CSS class: `.sj-filterbar`.
