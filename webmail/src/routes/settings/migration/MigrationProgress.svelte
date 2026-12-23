@@ -2,8 +2,7 @@
 
 <script lang="ts">
 	import { tick } from 'svelte';
-	import Button from '$lib/components/ui/Button.svelte';
-	import Dialog from '$lib/components/ui/Dialog.svelte';
+	import { Button, Dialog } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import MigrationReceipt from './MigrationReceipt.svelte';
 	import { legalActions, type Action } from './migrationChoices';
