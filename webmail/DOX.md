@@ -362,6 +362,12 @@ The list response must match the request, account and saved search format.
 If the refresh fails after a confirmed save, the current mailbox keeps
 the confirmed row and existing entries without repeating the write.
 Selecting a saved row reruns the recorded query in All Mail.
+Each saved search has its own pending removal. Removing a filter never
+deletes messages. An exact current-account response must confirm the
+requested row. An older list result cannot bring back a deleted row. A
+failed refresh keeps the confirmed changes and other entries until a new
+read. Switching accounts or opening a delegated mailbox retires the
+pending filter actions.
 
 Move to Trash requires a single applicable Trash mailbox and the current
 write grant. The reading pane omits the command in Trash, including a

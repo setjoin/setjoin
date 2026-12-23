@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, getContext } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { user } from '$lib/stores/auth';
@@ -24,7 +24,7 @@
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
-	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginGeneration } from '$lib/offline/personalSession';
 	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import { EmailActionStore, sharedWriteDenied, TrashReviewError, type TrashReviewReason, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
@@ -269,6 +269,8 @@
 	 *  in shared context. */
 	async function switchContext(mbx: string | null) {
 		workspaceEpoch++;
+		pendingSavedDeletes.clear();
+		store.resetSavedSearches();
 		leaveFilters();
 		resetSearchDraft();
 		store.applyingQuickStep = null;
@@ -286,6 +288,10 @@
 		// id (invalid under the new accountId) and read as a denied/empty load.
 		await store.refreshMailboxes();
 		store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
+		if (!mbx) {
+			const current = workspace();
+			if (current()) void store.loadSavedSearches(current);
+		}
 		await loadEmails();
 	}
 
@@ -1142,9 +1148,39 @@
 		}
 	}
 
-	function deleteSaved(id: string) {
-		store.deleteSavedSearch(id).catch((e) => { store.error = parseError(e).message; });
+	const pendingSavedDeletes = new SvelteMap<string, () => boolean>();
+
+	function isDeletingSaved(id: string): boolean {
+		return pendingSavedDeletes.get(id)?.() ?? false;
 	}
+
+	async function deleteSaved(id: string) {
+		if (inSharedContext || isDeletingSaved(id)) return;
+		const row = store.savedSearches.find((search) => search.id === id);
+		const owner = workspace();
+		if (!row || !owner()) return;
+		const current = () => pendingSavedDeletes.get(id) === owner && owner();
+		pendingSavedDeletes.set(id, owner);
+		try {
+			await store.deleteSavedSearch(row.id, current);
+			if (current() && selectedSearch === id) selectedSearch = null;
+		} catch (error) {
+			if (current()) store.error = parseError(error).message;
+		} finally {
+			if (pendingSavedDeletes.get(id) === owner) pendingSavedDeletes.delete(id);
+		}
+	}
+
+	onMount(() => {
+		let initial = true;
+		return mailLoginGeneration.subscribe(() => {
+			if (initial) { initial = false; return; }
+			pendingSavedDeletes.clear();
+			store.resetSavedSearches();
+			selectedSearch = null;
+			resetSearchDraft();
+		});
+	});
 
 	// JMAP account id for attachment download URLs (loaded once; reading pane uses it).
 	let accountIdVal = $state('');
@@ -1179,7 +1215,10 @@
 			loadReadReceiptPolicy();
 			loadBundles();
 			loadQuickSteps();
-			store.loadSavedSearches();
+			if (!mbxParam) {
+				const current = workspace();
+				if (current()) void store.loadSavedSearches(current);
+			}
 
 			consumeFolderParam();
 
@@ -1200,6 +1239,8 @@
 
 	onDestroy(() => {
 		workspaceEpoch++;
+		pendingSavedDeletes.clear();
+		store.resetSavedSearches();
 		tourHost?.setInboxReadiness('inactive');
 		store.teardown();
 	});
@@ -1316,6 +1357,7 @@
 		activeSavedId={activeSaved?.id}
 		onSelectSaved={selectSaved}
 		onDeleteSaved={deleteSaved}
+		isDeletingSaved={isDeletingSaved}
 		sharedMailboxes={sharedAccounts}
 		onSelectShared={selectShared}
 		sharedContext={inSharedContext}

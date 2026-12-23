@@ -89,6 +89,8 @@
 		inDrawer?: boolean;
 		/** Currently selected saved-search id (highlights that row when set). */
 		activeSavedId?: string | null;
+		/** True while this saved-search row has a pending delete in the current workspace. */
+		isDeletingSaved?: (id: string) => boolean;
 	}
 
 	let {
@@ -105,6 +107,7 @@
 		savedSearches = [],
 		onSelectSaved = () => {},
 		onDeleteSaved = () => {},
+		isDeletingSaved = () => false,
 		sharedMailboxes = [],
 		onSelectShared = () => {},
 		sharedContext = false,
@@ -347,7 +350,8 @@
 						class="sj-mail-sidebar__saved-delete"
 						size="sm"
 						label={t('inbox.delete_saved_search')}
-						onclick={() => onDeleteSaved(s.id)}
+						disabled={isDeletingSaved(s.id)}
+						onclick={() => { if (!isDeletingSaved(s.id)) onDeleteSaved(s.id); }}
 					>
 						<Icon name="X" size={12} />
 					</IconButton>
