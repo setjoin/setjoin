@@ -739,6 +739,7 @@ describe('InboxStore — saved-search folders', () => {
 
 		await s.saveSearch('Tagged', 'tag:finance');
 		await s.deleteSavedSearch('1');
+		await s.loadSavedSearches();
 
 		expect(savedSearchSet).not.toHaveBeenCalled();
 		expect(savedSearchDelete).not.toHaveBeenCalled();
@@ -788,6 +789,59 @@ describe('InboxStore — saved-search folders', () => {
 		await firstRead;
 
 		expect(s.savedSearches).toEqual([remaining]);
+	});
+
+	it('ignores a stale delete receipt after reset when the same id is replaced', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const replacement = { id: '1', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let confirmDelete!: () => void;
+		savedSearchDelete.mockImplementationOnce(() => new Promise<void>((resolve) => { confirmDelete = () => resolve(); }));
+		savedSearchSet.mockResolvedValueOnce(replacement);
+		savedSearchList.mockResolvedValueOnce([replacement]);
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const deletePending = s.deleteSavedSearch('1');
+		await vi.waitFor(() => expect(savedSearchDelete).toHaveBeenCalledWith('1', expect.any(Function)));
+
+		s.resetSavedSearches();
+		await s.saveSearch('Tagged', 'tag:finance');
+		expect(savedSearchSet).toHaveBeenCalledWith('Tagged', 'tag:finance', expect.any(Function));
+		expect(savedSearchList).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([replacement]);
+
+		confirmDelete();
+		await deletePending;
+
+		expect(savedSearchList).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([replacement]);
+	});
+
+	it('ignores a failed late list after reset while the same id is replaced', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const replacement = { id: '1', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let rejectFirstRead!: (reason: Error) => void;
+		savedSearchSet.mockResolvedValueOnce(replacement);
+		savedSearchList
+			.mockImplementationOnce(
+				() => new Promise<SavedSearch[]>((_resolve, reject) => { rejectFirstRead = reject; }),
+			)
+			.mockResolvedValueOnce([replacement]);
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const firstRead = s.loadSavedSearches();
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledTimes(1));
+		s.resetSavedSearches();
+		await s.saveSearch('Tagged', 'tag:finance');
+		expect(savedSearchList).toHaveBeenCalledTimes(2);
+		expect(s.savedSearches).toEqual([replacement]);
+
+		rejectFirstRead(new Error('list unavailable'));
+		await firstRead;
+
+		expect(savedSearchList).toHaveBeenCalledTimes(2);
+		expect(s.savedSearches).toEqual([replacement]);
 	});
 });
 

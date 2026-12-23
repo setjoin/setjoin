@@ -100,6 +100,7 @@ describe('savedSearchList guard', () => {
 	it.each([
 		['wrong method', [['SavedSearch/set', { type: 'error', description: 'Wrong-call failure' }, '0']]],
 		['wrong call id', [['SavedSearch/list', { type: 'error', description: 'Wrong-call failure' }, '1']]],
+		['unrelated error', [['error', { type: 'serverFail', description: 'Wrong-call failure' }, '1']]],
 	] as Array<[string, ListMethodResponse[]]>)('does not surface a %s error description', async (_case, methodResponses) => {
 		getAccountIdMock.mockResolvedValueOnce('acct-primary');
 		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses }));
@@ -267,6 +268,7 @@ describe('savedSearchSet guard', () => {
 	it.each([
 		['wrong method', [['SavedSearch/list', { type: 'error', description: 'Wrong-call failure' }, '0']]],
 		['wrong call id', [['SavedSearch/set', { type: 'error', description: 'Wrong-call failure' }, '1']]],
+		['unrelated error', [['error', { type: 'serverFail', description: 'Wrong-call failure' }, '1']]],
 	] as Array<[string, ListMethodResponse[]]>)('does not surface a %s error description', async (_case, methodResponses) => {
 		getAccountIdMock.mockResolvedValueOnce('acct-primary');
 		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses }));
@@ -394,6 +396,7 @@ describe('savedSearchDelete guard', () => {
 	it.each([
 		['wrong method', [['SavedSearch/set', { type: 'error', description: 'Wrong-call failure' }, '0']]],
 		['wrong call id', [['SavedSearch/delete', { type: 'error', description: 'Wrong-call failure' }, '1']]],
+		['unrelated error', [['error', { type: 'serverFail', description: 'Wrong-call failure' }, '1']]],
 	] as Array<[string, ListMethodResponse[]]>)('does not surface a %s error description', async (_case, methodResponses) => {
 		getAccountIdMock.mockResolvedValueOnce('acct-primary');
 		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses }));

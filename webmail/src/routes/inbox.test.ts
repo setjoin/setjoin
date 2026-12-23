@@ -9,6 +9,8 @@ import * as jmap from '$lib/jmap/client';
 import * as writes from '$lib/jmap/offline-client';
 import * as inboxModel from '$lib/stores/inboxModel';
 import { EmailActionStore } from '$lib/stores/emailActionStore.svelte';
+import { InboxStore } from '$lib/stores/inboxStore.svelte';
+import { endMailLogin } from '$lib/offline/personalSession';
 
 vi.mock('$app/stores', async (original) => {
 	const { writable } = await import('svelte/store');
@@ -103,6 +105,10 @@ function setupInboxTest(
 	const savedSearchDeletes: Array<{ method: string; accountId: string; id: string; callId: string }> = [];
 	const savedSearchDeleteReplies: Array<Promise<SavedSearchDeleteReply>> = [];
 	const savedSearchDeleteResults: Array<{ id: string; deleted: boolean }> = [];
+	const mailboxGetGates: Promise<void>[] = [];
+	const mailboxRequests: string[] = [];
+	const savedSearchListReplies: Array<Promise<void>> = [];
+	const savedSearchListResults: Array<{ method: string; accountId: string; callId: string }> = [];
 	const discovery = grants ? {
 		...sessionResponse,
 		accounts: {
@@ -154,6 +160,8 @@ function setupInboxTest(
 				const [name, _args, callId] = mc;
 				switch (name) {
 					case 'Mailbox/get':
+						mailboxRequests.push(_args.accountId);
+						if (mailboxGetGates.length) await mailboxGetGates.shift();
 						responses.push([name, { list: [...defaultMailboxes, ...extraFolders], state: 's1' }, callId]);
 						break;
 					case 'Email/query':
@@ -175,10 +183,15 @@ function setupInboxTest(
 						responses.push([name, { list, state: 's1' }, callId]);
 						break;
 					}
-					case 'SavedSearch/list':
+					case 'SavedSearch/list': {
 						savedSearchLists.push({ method: name, accountId: _args.accountId, callId });
-						responses.push([name, { accountId: _args.accountId, list: savedSearchRows }, callId]);
+						const list = [...savedSearchRows];
+						const reply = savedSearchListReplies.shift();
+						if (reply) await reply;
+						responses.push([name, { accountId: _args.accountId, list }, callId]);
+						savedSearchListResults.push({ method: name, accountId: _args.accountId, callId });
 						break;
+					}
 					case 'SavedSearch/set':
 						savedSearchSets.push({ name: _args.name, query: _args.query });
 						if (nextSearchFailure) {
@@ -237,10 +250,16 @@ function setupInboxTest(
 		savedSearchLists,
 		savedSearchDeletes,
 		savedSearchDeleteResults,
+		mailboxRequests,
+		queueMailboxLoad: (gate: Promise<void>) => mailboxGetGates.push(gate),
+		savedSearchListResults,
 		emailSetRequests,
 		cancellations,
 		queueSavedSearchDelete: (reply: Promise<SavedSearchDeleteReply>) => {
 			savedSearchDeleteReplies.push(reply);
+		},
+		queueSavedSearchList: (reply: Promise<void>) => {
+			savedSearchListReplies.push(reply);
 		},
 		resolveEmailSet: (data?: any) => {
 			emailSetResolve!({
@@ -640,6 +659,161 @@ describe('Inbox Page - Coordinator', () => {
 		const first = screen.queryByRole('button', { name: 'First saved' });
 		if (deleted) expect(first).toBeNull();
 		else expect(first).toBeTruthy();
+	});
+
+	it.each([
+		{ label: 'confirmed', reply: { ok: true }, deleted: true },
+		{ label: 'refused', reply: { ok: false, description: 'Expired delete failure' }, deleted: false },
+	] as const)('keeps a re-started saved-search delete pending when an older $label delete settles after returning to personal', async ({ reply, deleted }) => {
+		const harness = setupInboxTest([testEmail()], ['read'], undefined, [], undefined, [
+			{ id: 'ss1', name: 'First saved', query: 'is:unread', position: 0 },
+			{ id: 'ss2', name: 'Second saved', query: 'from:sample@example.test', position: 1 },
+		]);
+		const first = Promise.withResolvers<SavedSearchDeleteReply>();
+		harness.queueSavedSearchDelete(first.promise);
+		const { container } = await renderAsUser(InboxPage);
+		await screen.findByRole('button', { name: 'First saved' });
+
+		await fireEvent.click(savedDeleteButton('First saved'));
+		await waitFor(() => expect(harness.savedSearchDeletes).toHaveLength(1));
+		mailbox('shared');
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+		mailbox();
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toBeNull());
+		await screen.findByRole('button', { name: 'First saved' });
+
+		const second = Promise.withResolvers<SavedSearchDeleteReply>();
+		harness.queueSavedSearchDelete(second.promise);
+		await fireEvent.click(savedDeleteButton('First saved'));
+		await waitFor(() => expect(harness.savedSearchDeletes).toHaveLength(2));
+		expect(harness.savedSearchDeletes).toEqual([
+			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
+			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
+		]);
+		expect(savedDeleteButton('First saved')).toBeDisabled();
+		const listCallsBeforeOldSettles = harness.savedSearchLists.length;
+
+		first.resolve(reply);
+		await waitFor(() => expect(harness.savedSearchDeleteResults).toEqual([{ id: 'ss1', deleted }]));
+		await tick();
+		expect(savedDeleteButton('First saved')).toBeDisabled();
+		expect(container.querySelector('.sj-inbox-error')).toBeNull();
+		expect(screen.queryByText('Expired delete failure')).toBeNull();
+		expect(harness.savedSearchLists).toHaveLength(listCallsBeforeOldSettles);
+		expect(harness.savedSearchDeletes).toHaveLength(2);
+
+		second.resolve({ ok: true });
+		await waitFor(() => expect(harness.savedSearchDeleteResults).toEqual([
+			{ id: 'ss1', deleted }, { id: 'ss1', deleted: !deleted }
+		]));
+		if (deleted) {
+			// Only one server deletion can succeed; a false receipt is not confirmation.
+			expect(await screen.findByText('Unexpected saved search response')).toBeVisible();
+			expect(harness.savedSearchLists).toHaveLength(listCallsBeforeOldSettles);
+		} else {
+			await waitFor(() => expect(screen.queryByRole('button', { name: 'First saved' })).toBeNull());
+			expect(harness.savedSearchLists).toHaveLength(listCallsBeforeOldSettles + 1);
+		}
+		expect(screen.getByRole('button', { name: 'Second saved' })).toBeTruthy();
+		expect(harness.savedSearchDeletes).toHaveLength(2);
+	});
+
+	it('ignores a held follow-up saved-search list after a shared replacement and reloads on return to personal', async () => {
+		const harness = setupInboxTest([testEmail()], ['read'], undefined, [], undefined, [
+			{ id: 'ss1', name: 'First saved', query: 'is:unread', position: 0 },
+			{ id: 'ss2', name: 'Second saved', query: 'from:sample@example.test', position: 1 },
+		]);
+		const { container } = await renderAsUser(InboxPage);
+		await screen.findByRole('button', { name: 'First saved' });
+		const listCallsBeforeDelete = harness.savedSearchLists.length;
+		const listResultsBeforeDelete = harness.savedSearchListResults.length;
+		const listGate = Promise.withResolvers<void>();
+		harness.queueSavedSearchList(listGate.promise);
+		harness.queueSavedSearchDelete(Promise.resolve<SavedSearchDeleteReply>({ ok: true }));
+
+		await fireEvent.click(savedDeleteButton('First saved'));
+		await waitFor(() => expect(harness.savedSearchLists).toHaveLength(listCallsBeforeDelete + 1));
+		await waitFor(() => expect(harness.savedSearchDeleteResults).toEqual([{ id: 'ss1', deleted: true }]));
+		mailbox('shared');
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+
+		listGate.resolve();
+		await waitFor(() => expect(harness.savedSearchListResults).toHaveLength(listResultsBeforeDelete + 1));
+		await tick();
+		expect(screen.queryByRole('button', { name: 'First saved' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Second saved' })).toBeNull();
+		expect(container.querySelector('.sj-inbox-error')).toBeNull();
+		expect(harness.savedSearchLists).toHaveLength(listCallsBeforeDelete + 1);
+
+		mailbox();
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toBeNull());
+		expect(await screen.findByRole('button', { name: 'Second saved' })).toBeTruthy();
+		expect(screen.queryByRole('button', { name: 'First saved' })).toBeNull();
+		expect(harness.savedSearchLists).toHaveLength(listCallsBeforeDelete + 2);
+		expect(harness.savedSearchDeleteResults).toEqual([{ id: 'ss1', deleted: true }]);
+		expect(container.querySelector('.sj-inbox-error')).toBeNull();
+	});
+
+	it('ignores a held follow-up saved-search list after a genuine login-generation replacement', async () => {
+		const harness = setupInboxTest([testEmail()], undefined, undefined, [], undefined, [
+			{ id: 'ss1', name: 'First saved', query: 'is:unread', position: 0 },
+			{ id: 'ss2', name: 'Second saved', query: 'from:sample@example.test', position: 1 },
+		]);
+		const { container } = await renderAsUser(InboxPage);
+		await screen.findByRole('button', { name: 'First saved' });
+		const listCallsBeforeDelete = harness.savedSearchLists.length;
+		const listResultsBeforeDelete = harness.savedSearchListResults.length;
+		const listGate = Promise.withResolvers<void>();
+		harness.queueSavedSearchList(listGate.promise);
+		harness.queueSavedSearchDelete(Promise.resolve<SavedSearchDeleteReply>({ ok: true }));
+
+		await fireEvent.click(savedDeleteButton('First saved'));
+		await waitFor(() => expect(harness.savedSearchLists).toHaveLength(listCallsBeforeDelete + 1));
+		await waitFor(() => expect(harness.savedSearchDeleteResults).toEqual([{ id: 'ss1', deleted: true }]));
+
+		endMailLogin();
+		await waitFor(() => expect(screen.queryByRole('button', { name: 'Second saved' })).toBeNull());
+		expect(screen.queryByRole('button', { name: 'First saved' })).toBeNull();
+
+		listGate.resolve();
+		await waitFor(() => expect(harness.savedSearchListResults).toHaveLength(listResultsBeforeDelete + 1));
+		await tick();
+		expect(screen.queryByRole('button', { name: 'First saved' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Second saved' })).toBeNull();
+		expect(container.querySelector('.sj-inbox-error')).toBeNull();
+		expect(harness.savedSearchLists).toHaveLength(listCallsBeforeDelete + 1);
+		expect(harness.savedSearchDeletes).toHaveLength(1);
+		expect(harness.savedSearchDeleteResults).toEqual([{ id: 'ss1', deleted: true }]);
+	});
+
+	it('does not load personal saved queries on the initial delegated route', async () => {
+		const harness = setupInboxTest([testEmail()], ['read']);
+		mailbox('shared');
+		const { container } = await renderAsUser(InboxPage);
+		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+		expect(await screen.findByText('Test Email')).toBeVisible();
+		expect(harness.savedSearchLists).toHaveLength(0);
+	});
+
+	it('does not start a saved query read after unmount during mailbox discovery', async () => {
+		const gate = Promise.withResolvers<void>();
+		const harness = setupInboxTest([testEmail()]);
+		harness.queueMailboxLoad(gate.promise);
+		const reads = vi.spyOn(InboxStore.prototype, 'refreshMailboxes');
+		try {
+			const { unmount } = await renderAsUser(InboxPage);
+			await waitFor(() => expect(harness.mailboxRequests).toHaveLength(1));
+			expect(reads).toHaveBeenCalledTimes(1);
+			const pending = reads.mock.results[0]?.value;
+			unmount();
+			gate.resolve();
+			await pending;
+			await tick();
+			expect(harness.savedSearchLists).toEqual([]);
+		} finally {
+			gate.resolve();
+			reads.mockRestore();
+		}
 	});
 
 	it('archives from the reading pane and restores the same message through undo', async () => {
