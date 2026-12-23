@@ -64,6 +64,17 @@ run sets `E2E_CSP_REQUIRE_GATEWAY_HEADER=1` so `csp.spec.ts` checks the actual
 the meta policy and the standalone response matrix using a fresh loopback server through
 `scripts/ci/playwright-supported.sh`.
 
+### Browser navigation checks
+
+[Public API reference](csp.spec.ts) keeps the selected group expanded
+through keyboard focus and verifies the operation heading after activation.
+[Forced colors](a11y.spec.ts) checks the visible Mail compose button.
+[Contact photo](tasks-contacts-features.spec.ts) requires the actual
+contact creation response after the preview loads. For the last edit the
+test removes its own synthetic contact after dispatch and forwards the
+unchanged request to observe the service rejection. The component test
+separately checks that a removal already known to the editor blocks Save.
+
 ## Continuation document
 
 For the [auth compatibility check](../../server/bins/auth/DOX.md#continuation-compatibility),
@@ -243,6 +254,14 @@ The picker must keep the draft unchanged and withdraw the recommendation.
 One dispatcher checks origin and method before serving any fixture. An unexpected
 method, update or request fails the test. No account setup,
 event creation or invitation is needed.
+
+## Migration receipts
+
+[Personal migration](migration-receipts.spec.ts) uses a mocked member on the
+static PR build. Only reads of the latest receipt are expected. Cover calendar
+counts, recovery after a failed read, a paused job after reload, keyboard
+dismissal of cancellation and editing source settings on compact and wide
+screens. The fixture sends no credentials or files to another service.
 
 ## Calendar import receipts
 
