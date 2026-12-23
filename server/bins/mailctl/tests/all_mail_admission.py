@@ -49,7 +49,9 @@ def exercise(dsn, setup, failure=None, *, checks=""):
         timeout=25,
     )
     require(sql(dsn, CHECK) == before, "V010 admission probe escaped rollback")
-    require("fixture ready" in result.stdout.splitlines(), "invalid V010 admission setup")
+    require(
+        "fixture ready" in result.stdout.splitlines(), "invalid V010 admission setup"
+    )
     if failure:
         require(
             result.returncode == 3 and f"ERROR:  V010 {failure}" in result.stderr,
