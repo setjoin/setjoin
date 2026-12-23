@@ -257,6 +257,10 @@ event creation or invitation is needed.
 
 ## Migration receipts
 
+Include the viewport in each parameterized test title. The complete browser
+check identifies a case by project, source location and test title. A parent
+suite name alone does not distinguish the six setup sizes.
+
 [Personal migration](migration-receipts.spec.ts) uses a mocked member on the
 static PR build. Only reads of the latest receipt are expected. Cover calendar
 counts, recovery after a failed read, a paused job after reload, keyboard
