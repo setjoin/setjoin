@@ -152,8 +152,11 @@ describe('migration settings workflows', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Resume migration' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent(/not confirmed/i);
 		expect(screen.queryByText(/private service detail/i)).toBeNull();
+		expect(screen.getByRole('button', { name: 'Cancel migration' })).toBeDisabled();
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel migration' }));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel migration' })).toBeEnabled());
+		expect(screen.queryByText(/last known status/i)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel migration' }));
 		expect(posts).toHaveLength(2);
 		const keep = await screen.findByRole('button', { name: 'Keep job' });
 		await fireEvent.click(keep);
