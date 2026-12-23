@@ -52,4 +52,53 @@ describe('steps', () => {
 		expect(resolveTarget('[data-tour="compose"]')).toBeNull();
 		expect(resolveTarget('[data-tour="search"]')).toBeNull();
 	});
+
+	it('rejects partly clipped responsive anchors and chooses the next fully visible enabled button', () => {
+		const clipped = document.createElement('button');
+		clipped.dataset.tour = 'compose';
+		vi.spyOn(clipped, 'getBoundingClientRect').mockReturnValue(new DOMRect(-20, 10, 100, 40));
+		const visible = document.createElement('button');
+		visible.dataset.tour = 'compose';
+		vi.spyOn(visible, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 40));
+		document.body.append(clipped, visible);
+
+		expect(resolveTarget('[data-tour="compose"]')).toBe(visible);
+	});
+
+	it('rejects an entirely offscreen responsive anchor and chooses the next fully visible enabled button', () => {
+		const offscreen = document.createElement('button');
+		offscreen.dataset.tour = 'apps';
+		vi.spyOn(offscreen, 'getBoundingClientRect').mockReturnValue(new DOMRect(-200, 10, 100, 40));
+		const visible = document.createElement('button');
+		visible.dataset.tour = 'apps';
+		vi.spyOn(visible, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 40));
+		document.body.append(offscreen, visible);
+
+		expect(resolveTarget('[data-tour="apps"]')).toBe(visible);
+	});
+
+	it('rejects a single entirely offscreen target', () => {
+		const offscreen = document.createElement('button');
+		offscreen.dataset.tour = 'apps';
+		vi.spyOn(offscreen, 'getBoundingClientRect').mockReturnValue(new DOMRect(-200, 10, 100, 40));
+		document.body.appendChild(offscreen);
+
+		expect(resolveTarget('[data-tour="apps"]')).toBeNull();
+	});
+
+	it('rejects visibility-hidden anchors and chooses the next fully visible enabled button', () => {
+		const hiddenMenu = document.createElement('div');
+		hiddenMenu.style.visibility = 'hidden';
+		const hiddenAnchor = document.createElement('button');
+		hiddenAnchor.dataset.tour = 'compose';
+		vi.spyOn(hiddenAnchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 40));
+		hiddenMenu.appendChild(hiddenAnchor);
+
+		const visible = document.createElement('button');
+		visible.dataset.tour = 'compose';
+		vi.spyOn(visible, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 40));
+		document.body.append(hiddenMenu, visible);
+
+		expect(resolveTarget('[data-tour="compose"]')).toBe(visible);
+	});
 });

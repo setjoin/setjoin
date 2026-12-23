@@ -309,6 +309,85 @@ describe('Inbox Page - Coordinator', () => {
 		expect(unread).toHaveAttribute('aria-pressed', 'false');
 	});
 
+	it('shows distinct empty states and clears a Drafts quick filter without leaving Drafts', async () => {
+		setupInboxTest([], undefined, undefined, [{ id: 'dr1', name: 'Drafts', role: 'drafts' }]);
+		await renderAsUser(InboxPage);
+		expect(await screen.findByText('Your inbox is empty')).toBeTruthy();
+
+		await fireEvent.click(screen.getByText('Drafts'));
+		expect(await screen.findByText('No drafts')).toBeTruthy();
+		const search = screen.getByPlaceholderText(/Search mail/) as HTMLInputElement;
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Unread' }));
+		expect(await screen.findByText('No matching messages')).toBeTruthy();
+		expect(search.value).toBe('is:unread');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+		expect(await screen.findByText('No drafts')).toBeTruthy();
+		expect(screen.queryByText('Your inbox is empty')).toBeNull();
+		expect(screen.queryByText('No matching messages')).toBeNull();
+		expect(screen.getByPlaceholderText(/Search mail/)).toBe(search);
+		expect(search.value).toBe('');
+	});
+
+	it('returns to the shared mailbox when clearing a work filter', async () => {
+		mailbox('shared');
+		const harness = setupInboxTest([testEmail()], ['read']);
+		await renderAsUser(InboxPage);
+		expect(await screen.findByText('Test Email')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Mine' }));
+		expect(await screen.findByText('No messages match this work filter')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Clear work filter' }));
+		expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true');
+		expect(await screen.findByText('Test Email')).toBeTruthy();
+		expect(harness.emailSetRequests).toHaveLength(0);
+	});
+
+	it('returns to the selected folder or tag after leaving the mail navigation drawer', async () => {
+		vi.stubGlobal('matchMedia', (media: string) => ({
+			matches: media === '(max-width: 1279px)', media,
+			addEventListener: vi.fn(), removeEventListener: vi.fn(),
+		}));
+		setupInboxTest([], undefined, undefined, [{ id: 'dr1', name: 'Drafts', role: 'drafts' }]);
+		await renderAsUser(InboxPage);
+		const opener = await screen.findByRole('button', { name: 'Mail folders, Inbox' });
+		opener.focus();
+		for (const label of ['Drafts', 'Personal']) {
+			await fireEvent.click(opener);
+			const drawer = screen.getByRole('dialog', { name: 'Mail folders' });
+			await fireEvent.click(await within(drawer).findByRole('button', { name: label }));
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(opener).toHaveTextContent(label);
+			expect(opener).toHaveFocus();
+			await fireEvent.click(opener);
+			const active = within(screen.getByRole('dialog')).getByRole('button', { name: label });
+			expect(active).toHaveAttribute('aria-current', 'true');
+			await fireEvent.keyDown(active, { key: 'Escape' });
+			expect(screen.queryByRole('dialog')).toBeNull();
+		}
+	});
+
+	it.each(['Cancel', 'Escape'])('keeps the search and performs no save on %s', async (action) => {
+		const harness = setupInboxTest();
+		await renderAsUser(InboxPage);
+		const search = await screen.findByRole('textbox', { name: 'Search mail' });
+		await fireEvent.input(search, { target: { value: 'is:unread' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		const opener = screen.getByRole('button', { name: 'Save search' });
+		opener.focus();
+		await fireEvent.click(opener);
+		const dialog = within(screen.getByRole('dialog', { name: 'Save search' }));
+		const name = dialog.getByLabelText('Name this saved search');
+		await fireEvent.input(name, { target: { value: 'Unread messages' } });
+		expect(dialog.getByRole('button', { name: 'Save' })).toBeEnabled();
+		if (action === 'Cancel') await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+		else await fireEvent.keyDown(name, { key: 'Escape' });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(opener).toHaveFocus();
+		expect(search).toHaveValue('is:unread');
+		expect(harness.savedSearchSets).toHaveLength(0);
+	});
+
 	it('executes typed search, saves it by name, and changes sort direction', async () => {
 		const harness = setupInboxTest([testEmail()]);
 		await renderAsUser(InboxPage);

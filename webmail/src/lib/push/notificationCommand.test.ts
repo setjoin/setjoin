@@ -381,4 +381,35 @@ describe('runNotificationCommand', () => {
 			expect(fetchPort).toHaveBeenCalledTimes(redirectedCall + 1);
 		}
 	});
+
+	it.each([
+		[0, 'session-request-failed'],
+		[1, 'mail-state-request-failed'],
+		[2, 'archive-request-failed'],
+	] as const)('opens one fallback and stops on interrupted request %i', async (failingCall, reason) => {
+		const base = makeFetch();
+		let call = 0;
+		const fetchPort = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (call++ === failingCall) throw new TypeError('network interrupted');
+			return base(input, init);
+		});
+		const windows = clientsPort([]);
+		const command = { kind: 'archive', messageId: 'message-a', targetUrl: '/inbox?t=message-a' } as const;
+		const outcome = await runNotificationCommand(command, fetchPort, windows, origin);
+		expect(outcome).toEqual({ kind: 'failed', reason, fallback: 'opened' });
+		expect(fetchPort).toHaveBeenCalledTimes(failingCall + 1);
+		expect(fetchPort.mock.calls[0]).toEqual([
+			origin + '/.well-known/jmap', { method: 'GET', cache: 'no-store', redirect: 'error' },
+		]);
+		expect(windows.openWindow).toHaveBeenCalledTimes(1);
+	});
+
+	it('opens the message fallback once without a write when the message is missing', async () => {
+		const { fetchPort, windows, outcome } = await archiveFixture({ emailList: [] });
+		expect(outcome).toEqual({ kind: 'failed', reason: 'message-not-found', fallback: 'opened' });
+		expect(fetchPort).toHaveBeenCalledTimes(2);
+		expect(JSON.parse(String(fetchPort.mock.calls[1]?.[1]?.body)).methodCalls.map((c: string[]) => c[0]))
+			.toEqual(['Email/get', 'Mailbox/get']);
+		expect(windows.openWindow).toHaveBeenCalledTimes(1);
+	});
 });
