@@ -312,7 +312,7 @@ describe('Inbox Page - Coordinator', () => {
 	it('keeps the last result scope while a search is being typed, then clears it on empty Enter', async () => {
 		setupInboxTest([]);
 		await renderAsUser(InboxPage);
-		const search = await screen.findByPlaceholderText(/Search mail/);
+		const search = await screen.findByRole('textbox', { name: 'Search mail' });
 		expect(await screen.findByText('Your inbox is empty')).toBeVisible();
 		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
 		expect(screen.getByText('Your inbox is empty')).toBeVisible();
@@ -387,7 +387,7 @@ describe('Inbox Page - Coordinator', () => {
 	it.each(['Cancel', 'Escape'])('keeps the search and performs no save on %s', async (action) => {
 		const harness = setupInboxTest();
 		await renderAsUser(InboxPage);
-		const search = await screen.findByPlaceholderText(/Search mail/);
+		const search = await screen.findByRole('textbox', { name: 'Search mail' });
 		await fireEvent.input(search, { target: { value: 'is:unread' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
 		const opener = screen.getByRole('button', { name: 'Save search' });
@@ -470,7 +470,7 @@ describe('Inbox Page - Coordinator', () => {
 	it('clears the active saved-search label when the filter is cleared and re-entered', async () => {
 		const harness = setupInboxTest([]);
 		await renderAsUser(InboxPage);
-		const search = await screen.findByPlaceholderText(/Search mail/);
+		const search = await screen.findByRole('textbox', { name: 'Search mail' });
 		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
 
