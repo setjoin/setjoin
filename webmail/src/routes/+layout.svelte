@@ -31,7 +31,7 @@
   import { t, locale } from '$lib/i18n';
   import { homeLabelFor, pageTitle } from '$lib/nav/pageTitle';
   import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
-  import { Toast, Button } from '$lib/components/ui';
+  import { Toast, Button, Spinner } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
   import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';
@@ -658,9 +658,7 @@
 {#if $authInitializing && !publicRoute}
   <main class="sj-shell-loading" aria-busy="true" aria-label={tabTitle}>
     <h1 class="sr-only">{tabTitle}</h1>
-    {#await import('$lib/components/ui/Spinner.svelte') then Mod}
-      <Mod.default size={28} label={t('loading') || 'Loading'} />
-    {/await}
+    <Spinner size={28} label={t('common.loading')} />
   </main>
 {:else if $authenticated && !page.url.pathname.startsWith('/blocked') && !page.url.pathname.startsWith('/security-event')}
   <a class="sj-skip-link" href="#main-content" onclick={focusMainContent}>
