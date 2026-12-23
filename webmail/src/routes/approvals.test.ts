@@ -4,6 +4,8 @@ import { authenticated, user, authInitializing, authResolution } from '$lib/stor
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ApprovalsPage from './approvals/+page.svelte';
 import { t } from '$lib/i18n';
+import { get } from 'svelte/store';
+import { touRemediation } from '$lib/stores/touRemediation';
 import { approvalsCount } from '$lib/stores/approvals.svelte';
 import en from '$lib/i18n/en';
 import de from '$lib/i18n/de';
@@ -100,6 +102,7 @@ describe('Approvals App', () => {
 	});
 
 	afterEach(() => {
+		touRemediation.set({ pending: false });
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		vi.useRealTimers();
@@ -620,7 +623,7 @@ describe('Approvals App', () => {
 		expect(postCalls).toBe(0);
 	});
 
-	it('ignores a late decision completion after a foreground 403 revocation', async () => {
+	it.each(['accepted', 'terms'])('ignores a late %s decision completion after a foreground 403 revocation', async (outcome) => {
 		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 		let revoked = false;
 		let decisionCalls = 0;
@@ -660,13 +663,17 @@ describe('Approvals App', () => {
 		expect(screen.queryByRole('option')).not.toBeInTheDocument();
 		expect(screen.queryByLabelText('Comment')).not.toBeInTheDocument();
 
-		finishDecision(Response.json({ status: 'applied' }));
+		expect(get(touRemediation).pending).toBe(false);
+		finishDecision(outcome === 'accepted'
+			? Response.json({ status: 'applied' })
+			: Response.json({ remediation: 'terms', remediation_tou_id: 73 }, { status: 403 }));
 		revoked = false;
 		await vi.advanceTimersByTimeAsync(60_000);
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		expect(screen.getByLabelText('Comment')).toHaveValue('');
 		expect(screen.queryByRole('status')).not.toBeInTheDocument();
 		expect(approvalsCount.count).toBe(1);
+		expect(get(touRemediation).pending).toBe(false);
 	});
 
 	it('keeps a replacement row isolated when a poll reuses its numeric id during an in-flight decision', async () => {
