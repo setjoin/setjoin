@@ -806,4 +806,134 @@ describe('Approvals App', () => {
 		expect(notice).not.toHaveTextContent(reference);
 		expect(screen.getByRole('option', { name: new RegExp(first.subject) })).toBeInTheDocument();
 	});
+	it('re-translates a successful notice across locale switches while preserving an unrelated draft', async () => {
+		vi.useRealTimers();
+		const { switchLocale } = await import('$lib/i18n');
+		try {
+			const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+			mockFetch({ pendingForMe: [PENDING_ROW, second] });
+			await renderAsUser(ApprovalsPage);
+			await fireEvent.click(await screen.findByRole('option', { name: new RegExp(PENDING_ROW.subject) }));
+			await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
+			expect(await screen.findByRole('status', { name: new RegExp(PENDING_ROW.subject) })).toHaveTextContent(en['approvals.decision.approved']);
+			await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+			await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Unrelated draft' } });
+			for (const [locale, messages] of [['zh', zh], ['de', de], ['en', en]] as const) {
+				await switchLocale(locale);
+				await waitFor(() => expect(screen.getByRole('status', { name: new RegExp(PENDING_ROW.subject) })).toHaveTextContent(messages['approvals.decision.approved']));
+				expect(screen.getByLabelText(messages['approvals.comment.label'])).toHaveValue('Unrelated draft');
+			}
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
+	it('keeps a held-mail delivery reference on the original notice and does not replay across selections until Check queue', async () => {
+		vi.useRealTimers();
+		const first = { ...PENDING_ROW, consumerType: 'mail.group_moderation' as const, subject: 'Release held customer mail' };
+		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		const reference = '0123456789abcdef0123456789abcdef';
+		let reads = 0; let postCalls = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++; return Response.json({ pendingForMe: [first, second], myRequests: [] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				postCalls++;
+				return Response.json({ title: 'Service unavailable' }, { status: 503, headers: { 'x-operation-id': reference } });
+			}
+			return Response.json({});
+		}));
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${first.subject}` }));
+		await waitFor(() => expect(postCalls).toBe(1));
+		const notice = await screen.findByRole('status', { name: new RegExp(first.subject) });
+		expect(notice).toHaveTextContent(reference);
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		const detail = screen.getByRole('button', { name: `Approve: ${second.subject}` }).closest('.ad-root');
+		expect(detail).not.toBeNull();
+		expect(detail).not.toHaveTextContent(reference);
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(first.subject) }));
+		for (const label of ['Approve', 'Deny']) expect(screen.getByRole('button', { name: `${label}: ${first.subject}` })).toBeDisabled();
+		expect(postCalls).toBe(1);
+		await fireEvent.click(screen.getByRole('button', { name: 'Check queue' }));
+		await waitFor(() => {
+			expect(reads).toBe(2);
+			expect(screen.getByRole('button', { name: `Approve: ${first.subject}` })).toBeEnabled();
+		});
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(screen.queryByText(new RegExp(reference))).not.toBeInTheDocument();
+		expect(postCalls).toBe(1);
+	});
+
+	it.each([['missing', undefined], ['changed', '2']] as const)('does not inherit Drive narrowing or a stale comment when expectedEpoch is %s', async (_label, nextEpoch) => {
+		const requestedExpiresAt = new Date(Math.floor(Date.now() / 60_000) * 60_000 + 3_600_000).toISOString();
+		const base = { nodeId: '12', spaceId: '7', requestedCapabilities: ['preview', 'download'], requestedPropagation: 'subtree',
+			requestedExpiresAt, requestedMaxUses: 10, reason: 'Audit evidence', emergency: false };
+		const first = { ...PENDING_ROW, consumerType: 'drive.access' as const, payload: { ...base, expectedEpoch: '1' } };
+		const updated = { ...first, payload: { ...base, ...(nextEpoch === undefined ? {} : { expectedEpoch: nextEpoch }) } };
+		let reads = 0; let posted: RequestInit | undefined;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++; return Response.json({ pendingForMe: reads === 1 ? [first] : [updated], myRequests: [] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				posted = init; return Response.json({ status: 'applied' });
+			}
+			return Response.json({});
+		}));
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		await fireEvent.click(screen.getByLabelText('Preview'));
+		await fireEvent.change(screen.getByLabelText('Scope'), { target: { value: 'self' } });
+		await fireEvent.input(screen.getByLabelText('Maximum uses'), { target: { value: '3' } });
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Stale comment' } });
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(reads).toBe(2));
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(updated.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('');
+		expect(screen.getByLabelText('Preview')).toBeChecked();
+		expect(screen.getByLabelText('Scope')).toHaveValue('subtree');
+		expect((screen.getByLabelText('Maximum uses') as HTMLInputElement).value).toBe('10');
+		const approve = screen.getByRole('button', { name: `Approve: ${first.subject}` });
+		if (nextEpoch === undefined) {
+			expect(approve).toBeDisabled();
+		} else {
+			expect(approve).toBeEnabled();
+			await fireEvent.click(approve);
+			await waitFor(() => expect(posted).toBeDefined());
+			expect(JSON.parse(String(posted?.body))).toEqual({
+				decision: 'approve', capabilities: ['preview', 'download'], propagation: 'subtree',
+				maxUses: 10, expiresAt: requestedExpiresAt, expectedEpoch: nextEpoch, comment: '',
+			});
+		}
+	});
+
+	it('cancels a queue read at sign-out and ignores a late snapshot after same-user sign-in', async () => {
+		vi.useRealTimers();
+		const { reset: logout } = await import('$lib/stores/auth');
+		const pending = Promise.withResolvers<Response>();
+		const reads: RequestInit[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input).endsWith('/api/me/approvals')) {
+				reads.push(init ?? {});
+				return pending.promise;
+			}
+			return Response.json({});
+		}));
+		await renderAsUser(ApprovalsPage);
+		await waitFor(() => expect(reads).toHaveLength(1));
+		logout();
+		user.set({ email: SELF_EMAIL, isAdmin: false, hasMailbox: true });
+		pending.resolve(Response.json({ pendingForMe: [PENDING_ROW], myRequests: [] }));
+		await pending.promise;
+		expect(reads[0].signal?.aborted).toBe(true);
+		expect(screen.queryByText(PENDING_ROW.subject)).toBeNull();
+		expect(approvalsCount.count).toBe(0);
+	});
 });

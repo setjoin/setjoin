@@ -1291,4 +1291,118 @@ describe('ChatApp', () => {
 			expect(getFederationRoomRoster).not.toHaveBeenCalled();
 		});
 	});
+
+	it('rejects an external DM policy refusal, then opens and navigates on success', async () => {
+		verified();
+		openFederatedDM.mockRejectedValueOnce(refusal(403)).mockResolvedValueOnce({ channelId: 7 });
+		await emptyChat();
+		listConversations.mockResolvedValueOnce({
+			conversations: [conv({ channelId: 7, name: null, kind: 'dm', memberIds: [42], federatedRemoteId: 'sample@example.test', federatedPeerDomain: 'example.test' })],
+			attachmentsEnabled: true,
+		});
+		const dialog = await newDm();
+		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
+		await fireEvent.input(dialog.getByLabelText('Address'), { target: { value: 'sample@example.test' } });
+		const submit = dialog.getByRole('button', { name: 'Message externally' });
+		await fireEvent.click(submit);
+		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable');
+		await fireEvent.click(submit);
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(7));
+		expect(openFederatedDM.mock.calls).toEqual([['sample@example.test'], ['sample@example.test']]);
+		expect(openDM).not.toHaveBeenCalled();
+	});
+
+	it('hides duplicate roster-only names from the direct-message picker', async () => {
+		verified();
+		listMembers.mockResolvedValue([...members, { ...members[1], userId: 44 }]);
+		listConversations.mockResolvedValue({
+			conversations: [conv({ channelId: 1, name: 'eng', memberIds: [42, 43, 44] })],
+			attachmentsEnabled: true,
+		});
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
+		await waitFor(() => expect(listMembers).toHaveBeenCalled());
+		await fireEvent.click(screen.getByRole('button', { name: 'New direct message' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		expect(dialog.queryByText('Bob')).toBeNull();
+		expect(localSubmit(dialog)).toBeDisabled();
+	});
+
+	it('withdraws the stale chat session when a post-join refresh returns 401', async () => {
+		verified();
+		joinChannel.mockResolvedValue(undefined);
+		browseChannels.mockResolvedValue([{ channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false }]);
+		listConversations.mockResolvedValue({
+			conversations: [conv({ channelId: 1, name: 'eng' })],
+			attachmentsEnabled: true,
+		});
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Browse channels' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await dialog.findByText('random');
+		listConversations.mockRejectedValueOnce(refusal(401));
+		await fireEvent.click(dialog.getByRole('button', { name: /join.*random/i }));
+		await waitFor(() => expect(joinChannel).toHaveBeenCalledWith(5));
+		await waitFor(() => expect(screen.queryByTestId('composer-input')).toBeNull());
+	});
+
+	it('abandons a late browse after the same user signs in again', async () => {
+		verified();
+		const late = Promise.withResolvers<BrowseChannel[]>();
+		const fresh = Promise.withResolvers<BrowseChannel[]>();
+		browseChannels.mockReturnValueOnce(late.promise).mockReturnValueOnce(fresh.promise);
+		await emptyChat();
+		await fireEvent.click(screen.getByRole('button', { name: 'Browse channels' }));
+		endLogin();
+		verified();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await fireEvent.click(await screen.findByRole('button', { name: 'Browse channels' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		late.resolve([{ channelId: 8, name: 'late', topic: null, memberCount: 1, joined: false }]);
+		await late.promise;
+		fresh.resolve([{ channelId: 7, name: 'current', topic: null, memberCount: 2, joined: false }]);
+		expect(await dialog.findByText('current')).toBeVisible();
+		expect(dialog.queryByText('late')).toBeNull();
+	});
+
+	it('retries a 403 browse failure without stale rows', async () => {
+		verified();
+		browseChannels
+			.mockResolvedValueOnce([{ channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false }])
+			.mockRejectedValueOnce(refusal(403))
+			.mockResolvedValueOnce([{ channelId: 6, name: 'fresh', topic: null, memberCount: 2, joined: false }]);
+		await emptyChat();
+		await fireEvent.click(screen.getByRole('button', { name: 'Browse channels' }));
+		let dialog = within(await screen.findByRole('dialog'));
+		await dialog.findByText('random');
+		await fireEvent.click(dialog.getByText('Close', { selector: 'button' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await fireEvent.click(screen.getByRole('button', { name: 'Browse channels' }));
+		await waitFor(() => expect(browseChannels).toHaveBeenCalledTimes(2));
+		dialog = within(screen.getByRole('dialog'));
+		await dialog.findByRole('alert');
+		await fireEvent.click(dialog.getByRole('button', { name: /retry|try again|reload/i }));
+		await dialog.findByText('fresh');
+		expect(dialog.queryByText('random')).toBeNull();
+	});
+
+	it('disables blank channel creation', async () => {
+		verified();
+		await emptyChat();
+		await fireEvent.click(screen.getByText('Create a channel'));
+		const dialog = within(await screen.findByRole('dialog'));
+		await fireEvent.input(dialog.getByLabelText('Name'), { target: { value: '   ' } });
+		expect(dialog.getByRole('button', { name: 'Create channel' })).toBeDisabled();
+	});
+
+	it('does not offer directory lookup when the member has no mailbox', async () => {
+		verified();
+		user.update((value) => (value ? { ...value, hasMailbox: false } : value));
+		await emptyChat();
+		const dialog = await newDm();
+		expect(dialog.queryByRole('searchbox', { name: 'Search by name or email' })).toBeNull();
+	});
 });

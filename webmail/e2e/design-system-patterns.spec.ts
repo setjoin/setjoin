@@ -1401,7 +1401,9 @@ test.describe('Team actions (#901) @admin', () => {
 			async function audit(page: Page, surface: string, control: Locator, label: string) {
 				await expect(control).toBeVisible();
 				await control.scrollIntoViewIfNeeded();
-				await control.focus();
+				// Use the same keyboard modality as the rest of this project's forced-colors tests.
+				if (contrast) await expectVisibleFocusOutline(page, control);
+				else await control.focus();
 				await expect(control).toBeFocused();
 				const geometry = await control.evaluate((node) => {
 					const rect = node.getBoundingClientRect();

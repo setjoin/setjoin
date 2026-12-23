@@ -64,7 +64,7 @@
 		$activeView.kind === 'personal'
 			? personalRefreshError
 			: $listLoadError?.listId === ($activeView.kind === 'list' ? $activeView.listId : null)
-				? t('tasks.read.failed')
+				? parseError($listLoadError.cause).message
 				: $activeView.kind === 'list' && listRefreshError?.listId === $activeView.listId
 					? listRefreshError.message
 					: ''
