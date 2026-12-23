@@ -1241,7 +1241,11 @@ impl JmapCommands {
                     Ok(raw) => ("Email/query".into(), raw),
                     Err(failure) if failure.sqlstate.as_deref() == Some("BZ040") => (
                         "error".into(),
-                        reply::jmap_error_json("invalidArguments", 400, "Invalid mail query filter"),
+                        reply::jmap_error_json(
+                            "invalidArguments",
+                            400,
+                            "Invalid mail query filter",
+                        ),
                     ),
                     Err(failure) => (
                         "error".into(),

@@ -587,23 +587,33 @@ export async function emailQuery(
     limit,
   };
   if (position !== undefined) args.position = position;
-  const data = await jmapCall([["Email/query", args, "0"]], undefined, signal, context.stillCurrent);
-  const resp = mailPageResponse(data, "Email/query", context);
-  if (context.stillCurrent && filter.inAllMail === true) {
+  const guardedAllMail = Boolean(context.stillCurrent) && filter.inAllMail === true;
+  for (let attempt = 0; ; attempt++) {
+    const data = await jmapCall([["Email/query", args, "0"]], undefined, signal, context.stillCurrent);
+    const resp = mailPageResponse(data, "Email/query", context);
+    if (!guardedAllMail) {
+      return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
+    }
     const { ids, total } = resp;
     const offset = position ?? 0;
-    if (
-      !Array.isArray(ids) || !ids.every(id => typeof id === "string" && id.trim().length > 0) ||
-      new Set(ids).size !== ids.length || ids.length > limit ||
-      !Number.isSafeInteger(offset) || offset < 0 || resp.position !== offset ||
-      typeof total !== "number" || !Number.isSafeInteger(total) || total < 0 ||
-      (ids.length === 0 ? total > offset : offset + ids.length > total)
-    ) throw new Error("Unconfirmed mail response");
+    const shapeOk = Array.isArray(ids) &&
+      ids.every(id => typeof id === "string" && id.trim().length > 0) &&
+      new Set(ids).size === ids.length && ids.length <= limit &&
+      Number.isSafeInteger(offset) && offset >= 0 && resp.position === offset &&
+      typeof total === "number" && Number.isSafeInteger(total) && total >= 0;
+    if (!shapeOk) throw new Error("Unconfirmed mail response");
+    const pageAgrees = ids.length === 0 ? total <= offset : offset + ids.length <= total;
+    if (!pageAgrees) {
+      // The reducer counts and pages in two READ COMMITTED statements, so a
+      // commit between them can make the arithmetic disagree even though both
+      // replies are real. Re-read once before declaring the response unconfirmed.
+      if (attempt === 0) continue;
+      throw new Error("Unconfirmed mail response");
+    }
     const page = resp as JmapMethodResponse & { queryState?: unknown; state?: unknown };
     const state = page.queryState ?? page.state;
     return { ids, total, position: offset, ...(typeof state === "string" && { queryState: state }) };
   }
-  return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
 }
 
 // Bounded Email/changes page for the E4-I offline coordinator's delta step

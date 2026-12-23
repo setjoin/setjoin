@@ -397,6 +397,14 @@
 		}
 	}
 
+	/** Retry a failed list read/folder load; a confirmed retry restores ?t= like
+	 *  a first load or a WS reload does. */
+	async function retryList(reset = true) {
+		if (store.listIssue === 'folders') await switchContext(mbxParam, true);
+		else await loadEmails(reset);
+		if (reset && !store.listIssue && store.listConfirmed) restoreDeepLink();
+	}
+
 	async function loadQuarantineCount() {
 		try {
 			const data = await typedFetch<{ count?: number }>('/api/quarantine/count', { loginRedirect: null });
@@ -438,22 +446,20 @@
 
 	// ── View / tag selection ──
 	function selectView(v: ViewId) {
-		// Keep the typed query across folder switches (#924 restores/queries All Mail
-		// scope searches from any destination); reset the saved-search label and work
-		// filter, and close the narrow navigation drawer (#902).
-		closeFolderDrawer();
-		selectedSearch = null;
-		mailWorkFilter = 'all';
+		// An explicit destination replaces the previous query (#947): keeping an old
+		// `in:` scope would silently override the chosen view (and hide Trash's
+		// /recover link). Searches typed while in All Mail still keep its scope
+		// because they stay in the same view.
+		leaveFilters();
 		store.selectView(v);
 		if (v === 'inbox') loadBundles();
 	}
 
 	function selectTag(tagId: string) {
-		// A tag narrows the current query inside All Mail (#924) instead of dropping
-		// the search; reset the saved-search label, work filter and drawer (#902).
-		closeFolderDrawer();
-		selectedSearch = null;
-		mailWorkFilter = 'all';
+		// Choosing a label is an explicit range choice; an old `in:` search must not
+		// override it. Typing a label (or text/date) from the All Mail search box
+		// keeps All Mail's scope.
+		leaveFilters();
 		if (store.view === 'trash') store.view = 'all';
 		store.selectTag(tagId);
 	}
@@ -1253,20 +1259,21 @@
 			mbxInitialized = true;
 			const initial = switchContext(mbxParam, true);
 			const firstWorkspace = workspaceEpoch;
+			// SyncCoordinator drives Email/Mailbox wakeups + reconnect resync; the
+			// deep-link hook must exist even when the first read fails, so a later
+			// retry or WS reload can still restore ?t=.
+			store.onAfterPushReload = restoreDeepLink;
 			loadQuarantineCount();
 			loadReadReceiptPolicy();
 			loadBundles();
 			loadQuickSteps();
 
 			await initial;
-			if (!login() || workspaceEpoch !== firstWorkspace || !store.listConfirmed) return;
+			if (!login() || workspaceEpoch !== firstWorkspace) return;
+			if (!store.listConfirmed) return;
 
 			// Deep link restore on initial load
 			restoreDeepLink();
-
-			// SyncCoordinator drives Email/Mailbox wakeups + reconnect resync;
-			// the page wires its deep-link restore as the post-reload hook.
-			store.onAfterPushReload = restoreDeepLink;
 		} catch (e) {
 			if (login() && workspaceEpoch === 0) store.error = parseError(e).message;
 		} finally {
@@ -1276,6 +1283,7 @@
 
 	onDestroy(() => {
 		workspaceEpoch++;
+		store.onAfterPushReload = null;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
 		tourHost?.setInboxReadiness('inactive');
@@ -1343,7 +1351,7 @@
 				<Icon name="AlertTriangle" size={16} strokeWidth={1.75} />
 			</span>
 			<span class="sj-inbox-error__msg">{store.error}</span>
-			<Button variant="ghost" size="sm" onclick={() => loadEmails()}>{t('common.retry')}</Button>
+			<Button variant="ghost" size="sm" onclick={() => retryList()}>{t('common.retry')}</Button>
 			<IconButton label={t('common.dismiss')} size="sm" onclick={() => (store.error = '')}>
 				<Icon name="X" size={14} strokeWidth={1.75} />
 			</IconButton>
@@ -1588,8 +1596,7 @@
 				<div class="sj-inbox__read-error" role="alert">
 					<span>{store.listIssue === 'offline' ? t('inbox.list.offline')
 						: store.listIssue === 'more' ? t('inbox.list.more_failed') : t('inbox.list.failed')}</span>
-					<Button variant="ghost" onclick={() => store.listIssue === 'folders'
-						? switchContext(mbxParam, true) : loadEmails(store.listIssue !== 'more')}>
+					<Button variant="ghost" onclick={() => retryList(store.listIssue !== 'more')}>
 						{t('common.retry')}
 					</Button>
 				</div>

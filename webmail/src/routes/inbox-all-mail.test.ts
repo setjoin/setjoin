@@ -8,6 +8,7 @@ import { loadSession, resetJmapAuthContext } from '$lib/jmap/client';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { offline } from '$lib/offline/state.svelte';
 import { BRIDGE_VERSION } from '$lib/native/types';
+import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from '$lib/sync/webmail/runtime.svelte';
 import { resetStores } from '$lib/test-utils';
 import type { Email, JmapSession, Mailbox } from '$lib/types/jmap';
 import InboxPage from './inbox/+page.svelte';
@@ -50,6 +51,9 @@ const folders: Mailbox[] = [
 	{ id: '14', name: 'Sent', role: 'sent' },
 	{ id: '15', name: 'Spam', role: 'spam' },
 	{ id: '16', name: 'Projects' },
+	// A normal user label whose name matches a server-derived role. The server
+	// maps tags.tag_type='user' to mayRename/mayDelete; role alone is name-based.
+	{ id: '17', name: 'Archive', role: 'archive', myRights: { mayRename: true, mayDelete: true } },
 ];
 
 function message(id: number, subject: string, ...tags: string[]): Email {
@@ -62,13 +66,16 @@ function message(id: number, subject: string, ...tags: string[]): Email {
 }
 
 // Independent wire fixtures. The server owns membership, ordering and the total.
-const archived = [message(104, 'Harbor archive'), message(103, 'Harbor labels', '13', '16')];
+const archived = [
+	message(104, 'Harbor archive', '17'), message(103, 'Harbor labels', '13', '16', '17'),
+];
 const allMail = [
 	...archived, message(102, 'Inbox control', '11'),
 	...Array.from({ length: 49 }, (_, i) => message(101 - i, 'Harbor sent ' + i, '14')),
 ];
 const unfiltered = [
-	message(106, 'Harbor trash', '12', '13'), message(105, 'Harbor spam', '15', '13'), ...allMail,
+	message(106, 'Harbor trash', '12', '13', '17'),
+	message(105, 'Harbor spam', '15', '13', '17'), ...allMail,
 ];
 const delegated = [message(301, 'Team letter', '31')];
 
@@ -170,6 +177,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup();
+	resetWebmailSyncRuntimeForTests();
 	offline.setWorkOffline(false);
 	endMailLogin();
 	resetJmapAuthContext();
@@ -257,21 +265,53 @@ describe('All Mail in the inbox', () => {
 		expect(lastFilter()).not.toHaveProperty('inAllMail');
 		expect(screen.queryByText('Harbor trash')).not.toBeInTheDocument();
 
+		// Explicitly choosing Trash replaces the old search scope: the old `in:Spam`
+		// must not keep showing Spam from Trash, and Trash's /recover link returns.
+		const beforeTrashWithSearch = api.requests('Email/query').length;
+		await fireEvent.click(sidebar.getByRole('button', { name: 'Trash' }));
+		await screen.findByText('Harbor trash');
+		await waitFor(() => expect(api.requests('Email/query').length).toBeGreaterThan(beforeTrashWithSearch));
+		expect(lastFilter()).toEqual({ inMailbox: '12' });
+		expect(screen.getByRole('link', { name: 'Recover deleted mail' })).toHaveAttribute('href', '/recover');
+		expect(screen.queryByText('Harbor spam')).not.toBeInTheDocument();
+
+		// An explicit Archive/All Mail click is also a range choice, not a text filter
+		// over the previous destination.
+		await search('in:Spam Harbor');
+		await screen.findByText('Harbor spam');
+		expect(lastFilter()).toEqual({ inMailbox: '15', text: 'Harbor' });
 		const beforeArchiveWithSearch = api.requests('Email/query').length;
 		await fireEvent.click(sidebar.getByRole('button', { name: 'Archive' }));
 		await waitFor(() => expect(api.requests('Email/query').length).toBeGreaterThan(beforeArchiveWithSearch));
-		expect(lastFilter()).toEqual({ inMailbox: '15', text: 'Harbor' });
+		expect(lastFilter()).toEqual({ inArchive: true });
+		expect(lastFilter()).not.toHaveProperty('inAllMail');
 		const beforeAllMailWithSearch = api.requests('Email/query').length;
 		await fireEvent.click(sidebar.getByRole('button', { name: 'All Mail' }));
 		await waitFor(() => expect(api.requests('Email/query').length).toBeGreaterThan(beforeAllMailWithSearch));
-		expect(lastFilter()).toEqual({ inMailbox: '15', text: 'Harbor' });
-		expect(lastFilter()).not.toHaveProperty('inAllMail');
+		expect(lastFilter()).toEqual({ inAllMail: true });
 
 		expect(api.requests('Email/set')).toHaveLength(0);
 		expect(api.requests('Mailbox/set')).toHaveLength(0);
 	});
 
-	it('uses the filtered total and next offset, then restarts in the same scope when a label is added', async () => {
+	it('keeps a user label named Archive inside All Mail instead of escaping to Trash and Spam', async () => {
+		const api = gateway();
+		navigate('?folder=all');
+		render(InboxPage);
+		await screen.findByText('Harbor archive');
+
+		await search('in:Archive Harbor');
+
+		await screen.findByText('Harbor archive');
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({
+			inAllMail: true, inMailbox: '17', text: 'Harbor',
+		});
+		expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '2');
+		expect(screen.queryByText('Harbor trash')).not.toBeInTheDocument();
+		expect(screen.queryByText('Harbor spam')).not.toBeInTheDocument();
+	});
+
+	it('uses the filtered total and next offset, then keeps All Mail scope for a label and keyword search', async () => {
 		const api = gateway();
 		navigate('?folder=all');
 		const { container } = render(InboxPage);
@@ -298,10 +338,17 @@ describe('All Mail in the inbox', () => {
 		await waitFor(() => expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '1'));
 		const narrowed = api.requests('Email/query').at(-1);
 		expect(narrowed?.position ?? 0).toBe(0);
-		expect(narrowed?.filter).toEqual({ inAllMail: true, inMailbox: '13', text: 'Harbor' });
+		expect(narrowed?.filter).toEqual({ inAllMail: true, inMailbox: '13' });
 		expect(screen.getByText('Harbor labels')).toBeVisible();
 		expect(screen.queryByText('Harbor archive')).not.toBeInTheDocument();
 		expect(container).not.toHaveTextContent(/\bof 51\b/i);
+
+		await search('Harbor');
+		await screen.findByText('Harbor labels');
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({
+			inAllMail: true, inMailbox: '13', text: 'Harbor',
+		});
+		expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '1');
 
 		await search('in:Trash Harbor');
 		await screen.findByText('Harbor trash');
@@ -404,6 +451,40 @@ describe('All Mail in the inbox', () => {
 		expect(api.requests('Email/query').at(-1)).toMatchObject({
 			accountId: '200', filter: { inAllMail: true, text: 'Harbor' },
 		});
+	});
+});
+
+describe('All Mail deep-link recovery after a failed initial read', () => {
+	it('restores ?t= after the initial read fails and the user retries', async () => {
+		const api = gateway();
+		api.faults.nextQuery = 'unavailable';
+		navigate('?folder=all&t=104');
+		render(InboxPage);
+		const retry = await screen.findByRole('button', { name: /retry|try again/i });
+		expect(screen.queryByRole('heading', { name: 'Harbor archive' })).not.toBeInTheDocument();
+
+		await fireEvent.click(retry);
+
+		await screen.findByRole('heading', { name: 'Harbor archive' });
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inAllMail: true });
+		expect(api.requests('Thread/get')).toHaveLength(1);
+	});
+
+	it('restores ?t= when a reconnect reload succeeds after the initial read failed', async () => {
+		const api = gateway();
+		api.faults.nextQuery = 'unavailable';
+		navigate('?folder=all&t=104');
+		render(InboxPage);
+		await screen.findByRole('button', { name: /retry|try again/i });
+		expect(screen.queryByRole('heading', { name: 'Harbor archive' })).not.toBeInTheDocument();
+
+		const coordinator = getWebmailSyncCoordinator('member');
+		coordinator.handleReconnect();
+		await coordinator.flush();
+
+		await screen.findByRole('heading', { name: 'Harbor archive' });
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inAllMail: true });
+		expect(api.requests('Thread/get')).toHaveLength(1);
 	});
 });
 

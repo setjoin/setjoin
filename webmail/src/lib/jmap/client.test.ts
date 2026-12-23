@@ -526,6 +526,26 @@ describe('jmap client', () => {
 			}, '0']]);
 		});
 
+		it('retries a page whose count and IDs disagree because the list changed between reads', async () => {
+			const fetch = vi.fn()
+				.mockResolvedValueOnce(response('Email/query', { ids: ['7', '8', '9'], position: 0, total: 2, state: '16' }))
+				.mockResolvedValueOnce(response('Email/query', { ids: ['7', '8', '9'], position: 0, total: 3, state: '17' }));
+			vi.stubGlobal('fetch', fetch);
+			await expect(emailQuery(filter, null, 3, 0, undefined, live)).resolves.toEqual({
+				ids: ['7', '8', '9'], position: 0, total: 3, queryState: '17',
+			});
+			expect(fetch).toHaveBeenCalledTimes(2);
+		});
+
+		it('retries an empty page that its earlier count says should still have rows', async () => {
+			const fetch = vi.fn()
+				.mockResolvedValueOnce(response('Email/query', { ids: [], position: 2, total: 4, state: '16' }))
+				.mockResolvedValueOnce(response('Email/query', { ids: [], position: 2, total: 2, state: '17' }));
+			vi.stubGlobal('fetch', fetch);
+			await expect(page()).resolves.toEqual({ ids: [], position: 2, total: 2, queryState: '17' });
+			expect(fetch).toHaveBeenCalledTimes(2);
+		});
+
 		it.each([
 			['missing IDs', { total: 2, position: 2 }],
 			['null IDs', { ids: null, total: 2, position: 2 }],

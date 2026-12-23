@@ -169,6 +169,23 @@ export function resolveViewMailbox(view: ViewId, mailboxes: Mailbox[]): Mailbox 
 }
 
 /**
+ * Whether a selected mailbox is an explicit destination that replaces the All
+ * Mail scope (e.g. `in:Trash` or `in:Spam`).
+ *
+ * `role` is derived from the tag name only, so an ordinary user label named
+ * "Archive" reports role="archive" even though it is not a system location.
+ * `tag_type='user'` is visible as mayRename/mayDelete on the JMAP Mailbox; and
+ * Archive itself is not a destination here — the Archive view is `inArchive`
+ * (the absence of a location tag), never a mailbox. Such labels must narrow
+ * All Mail instead of escaping its scope.
+ */
+function isExplicitAllMailDestination(mailbox: Mailbox | undefined): boolean {
+	if (!mailbox?.role || !(LOCATION_ROLES as readonly string[]).includes(mailbox.role)) return false;
+	if (mailbox.role === 'archive') return false;
+	return !(mailbox.myRights?.mayRename === true || mailbox.myRights?.mayDelete === true);
+}
+
+/**
  * Compute the JMAP Email/query filter implementing mail-kit *4 precedence:
  *
  * 1. Search-operator `tag:<name>` (`searchFilter.inMailbox`) wins over everything.
@@ -214,8 +231,9 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 	}
 
 	if (view === 'all') {
-		const role = mailboxes.find(m => m.id === inMailbox)?.role;
-		if (!role || !(LOCATION_ROLES as readonly string[]).includes(role)) filter.inAllMail = true;
+		if (!isExplicitAllMailDestination(mailboxes.find(m => m.id === inMailbox))) {
+			filter.inAllMail = true;
+		}
 	}
 
 	if (inArchive) {

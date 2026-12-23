@@ -1429,18 +1429,24 @@ db_case!(all_mail_counts_and_pages_the_authorized_population, |e| {
     assert_eq!(fixture::snapshot(&e.owner, mb).await.unwrap(), before);
 });
 
-db_case!(all_mail_rejects_wrong_accounts_before_filter_validation, |e| {
-    let principal = e.token(e.a.user, |_| {});
-    for filter in [r#""filter":{"inAllMail":true}"#, r#""filter":{"inAllMail":"true"}"#] {
-        e.mail_call(
-            &principal,
-            &list_body(e.b.mailbox, filter),
-            Mail::WrongAccount,
-        )
-        .await
-        .unwrap();
+db_case!(
+    all_mail_rejects_wrong_accounts_before_filter_validation,
+    |e| {
+        let principal = e.token(e.a.user, |_| {});
+        for filter in [
+            r#""filter":{"inAllMail":true}"#,
+            r#""filter":{"inAllMail":"true"}"#,
+        ] {
+            e.mail_call(
+                &principal,
+                &list_body(e.b.mailbox, filter),
+                Mail::WrongAccount,
+            )
+            .await
+            .unwrap();
+        }
     }
-});
+);
 
 db_case!(all_mail_invalid_values_stay_method_local_in_a_batch, |e| {
     let principal = e.token(e.a.user, |_| {});
@@ -1469,10 +1475,18 @@ db_case!(all_mail_invalid_values_stay_method_local_in_a_batch, |e| {
     }
     let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
     let audits = e.audit_rows(e.a.mailbox).await;
-    let session = wire::session(&e.owner, e.a.user, e.a.mailbox).await.unwrap();
+    let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
+        .await
+        .unwrap();
     calls.push(json!(["Email/query",{"accountId":account,"filter":{"inAllMail":true}},"last"]));
-    let last = mail::query(&e.a, before.email_state, 0, 2, &[e.a.inbox_only, e.a.two_labels]);
-    expected.push(json!(["Email/query",last,"last"]));
+    let last = mail::query(
+        &e.a,
+        before.email_state,
+        0,
+        2,
+        &[e.a.inbox_only, e.a.two_labels],
+    );
+    expected.push(json!(["Email/query", last, "last"]));
     let batch = json!({"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":calls});
     let (status, body, forwarded) = e.post(&principal, &batch.to_string()).await;
     assert_eq!((status, forwarded), (200, false));
@@ -1481,7 +1495,10 @@ db_case!(all_mail_invalid_values_stay_method_local_in_a_batch, |e| {
         wire::answer(&session, None, Value::Array(expected), None)
     );
     assert_eq!(e.audit_rows(e.a.mailbox).await, audits);
-    assert_eq!(fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap(), before);
+    assert_eq!(
+        fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap(),
+        before
+    );
 });
 
 db_case!(inbox_paging_and_keyword_filters_use_fixture_order, |e| {

@@ -1150,7 +1150,10 @@ wave1_case!(all_mail_delegation_requires_a_live_read_grant, |e| {
         } else {
             for reply in replies {
                 assert_eq!(reply[0], "error");
-                assert_eq!(reply[1]["type"], "urn:ietf:params:jmap:error:accountNotFound");
+                assert_eq!(
+                    reply[1]["type"],
+                    "urn:ietf:params:jmap:error:accountNotFound"
+                );
                 assert!(reply[1].get("ids").is_none() && reply[1].get("list").is_none());
             }
             assert_eq!(e.audit_rows(e.b.mailbox).await, before);

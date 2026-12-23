@@ -216,6 +216,25 @@ describe('computeListFilter', () => {
 		expect(result).toEqual({ inMailbox: id, text: 'report' });
 	});
 
+	it('keeps a user label named Archive inside All Mail when it is searched or selected', () => {
+		// The server derives `role` from the tag name only; tag_type='user' is
+		// visible as mayRename/mayDelete. A normal label named Archive must not
+		// become an explicit destination that drops the All Mail scope.
+		const userArchive = makeMailbox('mb11', {
+			name: 'Archive',
+			role: 'archive',
+			myRights: { mayRename: true, mayDelete: true },
+		});
+		const mailboxes = [...FIXTURE, userArchive];
+		expect(computeListFilter({
+			view: 'all', tagFilter: null, mailboxes,
+			searchFilter: parseSearch('in:Archive Harbor', mailboxes),
+		})).toEqual({ inAllMail: true, inMailbox: 'mb11', text: 'Harbor' });
+		expect(computeListFilter({
+			view: 'all', tagFilter: 'mb11', mailboxes, searchFilter: {},
+		})).toEqual({ inAllMail: true, inMailbox: 'mb11' });
+	});
+
 	// ── Focused/Other split (V078) ──
 	it('plain inbox + focusTab=other → adds focus:other', () => {
 		const result = computeListFilter({
