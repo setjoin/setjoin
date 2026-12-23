@@ -553,6 +553,59 @@ describe('ComposeScreen', () => {
 			expect(await screen.findByRole('dialog', { name: 'Unsaved draft' })).toBeVisible();
 			expect(emailSetMock).not.toHaveBeenCalled();
 		});
+
+		it('does not autosave an incomplete draft or silently close a failed attachment', async () => {
+			openCompose({
+				to: 'recipient@example.test',
+				attachments: [{ name: 'failed.pdf', size: 4, type: 'application/pdf', blobId: '', uploadId: 'failed-1', status: 'failed', progress: 0 }],
+			});
+			unmount = render(ComposeScreen).unmount;
+			await screen.findByLabelText('Subject');
+			vi.useFakeTimers();
+			await editDraft('Keep the attachment', 'Body with a failed attachment');
+			await vi.advanceTimersByTimeAsync(5000);
+			await tick();
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(screen.queryByText('Draft saved')).toBeNull();
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const prompt = screen.getByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
+			expect(within(prompt).getByRole('alert')).toHaveTextContent(/could not be saved/i);
+			expect(emailSetMock).not.toHaveBeenCalled();
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Keep editing' }));
+			expect(screen.getByText('failed.pdf', { exact: true })).toBeInTheDocument();
+			expect(screen.getByLabelText('Subject')).toHaveValue('Keep the attachment');
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+
+		it('keeps a large typed body after an overQuota draft rejection and retries manually', async () => {
+			const bodyText = 'quota-safe/'.repeat(3200);
+			await mountDraft();
+			await editDraft('Quota subject', bodyText);
+			emailSetMock.mockResolvedValueOnce({
+				created: {},
+				notCreated: { 'draft-1': { type: 'overQuota', description: 'private quota detail' } },
+			});
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			expect(within(prompt).queryByRole('button', { name: 'Retry save' })).toBeNull();
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
+			const alert = await within(prompt).findByRole('alert');
+			expect(alert).toHaveTextContent(/could not be saved/i);
+			expect(prompt).not.toHaveTextContent('private quota detail');
+			expect(screen.getByTestId('compose-screen')).toBeInTheDocument();
+			expect(screen.getByLabelText('Subject')).toHaveValue('Quota subject');
+			expect(document.querySelector('.tiptap-editor')?.textContent).toBe(bodyText);
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(emailSetMock.mock.calls[0][2]).toBeNull();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			const retry = await within(prompt).findByRole('button', { name: 'Retry save' });
+			await fireEvent.click(retry);
+			await waitFor(() => expect(screen.queryByTestId('compose-screen')).toBeNull());
+			expect(emailSetMock).toHaveBeenCalledTimes(2);
+			expect(emailSetMock.mock.calls.map((call) => call[2])).toEqual([null, null]);
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
 	});
 
 	describe('Send and Undo retain the initiating mailbox', () => {

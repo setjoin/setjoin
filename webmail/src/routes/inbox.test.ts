@@ -897,6 +897,69 @@ describe('Inbox action receipts and lifetimes', () => {
 		{ state: 'browser', result: { offline: true }, message: 'This action is unavailable offline.' },
 		{ state: 'unknown', result: { kind: 'unknown' }, message: 'The result is unconfirmed. Check the mailbox before trying again.' },
 	] as const;
+	const trashButton = () => within(screen.getByRole('toolbar', { name: 'Message actions' }))
+		.getByRole('button', { name: 'Move to Trash' });
+
+	it.each(['read', 'send_as', 'send_on_behalf', 'unresolved'])(
+		'shared %s cannot move to Trash by button or shortcut without a write grant',
+		async (grant) => {
+			if (grant === 'unresolved') {
+				mailbox('shared');
+				setupInboxTest([testEmail({ keywords: { $seen: true } })]);
+				await renderAsUser(InboxPage);
+			} else {
+				await inbox('limited', 'inbox', grant);
+			}
+			await open();
+			const dispatch = vi.spyOn(EmailActionStore.prototype, 'dispatch');
+			const write = vi.spyOn(writes, 'emailSet');
+			await fireEvent.click(trashButton());
+			expect(document.querySelector('.sj-inbox-error')).toHaveTextContent('Read only');
+			await fireEvent.keyDown(document.body, { key: '#' });
+			await tick();
+			expect(dispatch).not.toHaveBeenCalled();
+			expect(write).not.toHaveBeenCalled();
+			expect(screen.getByRole('heading', { name: 'Test Email' })).toBeInTheDocument();
+			expect(screen.queryByText('You no longer have access to this mailbox')).toBeNull();
+			expect(toasts).toHaveLength(0);
+		},
+	);
+
+	it('moves the selected message only in its full-access shared mailbox', async () => {
+		await inbox('sharedMove', 'inbox', 'full_access');
+		await open();
+		const write = vi.spyOn(writes, 'emailSet').mockResolvedValueOnce({
+			kind: 'online', response: { accountId: 'shared', updated: { sharedMove: null } },
+		});
+		await fireEvent.keyDown(document.body, { key: '#' });
+		await waitFor(() => expect(toasts.some((t) =>
+			t.message === 'Conversation moved to Trash' && t.actionLabel === 'Undo')).toBe(true));
+		expect(write).toHaveBeenCalledTimes(1);
+		expect(write.mock.calls[0].slice(0, 4)).toEqual([null, { sharedMove: { mailboxIds: { mb2: true } } }, null, 'shared']);
+	});
+
+	it.each(edits)('trash displays $state without claiming success', async ({ state, result, message }) => {
+		const { container } = await inbox('trash-' + state);
+		await open();
+		const write = vi.spyOn(writes, 'emailSet').mockResolvedValueOnce(result);
+		await fireEvent.click(trashButton());
+		await waitFor(() => expect(write).toHaveBeenCalledOnce());
+		if (state === 'queued') await waitFor(() => expect(toasts.some((t) => t.message === message)).toBe(true));
+		else await waitFor(() => expect(container.querySelector('.sj-inbox-error')).toHaveTextContent(message));
+		expect(toasts.some((t) => t.actionLabel === 'Undo' || t.message === 'Conversation moved to Trash')).toBe(false);
+		expect(screen.getByRole('heading', { name: 'Test Email' })).toBeInTheDocument();
+	});
+
+	it.each(['forbidden', 'accountNotFound'] as const)('shared full access Trash confirmed %s shows only access removal', async (reason) => {
+		const { container } = await inbox('shared-trash-' + reason, 'inbox', 'full_access');
+		await open();
+		const write = vi.spyOn(writes, 'emailSet').mockRejectedValueOnce(new jmap.JmapMethodError(reason, 'private detail'));
+		await fireEvent.click(trashButton());
+		await screen.findByText('You no longer have access to this mailbox');
+		expect(write.mock.calls[0][3]).toBe('shared');
+		expect(container.querySelector('.sj-inbox-error')).toBeNull();
+		expect(container.textContent).not.toContain('private detail');
+	});
 
 	for (const mode of ['thread', 'spam'] as const) {
 		it.each(edits)(mode + ' displays $state without claiming success', async ({ state, result, message }) => {
