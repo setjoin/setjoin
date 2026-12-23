@@ -137,7 +137,7 @@ describe('ComposeDock — minimized-compose dock (QoL #18)', () => {
 		expect(sessions.find((s) => s.id === draft)!.minimized).toBe(false);
 	});
 
-	it('restores fallback closing after a close-request callback is disposed', async () => {
+	it('restores without dropping the unverified draft when its owner unregisters', async () => {
 		const draft = composeStore.open()!;
 		composeStore.open(); // minimizes draft
 		composeStore.setMeta(draft, { subject: 'Explicitly unregistered draft' });
@@ -150,6 +150,10 @@ describe('ComposeDock — minimized-compose dock (QoL #18)', () => {
 		await tick();
 		await fireEvent.click(screen.getByLabelText('Close'));
 		expect(closeRequests).toBe(0);
+		expect(get(composeStore).sessions.find((s) => s.id === draft)).toMatchObject({
+			subject: 'Explicitly unregistered draft', minimized: false
+		});
+		composeStore.close(draft);
 		expect(get(composeStore).sessions.some((s) => s.id === draft)).toBe(false);
 	});
 
@@ -161,6 +165,7 @@ describe('ComposeDock — minimized-compose dock (QoL #18)', () => {
 		});
 		composeStore.close(discardedDraft);
 		const cleanDraft = composeStore.open()!;
+		composeStore.registerCloseRequest(cleanDraft, () => composeStore.close(cleanDraft));
 		composeStore.open(); // minimizes cleanDraft
 		composeStore.setMeta(cleanDraft, { subject: 'Fresh clean dock draft' });
 		render(ComposeDock);

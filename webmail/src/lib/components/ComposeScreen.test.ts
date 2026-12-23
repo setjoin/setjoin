@@ -851,7 +851,7 @@ describe('ComposeScreen', () => {
 			vi.mocked(emailGet).mockReset().mockImplementation(async (ids, props, _bodyProps, account) => {
 				const [id] = ids;
 				if (id === sharedSavedId && account === '9200') {
-					if (props.length === 2 && props.includes('id') && props.includes('receivedAt')) {
+					if (props?.length === 2 && props.includes('id') && props.includes('receivedAt')) {
 						return [{ id, receivedAt: '2026-01-01T00:00:00Z', mailboxIds: {} }];
 					}
 					return [draftEmail(id, 'Shared saved subject', 'Shared saved body')];
@@ -863,10 +863,13 @@ describe('ComposeScreen', () => {
 			});
 			vi.mocked(jmapCall).mockReset().mockImplementation(async ([[method, , id]]): Promise<JmapResponse> => {
 				if (method === 'EmailTemplate/list') return { methodResponses: [[method, { list: [] }, id]] };
-				if (method === 'MailDraft/open') return { methodResponses: [[method, {
-					id: 'shared-lease', messageId: sharedSavedId, receivedAt: '2026-01-01T00:00:00Z',
-					contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
-				}, id]] };
+				if (method === 'MailDraft/open') {
+					const lease = {
+						id: 'shared-lease', messageId: sharedSavedId, receivedAt: '2026-01-01T00:00:00Z',
+						contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
+					};
+					return { methodResponses: [[method, lease, id]] };
+				}
 				throw new Error('Unexpected compose method: ' + method);
 			});
 			const sessionById = (id: number) => {
@@ -874,11 +877,12 @@ describe('ComposeScreen', () => {
 				if (!session) throw new Error('Expected an open compose session');
 				return session;
 			};
-			async function sync(view: ReturnType<typeof render>, id: number) {
+			const mountSession = (id: number) => render(ComposeScreen, { props: { session: sessionById(id) } });
+			async function sync(view: ReturnType<typeof mountSession>, id: number) {
 				await view.rerender({ session: sessionById(id) });
 				await tick();
 			}
-			async function edit(view: ReturnType<typeof render>, subject: string, bodyText: string) {
+			async function edit(view: ReturnType<typeof mountSession>, subject: string, bodyText: string) {
 				const subjectInput = within(view.container).getByLabelText('Subject');
 				await fireEvent.input(subjectInput, { target: { value: subject } });
 				const body = view.container.querySelector<HTMLElement>('.tiptap-editor');
@@ -894,7 +898,7 @@ describe('ComposeScreen', () => {
 
 			const personalId = composeStore.open({ to: 'recipient@example.test' });
 			if (personalId === null) throw new Error('Expected a personal compose session');
-			const personal = render(ComposeScreen, { props: { session: sessionById(personalId) } });
+			const personal = mountSession(personalId);
 			unmounts.push(personal.unmount);
 			await within(personal.container).findByLabelText('Subject');
 			await tick();
@@ -908,7 +912,7 @@ describe('ComposeScreen', () => {
 
 			const sharedId = composeStore.open({ accountId: '9200', from: 'shared@example.test', to: 'recipient@example.test' });
 			if (sharedId === null) throw new Error('Expected a shared compose session');
-			const shared = render(ComposeScreen, { props: { session: sessionById(sharedId) } });
+			const shared = mountSession(sharedId);
 			unmounts.push(shared.unmount);
 			await waitFor(() => {
 				const from = within(shared.container).getByLabelText('From');
@@ -967,7 +971,7 @@ describe('ComposeScreen', () => {
 
 			const reopenedPersonalId = composeStore.open({ draftId: personalSavedId });
 			if (reopenedPersonalId === null) throw new Error('Expected a reopened personal session');
-			const reopenedPersonal = render(ComposeScreen, { props: { session: sessionById(reopenedPersonalId) } });
+			const reopenedPersonal = mountSession(reopenedPersonalId);
 			unmounts.push(reopenedPersonal.unmount);
 			await waitFor(() => {
 				expect(within(reopenedPersonal.container).getByLabelText('Subject')).toHaveValue('Personal saved subject');
@@ -978,7 +982,7 @@ describe('ComposeScreen', () => {
 
 			const reopenedSharedId = composeStore.open({ draftId: sharedSavedId, accountId: '9200', from: 'shared@example.test' });
 			if (reopenedSharedId === null) throw new Error('Expected a reopened shared session');
-			const reopenedShared = render(ComposeScreen, { props: { session: sessionById(reopenedSharedId) } });
+			const reopenedShared = mountSession(reopenedSharedId);
 			unmounts.push(reopenedShared.unmount);
 			await waitFor(() => {
 				const from = within(reopenedShared.container).getByLabelText('From');
