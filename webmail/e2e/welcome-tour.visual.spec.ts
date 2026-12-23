@@ -176,7 +176,8 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
             if (canonical) {
               // Park the pointer away from the row under the previous Next button.
               await page.mouse.move(0, 0);
-              await expect(page).toHaveScreenshot(
+              // Record every step for diagnosis; each mismatch still fails this case.
+              await expect.soft(page).toHaveScreenshot(
                 `welcome-tour-${width}-${locale}-${theme}-${step}.png`,
                 {
                   animations: "disabled",
@@ -202,6 +203,7 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
               );
             }
           }
+          expect(test.info().errors).toHaveLength(0);
         });
       }
     }
