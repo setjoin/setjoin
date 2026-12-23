@@ -599,7 +599,10 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 
 ### Contacts & GAL (`src/routes/contacts/+page.svelte`)
 
-- **Address books**: sidebar list; switch between personal books and GAL.
+- **Address books**: switch between personal books and GAL from the sidebar.
+  When a new contact opens before the first list arrives, bind the editor
+  to the first verified selection in that login. A later book change still
+  invalidates the draft target. Keep any photo and typed fields for review.
 - **GAL search** (`$isGAL`): calls `searchGAL` which hits the LDAP GAL endpoint; results shown in grid.
 - **GAL/directory address set (ARCH-004)**: the directory/GAL is **org-wide and address-aware** — `gal_search` / `directory_members` / `directory_search` return each person's FULL address set (`users.email` primary ∪ `aliases.email` ∪ `users.ad_upn`) under an `addresses` array of `{email, type: 'primary'|'alias'|'upn', isPrimary}`, deduplicated primary-first (Exchange GAL parity). The webmail renders the whole set, not just one email: `DirectoryMemberList` lists the primary plus a secondary list of aliases/UPN (each tagged with its kind), the GAL **list card** shows the primary + a `+N more` indicator, and the GAL **detail modal** lists every address with a Primary/Alias/UPN kind label. Personal contacts (which carry `emails`, not `addresses`) are unchanged. Pure shaping in `src/lib/utils/directoryAddresses.ts` (`normalizeAddresses` / `addressKindKey`); `addresses?: DirectoryAddress[]` added to `ContactCard` and `DirectoryMember`. Labels: `directory.address.{alias,upn,primary,other,emails,more}` (en/de/zh).
 - **Directory tree mode** (`directoryMode`): `DirectorySidebar.svelte` shows org-chart department tree; `DirectoryMemberList.svelte` shows members of selected dept (with their full address set); loads from `src/lib/stores/directory.ts`.
