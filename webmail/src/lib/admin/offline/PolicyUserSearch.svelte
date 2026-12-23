@@ -1,3 +1,5 @@
+<svelte:options runes={true} />
+
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { validateUsers, type SelectableUser } from './policyUsers';

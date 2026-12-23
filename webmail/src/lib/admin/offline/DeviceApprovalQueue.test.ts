@@ -265,26 +265,72 @@ describe('DeviceApprovalQueue', () => {
     expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
-  it('EMPTY NAME: displays a stable device id fallback and exposes no enabled approval action', async () => {
+  it('EMPTY NAME: approves and denies a pending device through its Device #id fallback', async () => {
     const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValue(undefined);
     const deny = vi.spyOn(client, 'adminOfflineDenyDevice').mockResolvedValue(undefined);
+    const onChanged = vi.fn();
     const page = render(DeviceApprovalQueue, {
       devices: [dev({ device_name: '', user_email: undefined })],
-      loading: false, error: '', canWrite: true,
+      loading: false, error: '', canWrite: true, onChanged,
     });
 
     expect(page.getAllByText(/device.*#?5/i).length).toBeGreaterThan(0);
     expect(page.getAllByText(/user #7/i).length).toBeGreaterThan(0);
 
-    const approveButtons = page.queryAllByRole('button', { name: /approve offline/i }) as HTMLButtonElement[];
-    const denyButtons = page.queryAllByRole('button', { name: /deny offline/i }) as HTMLButtonElement[];
-    for (const button of [...approveButtons, ...denyButtons]) {
-      expect(button.disabled || button.getAttribute('aria-disabled') === 'true').toBe(true);
-      await fireEvent.click(button);
-      await fireEvent.keyDown(button, { key: 'Enter' });
+    const approveButton = page.getByRole('button', { name: /approve offline/i }) as HTMLButtonElement;
+    const denyButton = page.getByRole('button', { name: /deny offline/i }) as HTMLButtonElement;
+    for (const button of [approveButton, denyButton]) {
+      expect(button.disabled || button.getAttribute('aria-disabled') === 'true').toBe(false);
     }
-    expect(approve).not.toHaveBeenCalled();
-    expect(deny).not.toHaveBeenCalled();
+    expect(accessibleLabel(approveButton)).toMatch(/device #5/i);
+    expect(accessibleLabel(approveButton)).toMatch(/user #7/i);
+    expect(accessibleLabel(denyButton)).toMatch(/device #5/i);
+    expect(accessibleLabel(denyButton)).toMatch(/user #7/i);
+
+    await fireEvent.click(approveButton);
+    await vi.waitFor(() => expect(approve).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function)));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      const statuses = page.queryAllByRole('status').map((el) => el.textContent ?? '').join(' ');
+      expect(statuses).toMatch(/approved offline mail for user #7/i);
+    });
+
+    await fireEvent.click(page.getByRole('button', { name: /deny offline/i }));
+    const dialog = page.getByRole('dialog');
+    await fireEvent.click(within(dialog).getByRole('button', { name: /^deny$/i }));
+    await vi.waitFor(() => expect(deny).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function)));
+    await vi.waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
+  });
+
+  it('EMPTY NAME: revoke and wipe type-to-confirm accept the Device #id fallback', async () => {
+    const revoke = vi.spyOn(client, 'adminOfflineRevokeDevice').mockResolvedValue(undefined);
+    const wipe = vi.spyOn(client, 'adminOfflineWipeDevice').mockResolvedValue(undefined);
+    const page = render(DeviceApprovalQueue, {
+      devices: [dev({ device_name: '', user_email: undefined, offline_approval: 'approved' })],
+      loading: false, error: '', canWrite: true,
+    });
+
+    await fireEvent.click(page.getByRole('button', { name: /revoke offline/i }));
+    const revokeDialog = page.getByRole('dialog');
+    const revokeConfirm = within(revokeDialog).getByRole('button', { name: /revoke & wipe/i });
+    expect(revokeConfirm.getAttribute('aria-disabled')).toBe('true');
+    await fireEvent.input(within(revokeDialog).getByLabelText(/type the device name/i), {
+      target: { value: 'Device #5' },
+    });
+    expect(revokeConfirm.getAttribute('aria-disabled')).toBe('false');
+    await fireEvent.click(revokeConfirm);
+    await vi.waitFor(() => expect(revoke).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function)));
+
+    await fireEvent.click(page.getByRole('button', { name: /remote wipe/i }));
+    const wipeDialog = page.getByRole('dialog');
+    const wipeConfirm = within(wipeDialog).getByRole('button', { name: /wipe this device/i });
+    expect(wipeConfirm.getAttribute('aria-disabled')).toBe('true');
+    await fireEvent.input(within(wipeDialog).getByLabelText(/confirm device name to wipe/i), {
+      target: { value: 'Device #5' },
+    });
+    expect(wipeConfirm.getAttribute('aria-disabled')).toBe('false');
+    await fireEvent.click(wipeConfirm);
+    await vi.waitFor(() => expect(wipe).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function)));
   });
 
   it('PAGE CLAMP: clamps to the last valid page when the authoritative queue shrinks', async () => {

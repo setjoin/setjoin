@@ -66,12 +66,10 @@
 	.confirmation__subjects li { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); align-items: baseline; }
 	.confirmation__name { font-weight: 600; overflow-wrap: anywhere; }
 	.confirmation__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
-	.confirmation__subjects:focus-visible { outline: 2px solid currentcolor; outline-offset: 2px; }
-	.confirmation__actions :global(button):focus-visible { outline: 2px solid currentcolor; outline-offset: 2px; }
+	.confirmation__subjects:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 	@media (forced-colors: active) {
-		.confirmation__subjects:focus-visible,
-		.confirmation__actions :global(button):focus-visible { outline-color: Highlight; }
+		.confirmation__subjects:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
 	}
 
 	@media (max-width: 48rem), (pointer: coarse) {

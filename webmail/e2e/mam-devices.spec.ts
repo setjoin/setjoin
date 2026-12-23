@@ -103,7 +103,7 @@ test.describe("MAM device console @admin", () => {
     );
     await page.goto("/admin/mam/devices");
     await expect(
-      page.getByRole("heading", { name: "MAM Devices" }),
+      page.getByRole("heading", { name: "MAM devices" }),
     ).toBeVisible({ timeout: 15000 });
     const payload = (await (await listAck).json()) as {
       devices: Array<{
@@ -169,14 +169,14 @@ test.describe("MAM device console @admin", () => {
       new RegExp(`/admin/mam/devices/${iosDevice?.id}$`),
     );
     await expect(
-      page.getByRole("heading", { name: "Device Details" }),
+      page.getByRole("heading", { name: "Device details" }),
     ).toBeVisible({ timeout: 15000 });
-    const info = page.getByText("Device Information").locator("..");
+    const info = page.getByText("Device information").locator("..");
     await expect(info).toContainText(fixtures[1].name);
     await expect(info).toContainText("ios");
     await expect(info).toContainText("17.5");
     await expect(info).toContainText("1.0.0");
     await expect(info).toContainText("Compliant");
-    await expect(info).toContainText("Last Check-in");
+    await expect(info).toContainText("Last check-in");
   });
 });

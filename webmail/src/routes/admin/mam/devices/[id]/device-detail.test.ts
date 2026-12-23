@@ -66,6 +66,29 @@ describe('device detail independent reads', () => {
 		expect(screen.getByRole('button', { name: /^lock device/i })).toBeEnabled();
 	});
 
+	it('renders compliance, wipe and event severity status with the shared Badge variants', async () => {
+		const warned: DeviceFixture = { ...device, compliance_status: 'non_compliant', wipe_requested: true };
+		api.list.mockResolvedValue({ devices: [warned], total: 1 });
+		api.events.mockResolvedValue({ events, total: events.length });
+		await mountPage();
+		await screen.findByText('9301');
+
+		const compliance = screen.getByText('Non-compliant');
+		expect(compliance.className).not.toMatch(/badge-(green|red|orange|gray)/);
+		expect(compliance.getAttribute('style')).toContain('var(--danger-bg)');
+		expect(compliance.querySelector('.badge__dot')).not.toBeNull();
+
+		const wipe = screen.getByText('Pending');
+		expect(wipe.className).not.toMatch(/badge-(green|red|orange|gray)/);
+		expect(wipe.getAttribute('style')).toContain('var(--warning-bg)');
+
+		const warn = screen.getByText('warn');
+		expect(warn.className).not.toMatch(/badge-(green|red|orange|gray)/);
+		expect(warn.getAttribute('style')).toContain('var(--warning-bg)');
+		const info = screen.getByText('info');
+		expect(info.getAttribute('style')).toContain('var(--gray-100)');
+	});
+
 	it('retries only events when the device read succeeds first', async () => {
 		api.list.mockResolvedValue({ devices: [device], total: 1 });
 		api.events.mockRejectedValueOnce(new Error('fixture event feed unavailable')).mockResolvedValueOnce({ events, total: events.length });

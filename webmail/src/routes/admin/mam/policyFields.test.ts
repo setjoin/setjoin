@@ -24,19 +24,29 @@ const reservedUriCharacters = [
 ];
 
 describe('policyProblem', () => {
-	it('accepts valid keys and non-empty values', () => {
+	it('accepts plain keys and non-empty values', () => {
 		expect(policyProblem('require_pin', 'true')).toBeNull();
 		expect(policyProblem('A0_-z.9', 'enabled true')).toBeNull();
 		expect(policyProblem('_.-', 'value')).toBeNull();
 		expect(policyProblem('a.b.c', '  true  ')).toBeNull();
 	});
 
-	it('accepts exact key and value length boundaries', () => {
-		const keyAtLimit = 'a'.repeat(63) + '.' + 'b'.repeat(64);
-		expect(keyAtLimit).toHaveLength(128);
-		expect(policyProblem(keyAtLimit, 'v'.repeat(256))).toBeNull();
-		expect(policyProblem('a'.repeat(128), 'v'.repeat(254) + '😀')).toBeNull();
-		expect(policyProblem('a'.repeat(128), ' ' + 'v'.repeat(254) + ' ')).toBeNull();
+	it('accepts keys and values covered by the server contract and conformance oracle', () => {
+		// server/crates/domains/devices/src/mam.rs accepts any string-valued policy map;
+		// mam_oracle pins the escaped key and the HTML/Unicode value below.
+		expect(policyProblem('pin/a+b <&>', 'yes')).toBeNull();
+		expect(policyProblem('require_pin', '<b>&é</b>\u2028')).toBeNull();
+		expect(policyProblem('ключ', 'значение')).toBeNull();
+		expect(policyProblem('with space', 'value with space')).toBeNull();
+		expect(policyProblem(' leading', 'trailing ')).toBeNull();
+		expect(policyProblem('line\nbreak', 'tab\tvalue')).toBeNull();
+	});
+
+	it('does not impose key or value length limits that the service does not define', () => {
+		expect(policyProblem('a'.repeat(129), 'value')).toBeNull();
+		expect(policyProblem('a'.repeat(512), 'v'.repeat(1024))).toBeNull();
+		expect(policyProblem('require_pin', 'v'.repeat(257))).toBeNull();
+		expect(policyProblem('require_pin', 'v'.repeat(255) + '😀')).toBeNull();
 	});
 
 	it('reports keyEmpty only for an empty key', () => {
@@ -44,77 +54,48 @@ describe('policyProblem', () => {
 		expect(policyProblem('', '')).toBe('keyEmpty');
 	});
 
-	it('reports keyLength for keys over 128 JS string units', () => {
-		expect(policyProblem('a'.repeat(129), 'value')).toBe('keyLength');
-		expect(policyProblem('a'.repeat(127) + '😀', 'value')).toBe('keyLength');
-		expect(policyProblem(' ' + 'a'.repeat(128), 'value')).toBe('keyLength');
-	});
-
-	it('uses JS string units and checks key length before format', () => {
-		expect(policyProblem('a'.repeat(126) + '😀', 'value')).toBe('keyFormat');
-		expect(policyProblem('!'.repeat(128), 'value')).toBe('keyFormat');
-		expect(policyProblem('!'.repeat(129), 'value')).toBe('keyLength');
-	});
-
-	it.each([
-		'.leading',
-		'trailing.',
-		'double..dot',
-		'.',
-		'with space',
-		' leading',
-		'trailing ',
-		'line\nbreak',
-		'tab\tkey',
-		'   ',
-		'unicode-é',
-	])('reports keyFormat for malformed key %j', (key: string) => {
-		expect(policyProblem(key, 'value')).toBe('keyFormat');
-	});
-
 	it.each(reservedUriCharacters)(
-		'reports keyFormat for URI-reserved character %j',
+		'accepts URI-reserved character %j in a key',
 		(character: string) => {
-			expect(policyProblem(`policy${character}key`, 'value')).toBe('keyFormat');
+			expect(policyProblem(`policy${character}key`, 'value')).toBeNull();
 		}
 	);
 
-	it('reports the first matching key problem before value problems', () => {
-		expect(policyProblem('a'.repeat(129), '')).toBe('keyLength');
-		expect(policyProblem('bad key', '')).toBe('keyFormat');
-	});
-
-	it('reports valueEmpty for empty or whitespace-only values', () => {
+	it('reports valueEmpty only for an empty value', () => {
 		expect(policyProblem('require_pin', '')).toBe('valueEmpty');
-		expect(policyProblem('require_pin', '   ')).toBe('valueEmpty');
-		expect(policyProblem('require_pin', '\t\n\r ')).toBe('valueEmpty');
 	});
 
-	it('reports valueLength for values over 256 raw JS string units', () => {
-		expect(policyProblem('require_pin', 'v'.repeat(257))).toBe('valueLength');
-		expect(policyProblem('require_pin', 'v'.repeat(255) + '😀')).toBe('valueLength');
-		expect(policyProblem('require_pin', ' ' + 'v'.repeat(256))).toBe('valueLength');
-		expect(policyProblem('require_pin', 'v'.repeat(256) + ' ')).toBe('valueLength');
+	it('accepts whitespace values because the service stores values verbatim', () => {
+		expect(policyProblem('require_pin', '   ')).toBeNull();
+		expect(policyProblem('require_pin', '\t\n\r ')).toBeNull();
+	});
+
+	it('reports the key problem before the value problem', () => {
+		expect(policyProblem('', '')).toBe('keyEmpty');
 	});
 });
 
 describe('parseGroupId', () => {
-	it('accepts canonical positive safe decimal integers', () => {
+	it('accepts canonical decimal safe integers including zero and negative IDs', () => {
+		expect(parseGroupId('0')).toBe(0);
 		expect(parseGroupId('1')).toBe(1);
 		expect(parseGroupId('42')).toBe(42);
+		expect(parseGroupId('-1')).toBe(-1);
+		expect(parseGroupId('-5')).toBe(-5);
 		expect(parseGroupId('10')).toBe(10);
 		expect(parseGroupId('9007199254740990')).toBe(9007199254740990);
 		expect(parseGroupId('9007199254740991')).toBe(Number.MAX_SAFE_INTEGER);
+		expect(parseGroupId('-9007199254740991')).toBe(Number.MIN_SAFE_INTEGER);
 	});
 
 	it.each([
 		'',
-		'0',
+		'-0',
 		'00',
 		'01',
 		'00042',
 		'09007199254740991',
-		'-1',
+		'-01',
 		'+1',
 		' 1',
 		'1 ',
@@ -129,6 +110,7 @@ describe('parseGroupId', () => {
 	it.each([
 		'1.0',
 		'1.5',
+		'-1.5',
 		'.5',
 		'1.',
 		'1e3',
@@ -140,9 +122,10 @@ describe('parseGroupId', () => {
 		expect(parseGroupId(text)).toBeNull();
 	});
 
-	it('rejects values above Number.MAX_SAFE_INTEGER', () => {
+	it('rejects values outside the safe integer range that JSON numbers cannot round-trip', () => {
 		expect(parseGroupId('9007199254740992')).toBeNull();
 		expect(parseGroupId('9007199254740993')).toBeNull();
+		expect(parseGroupId('-9007199254740992')).toBeNull();
 		expect(parseGroupId('999999999999999999999999999999')).toBeNull();
 		expect(parseGroupId('1'.repeat(400))).toBeNull();
 	});

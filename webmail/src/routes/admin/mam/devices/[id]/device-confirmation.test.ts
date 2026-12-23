@@ -93,7 +93,7 @@ async function renderReady() {
   setDeviceAccess();
   await screen.findByText('Alder Consent Phone');
   await waitFor(() => {
-    expect((screen.getByRole('button', { name: 'Lock Device' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'Lock device' }) as HTMLButtonElement).disabled).toBe(false);
   });
 }
 
@@ -128,7 +128,7 @@ describe('device confirmation', () => {
 
   it('requires one bound confirmation before locking and cancel leaves the device unchanged', async () => {
     await renderReady();
-    await fireEvent.click(screen.getByRole('button', { name: 'Lock Device' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock device' }));
     expect(api.lock).not.toHaveBeenCalled();
     const dialog = await findConfirmation();
     expect(dialog.textContent ?? '').toContain('Alder Consent Phone');
@@ -139,12 +139,12 @@ describe('device confirmation', () => {
   });
   it('cancels with Escape and submits the confirmed device only once', async () => {
     await renderReady();
-    await fireEvent.click(screen.getByRole('button', { name: 'Lock Device' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock device' }));
     const first = await findConfirmation();
     await fireEvent.keyDown(first, { key: 'Escape', code: 'Escape', keyCode: 27 });
     expect(confirmation()).toBeNull();
     expect(api.lock).not.toHaveBeenCalled();
-    await fireEvent.click(screen.getByRole('button', { name: 'Lock Device' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock device' }));
     const second = await findConfirmation();
     await confirm(second, /confirm|^lock|proceed|continue/i);
     await waitFor(() => expect(api.lock).toHaveBeenCalledTimes(1));
@@ -153,9 +153,9 @@ describe('device confirmation', () => {
   });
   it('keeps only one pending confirmation and never runs the competing action', async () => {
     await renderReady();
-    await fireEvent.click(screen.getByRole('button', { name: 'Lock Device' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock device' }));
     const dialog = await findConfirmation();
-    const unlock = screen.queryByRole('button', { name: 'Unlock Device' });
+    const unlock = screen.queryByRole('button', { name: 'Unlock device' });
     if (unlock) await fireEvent.click(unlock);
     expect(screen.queryAllByRole('dialog').length + screen.queryAllByRole('alertdialog').length).toBe(1);
     expect(api.unlock).not.toHaveBeenCalled();
@@ -166,7 +166,7 @@ describe('device confirmation', () => {
   it('keeps the device visible when a confirmed lock returns not found', async () => {
     await renderReady();
     api.lock.mockRejectedValueOnce(Object.assign(new Error('Fixture'), { status: 404 }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Lock Device' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock device' }));
     const dialog = await findConfirmation();
     await confirm(dialog, /confirm|^lock|proceed|continue/i);
     await waitFor(() => expect(screen.queryAllByText(/no actionable state/i).length).toBeGreaterThan(0));
@@ -174,11 +174,9 @@ describe('device confirmation', () => {
     expect(screen.queryByText('Device not found.')).toBeNull();
   });
   it.each([
-    ['key', 'unsafe/key', 'true'],
-    ['key', 'k'.repeat(129), 'true'],
-    ['value', 'valid', '   '],
-    ['value', 'valid', 'a'.repeat(257)],
-  ] as const)('links invalid %s text to guidance without opening a write', async (field, key, value) => {
+    ['key', '', 'true'],
+    ['value', 'valid', ''],
+  ] as const)('links empty %s text to guidance without opening a write', async (field, key, value) => {
     await renderReady();
     await fillOverride(key, value);
     await fireEvent.click(screen.getByRole('button', { name: /^add$/i }));
@@ -189,6 +187,20 @@ describe('device confirmation', () => {
     expect(input).toHaveAccessibleDescription(/.+/);
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(api.setPolicy).not.toHaveBeenCalled();
+  });
+
+  it('sends service-legal override keys and values verbatim', async () => {
+    await renderReady();
+    const key = 'pin/a+b <&>';
+    const value = '<b>&é</b>\u2028' + 'v'.repeat(280);
+    await fillOverride(key, value);
+    await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    const dialog = await findConfirmation();
+    expect(dialog.textContent ?? '').toContain(key);
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel('policy') }));
+    await waitFor(() => expect(api.setPolicy).toHaveBeenCalledTimes(1));
+    expect(api.setPolicy).toHaveBeenCalledWith(101, { [key]: value }, expect.any(Function));
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(receiptFor('policy', 101)));
   });
 
   it('retains override inputs when a confirmed policy submission fails', async () => {
@@ -231,7 +243,7 @@ describe('device confirmation', () => {
     const fn = kind === 'unlock' ? api.unlock : api.setPolicy;
     fn.mockRejectedValueOnce(Object.assign(new Error('Registry only'), {status: 404}));
     if (kind === 'policy') await fillOverride('require_pin_915', 'true');
-    await fireEvent.click(screen.getByRole('button', {name: kind === 'unlock' ? 'Unlock Device' : 'Add'}));
+    await fireEvent.click(screen.getByRole('button', {name: kind === 'unlock' ? 'Unlock device' : 'Add'}));
     await confirm(await findConfirmation());
     expect(await screen.findByText(/no actionable state/i)).toBeVisible();
     expect(screen.getAllByText('Alder Consent Phone').length).toBeGreaterThan(0);

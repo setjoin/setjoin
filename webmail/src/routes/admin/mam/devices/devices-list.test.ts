@@ -168,6 +168,24 @@ describe('admin MAM device list selection and disclosure', () => {
 		expect(api.unlock).not.toHaveBeenCalled();
 	});
 
+	it('renders compliance and wipe status with the shared Badge semantic variants', async () => {
+		await renderDevices();
+		const compliant = within(getDeviceRow('Field Phone', 101)).getByText('Compliant');
+		expect(compliant).toHaveClass('badge');
+		expect(compliant.className).not.toMatch(/badge-(green|red|orange|gray)/);
+		expect(compliant.getAttribute('style')).toContain('var(--success-bg)');
+		expect(compliant.querySelector('.badge__dot')).not.toBeNull();
+
+		const nonCompliant = within(getDeviceRow('', 102)).getByText('Non-compliant');
+		expect(nonCompliant.className).not.toMatch(/badge-(green|red|orange|gray)/);
+		expect(nonCompliant.getAttribute('style')).toContain('var(--danger-bg)');
+		expect(nonCompliant.querySelector('.badge__dot')).not.toBeNull();
+
+		const pending = within(getDeviceRow('', 102)).getByText('Pending');
+		expect(pending.className).not.toMatch(/badge-(green|red|orange|gray)/);
+		expect(pending.getAttribute('style')).toContain('var(--warning-bg)');
+	});
+
 	it('clears the selection when the platform filter swaps in equal-sized results', async () => {
 		await renderDevices();
 
@@ -245,6 +263,33 @@ describe('admin MAM device list selection and disclosure', () => {
 		expect(getDeviceCheckbox('', 102)).toBeChecked();
 		expect(getDeviceCheckbox('Warehouse Scanner', 201)).toBeChecked();
 
+		expect(api.lock).not.toHaveBeenCalled();
+		expect(api.unlock).not.toHaveBeenCalled();
+	});
+	it('announces the selection count, clears it with Cancel and returns focus to select all', async () => {
+		await renderDevices();
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+		expect(screen.getByText('1 selected')).toHaveAttribute('aria-live', 'polite');
+		const toolbar = screen.getByRole('region', { name: /batch actions/i });
+		const cancel = within(toolbar).getByRole('button', { name: /^cancel$/i });
+		expect(cancel).toBeEnabled();
+		await fireEvent.click(cancel);
+		await waitFor(() => expect(screen.queryByText(/\d+ selected/)).not.toBeInTheDocument());
+		expect(getDeviceCheckbox('Field Phone', 101)).not.toBeChecked();
+		expect(getSelectAll()).not.toBeChecked();
+		await waitFor(() => expect(getSelectAll()).toHaveFocus());
+		expect(api.lock).not.toHaveBeenCalled();
+		expect(api.unlock).not.toHaveBeenCalled();
+	});
+
+	it('clears the selection from Escape inside the batch toolbar and restores table focus', async () => {
+		await renderDevices();
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+		const toolbar = screen.getByRole('region', { name: /batch actions/i });
+		await fireEvent.keyDown(toolbar, { key: 'Escape', code: 'Escape' });
+		await waitFor(() => expect(screen.queryByText(/\d+ selected/)).not.toBeInTheDocument());
+		expect(getDeviceCheckbox('Field Phone', 101)).not.toBeChecked();
+		await waitFor(() => expect(getSelectAll()).toHaveFocus());
 		expect(api.lock).not.toHaveBeenCalled();
 		expect(api.unlock).not.toHaveBeenCalled();
 	});
