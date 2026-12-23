@@ -45,6 +45,8 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 
 [Offline nightly review](DOX.md#offline-nightly-review) recomputes the qualifying streak from retained first attempts. Only a human administrator can promote the workflow.
 
+[Evidence review](DOX.md#evidence-review) covers two static admin journeys with intercepted services. Count them as browser checks. They do not establish server retention enforcement or a real evidence export.
+
 ## Feature-option ownership
 
 [Recipient mail](DOX.md#recipient-mail-and-read-synchronization) covers

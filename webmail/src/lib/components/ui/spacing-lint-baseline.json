@@ -2309,26 +2309,14 @@
 		"width: 6px"
 	],
 	"routes/admin/+layout.svelte": [
-		"bottom: 20px",
 		"gap: 16px",
-		"gap: 2px",
-		"gap: 8px",
-		"height: 38px",
-		"height: 44px",
-		"left: 12px",
 		"max-width: 980px",
 		"min-width: 200px",
 		"min-width: min(304px, 85vw)",
 		"padding: 10px 12px",
-		"padding: 10px 8px 4px",
-		"padding: 6px 8px",
 		"padding: 8px",
 		"padding: clamp(14px, 3vw, 28px)",
-		"right: 20px",
-		"top: 12px",
 		"width: 200px",
-		"width: 38px",
-		"width: 44px",
 		"width: min(304px, 85vw)"
 	],
 	"routes/admin/+page.svelte": [
@@ -2346,21 +2334,6 @@
 		"max-width: 980px",
 		"padding: 4px 0",
 		"padding: 8px",
-		"padding: 8px 12px"
-	],
-	"routes/admin/content-search/+page.svelte": [
-		"gap: 12px",
-		"gap: 4px",
-		"gap: 8px",
-		"margin-bottom: 12px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin-bottom: 16px",
-		"max-width: 980px",
-		"min-width: 180px",
-		"padding: 0 10px",
-		"padding: 10px 12px",
-		"padding: 8px 12px",
 		"padding: 8px 12px"
 	],
 	"routes/admin/mam/devices/+page.svelte": [
