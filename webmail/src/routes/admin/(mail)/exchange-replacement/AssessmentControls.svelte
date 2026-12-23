@@ -28,10 +28,10 @@
 	let name = $state('');
 	let kind = $state('completeness');
 	let digest = $state('');
-	let state = $state('');
+	let nextState = $state('');
 	let code = $state('');
 	const options = $derived(run ? transitions[run.state] ?? [] : []);
-	const desired = $derived(state || options[0]);
+	const desired = $derived(nextState || options[0]);
 	const invalidName = $derived(encoder.encode(name.trim()).length > 128);
 	const validProject = $derived(/^[1-9][0-9]*$/.test(domainId) && Number.isSafeInteger(Number(domainId)) && !!name.trim() && !invalidName);
 
@@ -99,7 +99,7 @@
 	{#if run && options.length}
 		<div class="controls">
 			<label for="next-state">{t('admin.assessment.next_state')}</label>
-			<select id="next-state" value={desired} disabled={busy} onchange={event => state = event.currentTarget.value}>
+			<select id="next-state" value={desired} disabled={busy} onchange={event => nextState = event.currentTarget.value}>
 				{#each options as next (next)}<option value={next}>{next}</option>{/each}
 			</select>
 			{#if desired === 'failed'}<Input label={t('admin.assessment.failure_code')} bind:value={code} disabled={busy} />{/if}
@@ -128,9 +128,11 @@
 	.controls { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); max-width: 62ch; }
 	select { min-width: 0; min-height: var(--control-height); border-radius: var(--radius-sm); border: 1px solid var(--border-default); padding: var(--space-1) var(--space-2); font: inherit; color: var(--text-primary); background: var(--surface-card); }
 	select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 	@media (max-width: 767px), (pointer: coarse) {
 		select, .controls :global(input) { min-height: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		select:focus-visible { outline-color: Highlight; }
 	}

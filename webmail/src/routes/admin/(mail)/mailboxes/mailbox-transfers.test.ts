@@ -218,3 +218,142 @@ it('keeps a refused import and its selected target inside the dialog until expli
 	expect(await within(dialog).findByText('Imported: 1')).toBeVisible();
 	expect(attempts).toBe(2);
 });
+async function openImport(calls: string[], route: Routes[number]) {
+	stubFetchRoutes([...baseRoutes(calls), route]);
+	await mount();
+	return openDialog('Import');
+}
+async function chooseImportFile(dialog: HTMLElement, name: string, mailbox = '8') {
+	const pick = within(dialog).getByRole('combobox', { name: 'Mailbox' });
+	if (mailbox) await fireEvent.change(pick, { target: { value: mailbox } });
+	const fileInput = within(dialog).getByLabelText('Import file');
+	await fireEvent.change(fileInput, { target: { files: [syntheticEml(name)] } });
+	return { pick, fileInput };
+}
+it('rejects an unsupported extension and a 50 MiB file without posting', async () => {
+	const calls: string[] = [];
+	const importPaths: string[] = [];
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', (path: string) => { importPaths.push(path); return Response.json({ imported: 0, failed: null }); }]);
+	const fileInput = within(dialog).getByLabelText('Import file');
+	await fireEvent.change(within(dialog).getByRole('combobox', { name: 'Mailbox' }), { target: { value: '8' } });
+	await fireEvent.change(fileInput, { target: { files: [syntheticEml('unsupported.txt')] } });
+	expect(await within(dialog).findByRole('alert')).toBeVisible();
+	expect(fileInput).toHaveValue('');
+	expect(dialog).not.toHaveTextContent('unsupported.txt');
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+	const oversized = syntheticEml('oversized.eml');
+	Object.defineProperty(oversized, 'size', { value: 50 * 1024 * 1024 });
+	await fireEvent.change(fileInput, { target: { files: [oversized] } });
+	expect(fileInput).toHaveValue('');
+	expect(dialog).not.toHaveTextContent('oversized.eml');
+	expect(within(dialog).getByRole('button', { name: 'Import' })).toBeDisabled();
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+	expect(importPaths).toHaveLength(0);
+});
+it('clears the selected file and previous result when switching mailbox', async () => {
+	const calls: string[] = [];
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/7/import', () => Response.json({ imported: 0, failed: null })]);
+	const pick = within(dialog).getByRole('combobox', { name: 'Mailbox' });
+	const fileInput = within(dialog).getByLabelText('Import file');
+	await fireEvent.change(pick, { target: { value: '8' } });
+	await fireEvent.change(fileInput, { target: { files: [syntheticEml('cleared.eml')] } });
+	await fireEvent.change(pick, { target: { value: '7' } });
+	expect(pick).toHaveValue('7');
+	expect(fileInput).toHaveValue('');
+	expect(dialog).not.toHaveTextContent('cleared.eml');
+	expect(within(dialog).getByRole('button', { name: 'Import' })).toBeDisabled();
+	await chooseImportFile(dialog, 'result.eml', '');
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+	expect(await within(dialog).findByText('Imported: 0')).toBeVisible();
+	await fireEvent.change(pick, { target: { value: '8' } });
+	expect(pick).toHaveValue('8');
+	expect(dialog).not.toHaveTextContent('Imported: 0');
+	expect(dialog).not.toHaveTextContent('result.eml');
+});
+it('preserves the selected duplicate-name mailbox after a search reorders results', async () => {
+	const calls: string[] = [];
+	const importPaths: string[] = [];
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', (path: string) => { importPaths.push(path); return Response.json({ imported: 0, failed: null }); }]);
+	const pick = within(dialog).getByRole('combobox', { name: 'Mailbox' });
+	await fireEvent.change(pick, { target: { value: '8' } });
+	expect(dialog).toHaveTextContent('second@example.test · #8');
+	mailboxes.reverse();
+	try {
+		const search = screen.getByPlaceholderText('Search mailboxes…');
+		await fireEvent.input(search, { target: { value: 'sample' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		await waitFor(() => expect(calls.filter((path) => path.includes('/api/admin/mailboxes?')).length).toBeGreaterThan(1));
+		await waitFor(() => expect(pick).toBeEnabled());
+		expect(pick).toHaveValue('8');
+		await chooseImportFile(dialog, 'ordered.eml', '');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+		expect(await within(dialog).findByText('Imported: 0')).toBeVisible();
+		expect(importPaths[0]?.endsWith('/api/admin/mailboxes/8/import')).toBe(true);
+	} finally {
+		mailboxes.reverse();
+	}
+});
+it('requires explicit review after an interrupted import before retrying', async () => {
+	const calls: string[] = [];
+	let attempts = 0;
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', () => (++attempts === 1 ? Promise.reject(new Error('synthetic interruption')) : Response.json({ imported: 0, failed: null }))]);
+	await chooseImportFile(dialog, 'review.eml');
+	const submit = within(dialog).getByRole('button', { name: 'Import' });
+	await fireEvent.click(submit);
+	expect(await within(dialog).findByRole('alert')).toBeVisible();
+	expect(submit).toBeDisabled();
+	await fireEvent.click(submit);
+	expect(attempts).toBe(1);
+	await fireEvent.click(await within(dialog).findByRole('checkbox'));
+	await waitFor(() => expect(submit).toBeEnabled());
+	await fireEvent.click(submit);
+	expect(await within(dialog).findByText('Imported: 0')).toBeVisible();
+	expect(attempts).toBe(2);
+});
+it('clears private import state and progress after a 403 rejection', async () => {
+	const calls: string[] = [];
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', () => Response.json({ error: 'private backend detail' }, { status: 403 })]);
+	await chooseImportFile(dialog, 'private.eml');
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+	await waitFor(() => expect(screen.queryByText(/private\.eml/)).not.toBeInTheDocument());
+	expect(screen.getByRole('alert')).toHaveTextContent(/access/i);
+	expect(screen.queryByText(/Imported:/)).not.toBeInTheDocument();
+	expect(screen.queryByText('private backend detail')).not.toBeInTheDocument();
+	expect(screen.queryByRole('dialog')).toBeNull();
+});
+it('maps known and unknown import failures and blocks further imports after revocation', async () => {
+	const calls: string[] = [];
+	let attempts = 0;
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', () => {
+		attempts += 1;
+		return Response.json({ imported: 0, failed: [
+			{ file: 'known.eml', error: 'Invalid ZIP file. The file may be corrupted.' },
+			{ file: 'unknown.eml', error: 'Synthetic unmapped failure' },
+			{ error: 'Synthetic unmapped failure' },
+			{ file: 'revoked.eml', error: 'Not imported: administrative authority was revoked during the import.' }
+		] });
+	}]);
+	const { pick, fileInput } = await chooseImportFile(dialog, 'batch.zip');
+	const submit = within(dialog).getByRole('button', { name: 'Import' });
+	await fireEvent.click(submit);
+	const items = await within(dialog).findAllByRole('listitem');
+	expect(items).toHaveLength(4);
+	const parts = items.map((item) => {
+		const [name, ...message] = (item.textContent ?? '').split(': ');
+		return { name, message: message.join(': ') };
+	});
+	const known = parts.find((part) => part.name === 'known.eml');
+	const unknown = parts.find((part) => part.name === 'unknown.eml');
+	const missing = parts.find((part) => part.name !== 'known.eml' && part.name !== 'unknown.eml' && part.name !== 'revoked.eml');
+	expect(known?.message).toBeTruthy(); expect(unknown?.message).toBeTruthy();
+	expect(known?.message).not.toBe(unknown?.message);
+	expect(missing?.name).toBeTruthy();
+	expect(missing?.name).not.toMatch(/undefined|NaN/);
+	expect(missing?.message).toBe(unknown?.message);
+	expect(dialog).not.toHaveTextContent('Synthetic unmapped failure');
+	expect(dialog).toHaveTextContent('revoked.eml');
+	expect(pick).toBeDisabled();
+	expect(fileInput).toBeDisabled(); expect(submit).toBeDisabled();
+	await fireEvent.change(fileInput, { target: { files: [syntheticEml('again.eml')] } }); await fireEvent.click(submit);
+	expect(attempts).toBe(1);
+});

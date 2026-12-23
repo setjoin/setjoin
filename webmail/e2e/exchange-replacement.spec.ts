@@ -10,13 +10,14 @@ const project={id:9,domainId:1,name:'Exchange 华东',state:'active',retentionUn
 const run={id:17,projectId:9,generation:2,state:'partial',supportCellId:'EX2019-ONPREM-INITIAL',supportCellDigest:'a'.repeat(64),registryVersion:1,registryDigest:'c'.repeat(64),catalogVersion:1,collectorVersion:'1',errorCode:null,createdAt:'2026-08-23T00:00:00Z',updatedAt:'2026-08-23T00:00:00Z',completedAt:null};
 
 async function json(route:Route, body:unknown,status=200){await route.fulfill({status,contentType:'application/json',body:JSON.stringify(body)});}
-async function clickMutation(page:Page, button:Locator, path:string, message:string){
+async function clickMutation(page:Page, button:Locator, path:string, message:string, ready:Locator = button){
   await expect(button).toBeEnabled();
   await Promise.all([
     page.waitForResponse((response)=>response.url().includes(path)&&response.request().method()!=='GET'),
     button.click(),
   ]);
   await expect(page.getByText(message, { exact: true })).toBeVisible();
+  await expect(ready).toBeEnabled();
 }
 async function install(page:Page, granted=permissions, mutations:string[]=[]){
   await page.addInitScript(()=>{ localStorage.setItem('locale','zh'); localStorage.setItem('sj-welcome-tour:admin@test.local','1'); });
@@ -72,21 +73,33 @@ test.describe('Exchange replacement evidence-gated admin journey @admin',()=>{
     await page.getByRole('button',{name:'功能结果'}).click(); await expect(page.locator('.outcomes article')).toHaveCount(31); await expect(page.getByText('EX-CAP-00')).toBeVisible();
     await page.getByRole('button',{name:'评估运行'}).click();
     await page.getByLabel('域 ID').fill('1'); await page.getByLabel('新项目名称').fill('迁移评估');
-    const createProject = page.getByRole('button',{name:'创建项目'}); await clickMutation(page,createProject,'/projects','项目已创建');
+    const createProject = page.getByRole('button',{name:'创建项目'}); await clickMutation(page,createProject,'/projects','项目已创建',page.getByLabel('新项目名称'));
+    await expect(createProject).toBeDisabled();
+    await page.getByLabel('域 ID').fill('1'); await page.getByLabel('新项目名称').fill('迁移评估二');
+    await expect(createProject).toBeEnabled();
     const createRun = page.getByRole('button',{name:'新建运行'}); await clickMutation(page,createRun,'/projects/9/runs','运行已创建');
     await page.getByLabel('下一状态').selectOption('ready');
-    const transition = page.getByRole('button',{name:'更新运行状态'}); await clickMutation(page,transition,'/runs/17/transition','运行状态已更新');
-    await page.getByLabel('SHA-256').fill('b'.repeat(64)); const attest = page.getByRole('button',{name:'记录证明'}); await clickMutation(page,attest,'/runs/17/attestations','证明已记录');
+    const transition = page.getByRole('button',{name:'更新运行状态'}); await clickMutation(page,transition,'/runs/17/transition','运行状态已更新',createRun);
+    await expect(page.getByRole('combobox',{ name:'运行', exact:true })).toHaveValue('17');
+    await page.getByLabel('SHA-256').fill('b'.repeat(64)); const attest = page.getByRole('button',{name:'记录证明'}); await clickMutation(page,attest,'/runs/17/attestations','证明已记录',page.getByLabel('SHA-256'));
+    await expect(attest).toBeDisabled();
+    await page.getByLabel('SHA-256').fill('c'.repeat(64)); await expect(attest).toBeEnabled();
     await page.getByRole('button',{name:'映射',exact:true}).click(); await page.getByLabel('功能').selectOption('EX-CAP-00'); await page.getByLabel('原因').fill('逐项验证');
     await page.getByRole('button',{name:'记录决定'}).click();
     await expect(page.getByRole('dialog')).toContainText('#17');
-    const decide = page.getByRole('button',{name:'确认决定'}); await clickMutation(page,decide,'/runs/17/decisions','决定已记录');
+    const decide = page.getByRole('button',{name:'确认决定'}); await clickMutation(page,decide,'/runs/17/decisions','决定已记录',page.getByLabel('功能',{exact:true}));
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await page.getByLabel('功能',{exact:true}).selectOption('EX-CAP-01'); await page.getByLabel('原因').fill('再次验证');
+    await expect(page.getByRole('button',{name:'记录决定'})).toBeEnabled();
     await page.getByRole('button',{name:'文档'}).click(); const resolve = page.getByRole('button',{name:'解析声明快照'}); await clickMutation(page,resolve,'/runs/17/claims/resolve','声明快照已解析');
-    await page.getByLabel('投影摘要').fill('d'.repeat(64)); const publish = page.getByRole('button',{name:'发布',exact:true}); await clickMutation(page,publish,'/runs/17/publications','发布回执已记录');
+    await page.getByLabel('投影摘要').fill('d'.repeat(64)); const publish = page.getByRole('button',{name:'发布',exact:true}); await clickMutation(page,publish,'/runs/17/publications','发布回执已记录',page.getByLabel('投影摘要'));
+    await expect(publish).toBeDisabled();
+    await page.getByLabel('投影摘要').fill('e'.repeat(64)); await expect(publish).toBeEnabled();
     await page.getByRole('button',{name:'设置'}).click(); await page.getByLabel('原因').fill('保留期结束'); await page.getByRole('button',{name:'提交删除请求'}).click();
     await expect(page.getByRole('dialog')).toContainText('Exchange 华东');
     const deletion = page.getByRole('button',{name:'确认删除请求'});
-    await clickMutation(page,deletion,'/projects/9/deletions','删除请求已记录');
+    await clickMutation(page,deletion,'/projects/9/deletions','删除请求已记录',page.getByRole('button',{name:'提交删除请求'}));
+    await expect(page.getByRole('dialog')).toHaveCount(0);
     expect(mutations).toHaveLength(8);
     expect(mutations.some((url)=>url.includes('/projects/9/deletions'))).toBe(true);
     await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);

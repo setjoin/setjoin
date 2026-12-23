@@ -227,6 +227,16 @@ mailboxes retain their manual refresh contract.
 - `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
 - `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
 
+## Assessment and mailbox operations
+
+The static PR build runs the six-view [assessment flow](exchange-replacement.spec.ts),
+[historical run checks](assessment-history.spec.ts) and
+[mailbox operations](mailbox-scopes.spec.ts). Each uses an empty storage state
+and synthetic HTTP replies. The tests verify scope, keyboard confirmation,
+localized headings, compact layout and the selected mailbox in a synthetic
+download. No external Exchange instance, provider login, real message
+transfer or publication is involved.
+
 ## Migration receipts
 
 [Personal migration](migration-receipts.spec.ts) uses a mocked member on the

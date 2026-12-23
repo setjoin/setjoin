@@ -348,10 +348,12 @@
 	button:hover { background: var(--surface-hover); }
 	button.active { color: var(--accent-fg-on-subtle); background: var(--surface-selected); border-color: var(--accent); font-weight: var(--weight-semibold); }
 	button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 	@media (max-width: 767px), (pointer: coarse) {
 		header { grid-template-columns: minmax(0, 1fr); }
-		button, select, .assessment :global(.sj-btn) { min-height: var(--touch-target-min); white-space: normal; }
+		button, select, .assessment :global(.sj-btn) { min-height: var(--touch-target-min); min-width: var(--touch-target-min); white-space: normal; }
 	}
+
 	@media (forced-colors: active) {
 		button:focus-visible, select:focus-visible { outline-color: Highlight; }
 		button.active { border-color: Highlight; text-decoration: underline; }

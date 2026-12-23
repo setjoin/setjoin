@@ -232,6 +232,7 @@
 	.sj-hint { font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-result { border-top: 1px solid var(--border-default); padding-top: var(--space-3); }
 	.sj-result-fail, [role='alert'] { color: var(--danger-fg); }
+
 	@media (forced-colors: active) {
 		.transfer-field :focus-visible { outline-color: Highlight; }
 	}
@@ -240,6 +241,7 @@
 	.transfer-notice { display: grid; gap: var(--space-2); }
 	.transfer-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
 	.transfer-actions :global(button) { min-height: var(--touch-target-min); }
+
 	@media (max-width: 600px) {
 		.transfer-grid { gap: var(--space-2); }
 		.transfer-actions { flex-direction: column-reverse; }

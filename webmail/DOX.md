@@ -945,6 +945,14 @@ and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
 ### Admin console (`src/routes/admin/`)
 
+[Exchange assessments](#exchange-replacement-assessment) and
+[mailbox transfers](#mailbox-transfers-and-folders) share a synchronous
+[session guard](src/routes/admin/(mail)/mailScope.ts). Actor changes,
+revocation and a new session retire the previous view, including pending
+reads, forms, selected files and confirmations. The server still decides
+each permission. A successful HTTP response needs its expected receipt.
+An interrupted write is never automatically replayed.
+
 The [outbound queue](src/routes/admin/(mail)/queue/+page.svelte) shows one
 100-item status window and a separate summary. Held items overlap pending
 and deferred counts. The daily bounce count does not describe all failures.
@@ -1085,7 +1093,7 @@ refreshed list and tell the operator when the strength remains.
 
 **JIT activation (P3 — eligible-vs-active, time-boxed admin roles):**
 
-- **Exchange replacement console** (`src/routes/admin/(mail)/exchange-replacement/+page.svelte`) is one unified six-view surface—overview, immutable runs, 31 registry outcomes, per-capability mappings, evidence documents and settings/deletion. Every mutation is gated on its exact `exchange.assessment.*` permission and fresh server authority; unknown/partial/stale evidence stays visible, replacement-ready remains OFF, and publication asks only for the projection digest because the server creates/encrypts/signs the receipt. `e2e/exchange-replacement.spec.ts` runs against a real static production build and covers full-permission and read-only Chinese-mobile journeys.
+- [Exchange replacement assessment](#exchange-replacement-assessment) uses six views, per-action permissions and run-scoped evidence. See [browser checks](e2e/DOX.md#assessment-and-mailbox-operations).
 
 - **My roles** (`src/routes/admin/(access)/my-roles/+page.svelte`) lists only the signed-in member's assignments from `adminMyRoles()` (`GET /admin/me/roles`). Keep loading, denial, retry and empty states distinct. Standing roles remain active without a timed window. Eligible roles can be dormant, active or expiring. Show the local expiry and announce the nearest deadline. Invalid dates never grant an action. Deactivation errors keep the role visible. See [status logic](src/lib/admin/jitStatus.ts) and [role tests](src/routes/admin/(access)/my-roles/page.test.ts).
 - **`ActivateRoleDialog.svelte`** applies the policy duration limit and justification requirement. Refusals stay in the dialog. Only a valid HTTP 200 activation receipt can confirm an active window. D6 session refresh runs first when required. A matching HTTP 202 approval request produces a pending message on the page, without refreshing privileges. Reconcile unknown outcomes before another submission. See the [dialog](src/lib/components/admin/ActivateRoleDialog.test.ts) and [receipt checks](src/lib/admin/roleActivation.test.ts).
@@ -1145,6 +1153,54 @@ gateway.
 **Admin layout:** `admin/+layout.svelte` — M2-derived app rail, four-console sidebar (SidebarItem), content column ≤980px, mobile hamburger drawer, RBAC route guard, Assist toggle (gated on `effectiveCapabilities.features.assist`). |
 
 ---
+
+### Exchange replacement assessment
+
+The [assessment console](src/routes/admin/(mail)/exchange-replacement/+page.svelte)
+keeps six views and all 31 registry outcomes. The interface uses the active
+locale. Document language selects the English or Chinese registry wording.
+The permission display reflects each of the seven assessment permissions
+independently. The Mail console grants navigation only.
+`exchange.assessment.read` is required for projects, runs and the registry.
+
+The server returns up to 500 runs for a project, newest ID first. Select a run
+by ID. Switching project or run clears earlier evidence, inputs and confirmations.
+Use **View audit** to read history without resolving claims. **Resolve claim
+snapshot** creates a receipt first, then requests the audit. A failed audit
+does not turn the resolution into a failed write. Retry the read separately.
+History counts include prior evidence and do not certify support.
+
+The [decision reducer](../sql/reducers/exchange_assessment_decision_set.sql)
+records the signed-in actor as owner. Confirm the project, run, generation,
+capability, mapping and reason. Only a waiver has an expiry, entered in UTC.
+A decision invalidates previous claims. Use the subject digest of the
+attested evidence or the projection digest of the verified claim snapshot
+as appropriate. Both need exactly 64 lowercase hexadecimal characters.
+The server owns signing, fresh authority, evidence and publication checks.
+Replacement readiness remains off. A confirmed deletion request names the
+project, run or artifact and means the request was accepted.
+
+### Mailbox transfers and folders
+
+[Mailbox administration](src/routes/admin/(mail)/mailboxes/+page.svelte)
+uses the mailbox read permissions. The owner picker also needs a user-list
+permission and `users.create`. A directory error leaves other mailbox
+operations available. The [transfer dialog](src/routes/admin/(mail)/mailboxes/MailboxTransfer.svelte)
+requires an explicit mailbox ID. Verify the address, ID and file or format
+before starting. Reordering search results cannot change the selected ID.
+Import requires `users.create` and supports EML, MBOX and ZIP. The 50 MiB
+multipart limit includes overhead. Check the count and reported failures
+after upload. Review the mailbox before retrying a lost import receipt.
+Export requires `mail.export` and covers the selected mailbox without a folder
+filter. MBOX and ZIP of EML are available. The download alone cannot prove
+that all messages were retrieved.
+
+[Folder actions](src/routes/admin/(mail)/mailboxes/MailboxFolders.svelte)
+clear the previous list on close or change. Writes require `users.create`.
+Recheck the full path, mailbox and folder before deletion. Descendant folders
+are also removed. The [reducer](../sql/reducers/rust_admin_folder_delete.sql)
+tries to remove the matching tag. Message memberships can change and the
+messages remain. A missing folder can also return 204, so refresh the listing.
 
 ### Shared / library (`src/lib/`)
 
@@ -1634,7 +1690,7 @@ Visual parity: check at 360/768/1024/1440px widths, light + dark theme, EN + 中
 ## 7. Child DOX Index
 
 - `DESIGN.md` — the **design contract** for this area: ratifies the M0–M9 decisions (flat-over-glass, indigo-only accent `#4A50D0`, the 4px grid, IBM Plex Sans plus system-first CJK and physically sharded self-hosted Noto fallback, the dot+colour+icon status convention, the AA `--text-caption` rule, the documented inline-style exceptions, and the token-only contract extended to spacing). The "why" behind `src/lib/theme/`.
-- [Browser checks](e2e/DOX.md) cover [continuation documents](e2e/DOX.md#continuation-document), [calendar import receipts](e2e/DOX.md#calendar-import-receipts), [migration receipts](e2e/DOX.md#migration-receipts), isolated user sessions, [recipient downloads and two-client read synchronization](e2e/DOX.md#recipient-mail-and-read-synchronization), the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery, first attempts and report counts](e2e/DOX.md#stack), [stack cleanup and self-tests](e2e/DOX.md#local-stack-checks), [static asset failure diagnostics](e2e/DOX.md#fail-closed-browser-guard--eslint-rules), [single-attempt onboarding](e2e/DOX.md#first-boot-onboarding), [matrix timing](e2e/DOX.md#ci-posture--graduation-criteria), [offline nightly review](e2e/DOX.md#offline-nightly-review), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
+- [Browser checks](e2e/DOX.md) cover [continuation documents](e2e/DOX.md#continuation-document), [calendar import receipts](e2e/DOX.md#calendar-import-receipts), [migration receipts](e2e/DOX.md#migration-receipts), [assessment and mailbox operations](e2e/DOX.md#assessment-and-mailbox-operations), isolated user sessions, [recipient downloads and two-client read synchronization](e2e/DOX.md#recipient-mail-and-read-synchronization), the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery, first attempts and report counts](e2e/DOX.md#stack), [stack cleanup and self-tests](e2e/DOX.md#local-stack-checks), [static asset failure diagnostics](e2e/DOX.md#fail-closed-browser-guard--eslint-rules), [single-attempt onboarding](e2e/DOX.md#first-boot-onboarding), [matrix timing](e2e/DOX.md#ci-posture--graduation-criteria), [offline nightly review](e2e/DOX.md#offline-nightly-review), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
 - [UI primitives](src/lib/components/ui/DOX.md) define keyboard regions, focus behavior, [input descriptions](src/lib/components/ui/DOX.md#forms) and dialog contrast during entry. Mail rows keep their independent controls inside the gridcell.
 - `src/lib/components/ui/AGENTS.md` — the setjoin UI primitive library (`src/lib/components/ui/`): Button, IconButton, Input, Select, Checkbox, Switch, Radio, Textarea, Tag, Badge, Avatar, Card, Tabs, SidebarItem, Menu, Tooltip, Resizer, SplitPane, Dialog, ConfirmDestructive, Toast/toast service, Spinner, ListSkeleton, Progress, EmptyState, Pagination, DateTimePicker, Table, Slider, plus helper modules (avatarHash, tag colors, table sort, pagination math, splitMath, datetime utils, tooltipPosition, toasts service). Token-only styling, scoped styles, Vitest tests.
 - `src/lib/components/mail/` — M3 mail-kit presentational components: `MailRow` (3-line row + hover action cluster), `MailSidebar` (7 fixed views + tag tree), `MessageList` (threaded/flat list shell), `ReadingPane` (toolbar + body + inline reply), `MessageCard` (one collapsible conversation card; owns body render + attachment preview dialog), `SenderCard` (sender people-pane popover). Built on M1 primitives; emit intent via callbacks; receive all data via props.

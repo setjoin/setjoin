@@ -43,8 +43,8 @@ let mounted: { unmount: () => void } | null = null;
 async function mount() {
   mounted = await renderAsUser(Page, {}, { isAdmin: true, userId: 71 });
   grant();
-  await fireEvent.click(await screen.findByRole('button', { name: 'Documents' }));
   await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#17 · partial'));
+  await fireEvent.click(screen.getByRole('button', { name: 'Documents' }));
 }
 
 beforeEach(() => {
@@ -175,5 +175,181 @@ describe('Exchange T52 assessment selection', () => {
     await tick();
     expect(api.audit).not.toHaveBeenCalled();
     expect(screen.queryByText('1 claim snapshot(s) · 2 evidence row(s)')).not.toBeInTheDocument();
+  });
+  async function mountWithDelete() {
+    mounted = await renderAsUser(Page, {}, { isAdmin: true, userId: 71 });
+    grant([...permissions, 'exchange.assessment.delete']);
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#17 · partial'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Documents' }));
+  }
+
+  async function prepareDecision(options: { decision?: 'accepted' | 'waived'; reason?: string; waiver?: string } = {}) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Mappings' }));
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Capability' }), { target: { value: 'EX-CALENDAR-VISIBILITY' } });
+    if (options.decision) await fireEvent.change(screen.getByRole('combobox', { name: 'Decision' }), { target: { value: options.decision } });
+    if (options.waiver !== undefined) await fireEvent.input(screen.getByLabelText('Waiver expiry (UTC)'), { target: { value: options.waiver } });
+    await fireEvent.input(screen.getByRole('textbox', { name: 'Reason' }), { target: { value: options.reason ?? 'Synthetic rationale' } });
+  }
+
+  it('fails closed when a run read belongs to another project', async () => {
+    await mount();
+    api.runs.mockResolvedValueOnce([run]);
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), { target: { value: '10' } });
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(api.runs).toHaveBeenLastCalledWith(10, expect.anything());
+    expect(screen.queryByDisplayValue('#17 · partial')).not.toBeInTheDocument();
+  });
+
+  it('cancels a reviewed decision after same-turn grant loss and restore', async () => {
+    await mount();
+    await prepareDecision();
+    await fireEvent.click(screen.getByRole('button', { name: 'Record decision' }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    grant([]); grant(permissions);
+    await tick();
+    expect(screen.queryByRole('button', { name: 'Confirm decision' })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(api.decision).not.toHaveBeenCalled();
+  });
+
+  it('skips the post-ack reload when the source changes during a decision', async () => {
+    const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
+    api.decision.mockReturnValueOnce(promise);
+    await mount();
+    await prepareDecision();
+    await fireEvent.click(screen.getByRole('button', { name: 'Record decision' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Confirm decision' }));
+    await waitFor(() => expect(api.decision).toHaveBeenCalledTimes(1));
+    const loads = api.runs.mock.calls.length;
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Run' }), { target: { value: '14' } });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#14 · ready'));
+    resolve({ run_id: 17, capability_id: 'EX-CALENDAR-VISIBILITY', outcome_mapping: 'native', decision: 'accepted' });
+    await promise; await tick();
+    expect(api.runs).toHaveBeenCalledTimes(loads);
+    expect(screen.queryByText(/decision (recorded|saved|submitted|accepted|committed)/i)).not.toBeInTheDocument();
+  });
+
+  it('submits exact artifact, run and project deletion scopes', async () => {
+    api.delete.mockImplementation(async (project_id, payload) => ({ project_id, scope: payload.scope, run_id: payload.runId ?? null, artifact_id: payload.artifactId ?? null }));
+    await mountWithDelete();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    const cases = [
+      { scope: 'artifact', artifact: '42', reason: 'Synthetic artifact removal', expected: { scope: 'artifact', runId: 17, artifactId: 42, reason: 'Synthetic artifact removal' } },
+      { scope: 'run', reason: 'Synthetic run removal', expected: { scope: 'run', runId: 17, reason: 'Synthetic run removal' } },
+      { scope: 'project', reason: 'Synthetic project removal', expected: { scope: 'project', reason: 'Synthetic project removal' } },
+    ] as const;
+    for (const [index, item] of cases.entries()) {
+      await fireEvent.change(await screen.findByRole('combobox', { name: 'Scope' }), { target: { value: item.scope } });
+      if ('artifact' in item) await fireEvent.input(screen.getByRole('textbox', { name: /artifact/i }), { target: { value: item.artifact } });
+      await fireEvent.input(screen.getByRole('textbox', { name: /reason/i }), { target: { value: item.reason } });
+      await fireEvent.click(screen.getByRole('button', { name: /request/i }));
+      await fireEvent.click(await screen.findByRole('button', { name: /confirm/i }));
+      await waitFor(() => expect(api.delete).toHaveBeenCalledTimes(index + 1));
+      expect(api.delete.mock.calls[index]?.[0]).toBe(9);
+      expect(api.delete.mock.calls[index]?.[1]).toEqual(item.expected);
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(await screen.findByText('Deletion requested')).toBeInTheDocument();
+    }
+  });
+
+  it('discards an artifact deletion review after its run context changes', async () => {
+    await mountWithDelete();
+    await fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+    await fireEvent.change(await screen.findByRole('combobox', { name: 'Scope' }), { target: { value: 'artifact' } });
+    await fireEvent.input(screen.getByRole('textbox', { name: /artifact/i }), { target: { value: '42' } });
+    await fireEvent.input(screen.getByRole('textbox', { name: /reason/i }), { target: { value: 'Synthetic stale removal' } });
+    await fireEvent.click(screen.getByRole('button', { name: /request/i }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), { target: { value: '10' } });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#31 · failed'));
+    expect(screen.queryByRole('button', { name: 'Confirm deletion request' })).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(api.delete).not.toHaveBeenCalled();
+  });
+
+  it('rejects a malformed projection digest and recovers through explicit retry', async () => {
+    api.resolve.mockResolvedValueOnce({ ...resolution, projection_digest: 'malformed' }).mockResolvedValueOnce(resolution);
+    api.audit.mockResolvedValue(auditFor(17));
+    await mount();
+    await fireEvent.click(screen.getByRole('button', { name: 'Resolve claim snapshot' }));
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(api.audit).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#17 · partial'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Resolve claim snapshot' }));
+    await waitFor(() => expect(api.audit).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('Claim snapshot resolved')).toBeInTheDocument();
+  });
+
+  it('blocks an uncertain resolution read until an explicit retry', async () => {
+    api.resolve.mockRejectedValueOnce(new Error('Synthetic outage')).mockResolvedValueOnce(resolution);
+    api.audit.mockResolvedValue(auditFor(17));
+    await mount();
+    await fireEvent.click(screen.getByRole('button', { name: 'Resolve claim snapshot' }));
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(api.audit).not.toHaveBeenCalled();
+    expect(screen.queryByText('Claim snapshot resolved')).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#17 · partial'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Resolve claim snapshot' }));
+    await waitFor(() => expect(api.audit).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('Claim snapshot resolved')).toBeInTheDocument();
+  });
+
+  it('allows a retry after a rejected decision', async () => {
+    api.decision.mockRejectedValueOnce(Object.assign(new Error('Synthetic rejection'), { status: 400 })).mockResolvedValueOnce({ run_id: 17, capability_id: 'EX-CALENDAR-VISIBILITY', outcome_mapping: 'native', decision: 'accepted' });
+    await mount();
+    await prepareDecision();
+    await fireEvent.click(screen.getByRole('button', { name: 'Record decision' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Confirm decision' }));
+    await waitFor(() => expect(api.decision).toHaveBeenCalledTimes(1));
+    const retry = screen.getByRole('button', { name: 'Confirm decision' });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await fireEvent.click(retry);
+    await waitFor(() => expect(api.decision).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByText(/decision (recorded|saved|submitted|accepted|committed)/i)).toBeInTheDocument();
+  });
+
+  it('rejects an expired waiver and submits the corrected UTC ISO instant', async () => {
+    api.decision.mockResolvedValue({ run_id: 17, outcome_mapping: 'native', capability_id: 'EX-CALENDAR-VISIBILITY', decision: 'waived' });
+    await mount();
+    await prepareDecision({ decision: 'waived', reason: 'Synthetic waiver', waiver: '2000-01-01T00:00' });
+    const record = screen.getByRole('button', { name: 'Record decision' });
+    expect(record).toBeDisabled();
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    await fireEvent.input(screen.getByLabelText('Waiver expiry (UTC)'), { target: { value: '2099-01-02T03:04' } });
+    await waitFor(() => expect(record).toBeEnabled());
+    await fireEvent.click(record);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Confirm decision' }));
+    await waitFor(() => expect(api.decision).toHaveBeenCalledTimes(1));
+    expect(api.decision.mock.calls[0]?.[0]).toBe(17);
+    expect(api.decision.mock.calls[0]?.[1]).toEqual({ expectedGeneration: 2, capabilityId: 'EX-CALENDAR-VISIBILITY', outcomeMapping: 'native', decision: 'waived', reason: 'Synthetic waiver', waiverExpiresAt: '2099-01-02T03:04:00.000Z' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByText(/decision (recorded|saved|submitted|accepted|committed)/i)).toBeInTheDocument();
+  });
+
+  it('enforces the non-whitespace UTF-8 byte maximum on the decision reason', async () => {
+    await mount();
+    await fireEvent.click(screen.getByRole('button', { name: 'Mappings' }));
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Capability' }), { target: { value: 'EX-CALENDAR-VISIBILITY' } });
+    const reason = screen.getByRole('textbox', { name: 'Reason' });
+    await fireEvent.input(reason, { target: { value: 'é'.repeat(1025) } });
+    expect(screen.getByRole('button', { name: 'Record decision' })).toBeDisabled();
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    await fireEvent.input(reason, { target: { value: 'é'.repeat(1024) } });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Record decision' })).toBeEnabled());
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('does not admit a decision for an unsupported run state', async () => {
+    api.runs.mockResolvedValue([{ ...run, state: 'failed' }]);
+    mounted = await renderAsUser(Page, {}, { isAdmin: true, userId: 71 });
+    grant();
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Run' })).toHaveDisplayValue('#17 · failed'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Documents' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Mappings' }));
+    expect(screen.queryByRole('combobox', { name: 'Capability' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Record decision' })).not.toBeInTheDocument();
   });
 });

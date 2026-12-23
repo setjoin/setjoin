@@ -135,9 +135,11 @@
 	.error { color: var(--danger-fg); }
 	dl { display: grid; gap: var(--space-2); margin: 0; }
 	dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+
 	@media (max-width: 767px), (pointer: coarse) {
 		select, input, textarea, .confirmation :global(button) { min-height: var(--touch-target-min); white-space: normal; }
 	}
+
 	@media (forced-colors: active) {
 		select:focus-visible, input:focus-visible, textarea:focus-visible { outline-color: Highlight; }
 	}

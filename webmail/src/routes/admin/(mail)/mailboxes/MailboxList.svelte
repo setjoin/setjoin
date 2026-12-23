@@ -355,7 +355,7 @@
 </div>
 
 <style>
-	.sj-page { min-width: 0; max-width: 80rem; overflow-wrap: anywhere; }
+	.sj-page { min-width: 0; max-width: 150ch; overflow-wrap: anywhere; }
 	header, .actions, .issue { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 	header { justify-content: space-between; margin-bottom: var(--space-4); }
 	header .actions { align-items: end; min-width: 0; }
@@ -371,6 +371,7 @@
 	.mail-index { container-type: inline-size; }
 	.mail-index :global(.sj-table td) { white-space: normal; overflow-wrap: anywhere; }
 	.mail-index :global(.sj-table td:nth-child(2)) { max-width: 32ch; }
+
 	@container (max-width: 54rem) {
 		.mail-index :global(.sj-table thead) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 		.mail-index :global(.sj-table tbody), .mail-index :global(.sj-table) { display: block; }
@@ -378,9 +379,11 @@
 		.mail-index :global(.sj-table tbody td) { display: block; height: auto; padding: var(--space-1) 0; border: 0; max-width: none; }
 		.compact-label { display: inline; color: var(--text-secondary); margin-right: var(--space-2); }
 	}
+
 	@media (max-width: 767px), (pointer: coarse) {
-		.sj-page :global(.sj-btn), .form-group select { min-height: var(--touch-target-min); white-space: normal; }
+		.sj-page :global(.sj-btn), .form-group select { min-height: var(--touch-target-min); min-width: var(--touch-target-min); white-space: normal; }
 	}
+
 	@media (forced-colors: active) {
 		.form-group select:focus-visible { outline-color: Highlight; }
 		.mail-index :global(.sj-table tbody tr) { border-color: CanvasText; }

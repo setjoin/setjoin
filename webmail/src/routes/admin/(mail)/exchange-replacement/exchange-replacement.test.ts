@@ -60,7 +60,8 @@ describe('Exchange replacement unified admin page', () => {
   it('bounds the project name by UTF-8 bytes, including the valid 128-byte limit', async () => {
     const rendered = await renderAsUser(Page, {}, { isAdmin: true });
     grant(['exchange.assessment.read', 'exchange.assessment.run']);
-    await fireEvent.click(await screen.findByRole('button', { name: '评估运行' }));
+    await screen.findByText('#17 · partial');
+    await fireEvent.click(screen.getByRole('button', { name: '评估运行' }));
     await fireEvent.input(await screen.findByLabelText('域 ID'), { target: { value: '7' } });
     const name = screen.getByLabelText('新项目名称');
     const save = screen.getByRole('button', { name: '创建项目' });

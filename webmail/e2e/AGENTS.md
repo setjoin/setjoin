@@ -10,6 +10,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures and isolated policy setup](DOX.md#seeded-fixtures-fixturesseedsql)
 - [Approval workflows](DOX.md#approval-workflows) — isolated held mail, signed confirmation and policy persistence
+- [Assessment and mailbox operations](DOX.md#assessment-and-mailbox-operations) — run selection, transfer targets and keyboard confirmation
 - [Migration receipts](DOX.md#migration-receipts) — synthetic setup and recovery
 - [Calendar import receipts](DOX.md#calendar-import-receipts) and the four-event sample
 - [The rules that keep the suite deterministic, including personal and admin policy replay](DOX.md#the-rules-that-keep-the-suite-deterministic)

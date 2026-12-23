@@ -237,4 +237,147 @@ describe('admin mailboxes workflows', () => {
 		expect(screen.queryByText(/No mailboxes found/)).toBeNull();
 		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
 	});
+	const projectFolder = { id: 12, mailboxId: 7, name: 'Projects', path: 'Projects', role: '', totalCount: 4, unreadCount: 1 };
+
+	it('refuses a duplicate Enter create and preserves the folder input after a 400', async () => {
+		const pending = Promise.withResolvers<{ id: number }>();
+		api.createFolder.mockReturnValueOnce(pending.promise);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		expect(await dialog.findByText('Projects')).toBeVisible();
+		const input = dialog.getByPlaceholderText('New folder name');
+		await fireEvent.input(input, { target: { value: ' Finance ' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(api.createFolder).toHaveBeenCalledTimes(1);
+		expect(api.createFolder).toHaveBeenCalledWith(7, { name: 'Finance' }, guarded);
+		pending.reject(Object.assign(new Error('invalid folder name'), { status: 400 }));
+		expect(await dialog.findByRole('alert')).toBeVisible();
+		expect(dialog.queryByText('invalid folder name')).toBeNull();
+		expect(input).toHaveValue(' Finance ');
+		await waitFor(() => expect(dialog.getByRole('button', { name: 'Add folder' })).toBeEnabled());
+	});
+
+	it('stops a deletion when write permission is lost during the preflight read', async () => {
+		const preflight = Promise.withResolvers<unknown[]>();
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		const remove = await dialog.findByRole('button', { name: /Delete.*Projects/ });
+		await waitFor(() => expect(remove).toBeEnabled());
+		api.folders.mockReturnValueOnce(preflight.promise);
+		await fireEvent.click(remove);
+		const confirm = screen.getAllByRole('dialog').at(-1)!;
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete folder' }));
+		await waitFor(() => expect(api.folders).toHaveBeenCalledTimes(2));
+		grantPermissions(['domains.read', 'users.read', 'mail.export']);
+		await tick();
+		preflight.resolve([projectFolder]);
+		await preflight.promise;
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(api.deleteFolder).not.toHaveBeenCalled();
+		expect(screen.queryByText('Projects')).toBeNull();
+	});
+
+	it('cancels deletion when the folder path changes before confirmation', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		const remove = await dialog.findByRole('button', { name: /Delete.*Projects/ });
+		await waitFor(() => expect(remove).toBeEnabled());
+		await fireEvent.click(remove);
+		const confirm = screen.getAllByRole('dialog').at(-1)!;
+		api.folders.mockResolvedValueOnce([{ ...projectFolder, path: 'Projects/Renamed' }]);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete folder' }));
+		await waitFor(() => expect(screen.getAllByRole('dialog')).toHaveLength(1));
+		expect(api.deleteFolder).not.toHaveBeenCalled();
+		expect(await dialog.findByText('Projects/Renamed')).toBeVisible();
+		expect(dialog.getByRole('status')).toBeVisible();
+	});
+
+	it('bounds a rejected delete followed by a failed folder list and clears old rows', async () => {
+		api.folders.mockResolvedValueOnce([projectFolder]).mockResolvedValueOnce([projectFolder])
+			.mockRejectedValueOnce(new Error('folder list down'));
+		api.deleteFolder.mockRejectedValueOnce(new Error('delete failed'));
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		const remove = await dialog.findByRole('button', { name: /Delete.*Projects/ });
+		await waitFor(() => expect(remove).toBeEnabled());
+		await fireEvent.click(remove);
+		const confirm = screen.getAllByRole('dialog').at(-1)!;
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete folder' }));
+		await waitFor(() => expect(api.deleteFolder).toHaveBeenCalledWith(7, 12, guarded));
+		expect(await dialog.findByRole('alert')).toBeVisible();
+		expect(dialog.getByRole('status')).toBeVisible();
+		expect(dialog.queryByText('Projects')).toBeNull();
+		expect(dialog.queryByText(/delete failed|folder list down/)).toBeNull();
+		await waitFor(() => expect(dialog.getByRole('button', { name: 'Retry' })).toBeEnabled());
+	});
+
+	it('retries the owner directory and re-enables mailbox creation', async () => {
+		api.users.mockRejectedValueOnce(new Error('users unavailable'))
+			.mockResolvedValueOnce([{ id: 3, email: 'sample@example.test', displayName: 'Alice' }]);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions();
+		expect(await screen.findByText('Failed to load users.')).toBeVisible();
+		expect(screen.queryByText('users unavailable')).toBeNull();
+		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
+		const retry = screen.getByRole('button', { name: 'Reload users' });
+		await waitFor(() => expect(retry).toBeEnabled());
+		await fireEvent.click(retry);
+		await waitFor(() => expect(api.users).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'New mailbox' })).toBeEnabled());
+		expect(screen.queryByText('Failed to load users.')).toBeNull();
+		expect(api.users).toHaveBeenLastCalledWith(undefined, 50, 0, guarded);
+	});
+
+	it('closes the folder context when the current actor receives a folder 403', async () => {
+		await renderPage();
+		api.folders.mockRejectedValueOnce(Object.assign(new Error('forbidden folders'), { status: 403 }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.queryByText('forbidden folders')).toBeNull();
+		expect(api.folders).toHaveBeenCalledWith(7, guarded);
+	});
+
+	it('reloads folders on a second view after the first read fails', async () => {
+		api.folders.mockRejectedValueOnce(new Error('folder list down'))
+			.mockResolvedValueOnce([{ ...projectFolder, id: 15, name: 'Archive', path: 'Archive', totalCount: 1, unreadCount: 0 }]);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		let dialog = within(await screen.findByRole('dialog'));
+		expect(await dialog.findByRole('alert')).toBeVisible();
+		expect(dialog.queryByText('folder list down')).toBeNull();
+		await fireEvent.click(dialog.getAllByRole('button', { name: 'Close' }).at(-1)!);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		dialog = within(await screen.findByRole('dialog'));
+		expect(await dialog.findByText('Archive')).toBeVisible();
+		expect(dialog.queryByRole('alert')).toBeNull();
+		expect(api.folders.mock.calls.map(([id]) => id)).toEqual([7, 7]);
+	});
+
+	it('invalidates a stale mailbox lookup when a newer search resolves', async () => {
+		const stale = Promise.withResolvers<unknown[]>();
+		const older = { ...mailbox, id: 21, userId: 4, userEmail: 'older@example.test', email: 'older@example.test', displayName: 'Older' };
+		const newer = { ...mailbox, id: 22, userId: 5, userEmail: 'newer@example.test', email: 'newer@example.test', displayName: 'Newer' };
+		await renderPage();
+		api.list.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([newer]);
+		const search = screen.getByPlaceholderText('Search mailboxes…');
+		await fireEvent.input(search, { target: { value: 'older' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		await fireEvent.input(search, { target: { value: 'newer' } });
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
+		expect(await screen.findByText(newer.email)).toBeVisible();
+		stale.resolve([older]);
+		await stale.promise;
+		await tick();
+		expect(screen.queryByText(older.email)).toBeNull();
+		expect(screen.getByText(newer.email)).toBeVisible();
+		expect(screen.queryByText(mailbox.email)).toBeNull();
+	});
 });

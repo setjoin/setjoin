@@ -177,9 +177,11 @@
   [role="alert"] { color: var(--danger-fg); }
   .decision-actions { display: flex; justify-content: flex-end; gap: var(--space-2); flex-wrap: wrap; }
   select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
   @media (max-width: 767px), (pointer: coarse) {
     select, textarea, input, .decision-actions :global(button) { min-height: var(--touch-target-min); white-space: normal; }
   }
+
   @media (forced-colors: active) {
     select:focus-visible, input:focus-visible, textarea:focus-visible { outline-color: Highlight; }
   }
