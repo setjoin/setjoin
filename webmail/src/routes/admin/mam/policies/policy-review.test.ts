@@ -116,6 +116,43 @@ describe('admin MAM policy review states', () => {
 		expect(screen.queryByText(/removed policy key/i)).not.toBeInTheDocument();
 	});
 
+	it('saves a policy key and value that the service accepts verbatim', async () => {
+		const key = 'pin/a+b <&>';
+		const value = '<b>&é</b>\u2028' + 'v'.repeat(280);
+		api.list
+			.mockResolvedValueOnce({ global: [], groups: [] })
+			.mockResolvedValueOnce({ global: [{ ...globalPolicy, policy_key: key, policy_value: value }], groups: [] });
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save global policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing global form');
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: key } });
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value } });
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ [key]: value }, expect.any(Function)));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(await screen.findByRole('status')).toHaveTextContent(/global policy saved and confirmed/i);
+	});
+
+	it('clears a stored global row whose key and value the old format rule refused', async () => {
+		const key = 'pin/a+b <&>';
+		const value = '<b>&é</b>\u2028' + 'v'.repeat(280);
+		const stored = { ...globalPolicy, policy_key: key, policy_value: value };
+		api.list
+			.mockResolvedValueOnce({ global: [stored], groups: [] })
+			.mockResolvedValueOnce({ global: [{ ...stored, policy_value: '' }], groups: [] });
+		await mountPolicies();
+		const row = await screen.findByRole('row', { name: /pin\/a\+b/ });
+		await fireEvent.click(within(row).getByRole('button', { name: /clear value/i }));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent(key);
+		await fireEvent.click(within(dialog).getByRole('button', { name: /clear value/i }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledWith({ [key]: '' }, expect.any(Function)));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(await screen.findByRole('status')).toHaveTextContent(/value cleared.*key is retained.*empty value/i);
+		expect(await screen.findByRole('row', { name: /pin\/a\+b/ })).toHaveTextContent(/empty value retained/i);
+	});
+
 	it('shows group scope and inheritance before removal and cancel leaves it untouched', async () => {
 		api.list.mockResolvedValue({ global: [], groups: [groupPolicy] });
 		await mountPolicies();
@@ -138,7 +175,7 @@ describe('admin MAM policy review states', () => {
 		expect(await screen.findByRole('row', { name: /require_pin/i })).toBeInTheDocument();
 	});
 
-	it.each(['0', '-1', ' 42', '1e2', '04', '1.5', '9007199254740992'])(
+	it.each([' 42', '1e2', '04', '1.5', '9007199254740992', '+1', '-0'])(
 		'keeps an invalid group ID %s editable and associated with its error',
 		async (badId) => {
 			api.list.mockResolvedValue({ global: [], groups: [] });
@@ -154,10 +191,49 @@ describe('admin MAM policy review states', () => {
 			await waitFor(() => expect(id).toHaveFocus());
 			expect(id).toHaveValue(badId);
 			expect(id).toHaveAttribute('aria-invalid', 'true');
-			expect(id).toHaveAccessibleDescription(/positive|whole number/i);
+			expect(id).toHaveAccessibleDescription(/whole number/i);
+			expect(id).not.toHaveAccessibleDescription(/positive/i);
 			expect(api.setGroup).not.toHaveBeenCalled();
 		}
 	);
+
+	it.each(['0', '-5'])('saves a group policy for group ID %s', async (groupId) => {
+		const id = Number(groupId);
+		api.list
+			.mockResolvedValueOnce({ global: [], groups: [] })
+			.mockResolvedValueOnce({ global: [], groups: [{ ...groupPolicy, group_id: id, policy_value: 'true' }] });
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save group policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing group form');
+		for (const [name, value] of [['Group ID', groupId], ['Policy key', 'require_pin'], ['Policy value', 'true']]) {
+			await fireEvent.input(within(form).getByRole('textbox', { name }), { target: { value } });
+		}
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', id, { require_pin: 'true' }, expect.any(Function)));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(await screen.findByRole('status')).toHaveTextContent(/group policy saved and confirmed/i);
+	});
+
+	it.each([
+		{ label: 'zero group ID', type: 'department', id: 0 },
+		{ label: 'negative group ID', type: 'role', id: -5 },
+		{ label: 'legacy group type', type: 'security_group', id: 7 },
+	])('opens removal for a stored $label row and confirms against its exact target', async ({ type, id }) => {
+		const row: MAMGroupPolicyItem = { ...groupPolicy, id: 99, group_type: type, group_id: id };
+		api.list
+			.mockResolvedValueOnce({ global: [], groups: [row] })
+			.mockResolvedValueOnce({ global: [], groups: [] });
+		await mountPolicies();
+		const tableRow = await screen.findByRole('row', { name: /require_pin/i });
+		await fireEvent.click(within(tableRow).getByRole('button', { name: /^remove\b/i }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Remove group policy' }));
+		await waitFor(() => expect(api.unsetGroup).toHaveBeenCalledExactlyOnceWith(type, id, 'require_pin', expect.any(Function)));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(await screen.findByRole('status')).toHaveTextContent(/group policy removed and confirmed/i);
+	});
 
 	it('verifies exact group and key removal and does not submit twice', async () => {
 		const other = { ...groupPolicy, id: 3, group_id: 43 };

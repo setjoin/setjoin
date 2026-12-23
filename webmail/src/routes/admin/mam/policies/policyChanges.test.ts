@@ -22,6 +22,9 @@ const globalSave: PolicyChange = { scope: 'global', action: 'save', key: 'requir
 const globalClear: PolicyChange = { scope: 'global', action: 'clear', key: 'require_pin', value: 'true' };
 const groupSave: PolicyChange = { scope: 'group', groupType: 'department', groupId: 42, action: 'save', key: 'require_pin', value: 'true' };
 const groupRemove: PolicyChange = { scope: 'group', groupType: 'department', groupId: 42, action: 'remove', key: 'require_pin', value: 'false' };
+const escapedKey = 'pin/a+b <&>';
+const htmlValue = '<b>&é</b>\u2028';
+const longValue = 'v'.repeat(257);
 
 describe('supportedGroup', () => {
 	it('accepts only writable group types', () => {
@@ -29,6 +32,7 @@ describe('supportedGroup', () => {
 		expect(supportedGroup('domain')).toBe(true);
 		expect(supportedGroup('role')).toBe(true);
 		expect(supportedGroup('team')).toBe(false);
+		expect(supportedGroup('security_group')).toBe(false);
 		expect(supportedGroup('Department')).toBe(false);
 		expect(supportedGroup('')).toBe(false);
 	});
@@ -51,32 +55,47 @@ describe('allowedChange', () => {
 		expect(allowedChange(globalClear, list([item('require_pin', '   ')]))).toBe(false);
 		expect(allowedChange(globalClear, list([]))).toBe(false);
 	});
-	it('rejects unsafe save inputs in global and group form', () => {
-		const cases: Array<[string, string]> = [
-			['', 'value'],
-			['bad key', 'value'],
-			['a'.repeat(129), 'value'],
-			['require_pin', ''],
-			['require_pin', '   '],
-			['require_pin', 'v'.repeat(257)],
-		];
-		for (const [key, value] of cases) {
+	it('rejects only empty save inputs in global and group form', () => {
+		for (const [key, value] of [['', 'value'], ['require_pin', '']]) {
 			expect(allowedChange({ scope: 'global', action: 'save', key, value }, list())).toBe(false);
 			expect(allowedChange({ scope: 'group', groupType: 'department', groupId: 42, action: 'save', key, value }, list())).toBe(false);
 		}
 	});
-	it('protects legacy rows while leaving other safe keys editable', () => {
-		const badKeyGlobal = list([item('legacy key', 'true')]);
-		const badKeyGroup = list([], [groupItem('department', 42, 'legacy key', 'false')]);
-		const badValueGroup = list([], [groupItem('department', 42, 'require_pin', 'v'.repeat(257))]);
-		expect(allowedChange({ scope: 'global', action: 'save', key: 'legacy key', value: 'on' }, badKeyGlobal)).toBe(false);
-		expect(allowedChange({ ...globalClear, value: 'v'.repeat(257) }, list([item('require_pin', 'v'.repeat(257))]))).toBe(false);
-		expect(allowedChange({ ...groupSave, key: 'legacy key' }, badKeyGroup)).toBe(false);
-		expect(allowedChange({ ...groupRemove, value: 'v'.repeat(257) }, badValueGroup)).toBe(false);
-		expect(allowedChange({ scope: 'global', action: 'save', key: 'safe_key', value: 'on' }, badKeyGlobal)).toBe(true);
-		expect(allowedChange({ ...groupSave, key: 'safe_key' }, badValueGroup)).toBe(true);
+	it('accepts service-legal keys and values that the old format rule refused', () => {
+		for (const [key, value] of [
+			[escapedKey, 'yes'],
+			[escapedKey, htmlValue],
+			['with space', 'value with space'],
+			['a'.repeat(129), 'value'],
+			['require_pin', '   '],
+			['require_pin', longValue],
+			['ключ', 'значение'],
+		]) {
+			expect(allowedChange({ scope: 'global', action: 'save', key, value }, list())).toBe(true);
+			expect(allowedChange({ scope: 'group', groupType: 'department', groupId: 42, action: 'save', key, value }, list())).toBe(true);
+		}
 	});
-	it('rejects unsupported actions, group types and unsafe IDs', () => {
+	it('allows editing, clearing and removing legacy service rows verbatim', () => {
+		const legacyGlobal = list([item(escapedKey, htmlValue)]);
+		expect(allowedChange({ scope: 'global', action: 'save', key: escapedKey, value: 'on' }, legacyGlobal)).toBe(true);
+		expect(allowedChange({ scope: 'global', action: 'clear', key: escapedKey, value: htmlValue }, legacyGlobal)).toBe(true);
+		expect(allowedChange({ scope: 'global', action: 'save', key: 'require_pin', value: 'on' }, list([item('require_pin', longValue)]))).toBe(true);
+		expect(allowedChange({ scope: 'global', action: 'clear', key: 'require_pin', value: longValue }, list([item('require_pin', longValue)]))).toBe(true);
+		expect(allowedChange({ scope: 'global', action: 'clear', key: '', value: 'stored-empty-key' }, list([item('', 'stored-empty-key')]))).toBe(true);
+
+		const legacyGroup = list([], [groupItem('department', 42, escapedKey, htmlValue)]);
+		expect(allowedChange({ scope: 'group', groupType: 'department', groupId: 42, action: 'save', key: escapedKey, value: 'on' }, legacyGroup)).toBe(true);
+		expect(allowedChange({ scope: 'group', groupType: 'department', groupId: 42, action: 'remove', key: escapedKey, value: htmlValue }, legacyGroup)).toBe(true);
+		expect(allowedChange({ ...groupRemove, key: 'require_pin', value: longValue }, list([], [groupItem('department', 42, 'require_pin', longValue)]))).toBe(true);
+		expect(allowedChange({ ...groupSave, key: 'safe_key', value: 'on' }, list([], [groupItem('department', 42, 'require_pin', longValue)]))).toBe(true);
+	});
+	it('does not offer changes when the stored identity is ambiguous', () => {
+		const duplicateGlobals = list([item('require_pin', 'true', 1), item('require_pin', 'true', 2)]);
+		expect(allowedChange(globalSave, duplicateGlobals)).toBe(false);
+		expect(allowedChange(globalClear, duplicateGlobals)).toBe(false);
+		expect(allowedChange(globalSave, list([item('require_pin', 'true')]))).toBe(true);
+	});
+	it('rejects unsupported actions, writable-invalid group types and non-integer IDs', () => {
 		const current = list([item('require_pin', 'true')], [
 			groupItem('department', 42, 'require_pin', 'false'),
 			groupItem('team', 42, 'require_pin', 'false'),
@@ -84,11 +103,23 @@ describe('allowedChange', () => {
 		expect(allowedChange({ scope: 'global', action: 'remove', key: 'require_pin', value: 'true' }, current)).toBe(false);
 		expect(allowedChange({ scope: 'group', groupType: 'department', groupId: 42, action: 'clear', key: 'require_pin', value: 'false' }, current)).toBe(false);
 		expect(allowedChange({ ...groupSave, groupType: 'team' }, current)).toBe(false);
+		expect(allowedChange({ ...groupSave, groupType: 'security_group' }, current)).toBe(false);
 		expect(allowedChange({ ...groupSave, groupType: 'Department' }, current)).toBe(false);
-		for (const groupId of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+		for (const groupId of [1.5, Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1]) {
 			expect(allowedChange({ ...groupSave, groupId }, current)).toBe(false);
 		}
 		expect(allowedChange({ ...groupSave, groupId: Number.MAX_SAFE_INTEGER }, list([], [groupItem('department', Number.MAX_SAFE_INTEGER, 'require_pin', 'false')]))).toBe(true);
+	});
+	it('accepts zero and negative group IDs for save and removal', () => {
+		for (const groupId of [0, -1, -5, Number.MIN_SAFE_INTEGER]) {
+			expect(allowedChange({ ...groupSave, groupId }, list())).toBe(true);
+			expect(allowedChange({ ...groupRemove, groupId }, list([], [groupItem('department', groupId, 'require_pin', 'false')]))).toBe(true);
+		}
+	});
+	it('removes a stored legacy group type that the write endpoint does not accept', () => {
+		const legacy = list([], [groupItem('security_group', 7, 'require_pin', 'false')]);
+		expect(allowedChange({ ...groupRemove, groupType: 'security_group', groupId: 7 }, legacy)).toBe(true);
+		expect(readBack({ ...groupRemove, groupType: 'security_group', groupId: 7 }, list())).toBe(true);
 	});
 	it('requires exact group ID and value identity for remove', () => {
 		const current = list([], [groupItem('department', 42, 'require_pin', 'false')]);
@@ -108,6 +139,15 @@ describe('readBack', () => {
 		expect(readBack(groupSave, list([], [groupItem('department', 42, 'require_pin', 'true')]))).toBe(true);
 		expect(readBack(groupSave, list([], [groupItem('department', 42, 'require_pin', 'false')]))).toBe(false);
 		expect(readBack(groupSave, list([], [groupItem('department', 43, 'require_pin', 'true')]))).toBe(false);
+	});
+	it('reads back legacy keys, values and zero/negative group IDs verbatim', () => {
+		expect(readBack({ scope: 'global', action: 'save', key: escapedKey, value: htmlValue }, list([item(escapedKey, htmlValue)]))).toBe(true);
+		expect(readBack({ scope: 'global', action: 'clear', key: escapedKey, value: htmlValue }, list([item(escapedKey, '')]))).toBe(true);
+		expect(readBack({ scope: 'global', action: 'save', key: 'require_pin', value: longValue }, list([item('require_pin', longValue)]))).toBe(true);
+		expect(readBack({ ...groupSave, groupId: 0, key: escapedKey, value: longValue }, list([], [groupItem('department', 0, escapedKey, longValue)]))).toBe(true);
+		expect(readBack({ ...groupSave, groupId: -5 }, list([], [groupItem('department', -5, 'require_pin', 'true')]))).toBe(true);
+		expect(readBack({ ...groupRemove, groupId: -5 }, list([], []))).toBe(true);
+		expect(readBack({ ...groupRemove, groupId: 0 }, list([], []))).toBe(true);
 	});
 	it('requires empty value retention after global clear', () => {
 		expect(readBack(globalClear, list([item('require_pin', '')]))).toBe(true);
@@ -153,6 +193,23 @@ describe('applyChange', () => {
 		expect(api.unsetGroup).toHaveBeenCalledWith('department', 42, 'require_pin');
 		expect(api.setGlobal).not.toHaveBeenCalled();
 		expect(api.setGroup).toHaveBeenCalledTimes(1);
+	});
+	it('forwards legacy keys and zero/negative/legacy group targets verbatim', async () => {
+		api.setGlobal.mockResolvedValue({ status: 'ok' });
+		api.setGroup.mockResolvedValue({ status: 'ok' });
+		api.unsetGroup.mockResolvedValue({ status: 'removed' });
+		await expect(applyChange({ scope: 'global', action: 'save', key: escapedKey, value: htmlValue })).resolves.toBe(true);
+		expect(api.setGlobal).toHaveBeenLastCalledWith({ [escapedKey]: htmlValue });
+		await expect(applyChange({ scope: 'global', action: 'clear', key: escapedKey, value: htmlValue })).resolves.toBe(true);
+		expect(api.setGlobal).toHaveBeenLastCalledWith({ [escapedKey]: '' });
+		await expect(applyChange({ ...groupSave, groupId: 0, key: escapedKey, value: longValue })).resolves.toBe(true);
+		expect(api.setGroup).toHaveBeenLastCalledWith('department', 0, { [escapedKey]: longValue });
+		await expect(applyChange({ ...groupSave, groupId: -5 })).resolves.toBe(true);
+		expect(api.setGroup).toHaveBeenLastCalledWith('department', -5, { require_pin: 'true' });
+		await expect(applyChange({ ...groupRemove, groupId: 0, key: escapedKey, value: htmlValue })).resolves.toBe(true);
+		expect(api.unsetGroup).toHaveBeenLastCalledWith('department', 0, escapedKey);
+		await expect(applyChange({ ...groupRemove, groupType: 'security_group', groupId: -5 })).resolves.toBe(true);
+		expect(api.unsetGroup).toHaveBeenLastCalledWith('security_group', -5, 'require_pin');
 	});
 	it('forwards the active screen to each policy mutation', async () => {
 		const current = () => true;

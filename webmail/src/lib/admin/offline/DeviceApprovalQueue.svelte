@@ -6,7 +6,7 @@
 
 <script lang="ts">
   import { tick, onDestroy, untrack } from 'svelte';
-  import { t, locale, localeCode } from '$lib/i18n';
+  import { t, formatNumber, formatRelativeTime, localeCode } from '$lib/i18n';
   import { Button, Badge, Card, Input, EmptyState, Spinner, Dialog, IconButton, Pagination } from '$lib/components/ui';
   import {
     adminOfflineApproveDevice, adminOfflineDenyDevice, adminOfflineRevokeDevice, adminOfflineWipeDevice,
@@ -65,9 +65,9 @@
   const currentPage = $derived(Math.min(Math.max(1, page), totalPages));
   const pagedDevices = $derived(visibleDevices.slice((currentPage - 1) * pageSizeLocal, currentPage * pageSizeLocal));
   const showPager = $derived(totalDevices > pageSizeLocal);
-  const revokeNameMatch = $derived(revokeTarget !== null && hasVerifiedName(revokeTarget) && revokeInput === revokeTarget.device_name);
-  const wipeNameMatch = $derived(wipeTarget !== null && hasVerifiedName(wipeTarget) && wipeInput === wipeTarget.device_name);
-  function fmt(n: number): string { return new Intl.NumberFormat($locale).format(n); }
+  const revokeNameMatch = $derived(revokeTarget !== null && revokeInput === deviceLabel(revokeTarget));
+  const wipeNameMatch = $derived(wipeTarget !== null && wipeInput === deviceLabel(wipeTarget));
+  function fmt(n: number): string { return formatNumber(n); }
   const showingText = $derived(hasCurrentList && showPager ? t('admin.offline.devices.showing_of', { shown: fmt(pagedDevices.length), total: fmt(totalDevices) }) : '');
   const countText = $derived(hasCurrentList ? t('admin.offline.devices.count', { n: String(totalDevices) }) : '');
 
@@ -135,9 +135,6 @@
     return Number.isSafeInteger(device.id) && device.id > 0 && Number.isSafeInteger(device.user_id) && device.user_id > 0
       && (platforms as readonly string[]).includes(device.platform) && (states as readonly string[]).includes(device.offline_approval);
   }
-  function hasVerifiedName(device: OfflinePendingDevice): boolean {
-    return typeof device.device_name === 'string' && device.device_name.trim().length > 0;
-  }
   function userLabel(device: OfflinePendingDevice): string {
     const email = device.user_email;
     return typeof email === 'string' && email.trim() !== '' ? email : t('admin.offline_review.action_user_id', { id: String(device.user_id) });
@@ -153,7 +150,7 @@
   }
   function writableCurrent(device: OfflinePendingDevice): OfflinePendingDevice | null {
     if (!hasCurrentList || !canWrite || destroyed || isCurrent?.() === false || unavailableId === device.id) return null;
-    if (!isUsableDevice(device) || !hasVerifiedName(device)) return null;
+    if (!isUsableDevice(device)) return null;
     const current = devices.find((row) => row.id === device.id);
     return current && sameRecord(current, device) ? current : null;
   }
@@ -186,11 +183,10 @@
     if (Number.isNaN(timestamp)) return unavailable;
     const diff = (Date.now() - timestamp) / 1000;
     try {
-      const rtf = new Intl.RelativeTimeFormat($locale, { numeric: 'always' });
-      if (Math.abs(diff) < 60) return rtf.format(-Math.round(diff), 'second');
-      if (Math.abs(diff) < 3600) return rtf.format(-Math.round(diff / 60), 'minute');
-      if (Math.abs(diff) < 86400) return rtf.format(-Math.round(diff / 3600), 'hour');
-      return rtf.format(-Math.round(diff / 86400), 'day');
+      if (Math.abs(diff) < 60) return formatRelativeTime(-Math.round(diff), 'second');
+      if (Math.abs(diff) < 3600) return formatRelativeTime(-Math.round(diff / 60), 'minute');
+      if (Math.abs(diff) < 86400) return formatRelativeTime(-Math.round(diff / 3600), 'hour');
+      return formatRelativeTime(-Math.round(diff / 86400), 'day');
     } catch { return unavailable; }
   }
 

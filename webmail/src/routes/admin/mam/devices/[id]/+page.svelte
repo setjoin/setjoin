@@ -9,7 +9,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
-	import { Button, Input, ListSkeleton } from '$lib/components/ui';
+	import { Badge, Button, Input, ListSkeleton } from '$lib/components/ui';
 	import {
 		adminMAMGetDeviceEvents,
 		adminMAMListDevices,
@@ -19,6 +19,7 @@
 	import { deviceAccess, requestDeviceAction } from '../deviceAccess';
 	import { commandFailure, readHistory, readRegistry, registryNumber } from '../deviceReview';
 	import DeviceConfirmation from '../DeviceConfirmation.svelte';
+	import { complianceVariant, severityVariant } from '../devicePresentation';
 	import { policyProblem } from '../../policyFields';
 
 	type ActionKind = 'lock' | 'unlock' | 'policy';
@@ -75,20 +76,19 @@
 		? t('admin.device_review.detail_action_unavailable')
 		: t('admin.device_review.detail_action_rejected'));
 	function problemText(problem: Exclude<PolicyProblem, null>): string {
-		if (problem === 'keyEmpty') return t('admin.policy_review.keyEmpty');
-		if (problem === 'keyLength') return t('admin.policy_review.keyLength');
-		if (problem === 'keyFormat') return t('admin.policy_review.keyFormat');
-		if (problem === 'valueEmpty') return t('admin.policy_review.valueEmpty');
-		return t('admin.policy_review.valueLength');
+		return t(problem === 'keyEmpty' ? 'admin.policy_review.keyEmpty' : 'admin.policy_review.valueEmpty');
 	}
 
 	function formatDate(value: string): string {
 		const date = new SvelteDate(value);
 		return Number.isNaN(date.getTime()) ? '–' : date.toLocaleString(localeCode());
 	}
-	function severityClass(severity: string): string {
-		if (severity === 'critical' || severity === 'error') return 'badge-red';
-		return severity === 'warn' ? 'badge-orange' : 'badge-gray';
+	function complianceLabel(value: string): string {
+		if (value === 'compliant') return t('admin.device_review.detail_compliant');
+		if (value === 'non_compliant') return t('admin.device_review.detail_non_compliant');
+		if (value === 'grace') return t('admin.device_review.detail_grace');
+		if (value === 'quarantined') return t('admin.device_review.detail_quarantined');
+		return value || '–';
 	}
 	function clearLocal() {
 		registry = { kind: 'idle' };
@@ -298,23 +298,11 @@
 					<div><dt>{t('admin.device_review.detail_last_checkin')}</dt><dd>{registry.device.last_checkin_at ? formatDate(registry.device.last_checkin_at) : t('admin.device_review.detail_never')}</dd></div>
 					<div>
 						<dt>{t('admin.device_review.detail_compliance')}</dt>
-						<dd>
-							{#if registry.device.compliance_status === 'compliant'}
-								<span class="badge badge-green">{t('admin.device_review.detail_compliant')}</span>
-							{:else if registry.device.compliance_status === 'non_compliant'}
-								<span class="badge badge-red">{t('admin.device_review.detail_non_compliant')}</span>
-							{:else if registry.device.compliance_status === 'grace'}
-								<span class="badge badge-orange">{t('admin.device_review.detail_grace')}</span>
-							{:else if registry.device.compliance_status === 'quarantined'}
-								<span class="badge badge-red">{t('admin.device_review.detail_quarantined')}</span>
-							{:else}
-								<span class="badge badge-gray">{registry.device.compliance_status || '–'}</span>
-							{/if}
-						</dd>
+						<dd><Badge variant={complianceVariant(registry.device.compliance_status)} dot={true} label={complianceLabel(registry.device.compliance_status)} /></dd>
 					</div>
 					<div>
 						<dt>{t('admin.device_review.detail_wipe_status')}</dt>
-						<dd>{#if registry.device.wipe_requested}<span class="badge badge-orange">{t('admin.device_review.detail_wipe_pending')}</span>{:else}<span class="badge badge-gray">{t('admin.device_review.detail_wipe_none')}</span>{/if}</dd>
+						<dd>{#if registry.device.wipe_requested}<Badge variant="warning" dot={true} label={t('admin.device_review.detail_wipe_pending')} />{:else}<Badge variant="neutral" label={t('admin.device_review.detail_wipe_none')} />{/if}</dd>
 					</div>
 				</dl>
 				<div class="device-actions">
@@ -382,7 +370,7 @@
 									{#each history.items as evt, index (`event-${history.request}-${index}`)}
 										<tr>
 											<td class="strong">{evt.event_type}</td>
-											<td><span class="badge {severityClass(evt.severity)}">{evt.severity}</span></td>
+											<td><Badge variant={severityVariant(evt.severity)} dot={true} label={evt.severity} /></td>
 											<td class="event-details">{evt.details ? JSON.stringify(evt.details) : '–'}</td>
 											<td class="muted small">{formatDate(evt.occurred_at)}</td>
 										</tr>
@@ -439,7 +427,7 @@
 	table { border-collapse: collapse; width: 100%; }
 	th, td { text-align: start; padding: var(--space-2); border-block-end: thin solid var(--border-default); min-width: 15ch; }
 	.event-details { min-width: 23ch; max-width: 52ch; font-size: var(--text-sm); }
-	.back-link:focus-visible, .table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: calc(-1 * var(--space-1)); box-shadow: var(--focus-ring); }
+	.back-link:focus-visible, .table-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 	@media (max-width: 48rem), (pointer: coarse) {
 		.device-review :global(button), .policy-form :global(input), .back-link { min-height: var(--touch-target-min); min-width: var(--touch-target-min); }
@@ -447,6 +435,6 @@
 
 	@media (forced-colors: active) {
 		.back-link { color: LinkText; }
-		.back-link:focus-visible, .table-scroll:focus-visible { outline-color: Highlight; }
+		.back-link:focus-visible, .table-scroll:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
 	}
 </style>

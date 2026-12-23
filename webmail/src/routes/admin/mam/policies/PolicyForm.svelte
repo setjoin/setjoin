@@ -1,8 +1,10 @@
+<svelte:options runes={true} />
+
 <script lang="ts">
   import { Button, Input } from '$lib/components/ui';
   import type { MAMPolicyListResponse } from '$lib/admin/client';
   import { t } from '$lib/i18n';
-  import { parseGroupId, policyProblem } from '../policyFields';
+  import { parseGroupId, policyProblem, type PolicyProblem } from '../policyFields';
   import { allowedChange, supportedGroup, type PolicyChange } from './policyChanges';
 
   interface Props {
@@ -14,14 +16,9 @@
 
   let { scope, current, disabled, onSave }: Props = $props();
 
-  type Problem = 'keyEmpty' | 'keyLength' | 'keyFormat' | 'valueEmpty' | 'valueLength';
-
-  function problemText(problem: Problem): string {
+  function problemText(problem: PolicyProblem): string {
     if (problem === 'keyEmpty') return t('admin.policy_review.keyEmpty');
-    if (problem === 'keyLength') return t('admin.policy_review.keyLength');
-    if (problem === 'keyFormat') return t('admin.policy_review.keyFormat');
-    if (problem === 'valueEmpty') return t('admin.policy_review.valueEmpty');
-    return t('admin.policy_review.valueLength');
+    return t('admin.policy_review.valueEmpty');
   }
 
   function focusField(id: string): void {
@@ -40,7 +37,7 @@
     globalValueError = '';
     let firstInvalid = '';
     const problem = policyProblem(globalKey, globalValue);
-    if (problem === 'valueEmpty' || problem === 'valueLength') {
+    if (problem === 'valueEmpty') {
       globalValueError = problemText(problem);
       firstInvalid = 'policy-global-value';
     } else if (problem) {
@@ -84,7 +81,7 @@
       if (!firstInvalid) firstInvalid = 'policy-group-id';
     }
     const problem = policyProblem(groupKey, groupValue);
-    if (problem === 'valueEmpty' || problem === 'valueLength') {
+    if (problem === 'valueEmpty') {
       groupValueError = problemText(problem);
       if (!firstInvalid) firstInvalid = 'policy-group-value';
     } else if (problem) {
@@ -139,7 +136,7 @@
           <span class="policy-form__error" id="policy-group-type-error">{typeError}</span>
         {/if}
       </div>
-      <Input id="policy-group-id" label={t('admin.policy_review.form_groupId')} type="text" inputmode="numeric"
+      <Input id="policy-group-id" label={t('admin.policy_review.form_groupId')} type="text"
         bind:value={groupId} error={groupIdError} disabled={disabled}
         autocomplete="off" spellcheck={false} class="policy-form__control"
         oninput={() => { groupIdError = ''; }} />

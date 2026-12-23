@@ -1,16 +1,17 @@
 <svelte:options runes={true} />
 
 <script lang='ts'>
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { SvelteDate, SvelteSet } from 'svelte/reactivity';
 	import { adminMAMListDevices, type MAMDevice } from '$lib/admin/client';
 	import { localeCode, t } from '$lib/i18n';
-	import { Button, Checkbox, ListSkeleton } from '$lib/components/ui';
+	import { Badge, Button, Checkbox, ListSkeleton } from '$lib/components/ui';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import DeviceConfirmation from './DeviceConfirmation.svelte';
 	import { deviceAccess, requestDeviceAction } from './deviceAccess';
 	import { readRegistry, commandFailure } from './deviceReview';
+	import { complianceVariant } from './devicePresentation';
 
 	type Action = 'lock' | 'unlock';
 	type Outcome = 'accepted' | 'rejected' | 'unavailable' | 'unconfirmed';
@@ -79,9 +80,6 @@
 		if (value === 'grace') return t('admin.device_review.status_grace');
 		if (value === 'quarantined') return t('admin.device_review.status_quarantined');
 		return value || '–';
-	}
-	function statusClass(value: string): string {
-		return value === 'compliant' ? 'badge-green' : value === 'grace' ? 'badge-orange' : value === 'non_compliant' || value === 'quarantined' ? 'badge-red' : 'badge-gray';
 	}
 	function formatDate(value: string | null): string {
 		if (!value) return t('admin.device_review.never');
@@ -162,6 +160,20 @@
 		const select = !allSelected;
 		selectedIds.clear();
 		if (select) for (const device of filteredDevices) selectedIds.add(device.id);
+	}
+	function clearSelection(restoreFocus = false) {
+		selectedIds.clear();
+		if (!restoreFocus) return;
+		void tick().then(() => {
+			const input = document.getElementById('devices-select-all');
+			if (input instanceof HTMLInputElement) input.focus();
+		});
+	}
+	function handleBulkKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || busy || retrying || confirmation) return;
+		event.preventDefault();
+		event.stopPropagation();
+		clearSelection(true);
 	}
 	function openConfirmation(action: Action, ids: number[]) {
 		if (busy || retrying || loading || !access.write || confirmation || accessDenied) return;
@@ -264,10 +276,13 @@
 			</select>
 		</label>
 		{#if selectedVisible.length > 0}
-			<div class='bulk-actions'>
-				<span class='bulk-count'>{selectedVisible.length} {t('admin.device_review.selected_suffix')}</span>
+			<!-- Escape inside the batch toolbar clears selection and restores focus (DESIGN_PATTERNS.md §2.1). -->
+			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+			<div class='bulk-actions' role='region' aria-label={t('table.batch.toolbar')} onkeydown={handleBulkKeydown}>
+				<span class='bulk-count' aria-live='polite'>{selectedVisible.length} {t('admin.device_review.selected_suffix')}</span>
 				<Button variant='danger' size='sm' onclick={() => openConfirmation('lock', selectedVisible.map((d) => d.id))} disabled={!access.write || busy || retrying || selectedVisible.some(d => unresolved(d.id))}>{t('admin.device_review.lock_all')}</Button>
 				<Button variant='secondary' size='sm' onclick={() => openConfirmation('unlock', selectedVisible.map((d) => d.id))} disabled={!access.write || busy || retrying || selectedVisible.some(d => unresolved(d.id))}>{t('admin.device_review.unlock_all')}</Button>
+				<Button variant='ghost' size='sm' onclick={() => clearSelection(true)} disabled={busy || retrying || !!confirmation}>{t('table.batch.cancel')}</Button>
 			</div>
 		{/if}
 	</div>
@@ -304,7 +319,7 @@
 			<table class='data-table'>
 				<thead>
 					<tr>
-						<th scope='col' class='col-check' aria-label={t('admin.device_review.select_all')}><Checkbox checked={allSelected} indeterminate={someSelected} ariaLabel={t('admin.device_review.select_all')} onchange={toggleSelectAll} disabled={!access.write || busy || retrying || !!confirmation} /></th>
+						<th scope='col' class='col-check' aria-label={t('admin.device_review.select_all')}><Checkbox id="devices-select-all" checked={allSelected} indeterminate={someSelected} ariaLabel={t('admin.device_review.select_all')} onchange={toggleSelectAll} disabled={!access.write || busy || retrying || !!confirmation} /></th>
 						<th scope='col'>{t('admin.device_review.id')}</th><th scope='col'>{t('admin.device_review.name')}</th><th scope='col'>{t('admin.device_review.platform')}</th><th scope='col'>{t('admin.device_review.os')}</th><th scope='col'>{t('admin.device_review.app')}</th><th scope='col'>{t('admin.device_review.status')}</th><th scope='col'>{t('admin.device_review.last_checkin')}</th><th scope='col'>{t('admin.device_review.wipe')}</th><th scope='col'>{t('admin.device_review.actions')}</th>
 					</tr>
 				</thead>
@@ -318,9 +333,9 @@
 								<a class="link" href={`/admin/mam/devices/${d.id}`} aria-label={t('admin.device_review.view_details') + ' ' + identity}>{identity}</a>
 							</td>
 							<td>{d.platform}</td><td class='mono'>{d.os_version || '–'}</td><td class='mono'>{d.app_version || '–'}</td>
-							<td><span class={`badge ${statusClass(d.compliance_status)}`}>{statusLabel(d.compliance_status)}</span></td>
+							<td><Badge variant={complianceVariant(d.compliance_status)} dot={true} label={statusLabel(d.compliance_status)} /></td>
 							<td class='muted'>{formatDate(d.last_checkin_at)}</td>
-							<td>{#if d.wipe_requested}<span class='badge badge-orange'>{t('admin.device_review.pending')}</span>{:else}<span class='badge badge-gray'>–</span>{/if}</td>
+							<td>{#if d.wipe_requested}<Badge variant="warning" dot={true} label={t('admin.device_review.pending')} />{:else}<Badge variant="neutral" label="–" />{/if}</td>
 							<td class='actions'>
 								<Button variant='ghost' size='sm' onclick={() => openConfirmation('lock', [d.id])} disabled={!access.write || busy || retrying || unresolved(d.id)} aria-label={`${t('admin.device_review.lock')} ${identity}`}>{t('admin.device_review.lock')}</Button>
 								<Button variant='ghost' size='sm' onclick={() => openConfirmation('unlock', [d.id])} disabled={!access.write || busy || retrying || unresolved(d.id)} aria-label={`${t('admin.device_review.unlock')} ${identity}`}>{t('admin.device_review.unlock')}</Button>
@@ -382,7 +397,7 @@
 	.link:active { background: var(--surface-selected); }
 	.actions { white-space: nowrap; }
 	.actions :global(button + button) { margin-inline-start: var(--space-1); }
-	.registry :is(select, .link, .table-scroll, .outcome-scroll):focus-visible { outline: 2px solid var(--accent); outline-offset: calc(-1 * var(--space-1)); box-shadow: var(--focus-ring); }
+	.registry :is(select, .link, .table-scroll, .outcome-scroll):focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 	@media (max-width: 48rem), (pointer: coarse) {
 		.registry :global(button), .filters select, .link { min-height: var(--touch-target-min); min-width: var(--touch-target-min); }
@@ -391,6 +406,6 @@
 
 	@media (forced-colors: active) {
 		.link { color: LinkText; }
-		.registry :is(select, .link, .table-scroll, .outcome-scroll):focus-visible { outline-color: Highlight; }
+		.registry :is(select, .link, .table-scroll, .outcome-scroll):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
 	}
 </style>

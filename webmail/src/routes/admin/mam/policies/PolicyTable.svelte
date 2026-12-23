@@ -4,7 +4,7 @@
   import type { MAMGroupPolicyItem, MAMPolicyItem, MAMPolicyListResponse } from '$lib/admin/client';
   import { Button } from '$lib/components/ui';
   import { localeCode, t } from '$lib/i18n';
-  import { validFields, supportedGroup, type PolicyChange } from './policyChanges';
+  import { allowedChange, type PolicyChange } from './policyChanges';
 
   interface Props {
     scope: 'global' | 'group';
@@ -46,11 +46,11 @@
     if (scope === 'global') {
       if (row.policyValue === '') return null;
       const change: PolicyChange = { scope: 'global', action: 'clear', key: row.policyKey, value: row.policyValue };
-      return validFields(change.key, change.value) ? change : null;
+      return allowedChange(change, current) ? change : null;
     }
-    if (row.groupId === null || !supportedGroup(row.groupType)) return null;
+    if (row.groupId === null) return null;
     const change: PolicyChange = { scope: 'group', groupType: row.groupType, groupId: row.groupId, action: 'remove', key: row.policyKey, value: row.policyValue };
-    return validFields(change.key, change.value) ? change : null;
+    return allowedChange(change, current) ? change : null;
   }
 
   function groupTypeLabel(value: string): string {
