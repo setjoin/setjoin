@@ -195,12 +195,13 @@ export async function adminUserList(
   q?: string,
   limit = 50,
   offset = 0,
+  signal?: AbortSignal,
 ): Promise<AdminUser[]> {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
   params.set("limit", String(limit));
   params.set("offset", String(offset));
-  const res = await adminFetch("/admin/users?" + params.toString());
+  const res = await adminFetch("/admin/users?" + params.toString(), { signal });
   // Go marshals a nil slice as `null` — normalize so an empty result (e.g. a
   // non-matching ?q= filter) doesn't wedge the page render on users.length.
   return ((await res.json()) ?? []) as AdminUser[];
@@ -3167,29 +3168,71 @@ export async function adminOfflinePolicyList(signal?: AbortSignal): Promise<Offl
   return (await res.json()) as OfflinePolicy[];
 }
 
+async function readOfflinePolicyReceipt(res: Response, expectedStatus: number) {
+  const unexpected = new Error("Unexpected offline policy response");
+  if (res.status !== expectedStatus) throw unexpected;
+  const data: unknown = await res.json().catch(() => null);
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw unexpected;
+  }
+  return data;
+}
+
+async function readOfflinePolicyId(
+  res: Response,
+  expectedStatus: number,
+  expectedId?: number,
+): Promise<{ id: number }> {
+  const value = await readOfflinePolicyReceipt(res, expectedStatus);
+  const id = "id" in value ? value.id : undefined;
+  if (
+    typeof id !== "number" ||
+    !Number.isSafeInteger(id) ||
+    id <= 0 ||
+    (expectedId !== undefined && id !== expectedId)
+  ) {
+    throw new Error("Unexpected offline policy ID");
+  }
+  return { id };
+}
+
 export async function adminOfflinePolicyCreate(
   body: OfflinePolicyInput,
+  stillCurrent?: () => boolean,
 ): Promise<{ id: number }> {
   const res = await adminFetch("/admin/offline/policies", {
     method: "POST",
     body: JSON.stringify(body),
+    stillCurrent,
   });
-  return (await res.json()) as { id: number };
+  return readOfflinePolicyId(res, 201);
 }
 
 export async function adminOfflinePolicyUpdate(
   id: number,
   body: OfflinePolicyInput,
+  stillCurrent?: () => boolean,
 ): Promise<{ id: number }> {
   const res = await adminFetch(`/admin/offline/policies/${id}`, {
     method: "PUT",
     body: JSON.stringify(body),
+    stillCurrent,
   });
-  return (await res.json()) as { id: number };
+  return readOfflinePolicyId(res, 200, id);
 }
 
-export async function adminOfflinePolicyDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/offline/policies/${id}`, { method: "DELETE" });
+export async function adminOfflinePolicyDelete(
+  id: number,
+  stillCurrent?: () => boolean,
+): Promise<void> {
+  const res = await adminFetch(`/admin/offline/policies/${id}`, {
+    method: "DELETE",
+    stillCurrent,
+  });
+  const data = await readOfflinePolicyReceipt(res, 200);
+  if (!("status" in data) || data.status !== "deleted") {
+    throw new Error("Unexpected offline policy deletion response");
+  }
 }
 
 export async function adminOfflineGetEnabled(): Promise<boolean> {
