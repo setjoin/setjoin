@@ -266,8 +266,15 @@ test.describe('Accessibility basics (authenticated user routes) @user', () => {
       await expect(page.locator('#main-content [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
 
       await expectAccessible(page, `${app.rail} ${app.path} (forced-colors)`);
-      const focusTarget = page.locator('#main-content a, #main-content button, #main-content input, #main-content select').first();
+      const focusTarget =
+        app.path === '/inbox'
+          ? page
+              .locator('#main-content button[data-tour="compose"]:visible')
+              .and(page.getByRole('button', { name: /compose/i }))
+              .first()
+          : page.locator('#main-content a, #main-content button, #main-content input, #main-content select').first();
       await expect(focusTarget).toBeVisible();
+      await expect(focusTarget).toBeEnabled();
       await expectVisibleFocusOutline(page, focusTarget);
     });
   }

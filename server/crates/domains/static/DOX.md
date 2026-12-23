@@ -17,6 +17,9 @@ and HTTP headers through [surface](../../http-adapters/src/surface.rs),
   the bundled Redoc script, logo and fonts. Keep vendor attribution local
   until the reader chooses to follow its link. Preserve operation anchors,
   examples and parameters. Name each format selector in its operation.
+  While the mobile menu is open, align the selected group to the scroll
+  origin so the reader keeps its operations expanded. Use the sticky header
+  offset again when an operation opens and the article becomes active.
   Keyboard users can close mobile navigation with Escape and retain focus
   in the same selector when Redoc replaces it during a format change.
   Search uses rendered menu names, descriptions and endpoint paths.

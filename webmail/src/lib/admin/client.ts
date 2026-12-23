@@ -1525,8 +1525,11 @@ export interface M365Config {
 
 export async function getGlobalSourceConfig(
   sourceType: string,
+  request?: { signal?: AbortSignal; stillCurrent?: () => boolean },
 ): Promise<GlobalIMAPConfig | GlobalEWSConfig | M365Config | null> {
   const res = await httpRequest(`/api/admin/migration/source/${adminPathSegment(sourceType)}`, {
+    signal: request?.signal,
+    stillCurrent: request?.stillCurrent,
     cache: "no-store",
     loginRedirect: "/login",
     forbiddenMessage: "Admin access required",

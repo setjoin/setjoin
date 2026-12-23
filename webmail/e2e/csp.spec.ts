@@ -184,12 +184,18 @@ test.describe('Public API reference', () => {
 		const group = menu.getByRole('menuitem', { name: 'auth', exact: true });
 		await expect(group).toBeVisible();
 		await group.press('Enter');
+		await expect(group).toHaveAttribute('aria-expanded', 'true');
+		// The reader tracks the group at the scroll origin. The group stays
+		// selected until an operation takes focus, including after scrolling.
+		await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#tag/auth');
 		const operation = group.locator('li[data-item-id]').first();
 		await expect(operation).toBeVisible();
 		const id = await operation.getAttribute('data-item-id');
 		expect(id).toBeTruthy();
 		const heading = article.locator('[id=' + JSON.stringify(id) + '] h2').first();
 		await operation.focus();
+		await expect(operation).toBeFocused();
+		await expect(group).toHaveAttribute('aria-expanded', 'true');
 		await page.evaluate(() => {
 			window.addEventListener('keydown', (event) => {
 				requestAnimationFrame(() => {
