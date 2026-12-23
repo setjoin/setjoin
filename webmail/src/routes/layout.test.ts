@@ -772,6 +772,19 @@ describe('appTitle / activeApp topbar label', () => {
 		expect(document.title).not.toContain('synthetic-event-fragment-893');
 	});
 
+	it.each(['/book/confirm', '/book/confirm/'])('preserves the booking receipt title on %s', (path) => {
+		setPathname(path);
+		setUnauthenticated();
+		document.title = 'Confirming booking · setjoin';
+		const layout = render(Layout);
+		try {
+			expect(document.title).toBe('Confirming booking · setjoin');
+		} finally {
+			layout.unmount();
+			document.title = '';
+		}
+	});
+
 	it('gives distinct safe public titles for public route changes without leaking parameters, query or hash', async () => {
 		document.title = '';
 		setPathname('/book/synthetic-private-booking-893');

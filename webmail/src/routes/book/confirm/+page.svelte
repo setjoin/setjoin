@@ -96,6 +96,7 @@
 </script>
 
 <svelte:head>
+	<title>{title} · setjoin</title>
 	<meta name="referrer" content="no-referrer" />
 </svelte:head>
 

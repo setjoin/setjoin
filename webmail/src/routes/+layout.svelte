@@ -648,7 +648,10 @@
 </script>
 
 <svelte:head>
-  <title>{tabTitle}</title>
+  <!-- The booking receipt owns its changing confirmation and cancellation title. -->
+  {#if page.error || !/^\/book\/confirm\/?$/.test(page.url.pathname)}
+    <title>{tabTitle}</title>
+  {/if}
 </svelte:head>
 
 <div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
