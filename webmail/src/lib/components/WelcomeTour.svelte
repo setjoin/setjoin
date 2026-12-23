@@ -170,7 +170,7 @@
 		const selector = current.target;
 		const descriptionId = 'sj-tour-body';
 		let activeTarget: HTMLElement | null = null;
-		let activeDescription: string | null = null;
+		let priorDescription: string | null = null;
 		let ancestors: HTMLElement[] = [];
 		let resizeObserver: ResizeObserver | undefined;
 		let frame = 0;
@@ -192,18 +192,18 @@
 			ancestors = [];
 			resizeObserver?.disconnect();
 			resizeObserver = undefined;
-			if (activeDescription) activeTarget.setAttribute('aria-describedby', activeDescription);
+			if (priorDescription) activeTarget.setAttribute('aria-describedby', priorDescription);
 			else activeTarget.removeAttribute('aria-describedby');
 			activeTarget = null;
-			activeDescription = null;
+			priorDescription = null;
 		};
 
 		const bindTarget = (next: HTMLElement) => {
 			if (activeTarget === next) return;
 			unbindTarget();
 			activeTarget = next;
-			activeDescription = next.getAttribute('aria-describedby');
-			const descriptions = new Set((activeDescription ?? '').split(/\s+/).filter(Boolean));
+			priorDescription = next.getAttribute('aria-describedby');
+			const descriptions = new Set((priorDescription ?? '').split(/\s+/).filter(Boolean));
 			descriptions.add(descriptionId);
 			next.setAttribute('aria-describedby', [...descriptions].join(' '));
 			let ancestor = next.parentElement;

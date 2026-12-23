@@ -142,7 +142,7 @@
 		?? t('inbox.view.' + store.view),
 	);
 	let searchInputWrap: HTMLDivElement;
-	let workFiltersRow: HTMLDivElement;
+	let workFiltersRow = $state<HTMLDivElement>();
 	const searchId = $props.id();
 
 	function clearSearchFilter() {
@@ -153,7 +153,7 @@
 
 	function clearWorkFilter() {
 		mailWorkFilter = 'all';
-		workFiltersRow.querySelector('button')?.focus();
+		workFiltersRow?.querySelector('button')?.focus();
 	}
 
 	const emptyList = $derived.by(() => {
@@ -1345,7 +1345,7 @@
 			<div class="sj-inbox__search-wrap" data-tour="search" bind:this={searchInputWrap}>
 				<div class="sj-inbox__search-caption">
 					<label for={searchId}>{t('inbox.search_label')}</label>
-					<span class="sj-inbox__search-hint">{t('inbox.search_examples')}</span>
+					<span id={searchId + '-hint'} class="sj-inbox__search-hint">{t('inbox.search_examples')}</span>
 				</div>
 				<div class="sj-inbox__search-field">
 					<span class="sj-inbox__search-icon" aria-hidden="true">
@@ -1353,6 +1353,7 @@
 					</span>
 					<Input
 						id={searchId}
+						aria-describedby={searchId + '-hint'}
 						class="sj-inbox__search-input"
 						data-mail-search=""
 						placeholder={t('inbox.search_placeholder')}
@@ -1790,8 +1791,7 @@
 		padding: var(--space-1) var(--space-3);
 		border-bottom: 1px solid var(--border-default);
 		background: var(--surface-card);
-		overflow-x: auto;
-		overflow-y: hidden;
+		overflow: auto hidden;
 		flex-wrap: nowrap;
 		overscroll-behavior-inline: contain;
 	}
@@ -1886,8 +1886,7 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-1);
-		overflow-x: auto;
-		overflow-y: hidden;
+		overflow: auto hidden;
 		flex: 1 1 auto;
 		flex-wrap: nowrap;
 		min-width: 0;
@@ -2024,6 +2023,7 @@
 			background: var(--surface-card);
 		}
 	}
+
 	@media (forced-colors: active) {
 		.sj-inbox__topbar,
 		.sj-inbox__chips,

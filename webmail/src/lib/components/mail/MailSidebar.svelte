@@ -519,12 +519,14 @@
 		flex: 1;
 		min-width: 0;
 	}
+
 	@media (hover: hover) and (pointer: fine) and (min-width: 768px) {
 		.sj-mail-sidebar__tag-row:not(:hover, :focus-within) :global(.sj-mail-sidebar__tag-manage),
 		.sj-mail-sidebar__saved-row:not(:hover, :focus-within) :global(.sj-mail-sidebar__saved-delete) {
 			opacity: 0;
 		}
 	}
+
 	@media (pointer: coarse), (max-width: 767px) {
 		.sj-mail-sidebar :global(.sj-iconbtn) {
 			min-width: var(--touch-target-min);
