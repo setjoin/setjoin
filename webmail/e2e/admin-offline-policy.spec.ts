@@ -32,7 +32,9 @@ test.describe('Offline policy management @admin', () => {
 		const original = policyInput(base);
 		const nextLimit = original.automatic_network_max === 'unmetered' ? 'never' : 'unmetered';
 		const endpoint = list + '/' + base.id;
-		const edit = page.locator('.sj-ope__row--base').getByRole('button', { name: 'Edit' });
+		const edit = page.locator('.sj-ope__row')
+			.filter({ has: page.getByText(base.name, { exact: true }) })
+			.getByRole('button', { name: 'Edit' });
 		const network = page.getByRole('combobox', { name: 'Automatic refresh network limit' });
 
 		await page.goto('/admin/offline');
