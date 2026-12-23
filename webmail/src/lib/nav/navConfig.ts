@@ -64,6 +64,6 @@ export const RAIL_ADMIN: NavAdmin[] = [
 	{ id: 'mail',   icon: 'ServerCog',   path: '/admin' },
 	{ id: 'system', icon: 'Cpu',         path: '/admin/system' },
 	{ id: 'logs',   icon: 'ScrollText',  path: '/admin/audit' },
-	{ id: 'auth',   icon: 'ShieldCheck', path: '/admin/auth' },
+	{ id: 'auth',   icon: 'ShieldCheck', path: '/admin/users' },
 	{ id: 'access', icon: 'Key',         path: '/admin/roles' },
 ];

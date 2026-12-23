@@ -64,6 +64,7 @@ export default defineConfig({
 				'server-version.spec.ts',
 				'design-system-patterns.spec.ts',
 				'admin-agent-access.spec.ts',
+				'admin-evidence.spec.ts',
 			],
 			use: { ...devices['Desktop Chrome'] },
 		},

@@ -23,7 +23,7 @@ Cartesian product.
 | `main`          | Seeded gateway, authserver, PostgreSQL, SeaweedFS | Serial user/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health |
 | `user-parallel` | Disposable stack, three workers by default | Four isolated worker identities (`e2e-w0`..`e2e-w3`), self-seeding CRUD and network resilience |
 | `ca`            | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
-| `csp`           | Production static build                           | Hash-only script CSP and bootability                                                               |
+| `csp`           | Production static build                           | Hash-only script CSP, boot and isolated POST continuation                                                               |
 | `onboarding`    | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
 | `meet`          | Pinned real LiveKit SFU                           | Two members/media, lock/unlock, kick/BZ186, re-admit, guest lobby/kick/re-knock, end/terminal view |
 
@@ -44,6 +44,8 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 [Local stack checks](DOX.md#local-stack-checks) cover runner startup, shutdown and evidence tooling. The Node-only cases receive no browser credit.
 
 [Offline nightly review](DOX.md#offline-nightly-review) recomputes the qualifying streak from retained first attempts. Only a human administrator can promote the workflow.
+
+[Evidence review](DOX.md#evidence-review) covers two static admin journeys with intercepted services. Count them as browser checks. They do not establish server retention enforcement or a real evidence export.
 
 ## Feature-option ownership
 
@@ -102,6 +104,11 @@ browser evidence is intentionally separated from lower-layer coverage:
   concerns. Confirmation browser coverage arranges a pending request through
   `booking_create`, then exercises the real confirm/cancel HTTP and persisted
   state without reading retained email artifacts.
+- Both cancellation entries check that dismissing review sends no request.
+  The final action sends one cancellation. Reloading the cleaned page repeats
+  neither write. Reopening the original verification link still returns 409.
+  A conflict moves focus to the visible notice and preserves contact details
+  when the booker selects another slot.
 
 ## Offline policy and device settings
 

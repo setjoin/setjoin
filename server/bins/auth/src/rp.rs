@@ -949,7 +949,27 @@ impl AuthServer {
             percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC)
         );
         let page = format!(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={next}\"></head><body><a href=\"{next}\">Continue</a></body></html>"
+            r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url={next}">
+<title>Continue linking your account</title>
+</head>
+<body>
+<main>
+<h1>Continue linking your account</h1>
+<p>If this page does not continue automatically, use the link below.</p>
+<svg width="9em" height="4em">
+<a href="{next}" aria-label="Continue">
+<rect x=".5em" y=".5em" width="8em" height="3em" rx=".375em" fill="Canvas" stroke="LinkText" stroke-width="2"/>
+<text x="50%" y="50%" dy=".35em" text-anchor="middle" fill="LinkText">Continue</text>
+</a>
+</svg>
+</main>
+</body>
+</html>"#
         );
         finish_response(
             Response::builder()

@@ -473,6 +473,19 @@ describe('Inbox Page - Coordinator', () => {
 		expect(Object.keys(harness.emailSetRequests[0].body.methodCalls.find((m: any[]) => m[0] === 'Email/set')[1].update)).toContain('e1');
 	});
 
+	it('links to deleted mail from personal Trash and withdraws the link in a shared mailbox', async () => {
+		setupInboxTest([testEmail()], ['full_access']);
+		await renderAsUser(InboxPage);
+		await screen.findByText('Test Email');
+		const recovery = () => screen.queryByRole('link', { name: 'Recover deleted mail' });
+		expect(recovery()).toBeNull();
+		await fireEvent.click(screen.getByText('Trash'));
+		await waitFor(() => expect(recovery()).toHaveAttribute('href', '/recover'));
+		mailbox('shared');
+		await waitFor(() => expect(document.body.textContent).toContain('shared@example.test'));
+		expect(recovery()).toBeNull();
+	});
+
 	it('reading pane toolbar renders with action buttons after selection', async () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
