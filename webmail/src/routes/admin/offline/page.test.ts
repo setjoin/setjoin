@@ -483,3 +483,92 @@ describe('current policy receipts', () => {
 		expect(list).toHaveBeenCalledTimes(2);
 	});
 });
+describe('policy authority and lookup', () => {
+	type PageView = Awaited<ReturnType<typeof mountPage>>;
+	const listedUser = {
+		id: 202,
+		email: 'taylor@example.test',
+		enabled: true, isLocalAdmin: false, manageable: true, isSelf: false, createdAt: '2026-01-01T00:00:00Z',
+		displayName: 'Taylor Example',
+	};
+	async function openUserPolicy(page: PageView) {
+		await fireEvent.click(await page.findByRole('button', { name: /new policy/i }));
+		await fireEvent.change(page.getByLabelText(/scope/i), { target: { value: 'user' } });
+		await tick();
+	}
+	function lookupControls(page: PageView) {
+		const input = page.getByLabelText('Find a user');
+		const search = page.getByRole('button', { name: 'Search users' });
+		return { input, search };
+	}
+	it('offers manual policy user ID without user lookup for permission-only mail.offline_policy', async () => {
+		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listUsers = vi.spyOn(client, 'adminUserList').mockResolvedValue([]);
+		const page = await mountPage(['mail.offline_policy']);
+		await openUserPolicy(page);
+		const manual = await page.findByLabelText('Policy user ID');
+		expect(manual).toBeVisible();
+		expect(manual).toBeEnabled();
+		await fireEvent.input(manual, { target: { value: '303' } });
+		expect(manual).toHaveValue('303');
+		expect(page.queryByRole('button', { name: 'Search users' })).toBeNull();
+		expect(listUsers).not.toHaveBeenCalled();
+	});
+	it('searches the user list only through current grants and fills the manual policy user ID', async () => {
+		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listUsers = vi.spyOn(client, 'adminUserList').mockResolvedValue([listedUser]);
+		const page = await mountPage(['mail.offline_policy', 'users.read']);
+		await openUserPolicy(page);
+		const { input, search } = lookupControls(page);
+		await fireEvent.input(input, { target: { value: 'taylor' } });
+		await fireEvent.click(search);
+		await vi.waitFor(() => expect(listUsers).toHaveBeenCalledWith('taylor', 20, 0, expect.any(AbortSignal)));
+		await fireEvent.click(await page.findByRole('button', { name: /taylor@example\.test/i }));
+		expect(await page.findByLabelText('Policy user ID')).toHaveValue('202');
+	});
+	it.each([401, 403])('aborts lookup before same-turn grant restoration and ignores stale %i', async (status) => {
+		const pending = deferred<void>();
+		const policies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const lookup = vi.spyOn(client, 'adminUserList').mockImplementationOnce(async () => {
+			await pending.promise;
+			throw httpError(status);
+		});
+		const grants = ['mail.offline_policy', 'users.read'];
+		const page = await mountPage(grants);
+		await openUserPolicy(page);
+		const { input, search } = lookupControls(page);
+		await fireEvent.input(input, { target: { value: 'taylor' } });
+		await fireEvent.click(search);
+		expect(lookup).toHaveBeenCalledTimes(1);
+		const signal = lookup.mock.calls[0][3];
+		expect(signal?.aborted).toBe(false);
+		setGrants([]);
+		setGrants(grants);
+		expect(signal?.aborted).toBe(true);
+		pending.resolve();
+		await vi.waitFor(() => {
+			expect(policies).toHaveBeenCalledTimes(2);
+			expect(page.getByRole('button', { name: /new policy/i })).toBeEnabled();
+		});
+		expect(page.queryByText(/access denied|user list unavailable/i)).toBeNull();
+		expect(page.queryByLabelText('Policy user ID')).toBeNull();
+	});
+	it('keeps manual policy editing when a current generic user lookup returns 403', async () => {
+		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listUsers = vi.spyOn(client, 'adminUserList').mockRejectedValue(httpError(403));
+		const page = await mountPage(['mail.offline_policy', 'users.read']);
+		await openUserPolicy(page);
+		const { input, search } = lookupControls(page);
+		await fireEvent.input(input, { target: { value: 'taylor' } });
+		await fireEvent.click(search);
+		expect(await page.findByText('User list unavailable')).toBeVisible();
+		expect(listUsers).toHaveBeenCalledTimes(1);
+		const manual = await page.findByLabelText('Policy user ID');
+		expect(manual).toBeVisible();
+		expect(manual).toBeEnabled();
+		await fireEvent.input(manual, { target: { value: '305' } });
+		expect(manual).toHaveValue('305');
+		expect(page.queryByText(/access denied/i)).toBeNull();
+		expect(page.getByRole('button', { name: /new policy/i })).toBeVisible();
+	});
+});

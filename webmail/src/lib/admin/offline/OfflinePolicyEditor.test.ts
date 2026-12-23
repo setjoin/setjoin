@@ -27,6 +27,8 @@ const base: OfflinePolicy = { id: 1, name: 'Default (global)', scope_type: 'glob
   wipe_on_logout: 'admin_default', priority: 0 };
 
 describe('OfflinePolicyEditor', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
   it('shows the EmptyState when only the base layer exists', () => {
     const { getByText } = render(OfflinePolicyEditor, { policies: [base], loading: false, error: '', instance: authorizedInstance().instance });
     expect(getByText(/no scoped policies/i)).toBeTruthy();
@@ -189,6 +191,93 @@ describe('OfflinePolicyEditor', () => {
     vi.unstubAllGlobals();
   });
 });
+describe('OfflinePolicyEditor — approved delete', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const groupPolicy: OfflinePolicy = {
+    ...base, id: 2, name: 'Team group', scope_type: 'group', scope_id: 4, enabled: true, priority: 100,
+  };
+
+  async function mountDelete(policy: OfflinePolicy = groupPolicy) {
+    const remove = vi.spyOn(client, 'adminOfflinePolicyDelete').mockResolvedValue(undefined);
+    const auth = authorizedInstance();
+    const view = render(OfflinePolicyEditor, { policies: [base, policy], loading: false, error: '', instance: auth.instance });
+    const trigger = view.getByRole('button', { name: new RegExp(`delete policy.*${policy.name}.*ID ${policy.id}`, 'i') });
+    trigger.focus();
+    await fireEvent.click(trigger);
+    const dialog = await view.findByRole('dialog');
+    return { ...auth, view, trigger, dialog, remove };
+  }
+
+  it('offers approved delete for an existing group policy row', async () => {
+    const { dialog, remove } = await mountDelete();
+    expect(dialog).toHaveTextContent('Delete Team group (ID 2)?');
+    expect(within(dialog).getByRole('button', { name: 'Delete policy' })).toBeEnabled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('cancel and close dismiss the delete dialog without deleting', async () => {
+    const { view, trigger, dialog, remove } = await mountDelete();
+    const cancel = within(dialog).getByRole('button', { name: /cancel/i });
+    await vi.waitFor(() => expect(cancel).toHaveFocus());
+    await fireEvent.click(cancel);
+    await vi.waitFor(() => expect(trigger).toHaveFocus());
+    expect(view.queryByRole('dialog')).toBeNull();
+    await fireEvent.click(trigger);
+    const reopened = await view.findByRole('dialog');
+    await fireEvent.click(within(reopened).getByRole('button', { name: t('common.close') }));
+    await vi.waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('locks the dialog against Enter, Escape, backdrop and close while busy', async () => {
+    let resolveDelete: (() => void) | undefined;
+    const { view, dialog, remove, complete, busy } = await mountDelete();
+    remove.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveDelete = resolve; }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete policy' }));
+    await vi.waitFor(() => expect(dialog).toHaveFocus());
+    expect(busy.mock.calls).toEqual([[true]]);
+    expect(remove).toHaveBeenCalledWith(2, expect.any(Function));
+    expect(remove.mock.calls[0]?.[1]?.()).toBe(true);
+    expect(within(dialog).getByRole('button', { name: /cancel/i })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Delete policy' })).toBeDisabled();
+    expect(within(dialog).queryByRole('button', { name: t('common.close') })).toBeNull();
+    await fireEvent.keyDown(dialog, { key: 'Enter' });
+    await fireEvent.keyDown(dialog, { key: 'Escape' });
+    if (!dialog.parentElement) throw new Error('dialog backdrop missing');
+    await fireEvent.mouseDown(dialog.parentElement);
+    expect(view.queryByRole('dialog')).toBe(dialog);
+    expect(complete).not.toHaveBeenCalled();
+    if (!resolveDelete) throw new Error('delete was not dispatched');
+    resolveDelete();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith({ kind: 'deleted', id: 2, name: 'Team group' }));
+    expect(busy.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it('closes and publishes denied when the server denies delete', async () => {
+    const { view, dialog, remove, complete } = await mountDelete();
+    remove.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete policy' }));
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith({ kind: 'denied' }));
+    await vi.waitFor(() => expect(view.queryByRole('dialog')).toBeNull());
+  });
+
+  it('locks out delete actions when the instance is denied', () => {
+    const { instance } = deniedInstance();
+    const { queryByRole } = render(OfflinePolicyEditor, { policies: [base, groupPolicy], loading: false, error: '', instance });
+    expect(queryByRole('button', { name: /delete policy/i })).toBeNull();
+  });
+
+  it('keeps the dialog on a current rejection and focuses cancel', async () => {
+    const { dialog, remove, complete, busy } = await mountDelete();
+    remove.mockRejectedValueOnce(Object.assign(new Error('conflict'), { status: 409 }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete policy' }));
+    await vi.waitFor(() => expect(within(dialog).getByRole('alert')).toHaveTextContent(t('admin.offline.receipt.refused')));
+    expect(complete).toHaveBeenCalledWith({ kind: 'rejected' });
+    expect(busy.mock.calls).toEqual([[true], [false]]);
+    await vi.waitFor(() => expect(within(dialog).getByRole('button', { name: /cancel/i })).toHaveFocus());
+  });
+});
 
 describe('OfflinePolicyEditor — authorized server-resolved preview loader (R4)', () => {
   afterEach(() => {
@@ -267,5 +356,150 @@ describe('OfflinePolicyEditor — authorized server-resolved preview loader (R4)
     await vi.waitFor(() =>
       expect(r.getByTestId('e5-preview-live').textContent).toBe('Preview is unavailable right now.'),
     );
+  });
+});
+
+describe('OfflinePolicyEditor — authorized draft and user lookup', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    e5ui.__resetForTests();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  function syntheticUser(id: number, email: string) {
+    return {
+      id, email, displayName: 'Example User', enabled: true, isLocalAdmin: false,
+      createdAt: '2026-01-01T00:00:00Z', manageable: true, isSelf: false,
+    };
+  }
+
+  const searchLabel = () => t('admin.offline.lookup.label');
+  const searchButton = () => t('admin.offline.lookup.search');
+  const refused = (status: number) => Object.assign(new Error('Policy rejected'), { status });
+
+  it.each([400, 409])('a current %i rejected save keeps the user draft open and editable', async (status) => {
+    const create = vi.spyOn(client, 'adminOfflinePolicyCreate').mockRejectedValue(refused(status));
+    const { instance, complete } = authorizedInstance();
+    const view = render(OfflinePolicyEditor, {
+      policies: [base], loading: false, error: '', instance, canSearch: () => true,
+    });
+    await fireEvent.click(view.getByRole('button', { name: /new policy/i }));
+    await fireEvent.input(view.getByLabelText('Name'), { target: { value: 'Example draft' } });
+    await fireEvent.change(view.getByRole('combobox', { name: /^scope/i }), { target: { value: 'user' } });
+    await fireEvent.input(view.getByLabelText('Policy user ID'), { target: { value: '701' } });
+    await fireEvent.input(view.getByLabelText('Max offline days'), { target: { value: '12' } });
+    await fireEvent.click(view.getByRole('button', { name: /^save/i }));
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith({ kind: 'rejected' }));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'Example draft', scope_type: 'user', scope_id: 701, max_offline_days: 12,
+    }), expect.any(Function));
+    expect(view.getByText(t('admin.offline.receipt.refused'))).toBeTruthy();
+    const name = view.getByLabelText('Name');
+    expect(name).toHaveValue('Example draft');
+    expect(name).not.toBeDisabled();
+    expect(view.getByLabelText('Policy user ID')).toHaveValue('701');
+    expect(view.getByLabelText('Max offline days')).toHaveValue('12');
+    await fireEvent.input(name, { target: { value: 'Example draft edited' } });
+    expect(name).toHaveValue('Example draft edited');
+    expect(view.getByRole('button', { name: /^save/i })).not.toBeDisabled();
+  });
+
+  it('keeps optional user search usable on the same draft after a current refusal', async () => {
+    const users = [
+      syntheticUser(701, 'user.one@example.test'),
+      syntheticUser(702, 'user.two@example.test'),
+    ];
+    vi.spyOn(client, 'adminOfflinePolicyCreate').mockRejectedValue(refused(409));
+    const list = vi.spyOn(client, 'adminUserList').mockResolvedValue(users);
+    const { instance, complete } = authorizedInstance();
+    const view = render(OfflinePolicyEditor, {
+      policies: [base], loading: false, error: '', instance, canSearch: () => true,
+    });
+    await fireEvent.click(view.getByRole('button', { name: /new policy/i }));
+    await fireEvent.input(view.getByLabelText('Name'), { target: { value: 'Example draft' } });
+    await fireEvent.change(view.getByRole('combobox', { name: /^scope/i }), { target: { value: 'user' } });
+    await fireEvent.input(view.getByLabelText('Policy user ID'), { target: { value: '701' } });
+    await fireEvent.click(view.getByRole('button', { name: /^save/i }));
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith({ kind: 'rejected' }));
+    expect(view.getByLabelText('Name')).toHaveValue('Example draft');
+    expect(view.getByLabelText('Policy user ID')).toHaveValue('701');
+    const lookup = view.getByLabelText(searchLabel());
+    expect(lookup).not.toBeDisabled();
+    await fireEvent.input(lookup, { target: { value: 'example' } });
+    await fireEvent.click(view.getByRole('button', { name: searchButton() }));
+    expect(list).toHaveBeenCalledWith('example', 20, 0, expect.any(AbortSignal));
+    await vi.waitFor(() =>
+      expect(view.getByRole('button', { name: /user\.two@example\.test.*Policy user ID 702/ })).toBeTruthy());
+    await fireEvent.click(view.getByRole('button', { name: /user\.two@example\.test.*Policy user ID 702/ }));
+    await vi.waitFor(() => expect(view.getByLabelText('Policy user ID')).toHaveValue('702'));
+    expect(view.getByLabelText('Name')).toHaveValue('Example draft');
+  });
+
+  it('changing the policy type wipes stale user suggestions and aborts an in-flight search', async () => {
+    const users = [
+      syntheticUser(701, 'user.one@example.test'),
+      syntheticUser(702, 'user.two@example.test'),
+    ];
+    let inFlightSignal: AbortSignal | undefined;
+    vi.spyOn(client, 'adminUserList')
+      .mockResolvedValueOnce(users)
+      .mockImplementationOnce((_query, _limit, _offset, signal) => {
+        inFlightSignal = signal;
+        return new Promise<typeof users>(() => {});
+      });
+    const view = render(OfflinePolicyEditor, {
+      policies: [base], loading: false, error: '', instance: authorizedInstance().instance, canSearch: () => true,
+    });
+    await fireEvent.click(view.getByRole('button', { name: /new policy/i }));
+    const scope = view.getByRole('combobox', { name: /^scope/i });
+    await fireEvent.change(scope, { target: { value: 'user' } });
+    await fireEvent.input(view.getByLabelText(searchLabel()), { target: { value: 'example' } });
+    await fireEvent.click(view.getByRole('button', { name: searchButton() }));
+    await vi.waitFor(() =>
+      expect(view.getByRole('button', { name: /user\.two@example\.test.*Policy user ID 702/ })).toBeTruthy());
+    await fireEvent.change(scope, { target: { value: 'group' } });
+    await fireEvent.change(scope, { target: { value: 'user' } });
+    expect(view.queryByRole('button', { name: /Policy user ID 702/ })).toBeNull();
+    expect(view.getByLabelText(searchLabel())).toHaveValue('');
+    await fireEvent.input(view.getByLabelText(searchLabel()), { target: { value: 'second' } });
+    await fireEvent.click(view.getByRole('button', { name: searchButton() }));
+    const signal = inFlightSignal;
+    if (!signal) throw new Error('search was not dispatched');
+    await fireEvent.change(scope, { target: { value: 'group' } });
+    expect(signal.aborted).toBe(true);
+  });
+
+  it('editing the draft wipes stale user suggestions and aborts an in-flight search', async () => {
+    const users = [
+      syntheticUser(701, 'user.one@example.test'),
+      syntheticUser(702, 'user.two@example.test'),
+    ];
+    let inFlightSignal: AbortSignal | undefined;
+    vi.spyOn(client, 'adminUserList')
+      .mockResolvedValueOnce(users)
+      .mockImplementationOnce((_query, _limit, _offset, signal) => {
+        inFlightSignal = signal;
+        return new Promise<typeof users>(() => {});
+      });
+    const view = render(OfflinePolicyEditor, {
+      policies: [base], loading: false, error: '', instance: authorizedInstance().instance, canSearch: () => true,
+    });
+    await fireEvent.click(view.getByRole('button', { name: /new policy/i }));
+    await fireEvent.change(view.getByRole('combobox', { name: /^scope/i }), { target: { value: 'user' } });
+    await fireEvent.input(view.getByLabelText(searchLabel()), { target: { value: 'example' } });
+    await fireEvent.click(view.getByRole('button', { name: searchButton() }));
+    await vi.waitFor(() =>
+      expect(view.getByRole('button', { name: /user\.two@example\.test.*Policy user ID 702/ })).toBeTruthy());
+    const name = view.getByLabelText('Name');
+    await fireEvent.input(name, { target: { value: 'Changed draft' } });
+    expect(view.queryByRole('button', { name: /Policy user ID 702/ })).toBeNull();
+    expect(view.getByLabelText(searchLabel())).toHaveValue('');
+    await fireEvent.input(view.getByLabelText(searchLabel()), { target: { value: 'second' } });
+    await fireEvent.click(view.getByRole('button', { name: searchButton() }));
+    const signal = inFlightSignal;
+    if (!signal) throw new Error('search was not dispatched');
+    await fireEvent.input(name, { target: { value: 'Changed draft again' } });
+    expect(signal.aborted).toBe(true);
   });
 });

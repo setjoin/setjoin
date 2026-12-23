@@ -4208,7 +4208,7 @@ const zh: Record<string, string> = {
   "admin.offline.explainer.effective": "生效中",
   "admin.offline.explainer.off_org": "全组织离线已关闭",
   "admin.offline.explainer.window_math": "实际窗口 = min(用户选择, 策略上限)",
-  "admin.offline.explainer.and": "AND",
+  "admin.offline.explainer.and": "且",
 
   // ── Device status badges ──
   "device.status.pending": "待审批",
