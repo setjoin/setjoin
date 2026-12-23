@@ -313,6 +313,13 @@ The contact photo journey checks both a confirmed edit and a rejected edit after
 
 ## Device selection
 
+The offline policy scenarios use the system console and a synthetic
+policy list. Check the exact target ID, separate policy and preview
+labels, blocked writes after access loss and keyboard recovery after
+a failed reload. A simulated HTTP rejection must match the exact call
+and console report. At compact widths check row labels and distinct
+touch targets without clipping or overlap.
+
 [The static registry fixtures](mam-selection.spec.ts) run with empty browser storage and blocked service workers. Check equal-size filter changes, one named link per registry entry, read-only users, keyboard selection and cancellation. Also verify clearing a global value keeps the key, and that an approval names the pending device and reloads the correct queue. Both cases inspect the acknowledgement and the next read. No device command leaves the test. Keep the [real registry smoke](mam-devices.spec.ts) for authorized wire data and navigation in the disposable stack. The Webmail owner also checks narrow and landscape layouts, mixed simulated receipts and interrupted reads before release. Keep the fixture source, revision, screenshots, recorded actions and focus observations.
 
 ## Helpers (helpers.ts)

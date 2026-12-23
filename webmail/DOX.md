@@ -1133,7 +1133,7 @@ gateway.
 | Logs               | `logs/+page.svelte`                                                                     | System log viewer (M1 Table, log-level Badges, mono filter)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Webhooks           | `webhooks/+page.svelte`                                                                 | Admin webhook management                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Welcome email      | `system/welcome-email/+page.svelte` (canonical `/admin/system/welcome-email` route) | Edits the `welcome_email` config (enable, default language, per-locale subject/body/optional HTML, placeholder chips, send-test-to-me). Gated by the system console (`PermSystemConfig`); backed by `GET/PUT /admin/system/welcome-email` + `POST .../test`. Served directly at `/admin/system/welcome-email` (`(system)` route group adds no path segment).                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Offline governance | `offline/+page.svelte`                                                                  | Offline-cache policy management (offline #2a). Renders `OfflinePolicyEditor.svelte` for policy CRUD (priority-ordered list + create/edit form) and `DeviceApprovalQueue.svelte` for the admin device approval queue (approve/deny/revoke per native device). Gated on `mail.offline_policy` (policy writes) + `mam.read`/`mam.write` (device queue). Backed by `GET/PUT/DELETE /admin/offline/policies/*` + `GET /admin/offline/devices/pending` + `POST /admin/offline/devices/{id}/{approve,deny,revoke}`.                                                                                                                                                                                                                                                                                                                                            |
+| Offline governance | `offline/+page.svelte` | [Offline policies and pending approvals](#offline-policies-and-pending-approvals) |
 | Office             | `office/+page.svelte`                                                                   | Provider qualification and routing control over `GET /admin/office`. `office.view` is explicitly read-only; provider mutations require `office.manage`, while release controls separately require `system.config`. The five-step wizard names every stage and labels the synthetic Drive save receipt separately from live discovery/proof/editor probes.                                                                                                                                                                                                                                                                                                                                                                    |
 | Applications       | `apps/+page.svelte`                                                                     | Read-only curated Collabora CODE test-channel inventory over `GET /admin/apps`. Managed installation is retired: the page shows a read-only status notice linking to `/admin/office` when `office.view` or `office.manage` is granted (without fetching Office-private configuration). Installed revisions and operation history remain readable; active/recoverable work exposes visible auto-refresh, error/effect/remedy, and server-authorized action labels without install or recover buttons.                                                                                                                                                                                                                               |
 
@@ -1212,11 +1212,33 @@ gateway.
 - **`signin-trace.ts`** (CA-1, `src/lib/components/admin/signin-trace.ts`): **the 6-outcome chip label map** — single source of truth for `OUTCOME_LEGEND`, `outcomeChip(o)`, and `decisionVariant(d)`. Each `OutcomeMeta` carries `{outcome, variant, icon, key, tip}` copied verbatim from `design-system-additions.md §1`; unknown outcomes get a neutral fallback chip (never crash, never mis-color). Consumed by `SignInTrace.svelte`, the CA-1 what-if simulator, and any future CA surface that renders outcome chips. Tested in `signin-trace.test.ts`.
 - `ReasonPrompt.svelte` — Confirm dialog used before a sensitive audit-policy lowering (full→lean or removing a required-reason area). Renders a `<Dialog>` with a labeled text `<Input>` for the mandatory reason; the confirm Button is disabled until the input is non-empty. Emits `onconfirm(reason)` / `oncancel()`. Tested in `ReasonPrompt.test.ts` (confirm disabled when empty, enabled when non-empty, cancel fires, confirm fires with reason string).
 
-**Admin offline components (`src/lib/admin/offline/`)** (offline #2a):
+#### Offline policies and pending approvals
 
-- `OfflinePolicyEditor.svelte` — Policy list + create/edit form (priority-ordered `offline_policies` rows). CRUD backed by `/admin/offline/policies/*`. Live-region `aria-live="polite"` save/delete announcements (class `.sr-only`). Uses M1 `Card`, `Button`, `Input`, `Select`, `Switch` primitives; act-then-undo for delete, Dialog confirm for irreversible cases.
-- `PrecedenceExplainer.svelte` — Static explainer card showing the user > group > global precedence stack with a concrete example. Informational only; no data fetch.
-- `DeviceApprovalQueue.svelte` — Admin device approval queue. Loads `GET /admin/offline/devices/pending`; renders per-device rows (platform, device name, user, approval state) with Approve/Deny/Revoke action buttons; polls on push `capsChanged`. Gated on `mam.read`/`mam.write`.
+[The system console](src/routes/admin/offline/+page.svelte) waits for the
+signed-in member and current grants. It owns both reads, clears previous
+rows on replacement, and never shows an empty state for an unverified list.
+Only a fresh read can restore actions after a missing or unconfirmed result.
+
+- [Policies](src/lib/admin/offline/OfflinePolicyEditor.svelte) use
+  `mail.offline_policy` independently of the device grants. List every global
+  row. Prevent removing or retargeting the final global. Confirm deletion
+  against the full policy, scope and target identity. A matching create,
+  update or delete receipt survives a failed refresh and says nothing about
+  whether any particular device has applied the policy.
+- [Edit lifetime](src/lib/admin/offline/policyOperations.ts) ends on tab
+  exit, reload or authority change. The editor accepts a single outstanding
+  mutation. [User search](src/lib/admin/offline/PolicyUserSearch.svelte)
+  requires the existing directory permissions and an explicit lookup.
+  Keep manual group and user IDs available under the policy grant.
+- [Preview](src/lib/admin/offline/OfflinePolicyPreview.svelte) works from a
+  verified web console even without a native cache. Only the server can
+  resolve precedence for a specific user and device. Never infer an effective
+  replacement policy from an unrelated row.
+- [Pending devices](src/lib/admin/offline/DeviceApprovalQueue.svelte)
+  require `mam.read` and use `mam.write` for actions. The live list contains
+  pending devices only. An empty list does not prove first use or feature
+  status. Approval and denial require a current target. The component's
+  approved-device controls do not imply a history route.
 
 **Log badge helpers (`src/lib/admin/logHelpers.ts`):**
 
