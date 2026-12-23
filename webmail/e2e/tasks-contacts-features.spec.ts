@@ -147,11 +147,28 @@ test.describe('Contacts features smoke @user-parallel', () => {
     await expect(editor).toBeHidden();
     await expect(page.getByRole('img', { name: name + ' edited', exact: true })).toHaveAttribute('src', new URL(upload.url()).pathname);
 
-    // Another client removes this card while the draft is open. HTTP still
-    // succeeds, and only the per-item rejection distinguishes this from a save.
+    // A known removal blocks the command locally. To exercise a genuine
+    // per-item rejection, delete this test's card after the editor dispatches
+    // its update but before the service receives it. Never mock the response.
     await edit(name + ' edited', name + ' pending');
-    await deleteCreatedContact(request);
+    let heldUpdates = 0;
+    await page.route('**/jmap', async (route) => {
+      const outgoing = route.request();
+      const body = outgoing.method() === 'POST' ? outgoing.postDataJSON() : null;
+      const targetsThisCard = body?.methodCalls?.some(
+        ([method, args]: [string, { accountId?: string; update?: Record<string, unknown> }]) =>
+          method === 'ContactCard/set' && args.accountId === result.accountId &&
+          !!args.update && Object.hasOwn(args.update, id)
+      );
+      if (!targetsThisCard) return route.fallback();
+      heldUpdates++;
+      expect(heldUpdates).toBe(1);
+      expect(created).toEqual({ id, accountId: result.accountId });
+      await deleteCreatedContact(request);
+      await route.continue();
+    });
     expect((await save()).notUpdated[id].type).toBe('notFound');
+    expect(heldUpdates).toBe(1);
     await expect(editor.getByRole('alert')).toContainText('no longer exists');
     await expect(draft).toHaveValue(name + ' pending');
     await editor.getByRole('button', { name: 'Cancel' }).click();

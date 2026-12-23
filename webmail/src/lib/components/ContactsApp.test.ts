@@ -234,6 +234,22 @@ describe('ContactsApp', () => {
 			selectedAddressBookId.set('42');
 		});
 
+		it('keeps an open edit without sending an update if synchronization already removed the contact', async () => {
+			contacts.set([{ id: '78', displayName: 'Alex Example', addressbookId: '42' }]);
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByText('Alex Example'));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+			const editor = within(screen.getByRole('dialog', { name: 'Edit contact' }));
+			const field = editor.getByLabelText('Display Name');
+			await fireEvent.input(field, { target: { value: 'Pending edit' } });
+			contacts.set([]);
+			await tick();
+			await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+			expect(await editor.findByRole('alert')).toHaveTextContent(/changed|review/i);
+			expect(field).toHaveValue('Pending edit');
+			expect(updateContact).not.toHaveBeenCalled();
+		});
+
 		it('labels every repeated field, focuses the first invalid value and preserves the other rows', async () => {
 			render(ContactsApp);
 			await fireEvent.click(await screen.findByRole('button', { name: 'New contact' }));
@@ -347,6 +363,74 @@ describe('ContactsApp', () => {
 			await tick();
 			expect(screen.getByText('New selection')).toBeVisible();
 			expect(screen.queryByText('Old selection')).toBeNull();
+		});
+	});
+
+	describe('creating before the initial address book resolves', () => {
+		beforeEach(() => {
+			localStorage.setItem('directoryMode', 'false');
+			addressBooks.set([]);
+			selectedAddressBookId.set(null);
+		});
+
+		afterEach(() => { vi.unstubAllGlobals(); });
+
+		it('creates exactly one contact with its uploaded photo as the initial book resolves', async () => {
+			const file = new File(['synthetic image'], 'photo.png', { type: 'image/png' });
+			const revoke = vi.fn();
+			vi.stubGlobal('URL', class extends URL {
+				static createObjectURL = vi.fn(() => 'blob:current-contact');
+				static revokeObjectURL = revoke;
+			});
+			vi.mocked(uploadBlob).mockResolvedValueOnce({ blobId: 'first-photo', size: file.size });
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByRole('button', { name: 'New contact' }));
+			const editor = within(screen.getByRole('dialog', { name: 'New contact' }));
+			await fireEvent.change(editor.getByLabelText('Photo'), { target: { files: [file] } });
+			expect(await editor.findByRole('img', { name: 'preview' })).toHaveAttribute('src', 'blob:current-contact');
+			expect(uploadBlob).toHaveBeenCalledTimes(1);
+			expect(createContact).not.toHaveBeenCalled();
+			addressBooks.set([
+				{ id: '42', name: 'Contacts' },
+				{ id: '43', name: 'Archive' }
+			]);
+			selectedAddressBookId.set('42');
+			await tick();
+			const book = editor.getByLabelText('Address Book');
+			await fireEvent.change(book, { target: { value: '42' } });
+			expect(book).toHaveValue('42');
+			await fireEvent.input(editor.getByLabelText('Display Name'), { target: { value: 'Alex' } });
+			await fireEvent.click(editor.getByRole('button', { name: 'Create' }));
+			await waitFor(() => expect(createContact).toHaveBeenCalledWith(expect.objectContaining({
+				addressbookId: '42',
+				displayName: 'Alex',
+				avatar: 'first-photo'
+			})));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			expect(createContact).toHaveBeenCalledTimes(1);
+			expect(revoke).toHaveBeenCalledWith('blob:current-contact');
+		});
+
+		it('invalidates the draft when the resolved book changes again', async () => {
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByRole('button', { name: 'New contact' }));
+			const editor = within(screen.getByRole('dialog', { name: 'New contact' }));
+			addressBooks.set([
+				{ id: '42', name: 'Contacts' },
+				{ id: '43', name: 'Archive' }
+			]);
+			selectedAddressBookId.set('42');
+			await tick();
+			const book = editor.getByLabelText('Address Book');
+			await fireEvent.change(book, { target: { value: '42' } });
+			expect(book).toHaveValue('42');
+			await fireEvent.input(editor.getByLabelText('Display Name'), { target: { value: 'Alex' } });
+			selectedAddressBookId.set('43');
+			await tick();
+			await fireEvent.click(editor.getByRole('button', { name: 'Create' }));
+			const alert = await editor.findByRole('alert');
+			expect(alert).toHaveTextContent(/changed|review/i);
+			expect(createContact).not.toHaveBeenCalled();
 		});
 	});
 

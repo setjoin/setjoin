@@ -558,7 +558,7 @@
 		border-radius: var(--radius-md);
 		box-shadow: none;
 		cursor: pointer;
-		color: var(--accent);
+		color: var(--text-primary);
 		padding: 0 var(--space-2);
 		gap: var(--space-1);
 		font: inherit;
