@@ -549,6 +549,11 @@
       : $firstEnabledApp
   );
 
+  const recoveryLabel = $derived.by(() => {
+    void $locale;
+    return homeLabelFor(recoveryPath);
+  });
+
   function appTitle(): string {
     void $locale;
     if (activeApp === 'mail')      return t('app.mail') || 'Mail';
@@ -576,11 +581,13 @@
     (main?.querySelector<HTMLElement>('.admin-content') ?? main)?.focus();
   }
 
+  const isOwnedPublicMainRoute = $derived(/^\/(?:blocked|security-event)\/?$/.test(page.url.pathname));
+  const pageOwnsPublicMain = $derived(isOwnedPublicMainRoute && !page.error);
+
   let showAuthenticatedShell = $derived(
     !($authInitializing && !publicRoute) &&
     $authenticated &&
-    !page.url.pathname.startsWith('/blocked') &&
-    !page.url.pathname.startsWith('/security-event')
+    !isOwnedPublicMainRoute
   );
 
   // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
@@ -588,10 +595,7 @@
   // guest session, owner mismatch, expired TTL, or malformed JSON.
   $effect(() => {
     if ($authInitializing) return;
-    const inAuthedShell =
-      $authenticated &&
-      !page.url.pathname.startsWith('/blocked') &&
-      !page.url.pathname.startsWith('/security-event');
+    const inAuthedShell = $authenticated && !isOwnedPublicMainRoute;
     if (!inAuthedShell) {
       recoverableDraftsSnapshot = null;
       return;
@@ -660,7 +664,7 @@
     <h1 class="sr-only">{tabTitle}</h1>
     <Spinner size={28} label={t('common.loading')} />
   </main>
-{:else if $authenticated && !page.url.pathname.startsWith('/blocked') && !page.url.pathname.startsWith('/security-event')}
+{:else if $authenticated && !isOwnedPublicMainRoute}
   <a class="sj-skip-link" href="#main-content" onclick={focusMainContent}>
     {t('layout.skip_to_content')}
   </a>
@@ -793,7 +797,7 @@
                   showInboxLink={true}
                   headingLevel={1}
                   inboxHref={recoveryPath}
-                  inboxLabel={homeLabelFor(recoveryPath)}
+                  inboxLabel={recoveryLabel}
                   surface={activeApp === 'admin' || activeApp.startsWith('admin:') ? 'admin' : 'user'}
                 />
               {/snippet}
@@ -861,19 +865,24 @@
   </main>
 {:else}
   <!-- Public landing pages render without the mail shell. -->
-  <svelte:element this={page.url.pathname === '/blocked' || page.url.pathname === '/security-event' ? 'div' : 'main'}
+  <svelte:element this={pageOwnsPublicMain ? 'div' : 'main'}
     class="sj-unauthenticated-content" tabindex="-1">
     <svelte:boundary>
       {@render children?.()}
       {#snippet failed(error, reset)}
-        <ErrorFallback
-          {error}
-          onRetry={reset}
-          showInboxLink={true}
-          headingLevel={1}
-          inboxHref="/"
-          inboxLabel={t('errors.back_to_sign_in')}
-        />
+        <svelte:element
+          this={pageOwnsPublicMain ? 'main' : 'div'}
+          tabindex={pageOwnsPublicMain ? -1 : undefined}
+        >
+          <ErrorFallback
+            {error}
+            onRetry={reset}
+            showInboxLink={true}
+            headingLevel={1}
+            inboxHref="/"
+            inboxLabel={t('errors.back_to_sign_in')}
+          />
+        </svelte:element>
       {/snippet}
     </svelte:boundary>
   </svelte:element>

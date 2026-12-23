@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { page } from '$app/state';
 import { invalidateAll } from '$app/navigation';
-import { tick } from 'svelte';
 import { authenticated, user } from '$lib/stores/auth';
 import { setLocale } from '$lib/i18n';
 import ErrorPage from './+error.svelte';
@@ -224,11 +223,10 @@ describe('+error.svelte', () => {
 
 			finishInvalidation();
 			expect(main).not.toHaveFocus();
-			await Promise.resolve();
-			await tick();
+
 
 			expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
-			expect(main).toHaveFocus();
+			await waitFor(() => expect(main).toHaveFocus());
 		} finally {
 			unmount();
 			main.remove();
@@ -272,9 +270,8 @@ describe('+error.svelte', () => {
 			expect(replacement).toHaveTextContent('Updated route content');
 			expect(replacement).not.toHaveFocus();
 
-			await Promise.resolve();
-			await tick();
-			expect(replacement).toHaveFocus();
+
+			await waitFor(() => expect(replacement).toHaveFocus());
 		} finally {
 			unmount();
 			original.remove();

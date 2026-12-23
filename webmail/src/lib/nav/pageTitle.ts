@@ -69,6 +69,7 @@ export function pageTitle(pathname: string, errorStatus = 0): string {
 	const path = pathname.replace(/\/+$/, '') || '/';
 	const key = labels.get(path) ?? details.find(([pattern]) => pattern.test(path))?.[1];
 	if (!key) return t('shell.view_unknown');
+	if (key === 'shell.page.settings_about') return t(key);
 	const area = path === '/admin' || path.startsWith('/admin/') ? ' · ' + t('app.admin') : '';
 	return t(key) + area + ' · Setjoin';
 }
