@@ -1614,8 +1614,14 @@ describe('TasksApp behavior', () => {
 		h.searchText.set('Prepare');
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(3));
 
+		expect(h.loadTasks.mock.calls[1][1].isCurrent()).toBe(false);
+		expect(h.loadTasks.mock.calls[2][0]).toMatchObject({ text: 'Prepare' });
+		newerRead.resolve(true);
+		await newerRead.promise;
 		checkRead.resolve(false);
-		await settled();
+		await checkRead.promise;
+		await vi.waitFor(() => expect(within(confirm).getByRole('alert')).toHaveTextContent('The task list could not be loaded. Try again.'));
+		expect(within(confirm).getByRole('button', { name: 'Refresh list' })).toBeEnabled();
 		expect(screen.getByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeVisible();
 		expect(within(confirm).getByRole('button', { name: 'Delete' })).toBeDisabled();
 		expect(h.deleteTask).toHaveBeenCalledTimes(1);
@@ -1624,8 +1630,19 @@ describe('TasksApp behavior', () => {
 		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(4));
 		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
-		newerRead.resolve(false);
-		await settled();
+		await retryPersonalTaskDelete();
+	});
+
+	it('requires a published result even if the personal store alone supersedes the check', async () => {
+		const confirm = await failPersonalTaskDelete();
+		h.loadTasks.mockResolvedValueOnce(false);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(within(confirm).getByRole('alert')).toHaveTextContent('The task list could not be loaded. Try again.'));
+		expect(within(confirm).getByRole('button', { name: 'Delete' })).toBeDisabled();
+		expect(h.deleteTask).toHaveBeenCalledTimes(1);
+		h.loadTasks.mockResolvedValueOnce(true);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
 		await retryPersonalTaskDelete();
 	});
 
