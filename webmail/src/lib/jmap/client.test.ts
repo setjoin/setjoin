@@ -22,6 +22,8 @@ import {
 	calendarGet,
 	addressBookGet,
 	taskGet,
+	taskQuery,
+	taskAssignedGet,
 	contactQuery,
 	contactGet,
 	galSearch,
@@ -52,7 +54,8 @@ import {
 	resetJmapAuthContext,
 	JmapMethodError,
 	taskListGet,
-	taskListTasks
+	taskListTasks,
+	taskListTaskSet
 } from './client';
 
 describe('jmap client', () => {
@@ -880,6 +883,156 @@ describe('jmap client', () => {
 			expect(tasks[0].title).toBe('Buy milk');
 		});
 	});
+	describe('strict task verification', () => {
+		const sessionReply = {
+			ok: true,
+			status: 200,
+			json: async () => ({ apiUrl: '/jmap', accounts: { '71': { isPersonal: true } }, primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' } })
+		};
+
+		function stubJmap(methodResponses: unknown[]) {
+			const fetchMock = vi.fn()
+				.mockResolvedValueOnce(sessionReply)
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ sessionState: 's1', methodResponses })
+				});
+			vi.stubGlobal('fetch', fetchMock);
+			return fetchMock;
+		}
+
+		async function withReply<T>(methodResponses: unknown[], action: () => Promise<T>): Promise<T> {
+			resetJmapAuthContext();
+			stubJmap(methodResponses);
+			await loadSession();
+			return action();
+		}
+
+		type ReadCase = {
+			method: string;
+			invoke: () => Promise<unknown>;
+			request: Record<string, unknown>;
+			response: Record<string, unknown>;
+			bad: Record<string, unknown>;
+			expected: unknown;
+		};
+
+		const readCases: ReadCase[] = [
+			{
+				method: 'Task/get',
+				invoke: () => taskGet(['11'], { verify: true }),
+				request: { accountId: '71', ids: ['11'] },
+				response: { accountId: '71', list: [{ id: '11', title: 'Buy milk' }] },
+				bad: { accountId: '71', list: { id: '11' } },
+				expected: [{ id: '11', title: 'Buy milk' }]
+			},
+			{
+				method: 'Task/query',
+				invoke: () => taskQuery({ status: 'needs-action' }, 500, { verify: true }),
+				request: { accountId: '71', filter: { status: 'needs-action' }, limit: 500 },
+				response: { accountId: '71', ids: ['11'] },
+				bad: { accountId: '71', ids: { t1: true } },
+				expected: ['11']
+			},
+			{
+				method: 'TaskAssigned/get',
+				invoke: () => taskAssignedGet({ verify: true }),
+				request: {},
+				response: { list: [{ id: '21' }] },
+				bad: { accountId: '71', list: '21' },
+				expected: [{ id: '21' }]
+			}
+		];
+
+		it.each(readCases)('strict $method read accepts exact reply', async (c) => {
+			const fetchMock = stubJmap([[c.method, c.response, '0']]);
+			await loadSession();
+			await expect(c.invoke()).resolves.toEqual(c.expected);
+			const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+			expect(body.methodCalls).toEqual([[c.method, c.request, '0']]);
+		});
+
+		it.each(readCases)('strict $method read rejects malformed replies', async (c) => {
+			const wrongName = c.method === 'Task/get' ? 'Task/query' : 'Task/get';
+			await expect(withReply([[c.method, c.bad, '0']], c.invoke)).rejects.toThrow();
+			await expect(withReply([[wrongName, c.response, '0']], c.invoke)).rejects.toThrow();
+			await expect(withReply([[c.method, c.response, '1']], c.invoke)).rejects.toThrow();
+			await expect(withReply([[c.method, c.response, '0'], [c.method, c.response, '0']], c.invoke)).rejects.toThrow();
+			await expect(withReply([['error', { type: 'serverFail', description: 'denied' }, '0']], c.invoke)).rejects.toThrow();
+		});
+
+		type MutationInvoke = (
+			create: Parameters<typeof taskSet>[0],
+			update: Parameters<typeof taskSet>[1],
+			destroy: Parameters<typeof taskSet>[2]
+		) => Promise<unknown>;
+
+		type MutationCase = {
+			method: string;
+			scope: Record<string, string>;
+			invoke: MutationInvoke;
+		};
+
+		const mutationCases: MutationCase[] = [
+			{
+				method: 'Task/set',
+				scope: { accountId: '71' },
+				invoke: (create, update, destroy) => taskSet(create, update, destroy, { verify: true })
+			},
+			{
+				method: 'TaskList/taskSet',
+				scope: { listId: '29' },
+				invoke: (create, update, destroy) => taskListTaskSet('29', create, update, destroy, { verify: true })
+			}
+		];
+
+		// #901. jmap_task.sql and task_list_tasks.sql return decimal created
+		// IDs, numeric destroyed IDs and per-item errors in a successful HTTP response.
+		it.each(mutationCases)('strict $method accepts only the requested creation', async (c) => {
+			const create = { k1: { title: 'Restore a copy' } };
+			const action = () => c.invoke(create, null, null);
+			const created = { k1: { id: '123' } };
+			const valid = { ...c.scope, created, updated: [], destroyed: [], notCreated: {} };
+			const fetchMock = stubJmap([[c.method, valid, '0']]);
+			await loadSession();
+			await expect(action()).resolves.toMatchObject({ created });
+			const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+			expect(body.methodCalls).toEqual([[c.method, { ...c.scope, create }, '0']]);
+			for (const fields of [
+				{ created: {} }, { created: { k1: {} } }, { created: { ...created, k2: { id: '124' } } },
+				{ notCreated: { k1: { type: 'invalidProperties' } } }, { destroyed: [123] }, { updated: [123] },
+				...[123, '0', '0123', '-1', '9223372036854775808'].map((id) => ({ created: { k1: { id } } })),
+			]) await expect(withReply([[c.method, { ...valid, ...fields }, '0']], action)).rejects.toThrow();
+		});
+
+		it.each(mutationCases)('strict $method binds deletion to the original ID', async (c) => {
+			const action = () => c.invoke(null, null, ['123']);
+			for (const id of [123, '123']) {
+				const valid = { ...c.scope, destroyed: [id], created: {}, notCreated: {}, updated: [], notDestroyed: {} };
+				await expect(withReply([[c.method, valid, '0']], action)).resolves.toMatchObject({ destroyed: [id] });
+			}
+			for (const fields of [
+				{}, { destroyed: [] }, { destroyed: [123, 124] }, { destroyed: [124] }, { destroyed: ['0123'] },
+				{ notDestroyed: { '123': { type: 'notFound' } } },
+				{ destroyed: [123], notDestroyed: { '123': { type: 'forbidden' } } },
+				{ destroyed: [123], created: { k1: { id: '124' } } },
+			]) await expect(withReply([[c.method, { ...c.scope, ...fields }, '0']], action)).rejects.toThrow();
+		});
+
+		it.each(mutationCases)('strict $method rejects mismatched scope and malformed envelopes', async (c) => {
+			const valid = { ...c.scope, destroyed: [123] };
+			const wrongScope = c.method === 'Task/set' ? { accountId: '72' } : { listId: '30' };
+			const wrongName = c.method === 'Task/set' ? 'TaskList/taskSet' : 'Task/set';
+			const action = () => c.invoke(null, null, ['123']);
+			await expect(withReply([[c.method, { ...wrongScope, destroyed: [123] }, '0']], action)).rejects.toThrow();
+			await expect(withReply([[wrongName, valid, '0']], action)).rejects.toThrow();
+			await expect(withReply([[c.method, valid, '1']], action)).rejects.toThrow();
+			await expect(withReply([[c.method, valid, '0'], [c.method, valid, '0']], action)).rejects.toThrow();
+			await expect(withReply([['error', { type: 'serverFail', description: 'denied' }, '0']], action)).rejects.toThrow();
+		});
+	});
+
 
 	describe('getAccountId TTL cache', () => {
 		beforeEach(() => {

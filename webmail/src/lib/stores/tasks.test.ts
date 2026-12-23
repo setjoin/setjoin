@@ -13,7 +13,7 @@ vi.mock('$lib/jmap/client', () => ({
 	taskSet: (...a: unknown[]) => taskSet(...a),
 }));
 
-import { computeReorderSortOrder, fetchTasks, loadTasks, reset, tasks } from './tasks';
+import { computeReorderSortOrder, createTask, deleteTask, fetchTasks, loadTasks, reset, tasks } from './tasks';
 import type { Task } from '$lib/types/jmap';
 
 // QoL #20: the drag/reorder fractional-key math, unit-tested without DragEvents.
@@ -129,5 +129,25 @@ describe('fetchTasks and loadTasks isolation', () => {
 		await pPred;
 		expect(taskGet).not.toHaveBeenCalled();
 		expect(get(tasks).map((t) => t.id)).toEqual(['existing']);
+	});
+
+	it('uses verified task reads and single-item receipts for creation and deletion', async () => {
+		taskQuery.mockResolvedValueOnce(['11']);
+		taskGet.mockResolvedValueOnce([mkTask('11')]);
+		await fetchTasks();
+		expect(taskQuery).toHaveBeenCalledWith({}, 500, { verify: true });
+		expect(taskGet).toHaveBeenCalledWith(['11'], { verify: true });
+		taskSet.mockResolvedValueOnce({ created: { k1: { id: '123' } } });
+		await expect(createTask({ title: 'Copy' })).resolves.toBe('123');
+		expect(taskSet).toHaveBeenCalledWith({ k1: { title: 'Copy' } }, null, null, { verify: true });
+		await deleteTask('11');
+		expect(taskSet).toHaveBeenLastCalledWith(null, null, ['11'], { verify: true });
+	});
+
+	it.each([401, 403])('withdraws verified personal rows on a current %s read failure', async (status) => {
+		tasks.set([mkTask('11')]);
+		taskQuery.mockRejectedValueOnce(Object.assign(new Error('not available'), { status }));
+		await expect(loadTasks()).rejects.toThrow();
+		expect(get(tasks)).toEqual([]);
 	});
 });

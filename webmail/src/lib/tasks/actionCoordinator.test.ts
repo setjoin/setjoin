@@ -194,4 +194,47 @@ describe('TasksActionCoordinator', () => {
 		expect(adapter.create).toHaveBeenCalledTimes(1);
 		expect(adapter.refresh).toHaveBeenCalledTimes(1);
 	});
+	it('rejects copy restoration that reuses the original task identity', async () => {
+		const adapter = makeAdapter();
+		adapter.create.mockResolvedValue('7101');
+		const coordinator = new TasksActionCoordinator(adapter);
+		const recipe = coordinator.restoreRecipe(personal, {
+			id: '7101',
+			title: 'Original',
+		} as Task);
+
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow();
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not retry an uncertain copy restoration on the same recipe', async () => {
+		const adapter = makeAdapter();
+		adapter.create
+			.mockRejectedValueOnce(new Error('network offline'))
+			.mockResolvedValueOnce('7202');
+		const coordinator = new TasksActionCoordinator(adapter);
+		const recipe = coordinator.restoreRecipe(personal, {
+			id: '7201',
+			title: 'Original',
+		} as Task);
+
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow('network offline');
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow();
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not copy again after a confirmed restoration is manually repeated', async () => {
+		const adapter = makeAdapter();
+		adapter.create.mockResolvedValue('7302');
+		const coordinator = new TasksActionCoordinator(adapter);
+		const recipe = coordinator.restoreRecipe(personal, {
+			id: '7301',
+			title: 'Original',
+		} as Task);
+
+		const completion = await coordinator.restoreCopy(recipe);
+		expect(completion.value).toBe('7302');
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow();
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+	});
 });

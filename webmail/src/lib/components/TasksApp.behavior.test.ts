@@ -47,6 +47,7 @@ vi.mock('$lib/stores/taskLists', () => ({
 }));
 
 vi.mock('$lib/jmap/client', () => ({
+	resetJmapAuthContext: vi.fn(),
 	loadSession: h.loadSession, galSearch: h.galSearch, taskActivityList: h.taskActivityList, taskCommentCreate: h.taskCommentCreate,
 }));
 vi.mock('$app/navigation', () => ({ goto: h.goto }));
@@ -1011,5 +1012,379 @@ describe('TasksApp behavior', () => {
 
 		expect(h.createListTask).not.toHaveBeenCalled();
 		expect(h.updateListTask).toHaveBeenCalledTimes(1);
+	});
+
+	it('guards a dirty new task across Escape, keep editing, header close, and discard', async () => {
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await openDraft('Keep this draft');
+		const title = screen.getByLabelText('Title');
+		title.focus();
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(await screen.findByText('Unsaved changes')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+		await vi.waitFor(() => expect(screen.queryByText('Unsaved changes')).toBeNull());
+		const keptDialog = screen.getByRole('dialog', { name: 'New task' });
+		const keptTitle = within(keptDialog).getByLabelText('Title');
+		expect(keptTitle).toHaveValue('Keep this draft');
+		await vi.waitFor(() => expect(keptTitle).toHaveFocus());
+
+		await fireEvent.click(within(keptDialog).getByRole('button', { name: 'Close' }));
+		expect(await screen.findByText('Unsaved changes')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'New task' })).toBeNull());
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+	});
+
+	it('guards changes to an existing task and backdrop dismissal', async () => {
+		render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
+		const editButton = screen.getByRole('button', { name: 'Edit task — Prepare launch' });
+		await vi.waitFor(() => expect(editButton).toBeEnabled());
+		await fireEvent.click(editButton);
+		const dialog = screen.getByRole('dialog', { name: 'Edit task' });
+		await fireEvent.input(within(dialog).getByLabelText('Title'), { target: { value: 'Prepare launch edited' } });
+		const backdrop = dialog.parentElement;
+		if (!backdrop) throw new Error('Expected dialog backdrop');
+		await fireEvent.mouseDown(backdrop);
+		expect(await screen.findByText('Unsaved changes')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit task' })).toBeNull());
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+	});
+
+	it('retains a dirty new task when another New task is requested', async () => {
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const newTaskButton = screen.getByRole('button', { name: 'New task' });
+		await openDraft('Do not replace');
+		await fireEvent.click(newTaskButton);
+		expect(await screen.findByText('Unsaved changes')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+		await vi.waitFor(() => expect(screen.queryByText('Unsaved changes')).toBeNull());
+		const keptDialog = screen.getByRole('dialog', { name: 'New task' });
+		expect(within(keptDialog).getByLabelText('Title')).toHaveValue('Do not replace');
+	});
+
+	it('retains a dirty new list name when another New list is requested', async () => {
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		render(TasksApp);
+		const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+		if (!sidebar) throw new Error('Expected PimShell sidebar');
+		await vi.waitFor(() => expect(within(sidebar).getByRole('button', { name: 'New list' })).toBeTruthy());
+		const newListButton = within(sidebar).getByRole('button', { name: 'New list' });
+		await fireEvent.click(newListButton);
+		const listDialog = screen.getByRole('dialog', { name: 'New list' });
+		const listInput = listDialog.querySelector<HTMLInputElement>('input');
+		if (!listInput) throw new Error('Expected list name input');
+		await fireEvent.input(listInput, { target: { value: 'Keep this list' } });
+		await fireEvent.click(newListButton);
+		expect(await screen.findByText('Unsaved changes')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+		await vi.waitFor(() => expect(screen.queryByText('Unsaved changes')).toBeNull());
+		const keptDialog = screen.getByRole('dialog', { name: 'New list' });
+		const keptInput = keptDialog.querySelector<HTMLInputElement>('input');
+		if (!keptInput) throw new Error('Expected retained list name input');
+		expect(keptInput).toHaveValue('Keep this list');
+	});
+
+	it('closes clean task and list forms without prompting', async () => {
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+		const taskDialog = screen.getByRole('dialog', { name: 'New task' });
+		await fireEvent.click(within(taskDialog).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'New task' })).toBeNull());
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+
+		const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+		if (!sidebar) throw new Error('Expected PimShell sidebar');
+		await vi.waitFor(() => expect(within(sidebar).getByRole('button', { name: 'New list' })).toBeTruthy());
+		await fireEvent.click(within(sidebar).getByRole('button', { name: 'New list' }));
+		const listDialog = screen.getByRole('dialog', { name: 'New list' });
+		await fireEvent.click(within(listDialog).getByRole('button', { name: 'Close' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'New list' })).toBeNull());
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+	});
+
+	it('guards an unsaved shared list rename on Escape', async () => {
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		h.taskLists.set([{ id: 'l1', name: 'Team Plan', role: 'owner', color: '#123456', openCount: 2, members: [] }]);
+		render(TasksApp);
+		const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+		if (!sidebar) throw new Error('Expected PimShell sidebar');
+		await vi.waitFor(() => expect(within(sidebar).getByRole('button', { name: 'Manage Team Plan' })).toBeTruthy());
+		await fireEvent.click(within(sidebar).getByRole('button', { name: 'Manage Team Plan' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }));
+		const dialog = screen.getByRole('dialog', { name: 'Rename' });
+		const nameInput = dialog.querySelector<HTMLInputElement>('input');
+		if (!nameInput) throw new Error('Expected rename input');
+		await fireEvent.input(nameInput, { target: { value: 'Team Roadmap' } });
+		nameInput.focus();
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(await screen.findByText('Unsaved changes')).toBeTruthy();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+		await vi.waitFor(() => expect(screen.queryByText('Unsaved changes')).toBeNull());
+		const keptDialog = screen.getByRole('dialog', { name: 'Rename' });
+		const keptInput = keptDialog.querySelector<HTMLInputElement>('input');
+		if (!keptInput) throw new Error('Expected retained rename input');
+		expect(keptInput).toHaveValue('Team Roadmap');
+	});
+
+	it('localizes task modal and list actions across EN, DE, and ZH without losing an unsaved title', async () => {
+		const { switchLocale, t } = await import('$lib/i18n');
+		try {
+			await switchLocale('en');
+			render(TasksApp);
+			await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalled());
+			expect(screen.getByRole('button', { name: 'New task' })).toBeVisible();
+			expect(screen.getByPlaceholderText('Search tasks')).toBeVisible();
+			expect(screen.getByLabelText('Search tasks')).toBeVisible();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+			expect(screen.getByRole('dialog', { name: 'New task' })).toBeVisible();
+			expect(screen.getByLabelText('Title')).toBeVisible();
+			expect(screen.getByLabelText('Description')).toBeVisible();
+			expect(screen.getByRole('button', { name: 'Save' })).toBeVisible();
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Draft across locales 901' } });
+			await fireEvent.input(screen.getByLabelText('Description'), { target: { value: 'Draft description across locales 901' } });
+
+			for (const code of ['de', 'zh'] as const) {
+				await switchLocale(code);
+				await settled();
+				expect(t('tasks.form.new')).not.toBe('New task');
+				expect(t('tasks.form.title')).not.toBe('Title');
+				expect(t('tasks.form.description')).not.toBe('Description');
+				expect(t('tasks.form.save')).not.toBe('Save');
+				expect(t('tasks.form.search')).not.toBe('Search tasks');
+				expect(screen.getByRole('dialog', { name: t('tasks.form.new') })).toBeVisible();
+				expect(screen.getByLabelText(t('tasks.form.title'))).toHaveValue('Draft across locales 901');
+				expect(screen.getByLabelText(t('tasks.form.description'))).toHaveValue('Draft description across locales 901');
+				expect(screen.getByRole('button', { name: t('tasks.form.save') })).toBeVisible();
+			}
+
+			await switchLocale('en');
+			await settled();
+			expect(screen.getByRole('dialog', { name: 'New task' })).toBeVisible();
+			expect(screen.getByLabelText('Title')).toHaveValue('Draft across locales 901');
+			expect(screen.getByLabelText('Description')).toHaveValue('Draft description across locales 901');
+			expect(screen.getByRole('button', { name: 'Save' })).toBeVisible();
+			await fireEvent.click(within(screen.getByRole('dialog', { name: 'New task' })).getByRole('button', { name: 'Cancel' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+			await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+			for (const code of ['de', 'zh'] as const) {
+				await switchLocale(code);
+				await settled();
+				expect(screen.getByRole('button', { name: t('tasks.form.new') })).toBeVisible();
+				expect(screen.getByPlaceholderText(t('tasks.form.search'))).toBeVisible();
+				expect(screen.getByLabelText(t('tasks.form.search'))).toBeVisible();
+			}
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
+	it('localizes the edit modal while preserving unsaved task fields across EN, DE, and ZH', async () => {
+		const { switchLocale, t } = await import('$lib/i18n');
+		try {
+			await switchLocale('en');
+			render(TasksApp);
+			await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
+			const editButton = screen.getByRole('button', { name: 'Edit task — Prepare launch' });
+			await vi.waitFor(() => expect(editButton).toBeEnabled());
+			await fireEvent.click(editButton);
+			expect(screen.getByRole('dialog', { name: 'Edit task' })).toBeVisible();
+			expect(screen.getByLabelText('Title')).toHaveValue('Prepare launch');
+			expect(screen.getByLabelText('Description')).toHaveValue('Coordinate the release checklist');
+			expect(screen.getByRole('button', { name: 'Save' })).toBeVisible();
+			await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Prepare launch localized draft 901' } });
+
+			for (const code of ['de', 'zh'] as const) {
+				await switchLocale(code);
+				await settled();
+				expect(t('tasks.form.edit')).not.toBe('Edit task');
+				expect(t('tasks.form.title')).not.toBe('Title');
+				expect(t('tasks.form.description')).not.toBe('Description');
+				expect(t('tasks.form.save')).not.toBe('Save');
+				expect(screen.getByRole('dialog', { name: t('tasks.form.edit') })).toBeVisible();
+				expect(screen.getByLabelText(t('tasks.form.title'))).toHaveValue('Prepare launch localized draft 901');
+				expect(screen.getByLabelText(t('tasks.form.description'))).toHaveValue('Coordinate the release checklist');
+				expect(screen.getByRole('button', { name: t('tasks.form.save') })).toBeVisible();
+			}
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
+	it.each(['de', 'zh'] as const)('announces deletion and restoration as a new copy in %s', async (language) => {
+		const { switchLocale, t } = await import('$lib/i18n');
+		try {
+			await switchLocale(language);
+			render(TasksApp);
+			await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalled());
+			const name = t('tasks.board.delete') + ' — ' + parent.title;
+			await fireEvent.click(screen.getByRole('button', { name }));
+			const review = within(screen.getByRole('dialog', { name }));
+			await fireEvent.click(review.getByRole('button', { name: t('common.delete') }));
+			await vi.waitFor(() => expect(h.showToast).toHaveBeenCalledWith(t('tasks.receipt.deleted'), expect.objectContaining({
+				actionLabel: t('tasks.receipt.restore'), onAction: expect.any(Function),
+			})));
+			await h.showToast.mock.calls[0][1].onAction();
+			expect(h.showToast).toHaveBeenCalledWith(t('tasks.receipt.restored'), { variant: 'success' });
+			expect(h.createTask).toHaveBeenCalledTimes(1);
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
+	it('withdraws editor, list state and retained copy callback on real auth teardown followed by the same person', async () => {
+		const { reset: logout, user } = await import('$lib/stores/auth');
+		const member = { email: 'member@example.test', userId: 42, isAdmin: false, hasMailbox: true, accountType: 'member' } as const;
+		user.set(member);
+		h.taskLists.set([{ id: '29', name: 'Team Plan', role: 'member', openCount: 1, members: [] }]);
+		const page = render(TasksApp);
+		try {
+			await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+			await fireEvent.click(screen.getByRole('button', { name: 'Delete task — Prepare launch' }));
+			await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+			await vi.waitFor(() => expect(h.showToast).toHaveBeenCalledTimes(1));
+			const restore = h.showToast.mock.calls[0][1].onAction;
+			await openDraft('First session draft');
+			logout();
+			user.set(member);
+			await settled();
+			expect(screen.queryByDisplayValue('First session draft')).toBeNull();
+			expect(screen.queryByText('Team Plan')).toBeNull();
+			expect(screen.queryByText('Prepare launch')).toBeNull();
+			await restore();
+			expect(h.createTask).not.toHaveBeenCalled();
+		} finally {
+			page.unmount();
+			user.set(null);
+		}
+	});
+
+	it('uses the compact status control for personal task queries', async () => {
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		const topbar = document.querySelector<HTMLElement>('[data-pim-shell] .pim-topbar');
+		if (!topbar) throw new Error('Expected PimShell topbar');
+		const status = within(topbar).getByRole('combobox', { name: 'Filter by status' });
+		await fireEvent.change(status, { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenLastCalledWith({ status: 'completed' }, expect.any(Object)));
+		expect(h.statusFilter.value).toBe('completed');
+	});
+
+	it('filters assigned and shared rows locally and clears local filters on scope switches', async () => {
+		const list = { id: 'list-filter-fixture', name: 'Filter Board', role: 'owner', members: [] };
+		const assignedOpen = { id: 'assigned-open-fixture', title: 'Assigned open fixture', status: 'needs-action', ownerEmail: 'sample@example.test', ownerName: 'Owner', listName: 'Filter Board', dueAt: '2026-07-30T09:00:00Z' };
+		const assignedDone = { ...assignedOpen, id: 'assigned-done-fixture', title: 'Assigned done fixture', status: 'completed' };
+		const listOpen = { ...parent, id: 'list-open-fixture', title: 'List open fixture' };
+		const listDone = { ...parent, id: 'list-done-fixture', title: 'List done fixture', status: 'completed' };
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		h.taskLists.set([list]);
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([assignedOpen, assignedDone]);
+		h.listTasks.set([listOpen, listDone]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByText('Assigned open fixture')).toBeVisible());
+		const topbar = document.querySelector<HTMLElement>('[data-pim-shell] .pim-topbar');
+		if (!topbar) throw new Error('Expected PimShell topbar');
+		const scopeQuery = { name: 'Scope' };
+		const statusQuery = { name: 'Filter by status' };
+		const scopeSelect = () => within(topbar).getByRole('combobox', scopeQuery);
+		const statusSelect = () => within(topbar).getByRole('combobox', statusQuery);
+		const switchToScope = async (name: string) => {
+			const select = scopeSelect();
+			const optionValue = within(select).getByRole('option', { name }).getAttribute('value');
+			expect(optionValue).not.toBeNull();
+			await fireEvent.change(select, { target: { value: optionValue ?? '' } });
+		};
+
+		await fireEvent.change(statusSelect(), { target: { value: 'completed' } });
+		await settled();
+		expect(screen.getByText('Assigned done fixture')).toBeVisible();
+		expect(screen.queryByText('Assigned open fixture')).toBeNull();
+		expect(screen.queryByText('Prepare launch')).toBeNull();
+		expect(h.setAssignedStatus).not.toHaveBeenCalled();
+		expect(h.statusFilter.value).toBeNull();
+
+		await switchToScope('Filter Board');
+		expect(h.setActiveView).toHaveBeenLastCalledWith({ kind: 'list', listId: list.id });
+		h.activeView.set({ kind: 'list', listId: list.id });
+		await settled();
+		expect(await screen.findByText('List open fixture')).toBeVisible();
+		expect(screen.getByText('List done fixture')).toBeVisible();
+		expect(screen.queryByText('Assigned open fixture')).toBeNull();
+		expect(screen.queryByText('Assigned done fixture')).toBeNull();
+
+		await fireEvent.change(statusSelect(), { target: { value: 'needs-action' } });
+		await settled();
+		expect(screen.getByText('List open fixture')).toBeVisible();
+		expect(screen.queryByText('List done fixture')).toBeNull();
+		expect(screen.queryByText('Prepare launch')).toBeNull();
+		expect(h.statusFilter.value).toBeNull();
+
+		await switchToScope('Assigned to me');
+		expect(h.setActiveView).toHaveBeenLastCalledWith({ kind: 'assigned' });
+		h.activeView.set({ kind: 'assigned' });
+		await settled();
+		expect(await screen.findByText('Assigned open fixture')).toBeVisible();
+		expect(screen.getByText('Assigned done fixture')).toBeVisible();
+
+		await switchToScope('Filter Board');
+		expect(h.setActiveView).toHaveBeenLastCalledWith({ kind: 'list', listId: list.id });
+		h.activeView.set({ kind: 'list', listId: list.id });
+		await settled();
+		expect(await screen.findByText('List open fixture')).toBeVisible();
+		expect(screen.getByText('List done fixture')).toBeVisible();
+		expect(h.setAssignedStatus).not.toHaveBeenCalled();
+	});
+
+	it('does not show a fresh task CTA when assigned or shared local filters match no rows', async () => {
+		const list = { id: 'list-empty-filter-fixture', name: 'Empty Filter Board', role: 'owner', members: [] };
+		const assignedOpen = { id: 'assigned-filter-miss-fixture', title: 'Assigned filter miss fixture', status: 'needs-action', ownerEmail: 'sample@example.test', ownerName: 'Owner', listName: 'Empty Filter Board', dueAt: '2026-07-30T09:00:00Z' };
+		const listOpen = { ...parent, id: 'list-filter-miss-fixture', title: 'List filter miss fixture' };
+		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
+		h.taskLists.set([list]);
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([assignedOpen]);
+		h.listTasks.set([listOpen]);
+		render(TasksApp);
+		await vi.waitFor(() => expect(screen.getByText('Assigned filter miss fixture')).toBeVisible());
+		const topbar = document.querySelector<HTMLElement>('[data-pim-shell] .pim-topbar');
+		if (!topbar) throw new Error('Expected PimShell topbar');
+		const scopeQuery = { name: 'Scope' };
+		const statusQuery = { name: 'Filter by status' };
+
+		await fireEvent.change(within(topbar).getByRole('combobox', statusQuery), { target: { value: 'completed' } });
+		await settled();
+		expect(screen.queryByText(/create your first task/i)).toBeNull();
+		expect(screen.getByText(/no tasks match/i)).toBeVisible();
+
+		const scope = within(topbar).getByRole('combobox', scopeQuery);
+		const listValue = within(scope).getByRole('option', { name: 'Empty Filter Board' }).getAttribute('value');
+		expect(listValue).not.toBeNull();
+		await fireEvent.change(scope, { target: { value: listValue ?? '' } });
+		expect(h.setActiveView).toHaveBeenLastCalledWith({ kind: 'list', listId: list.id });
+		h.activeView.set({ kind: 'list', listId: list.id });
+		await settled();
+		expect(await screen.findByText('List filter miss fixture')).toBeVisible();
+
+		await fireEvent.change(within(topbar).getByRole('combobox', statusQuery), { target: { value: 'completed' } });
+		await settled();
+		expect(screen.queryByText(/create your first task/i)).toBeNull();
+		expect(screen.getByText(/no tasks match/i)).toBeVisible();
+	});
+
+	it('renders a visible accessible row when a personal query matches only a child task', async () => {
+		h.tasks.set([child]);
+		h.searchText.set('Notify');
+		h.statusFilter.set('completed');
+		render(TasksApp);
+		const row = await screen.findByRole('row', { name: /Notify support/i });
+		expect(row).toBeVisible();
 	});
 });

@@ -125,6 +125,8 @@ describe('captured-list action seam', () => {
 		await expect(createListTask('L1', { title: 'A' }, false)).resolves.toBe('new-id');
 		await updateListTask('L1', 'T1', { title: 'B' }, false);
 		await deleteListTask('L1', 'T1', false);
+		expect(taskListTaskSet).toHaveBeenCalledWith('L1', { k1: { title: 'A' } }, null, null, { verify: true });
+		expect(taskListTaskSet).toHaveBeenLastCalledWith('L1', null, null, ['T1'], { verify: true });
 		expect(taskListTasks).not.toHaveBeenCalled();
 	});
 

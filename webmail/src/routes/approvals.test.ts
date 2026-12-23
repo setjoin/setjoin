@@ -205,6 +205,7 @@ describe('Approvals App', () => {
 		await fireEvent.click(screen.getByText(next.subject));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'For billing' } });
 		finish(Response.json({ status: 'applied' }));
+		await vi.advanceTimersByTimeAsync(0);
 		await waitFor(() => expect(screen.queryByRole('option', { name: new RegExp(PENDING_ROW.subject) })).not.toBeInTheDocument());
 		const receipt = await screen.findByRole('status');
 		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
@@ -667,5 +668,142 @@ describe('Approvals App', () => {
 		expect(screen.getByLabelText('Comment')).toHaveValue('');
 		expect(screen.queryByRole('status')).not.toBeInTheDocument();
 		expect(approvalsCount.count).toBe(1);
+	});
+
+	it('keeps a replacement row isolated when a poll reuses its numeric id during an in-flight decision', async () => {
+		const replacement = {
+			...PENDING_ROW,
+			consumerType: 'drive.export' as const,
+			requesterUserId: 77,
+			requesterName: 'Dana Example',
+			requesterEmail: 'dana@example.test',
+			subject: 'Export customer audit log',
+			createdAt: new Date(Date.now() + 60_000).toISOString(),
+		};
+		let reads = 0;
+		let postCalls = 0;
+		let finish!: (value: Response) => void;
+		const pending = new Promise<Response>((resolve) => { finish = resolve; });
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({
+					pendingForMe: reads === 1 ? [PENDING_ROW] : [replacement],
+					myRequests: [],
+				});
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				postCalls++;
+				return pending;
+			}
+			return Response.json({});
+		}));
+
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(PENDING_ROW.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Old request draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
+		await waitFor(() => expect(postCalls).toBe(1));
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(reads).toBe(2));
+
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(replacement.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('');
+		expect(screen.getByRole('button', { name: `Approve: ${replacement.subject}` })).toBeEnabled();
+
+		finish(Response.json({ status: 'applied' }));
+		await vi.advanceTimersByTimeAsync(0);
+		await waitFor(() => expect(screen.getByRole('option', { name: new RegExp(replacement.subject) })).toBeInTheDocument());
+		expect(postCalls).toBe(1);
+	});
+
+	it('reports an uncertain decision outside its detail, preserves the draft, and reconciles only through Check queue', async () => {
+		const first = { ...PENDING_ROW, subject: 'Release external customer mail' };
+		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		let reads = 0;
+		let postCalls = 0;
+		let settled = false;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({
+					pendingForMe: settled ? [second] : [first, second],
+					myRequests: [],
+				});
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				postCalls++;
+				return Response.json({ title: 'Service unavailable', status: 503 }, { status: 503 });
+			}
+			return Response.json({});
+		}));
+
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Keep draft across uncertainty' } });
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${first.subject}` }));
+		await waitFor(() => expect(postCalls).toBe(1));
+
+		const notice = await screen.findByRole('status', { name: new RegExp(first.subject) });
+		expect(notice).toHaveTextContent(first.subject);
+		expect(notice).toHaveTextContent(t('approvals.decision.unconfirmed'));
+
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		const switchedNotice = await screen.findByRole('status', { name: new RegExp(first.subject) });
+		expect(switchedNotice).toHaveTextContent(first.subject);
+		expect(switchedNotice).toHaveTextContent(t('approvals.decision.unconfirmed'));
+
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('Keep draft across uncertainty');
+		expect(postCalls).toBe(1);
+
+		const readsBeforeCheck = reads;
+		settled = true;
+		await fireEvent.click(screen.getByRole('button', { name: 'Check queue' }));
+		await waitFor(() => expect(reads).toBe(readsBeforeCheck + 1));
+		await waitFor(() => expect(screen.queryByRole('option', { name: new RegExp(first.subject) })).not.toBeInTheDocument());
+		expect(postCalls).toBe(1);
+	});
+
+	it('keeps a BZ107 refusal notice after changing selection without exposing a reference', async () => {
+		vi.useRealTimers();
+		const first = {
+			...PENDING_ROW,
+			consumerType: 'mail.external_send' as const,
+			subject: 'Release external customer mail',
+		};
+		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		const reference = '0123456789abcdef0123456789abcdef';
+		let postCalls = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				return Response.json({ pendingForMe: [first, second], myRequests: [] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				postCalls++;
+				return Response.json(
+					{ code: 'BZ107' },
+					{ status: 403, headers: { 'x-operation-id': reference } },
+				);
+			}
+			return Response.json({});
+		}));
+
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${first.subject}` }));
+		await waitFor(() => expect(postCalls).toBe(1));
+
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		const notice = await screen.findByRole('status', { name: new RegExp(first.subject) });
+		expect(notice).toHaveTextContent(t('approvals.decision.not_yours'));
+		expect(notice).not.toHaveTextContent(reference);
+		expect(screen.getByRole('option', { name: new RegExp(first.subject) })).toBeInTheDocument();
 	});
 });
