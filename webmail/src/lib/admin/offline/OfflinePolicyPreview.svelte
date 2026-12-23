@@ -295,7 +295,7 @@
   .e5-preview__state--danger { color: var(--danger-fg); }
   .e5-preview__icon {
     display: inline-grid; place-items: center; flex: 0 0 auto;
-    width: 1.25em; height: 1.25em; border: 1px solid currentcolor; border-radius: 50%;
+    width: var(--space-5); height: var(--space-5); border: 1px solid currentcolor; border-radius: 50%;
     font-size: var(--text-sm); font-weight: var(--font-weight-semibold); line-height: 1;
   }
   .e5-preview__stale { display: flex; align-items: center; gap: var(--space-1); font-size: var(--text-sm); color: var(--text-caption); font-style: italic; overflow-wrap: anywhere; }

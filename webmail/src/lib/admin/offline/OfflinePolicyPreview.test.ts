@@ -31,7 +31,6 @@
 
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/svelte';
-import { tick } from 'svelte';
 import OfflinePolicyPreview from './OfflinePolicyPreview.svelte';
 import {
 	createAdminPreviewController,
@@ -416,6 +415,7 @@ describe('rendered states through the seeded-controller seam', () => {
 	it('authorization loss after a loaded preview clears retained facts and settles unauthorized with retry unblocked', () => {
 		const r = renderSeeded((c) => {
 			seedLoaded(c);
+			c.selectTarget({ targetUserId: '1001', deviceId: '2002' });
 			c.failed(c.generation, { forbidden: true });
 		});
 		const failure = r.getByTestId('e5-preview-unauthorized');
@@ -433,6 +433,7 @@ describe('rendered states through the seeded-controller seam', () => {
 	it('unavailable after a loaded preview: same-target facts stay visible and explicitly stale, never aria-busy', () => {
 		const r = renderSeeded((c) => {
 			seedLoaded(c);
+			c.selectTarget({ targetUserId: '1001', deviceId: '2002' });
 			c.failed(c.generation, { forbidden: false });
 		});
 		const failure = r.getByTestId('e5-preview-unavailable');
