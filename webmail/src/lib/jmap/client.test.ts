@@ -1547,6 +1547,302 @@ describe('jmap client', () => {
 			await expect(taskListTasks('active-list', { verify: true })).rejects.toThrow();
 		});
 	});
+	describe('verified task write and read contracts', () => {
+		const reply = (method: string, args: unknown) => ({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				sessionState: 's1',
+				methodResponses: [[method, args, '0']]
+			})
+		});
+
+		const stubReply = (method: string, args: unknown) => {
+			const fetchMock = vi.fn().mockResolvedValue(reply(method, args));
+			vi.stubGlobal('fetch', fetchMock);
+			return fetchMock;
+		};
+
+		const deferredFetch = (response: unknown) => {
+			let markStarted!: () => void;
+			let releaseResponse!: () => void;
+			const started = new Promise<void>((resolve) => {
+				markStarted = resolve;
+			});
+			const fetchMock = vi.fn(() => {
+				markStarted();
+				return new Promise((resolve) => {
+					releaseResponse = () => resolve(response);
+				});
+			});
+			vi.stubGlobal('fetch', fetchMock);
+			return { started, release: () => releaseResponse() };
+		};
+
+		const verifiedWrites: Array<[string, () => Promise<unknown>]> = [
+			['Task/set', () => taskSet({ c1: { title: 'copy' } }, null, null, { verify: true })],
+			['TaskList/taskSet', () => taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true })]
+		];
+
+		it('taskSet accepts null unused set sections and preserves the created task identity', async () => {
+			const created = { c1: { id: '9223372036854775807' } };
+			stubReply('Task/set', {
+				created,
+				updated: null,
+				notUpdated: null,
+				notCreated: null,
+				destroyed: null,
+				notDestroyed: null
+			});
+			const out = await taskSet({ c1: { title: 'copy' } }, null, null, { verify: true });
+			expect(out.created).toEqual(created);
+		});
+
+		it('taskListTaskSet accepts null unused set sections and preserves the created task identity', async () => {
+			const created = { c1: { id: '9223372036854775807' } };
+			stubReply('TaskList/taskSet', {
+				listId: 'list-1',
+				created,
+				updated: null,
+				notUpdated: null,
+				notCreated: null,
+				destroyed: null,
+				notDestroyed: null
+			});
+			const out = await taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true });
+			expect(out.created).toEqual(created);
+		});
+
+		it('taskSet rejects a null used set section', async () => {
+			stubReply('Task/set', { created: null });
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskListTaskSet rejects a null used set section', async () => {
+			stubReply('TaskList/taskSet', { listId: 'list-1', destroyed: null });
+			await expect(taskListTaskSet('list-1', null, null, ['42'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskSet rejects a populated unused set section', async () => {
+			stubReply('Task/set', {
+				created: { c1: { id: '101' } },
+				notCreated: { c1: { type: 'serverFail' } }
+			});
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskListTaskSet rejects a populated unused set section', async () => {
+			stubReply('TaskList/taskSet', {
+				listId: 'list-1',
+				created: { c1: { id: '101' } },
+				destroyed: ['42']
+			});
+			await expect(taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskSet rejects create responses that do not preserve exact identity', async () => {
+			for (const created of [
+				{ other: { id: '101' } },
+				{ c1: { id: '0101' } },
+				{ c1: { id: '101' }, c2: { id: '102' } }
+			]) {
+				stubReply('Task/set', { created });
+				await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+					.rejects.toThrow('Unconfirmed task operation');
+			}
+		});
+
+		it('taskSet destroys only the exact requested task identity', async () => {
+			stubReply('Task/set', { destroyed: [42] });
+			const out = await taskSet(null, null, ['42'], { verify: true });
+			expect(out.destroyed).toEqual([42]);
+
+			stubReply('Task/set', { destroyed: [43] });
+			await expect(taskSet(null, null, ['42'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+
+			stubReply('Task/set', { destroyed: [9007199254740992] });
+			await expect(taskSet(null, null, ['9007199254740992'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskListTaskSet destroys only the exact requested task identity', async () => {
+			stubReply('TaskList/taskSet', { listId: 'list-1', destroyed: ['42'] });
+			const out = await taskListTaskSet('list-1', null, null, ['42'], { verify: true });
+			expect(out.destroyed).toEqual(['42']);
+
+			stubReply('TaskList/taskSet', { listId: 'list-1', destroyed: [43] });
+			await expect(taskListTaskSet('list-1', null, null, ['42'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskSet preserves the current personal mailbox identity and rejects another mailbox', async () => {
+			const created = { c1: { id: '101' } };
+			const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+				if (init?.method === 'POST') {
+					return reply('Task/set', { accountId: 'u1', created });
+				}
+				return {
+					ok: true,
+					status: 200,
+					json: async () => ({
+						apiUrl: '/jmap',
+						accounts: { u1: { name: 'Alice' } },
+						primaryAccounts: { 'urn:ietf:params:jmap:mail': 'u1' }
+					})
+				};
+			});
+			vi.stubGlobal('fetch', fetchMock);
+			await expect(getAccountId()).resolves.toBe('u1');
+			const out = await taskSet({ c1: { title: 'copy' } }, null, null, { verify: true });
+			expect(out.created).toEqual(created);
+
+			stubReply('Task/set', { accountId: 'u2', created });
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Mismatched task scope');
+		});
+
+		it('taskListTaskSet rejects a response echoed for another list', async () => {
+			stubReply('TaskList/taskSet', { listId: 'list-2', created: { c1: { id: '101' } } });
+			await expect(taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Mismatched task scope');
+		});
+
+		it.each(verifiedWrites)('suppresses a 403 device block after auth retirement for %s', async (_method, start) => {
+			deviceBlock.set({ blocked: false });
+			const body = { title: 'Forbidden', status: 403, code: 'BZ095' };
+			const { started, release } = deferredFetch({
+				ok: false,
+				status: 403,
+				headers: { get: () => null },
+				clone: () => ({ json: async () => body }),
+				json: async () => body
+			});
+			const pending = start();
+			await started;
+			resetJmapAuthContext();
+			release();
+			await expect(pending).rejects.toThrow('Operation expired');
+			expect(get(deviceBlock)).toEqual({ blocked: false });
+			deviceBlock.set({ blocked: false });
+		});
+
+		it.each(verifiedWrites)('suppresses a stale 401 redirect after auth retirement for %s', async (_method, start) => {
+			sessionStorage.clear();
+			window.location.href = '/tasks';
+			const { started, release } = deferredFetch({ ok: false, status: 401 });
+			const pending = start();
+			await started;
+			resetJmapAuthContext();
+			release();
+			await expect(pending).rejects.toThrow('Operation expired');
+			expect(window.location.href).toBe('/tasks');
+			expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+			sessionStorage.clear();
+		});
+
+		const legitimateRestores: Array<[string, () => Promise<unknown>, unknown]> = [
+			[
+				'Task/set',
+				() => taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }),
+				reply('Task/set', { created: { c1: { id: '101' } } })
+			],
+			[
+				'TaskList/taskSet',
+				() => taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true }),
+				reply('TaskList/taskSet', { listId: 'list-1', created: { c1: { id: '101' } } })
+			]
+		];
+
+		it.each(legitimateRestores)('keeps a legitimate verified %s copy restore after leaving Tasks while auth remains current', async (_method, start, response) => {
+			window.location.href = '/tasks';
+			const { started, release } = deferredFetch(response);
+			const pending = start();
+			await started;
+			window.location.href = '/mail';
+			release();
+			await expect(pending).resolves.toMatchObject({ created: { c1: { id: '101' } } });
+		});
+
+		it('taskGet verifies the task list response', async () => {
+			const list = [{ id: '1', title: 'One' }];
+			stubReply('Task/get', { list });
+			await expect(taskGet(['1'], { verify: true })).resolves.toEqual(list);
+			stubReply('Task/get', { list: null });
+			await expect(taskGet(['1'], { verify: true })).rejects.toThrow();
+		});
+
+		it('taskQuery verifies the task id response', async () => {
+			stubReply('Task/query', { ids: ['1', '2'], total: 2 });
+			await expect(taskQuery({}, 10, { verify: true })).resolves.toEqual(['1', '2']);
+			stubReply('Task/query', { ids: null });
+			await expect(taskQuery({}, 10, { verify: true })).rejects.toThrow();
+		});
+
+		it('taskAssignedGet verifies the assigned task list response', async () => {
+			const list = [{ id: '1', status: 'todo' }];
+			stubReply('TaskAssigned/get', { list });
+			await expect(taskAssignedGet({ verify: true })).resolves.toEqual(list);
+			stubReply('TaskAssigned/get', { list: null });
+			await expect(taskAssignedGet({ verify: true })).rejects.toThrow();
+		});
+
+		it('taskListGet verifies the list summary response and rejects a mismatched call id', async () => {
+			const lists = [{ id: 'list-1', name: 'Team' }];
+			stubReply('TaskList/get', { lists });
+			await expect(taskListGet({ verify: true })).resolves.toEqual(lists);
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+				methodResponses: [['TaskList/get', { lists: [] }, 'other']]
+			})));
+			await expect(taskListGet({ verify: true })).rejects.toThrow();
+		});
+
+		it('taskListTasks verifies the task list response', async () => {
+			const list = [{ id: '1', title: 'One' }];
+			stubReply('TaskList/tasks', { state: 'state-1', list });
+			await expect(taskListTasks('list-1', { verify: true })).resolves.toEqual({ state: 'state-1', list });
+			stubReply('TaskList/tasks', { state: 'state-1', list: null });
+			await expect(taskListTasks('list-1', { verify: true })).rejects.toThrow();
+		});
+
+		it('taskSet allows a personal update without verify', async () => {
+			const response = { accountId: null, updated: { t1: null } };
+			const fetchMock = stubReply('Task/set', response);
+			const out = await taskSet(null, { t1: { title: 'Personal update' } }, null);
+			expect(out.updated).toEqual({ t1: null });
+			const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+			expect(body.methodCalls[0][1]).toEqual({
+				accountId: null,
+				update: { t1: { title: 'Personal update' } }
+			});
+		});
+
+		it('taskListTaskSet allows a list update without verify', async () => {
+			const response = { listId: 'list-1', updated: { t1: null } };
+			const fetchMock = stubReply('TaskList/taskSet', response);
+			const out = await taskListTaskSet('list-1', null, { t1: { title: 'List update' } }, null);
+			expect(out.updated).toEqual({ t1: null });
+			const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+			expect(body.methodCalls[0][1]).toEqual({
+				listId: 'list-1',
+				update: { t1: { title: 'List update' } }
+			});
+		});
+
+		it('verified task writes reject update batches before sending a request', async () => {
+			const fetchMock = vi.fn();
+			vi.stubGlobal('fetch', fetchMock);
+			await expect(taskSet(null, { t1: { title: 'update' } }, null, { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			await expect(taskListTaskSet('list-1', null, { t1: { title: 'update' } }, null, { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+	});
 });
 
 // Use the same method metadata as the Rust registry tests. A method

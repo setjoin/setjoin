@@ -383,3 +383,72 @@ describe('chat stale decode guards', () => {
 		},
 	);
 });
+
+const PROBLEM_STATUSES = [400, 404, 500] as const;
+
+function problemBody(status: (typeof PROBLEM_STATUSES)[number]) {
+	return {
+		type: 'about:blank',
+		title: 'Chat request failed',
+		status,
+		detail: `Chat request failed (${status})`,
+	};
+}
+
+function problemResponse(status: (typeof PROBLEM_STATUSES)[number]): Response {
+	return new Response(JSON.stringify(problemBody(status)), {
+		status,
+		headers: { 'Content-Type': 'application/problem+json' },
+	});
+}
+
+describe.each(PROBLEM_STATUSES)('chat guarded write %s problem errors', (status) => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	it.each(GUARDED_WRITES)(
+		'%s rejects a stale problem body after decoding begins without aborting the write',
+		async (_name, invoke, path, method, body) => {
+			const reply = problemResponse(status);
+			let startDecoding: () => void = () => {};
+			const decoding = new Promise<void>((resolve) => { startDecoding = resolve; });
+			let release: (value: unknown) => void = () => {};
+			const decoded = new Promise<unknown>((resolve) => { release = resolve; });
+			const json = vi.spyOn(reply, 'json').mockImplementation(() => {
+				startDecoding();
+				return decoded;
+			});
+			const fetchMock = vi.fn().mockResolvedValue(reply);
+			vi.stubGlobal('fetch', fetchMock);
+			let current = true;
+			const pending = invoke(() => current);
+			await decoding;
+			expect(json).toHaveBeenCalledTimes(1);
+			const [actualPath, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+			expect(actualPath).toBe(path);
+			expect(options.method).toBe(method);
+			expect(options.body).toBe(body);
+			current = false;
+			expect(options.signal?.aborted).toBe(false);
+			release(problemBody(status));
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+			expect(options.signal?.aborted).toBe(false);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it.each(GUARDED_WRITES)(
+		'%s keeps a current problem body as ProblemError with its response status',
+		async (_name, invoke, path, method, body) => {
+			const fetchMock = vi.fn().mockResolvedValue(problemResponse(status));
+			vi.stubGlobal('fetch', fetchMock);
+			const pending = invoke(() => true);
+			await expect(pending).rejects.toMatchObject({ name: 'ProblemError', status });
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			const [actualPath, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+			expect(actualPath).toBe(path);
+			expect(options.method).toBe(method);
+			expect(options.body).toBe(body);
+			expect(options.signal?.aborted).toBe(false);
+		},
+	);
+});
