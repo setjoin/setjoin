@@ -1094,6 +1094,9 @@ describe('Approvals App', () => {
 		restore();
 		await vi.advanceTimersByTimeAsync(0);
 		expect(posts).toBe(1);
+		await waitFor(() => expect(reads).toBe(2));
+		expect(await screen.findByRole('option', { name: new RegExp(second.subject) })).toBeInTheDocument();
+		expect(approvalsCount.count).toBe(2);
 	});
 	it('marks an HTTP 200 decision with an unexpected status as uncertain', async () => {
 		vi.useRealTimers();
@@ -1168,6 +1171,41 @@ describe('Approvals App', () => {
 		expect(screen.queryByRole('status')).not.toBeInTheDocument();
 		expect(screen.queryByRole('option')).not.toBeInTheDocument();
 		expect(approvalsCount.count).toBe(0);
+	});
+
+	it('retains both comments after a decision is refused but the current reviewer can still read', async () => {
+		vi.useRealTimers();
+		const other = { ...PENDING_ROW, id: 8, subject: 'Unrelated request' };
+		let reads = 0;
+		let posts = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/api/me/approvals') && (init?.method ?? 'GET') === 'GET') {
+				reads++;
+				return Response.json({ pendingForMe: [PENDING_ROW, other], myRequests: [] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && init?.method === 'POST') {
+				posts++;
+				return Response.json({ title: 'Forbidden', status: 403 }, { status: 403 });
+			}
+			return Response.json({});
+		}));
+		renderApprovalsPage();
+		const select = async (subject: string) =>
+			fireEvent.click(await screen.findByRole('option', { name: new RegExp(subject) }));
+		await select(other.subject);
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Other text' } });
+		await select(PENDING_ROW.subject);
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Current text' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Approve: ' + PENDING_ROW.subject }));
+		await waitFor(() => expect(reads).toBe(2));
+		const banner = await screen.findByRole('status', { name: new RegExp(PENDING_ROW.subject) });
+		expect(banner).toHaveTextContent(/refused/i);
+		expect(screen.getByLabelText('Comment')).toHaveValue('Current text');
+		await select(other.subject);
+		expect(screen.getByLabelText('Comment')).toHaveValue('Other text');
+		expect(approvalsCount.count).toBe(2);
+		expect(posts).toBe(1);
 	});
 
 	it('purges the queue and badge after a plain 403 denial whose guarded reread is forbidden', async () => {
