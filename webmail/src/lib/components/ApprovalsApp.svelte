@@ -340,6 +340,8 @@
 		try {
 			const result = await typedFetch<{ status: string }>(path, {
 				method: 'POST',
+				// A late denial must not redirect or prompt the next account.
+				stillCurrent: () => isOperationCurrent(requestOwner, requestEpoch) && pendingByKey[key] === action,
 				...(cancel ? {} : {
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ decision: action, comment: draftComment, ...(action === 'approve' && consumerType === 'drive.access' ? narrowing : undefined) }),
