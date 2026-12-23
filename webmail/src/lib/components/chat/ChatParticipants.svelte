@@ -4,9 +4,9 @@
 	import { onDestroy } from 'svelte';
 	import { Button, Input } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { searchParticipants, validateParticipants, type Participant } from '$lib/chat/participants';
+	import { DirectoryAccessError, searchParticipants, validateParticipants, type Participant } from '$lib/chat/participants';
 
-	let { self, accountId, known, existing, disabled, current, onReview }: {
+	let { self, accountId, known, existing, disabled, current, onReview, onExpired }: {
 		self: number;
 		accountId: string | null;
 		known: Participant[];
@@ -14,6 +14,7 @@
 		disabled: boolean;
 		current: () => boolean;
 		onReview: (people: Participant[]) => void;
+		onExpired?: () => void;
 	} = $props();
 
 	// ChatApp owns the login, mailbox and roster lifetime. This picker is mounted
@@ -62,8 +63,14 @@
 			if (!live()) return;
 			matches = found;
 			phase = 'loaded';
-		} catch {
-			if (live()) phase = 'failed';
+		} catch (error) {
+			if (!live()) return;
+			if (error instanceof DirectoryAccessError) {
+				selected = [];
+				manual = '';
+				if (error.status === 401) onExpired?.();
+			}
+			phase = 'failed';
 		} finally {
 			if (controller === lookup) controller = null;
 		}

@@ -1006,7 +1006,7 @@
 				<ChatParticipants self={intent.member.self} accountId={intent.member.directory}
 					{known} existing={intent.mode === 'add' ? known.map((p) => p.id) : []}
 					disabled={busy || !!recheck} current={() => currentDialog(intent)}
-					onReview={(people) => void submitDm(intent, people)} />
+					onExpired={retireActions} onReview={(people) => void submitDm(intent, people)} />
 			{/if}
 			{#if busy}
 				<p role="status">{t('common.loading')}</p>

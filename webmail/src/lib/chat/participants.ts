@@ -1,5 +1,11 @@
 import { jmapCall } from '$lib/jmap/client';
 
+export class DirectoryAccessError extends Error {
+	constructor(readonly status: 401 | 403) {
+		super('Directory access is no longer available');
+	}
+}
+
 export type Participant = {
 	id: number;
 	name: string;
@@ -55,9 +61,10 @@ export async function searchParticipants(
 			signal,
 			current,
 		);
-	} catch {
+	} catch (error) {
 		if (signal.aborted) fail('Participant search was aborted');
 		if (!current()) fail('Participant search is no longer current');
+		if (isRecord(error) && (error.status === 401 || error.status === 403)) throw new DirectoryAccessError(error.status);
 		fail('Participant search failed');
 	}
 	if (signal.aborted) fail('Participant search was aborted');
@@ -67,6 +74,8 @@ export async function searchParticipants(
 		fail('Participant search returned an invalid response');
 	}
 	const reply = responses[0];
+	if (Array.isArray(reply) && reply.length === 3 && String(reply[0]) === 'error' &&
+		reply[2] === SEARCH_CALL_ID && reply[1]?.type === 'forbidden') throw new DirectoryAccessError(403);
 	if (!Array.isArray(reply) || reply.length !== 3 || reply[0] !== SEARCH_METHOD ||
 		reply[2] !== SEARCH_CALL_ID || !isRecord(reply[1])) {
 		fail('Participant search returned an invalid response');

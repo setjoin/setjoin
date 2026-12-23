@@ -26,7 +26,8 @@ function searchReply(people: Participant[]): JmapReply {
 }
 
 function forbiddenReply(): JmapReply {
-	return { methodResponses: [['error', { type: 'forbidden' }, 'people']] };
+	// JMAP uses the special method name "error", outside the request-name union.
+	return { methodResponses: [['error', { type: 'forbidden' }, 'people']] } as unknown as JmapReply;
 }
 
 type PickerOverrides = Partial<{
