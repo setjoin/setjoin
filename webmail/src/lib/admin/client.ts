@@ -3226,11 +3226,18 @@ export async function adminOfflinePolicyCreate(
   return readOfflinePolicyId(res, 201);
 }
 
+function requireOfflinePolicyId(id: number): void {
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error("Invalid offline policy id");
+  }
+}
+
 export async function adminOfflinePolicyUpdate(
   id: number,
   body: OfflinePolicyInput,
   stillCurrent?: () => boolean,
 ): Promise<{ id: number }> {
+  requireOfflinePolicyId(id);
   const res = await adminFetch(`/admin/offline/policies/${id}`, {
     method: "PUT",
     body: JSON.stringify(body),
@@ -3243,6 +3250,7 @@ export async function adminOfflinePolicyDelete(
   id: number,
   stillCurrent?: () => boolean,
 ): Promise<void> {
+  requireOfflinePolicyId(id);
   const res = await adminFetch(`/admin/offline/policies/${id}`, {
     method: "DELETE",
     stillCurrent,
