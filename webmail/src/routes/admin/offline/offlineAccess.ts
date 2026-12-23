@@ -3,14 +3,14 @@ import {
 	adminConsoles, adminPermissions, authenticated, authGeneration,
 	authInitializing, impersonating, user,
 } from '$lib/stores/auth';
-import { isGuestSession, sessionResolved } from '$lib/stores/session';
+import { discoveryRevision, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 export const offlineAccess = derived(
 	[
 		authInitializing, sessionResolved, authenticated, user,
-		isGuestSession, impersonating, authGeneration, adminConsoles, adminPermissions,
+		isGuestSession, impersonating, authGeneration, adminConsoles, adminPermissions, discoveryRevision,
 	],
-	([initializing, resolved, signedIn, actor, guestSession, delegated, generation, consoles, permissions]) => {
+	([initializing, resolved, signedIn, actor, guestSession, delegated, generation, consoles, permissions, session]) => {
 		const member = signedIn && actor !== null && actor.accountType !== 'guest' && !guestSession;
 		const loading = initializing || (member && !resolved);
 		const ready = !loading && member && resolved && consoles.includes('system');
@@ -25,7 +25,7 @@ export const offlineAccess = derived(
 		);
 		const key = JSON.stringify([
 			initializing, resolved, signedIn, actor?.userId, actor?.email, actor?.accountType, guestSession,
-			delegated, generation, consoles, permissions,
+			delegated, generation, session, consoles, permissions,
 			policies, devices, write, search,
 		]);
 		return { key, loading, policies, devices, write, search };

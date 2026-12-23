@@ -947,7 +947,9 @@ and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
 Registry reads, policy changes and offline device decisions pass their current
 screen and grant checks to the HTTP client. A late reply cannot prompt a new
-operator to sign in or accept terms. Leaving the screen never resubmits a
+operator to sign in or accept terms. Replacing a discovery session retires
+private rows and pending outcomes even when the permissions match. Starting
+a new device command removes the previous result. Leaving the screen never resubmits a
 command or assumes that an accepted request was cancelled.
 
 [Device details](src/routes/admin/mam/devices/[id]/+page.svelte) read registry information and activity separately. Event rows can omit both event ID and details. The event device number belongs to the server's resolved device. It cannot select a registry row. An unavailable registry read prevents writes even when history is still visible. Policy acceptance is a server receipt. The current action has no readback of the effective override. Keep the entered values visible and block an immediate repeat after an ambiguous reply. Verify these cases with the [device tests](e2e/DOX.md#device-selection).

@@ -211,7 +211,11 @@
 				deviceOutcome = '';
 				void load('devices', true);
 			},
-			onBusyChange: (value: boolean) => { if (current() && deviceState === 'ready') busy = value; },
+			onBusyChange: (value: boolean) => {
+				if (!current() || deviceState !== 'ready') return;
+				busy = value;
+				if (value) deviceOutcome = '';
+			},
 			onDenied: () => { if (current()) deny(); },
 			onChanged: (message: string) => {
 				if (!current() || deviceState !== 'ready') return;

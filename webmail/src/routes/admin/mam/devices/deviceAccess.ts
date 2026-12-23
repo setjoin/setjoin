@@ -3,7 +3,7 @@ import {
 	adminConsoles, adminPermissions, authenticated, authGeneration, authInitializing,
 	impersonating, user
 } from '$lib/stores/auth';
-import { isGuestSession, sessionResolved } from '$lib/stores/session';
+import { discoveryRevision, isGuestSession, sessionResolved } from '$lib/stores/session';
 import {
 	adminMAMLockDevice, adminMAMSetPerDevicePolicy, adminMAMUnlockDevice
 } from '$lib/admin/client';
@@ -13,9 +13,9 @@ import { acknowledged, commandFailure } from './deviceReview';
 export const deviceAccess = derived(
 	[
 		authInitializing, sessionResolved, authenticated, user, isGuestSession,
-		impersonating, authGeneration, adminConsoles, adminPermissions
+		impersonating, authGeneration, adminConsoles, adminPermissions, discoveryRevision
 	],
-	([initializing, resolved, signedIn, actor, guestSession, delegated, generation, consoles, permissions]) => {
+	([initializing, resolved, signedIn, actor, guestSession, delegated, generation, consoles, permissions, session]) => {
 		const member = signedIn && actor !== null && actor.accountType !== 'guest' && !guestSession;
 		const loading = initializing || (member && !resolved);
 		const read = !loading && member && consoles.includes('mail') && permissions.includes('mam.read');
@@ -23,7 +23,7 @@ export const deviceAccess = derived(
 		const state = [
 			initializing, resolved, signedIn,
 			actor ? [actor.userId, actor.email, actor.accountType] : null,
-			guestSession, delegated, generation, consoles, permissions, read, write
+			guestSession, delegated, generation, session, consoles, permissions, read, write
 		];
 		return { key: JSON.stringify(state), loading, read, write };
 	}
