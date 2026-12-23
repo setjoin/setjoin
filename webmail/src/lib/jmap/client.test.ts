@@ -1496,39 +1496,39 @@ describe('jmap client', () => {
 
 		it('taskListGet returns a verified empty list summary', async () => {
 			stubReply('TaskList/get', { lists: [] });
-			await expect(taskListGet()).resolves.toEqual([]);
+			await expect(taskListGet({ verify: true })).resolves.toEqual([]);
 		});
 
 		it('taskListGet returns a single active list reply', async () => {
 			const lists = [{ id: 'active-list', name: 'Active projects' }];
 			stubReply('TaskList/get', { lists });
-			await expect(taskListGet()).resolves.toEqual(lists);
+			await expect(taskListGet({ verify: true })).resolves.toEqual(lists);
 		});
 
 		it.each(invalidLists)('taskListGet rejects a 200 success response with %s lists', async (_case, args) => {
 			stubReply('TaskList/get', args);
-			await expect(taskListGet()).rejects.toThrow();
+			await expect(taskListGet({ verify: true })).rejects.toThrow();
 		});
 
 		it('taskListGet rejects an unsupported method response', async () => {
 			stubReply('error', { type: 'unknownMethod', description: 'TaskList/get is not supported' });
-			await expect(taskListGet()).rejects.toThrow();
+			await expect(taskListGet({ verify: true })).rejects.toThrow();
 		});
 
 		it('taskListTasks returns a verified empty task list', async () => {
 			stubReply('TaskList/tasks', { state: 'state-1', list: [] });
-			await expect(taskListTasks('active-list')).resolves.toEqual({ state: 'state-1', list: [] });
+			await expect(taskListTasks('active-list', { verify: true })).resolves.toEqual({ state: 'state-1', list: [] });
 		});
 
 		it('taskListTasks returns a single active task reply', async () => {
 			const list = [{ id: 'active-task', title: 'Active task' }];
 			stubReply('TaskList/tasks', { state: 'state-1', list });
-			await expect(taskListTasks('active-list')).resolves.toEqual({ state: 'state-1', list });
+			await expect(taskListTasks('active-list', { verify: true })).resolves.toEqual({ state: 'state-1', list });
 		});
 
 		it.each(invalidTaskLists)('taskListTasks rejects a 200 success response with %s list', async (_case, args) => {
 			stubReply('TaskList/tasks', args);
-			await expect(taskListTasks('active-list')).rejects.toThrow();
+			await expect(taskListTasks('active-list', { verify: true })).rejects.toThrow();
 		});
 
 		it.each([
@@ -1539,12 +1539,12 @@ describe('jmap client', () => {
 			[]
 		].map((responses) => ({ responses })))('does not publish a mismatched task reply $responses', async ({ responses }) => {
 			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ methodResponses: responses })));
-			await expect(taskListTasks('active-list')).rejects.toThrow();
+			await expect(taskListTasks('active-list', { verify: true })).rejects.toThrow();
 		});
 
 		it('taskListTasks rejects an unsupported method response', async () => {
 			stubReply('error', { type: 'unknownMethod', description: 'TaskList/tasks is not supported' });
-			await expect(taskListTasks('active-list')).rejects.toThrow();
+			await expect(taskListTasks('active-list', { verify: true })).rejects.toThrow();
 		});
 	});
 });

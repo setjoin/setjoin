@@ -603,6 +603,114 @@ describe('ChatApp', () => {
 		expect(openDM).toHaveBeenLastCalledWith([43]);
 	});
 
+	it('keeps local participant review and field values through live EN, ZH and DE switches', async () => {
+		const { switchLocale, t } = await import('$lib/i18n');
+		const dana = { id: '45', displayName: 'Dana', email: 'dana@example.test' };
+		verified();
+		directory([alex, dana]);
+		await emptyChat();
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
+		await fireEvent.input(dialog.getByLabelText('User ID(s)'), { target: { value: '45' } });
+		expect(dialog.getByRole('button', { name: /Remove Alex.*alex.one@example.test/ })).toBeVisible();
+		try {
+			for (const locale of ['zh', 'de', 'en'] as const) {
+				await switchLocale(locale);
+				await waitFor(() => expect(dialog.getByRole('button', { name: t('chat.dm.submit') })).toBeVisible());
+				expect(dialog.getByRole('searchbox', { name: t('chat.people.find') })).toHaveValue('Alex');
+				expect(dialog.getByLabelText(t('chat.dm.userIds'))).toHaveValue('45');
+				expect(dialog.getByRole('button', {
+					name: t('chat.people.remove', { person: 'Alex · alex.one@example.test' }),
+				})).toBeVisible();
+			}
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
+	it('clears the local selection and inputs when Contacts leaves and returns', async () => {
+		const dana = { id: '45', displayName: 'Dana', email: 'dana@example.test' };
+		verified();
+		directory([alex, dana]);
+		await emptyChat();
+		let dialog = await newDm();
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
+		await fireEvent.input(dialog.getByLabelText('User ID(s)'), { target: { value: '45' } });
+		expect(dialog.getByRole('button', { name: /Remove Alex/ })).toBeVisible();
+		verified({ effectiveCapabilities: { apps: { chat: true, contacts: false }, features: {} } });
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		dialog = await newDm();
+		expect(dialog.queryByRole('searchbox')).toBeNull();
+		expect(dialog.queryByRole('button', { name: /Remove Alex/ })).toBeNull();
+		expect(dialog.queryByLabelText('User ID(s)')).toBeNull();
+		expect(localSubmit(dialog)).toBeDisabled();
+		verified();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		dialog = await newDm();
+		expect(dialog.getByRole('searchbox', { name: 'Search by name or email' })).toHaveValue('');
+		expect(dialog.queryByRole('button', { name: /Remove Alex/ })).toBeNull();
+		await search(dialog, 'Alex');
+		await dialog.findByRole('button', { name: /Add Alex.*alex.one@example.test/ });
+		expect(dialog.getByLabelText('User ID(s)')).toHaveValue('');
+		expect(localSubmit(dialog)).toBeDisabled();
+	});
+
+	it('withdraws a pending external DM when an expired session returns 401', async () => {
+		verified();
+		const pending = Promise.withResolvers<{ channelId: number }>();
+		openFederatedDM.mockReturnValueOnce(pending.promise);
+		await emptyChat();
+		const dialog = await newDm();
+		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
+		const input = dialog.getByLabelText('Address');
+		await fireEvent.input(input, { target: { value: 'sample@example.test' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
+		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test');
+		pending.reject(refusal(401));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.queryByRole('button', { name: 'Start a direct message' })).toBeNull();
+		endLogin();
+		verified();
+		await waitFor(() => expect(screen.getByText('Start a direct message')).toBeVisible());
+		const fresh = await newDm();
+		expect(fresh.getByRole('searchbox', { name: 'Search by name or email' })).toHaveValue('');
+		expect(fresh.queryByRole('alert')).toBeNull();
+		expect(fresh.queryByLabelText('Address')).toBeNull();
+		expect(openFederatedDM).toHaveBeenCalledTimes(1);
+	});
+
+	it('never lets a late emitted channel ID replace an unrelated new selection', async () => {
+		verified();
+		directory([alex]);
+		const pending = Promise.withResolvers<{ channelId: number }>();
+		openDM.mockReturnValueOnce(pending.promise);
+		listConversations.mockResolvedValue({
+			conversations: [
+				conv({ channelId: 1, name: 'eng' }),
+				conv({ channelId: 2, name: 'Design' }),
+			],
+			attachmentsEnabled: true,
+		});
+		listMembers.mockResolvedValue(members);
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('eng'));
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(1));
+		await fireEvent.click(screen.getByRole('button', { name: 'New direct message' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
+		await fireEvent.click(localSubmit(dialog));
+		expect(openDM).toHaveBeenCalledWith([43]);
+		await fireEvent.click(screen.getByText('Design'));
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(2));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		pending.resolve({ channelId: 3 });
+		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
+		expect(chatStore.activeChannelId).toBe(2);
+	});
+
 	// Task 15: opening a conversation mounts MessageList + Composer in the
 	// main pane (replacing the Task 13 placeholder) and fetches that
 	// channel's roster exactly once.

@@ -55,7 +55,7 @@ export async function loadLists(): Promise<void> {
 	const revision = accessRevision;
 	let lists: TaskList[];
 	try {
-		lists = await taskListGet();
+		lists = await taskListGet({ verify: true });
 	} catch (error) {
 		if (seq !== listsLoadSeq) return;
 		if (isConfirmedListAccessLoss(error)) reset();
@@ -105,7 +105,7 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 	}
 	const listSeq = nextListLoadSeq(listId);
 	try {
-		const result = await taskListTasks(listId);
+		const result = await taskListTasks(listId, { verify: true });
 		const view = get(activeView);
 		if (
 			withdrawnListIds.has(listId) ||

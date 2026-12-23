@@ -1066,6 +1066,7 @@
 		const scopeKey = taskDeleteScopeKey(task);
 		if (taskDeleteScopeKey(current) !== scopeKey) return;
 		const coordinator = getWebmailSyncCoordinator('member');
+		taskDeleteReadFailed = false;
 		pendingDeleteTask = {
 			task,
 			target,
@@ -1092,9 +1093,45 @@
 		}
 	}
 
+	// A failed or unreadable write needs a fresh read before the user can
+	// confirm that same task again. Closing the dialog never drops this lock.
+	const uncertainDeletes = new SvelteSet<string>();
+	let checkingTaskDelete = $state(false);
+	let taskDeleteReadFailed = $state(false);
+	function deleteKey(pending: PendingTaskDelete) {
+		return JSON.stringify([pending.target, pending.task.id, pending.access, pending.sessionGeneration]);
+	}
+	const taskDeleteUncertain = $derived(pendingDeleteTask !== null && uncertainDeletes.has(deleteKey(pendingDeleteTask)));
+
+	async function checkTaskDelete() {
+		const pending = pendingDeleteTask;
+		if (!pending || !taskDeleteUncertain || deletingTask || checkingTaskDelete || !taskDeleteScopeIsCurrent(pending)) return;
+		const current = () => pendingDeleteTask === pending && taskDeleteScopeIsCurrent(pending);
+		checkingTaskDelete = true;
+		taskDeleteReadFailed = false;
+		try {
+			if (pending.target.kind === 'list') {
+				const published = await refreshListTaskTarget(pending.target.listId, current);
+				if (!published) {
+					if (current()) taskDeleteReadFailed = true;
+					return;
+				}
+			} else {
+				await runPersonalRefresh(undefined, true, current);
+			}
+			if (!alive || !isTargetAccessible(pending.target, pending.access)) return;
+			uncertainDeletes.delete(deleteKey(pending));
+			if (pendingDeleteTask === pending) cancelTaskDelete();
+		} catch {
+			if (current()) taskDeleteReadFailed = true;
+		} finally {
+			checkingTaskDelete = false;
+		}
+	}
+
 	async function executeTaskDelete() {
 		const pending = pendingDeleteTask;
-		if (!pending || deletingTask) return;
+		if (!pending || deletingTask || taskDeleteUncertain || checkingTaskDelete) return;
 		if (!taskDeleteScopeIsCurrent(pending) || taskActions.isTaskBusy(pending.target, pending.task.id)) {
 			pendingDeleteTask = null;
 			return;
@@ -1122,18 +1159,17 @@
 						if (!belongsToTarget()) return;
 						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError, access);
 						showToast(t('tasks.receipt.restored'), { variant: 'success' });
-					} catch (restoreError) {
+					} catch {
 						if (!belongsToTarget()) return;
-						showToast(parseError(restoreError).message, { variant: 'danger', durationMs: 8000 });
-						throw restoreError;
+						showToast(t('tasks.receipt.unconfirmed'), { variant: 'danger', durationMs: 8000 });
 					}
 				}
 			});
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
+			if (alive && belongsToTarget()) uncertainDeletes.add(deleteKey(pending));
 		} finally {
-			if (pendingDeleteTask === pending) pendingDeleteTask = null;
+			if (pendingDeleteTask === pending && !uncertainDeletes.has(deleteKey(pending))) pendingDeleteTask = null;
 			deletingTask = false;
 		}
 	}
@@ -2141,13 +2177,21 @@
 			{#if pendingDeleteTask}
 				<p>{t('tasks.deleteConfirmBody')}</p>
 				<p>{taskDeleteScopeLabel(pendingDeleteTask.target)}</p>
+				{#if taskDeleteUncertain}
+					<p role="alert">{taskDeleteReadFailed ? t('tasks.read.failed') : t('tasks.receipt.unconfirmed')}</p>
+				{/if}
 			{/if}
 		{/snippet}
 		{#snippet footer()}
 			<Button variant="ghost" disabled={deletingTask} onclick={cancelTaskDelete}>
 				{t('common.cancel')}
 			</Button>
-			<Button variant="danger" disabled={deletingTask} onclick={executeTaskDelete}>
+			{#if taskDeleteUncertain}
+				<Button variant="secondary" disabled={checkingTaskDelete} onclick={checkTaskDelete}>
+					{t('tasks.receipt.check')}
+				</Button>
+			{/if}
+			<Button variant="danger" disabled={deletingTask || taskDeleteUncertain || checkingTaskDelete} onclick={executeTaskDelete}>
 				{t('common.delete')}
 			</Button>
 		{/snippet}

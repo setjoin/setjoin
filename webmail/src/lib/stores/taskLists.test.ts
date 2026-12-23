@@ -101,7 +101,7 @@ describe('view switching', () => {
 		taskListTasks.mockResolvedValue({ state: '5', list: [taskRow('t1')] });
 		setActiveView({ kind: 'list', listId: 'L1' });
 		await loadActiveView();
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 		expect(get(listTasks).map((t) => t.id)).toEqual(['t1']);
 		expect(get(listState)).toBe('5');
 	});
@@ -160,7 +160,7 @@ describe('captured-list action seam', () => {
 		activeView.set({ kind: 'personal' });
 		taskListTasks.mockResolvedValue({ state: '9', list: [taskRow('hidden-list')] });
 		await expect(refreshListTaskTarget('L1')).resolves.toBe(false);
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 		expect(get(listTasks).map((task) => task.id)).toEqual(['current']);
 	});
 
@@ -294,7 +294,7 @@ describe('onTaskListPush', () => {
 		onTaskListPush('L1');
 		await Promise.resolve();
 		await Promise.resolve();
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 	});
 
 	it('does NOT refetch a different list that is not on screen', async () => {
@@ -311,7 +311,7 @@ describe('onTaskListPush', () => {
 		onTaskListPush(null);
 		await Promise.resolve();
 		await Promise.resolve();
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 	});
 
 	it('refetches the assigned view regardless of which list changed (it may reference any)', async () => {

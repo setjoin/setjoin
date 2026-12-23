@@ -1361,18 +1361,20 @@ function taskResponse(
     throw new Error("Malformed task list error");
   }
   if (name !== method) throw new Error("Mismatched task list reply");
-  const echoed = method.startsWith("TaskList/") ? args.listId : args.accountId;
+  const echoed = method.startsWith("TaskList/") ? ("listId" in args ? args.listId : undefined) : args.accountId;
   if (scope !== undefined && echoed !== undefined && echoed !== scope) throw new Error("Mismatched task scope");
   return assertOk(args);
 }
 
-export async function taskListGet(): Promise<TaskList[]> {
+export async function taskListGet(opts?: { verify: true }): Promise<TaskList[]> {
   const data = await jmapCall([["TaskList/get", {}, "0"]]);
-  const resp = taskResponse(data, "TaskList/get");
-  if (!Array.isArray(resp.lists)) {
+  const resp = opts?.verify
+    ? taskResponse(data, "TaskList/get")
+    : assertOk(data.methodResponses[0][1]);
+  if (opts?.verify && !Array.isArray(resp.lists)) {
     throw new Error("Malformed TaskList/get response: lists must be an array");
   }
-  return resp.lists as TaskList[];
+  return (resp.lists as TaskList[]) ?? [];
 }
 
 export async function taskListSet(
@@ -1401,15 +1403,18 @@ export async function taskListMemberSet(
 
 export async function taskListTasks(
   listId: string,
+  opts?: { verify: true },
 ): Promise<{ state: string; list: Task[] }> {
   const data = await jmapCall([["TaskList/tasks", { listId }, "0"]]);
-  const resp = taskResponse(data, "TaskList/tasks", listId);
-  if (!Array.isArray(resp.list)) {
+  const resp = opts?.verify
+    ? taskResponse(data, "TaskList/tasks", listId)
+    : assertOk(data.methodResponses[0][1]);
+  if (opts?.verify && !Array.isArray(resp.list)) {
     throw new Error("Malformed TaskList/tasks response: list must be an array");
   }
   return {
     state: (resp.state as string) ?? "0",
-    list: resp.list as Task[],
+    list: (resp.list as Task[]) ?? [],
   };
 }
 

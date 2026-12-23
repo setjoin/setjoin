@@ -30,16 +30,32 @@
 	let selectedKey = $state<string | null>(null);
 	let pendingByKey = $state<Record<string, ApprovalAction>>({});
 	let uncertainByKey = $state<Record<string, ApprovalAction>>({});
-	let decideErrorsByKey = $state<Record<string, string>>({});
-	let draftsByKey = $state<Record<string, string>>({});
-	let notices = $state<DecisionNotice[]>([]);
-	let showDetail = $state(false); // mobile: true when a row is selected
+	type TranslatableMessageKey =
+		| 'approvals.decision.approved'
+		| 'approvals.decision.denied'
+		| 'approvals.decision.cancelled'
+		| 'approvals.decision.race'
+		| 'approvals.detail.selection_lost'
+		| 'approvals.decision.unconfirmed'
+		| 'approvals.decision.not_yours'
+		| 'approvals.decision.blocked'
+		| 'approvals.decision.delivery_unknown';
+
+	type TranslatableMessage =
+		| { key: Exclude<TranslatableMessageKey, 'approvals.decision.delivery_unknown'> }
+		| { key: 'approvals.decision.delivery_unknown'; params: { reference: string } };
 
 	interface DecisionNotice {
 		key: string;
-		message: string;
+		message: TranslatableMessage;
+		subject: string | null;
 		checkQueue: boolean;
 	}
+
+	let decideErrorsByKey = $state<Record<string, TranslatableMessage>>({});
+	let draftsByKey = $state<Record<string, string>>({});
+	let notices = $state<DecisionNotice[]>([]);
+	let showDetail = $state(false); // mobile: true when a row is selected
 
 	const session = approvalsCount.generation;
 	let activeOwner = $derived($user ? authIdentity($user) : '');
@@ -75,7 +91,7 @@
 	let selectedDraft = $derived(selectedKey === null ? '' : draftsByKey[selectedKey] ?? '');
 	let selectedDeciding = $derived(selectedKey === null ? null : pendingByKey[selectedKey] ?? null);
 	let selectedLocked = $derived(selectedKey !== null && Object.hasOwn(uncertainByKey, selectedKey));
-	let selectedDecideError = $derived(selectedKey === null ? '' : decideErrorsByKey[selectedKey] ?? '');
+let selectedDecideError = $derived(selectedKey === null ? null : decideErrorsByKey[selectedKey] ?? null);
 
 	function isCurrentOwner(owner: string): boolean {
 		return owner !== '' && session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
@@ -92,17 +108,17 @@
 		return next;
 	}
 
-	function setDecisionError(key: string, message: string) {
-		decideErrorsByKey = { ...decideErrorsByKey, [key]: message };
-	}
+function setDecisionError(key: string, message: TranslatableMessage) {
+	decideErrorsByKey = { ...decideErrorsByKey, [key]: message };
+}
 
-	function lockUncertain(key: string, action: ApprovalAction, message: string, subject: string) {
-		loadVersion++;
-		loading = false;
-		setDecisionError(key, message);
-		uncertainByKey = { ...uncertainByKey, [key]: action };
-		showNotice(key, `${message}: ${subject}`, true);
-	}
+function lockUncertain(key: string, action: ApprovalAction, message: TranslatableMessage, subject: string) {
+	loadVersion++;
+	loading = false;
+	setDecisionError(key, message);
+	uncertainByKey = { ...uncertainByKey, [key]: action };
+	showNotice(key, message, subject, true);
+}
 
 	function clearDraftState(key: string) {
 		draftsByKey = omitKey(draftsByKey, key);
@@ -110,22 +126,21 @@
 		uncertainByKey = omitKey(uncertainByKey, key);
 	}
 
-	function showNotice(key: string, message: string, checkQueue = false) {
-		notices = [...notices.filter((notice) => notice.key !== key), { key, message, checkQueue }];
+function translateMessage(message: TranslatableMessage): string {
+	if (message.key === 'approvals.decision.delivery_unknown') {
+		return t(message.key, message.params);
 	}
+	return t(message.key);
+}
 
-	function decisionReceipt(action: ApprovalAction, subject: string): string {
-		return `${t(decisions[action].message)}: ${subject}`;
-	}
+function noticeText(notice: DecisionNotice): string {
+	const base = translateMessage(notice.message);
+	return notice.subject === null ? base : `${base}: ${notice.subject}`;
+}
 
-	function staleReceipt(subject: string): string {
-		return `${t('approvals.decision.race')}: ${subject}`;
-	}
-
-	function selectionLostReceipt(subject: string): string {
-		const base = t('approvals.detail.selection_lost');
-		return subject ? `${base}: ${subject}` : base;
-	}
+function showNotice(key: string, message: TranslatableMessage, subject: string | null, checkQueue = false) {
+	notices = [...notices.filter((notice) => notice.key !== key), { key, message, subject, checkQueue }];
+}
 
 	function updateCount() {
 		approvalsCount.setForGeneration(session, countPendingApprovals(pendingItems, $user?.email ?? '', $user?.userId));
@@ -219,7 +234,8 @@
 				selectedKey = null;
 				showDetail = false;
 				if (!Object.hasOwn(pendingByKey, previousSelectedKey)) {
-					showNotice(previousSelectedKey, selectionLostReceipt(previousSelected?.subject ?? ''));
+					const subject = previousSelected?.subject ?? '';
+					showNotice(previousSelectedKey, { key: 'approvals.detail.selection_lost' }, subject || null);
 				}
 				void focusQueueAfterLoss(previousIndex);
 			}
@@ -281,7 +297,7 @@
 			pendingItems = pendingItems.filter((r) => requestKey('pending', r) !== key);
 			updateCount();
 		}
-		showNotice(key, stale ? staleReceipt(subject) : decisionReceipt(action, subject));
+		showNotice(key, stale ? { key: 'approvals.decision.race' } : { key: decisions[action].message }, subject);
 		if (selectedKey === key) handleBack();
 	}
 
@@ -333,7 +349,7 @@
 			if (result?.status === decisions[action].status) {
 				finishDecision(key, action, subject);
 			} else {
-				lockUncertain(key, action, t('approvals.decision.unconfirmed'), subject);
+				lockUncertain(key, action, { key: 'approvals.decision.unconfirmed' }, subject);
 			}
 		} catch (e) {
 			if (!isOperationCurrent(requestOwner, requestEpoch)) return;
@@ -345,17 +361,17 @@
 			if (code === (cancel ? 'BZ125' : 'BZ108')) {
 				finishDecision(key, action, subject, true);
 			} else if (code === 'BZ107') {
-				const message = t('approvals.decision.not_yours');
+				const message: TranslatableMessage = { key: 'approvals.decision.not_yours' };
 				setDecisionError(key, message);
-				showNotice(key, `${message}: ${subject}`);
+				showNotice(key, message, subject);
 			} else if (releasingMail && code === 'BZ005') {
-				const message = t('approvals.decision.blocked');
+				const message: TranslatableMessage = { key: 'approvals.decision.blocked' };
 				setDecisionError(key, message);
-				showNotice(key, `${message}: ${subject}`);
+				showNotice(key, message, subject);
 			} else if (reference) {
-				lockUncertain(key, action, t('approvals.decision.delivery_unknown', { reference }), subject);
+				lockUncertain(key, action, { key: 'approvals.decision.delivery_unknown', params: { reference } }, subject);
 			} else {
-				lockUncertain(key, action, t('approvals.decision.unconfirmed'), subject);
+				lockUncertain(key, action, { key: 'approvals.decision.unconfirmed' }, subject);
 			}
 		} finally {
 			if (isOperationCurrent(requestOwner, requestEpoch) && pendingByKey[key] === action) {
@@ -369,8 +385,8 @@
 	{#if notices.length}
 		<div class="aa-notices">
 			{#each notices as notice (notice.key)}
-				<div class="aa-notice" role="status" aria-label={notice.message}>
-					<span>{notice.message}</span>
+				<div class="aa-notice" role="status" aria-label={noticeText(notice)}>
+					<span>{noticeText(notice)}</span>
 					{#if notice.checkQueue}
 						<Button variant="secondary" disabled={loading} onclick={() => void load()}>
 							{t('approvals.checkQueue')}
@@ -403,7 +419,7 @@
 					request={selectedRequest}
 					deciding={selectedDeciding}
 					locked={selectedLocked}
-					decideError={selectedDecideError}
+					decideError={selectedDecideError === null ? '' : translateMessage(selectedDecideError)}
 					comment={selectedDraft}
 					{tab}
 					onCommentChange={(v) => {

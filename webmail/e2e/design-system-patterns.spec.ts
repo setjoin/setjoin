@@ -1,4 +1,5 @@
-import { expect, test, type Page } from './fixtures/test';
+import { expect, test, type Locator, type Page } from './fixtures/test';
+import { jmapCalls, teamPage, teamRequests, teamTasks } from './fixtures/team-actions';
 import AxeBuilder from '@axe-core/playwright';
 import { expectVisibleFocusOutline } from './a11y-helpers';
 
@@ -1217,4 +1218,403 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		await expect(searchInput).toBeFocused();
 		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
 	});
+});
+
+test.describe('Team actions (#901) @admin', () => {
+	test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block', reducedMotion: 'reduce' });
+
+	test('keyboard task changes, editor recovery, deletion and a single new copy', async ({ page, baseURL }) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		const backend = teamTasks();
+		await teamPage(page, baseURL, 'tasks', backend.handle, { contacts: true });
+		const ack = () => page.waitForResponse((response) => new URL(response.url()).pathname === '/jmap' &&
+			jmapCalls(response.request().postDataJSON()).some(([name]) => name === 'Task/set'));
+		const task = (name: string) => page.getByRole('button', { name: name + ' — Plan workshop' });
+		const saved = ack();
+		await task('Start').press('Space');
+		expect((await saved).status()).toBe(200);
+		await expect(page.getByRole('list', { name: 'In Progress' }).getByText('Plan workshop')).toBeVisible();
+		await expect(page.getByRole('dialog')).toHaveCount(0);
+		expect(backend.writes).toEqual([{ accountId: '71', update: { '101': { status: 'in-progress' } } }]);
+
+		await page.getByRole('button', { name: 'List view' }).click();
+		await expect(page.getByRole('row', { name: /Plan workshop/ })).toContainText('High');
+		await expect(page.getByRole('checkbox', { name: 'Reopen task — Book studio' })).toBeVisible();
+		await task('Edit task').press('Enter');
+		const edit = page.getByRole('dialog', { name: 'Edit task' });
+		await edit.getByLabel('Title', { exact: true }).fill('Work in progress');
+		const person = edit.getByRole('combobox', { name: 'Assignee' });
+		await person.fill('Alex');
+		await expect(person).toHaveAttribute('aria-expanded', 'true');
+		await person.press('ArrowDown');
+		await expect(person).toHaveAttribute('aria-activedescendant', /.+/);
+		await person.press('Escape');
+		await expect(person).toHaveAttribute('aria-expanded', 'false');
+		await expect(edit).toBeVisible();
+		await person.fill('Cole');
+		await expect(person).toHaveAttribute('aria-expanded', 'true');
+		await person.press('ArrowUp');
+		await person.press('Enter');
+		await expect(person).toHaveValue('alex@example.test');
+		await person.press('Escape');
+		const guard = page.getByRole('dialog', { name: 'Unsaved changes' });
+		await guard.getByRole('button', { name: 'Keep editing' }).click();
+		await expect(edit.getByLabel('Title', { exact: true })).toHaveValue('Work in progress');
+		await edit.getByRole('button', { name: 'Cancel' }).click();
+		await guard.getByRole('button', { name: 'Discard changes' }).click();
+		await expect(edit).toBeHidden();
+
+		await task('View task').press('Enter');
+		const comment = page.getByRole('textbox', { name: 'Comment' });
+		await comment.fill('@Al');
+		await expect(page.getByRole('listbox', { name: 'Mention suggestions' })).toBeVisible();
+		await comment.press('ArrowDown');
+		await expect(comment).toHaveAttribute('aria-activedescendant', /.+/);
+		await comment.press('Enter');
+		await expect(comment).toHaveValue('@Alex Cole ');
+		await comment.fill('@Co');
+		await expect(page.getByRole('listbox', { name: 'Mention suggestions' })).toBeVisible();
+		await comment.press('Escape');
+		await expect(comment).toBeVisible();
+		await comment.fill('');
+		await comment.press('Escape');
+		await task('Delete task').press('Enter');
+		const confirm = page.getByRole('dialog', { name: 'Delete task — Plan workshop' });
+		await confirm.getByRole('button', { name: 'Cancel' }).click();
+		await expect(task('Delete task')).toBeFocused();
+		expect(backend.writes).toHaveLength(1);
+		await task('Delete task').press('Space');
+		const deleted = ack();
+		await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+		expect((await deleted).status()).toBe(200);
+		await expect(task('View task')).toBeHidden();
+		expect(backend.writes[1]).toEqual({ accountId: '71', destroy: ['101'] });
+		const restored = ack();
+		await page.getByRole('button', { name: 'Restore copy' }).click();
+		expect((await restored).status()).toBe(200);
+		await expect(page.getByText('Task copy restored')).toBeVisible();
+		await expect(task('View task')).toBeVisible();
+		expect(backend.writes).toHaveLength(3);
+		expect(backend.writes[2]).toEqual({ accountId: '71', create: { k1: {
+			title: 'Plan workshop', status: 'in-progress', priority: 9,
+		} } });
+	});
+
+	test('a decision and an older poll cannot replace another approval draft', async ({ page, baseURL }) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await page.clock.install();
+		const { initial, after } = teamRequests();
+		const command = Promise.withResolvers<void>();
+		const poll = Promise.withResolvers<void>();
+		const writes: unknown[] = [];
+		let holdPoll = false;
+		let done = false;
+		await teamPage(page, baseURL, 'approvals', async (method, path, body) => {
+			if (method === 'GET' && path === '/api/me/approvals') {
+				const json = done ? after : initial;
+				if (holdPoll) await poll.promise;
+				return { json };
+			}
+			if (method === 'POST' && path === '/api/me/approvals/101/decide') {
+				writes.push(body);
+				await command.promise;
+				done = true;
+				return { json: { status: 'applied' } };
+			}
+			return null;
+		});
+		const first = page.getByRole('option', { name: /First workshop/ });
+		const second = page.getByRole('option', { name: /Second workshop/ });
+		await expect(page.getByRole('option')).toHaveCount(2);
+		await expect(page.getByText('Self control')).toHaveCount(0);
+		const comment = page.getByRole('textbox', { name: 'Comment' });
+		await second.click();
+		await comment.fill('Keep the second draft');
+		await first.click();
+		await comment.fill('First decision');
+		holdPoll = true;
+		const old = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/me/approvals');
+		await page.clock.fastForward(60_000);
+		await old;
+		const ack = page.waitForResponse((response) => response.url().endsWith('/api/me/approvals/101/decide'));
+		const approve = page.getByRole('button', { name: 'Approve: First workshop request' });
+		await approve.click();
+		await expect(approve).toBeDisabled();
+		await expect(approve).toContainText('Approving…');
+		await second.click();
+		await expect(comment).toHaveValue('Keep the second draft');
+		await expect(page.getByRole('button', { name: 'Approve: Second workshop request' })).toBeEnabled();
+		command.resolve();
+		expect((await ack).status()).toBe(200);
+		await expect(page.getByRole('status', { name: 'Request approved: First workshop request' })).toBeVisible();
+		const late = page.waitForResponse((response) => response.url().endsWith('/api/me/approvals'));
+		poll.resolve();
+		await late;
+		await expect(first).toHaveCount(0);
+		await expect(page.getByRole('option')).toHaveCount(1);
+		await expect(comment).toHaveValue('Keep the second draft');
+		expect(writes).toEqual([{ decision: 'approve', comment: 'First decision' }]);
+	});
+
+	test('a guest cannot see member or search controls', async ({ page, baseURL }) => {
+		await teamPage(page, baseURL, 'chat', async (method, path) =>
+			method === 'GET' && path === '/api/chat/conversations'
+				? { json: { conversations: [], attachmentsEnabled: false } } : null,
+		{ guest: true });
+		await expect(page.getByText('Waiting for access')).toBeVisible();
+		await expect(page.getByRole('button', { name: /Create a channel|Start a direct message|Browse channels/ })).toHaveCount(0);
+	});
+
+	test('Chat without Contacts does not probe the directory or accept guessed recipients', async ({ page, baseURL }) => {
+		await teamPage(page, baseURL, 'chat', async (method, path) =>
+			method === 'GET' && path === '/api/chat/conversations'
+				? { json: { conversations: [], attachmentsEnabled: false } } : null);
+		await page.getByRole('button', { name: 'Start a direct message' }).click();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog.getByText('No verified local members are available.')).toBeVisible();
+		await expect(dialog.getByRole('searchbox')).toHaveCount(0);
+		await expect(dialog.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
+	});
+
+	const profiles = [
+		{ width: 1440, height: 900, locale: 'en', touch: false, contrast: false },
+		{ width: 1024, height: 768, locale: 'en', touch: false, contrast: true },
+		{ width: 768, height: 1024, locale: 'de', touch: true, contrast: false },
+		{ width: 640, height: 360, locale: 'en', touch: true, contrast: false },
+		{ width: 390, height: 844, locale: 'zh', touch: true, contrast: false },
+		{ width: 320, height: 720, locale: 'en', touch: true, contrast: false },
+	] as const;
+	const copy = {
+		en: { status: 'Filter by status', scope: 'Scope', assigned: 'Assigned to me', back: 'Back to list',
+			dm: 'Start a direct message', find: 'Search by name or email', search: 'Search' },
+		de: { status: 'Nach Status filtern', scope: 'Bereich', assigned: 'Mir zugewiesen', back: 'Zurück zur Liste',
+			dm: 'Direktnachricht starten', find: 'Nach Name oder E-Mail suchen', search: 'Suchen' },
+		zh: { status: '按状态筛选', scope: '范围', assigned: '分配给我', back: '返回列表',
+			dm: '发起私信', find: '按姓名或电子邮件搜索', search: '搜索' },
+	};
+
+	for (const { width, height, locale, touch, contrast } of profiles) {
+		const labels = copy[locale];
+		test.describe(width + 'x' + height + ' ' + locale, () => {
+			test.use({ viewport: { width, height }, hasTouch: touch, forcedColors: contrast ? 'active' : 'none' });
+
+			async function audit(page: Page, surface: string, control: Locator, label: string) {
+				await expect(control).toBeVisible();
+				await control.scrollIntoViewIfNeeded();
+				await control.focus();
+				await expect(control).toBeFocused();
+				const geometry = await control.evaluate((node) => {
+					const rect = node.getBoundingClientRect();
+					const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+					const style = getComputedStyle(node);
+					return {
+						width: rect.width, height: rect.height, hit: node === center || node.contains(center),
+						overflow: document.documentElement.scrollWidth - innerWidth, focus: style.outlineStyle,
+					};
+				});
+				expect(geometry.hit).toBe(true);
+				expect(geometry.overflow).toBeLessThanOrEqual(1);
+				if (touch) {
+					expect(geometry.height).toBeGreaterThanOrEqual(44);
+					expect(geometry.width).toBeGreaterThanOrEqual(44);
+				}
+				if (contrast) expect(geometry.focus).not.toBe('none');
+				const results = await new AxeBuilder({ page }).include(surface).withTags(WCAG_TAGS).analyze();
+				const issues = results.violations.map(({ id, impact, nodes }) => ({
+					id, impact, nodes: nodes.map((node) => node.target),
+				}));
+				await test.info().attach(label + '-measurements', {
+					body: JSON.stringify({ width, height, locale, contrast, touch, geometry, issues }),
+					contentType: 'application/json',
+				});
+				await page.screenshot({ path: test.info().outputPath(label + '.png'), animations: 'disabled' });
+				expect(issues.filter((issue) => issue.impact && FAILING_IMPACTS.has(issue.impact))).toEqual([]);
+			}
+
+			test('scope and status remain accessible across personal, shared and assigned tasks', async ({ page, baseURL }) => {
+				const backend = teamTasks();
+				await teamPage(page, baseURL, 'tasks', backend.handle, { locale });
+				const status = page.getByRole('combobox', { name: labels.status });
+				await expect(status).toHaveCount(1);
+				await expect(page.getByText('Plan workshop')).toBeVisible();
+				await audit(page, '[data-pim-shell]', status, 'tasks');
+				await status.selectOption('completed');
+				await expect(page.getByText('Plan workshop')).toHaveCount(0);
+				await expect(page.getByText('Book studio')).toBeVisible();
+				const scope = page.getByRole('combobox', { name: labels.scope });
+				if (width <= 768) {
+					await expect(scope).toHaveCount(1);
+					await scope.selectOption({ label: 'Studio' });
+				} else {
+					await expect(scope).toHaveCount(0);
+					await page.getByRole('button', { name: /Studio/ }).click();
+				}
+				await expect(page.getByText('Project handover')).toBeVisible();
+				await expect(status).toHaveValue('');
+				await status.selectOption('completed');
+				await expect(page.getByText('Project handover')).toHaveCount(0);
+				await status.selectOption('');
+				await expect(page.getByText('Project handover')).toBeVisible();
+				if (width <= 768) await scope.selectOption({ label: labels.assigned });
+				else await page.getByRole('button', { name: new RegExp(labels.assigned) }).click();
+				const assigned = page.getByRole('combobox', { name: labels.assigned + ': Check layout' });
+				await expect(assigned).toBeVisible();
+				await expect(page.locator('.view-toggle')).toHaveCount(0);
+				await expect(page.locator('.assigned-row button')).toHaveCount(0);
+				const ack = page.waitForResponse((response) => response.url().endsWith('/jmap') &&
+					jmapCalls(response.request().postDataJSON()).some(([name]) => name === 'TaskAssigned/setStatus'));
+				await assigned.selectOption('in-progress');
+				expect((await ack).status()).toBe(200);
+				await expect(assigned).toHaveValue('in-progress');
+				expect(backend.writes).toEqual([{ taskId: '104', status: 'in-progress' }]);
+			});
+
+			test('an approval removed by polling returns to a focused surviving row', async ({ page, baseURL }) => {
+				await page.clock.install();
+				const { initial, after } = teamRequests();
+				let removed = false;
+				await teamPage(page, baseURL, 'approvals', async (method, path) =>
+					method === 'GET' && path === '/api/me/approvals' ? { json: removed ? after : initial } : null,
+				{ locale });
+				const first = page.getByRole('option', { name: /First workshop/ });
+				const second = page.getByRole('option', { name: /Second workshop/ });
+				const queue = page.getByRole('listbox');
+				await expect(page.getByRole('option')).toHaveCount(2);
+				await audit(page, '.aa-page', first, 'approvals');
+				await first.click();
+				if (width < 768) {
+					const back = page.getByRole('button', { name: labels.back });
+					await expect(queue).toBeHidden();
+					await back.tap();
+					await expect(first).toBeVisible();
+					await first.tap();
+					await expect(back).toBeVisible();
+				}
+				removed = true;
+				const poll = page.waitForResponse((response) => response.url().endsWith('/api/me/approvals'));
+				await page.clock.fastForward(60_000);
+				await poll;
+				await expect(page.getByRole('status', { name: /First workshop request/ })).toBeVisible();
+				await expect(first).toHaveCount(0);
+				await expect(queue).toBeVisible();
+				await expect(second).toBeFocused();
+			});
+
+			test('choose one of two names, reject partial IDs and isolate external addressing', async ({ page, baseURL }) => {
+				const posts: unknown[] = [];
+				await teamPage(page, baseURL, 'chat', async (method, path, body) => {
+					if (path === '/api/chat/conversations' && method === 'GET') return { json: { conversations: [], attachmentsEnabled: false } };
+					if (path === '/jmap' && method === 'POST') {
+						expect(jmapCalls(body)).toEqual([['ContactCard/directorySearch', { accountId: '71', query: 'Alex', limit: 20 }, 'people']]);
+						const list = [
+							{ id: '43', displayName: 'Alex', email: 'alex.one@example.test' },
+							{ id: '44', displayName: 'Alex', email: 'alex.two@example.test' },
+						];
+						return { json: { methodResponses: [['ContactCard/directorySearch', { accountId: '71', list }, 'people']] } };
+					}
+					if (path === '/api/chat/dm' && method === 'POST') {
+						posts.push(body);
+						return { json: { channelId: 9 } };
+					}
+					return null;
+				}, { contacts: true, locale });
+				const start = page.getByRole('button', { name: labels.dm });
+				if (touch) await start.tap();
+				else await start.press('Enter');
+				const dialog = page.getByRole('dialog');
+				const search = dialog.getByRole('searchbox', { name: labels.find });
+				await search.fill('Alex');
+				await dialog.getByRole('button', { name: labels.search, exact: true }).click();
+				const one = dialog.getByRole('button', { name: /alex\.one@example\.test/ });
+				await expect(dialog.getByRole('button', { name: /alex\.two@example\.test/ })).toBeVisible();
+				await audit(page, '[role="dialog"]', one, 'chat');
+				await one.click();
+				if (locale === 'en') {
+					const ids = dialog.getByLabel('User ID(s)');
+					const submit = dialog.getByRole('button', { name: 'Start conversation' });
+					await ids.fill('44,unknown');
+					await expect(dialog.getByRole('alert')).toBeVisible();
+					await expect(submit).toBeDisabled();
+					await dialog.getByRole('button', { name: 'External address' }).click();
+					await expect(dialog.getByLabel('Address')).toHaveValue('');
+					await expect(dialog.getByRole('button', { name: /Remove Alex/ })).toHaveCount(0);
+					await dialog.getByLabel('Address').fill('outside@example.test');
+					await dialog.getByRole('button', { name: 'In this organization' }).click();
+					await expect(search).toHaveValue('');
+					await expect(submit).toBeDisabled();
+					await search.fill('Alex');
+					await search.press('Enter');
+					await one.click();
+					const ack = page.waitForResponse((response) => response.url().endsWith('/api/chat/dm'));
+					await submit.click();
+					expect((await ack).status()).toBe(200);
+					expect(posts).toEqual([{ userIds: [43] }]);
+				} else {
+					await expect(dialog.getByRole('heading')).toBeVisible();
+					expect(posts).toEqual([]);
+				}
+			});
+		});
+	}
+
+	for (const width of [320, 1440]) {
+		test('browse, retry and independently join two channels at ' + width, async ({ page, baseURL, allowExpectedErrors }) => {
+			await page.setViewportSize({ width, height: width === 320 ? 720 : 900 });
+			let reads = 0;
+			const posts: number[] = [];
+			const first = Promise.withResolvers<void>();
+			const second = Promise.withResolvers<void>();
+			const request = '/api/chat/channels/';
+			await teamPage(page, baseURL, 'chat', async (method, path, body) => {
+				if (method === 'GET' && path === '/api/chat/conversations') return { json: { conversations: [], attachmentsEnabled: false } };
+				if (method === 'GET' && path === request + 'browse') {
+					reads++;
+					if (reads === 1) return { status: 503, json: {} };
+					if (reads === 2) return { json: [] };
+					return { json: [
+						{ channelId: 5, name: 'Planning', topic: null, memberCount: 3, joined: false },
+						{ channelId: 6, name: 'Studio', topic: null, memberCount: 2, joined: false },
+					] };
+				}
+				if (method === 'POST' && (path === request + '5/join' || path === request + '6/join')) {
+					expect(body).toBeUndefined();
+					const id = path === request + '5/join' ? 5 : 6;
+					posts.push(id);
+					await (id === 5 ? first : second).promise;
+					return { status: 204 };
+				}
+				return null;
+			});
+			const open = page.getByRole('button', { name: 'Browse channels' });
+			allowExpectedErrors({
+				reason: 'The first public channel list is deliberately unavailable to exercise the inline retry.',
+				http: { method: 'GET', status: 503, url: /\/api\/chat\/channels\/browse$/ },
+			});
+			await open.click();
+			const dialog = page.getByRole('dialog');
+			await expect(dialog.getByRole('alert')).toContainText('Could not load public channels');
+			await dialog.getByRole('button', { name: /retry/i }).click();
+			await expect(dialog.getByText('No public channels yet')).toBeVisible();
+			await page.keyboard.press('Escape');
+			await open.click();
+			const five = dialog.getByRole('button', { name: 'Join Planning' });
+			const six = dialog.getByRole('button', { name: 'Join Studio' });
+			const ack5 = page.waitForResponse((response) => response.url().endsWith('/5/join'));
+			await five.dblclick();
+			await expect(dialog.getByRole('button', { name: 'Joining… Planning' })).toBeDisabled();
+			await expect(six).toBeEnabled();
+			const ack6 = page.waitForResponse((response) => response.url().endsWith('/6/join'));
+			await six.press('Enter');
+			await expect(dialog.getByRole('button', { name: 'Joining… Studio' })).toBeDisabled();
+			second.resolve();
+			expect((await ack6).status()).toBe(204);
+			await expect(dialog.getByRole('listitem').filter({ hasText: 'Studio' })).toContainText('Joined');
+			await expect(dialog.getByRole('button', { name: 'Joining… Planning' })).toBeDisabled();
+			first.resolve();
+			expect((await ack5).status()).toBe(204);
+			await expect(dialog.getByText('Joined', { exact: true })).toHaveCount(2);
+			expect(posts).toEqual([5, 6]);
+			expect(reads).toBe(3);
+		});
+	}
 });
