@@ -234,6 +234,22 @@ describe('ContactsApp', () => {
 			selectedAddressBookId.set('42');
 		});
 
+		it('keeps an open edit without sending an update if synchronization already removed the contact', async () => {
+			contacts.set([{ id: '78', displayName: 'Alex Example', addressbookId: '42' }]);
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByText('Alex Example'));
+			await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+			const editor = within(screen.getByRole('dialog', { name: 'Edit contact' }));
+			const field = editor.getByLabelText('Display Name');
+			await fireEvent.input(field, { target: { value: 'Pending edit' } });
+			contacts.set([]);
+			await tick();
+			await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+			expect(await editor.findByRole('alert')).toHaveTextContent(/changed|review/i);
+			expect(field).toHaveValue('Pending edit');
+			expect(updateContact).not.toHaveBeenCalled();
+		});
+
 		it('labels every repeated field, focuses the first invalid value and preserves the other rows', async () => {
 			render(ContactsApp);
 			await fireEvent.click(await screen.findByRole('button', { name: 'New contact' }));
@@ -348,6 +364,8 @@ describe('ContactsApp', () => {
 			expect(screen.getByText('New selection')).toBeVisible();
 			expect(screen.queryByText('Old selection')).toBeNull();
 		});
+	});
+
 	describe('creating before the initial address book resolves', () => {
 		beforeEach(() => {
 			localStorage.setItem('directoryMode', 'false');
@@ -414,7 +432,6 @@ describe('ContactsApp', () => {
 			expect(alert).toHaveTextContent(/changed|review/i);
 			expect(createContact).not.toHaveBeenCalled();
 		});
-	});
 	});
 
 	describe('contact groups + CSV import (A4)', () => {

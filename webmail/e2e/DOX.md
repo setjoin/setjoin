@@ -70,7 +70,10 @@ the meta policy and the standalone response matrix using a fresh loopback server
 through keyboard focus and verifies the operation heading after activation.
 [Forced colors](a11y.spec.ts) checks the visible Mail compose button.
 [Contact photo](tasks-contacts-features.spec.ts) requires the actual
-contact creation response after the preview loads.
+contact creation response after the preview loads. For the last edit the
+test removes its own synthetic contact after dispatch and forwards the
+unchanged request to observe the service rejection. The component test
+separately checks that a removal already known to the editor blocks Save.
 
 ## Continuation document
 
