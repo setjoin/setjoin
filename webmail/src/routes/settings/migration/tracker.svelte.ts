@@ -129,8 +129,11 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 			const fresh = await readReceipt(signal);
 			if (signal.aborted) return;
 			if (fresh.status === 'none') {
+				// A control already reported the first missing read. Keep the
+				// last receipt until the operator explicitly confirms absence.
+				const confirmedMissing = deliberate && step === 'blocked' && notice === N.missing;
 				if (createdId) block(N.missing);
-				else if (job) { job = null; block(N.missing); }
+				else if (job && !confirmedMissing) { job = null; block(N.missing); }
 				else setup();
 				return;
 			}
@@ -208,19 +211,13 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 		});
 	}
 
-	function missingControl() {
-		// Keep a locally acknowledged receipt until we can verify that exact ID.
-		if (!createdId) job = null;
-		block(N.missing);
-	}
-
 	async function control(action: Action) {
 		const base = job;
 		if (step !== 'job' || !base || stale || !legalActions(base.status).includes(action)) return;
 		await exclusive(async (signal) => {
 			const before = await readReceipt(signal);
 			if (signal.aborted) return;
-			if (before.status === 'none') { missingControl(); return; }
+			if (before.status === 'none') { block(N.missing); return; }
 			if (before.id !== base.id || !legalActions(before.status).includes(action)) {
 				block(N.review);
 				return;
@@ -236,7 +233,7 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 			if (signal.aborted) return;
 			const after = await readReceipt(signal);
 			if (signal.aborted) return;
-			if (after.status === 'none') { missingControl(); return; }
+			if (after.status === 'none') { block(N.missing); return; }
 			if (after.id !== base.id) { block(N.review); return; }
 			// Moving between active phases is not confirmation of pause or cancel.
 			// Terminal outcomes are authoritative even when work won the race.

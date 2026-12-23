@@ -174,6 +174,7 @@ describe('createReceiptTracker', () => {
     expect(tracker.step).toBe('blocked');
     expect(tracker.stale).toBe(true);
     expect(control).toHaveBeenCalledTimes(when === 'after' ? 1 : 0);
+    expect(tracker.job).toMatchObject({ id: '7', status: 'fetching' });
     await tracker.check();
     expect(tracker.step).toBe('setup');
     expect(tracker.job).toBeNull();
