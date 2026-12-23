@@ -107,6 +107,8 @@ export function positionCoachmark(
 	card: Size,
 	viewport: ViewportRect,
 	options: {
+		/** The pointer may target an actionable element within a larger protected row. */
+		arrowTarget?: RectLike;
 		preferred?: CoachmarkPlacement;
 		allowed?: CoachmarkPlacement[];
 		gap?: number;
@@ -143,9 +145,10 @@ export function positionCoachmark(
 	const top = clamp(raw.top, minTop, maxTop);
 	const arrowInset = 16;
 	const horizontal = best === 'top' || best === 'bottom';
+	const anchor = options.arrowTarget ?? target;
 	const arrowCenter = horizontal
-		? target.left + target.width / 2 - left
-		: target.top + target.height / 2 - top;
+		? anchor.left + anchor.width / 2 - left
+		: anchor.top + anchor.height / 2 - top;
 	const arrowLimit = horizontal ? card.width : card.height;
 	return {
 		placement: best,

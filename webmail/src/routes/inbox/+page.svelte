@@ -1252,18 +1252,20 @@
 	});
 </script>
 
-{#if store.error && !store.accessRevoked}
-	<div class="sj-inbox-error" role="alert">
-		<span class="sj-inbox-error__icon" aria-hidden="true">
-			<Icon name="AlertTriangle" size={16} strokeWidth={1.75} />
-		</span>
-		<span class="sj-inbox-error__msg">{store.error}</span>
-		<Button variant="ghost" size="sm" onclick={() => loadEmails()}>{t('common.retry')}</Button>
-		<IconButton label={t('common.dismiss')} size="sm" onclick={() => (store.error = '')}>
-			<Icon name="X" size={14} strokeWidth={1.75} />
-		</IconButton>
-	</div>
-{/if}
+{#snippet inboxError()}
+	{#if store.error && !store.accessRevoked}
+		<div class="sj-inbox-error" role="alert">
+			<span class="sj-inbox-error__icon" aria-hidden="true">
+				<Icon name="AlertTriangle" size={16} strokeWidth={1.75} />
+			</span>
+			<span class="sj-inbox-error__msg">{store.error}</span>
+			<Button variant="ghost" size="sm" onclick={() => loadEmails()}>{t('common.retry')}</Button>
+			<IconButton label={t('common.dismiss')} size="sm" onclick={() => (store.error = '')}>
+				<Icon name="X" size={14} strokeWidth={1.75} />
+			</IconButton>
+		</div>
+	{/if}
+{/snippet}
 
 {#if saveSearchDraft && !store.accessRevoked && !inSharedContext}
 	<Dialog open title={t('inbox.save_search')} onClose={saveSearchPending ? undefined : resetSearchDraft}>
@@ -1321,6 +1323,9 @@
 	/>
 {/snippet}
 <div class="sj-inbox">
+	{#if !store.selectedEmail}
+		{@render inboxError()}
+	{/if}
 	<!-- Mail navigation, search and list options -->
 	<div class="sj-inbox__topbar">
 		{#if compactInbox && !offline.needsUnlock && !store.accessRevoked}
@@ -1540,6 +1545,7 @@
 
 		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail}>
 			{#if store.selectedEmail}
+				{@render inboxError()}
 				{#key store.selectedEmail.id}
 					<svelte:boundary>
 						<ReadingPane
@@ -1594,6 +1600,7 @@
 
 	.sj-inbox-error {
 		display: flex;
+		flex: none;
 		align-items: center;
 		gap: 8px;
 		color: var(--danger-fg);

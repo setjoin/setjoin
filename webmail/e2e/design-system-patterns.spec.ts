@@ -1602,8 +1602,12 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 			await expect(page.getByRole('menuitem', { name: invalid })).toHaveCount(0);
 			await page.keyboard.press('Escape');
 		}
-		await page.keyboard.press('Shift+3');
-		await expect(page.getByText('This message is already in Trash').first()).toBeVisible();
+		await page.keyboard.press('#');
+		const feedback = page.getByText('This message is already in Trash', { exact: true });
+		await expect(feedback).toBeVisible();
+		await expect(feedback).toBeInViewport({ ratio: 1 });
+		await page.locator('.sj-inbox-error').getByRole('button', { name: 'Dismiss' }).tap();
+		await expect(feedback).toHaveCount(0);
 		expect(writes).toEqual([]);
 		expect(updates).toEqual([]);
 	});
@@ -1618,7 +1622,7 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 		const move = toolbar.getByRole('button', { name: /move to trash/i });
 		await move.tap();
 		await expect(page.getByText('No Trash mailbox is available').first()).toBeVisible();
-		await page.keyboard.press('Shift+3');
+		await page.keyboard.press('#');
 		expect(writes).toEqual([]);
 		expect(updates).toEqual([]);
 	});
@@ -1692,7 +1696,12 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 				expect(skip.width).toBeGreaterThanOrEqual(44);
 				expect(skip.height).toBeGreaterThanOrEqual(44);
 				expect(intersects(skip, await requiredBox(tour.getByRole('heading'), 'Heading'))).toBe(false);
-				expect(intersects(await requiredBox(tour, step), await requiredBox(target, step))).toBe(false);
+				const card = await requiredBox(tour, step);
+				expect(intersects(card, await requiredBox(target, step))).toBe(false);
+				if (step === 'organize') {
+					const row = await requiredBox(page.locator('[data-tour="organize"]'), 'Message row');
+					expect(intersects(card, row)).toBe(false);
+				}
 				if (width === 390) await info.attach(step, { body: await page.screenshot(), contentType: 'image/png' });
 			}
 			if (step === 'organize') {
@@ -1702,6 +1711,30 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 			await tour.getByRole('button', { name: /^(Next|Next instead|Done)$/ }).tap();
 		}
 		await expect(page.getByText(/Open the command palette .*Show welcome tour/).first()).toBeVisible();
+		await page.keyboard.press('Control+k');
+		await page.getByRole('dialog').getByRole('combobox').fill('tour');
+		await page.getByRole('option', { name: /Show welcome tour/ }).tap();
+		await expect(tour).toHaveAttribute('data-tour-step', 'apps');
+	});
+
+	test('keeps a typed horizontal rule open when the subject is the only text', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		const { writes } = await installInboxCommandBarMocks(page, { extendedInbox: true });
+		await page.goto('/inbox');
+		await page.getByRole('button', { name: 'Compose', exact: true }).tap();
+		const compose = page.getByTestId('compose-screen');
+		await compose.getByLabel('Subject').fill('Section break');
+		const body = compose.locator('.tiptap-editor');
+		await body.pressSequentially('---');
+		await expect(body.locator('hr')).toHaveCount(1);
+		await compose.getByRole('button', { name: 'Close', exact: true }).tap();
+		const prompt = page.getByRole('dialog', { name: 'Unsaved draft' });
+		await prompt.getByRole('button', { name: 'Save and close' }).tap();
+		await expect(prompt.getByRole('alert')).toContainText('could not be saved');
+		await prompt.getByRole('button', { name: 'Keep editing' }).tap();
+		await expect(body.locator('hr')).toHaveCount(1);
+		await expect(compose.getByLabel('Subject')).toHaveValue('Section break');
+		expect(writes).toEqual([]);
 	});
 
 	test('protects two live drafts, saves the first and opens the confirmed draft in the reading pane', async ({ page }) => {

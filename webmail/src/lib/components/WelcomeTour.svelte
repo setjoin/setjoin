@@ -36,6 +36,7 @@
 
 	const run = createTourRun();
 	let rect = $state<DOMRect | null>(null);
+	let rowRect = $state<DOMRect | undefined>();
 	let tipEl = $state<HTMLDivElement | undefined>(undefined);
 	let tipSize = $state({ width: 312, height: 190 });
 	let settled = $state(false);
@@ -241,6 +242,8 @@
 					clearLossTimer();
 					bindTarget(nextTarget);
 					const next = nextTarget.getBoundingClientRect();
+					// Highlight the subject, but keep the message preview clear of the card too.
+					rowRect = nextTarget.closest('[data-tour="organize"]')?.getBoundingClientRect();
 					const signature = [next.top, next.right, next.bottom, next.left, next.width, next.height].join(':');
 					identicalRects = signature === previousRect ? identicalRects + 1 : 0;
 					previousRect = signature;
@@ -297,7 +300,8 @@
 			height: window.innerHeight,
 		});
 		const narrow = viewport.width < 768;
-		return positionCoachmark(rect, tipSize, viewport, {
+		return positionCoachmark(rowRect ?? rect, tipSize, viewport, {
+			arrowTarget: rect,
 			preferred: current?.placement as CoachmarkPlacement | undefined,
 			allowed: narrow ? ['bottom', 'top'] : undefined,
 		});

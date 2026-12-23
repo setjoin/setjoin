@@ -286,6 +286,40 @@ The two `@admin` cases in `admin-mail-forwarding.spec.ts` save a checked or unch
 
 The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted.
 
+## Inbox and draft checks (#902)
+
+The Webmail team owns these checks before release. Use isolated GitHub-hosted
+Ubuntu 24.04 Chromium, the pinned production build and synthetic mail only.
+Keep the source SHA, selected cases, first-attempt Playwright JSON, measured
+rectangles and screenshots. Missing, skipped or flaky cases keep the affected
+release on hold.
+
+- Run `npm run test:e2e:pr` with the static server. The inbox group in
+  [design-system-patterns.spec.ts](design-system-patterns.spec.ts) opens
+  `/inbox` with local JMAP responses and a read-only delegated account.
+  At 320, 360, 390, 768 and 1279 pixels use the mail drawer. At 1280 use
+  the fixed sidebar. Select Drafts, a tag, a saved search and the allowed
+  shared mailbox. Check the current location, empty results, filter reset,
+  scrollable work choices, sort direction, view and attached selector arrow.
+  Check 44 × 44 CSS pixel targets without overlap for quick filters and Skip.
+  Resize during every tour step and confirm that the active ring, pointer
+  and keyboard description follow the visible menu, Compose, search or
+  message subject.
+- Edit two synthetic messages before autosave. Escape and Close must preserve
+  edits until explicit discard or confirmed save. Minimize and restore one,
+  discard the other, save and read the confirmed draft from Drafts. Check
+  the original From address, subject and text after Undo in the mounted
+  `ComposeScreen.test.ts` suite. Use the existing JMAP test doubles for
+  quota rejection, unknown receipts, late responses and missing grants.
+  Never send mail or invoke a real push service for this check.
+- On the ordinary disposable browser stack run `welcome-tour.spec.ts` and
+  `welcome-tour.visual.spec.ts`. Retain all four steps, the 360, 768, 1024
+  and 1440 pixel English and Chinese matrix, both themes and the approved
+  screenshots. Inspect any differences before changing a reference. Confirm
+  keyboard focus and a visible forced-colors outline. Check required search
+  help against its painted surface in both themes at 4.5 to 1 or better,
+  including after typing. Verify navigation and labels in German as well.
+
 ## Browser coverage details
 
 - `server-version.spec.ts` checks both System and the read-only server deep link on the PR static build, including nullable metadata, staged guidance, and the absence of server upgrade controls and requests.

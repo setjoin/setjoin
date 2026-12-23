@@ -309,6 +309,23 @@ describe('Inbox Page - Coordinator', () => {
 		expect(unread).toHaveAttribute('aria-pressed', 'false');
 	});
 
+	it('keeps the last result scope while a search is being typed, then clears it on empty Enter', async () => {
+		setupInboxTest([]);
+		await renderAsUser(InboxPage);
+		const search = await screen.findByRole('textbox', { name: 'Search mail' });
+		expect(await screen.findByText('Your inbox is empty')).toBeVisible();
+		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
+		expect(screen.getByText('Your inbox is empty')).toBeVisible();
+		expect(screen.queryByText('No matching messages')).toBeNull();
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		expect(await screen.findByText('No matching messages')).toBeVisible();
+		await fireEvent.input(search, { target: { value: '' } });
+		expect(screen.getByText('No matching messages')).toBeVisible();
+		await fireEvent.keyDown(search, { key: 'Enter' });
+		expect(await screen.findByText('Your inbox is empty')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull();
+	});
+
 	it('shows distinct empty states and clears a Drafts quick filter without leaving Drafts', async () => {
 		setupInboxTest([], undefined, undefined, [{ id: 'dr1', name: 'Drafts', role: 'drafts' }]);
 		await renderAsUser(InboxPage);
