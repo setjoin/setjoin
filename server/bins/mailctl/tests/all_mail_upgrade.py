@@ -29,7 +29,9 @@ def check_sources():
         (MIGRATION, AFTER),
     ):
         raw = path.read_text(encoding="utf-8")
-        text = raw.replace("FUNCTION public.jmap_email_query(", "FUNCTION jmap_email_query(")
+        text = raw.replace(
+            "FUNCTION public.jmap_email_query(", "FUNCTION jmap_email_query("
+        )
         marker = "CREATE OR REPLACE FUNCTION jmap_email_query("
         require(text.count(marker) == 1, "V010 missing query definition")
         body = text.split(marker)[1].split("AS $$", 1)[1].split("$$ LANGUAGE", 1)[0]

@@ -44,6 +44,7 @@ def exercise(dsn, setup, failure=None, *, checks=""):
         env=pg_env(dsn),
         capture_output=True,
         text=True,
+        check=False,  # A refusal must match the expected SQL diagnostic.
         timeout=25,
     )
     require(sql(dsn, CHECK) == before, "V010 admission probe escaped rollback")

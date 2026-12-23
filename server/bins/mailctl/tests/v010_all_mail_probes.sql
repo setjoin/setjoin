@@ -26,8 +26,10 @@ FROM generate_series(71001,71006) AS numbers(i);
 
 SELECT tag_message(id,received_at,
     CASE id WHEN 71003 THEN 'Trash' WHEN 71004 THEN 'Spam'
-            WHEN 71005 THEN 'Quarantined' ELSE 'Inbox' END,mailbox_id,'system',true)
+            ELSE 'Inbox' END,mailbox_id,'system',true)
 FROM public.messages WHERE mailbox_id=70611 AND id BETWEEN 71002 AND 71005;
+-- The system quarantine tag is created lazily by the real decision path.
+SELECT public.quarantine_message(71005,70611,'V010 synthetic hold','virus',NULL,false);
 SELECT tag_message(id,received_at,label,mailbox_id,'user',false)
 FROM public.messages CROSS JOIN (VALUES ('Ocean'),('Blue')) AS labels(label)
 WHERE mailbox_id=70611 AND id=71002;
