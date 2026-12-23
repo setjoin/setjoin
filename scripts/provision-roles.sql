@@ -389,6 +389,9 @@ BEGIN
         ('public.search_leader_current()'),
         ('public.search_purge_enqueue(text,bigint,bigint,timestamptz,bigint)'),
         ('public.search_purge_evict_trg_fn()'),
+        -- #922 checks cross-mailbox raw references and runs only under the worker.
+        ('public.purge_deleted_messages()'),
+        ('public.deleted_message_purge_due(timestamptz,timestamptz,integer)'),
         -- #299 (V302): webauthn_login_replays retention pruner stays strictly worker-only.
         ('public.rust_identity_webauthn_replays_prune(integer)'),
         -- #769: historical admin policy replay uses an audited org-wide read.

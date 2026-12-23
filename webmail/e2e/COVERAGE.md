@@ -23,7 +23,7 @@ Cartesian product.
 | `main`          | Seeded gateway, authserver, PostgreSQL, SeaweedFS | Serial user/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health |
 | `user-parallel` | Disposable stack, three workers by default | Four isolated worker identities (`e2e-w0`..`e2e-w3`), self-seeding CRUD and network resilience |
 | `ca`            | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
-| `csp`           | Production static build                           | Hash-only script CSP and bootability                                                               |
+| `csp`           | Production static build                           | Hash-only script CSP, boot and isolated POST continuation                                                               |
 | `onboarding`    | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
 | `meet`          | Pinned real LiveKit SFU                           | Two members/media, lock/unlock, kick/BZ186, re-admit, guest lobby/kick/re-knock, end/terminal view |
 
@@ -45,6 +45,8 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 
 [Offline nightly review](DOX.md#offline-nightly-review) recomputes the qualifying streak from retained first attempts. Only a human administrator can promote the workflow.
 
+[Evidence review](DOX.md#evidence-review) covers two static admin journeys with intercepted services. Count them as browser checks. They do not establish server retention enforcement or a real evidence export.
+
 ## Feature-option ownership
 
 [Recipient mail](DOX.md#recipient-mail-and-read-synchronization) covers
@@ -59,7 +61,7 @@ The comparison controls run separately from the live browser journey.
 | Personal rules | `rule-replay.spec.ts` verifies unsaved preview, warning and advisory save, keyboard exclusion, reload and edit, and a completed sweep that preserves flagged mail. |
 | Compose/send      | mention/table/voting, inline/file attachments, autosave/reload, reply/forward, quota error, NDR resend, S/MIME                                                                                                                                                                                                         |
 | Delegation/shared | full-access/read-only/send-on-behalf, shared Sent, live revocation of an open mailbox, denied manual refresh after a missed push, limited-admin 403 and console absence                                                                                                                                                                                                               |
-| Calendar          | color/show-as/private, work week/hours, dual timezone, attendee role, counterproposal, reminder, print, ICS/webcal success/failure                                                                                                                                                                                     |
+| Calendar          | color/show-as/private, work week/hours, dual timezone, attendee role, counterproposal, reminder, print, ICS/webcal success/failure, [directory alias and withdrawn time](calendar-availability.spec.ts) |
 | Contacts/tasks    | vCard/photo, start date, assignee/recurrence/subtask persistence, email-to-task                                                                                                                                                                                                                                        |
 | Booking           | owner create/edit/reload/delete, numeric and weekly availability options, required questions, live/disabled state, unauthenticated 401 and cross-owner denial, public unknown/disabled parity, slot selection, required-answer UX, honeypot, success, stale-slot 409, confirmation/cancellation/reload, invalid tokens |
 | Drive/Office/guest | read-only Admin Apps boundary (retired managed installation notice, history readable, `/admin/office` link, no Install controls). Also covers secure-original/export/office fallback; Office/History OFF and mixed-toggle states; web/electron choice projection; viewer denial; WOPI info/get/lock/conflict/save/idempotent replay/stale branch; signed history pagination/tamper rejection; provider ready/draining/removed fencing with Drive bytes/history preserved; guest exclusion, member grant/revoke, invite disclosure/lifecycle |
@@ -102,6 +104,11 @@ browser evidence is intentionally separated from lower-layer coverage:
   concerns. Confirmation browser coverage arranges a pending request through
   `booking_create`, then exercises the real confirm/cancel HTTP and persisted
   state without reading retained email artifacts.
+- Both cancellation entries check that dismissing review sends no request.
+  The final action sends one cancellation. Reloading the cleaned page repeats
+  neither write. Reopening the original verification link still returns 409.
+  A conflict moves focus to the visible notice and preserves contact details
+  when the booker selects another slot.
 
 ## Offline policy and device settings
 

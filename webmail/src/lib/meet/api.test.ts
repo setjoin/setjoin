@@ -40,7 +40,7 @@ beforeEach(() => {
 describe('meet/api.ts — authed routes', () => {
 	it('createMeeting POSTs to /api/meet with the body and returns the create-shape', async () => {
 		const fetchMock = stubFetchRoutes([
-			['/api/meet', { meetingId: 1, slug: 'abc123xyz01', roomName: 'room-uuid', chatChannelId: null }],
+			['/api/meet', Response.json({ meetingId: 1, slug: 'abc123xyz01', roomName: 'room-uuid', chatChannelId: null }, { status: 201 })],
 		]);
 		const result = await createMeeting({ title: 'Standup' });
 		expect(result).toEqual({ meetingId: 1, slug: 'abc123xyz01', roomName: 'room-uuid', chatChannelId: null });
@@ -301,5 +301,53 @@ describe('meet/api.ts — MeetError decoding', () => {
 			detail: 'not authorized',
 		});
 		await expect(kick(5, 'u:1')).rejects.toBeInstanceOf(MeetError);
+	});
+});
+
+describe('Meet creation receipts (#897)', () => {
+	const receipt = { meetingId: 74, slug: 'Example_73-a', roomName: 'example-room', chatChannelId: null };
+
+	it.each([
+		{ title: 'Channel call', chatChannelId: 4 },
+		{ title: 'Calendar call', calendarEventId: 8, scheduledStart: '2026-03-08T10:30:00Z' },
+	])('keeps the existing $title request and validated response shape', async (body) => {
+		const request = stubFetchRoutes([['/api/meet', Response.json(receipt, { status: 201 })]]);
+		await expect(createMeeting(body)).resolves.toEqual(receipt);
+		expect(request).toHaveBeenCalledExactlyOnceWith('/api/meet', expect.objectContaining({
+			method: 'POST', body: JSON.stringify(body),
+		}));
+	});
+
+	it.each([200, 202, 204])('rejects a non-creation HTTP %i without another write', async (status) => {
+		const reply = status === 204 ? new Response(null, { status }) : Response.json(receipt, { status });
+		const request = stubFetchRoutes([['/api/meet', reply]]);
+		await expect(createMeeting({ title: 'Review' })).rejects.toBeInstanceOf(Error);
+		expect(request).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		{ meetingId: undefined }, { meetingId: 0 }, { meetingId: '74' }, { meetingId: Number.MAX_SAFE_INTEGER + 1 },
+		{ slug: '' }, { slug: 'wrong/path' }, { roomName: '' }, { chatChannelId: 'not a channel' },
+	])('withholds malformed 201 receipts (%j)', async (patch) => {
+		const request = stubFetchRoutes([['/api/meet', Response.json({ ...receipt, ...patch }, { status: 201 })]]);
+		await expect(createMeeting({ title: 'Review' })).rejects.toBeInstanceOf(Error);
+		expect(request).toHaveBeenCalledOnce();
+	});
+
+	it('preserves typed refusals and neither retries nor reports a malformed or lost result as created', async () => {
+		const request = vi.fn()
+			.mockResolvedValueOnce(Response.json({ code: 'BZ188', detail: 'Invalid title' }, { status: 400 }))
+			.mockResolvedValueOnce(Response.json({}, { status: 503 }))
+			.mockResolvedValueOnce(new Response('not json', { status: 201 }))
+			.mockRejectedValueOnce(new DOMException('cancelled', 'AbortError'))
+			.mockRejectedValueOnce(new TypeError('network down'));
+		vi.stubGlobal('fetch', request);
+		const run = () => createMeeting({ title: 'Review' });
+		await expect(run()).rejects.toMatchObject({ status: 400, code: 'BZ188', detail: 'Invalid title' });
+		await expect(run()).rejects.toMatchObject({ status: 503 });
+		await expect(run()).rejects.toBeInstanceOf(Error);
+		await expect(run()).rejects.toMatchObject({ name: 'AbortError' });
+		await expect(run()).rejects.toBeInstanceOf(Error);
+		expect(request).toHaveBeenCalledTimes(5);
 	});
 });

@@ -400,6 +400,10 @@ on derived Drive tokens (#495). Reject Android SafetyNet attestation
 
 ## Federation slice map (#339–#341)
 
+The [POST binding](SAML.md#post-continuation-policy) owns the accessible fallback document and both response headers.
+[Sign-in documents](../../../bins/auth/DOX.md#sign-in-documents) cover
+the accompanying consent and linking pages.
+
 The inventory's `federation-op` (#339) owns OP discovery/metadata, keys,
 namespace mounts `/authorize`, `/oauth/`, callback, completion, userinfo,
 revocation and end-session, including their front-door aliases.
@@ -422,6 +426,8 @@ The verified SAML ACS (#546, owner decision on #534) is described in [ACS.md](AC
 `self_service` owns the verified-user database boundary for mailserver-only F21
 registrations. The HTTP adapter is `crates/admin-adapters/src/identity_self_service.rs`;
 the setjoind router owns these paths. See the [transaction and HTTP contract](SELF_SERVICE.md).
+The [latest migration receipt](SELF_SERVICE.md#latest-migration-receipt) uses
+`self_service::migration_receipt` and a separate user-scoped read contract.
 Run `suite_admin::identity_self_service` against disposable PostgreSQL to
 check response fields and headers, scoped rows, absence of operation receipts, audit,
 notifications and storage calls. Keep the credential and mail fixtures
@@ -456,7 +462,7 @@ an FNV-1a content hash for the ETag.
 
 ## Wave 1.8 Phase `546d` pool separation & `V288` `FORCE RLS` (#546)
 
-All `setjoin-identity` database statements live in `src/sql.rs` (`202` typed `SqlContract`
+All `setjoin-identity` database statements live in `src/sql.rs` (typed `SqlContract`
 entries, zero `ScopedExecutor`, zero `format!` SQL). Post-auth self-service (`self_service.rs`)
 runs through `&TxFactory` (`UserTx` / `MailboxTx` on `AppPool`); pre-auth login, refresh, MFA,
 OIDC/SAML/RP, and service-authority paths run through `setjoin_pg::AuthDb`, which routes

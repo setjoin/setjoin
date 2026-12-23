@@ -61,8 +61,33 @@ and Playwright skip reason, with its own command and prerequisites under
 installation result must come from that dedicated lane. The live gateway browser
 run sets `E2E_CSP_REQUIRE_GATEWAY_HEADER=1` so `csp.spec.ts` checks the actual
 `Content-Security-Policy` response header; the standalone static CSP run checks
-only the meta policy and always starts a fresh loopback server through
+the meta policy and the standalone response matrix using a fresh loopback server through
 `scripts/ci/playwright-supported.sh`.
+
+### Browser navigation checks
+
+[Public API reference](csp.spec.ts) keeps the selected group expanded
+through keyboard focus and verifies the operation heading after activation.
+[Forced colors](a11y.spec.ts) checks the visible Mail compose button.
+[Contact photo](tasks-contacts-features.spec.ts) requires the actual
+contact creation response after the preview loads. For the last edit the
+test removes its own synthetic contact after dispatch and forwards the
+unchanged request to observe the service rejection. The component test
+separately checks that a removal already known to the editor blocks Save.
+
+## Continuation document
+
+For the [auth compatibility check](../../server/bins/auth/DOX.md#continuation-compatibility),
+run `npm run build` then `npm run test:e2e:csp -- --retries=0` from `webmail/`.
+The [spec](csp.spec.ts) loads the [checked template](fixtures/handoffDocument.ts)
+from the same checkout and intercepts the entire loopback origin. No provider
+receives a request. Test the form and a blank document separately, each with
+script execution on and off. Only the historical controls must report the
+two old directive errors. The current documents must be clean. Require one
+automatic submission with scripting, one keyboard submission without it,
+the same two inert fields and no Referer. An unregistered inline marker must
+remain inert in its own negative control. The compiled HTTP suite checks
+the actual responses separately. Preserve the original failed results.
 
 ## CI posture & graduation criteria
 
@@ -164,6 +189,12 @@ from `webmail/` after installing dependencies, building the SPA and provisioning
 Chromium. The new namespace has its own loopback device. Use the normal
 supported runner for live stack checks and qualification.
 
+## Evidence review
+
+[Two admin cases](admin-evidence.spec.ts) run against the local SPA with empty storage and intercepted requests. Test selection, cancellation, a partial hold and the exact downloaded bytes at 390 pixels. At 320 pixels check the three purge outcomes and the refreshed held row. The cases use synthetic data, block live actions and leave server policy unchanged. The PR browser project runs both cases without a seeded login.
+
+Webmail owns the release check for these two routes. On an isolated GitHub-hosted Ubuntu 24.04 Chromium build with empty storage and local fixtures, repeat the actions on /admin/content-search and /admin/ediscovery at 320, 390, 768, 1024 and 1440 pixels and at 640 by 360. Check keyboard, touch, dark and forced colors. Include a long case name, no active cases, a failed read followed by retry, denied search, empty results and a partial action. Confirm the filter gets focus after Adjust search, no action button is obscured, and no result survives a lost grant. Compare the selected IDs and the entire synthetic download. Keep revision, test script, component and browser reports, screenshots and accessibility findings with the review. Missing evidence blocks release.
+
 ## Seeded fixtures (fixtures/seed.sql)
 
 The ordinary stack compares the switch map before and after seeding.
@@ -212,6 +243,25 @@ mailboxes retain their manual refresh contract.
 - `approvals-app.spec.ts` exercises decisions, keyboard access and the required denial reason. The group cases assert a consumed hold, the new revision and exactly one or zero recipient deliveries.
 - `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
 - `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
+
+## Calendar availability
+
+[Calendar directory availability](calendar-availability.spec.ts) runs in the
+PR Chromium project and the serial member project. It opens a fresh context
+with a synthetic calendar, directory and JMAP responses. Pick a known alias,
+then let the next read withhold availability for the exact selected window.
+The picker must keep the draft unchanged and withdraw the recommendation.
+One dispatcher checks origin and method before serving any fixture. An unexpected
+method, update or request fails the test. No account setup,
+event creation or invitation is needed.
+
+## Migration receipts
+
+[Personal migration](migration-receipts.spec.ts) uses a mocked member on the
+static PR build. Only reads of the latest receipt are expected. Cover calendar
+counts, recovery after a failed read, a paused job after reload, keyboard
+dismissal of cancellation and editing source settings on compact and wide
+screens. The fixture sends no credentials or files to another service.
 
 ## Calendar import receipts
 

@@ -508,6 +508,22 @@
 		outline: none;
 	}
 
+	@media (forced-colors: active) {
+		.sec-segment-btn--active {
+			background: Highlight;
+			color: HighlightText;
+			text-decoration: underline;
+			text-underline-offset: var(--space-1);
+		}
+
+		.sec-segment-btn:focus-visible {
+			outline: 2px solid CanvasText;
+			outline-offset: -2px;
+		}
+
+		.sec-segment-btn--active:focus-visible { outline-color: HighlightText; }
+	}
+
 	.filter-input-wrap {
 		flex: 1 1 200px;
 		max-width: 280px;

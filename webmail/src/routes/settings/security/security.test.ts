@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { stubFetchRoutes } from '$lib/test-utils';
 import Page from './+page.svelte';
 
@@ -14,10 +14,12 @@ describe('Security page — sign-in activity (per-state)', () => {
   beforeEach(() => {
     // Every route onMount touches; more-specific /auth/me/* before /auth/me.
     stubFetchRoutes([
+      ['/.well-known/jmap', { capabilities: {} }],
+      ['/auth/webauthn/credentials', { credentials: [] }],
       ['/api/user/devices', { devices: [] }],
       ['/api/user/security-score', { score: 80, checks: [] }],
       ['/api/user/cert-status', { status: 'none' }],
-      ['/api/user/login-history', { items: [], total: 0 }],
+      ['/api/user/login-history', { items: [], total: 0, failed_distinct: { count: 0, locations: 0, since: '2026-05-01T10:00:00Z' } }],
       ['/api/user/sessions', { sessions: [] }],
       ['/auth/me/smime/recipient-certs', { certs: [] }],
       ['/auth/me/smime/certs', { certs: [] }],
@@ -80,8 +82,9 @@ describe('Security page — sign-in activity (per-state)', () => {
   });
 
   it('LOAD MORE: appends the next page (fetches offset=200, keeps existing rows)', async () => {
-    const page1 = { items: new Array(200).fill(0).map((_, i) => ({ id: i, success: true })), total: 250 };
-    const page2 = { items: new Array(50).fill(0).map((_, i) => ({ id: 200 + i, success: true })), total: 250 };
+    const summary = { count: 0, locations: 0, since: '2026-05-01T10:00:00Z' };
+    const page1 = { items: new Array(200).fill(0).map((_, i) => ({ id: i, success: true })), total: 250, failed_distinct: summary };
+    const page2 = { items: new Array(50).fill(0).map((_, i) => ({ id: 200 + i, success: true })), total: 250, failed_distinct: summary };
     const urls: string[] = [];
     vi.stubGlobal('fetch', vi.fn().mockImplementation((url: any) => {
       const u = String(url);
@@ -131,7 +134,7 @@ describe('Security page — sign-in activity (per-state)', () => {
     const commit = screen.getByTestId('secure-account-confirm') as HTMLButtonElement;
     expect(commit.disabled).toBe(true); // type-to-confirm gate
     await fireEvent.input(screen.getByTestId('secure-account-type'), { target: { value: 'SECURE' } });
-    expect(commit.disabled).toBe(false);
+    await waitFor(() => expect(commit.disabled).toBe(false));
   });
 
   it('SECURE list-error blocks the commit (role=alert) — never secure blind', () => {

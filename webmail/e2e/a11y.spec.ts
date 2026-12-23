@@ -113,11 +113,27 @@ test.describe('Accessibility basics (login page)', () => {
     await expectVisibleFocusOutline(page, emailInput);
     await expectVisibleFocusOutline(page, passwordInput);
 
+    // The static server deliberately answers unknown discovery requests with a 404.
+    // Keep the browser error guard active while exercising the successful form state.
+    const origin = new URL(page.url()).origin;
+    const discovery = new URL('/api/discover?domain=test.local', origin).href;
+    let reads = 0;
+    // A controlling service worker can own the same GET on a warm page.
+    await page.context().route((url) => url.href === discovery, async (route) => {
+      expect(route.request().method()).toBe('GET');
+      reads += 1;
+      await route.fulfill({ status: 200, json: { url: origin, login_field: 'email' } });
+    });
+    const discovered = page.waitForResponse(discovery);
+
     // Continue stays disabled until both fields have text; populate to test enabled button focus.
     await emailInput.fill('alice@test.local');
     await passwordInput.fill('TestPass123!');
     await expect(continueBtn).toBeEnabled();
+    const response = await discovered;
+    expect(response.status()).toBe(200);
     await expectVisibleFocusOutline(page, continueBtn);
+    expect(reads).toBe(1);
   });
 });
 
@@ -250,8 +266,15 @@ test.describe('Accessibility basics (authenticated user routes) @user', () => {
       await expect(page.locator('#main-content [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
 
       await expectAccessible(page, `${app.rail} ${app.path} (forced-colors)`);
-      const focusTarget = page.locator('#main-content a, #main-content button, #main-content input, #main-content select').first();
+      const focusTarget =
+        app.path === '/inbox'
+          ? page
+              .locator('#main-content button[data-tour="compose"]:visible')
+              .and(page.getByRole('button', { name: /compose/i }))
+              .first()
+          : page.locator('#main-content a, #main-content button, #main-content input, #main-content select').first();
       await expect(focusTarget).toBeVisible();
+      await expect(focusTarget).toBeEnabled();
       await expectVisibleFocusOutline(page, focusTarget);
     });
   }

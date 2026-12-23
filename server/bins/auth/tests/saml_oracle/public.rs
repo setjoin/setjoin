@@ -7,6 +7,25 @@ use base64::{
 use flows::{access, encoded_idp, sp_session, ENTITY};
 use observation::Watch;
 
+pub async fn handoff(route: flows::LoginRoute, method: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    let env = flows::Env::routed(false, "POST", ENTITY, route).await?;
+    let path = format!("/auth/saml/{}/login", encoded_idp(ENTITY));
+    let result: Result<(), Err> = async {
+        let watch = Watch::start(&env, &[]).await?;
+        let response = request(env.login_addr(), method, &path, String::new(), &[]).await?;
+        match method {
+            "GET" => tracking::login(response, watch.started, ENTITY, &path, true, false)?,
+            "HEAD" => tracking::head(response, watch.started, &path)?,
+            _ => return Err("unexpected handoff method".into()),
+        }
+        watch.unchanged(&env).await
+    }
+    .await;
+    env.close().await?;
+    result
+}
+
 pub async fn login(kind: &str) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let entity = if kind == "encoded" {

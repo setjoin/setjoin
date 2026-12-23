@@ -30,6 +30,12 @@
 
 ## Verification
 
+The host supplies the monotonic clock for every shutdown budget calculation.
+The positive TLS reap test fixes the elapsed samples at cooperative expiry
+and worker timeout so a busy runner cannot select the expired branch. The
+worker, cancellation, timers and blocked destructor still run in real time.
+Run the full `runtime::tests` family to cover both expired and positive budgets.
+
 Use the [isolated PostgreSQL lane](../../DOX.md#parallel-full-lane-550)
 with `REQUIRE_DB=1`. The host tests send real requests and check complete
 responses, committed rows, permission denials, audit, notifications and
@@ -1051,8 +1057,9 @@ repeat. Check entitlement, foreign-object, suspended and delegated cases
 with unchanged unrelated rows. Read-only cases also use a WebSocket
 request with an independent session and request ID.
 
-`CalendarEvent/*` (#369, `calendar_event.rs`, 13 methods) owns event reads/mutations, ICS import,
-free/busy & slot queries, recurrence occurrence edits, resource booking finalization, iMIP egress
+`CalendarEvent/*` (#369, `calendar_event.rs`, 14 methods) owns event reads/mutations, ICS import,
+free/busy, [personal availability](../../crates/domains/jmap/DOX.md#personal-calendar-availability),
+slot queries, recurrence occurrence edits, resource booking finalization, iMIP egress
 via `seam::send_imip` (`set`, `counter`, `setOccurrence`, `sendUpdate`), and self/delegate RSVP
 (self omits `p_on_behalf_of` and delegates use `rsvp_on_behalf`).
 See [Calendar event cases](tests/jmap_family_369.rs).
