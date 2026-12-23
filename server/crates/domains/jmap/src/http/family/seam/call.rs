@@ -1227,6 +1227,37 @@ mod tests {
         include_str!("../../../../../../../bins/setjoind/data/jmap_methods.tsv");
 
     #[test]
+    fn calendar_availability_binds_mailbox_and_actor_before_person_ids() {
+        use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlScope};
+
+        let id = "jmap.family.calendar_query_availability";
+        let mut matching = crate::sql::SQL_CONTRACTS
+            .iter()
+            .filter(|entry| entry.id == id);
+        let entry = matching
+            .next()
+            .expect("availability read is in the audited catalog");
+        assert!(matching.next().is_none());
+        assert_eq!(entry.scope, SqlScope::MailboxReadOnly);
+        assert_eq!(entry.rls_check, RlsCheck::PrepareAndExplain);
+        assert_eq!(entry.sql, "SELECT calendar_query_availability($1,$2,$3::bigint[],$4::text::jsonb,$5,$6)::text WHERE $2::bigint>0");
+        assert_eq!(
+            entry.params,
+            &[
+                Type::INT8,
+                Type::INT8,
+                Type::INT8_ARRAY,
+                Type::TEXT,
+                Type::INT4,
+                Type::TEXT
+            ]
+        );
+        assert_eq!(entry.columns, &[ColumnSpec::unnamed(Type::TEXT)]);
+        assert!(owner_bound(entry.sql, Shape::Read, 4));
+        assert!(!owner_bound(entry.sql, Shape::Write, 4));
+    }
+
+    #[test]
     fn owner_bound_accepts_only_anchored_reducer_calls() {
         for (sql, params) in [
             (read_sql!("SELECT reminders_get($1,$3)::text").0, 1),
@@ -1945,6 +1976,11 @@ mod db {
              sharing ACLs/defaults inside calendar_free_busy",
         ),
         (
+            "calendar_query_availability",
+            "p_person_ids",
+            "calendar_query_availability.sql:120-156: resolve positional targets from the caller's visible directory, primary mailbox, live eligibility and sharing ACLs after checking the bound actor and mailbox",
+        ),
+        (
             "calendar_find_free_slots",
             "p_user_ids",
             "calendar_freebusy.sql:643,686: delegates to calendar_free_busy under caller mailbox ($1)",
@@ -2064,6 +2100,9 @@ mod db {
         ("calendar_import_ics", "p_strategy", "calendar_import_ics.sql:20: conflict strategy enum payload"),
         ("calendar_free_busy", "p_start", "calendar_freebusy.sql:548: time bound"),
         ("calendar_free_busy", "p_end", "calendar_freebusy.sql:548: time bound"),
+        ("calendar_query_availability", "p_windows", "calendar_query_availability.sql:77-118: validated time bounds"),
+        ("calendar_query_availability", "p_duration_minutes", "calendar_query_availability.sql:65-83: requested slot length"),
+        ("calendar_query_availability", "p_time_zone", "calendar_query_availability.sql:75-83,435-442: display zone for scoring"),
         ("calendar_find_free_slots", "p_start", "calendar_freebusy.sql:643: time bound"),
         ("calendar_find_free_slots", "p_end", "calendar_freebusy.sql:643: time bound"),
         ("calendar_find_free_slots", "p_duration_minutes", "calendar_freebusy.sql:643: slot duration"),

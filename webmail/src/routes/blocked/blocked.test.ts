@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte';
+import { jmapSession } from '$lib/stores/session';
 import Blocked from './+page.svelte';
 
 const payload = (over = {}) => ({
@@ -66,11 +67,22 @@ describe('blocked screen (CA-3b policy block)', () => {
 		expect(getByText(/sign-?in succeeded/i)).toBeTruthy();
 	});
 
-	it('Contact IT renders as an anchor (not a noop button) on the hard-block terminal screen', () => {
-		const { getByText } = render(Blocked, { props: { block: payload() } });
-		const el = getByText(/contact it/i);
-		// Must be an <a> — the only action on a terminal screen must not be a dead onclick
-		expect(el.closest('a')).not.toBeNull();
-		expect(el.closest('button')).toBeNull();
+	it('offers offline help instead of an inert contact link when the address is unavailable', () => {
+		jmapSession.set(null);
+		const { getByText, queryByRole } = render(Blocked, { props: { block: payload() } });
+		expect(getByText(/contact.*administrator/i)).toBeVisible();
+		expect(queryByRole('link', { name: /contact it/i })).toBeNull();
+	});
+
+	it('provides a real contact anchor for a configured support address', () => {
+		jmapSession.set({ helpEmail: 'support@example.test' } as never);
+		try {
+			const { getByRole } = render(Blocked, { props: { block: payload() } });
+			const link = getByRole('link', { name: 'Contact IT' });
+			expect(link).toHaveAttribute('href', 'mailto:support@example.test');
+			expect(link.closest('button')).toBeNull();
+		} finally {
+			jmapSession.set(null);
+		}
 	});
 });

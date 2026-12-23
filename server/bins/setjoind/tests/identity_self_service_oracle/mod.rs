@@ -1,4 +1,5 @@
 use crate::admin_cases as admin;
+mod projection;
 mod response;
 mod state;
 use crate::common::{self, BoxError};
@@ -425,6 +426,12 @@ async fn settle_job(
 
 pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
+    let projected = action == "migration-status" && kind.starts_with("projection-");
+    let kind = if projected {
+        kind.trim_start_matches("projection-")
+    } else {
+        kind
+    };
     let native_auth_denial = kind == "revoked-no-mailbox";
     let commit_cut = match kind {
         "commit-before" => Some(common::commit::CommitCut::BeforeCommit),
@@ -564,6 +571,9 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 let id:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,source_config_enc,target_mailbox_id,conflict_strategy,status,progress,error_log,created_at,started_at,completed_at) VALUES($1,'imap',decode('49444c4f47494e342d68696464656e','hex'),$2,'skip',$3,'{\"z\":2,\"a_long\":1}'::jsonb,'[{\"message\":\"finished <&>\",\"code\":7}]'::jsonb,$4::text::timestamptz,$4::text::timestamptz,$4::text::timestamptz) RETURNING id",&[&account.user,&account.mailbox,&status,&date]).await?.get(0);
                 ids.push((id, job_label));
             }
+        }
+        if projected {
+            projection::arrange(&c, &a, &b, label, &ids).await?;
         }
         if action == "migration-delete" {
             for (job_label, status, date) in [
@@ -1231,6 +1241,11 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         } else {
             None
         };
+        let (method, path) = if projected {
+            projection::request(label, b.user)
+        } else {
+            (method, path)
+        };
         if privilege_fault {
             c.batch_execute(&format!(
                 "REVOKE {fault_privilege} ON {fault_table} FROM setjoin_app"
@@ -1246,7 +1261,8 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             .await
             .map(|row| [row.get(0), row.get(1)])?;
         let mut last_secret = None;
-        for round in 0..=usize::from(label == "repeat") {
+        let mut legacy_length = None;
+        for round in 0..=usize::from(label == "repeat" || (projected && label == "head")) {
             let again = round == 1;
             let prior = crate::common::operation_receipts(&c).await?;
             let window = admin::Window::open(&db, &c).await?;
@@ -1275,20 +1291,19 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     .ok_or("UTF8 label marker")?;
                 wire_body[at] = 0xff;
             }
-            let response = common::send(
-                address,
-                Request::builder()
+            let mut outgoing = Request::builder()
                     .method(method)
-                    .uri(&path)
+                    .uri(if projected && label == "head" && !again { "/auth/me/migration" } else { path.as_str() })
                     .header("host", "mail.test")
                     .header("origin", "http://mail.test")
                     .header("content-type", content_type)
                     .header("x-request-id", admin::REQUEST)
                     .header("authorization", format!("Bearer {token}"))
-                    .body(common::full(wire_body))?,
-            )
-            .await;
-
+                    .body(common::full(wire_body))?;
+            if projected && label == "anonymous" {
+                outgoing.headers_mut().remove(hyper::header::AUTHORIZATION);
+            }
+            let response = common::send(address, outgoing).await;
             let reply = admin::Reply::read(response).await?;
             let status = reply.status;
             if !again {
@@ -1417,7 +1432,13 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 &json!({"config":[],"state":[],"critical":[]}),
                 &notifications,
             )?;
-            let denied = response::rejection(action, label, tls_variant, again);
+            let denied = if projected && matches!(label, "anonymous" | "suspended" | "guest") {
+                Some((401, "Unauthorized"))
+            } else if projected && label == "nonpositive" {
+                Some((500, "database error"))
+            } else {
+                response::rejection(action, label, tls_variant, again)
+            };
             let committed = if let Some(cut) = commit_cut {
                 let observed = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -1438,7 +1459,21 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 true
             };
             assert_eq!(crate::common::operation_receipts(&c).await?, prior);
-            if committed {
+            if projected {
+                let store = upload_store.lock().map_err(|_| "receipt store poisoned")?;
+                assert_eq!(store.snapshot()?, json!({"attempts":[],"objects":{}}));
+            }
+            if committed && projected && !matches!(label, "duplicate" | "combined" | "alias") {
+                projection::check(&reply, label, &ids)?;
+                if label == "head" {
+                    let size = reply.headers.get("content-length").cloned();
+                    if again {
+                        assert_eq!(size, legacy_length, "legacy HEAD size changed on opt-in");
+                    } else {
+                        legacy_length = size;
+                    }
+                }
+            } else if committed {
                 let mut case = state::Case {
                     c: &c,
                     a: &a,
@@ -1559,6 +1594,9 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         &[&vec![a.user, b.user]],
     )
     .await?;
+    if projected {
+        projection::restore(&c, &a, &b, label).await?;
+    }
     if action == "org" && matches!(label, "managers" | "reports") {
         c.execute(
             "UPDATE users SET manager_id=NULL WHERE id=ANY($1)",
