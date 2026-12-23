@@ -417,3 +417,140 @@ it('clears a pending mailbox import and ignores its stale response after an equa
 	expect(screen.queryByRole('dialog')).toBeNull();
 	expect(screen.queryByText('Imported: 1')).not.toBeInTheDocument();
 });
+
+it('keeps a partial revoked import receipt until Close and then retires the scope', async () => {
+	const calls: string[] = [];
+	const importPaths: string[] = [];
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', (path: string) => {
+		importPaths.push(path);
+		return Response.json({ imported: 1, failed: [
+			{ file: 'partial.eml', error: 'Not imported: administrative authority was revoked during the import.' }
+		] });
+	}]);
+	await chooseImportFile(dialog, 'partial.zip');
+	const submit = within(dialog).getByRole('button', { name: 'Import' });
+	await fireEvent.click(submit);
+	expect(await within(dialog).findByText('Imported: 1')).toBeVisible();
+	const items = await within(dialog).findAllByRole('listitem');
+	expect(items).toHaveLength(1);
+	expect(items[0]).toHaveTextContent('partial.eml');
+	expect(items[0]).toHaveTextContent('Import permission changed. This message was not imported.');
+	expect(within(dialog).getByRole('combobox', { name: 'Mailbox' })).toBeDisabled();
+	expect(within(dialog).getByLabelText('Import file')).toBeDisabled();
+	expect(submit).toBeDisabled();
+	expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	await fireEvent.click(within(dialog).getAllByRole('button', { name: 'Close' }).at(-1)!);
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect(await screen.findByRole('alert')).toHaveTextContent(/access/i);
+	expect(screen.queryByRole('button', { name: 'Import' })).not.toBeInTheDocument();
+	expect(importPaths).toEqual(['/api/admin/mailboxes/8/import']);
+});
+
+it('keeps a partial revoked import receipt until Escape and then retires the scope', async () => {
+	const calls: string[] = [];
+	const importPaths: string[] = [];
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', (path: string) => {
+		importPaths.push(path);
+		return Response.json({ imported: 1, failed: [
+			{ file: 'partial.eml', error: 'Not imported: administrative authority was revoked during the import.' }
+		] });
+	}]);
+	await chooseImportFile(dialog, 'partial.zip');
+	const submit = within(dialog).getByRole('button', { name: 'Import' });
+	await fireEvent.click(submit);
+	expect(await within(dialog).findByText('Imported: 1')).toBeVisible();
+	expect(dialog).toHaveTextContent('partial.eml');
+	expect(submit).toBeDisabled();
+	await fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect(await screen.findByRole('alert')).toHaveTextContent(/access/i);
+	expect(screen.queryByRole('button', { name: 'Import' })).not.toBeInTheDocument();
+	expect(importPaths).toEqual(['/api/admin/mailboxes/8/import']);
+});
+
+it('renders malformed-message, generic, and index-only import failures distinctly', async () => {
+	const calls: string[] = [];
+	const importPaths: string[] = [];
+	const dialog = await openImport(calls, ['/api/admin/mailboxes/8/import', (path: string) => {
+		importPaths.push(path);
+		return Response.json({ imported: 0, failed: [
+			{ file: 'malformed.eml', error: 'Import failed for this message. The file may be malformed.' },
+			{ file: 'generic.eml', error: 'Synthetic unmapped failure' },
+			{ index: 2, error: 'Import failed for this message. The file may be malformed.' },
+			{ index: 3, error: 'Synthetic unmapped failure' }
+		] });
+	}]);
+	await chooseImportFile(dialog, 'mixed.zip');
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+	const items = await within(dialog).findAllByRole('listitem');
+	expect(items).toHaveLength(4);
+	const parts = items.map((item) => {
+		const [name, ...message] = (item.textContent ?? '').split(': ');
+		return { name, message: message.join(': ') };
+	});
+	const malformed = parts.find((part) => part.name === 'malformed.eml');
+	const generic = parts.find((part) => part.name === 'generic.eml');
+	const malformedIndex = parts.find((part) => part.name?.includes('2'));
+	const genericIndex = parts.find((part) => part.name?.includes('3'));
+	expect(malformed?.message).toBe('This message may be malformed.');
+	expect(generic?.message).toBeTruthy();
+	expect(generic?.message).not.toBe(malformed?.message);
+	expect(malformedIndex?.name).not.toMatch(/undefined|NaN/);
+	expect(malformedIndex?.message).toBe('This message may be malformed.');
+	expect(genericIndex?.name).not.toMatch(/undefined|NaN/);
+	expect(genericIndex?.message).toBe(generic?.message);
+	expect(genericIndex?.message).not.toBe(malformed?.message);
+	expect(dialog).not.toHaveTextContent('Synthetic unmapped failure');
+	expect(importPaths).toEqual(['/api/admin/mailboxes/8/import']);
+});
+
+it('downloads an EML export as a ZIP with its MIME type and filename', async () => {
+	const calls: string[] = [];
+	const exportPaths: string[] = [];
+	const onExport = (path: string) => {
+		calls.push(path);
+		exportPaths.push(path);
+		return new Response('synthetic eml zip fixture', { headers: { 'Content-Type': 'application/zip' } });
+	};
+	stubFetchRoutes([...baseRoutes(calls), ['/api/admin/mailboxes/8/export?format=eml', onExport]]);
+	await mount();
+	const dialog = await openDialog('Export');
+	await fireEvent.change(within(dialog).getByRole('combobox', { name: 'Mailbox' }), { target: { value: '8' } });
+	const format = within(dialog).getByRole('combobox', { name: 'Format' });
+	expect(format).toHaveValue('eml');
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Export' }));
+	await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
+	expect(exportPaths).toEqual(['/api/admin/mailboxes/8/export?format=eml']);
+	expect(calls.filter((path) => path.endsWith('/api/admin/mailboxes/8/export?format=eml'))).toHaveLength(1);
+	expect(calls.some((path) => path.includes('/api/admin/mailboxes/7/export'))).toBe(false);
+	expect(calls.some((path) => path.includes('format=mbox'))).toBe(false);
+	const blob = downloadBlob.mock.calls[0]?.[0];
+	expect(blob).toBeDefined();
+	expect((blob as Blob).type).toBe('application/zip');
+	expect(await (blob as Blob).text()).toBe('synthetic eml zip fixture');
+	expect(downloadBlob.mock.calls[0]?.[1]).toBe('export-8.zip');
+});
+
+it.each([401, 403])('retires the whole scope after a %i export rejection', async (status) => {
+	const calls: string[] = [];
+	const exportPaths: string[] = [];
+	const onExport = (path: string) => {
+		calls.push(path);
+		exportPaths.push(path);
+		return Response.json({ error: 'private backend detail' }, { status });
+	};
+	stubFetchRoutes([...baseRoutes(calls), ['/api/admin/mailboxes/8/export?format=mbox', onExport]]);
+	await mount();
+	const dialog = await openDialog('Export');
+	await fireEvent.change(within(dialog).getByRole('combobox', { name: 'Mailbox' }), { target: { value: '8' } });
+	await fireEvent.change(within(dialog).getByRole('combobox', { name: 'Format' }), { target: { value: 'mbox' } });
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Export' }));
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect(await screen.findByRole('alert')).toHaveTextContent(/access/i);
+	expect(screen.queryByText('private backend detail')).not.toBeInTheDocument();
+	expect(screen.queryByText('second@example.test · #8')).not.toBeInTheDocument();
+	expect(downloadBlob).not.toHaveBeenCalled();
+	expect(exportPaths).toEqual(['/api/admin/mailboxes/8/export?format=mbox']);
+	expect(calls.filter((path) => path.endsWith('/api/admin/mailboxes/8/export?format=mbox'))).toHaveLength(1);
+	expect(screen.queryByRole('button', { name: 'Export' })).not.toBeInTheDocument();
+});

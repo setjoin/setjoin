@@ -4,6 +4,7 @@ import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { authGeneration } from '$lib/stores/auth';
 import { tick } from 'svelte';
+import { t } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({
 	list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(),
@@ -92,14 +93,24 @@ describe('admin mailboxes workflows', () => {
 		expect(screen.queryByText(mailbox.email)).not.toBeInTheDocument();
 	});
 
-	it('keeps an owner lookup denial local to the creation picker', async () => {
-		api.users.mockRejectedValueOnce(Object.assign(new Error('hidden failure'), { status: 403 }));
+	it('keeps a 403 owner lookup local and preserves existing mailbox authority', async () => {
+		api.users.mockRejectedValueOnce(Object.assign(new Error('directory forbidden'), { status: 403 }));
 		await renderAsUser(Page, {}, { isAdmin: true });
 		grantPermissions();
-		expect(await screen.findByRole('button', { name: 'Export' })).toBeEnabled();
+		expect(await screen.findByText('Failed to load users.')).toBeVisible();
+		expect(await screen.findByText(mailbox.email)).toBeVisible();
+		expect(api.users).toHaveBeenCalledTimes(1);
+		expect(api.users).toHaveBeenCalledWith(undefined, 50, 0, guarded);
+		const ownerRequest = api.users.mock.calls[0][3] as { signal: AbortSignal; stillCurrent: () => boolean };
+		expect(ownerRequest.signal.aborted).toBe(false);
+		expect(ownerRequest.stillCurrent()).toBe(true);
+		expect(screen.queryByText(t('admin.transfer.directory_required'))).toBeNull();
 		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
 		expect(screen.getByRole('button', { name: 'Import' })).toBeEnabled();
-		expect(screen.queryByText('hidden failure')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Export' })).toBeEnabled();
+		expect(screen.queryByText('directory forbidden')).toBeNull();
 	});
 
 	it('retires delayed folder reads even when the same mailbox is reopened after an actor change', async () => {
@@ -203,6 +214,47 @@ describe('admin mailboxes workflows', () => {
 		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(7, guarded));
 	});
 
+
+	it('shows the system folder role, cancels without a call, then deletes the confirmed target', async () => {
+		const systemFolder = { id: 16, mailboxId: 7, name: 'Sent', path: 'Sent', role: 'sent', totalCount: 4, unreadCount: 1 };
+		const remainingFolder = { id: 17, mailboxId: 7, name: 'Archive', path: 'Archive', role: '', totalCount: 1, unreadCount: 0 };
+		api.folders.mockResolvedValueOnce([systemFolder])
+			.mockResolvedValueOnce([systemFolder])
+			.mockResolvedValueOnce([remainingFolder]);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		const folderPath = await dialog.findByText(systemFolder.path);
+		expect(folderPath).toBeVisible();
+		const row = folderPath.closest('li');
+		if (!row) throw new Error('Expected a folder row');
+		expect(within(row).getByText(systemFolder.role)).toBeVisible();
+
+		await fireEvent.click(within(row).getByRole('button', { name: /Delete.*Sent/ }));
+		const confirm = screen.getAllByRole('dialog').at(-1)!;
+		expect(confirm).toHaveTextContent(systemFolder.path);
+		expect(confirm).toHaveTextContent(mailbox.email);
+		expect(confirm).toHaveTextContent(/#7\b/);
+		expect(within(confirm).getByText(systemFolder.role)).toBeVisible();
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+		expect(api.deleteFolder).not.toHaveBeenCalled();
+		expect(api.folders).toHaveBeenCalledTimes(1);
+		expect(screen.getAllByRole('dialog')).toHaveLength(1);
+		expect(dialog.getByText(systemFolder.path)).toBeVisible();
+
+		await fireEvent.click(dialog.getByRole('button', { name: /Delete.*Sent/ }));
+		const reopened = screen.getAllByRole('dialog').at(-1)!;
+		expect(reopened).toHaveTextContent(systemFolder.path);
+		expect(reopened).toHaveTextContent(mailbox.email);
+		expect(reopened).toHaveTextContent(/#7\b/);
+		expect(within(reopened).getByText(systemFolder.role)).toBeVisible();
+		await fireEvent.click(within(reopened).getByRole('button', { name: 'Delete folder' }));
+		await waitFor(() => expect(api.deleteFolder).toHaveBeenCalledWith(7, 16, guarded));
+		await waitFor(() => expect(api.folders.mock.calls.map(([id]) => id)).toEqual([7, 7, 7]));
+		expect(await dialog.findByText(remainingFolder.path)).toBeVisible();
+		expect(dialog.queryByText(systemFolder.path)).toBeNull();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+	});
 	it('imports with per-file evidence and exports the selected format', async () => {
 		const { container } = await renderPage();
 		await fireEvent.click(screen.getByRole('button', { name: 'Import' }));
@@ -318,7 +370,7 @@ describe('admin mailboxes workflows', () => {
 
 	it('retries the owner directory and re-enables mailbox creation', async () => {
 		api.users.mockRejectedValueOnce(new Error('users unavailable'))
-			.mockResolvedValueOnce([{ id: 3, email: 'sample@example.test', displayName: 'Alice' }]);
+			.mockResolvedValueOnce([{ id: 3, email: 'alice@example.test', displayName: 'Alice' }]);
 		await renderAsUser(Page, {}, { isAdmin: true });
 		grantPermissions();
 		expect(await screen.findByText('Failed to load users.')).toBeVisible();
@@ -379,5 +431,137 @@ describe('admin mailboxes workflows', () => {
 		expect(screen.queryByText(older.email)).toBeNull();
 		expect(screen.getByText(newer.email)).toBeVisible();
 		expect(screen.queryByText(mailbox.email)).toBeNull();
+	});
+
+	it('requires a directory grant for creation without hiding existing mailbox actions', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions(['domains.read', 'users.create']);
+		expect(await screen.findByText(t('admin.transfer.directory_required'))).toBeVisible();
+		expect(await screen.findByText(mailbox.email)).toBeVisible();
+		expect(api.users).not.toHaveBeenCalled();
+		expect(api.list).toHaveBeenCalledTimes(1);
+		expect(api.list).toHaveBeenCalledWith(undefined, undefined, guarded);
+		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Import' })).toBeEnabled();
+
+		grantPermissions(['domains.read', 'users.create', 'users.read', 'mail.export']);
+		await waitFor(() => expect(api.users).toHaveBeenCalledTimes(1));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'New mailbox' })).toBeEnabled());
+		expect(api.users).toHaveBeenCalledWith(undefined, 50, 0, guarded);
+		expect(screen.queryByText(t('admin.transfer.directory_required'))).toBeNull();
+		expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Import' })).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'New mailbox' }));
+		expect(await screen.findByRole('option', { name: 'alice@example.test' })).toBeVisible();
+	});
+
+	it('withdraws the whole mail scope when the owner lookup returns 401', async () => {
+		const listPending = Promise.withResolvers<unknown[]>();
+		const ownersPending = Promise.withResolvers<never>();
+		api.list.mockReturnValueOnce(listPending.promise);
+		api.users.mockReturnValueOnce(ownersPending.promise);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions();
+		await waitFor(() => expect(api.users).toHaveBeenCalledTimes(1));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(1));
+		const listRequest = api.list.mock.calls[0][2] as { signal: AbortSignal; stillCurrent: () => boolean };
+		const ownerRequest = api.users.mock.calls[0][3] as { signal: AbortSignal; stillCurrent: () => boolean };
+		expect(api.list).toHaveBeenCalledWith(undefined, undefined, guarded);
+		expect(api.users).toHaveBeenCalledWith(undefined, 50, 0, guarded);
+		expect(listRequest.signal.aborted).toBe(false);
+		expect(ownerRequest.signal.aborted).toBe(false);
+		expect(listRequest.stillCurrent()).toBe(true);
+		expect(ownerRequest.stillCurrent()).toBe(true);
+
+		ownersPending.reject(Object.assign(new Error('directory unauthorized'), { status: 401 }));
+		await waitFor(() => expect(listRequest.signal.aborted).toBe(true));
+		expect(ownerRequest.signal.aborted).toBe(true);
+		expect(listRequest.stillCurrent()).toBe(false);
+		expect(ownerRequest.stillCurrent()).toBe(false);
+		await waitFor(() => expect(screen.queryByRole('button', { name: 'New mailbox' })).toBeNull());
+		listPending.resolve([mailbox]);
+		await listPending.promise;
+		await tick();
+		expect(screen.queryByText(mailbox.email)).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New mailbox' })).toBeNull();
+		expect(screen.queryByText('directory unauthorized')).toBeNull();
+		expect(api.users).toHaveBeenCalledTimes(1);
+		expect(api.list).toHaveBeenCalledTimes(1);
+	});
+
+	it('cancels an A/B/A owner lookup without installing stale options', async () => {
+		const firstLookup = Promise.withResolvers<unknown[]>();
+		const restoredLookup = Promise.withResolvers<unknown[]>();
+		const staleOwner = { id: 41, email: 'stale-owner@example.test', displayName: 'Stale Owner' };
+		const currentOwner = { id: 42, email: 'current-owner@example.test', displayName: 'Current Owner' };
+		api.users.mockReturnValueOnce(firstLookup.promise).mockReturnValueOnce(restoredLookup.promise);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions();
+		await waitFor(() => expect(api.users).toHaveBeenCalledTimes(1));
+		const staleRequest = api.users.mock.calls[0][3] as { signal: AbortSignal; stillCurrent: () => boolean };
+		expect(api.users).toHaveBeenNthCalledWith(1, undefined, 50, 0, guarded);
+		expect(staleRequest.signal.aborted).toBe(false);
+		expect(staleRequest.stillCurrent()).toBe(true);
+
+		grantPermissions(['domains.read', 'users.create', 'mail.export']);
+		await waitFor(() => expect(staleRequest.signal.aborted).toBe(true));
+		expect(staleRequest.stillCurrent()).toBe(false);
+		expect(await screen.findByText(t('admin.transfer.directory_required'))).toBeVisible();
+		expect(api.users).toHaveBeenCalledTimes(1);
+
+		grantPermissions();
+		await waitFor(() => expect(api.users).toHaveBeenCalledTimes(2));
+		const restoredRequest = api.users.mock.calls[1][3] as { signal: AbortSignal; stillCurrent: () => boolean };
+		expect(api.users).toHaveBeenNthCalledWith(2, undefined, 50, 0, guarded);
+		expect(restoredRequest.signal.aborted).toBe(false);
+		expect(restoredRequest.stillCurrent()).toBe(true);
+
+		firstLookup.resolve([staleOwner]);
+		await firstLookup.promise;
+		await tick();
+		expect(restoredRequest.signal.aborted).toBe(false);
+		expect(restoredRequest.stillCurrent()).toBe(true);
+		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
+
+		restoredLookup.resolve([currentOwner]);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'New mailbox' })).toBeEnabled());
+		await fireEvent.click(screen.getByRole('button', { name: 'New mailbox' }));
+		expect(await screen.findByRole('option', { name: currentOwner.email })).toBeVisible();
+		expect(screen.queryByRole('option', { name: staleOwner.email })).toBeNull();
+	});
+
+	it.each([
+		['New mailbox', 'Create', 'Created mailbox project@example.test.', api.create],
+		['Edit', 'Save', 'Updated mailbox alice@example.test.', api.update],
+		['Delete', 'Delete', 'Deleted mailbox alice@example.test.', api.remove]
+	] as const)('keeps the confirmed %s receipt through a read failure without replaying the operation', async (open, submit, notice, command) => {
+		await renderPage();
+		api.list.mockRejectedValueOnce(new Error('private read failure'));
+		await fireEvent.click(screen.getByRole('button', { name: open }));
+		const dialog = within(await screen.findByRole('dialog'));
+		if (open === 'New mailbox') {
+			await fireEvent.change(dialog.getByLabelText('User'), { target: { value: '3' } });
+			await fireEvent.input(dialog.getByLabelText('Email address'), { target: { value: 'project@example.test' } });
+		}
+		if (open !== 'Delete') {
+			await fireEvent.input(dialog.getByLabelText('Name'), { target: { value: 'Project' } });
+		}
+		await fireEvent.click(dialog.getByRole('button', { name: submit }));
+		expect(await screen.findByText('Failed to load mailboxes.')).toBeVisible();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByText(notice)).toHaveAttribute('role', 'status');
+		expect(screen.queryByText('private read failure')).toBeNull();
+		api.list.mockResolvedValueOnce(open === 'Delete' ? [] : [{ ...mailbox, displayName: 'Project' }]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
+		await waitFor(() => expect(screen.queryByText('Failed to load mailboxes.')).toBeNull());
+		expect(screen.getByText(notice)).toBeVisible();
+		expect(command).toHaveBeenCalledTimes(1);
+		grantPermissions(['domains.read', 'users.read', 'mail.export']);
+		await waitFor(() => expect(screen.queryByText(notice)).toBeNull());
+		expect(command).toHaveBeenCalledTimes(1);
 	});
 });

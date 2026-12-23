@@ -525,3 +525,35 @@ describe("exchange write receipts and EML export", () => {
     await expect(adminMailboxExport(8, "eml")).rejects.toThrow("Unconfirmed administration response");
   });
 });
+
+describe.each([
+  ["owners", (signal: AbortSignal) => adminUserList("sample", 10, 5, signal)],
+  ["mailboxes", (signal: AbortSignal) => adminMailboxList("sample", 7, signal)],
+] as const)("caller cancellation for %s", (_name, list) => {
+  it("rejects an already cancelled lookup before fetch", async () => {
+    const fetchMock = stubFetch(wire([]));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(list(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards caller cancellation to an in-flight fetch", async () => {
+    const started = Promise.withResolvers<AbortSignal>();
+    vi.stubGlobal("fetch", (_url: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error("Missing effective signal");
+      started.resolve(signal);
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    const controller = new AbortController();
+    const pending = list(controller.signal);
+    const effective = await started.promise;
+    expect(effective.aborted).toBe(false);
+    controller.abort();
+    expect(effective.aborted).toBe(true);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
