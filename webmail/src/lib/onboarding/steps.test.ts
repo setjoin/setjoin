@@ -77,6 +77,20 @@ describe('steps', () => {
 		expect(resolveTarget('[data-tour="apps"]')).toBe(visible);
 	});
 
+	it('picks the actionable menu and message subject inside their visible containers', () => {
+		const rail = document.createElement('nav');
+		const menu = document.createElement('button');
+		rail.dataset.tour = menu.dataset.tour = 'apps';
+		const row = document.createElement('div');
+		row.dataset.tour = 'organize';
+		const subject = document.createElement('button');
+		subject.className = 'sj-mailrow__subject';
+		row.append(subject);
+		document.body.append(rail, menu, row);
+		expect(resolveTarget('[data-tour="apps"]')).toBe(menu);
+		expect(resolveTarget('[data-tour="organize"]')).toBe(subject);
+	});
+
 	it('rejects a single entirely offscreen target', () => {
 		const offscreen = document.createElement('button');
 		offscreen.dataset.tour = 'apps';

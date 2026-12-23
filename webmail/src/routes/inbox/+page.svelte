@@ -33,7 +33,7 @@
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
-	import { Input, IconButton, Button, Dialog, Tabs, Badge, Select, Toast, showToast, EmptyState } from '$lib/components/ui';
+	import { Input, IconButton, Button, Dialog, Drawer, Tabs, Badge, Select, Toast, showToast, EmptyState } from '$lib/components/ui';
 	import { t, locale } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 	import SearchIntentRail from '$lib/components/mail/SearchIntentRail.svelte';
@@ -131,6 +131,72 @@
 		return store.threadList.filter((thread) => mailWorkMatchesFilter(mailWorkByThread[thread.id], mailWorkFilter, selfId));
 	});
 	const SHARED_VIEW_IDS: ViewId[] = ['inbox', 'drafts', 'sent', 'trash'];
+	let compactInbox = $state(false);
+	let folderDrawerOpen = $state(false);
+	let selectedSearch = $state<string | null>(null);
+	const activeSaved = $derived(!inSharedContext && store.view === 'all' && !store.tagFilter
+		? store.savedSearches.find((search) => search.id === selectedSearch && search.query === store.rawSearch)
+		: undefined);
+	const currentFolderName = $derived(
+		activeSaved?.name ?? store.mailboxes.find((mailbox) => mailbox.id === store.tagFilter)?.name
+		?? t('inbox.view.' + store.view),
+	);
+	let searchInputWrap: HTMLDivElement;
+	let workFiltersRow: HTMLDivElement;
+	const searchId = $props.id();
+
+	function clearSearchFilter() {
+		store.rawSearch = '';
+		handleSearch();
+		searchInputWrap.querySelector('input')?.focus();
+	}
+
+	function clearWorkFilter() {
+		mailWorkFilter = 'all';
+		workFiltersRow.querySelector('button')?.focus();
+	}
+
+	const emptyList = $derived.by(() => {
+		if (inSharedContext && mailWorkFilter !== 'all' && store.threadList.length) {
+			return { title: t('inbox.list.work'), action: { label: t('inbox.list.clear_work'), run: clearWorkFilter } };
+		}
+		if (store.rawSearch.trim()) {
+			return { title: t('inbox.list.search'), action: { label: t('inbox.list.clear_search'), run: clearSearchFilter } };
+		}
+		if (!store.tagFilter && store.view === 'drafts') return { title: t('inbox.list.drafts') };
+		if (!store.tagFilter && store.view === 'inbox' && (!showFocusTabs || store.focusTab === 'focused')) {
+			return { title: t('inbox.list.inbox') };
+		}
+		return { title: t('inbox.list.empty') };
+	});
+
+	onMount(() => {
+		if (!window.matchMedia) return;
+		const media = window.matchMedia('(max-width: 1279px)');
+		function update() {
+			compactInbox = media.matches;
+			if (!compactInbox) folderDrawerOpen = false;
+		}
+		update();
+		media.addEventListener?.('change', update);
+		return () => media.removeEventListener?.('change', update);
+	});
+
+	function closeFolderDrawer() {
+		folderDrawerOpen = false;
+	}
+
+	function leaveFilters() {
+		closeFolderDrawer();
+		selectedSearch = null;
+		store.rawSearch = '';
+		mailWorkFilter = 'all';
+	}
+
+	function selectShared(id: string) {
+		closeFolderDrawer();
+		goto('/inbox?mbx=' + encodeURIComponent(id));
+	}
 
 	async function loadMailWorkList(): Promise<void> {
 		const epoch = ++mailWorkLoadEpoch;
@@ -199,6 +265,7 @@
 	 *  in shared context. */
 	async function switchContext(mbx: string | null) {
 		workspaceEpoch++;
+		leaveFilters();
 		resetSearchDraft();
 		store.applyingQuickStep = null;
 		store.mutating = new SvelteSet<string>();
@@ -267,6 +334,7 @@
 	}
 
 	function backToMyMail() {
+		leaveFilters();
 		goto('/inbox', { replaceState: false, keepFocus: true, noScroll: true });
 	}
 
@@ -340,11 +408,14 @@
 
 	// ── View / tag selection ──
 	function selectView(v: ViewId) {
+		leaveFilters();
 		store.selectView(v);
 		if (v === 'inbox') loadBundles();
 	}
 
 	function selectTag(tagId: string) {
+		leaveFilters();
+		if (store.view === 'trash') store.view = 'all';
 		store.selectTag(tagId);
 	}
 
@@ -1024,6 +1095,9 @@
 	// Re-run a saved search: the store points the inbox at its raw query, then we
 	// re-run the whole parseSearch→loadEmails pipeline via handleSearch().
 	function selectSaved(s: SavedSearch) {
+		closeFolderDrawer();
+		selectedSearch = s.id;
+		mailWorkFilter = 'all';
 		store.selectSavedSearch(s);
 		handleSearch();
 	}
@@ -1218,28 +1292,81 @@
 	</Dialog>
 {/if}
 
+{#snippet mailSidebar(inDrawer: boolean)}
+	<MailSidebar
+		view={store.view}
+		tagFilter={store.tagFilter}
+		mailboxes={store.mailboxes}
+		counts={store.counts}
+		onCompose={() => openComposeInContext()}
+		onSelectView={selectView}
+		onSelectTag={selectTag}
+		onNewTag={createTag}
+		onUpdateTag={updateTag}
+		onDeleteTag={deleteTag}
+		savedSearches={store.savedSearches}
+		activeSavedId={activeSaved?.id}
+		onSelectSaved={selectSaved}
+		onDeleteSaved={deleteSaved}
+		sharedMailboxes={sharedAccounts}
+		onSelectShared={selectShared}
+		sharedContext={inSharedContext}
+		activeSharedId={mbxParam}
+		sharedName={currentShared?.name ?? ''}
+		sharedPermissionLabel={sharedPermissionLabel}
+		onBackToMyMail={backToMyMail}
+		composeDisabled={sharedReadOnly}
+		composeDisabledReason={t('inbox.shared.read_only_tooltip')}
+		{inDrawer}
+	/>
+{/snippet}
 <div class="sj-inbox">
-	<!-- Topbar (52px) -->
+	<!-- Mail navigation, search and list options -->
 	<div class="sj-inbox__topbar">
-		<div class="sj-inbox__search-wrap" data-tour="search">
-			<span class="sj-inbox__search-icon" aria-hidden="true">
-				<Icon name="Search" size={15} strokeWidth={1.75} />
-			</span>
-			<Input
-				class="sj-inbox__search-input"
-				size="md"
-				data-mail-search=""
-				aria-label="Search mail"
-				placeholder="Search mail — try tag:finance or from:mark"
-				bind:value={store.rawSearch}
-				onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter') handleSearchEnter(); }}
-			/>
-		</div>
+		{#if compactInbox && !offline.needsUnlock && !store.accessRevoked}
+			<Button
+				class="sj-inbox__folders"
+				variant="secondary"
+				aria-haspopup="dialog"
+				aria-expanded={folderDrawerOpen}
+				aria-label={t('inbox.folder_location', { location: currentFolderName })}
+				onclick={() => (folderDrawerOpen = true)}
+			>
+				<Icon name="Folder" size={16} strokeWidth={1.75} />
+				<span class="sj-inbox__folder-name">{currentFolderName}</span>
+			</Button>
+		{/if}
 		<ResponsiveComposeAction
 			onCompose={() => openComposeInContext()}
 			disabled={sharedReadOnly}
 			disabledReason={t('inbox.shared.read_only_tooltip')}
 		/>
+		<div class="sj-inbox__search-row">
+			<div class="sj-inbox__search-wrap" data-tour="search" bind:this={searchInputWrap}>
+				<div class="sj-inbox__search-caption">
+					<label for={searchId}>{t('inbox.search_label')}</label>
+					<span class="sj-inbox__search-hint">{t('inbox.search_examples')}</span>
+				</div>
+				<div class="sj-inbox__search-field">
+					<span class="sj-inbox__search-icon" aria-hidden="true">
+						<Icon name="Search" size={15} strokeWidth={1.75} />
+					</span>
+					<Input
+						id={searchId}
+						class="sj-inbox__search-input"
+						data-mail-search=""
+						placeholder={t('inbox.search_placeholder')}
+						bind:value={store.rawSearch}
+						onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' && !e.isComposing) handleSearchEnter(); }}
+					/>
+				</div>
+			</div>
+			{#if store.rawSearch.trim() && !inSharedContext}
+				<IconButton label={t('inbox.save_search')} size="md" onclick={nameSearch}>
+					<Icon name="FileSearch" size={16} strokeWidth={1.75} />
+				</IconButton>
+			{/if}
+		</div>
 		{#if vipSenders.senders.length > 0}
 			<button
 				type="button"
@@ -1252,11 +1379,6 @@
 			</button>
 		{/if}
 		<div class="sj-inbox__topbar-actions">
-			{#if store.rawSearch.trim() && !inSharedContext}
-				<IconButton label={t('inbox.save_search')} size="md" onclick={nameSearch}>
-					<Icon name="FileSearch" size={16} strokeWidth={1.75} />
-				</IconButton>
-			{/if}
 			<Select
 				class="sj-inbox__sort"
 				aria-label={t('inbox.sort_by')}
@@ -1282,10 +1404,11 @@
 			<div class="sj-inbox__view-tabs">
 				<Tabs
 					items={[
-						{ id: 'flat', label: 'Flat' },
-						{ id: 'threaded', label: 'Threaded' },
+						{ id: 'flat', label: t('inbox.view.flat') },
+						{ id: 'threaded', label: t('inbox.view.threaded') },
 					]}
 					active={store.effectiveViewMode}
+					disabled={store.flatForView}
 					onChange={(id: string) => {
 						store.viewMode = id === 'flat' ? 'flat' : 'threaded';
 						store.selectedEmail = null;
@@ -1293,7 +1416,7 @@
 				/>
 			</div>
 			{#if !store.online}
-				<Badge variant="warning" label="Offline" />
+				<Badge variant="warning" label={t('inbox.view.offline')} />
 			{/if}
 			<OfflineStatus />
 		</div>
@@ -1348,30 +1471,13 @@
 				</EmptyState>
 			</div>
 		{:else}
-		<MailSidebar
-			view={store.view}
-			tagFilter={store.tagFilter}
-			mailboxes={store.mailboxes}
-			counts={store.counts}
-			onCompose={() => openComposeInContext()}
-			onSelectView={selectView}
-			onSelectTag={selectTag}
-			onNewTag={createTag}
-			onUpdateTag={updateTag}
-			onDeleteTag={deleteTag}
-			savedSearches={store.savedSearches}
-			onSelectSaved={selectSaved}
-			onDeleteSaved={deleteSaved}
-			sharedMailboxes={sharedAccounts}
-			onSelectShared={(id) => goto('/inbox?mbx=' + id)}
-			sharedContext={inSharedContext}
-			activeSharedId={mbxParam}
-			sharedName={currentShared?.name ?? ''}
-			sharedPermissionLabel={sharedPermissionLabel}
-			onBackToMyMail={backToMyMail}
-			composeDisabled={sharedReadOnly}
-			composeDisabledReason={t('inbox.shared.read_only_tooltip')}
-		/>
+		{#if compactInbox && folderDrawerOpen}
+			<Drawer open mode="overlay" title={t('inbox.folders')} onClose={closeFolderDrawer}>
+				{@render mailSidebar(true)}
+			</Drawer>
+		{:else if !compactInbox}
+			{@render mailSidebar(false)}
+		{/if}
 
 		<section class="sj-inbox__list">
 			{#if inSharedContext}
@@ -1387,11 +1493,14 @@
 						<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 					</IconButton>
 				</div>
-				<div class="sj-inbox__work-filters" role="group" aria-label={t('inbox.work.filter')}>
-					{#each (['all', 'unassigned', 'mine', 'owned', 'waiting', 'due_soon', 'breached', 'done'] as MailWorkFilter[]) as filter (filter)}
-						<button type="button" class:active={mailWorkFilter === filter} aria-pressed={mailWorkFilter === filter}
-							onclick={() => (mailWorkFilter = filter)}>{t(`inbox.work.filter_${filter}`)}</button>
-					{/each}
+				<div class="sj-inbox__work-filter-bar">
+					<div class="sj-inbox__work-filters" bind:this={workFiltersRow} role="group" aria-label={t('inbox.work.filter')}>
+						{#each (['all', 'unassigned', 'mine', 'owned', 'waiting', 'due_soon', 'breached', 'done'] as MailWorkFilter[]) as filter (filter)}
+							<button type="button" class:active={mailWorkFilter === filter} aria-pressed={mailWorkFilter === filter}
+								onclick={() => (mailWorkFilter = filter)}>{t(`inbox.work.filter_${filter}`)}</button>
+						{/each}
+					</div>
+					<span class="sj-inbox__work-summary">{t('inbox.work.filter_' + mailWorkFilter)}</span>
 				</div>
 			{/if}
 			{#if showBundles && newsletterSenders.length > 0}
@@ -1420,6 +1529,8 @@
 				onFocusTab={showFocusTabs ? (tab) => store.setFocusTab(tab) : undefined}
 				actions={messageListActions}
 				workByThread={inSharedContext ? mailWorkByThread : undefined}
+				emptyTitle={emptyList.title}
+				clearFilter={emptyList.action}
 			/>
 		</section>
 
@@ -1456,7 +1567,7 @@
 				{/key}
 			{:else}
 				<div class="sj-inbox__empty-reading">
-					<EmptyState title="Select a conversation" watermark={true} />
+					<EmptyState title={t('inbox.empty')} watermark={true} />
 				</div>
 			{/if}
 		</section>
@@ -1497,52 +1608,115 @@
 		min-width: 0;
 	}
 
-	/* ── Topbar (52px) ── */
+	/* ── Topbar ── */
 	.sj-inbox__topbar {
-		height: 52px;
+		min-height: var(--topbar-height);
+		height: auto;
 		flex: none;
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 8px;
-		padding: 0 12px;
+		gap: var(--space-2);
+		padding: var(--space-0-5) var(--space-3);
 		border-bottom: 1px solid var(--border-default);
 		background: var(--surface-card);
+		color: var(--text-primary);
+	}
+
+	.sj-inbox__topbar :global(.sj-inbox__folders) {
+		min-width: 0;
+		max-width: 46%;
+	}
+	.sj-inbox__folder-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.sj-inbox__search-row {
+		display: flex;
+		align-items: flex-end;
+		gap: var(--space-1);
+		flex: 1 1 34ch;
+		min-width: 0;
 	}
 
 	.sj-inbox__search-wrap {
-		flex: 1 1 auto;
+		flex: 1;
 		min-width: 0;
-		max-width: 560px;
+		max-width: var(--drawer-width-wide);
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-0-5);
+		color: var(--text-primary);
+	}
+
+	.sj-inbox__search-caption {
+		display: flex;
+		align-items: baseline;
+		flex-wrap: wrap;
+		gap: 0 var(--space-2);
+		min-width: 0;
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		font-weight: 600;
+		line-height: 1.2;
+	}
+
+	.sj-inbox__search-caption label {
+		flex: none;
+		white-space: nowrap;
+	}
+
+	.sj-inbox__search-hint {
+		color: var(--text-caption);
+		font-weight: 400;
+		overflow-wrap: anywhere;
+		user-select: text;
+	}
+
+	.sj-inbox__search-wrap :global(input::placeholder) {
+		color: var(--text-caption);
+		opacity: 1;
+	}
+
+	.sj-inbox__search-field {
 		position: relative;
+		min-width: 0;
 	}
 
 	.sj-inbox__search-icon {
 		position: absolute;
-		left: 9px;
+		left: var(--space-2);
 		top: 50%;
 		transform: translateY(-50%);
-		color: var(--text-tertiary);
+		display: inline-flex;
+		align-items: center;
+		color: var(--text-caption);
 		pointer-events: none;
 		z-index: 1;
 	}
 
 	.sj-inbox__search-wrap :global(input.sj-inbox__search-input) {
 		width: 100%;
+		height: var(--control-height);
 		padding-inline-start: var(--space-8);
+		color: var(--text-primary);
+		background: var(--surface-card);
 	}
 
 	.sj-inbox__vip-chip {
 		flex: none;
 		display: inline-flex;
 		align-items: center;
-		height: 28px;
-		padding: 0 10px;
-		margin-left: 8px;
+		justify-content: center;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
+		padding: 0 var(--space-3);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-full);
 		background: var(--surface-card);
 		color: var(--text-secondary);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		font-weight: 600;
 		cursor: pointer;
 	}
@@ -1552,20 +1726,39 @@
 	}
 
 	.sj-inbox__vip-chip--active {
-		background: var(--tag-amber-bg);
-		border-color: var(--tag-amber-dot);
-		color: var(--tag-amber-fg);
+		background: var(--accent-subtle);
+		border-color: var(--border-accent);
+		color: var(--accent-fg-on-subtle);
 	}
 
 	.sj-inbox__topbar-actions {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		flex: none;
+		justify-content: flex-end;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		flex: 1 1 auto;
+		min-width: 0;
 	}
 
-	:global(.sj-inbox__sort) {
-		max-width: 168px;
+	.sj-inbox__topbar :global(.sj-select-wrap) {
+		flex: 1 1 16ch;
+		min-width: 0;
+		max-width: var(--menu-min-width);
+		color: var(--text-primary);
+	}
+
+	.sj-inbox__topbar :global(.sj-select-wrap select) {
+		color: var(--text-primary);
+		background: var(--surface-card);
+		border-color: var(--border-default);
+	}
+
+	.sj-inbox__topbar :global(.sj-select-wrap .sj-select-caret) {
+		top: 50%;
+		bottom: auto;
+		transform: translateY(-50%);
+		color: var(--text-secondary);
 	}
 
 	.sj-inbox__saved-query, .sj-inbox__save-failed {
@@ -1579,45 +1772,59 @@
 	}
 
 	/* ── Quick-filter chips (#15) ── */
-	.sj-search-intent-error { padding:var(--space-2) var(--space-3); color:var(--text-danger); background:var(--surface-danger-subtle); border-bottom:1px solid var(--border-default); font-size:var(--text-sm); }
+	.sj-search-intent-error {
+		padding: var(--space-2) var(--space-3);
+		color: var(--danger-fg);
+		background: var(--danger-bg);
+		border-bottom: 1px solid var(--border-default);
+		font-size: var(--text-sm);
+	}
 	.sj-inbox__chips {
 		flex: none;
 		display: flex;
 		align-items: center;
-		gap: 6px;
-		padding: 6px 12px;
+		gap: var(--space-1);
+		padding: var(--space-1) var(--space-3);
 		border-bottom: 1px solid var(--border-default);
 		background: var(--surface-card);
 		overflow-x: auto;
+		overflow-y: hidden;
+		flex-wrap: nowrap;
+		overscroll-behavior-inline: contain;
 	}
 
 	.sj-inbox__chip {
 		flex: none;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
 		font: inherit;
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		line-height: 1.4;
-		padding: 3px 10px;
+		padding: 0 var(--space-3);
 		border-radius: var(--radius-full);
 		border: 1px solid var(--border-default);
-		background: var(--surface-sunken);
+		background: var(--surface-card);
 		color: var(--text-secondary);
 		cursor: pointer;
 		white-space: nowrap;
 	}
 
 	.sj-inbox__chip:hover {
-		background: var(--accent-subtle);
+		background: var(--surface-hover);
 	}
 
 	.sj-inbox__chip.is-active {
 		background: var(--accent-subtle);
-		border-color: var(--accent);
+		border-color: var(--border-accent);
 		color: var(--accent-fg-on-subtle);
 	}
 
 	.sj-inbox__chip:focus-visible {
-		outline: 2px solid var(--focus-ring);
-		outline-offset: 1px;
+		outline: none;
+		box-shadow: var(--focus-ring);
 	}
 
 	/* ── Body ── */
@@ -1647,12 +1854,12 @@
 	.sj-inbox__shared-strip {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 8px 12px;
+		gap: var(--space-2);
+		padding: var(--space-1) var(--space-3);
 		border-bottom: 1px solid var(--border-default);
 		background: var(--surface-sunken);
 		color: var(--text-caption);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		flex: none;
 	}
 	.sj-inbox__shared-strip-text {
@@ -1662,33 +1869,71 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.sj-inbox__work-filters {
+	.sj-inbox__work-filter-bar {
 		display: flex;
-		gap: var(--space-1);
-		overflow-x: auto;
-		padding: var(--space-2);
+		align-items: center;
+		gap: var(--space-2);
+		min-width: 0;
+		padding: var(--space-1) var(--space-2);
 		border-bottom: 1px solid var(--border-subtle);
 		background: var(--surface-card);
 		flex: none;
 	}
+	.sj-inbox__work-filters {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1);
+		overflow-x: auto;
+		overflow-y: hidden;
+		flex: 1 1 auto;
+		flex-wrap: nowrap;
+		min-width: 0;
+		overscroll-behavior-inline: contain;
+	}
+	.sj-inbox__work-summary {
+		flex: 0 0 auto;
+		max-width: 40%;
+		padding-inline-start: var(--space-2);
+		border-inline-start: 1px solid var(--border-default);
+		color: var(--text-caption);
+		font-size: var(--text-sm);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
 	.sj-inbox__work-filters button {
-		min-height: 30px;
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
 		padding: 0 var(--space-2);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-sm);
 		background: var(--surface-card);
-		color: var(--text-caption);
+		color: var(--text-secondary);
 		font: inherit;
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		white-space: nowrap;
 		cursor: pointer;
 	}
 	.sj-inbox__work-filters button.active {
 		border-color: var(--border-accent);
-		background: var(--surface-selected);
-		color: var(--text-primary);
+		background: var(--accent-subtle);
+		color: var(--accent-fg-on-subtle);
 	}
-	.sj-inbox__work-filters button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+	.sj-inbox__work-filters button:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
+	.sj-inbox__topbar :global(button:focus-visible),
+	.sj-inbox__search-wrap :global(input.sj-inbox__search-input:focus-visible) {
+		outline: none;
+		box-shadow: var(--focus-ring);
+		border-color: var(--border-accent);
+	}
 
 	/* ── List pane ── */
 	.sj-inbox__list {
@@ -1716,15 +1961,36 @@
 		justify-content: center;
 	}
 
-	/* ── Responsive ── */
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-inbox__topbar :global(button),
+		.sj-inbox__topbar :global(select) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
+
 	@media (max-width: 767px) {
 		.sj-inbox__topbar {
-			padding-inline: 8px;
+			padding: var(--space-1) var(--space-2);
+			gap: var(--space-1);
 		}
-		:global(.sj-inbox__sort),
-		:global(.sj-inbox__sort-direction),
-		.sj-inbox__view-tabs {
-			display: none;
+		.sj-inbox__topbar :global(.sj-inbox__folders) {
+			margin-inline-end: auto;
+		}
+		.sj-inbox__search-row {
+			flex-basis: 100%;
+			max-width: none;
+		}
+		.sj-inbox__topbar-actions {
+			flex-basis: 100%;
+			gap: var(--space-1);
+		}
+		.sj-inbox__topbar-actions :global(.sj-select-wrap) {
+			flex-basis: 15ch;
+			max-width: none;
+		}
+		.sj-inbox__view-tabs :global(.tab) {
+			padding-inline: var(--space-1);
 		}
 		.sj-inbox__list {
 			width: 100%;
@@ -1739,6 +2005,41 @@
 			inset: 0;
 			z-index: 20;
 			background: var(--surface-card);
+		}
+	}
+	@media (forced-colors: active) {
+		.sj-inbox__topbar,
+		.sj-inbox__chips,
+		.sj-inbox__work-filter-bar,
+		.sj-inbox__shared-strip {
+			border-color: CanvasText;
+		}
+		.sj-inbox__chip,
+		.sj-inbox__vip-chip,
+		.sj-inbox__work-filters button,
+		.sj-inbox__topbar :global(.sj-inbox__folders) {
+			border-color: ButtonText;
+			color: ButtonText;
+		}
+		.sj-inbox__chip.is-active,
+		.sj-inbox__vip-chip--active,
+		.sj-inbox__work-filters button.active {
+			border-color: Highlight;
+			color: Highlight;
+		}
+		.sj-inbox__search-caption,
+		.sj-inbox__search-icon,
+		.sj-inbox__work-summary {
+			color: CanvasText;
+		}
+		.sj-inbox__chip:focus-visible,
+		.sj-inbox__vip-chip:focus-visible,
+		.sj-inbox__work-filters button:focus-visible,
+		.sj-inbox__topbar :global(button:focus-visible),
+		.sj-inbox__search-wrap :global(input.sj-inbox__search-input:focus-visible) {
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
+			box-shadow: none;
 		}
 	}
 </style>

@@ -99,6 +99,10 @@
 		groupByDate?: boolean;
 		/** Extra items mounted above and below the visible viewport. */
 		overscan?: number;
+		/** Optional localized title for the empty state. */
+		emptyTitle?: string;
+		/** Optional clear-filter action shown in the empty state. */
+		clearFilter?: { label: string; run: () => void };
 	}
 
 	let {
@@ -130,6 +134,8 @@
 		density: densityProp,
 		groupByDate = false,
 		overscan = DEFAULT_OVERSCAN,
+		emptyTitle,
+		clearFilter,
 	}: Props = $props();
 
 	// ── Action resolution ──
@@ -501,13 +507,19 @@
 	}
 </script>
 
+{#snippet clearFilterAction()}
+	{#if clearFilter}
+		<Button variant="secondary" onclick={clearFilter.run}>{clearFilter.label}</Button>
+	{/if}
+{/snippet}
+
 <div class="sj-msglist" data-density={densityProp}>
 	{#if onFocusTab}
 		<div class="sj-msglist__tabs">
 			<Tabs
 				items={[
-					{ id: 'focused', label: 'Focused' },
-					{ id: 'other', label: 'Other', count: otherUnread || null },
+					{ id: 'focused', label: t('inbox.list.focused') },
+					{ id: 'other', label: t('inbox.list.other'), count: otherUnread || null },
 				]}
 				active={focusTab}
 				onChange={(id) => onFocusTab(id as 'focused' | 'other')}
@@ -521,8 +533,9 @@
 	{:else if virtualItems.length === 0}
 		<div class="sj-msglist__empty">
 			<EmptyState
-				title="Nothing here. Inbox zero feels good."
+				title={emptyTitle ?? t('inbox.list.empty')}
 				watermark={false}
+				action={clearFilter ? clearFilterAction : undefined}
 			/>
 		</div>
 	{:else}
@@ -534,7 +547,7 @@
 			class="sj-msglist__scroll"
 			role="grid"
 			tabindex="-1"
-			aria-label="Messages"
+			aria-label={t('inbox.list.messages')}
 			aria-rowcount={totalRowCount}
 			bind:this={scrollEl}
 			onscroll={handleScroll}
@@ -678,7 +691,7 @@
 					disabled={loadingMore}
 					onclick={onLoadMore}
 				>
-					{loadingMore ? `Loading...` : `Load more (${remaining} remaining)`}
+					{loadingMore ? t('inbox.list.loading_more') : t('inbox.list.more', { count: String(remaining) })}
 				</Button>
 			</div>
 		{/if}
@@ -711,10 +724,12 @@
 
 	.sj-msglist__empty {
 		display: flex;
-		align-items: center;
-		justify-content: center;
-		height: 100%;
-		padding: 32px;
+		justify-content: safe center;
+		align-items: safe center;
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		padding: var(--space-4);
 	}
 
 	.sj-msglist__scroll {

@@ -30,6 +30,16 @@ describe('positionCoachmark', () => {
 		expect(positionCoachmark(edge, card, viewport, { preferred: 'right' }).placement).toBe('left');
 	});
 
+	it.each([0, 276])('keeps the pointer centered on a 44px control at x=%i after clamping', (left) => {
+		const button = { left, top: 40, right: left + 44, bottom: 84, width: 44, height: 44 };
+		const result = positionCoachmark(button, { width: 304, height: 200 }, { ...viewport, width: 320 }, {
+			preferred: 'right', allowed: ['bottom', 'top'],
+		});
+		expect(result.placement).toBe('bottom');
+		expect(result.top).toBe(98);
+		expect(Math.abs(result.left + result.arrowOffset - (left + 22))).toBeLessThanOrEqual(2);
+	});
+
 	it('clamps the card inside an offset visual viewport', () => {
 		const result = positionCoachmark(
 			{ ...target, top: 12, bottom: 52, left: 110, right: 210 },

@@ -5,16 +5,16 @@
 	/** The fixed inbox views — kit canonical list (mail-kit-reference §3) + Archive (A2). */
 	export type ViewId = 'inbox' | 'starred' | 'snoozed' | 'scheduled' | 'drafts' | 'sent' | 'archive' | 'all' | 'trash';
 
-	export const VIEWS: { id: ViewId; label: string; icon: string }[] = [
-		{ id: 'inbox', label: 'Inbox', icon: 'Inbox' },
-		{ id: 'starred', label: 'Starred', icon: 'Star' },
-		{ id: 'snoozed', label: 'Snoozed', icon: 'Clock' },
-		{ id: 'scheduled', label: 'Scheduled', icon: 'CalendarClock' },
-		{ id: 'drafts', label: 'Drafts', icon: 'FileText' },
-		{ id: 'sent', label: 'Sent', icon: 'Send' },
-		{ id: 'archive', label: 'Archive', icon: 'Archive' },
-		{ id: 'all', label: 'All Mail', icon: 'Mail' },
-		{ id: 'trash', label: 'Trash', icon: 'Trash2' },
+	export const VIEWS: { id: ViewId; icon: string }[] = [
+		{ id: 'inbox', icon: 'Inbox' },
+		{ id: 'starred', icon: 'Star' },
+		{ id: 'snoozed', icon: 'Clock' },
+		{ id: 'scheduled', icon: 'CalendarClock' },
+		{ id: 'drafts', icon: 'FileText' },
+		{ id: 'sent', icon: 'Send' },
+		{ id: 'archive', icon: 'Archive' },
+		{ id: 'all', icon: 'Mail' },
+		{ id: 'trash', icon: 'Trash2' },
 	];
 </script>
 
@@ -85,6 +85,10 @@
 		 *  per-message reply/forward gating). */
 		composeDisabled?: boolean;
 		composeDisabledReason?: string;
+		/** True when rendered inside the narrow-viewport drawer. */
+		inDrawer?: boolean;
+		/** Currently selected saved-search id (highlights that row when set). */
+		activeSavedId?: string | null;
 	}
 
 	let {
@@ -110,6 +114,8 @@
 		sharedName = '',
 		sharedPermissionLabel: _sharedPermissionLabel = '',
 		onBackToMyMail = () => {},
+		inDrawer = false,
+		activeSavedId = null,
 	}: Props = $props();
 
 	/** The 4 views a shared-mailbox workspace exposes (#13 design pin). */
@@ -209,7 +215,7 @@
 	</div>
 {/snippet}
 
-<nav class="sj-mail-sidebar">
+<nav class="sj-mail-sidebar" class:sj-mail-sidebar--drawer={inDrawer} aria-label={t('inbox.folders')}>
 	<!-- #13 shared-mailbox use-surface — context-guard SIGNAL 1: the sidebar
 	     header block (shared mailbox name + a "Shared" badge + a back-to-my-mail
 	     X). Signal 2 is the page's persistent info strip; signal 3 is the
@@ -228,28 +234,31 @@
 	{/if}
 
 	<!-- Compose button (mail-kit §3). #13 DANGER STATE: disabled (not hidden)
-	     with a tooltip on a read-only shared-mailbox grant. -->
-	<Tooltip text={composeDisabled ? composeDisabledReason : ''} class="sj-mail-sidebar__compose-wrap">
-		<Button
-			variant="primary"
-			class="sj-mail-sidebar__compose"
-			data-tour="compose"
-			onclick={onCompose}
-			disabled={composeDisabled}
-		>
-			{#snippet icon()}<Icon name="Pencil" size={15} />{/snippet}
-			{t('inbox.compose')}
-		</Button>
-	</Tooltip>
+	     with a tooltip on a read-only shared-mailbox grant. Hidden in the
+	     drawer because the Compose top bar already lives outside it. -->
+	{#if !inDrawer}
+		<Tooltip text={composeDisabled ? composeDisabledReason : ''} class="sj-mail-sidebar__compose-wrap">
+			<Button
+				variant="primary"
+				class="sj-mail-sidebar__compose"
+				data-tour="compose"
+				onclick={onCompose}
+				disabled={composeDisabled}
+			>
+				{#snippet icon()}<Icon name="Pencil" size={15} />{/snippet}
+				{t('inbox.compose')}
+			</Button>
+		</Tooltip>
+	{/if}
 
 	<!-- Fixed VIEWS (mail-kit §3) — the shared-mailbox workspace collapses this
 	     to Inbox/Drafts/Sent/Trash only (#13 design pin: personal features —
 	     Snoozed/Scheduled/Archive/All Mail/Tags/Saved searches — are hidden). -->
 	{#each visibleViews as v (v.id)}
 		<SidebarItem
-			label={v.id === 'starred' ? t('inbox.view.starred') : v.label}
+			label={t('inbox.view.' + v.id)}
 			count={viewCount(v.id)}
-			active={view === v.id && tagFilter === null}
+			active={!activeSavedId && view === v.id && tagFilter === null}
 			onclick={() => onSelectView(v.id)}
 		>
 			{#snippet icon()}<Icon name={v.icon as IconName} size={16} />{/snippet}
@@ -259,8 +268,8 @@
 	{#if !sharedContext}
 		<!-- TAGS header (mail-kit §3) -->
 		<div class="sj-mail-sidebar__tags-header">
-			<span>Tags</span>
-			<IconButton size="sm" label="New tag" onclick={() => (showNewTag = !showNewTag)}>
+			<span>{t('inbox.tag_picker')}</span>
+			<IconButton size="sm" label={t('inbox.new_tag')} onclick={() => (showNewTag = !showNewTag)}>
 				<Icon name="Plus" size={12} />
 			</IconButton>
 		</div>
@@ -270,7 +279,8 @@
 			<div class="sj-mail-sidebar__new">
 				<Input
 					class="sj-mail-sidebar__new-input"
-					placeholder="Tag name"
+					label={t('inbox.tag_name')}
+					placeholder={t('inbox.tag_name')}
 					bind:value={newTagName}
 					onkeydown={handleNewTagKeydown}
 				/>
@@ -284,6 +294,7 @@
 				<div class="sj-mail-sidebar__tag-edit">
 					<Input
 						class="sj-mail-sidebar__new-input"
+						label={t('inbox.manage.name_placeholder')}
 						placeholder={t('inbox.manage.name_placeholder')}
 						bind:value={editName}
 						onkeydown={handleEditKeydown}
@@ -321,17 +332,21 @@
 		<!-- SAVED SEARCHES section (named re-runnable queries; saved from the search bar) -->
 		{#if savedSearches.length > 0}
 			<div class="sj-mail-sidebar__tags-header">
-				<span>Saved searches</span>
+				<span>{t('inbox.saved_searches')}</span>
 			</div>
 			{#each savedSearches as s (s.id)}
 				<div class="sj-mail-sidebar__saved-row">
-					<SidebarItem label={s.name} onclick={() => onSelectSaved(s)}>
+					<SidebarItem
+						label={s.name}
+						active={activeSavedId === s.id}
+						onclick={() => onSelectSaved(s)}
+					>
 						{#snippet icon()}<Icon name="Search" size={16} />{/snippet}
 					</SidebarItem>
 					<IconButton
 						class="sj-mail-sidebar__saved-delete"
 						size="sm"
-						label="Delete saved search"
+						label={t('inbox.delete_saved_search')}
 						onclick={() => onDeleteSaved(s.id)}
 					>
 						<Icon name="X" size={12} />
@@ -376,11 +391,17 @@
 		}
 	}
 
-	/* Hidden below 1280px (drawer variant) */
+	/* Hidden below 1280px except when rendered inside the drawer. */
 	@media (max-width: 1279px) {
-		.sj-mail-sidebar {
+		.sj-mail-sidebar:not(.sj-mail-sidebar--drawer) {
 			display: none;
 		}
+	}
+
+	.sj-mail-sidebar--drawer {
+		width: 100%;
+		padding: 0;
+		border-right: none;
 	}
 
 	/* #13 shared-mailbox context-guard header (signal 1 of 3). */
@@ -413,7 +434,7 @@
 		font-weight: 600;
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
-		color: var(--indigo-600);
+		color: var(--accent-fg-on-subtle);
 		background: var(--surface-selected);
 		border-radius: var(--radius-sm);
 		padding: 2px 6px;
@@ -484,37 +505,30 @@
 		padding: 0 8px;
 	}
 
-	/* Tag row: manage (pencil) control revealed on hover/focus, like saved-search. */
-	.sj-mail-sidebar__tag-row {
-		position: relative;
-	}
-	.sj-mail-sidebar__tag-row :global(.sj-mail-sidebar__tag-manage) {
-		position: absolute;
-		right: 6px;
-		top: 50%;
-		transform: translateY(-50%);
-		opacity: 0;
-		transition: opacity var(--duration-fast) var(--ease-out);
-	}
-	.sj-mail-sidebar__tag-row:hover :global(.sj-mail-sidebar__tag-manage),
-	.sj-mail-sidebar__tag-row:focus-within :global(.sj-mail-sidebar__tag-manage) {
-		opacity: 1;
-	}
-
-	/* Saved-search row: delete control revealed on hover/focus. */
+	/* Tag and saved-search rows: leading .sbitem plus an inline action region. */
+	.sj-mail-sidebar__tag-row,
 	.sj-mail-sidebar__saved-row {
-		position: relative;
+		display: flex;
+		align-items: center;
+		gap: var(--space-1);
+		flex: none;
+		min-width: 0;
 	}
-	.sj-mail-sidebar__saved-row :global(.sj-mail-sidebar__saved-delete) {
-		position: absolute;
-		right: 6px;
-		top: 50%;
-		transform: translateY(-50%);
-		opacity: 0;
-		transition: opacity var(--duration-fast) var(--ease-out);
+	.sj-mail-sidebar__tag-row :global(.sbitem),
+	.sj-mail-sidebar__saved-row :global(.sbitem) {
+		flex: 1;
+		min-width: 0;
 	}
-	.sj-mail-sidebar__saved-row:hover :global(.sj-mail-sidebar__saved-delete),
-	.sj-mail-sidebar__saved-row:focus-within :global(.sj-mail-sidebar__saved-delete) {
-		opacity: 1;
+	@media (hover: hover) and (pointer: fine) and (min-width: 768px) {
+		.sj-mail-sidebar__tag-row:not(:hover, :focus-within) :global(.sj-mail-sidebar__tag-manage),
+		.sj-mail-sidebar__saved-row:not(:hover, :focus-within) :global(.sj-mail-sidebar__saved-delete) {
+			opacity: 0;
+		}
+	}
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-mail-sidebar :global(.sj-iconbtn) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
 	}
 </style>

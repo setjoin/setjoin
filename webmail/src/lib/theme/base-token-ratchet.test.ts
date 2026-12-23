@@ -70,7 +70,6 @@ const BASELINE: Record<string, number> = {
 	'lib/components/ca/PolicyTraceRow.svelte': 1,
 	'lib/components/drive/FileList.svelte': 1,
 	'lib/components/mail/MailRow.svelte': 1,
-	'lib/components/mail/MailSidebar.svelte': 1,
 	'lib/components/mail/delivery/InboundTimeline.svelte': 3,
 	'lib/components/meet/ParticipantTile.svelte': 1,
 	'lib/components/ui/Badge.svelte': 3,

@@ -148,7 +148,7 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
 
           const search = page.locator('[data-tour="search"]');
           const icon = search.locator('[aria-hidden="true"]').first();
-          const field = search.getByRole("textbox", { name: "Search mail" });
+          const field = search.getByRole("textbox", { name: locale === "zh" ? "搜索邮件" : "Search mail", exact: true });
           await expect(field).toBeVisible();
           const iconBox = await icon.boundingBox();
           expect(iconBox).not.toBeNull();

@@ -76,11 +76,6 @@
 		"lib/components/mail/MessageCard.svelte": [
 			"--font-weight-semibold"
 		],
-		"lib/components/mail/SearchIntentRail.svelte": [
-			"--border-focus",
-			"--surface-default",
-			"--text-danger"
-		],
 		"lib/components/mail/SenderControlPanel.svelte": [
 			"--text-danger"
 		],
@@ -182,10 +177,6 @@
 		],
 		"routes/book/[slug]/+page.svelte": [
 			"--surface-elevated"
-		],
-		"routes/inbox/+page.svelte": [
-			"--surface-danger-subtle",
-			"--text-danger"
 		],
 		"routes/settings/booking/+page.svelte": [
 			"--surface-elevated"

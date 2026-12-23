@@ -658,29 +658,15 @@
 	],
 	"lib/components/WelcomeTour.svelte": [
 		"bottom: -6px",
-		"gap: 10px",
 		"gap: 6px",
-		"gap: 8px",
 		"height: 10px",
 		"height: 6px",
 		"left: -6px",
-		"left: calc(50% - 5px)",
-		"left: calc(50% - 5px)",
-		"margin: 0 0 10px",
-		"margin: 0 52px 6px 0",
-		"max-width: calc(100vw - 16px)",
-		"min-height: 44px",
-		"padding: 16px",
 		"right: -6px",
-		"right: 12px",
 		"top: -6px",
-		"top: 10px",
-		"top: calc(50% - 5px)",
-		"top: calc(50% - 5px)",
 		"width: 10px",
 		"width: 312px",
-		"width: 6px",
-		"width: min(304px, calc(100vw - 16px))"
+		"width: 6px"
 	],
 	"lib/components/admin/AccessReviewCampaign.svelte": [
 		"height: var(--row-height, 36px)",
@@ -1226,8 +1212,6 @@
 		"padding: 2px 8px",
 		"padding: 4px 0 8px",
 		"padding: 4px 6px 12px",
-		"right: 6px",
-		"right: 6px",
 		"width: 16px"
 	],
 	"lib/components/mail/MailWorkRail.svelte": [
@@ -1284,7 +1268,6 @@
 		"padding: 0 12px",
 		"padding: 1px 6px",
 		"padding: 1px 6px",
-		"padding: 32px",
 		"padding: 8px",
 		"padding: 8px 12px",
 		"width: 16px",
@@ -1338,13 +1321,6 @@
 	"lib/components/mail/ResponsiveComposeAction.svelte": [
 		"height: 44px",
 		"width: 44px"
-	],
-	"lib/components/mail/SearchIntentRail.svelte": [
-		"min-height: 32px",
-		"min-height: 32px",
-		"min-height: 40px",
-		"min-width: 180px",
-		"width: 32px"
 	],
 	"lib/components/mail/SenderCard.svelte": [
 		"gap: 10px",
@@ -2637,23 +2613,7 @@
 		"min-height: 280px"
 	],
 	"routes/inbox/+page.svelte": [
-		"gap: 6px",
 		"gap: 8px",
-		"gap: 8px",
-		"gap: 8px",
-		"gap: 8px",
-		"height: 28px",
-		"height: 52px",
-		"left: 9px",
-		"margin-left: 8px",
-		"max-width: 168px",
-		"max-width: 560px",
-		"min-height: 30px",
-		"padding: 0 10px",
-		"padding: 0 12px",
-		"padding: 3px 10px",
-		"padding: 6px 12px",
-		"padding: 8px 12px",
 		"padding: 8px 16px",
 		"width: clamp(280px, 40vw, 390px)"
 	],

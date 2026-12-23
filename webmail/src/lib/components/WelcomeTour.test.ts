@@ -231,7 +231,7 @@ describe('WelcomeTour', () => {
 		await pump(2);
 		await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
 		expect(toasts.at(-1)?.message).toBe(
-			'Welcome tour complete. Go to Settings → Appearance → Replay welcome tour.',
+			'Welcome tour complete. Open the command palette (Ctrl/Cmd+K) and choose Show welcome tour.',
 		);
 		expect(toasts.at(-1)?.durationMs).toBe(4000);
 	});
