@@ -7705,7 +7705,6 @@ const zh: Record<string, string> = {
   "delivery.outbound.recently": "最近",
   "delivery.outbound.time_unknown": "时间未知",
   "delivery.outbound.delivered": "{when}已投递",
-  "delivery.outbound.delivered_to": "发送至 {mx} · {when}已投递",
   "delivery.outbound.rejected": "已拒收",
   "delivery.outbound.rejected_by": "被 {mx} 拒收",
   "delivery.outbound.next_attempt": "下次尝试 {rel}（第 {n} 次尝试）",

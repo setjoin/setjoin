@@ -8292,7 +8292,6 @@ const de: Record<string, string> = {
   "delivery.outbound.recently": "kürzlich",
   "delivery.outbound.time_unknown": "Zeit unbekannt",
   "delivery.outbound.delivered": "zugestellt {when}",
-  "delivery.outbound.delivered_to": "an {mx} · zugestellt {when}",
   "delivery.outbound.rejected": "abgelehnt",
   "delivery.outbound.rejected_by": "abgelehnt von {mx}",
   "delivery.outbound.next_attempt": "Nächster Versuch {rel} (Versuch {n})",

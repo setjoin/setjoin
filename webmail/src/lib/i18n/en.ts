@@ -8090,7 +8090,6 @@ const en: Record<string, string> = {
   "delivery.outbound.recently": "recently",
   "delivery.outbound.time_unknown": "time unknown",
   "delivery.outbound.delivered": "delivered {when}",
-  "delivery.outbound.delivered_to": "to {mx} · delivered {when}",
   "delivery.outbound.rejected": "rejected",
   "delivery.outbound.rejected_by": "rejected by {mx}",
   "delivery.outbound.next_attempt": "next attempt {rel} (attempt {n})",
