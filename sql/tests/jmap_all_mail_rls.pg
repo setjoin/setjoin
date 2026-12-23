@@ -1,7 +1,7 @@
 -- #924. Exercise the deployed invoker boundary with the actual application
 -- grants. Fixture setup is confined to this disposable pgTAP transaction.
 BEGIN;
-SELECT plan(27);
+SELECT plan(35);
 SELECT mk_account('all-mail-owner-a') AS box_a \gset
 SELECT mk_account('all-mail-owner-b') AS box_b \gset
 SELECT user_id AS actor_a FROM mailboxes WHERE id=:box_a \gset
@@ -123,6 +123,71 @@ SELECT is((SELECT count(*)::int FROM quarantined_messages WHERE mailbox_id IN (:
           'an unset principal cannot read quarantine history');
 SELECT throws_ok(format('SELECT jmap_email_query(%s,%L::jsonb)',:box_a,'{"inAllMail":true}'),
                  'BZ006','Account not found','without mailbox or user scope the account gate rejects the read');
+
+-- An explicit false must preserve ordinary results with pagination and
+-- overlapping filters, including an empty result.
+SELECT set_config('app.current_user_id','',true);
+SELECT set_config('app.current_mailbox_id',:box_a::text,true);
+WITH pages(pos) AS (VALUES (0),(2),(4),(6))
+SELECT is(
+  (SELECT jsonb_agg(jmap_email_query(:box_a,'{"inAllMail":false}',NULL,pos,2) ORDER BY pos) FROM pages),
+  (SELECT jsonb_agg(jmap_email_query(:box_a,'{}',NULL,pos,2) ORDER BY pos) FROM pages),
+  'explicit inAllMail:false equals omitted across every paginated slice');
+WITH r AS (
+  SELECT jmap_email_query(:box_a,jsonb_build_object(
+           'inAllMail',false,'inMailbox',:harbor::text),NULL,0,10) AS f,
+         jmap_email_query(:box_a,jsonb_build_object(
+           'inMailbox',:harbor::text),NULL,0,10) AS o
+)
+SELECT ok(f = o AND f->'ids' = '["924104","924103"]'::jsonb,
+          'explicit inAllMail:false is a no-op under a tag filter')
+FROM r;
+WITH r AS (
+  SELECT jmap_email_query(:box_a,jsonb_build_object(
+           'inAllMail',false,'inMailbox',:harbor::text,'inArchive',true)) AS f,
+         jmap_email_query(:box_a,jsonb_build_object(
+           'inMailbox',:harbor::text,'inArchive',true)) AS o
+)
+SELECT ok(f = o AND f->'ids' = '["924104"]'::jsonb,
+          'explicit inAllMail:false is a no-op with overlapping tag and archive filters')
+FROM r;
+WITH r AS (
+  SELECT jmap_email_query(:box_a,jsonb_build_object(
+           'inAllMail',false,'inMailbox',:harbor::text,'text','absenttoken')) AS f,
+         jmap_email_query(:box_a,jsonb_build_object(
+           'inMailbox',:harbor::text,'text','absenttoken')) AS o
+)
+SELECT ok(f = o AND f->'ids' = '[]'::jsonb AND (f->>'total')::int = 0,
+          'explicit inAllMail:false is a no-op for a legitimate empty result')
+FROM r;
+-- Legacy all_mail joins tags and only excludes Trash/Spam, so compare its own
+-- deterministic membership rather than equating it to the new filter.
+SELECT is(
+  (SELECT array_agg(format('%s|%s',id,
+       to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'))
+       ORDER BY id,received_at)
+   FROM public.all_mail(:box_a)),
+  ARRAY['924103|2026-06-14 10:00:00',
+        '924104|2026-06-14 10:00:00',
+        '924105|2026-06-14 10:00:00']::text[],
+  'legacy all_mail membership is compared in explicit (id, received_at) order');
+RESET ROLE;
+-- Fixture-only location changes create the Trash and Spam exclusions while
+-- preserving the tagless archive and the existing quarantine controls.
+SELECT transition_message_location(id,received_at,'Trash',mailbox_id)
+FROM messages WHERE mailbox_id=:box_a AND id=924105;
+SELECT transition_message_location(id,received_at,'Spam',mailbox_id)
+FROM messages WHERE mailbox_id=:box_a AND id=924103;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id','',true);
+SELECT set_config('app.current_mailbox_id',:box_a::text,true);
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,0,1)->'ids',
+          '["924101"]'::jsonb,
+          'All Mail keeps the tagless archive and excludes Trash, Spam and quarantine');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,0,1)->>'total',
+          '1','All Mail count excludes Trash, Spam and quarantine before pagination');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,1,1)->'ids',
+          '[]'::jsonb,'the page after the archived All Mail result is empty');
 RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;
