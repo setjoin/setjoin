@@ -105,6 +105,22 @@ gate and is intentionally absent from the default protocol `all` lane. Use
 `scripts/dev/e2e.sh link-protect` only with its explicit credentials; the local
 `scripts/dev/e2e.sh link-protect-local` lane covers the in-process token contract.
 
+### Team actions (#901)
+
+The Webmail Tasks, Approvals and Chat owners run `design-system-patterns.spec.ts`, group `Team actions (#901) @admin`, with `fixtures/team-actions.ts`. The tag selects admin-chromium in the existing PR browser project. The fixture supplies a synthetic ordinary member or guest, empty storage, blocked service workers, intercepted HTTP and local mock sockets. Use the loopback production build. No external request, live delivery or privilege change is part of this check.
+
+| Owner and route | Setup and observable result |
+| --- | --- |
+| Tasks · `/tasks` | Two personal tasks plus an assigned task and a shared list. Verify independent board and table keyboard actions, the two suggestion popups, draft recovery, cancellation and focus, one confirmed deletion and a new copy. Verify scope and status at the compact boundary with the rail present and status-only assigned rows. |
+| Approvals · `/approvals` | Two eligible rows, ID-only self control and an own request. Hold an older 60-second poll across a decision and selection switch. Check the named receipt, retained second draft, pending count and no restored action. On mobile verify Back before removing a selection by polling, then check the notice and surviving focus target. |
+| Chat · `/chat` | Chat members with and without Contacts, same-name directory entries, a guest and two public channels. Check the reviewed target, mixed-ID refusal, isolated external address, denial, failed read, retry, verified empty and independent 204 joins. |
+
+Merge checks include `npm run check`, `npm run lint`, `npm run lint:css`, `npm run test:coverage`, changed-line enforcement, production build, static server tests and `test:e2e:csp`, `test:e2e:pr` and `test:e2e:selftest`. Reproduce the group with `npm run test:e2e:pr -- --project admin-chromium --grep 'Team actions'`. Keep the full gates intact.
+
+Additional release-blocking checks belong to each feature owner on isolated GitHub-hosted Ubuntu 24.04 Chromium. Use the same candidate and fixture at 1440×900, 768×1024, 390×844, 320×720, 640×360 landscape and 1024×768 forced colors. Check long labels, status-only roles, visible priority, keyboard order, live English/Chinese/German changes, focus outlines, overflow, scrolling, contrast, center hit testing, 44 CSS pixel coarse-pointer controls and scoped axe findings. Exercise denied, uncertain, partial-refresh and same-user re-login paths including Drive approval narrowing, restricted mail references, refused federation and no stale navigation. A second write requires a supported fresh read after an uncertain result. Restoration never reuses the old ID or repeats a copy attempt.
+
+Retain the revision and fixture hashes, selector, first-attempt counts, environment, visible outcomes, request counts, synthetic screenshots and measured results with `vitest.json`, `changed-coverage.json`, coverage summary, `playwright-pr-browser.json`, CSP report and failure artifacts. Missing, skipped, flaky or stale evidence leaves the affected release on hold. These checks do not authorize promotion.
+
 ## Offline nightly review
 
 Use the [nightly checker](../scripts/check-browser-nightlies.mjs) to

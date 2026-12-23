@@ -22,7 +22,8 @@ export const activeView = writable<TasksView>({ kind: 'personal' });
 export const assignedTasks = writable<AssignedTask[]>([]);
 export const listTasks = writable<Task[]>([]);
 export const listState = writable<string>('0');
-export const listLoadError = writable<{ listId: string; cause: unknown } | null>(null);
+export const listViewLoading = writable(false);
+export const listLoadError = writable<{ listId: string | null; cause: unknown } | null>(null);
 
 const withdrawnListIds = new Set<string>();
 let accessRevision = 0;
@@ -46,6 +47,7 @@ export function reset(): void {
 	assignedTasks.set([]);
 	listTasks.set([]);
 	listState.set('0');
+	listViewLoading.set(false);
 	listLoadError.set(null);
 }
 
@@ -94,6 +96,7 @@ function withdrawTaskList(listId: string): void {
 		activeView.set({ kind: 'personal' });
 		listTasks.set([]);
 		listState.set('0');
+		listViewLoading.set(false);
 	}
 	if (get(listLoadError)?.listId === listId) listLoadError.set(null);
 }
@@ -133,41 +136,42 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 let viewLoadSeq = 0;
 export async function loadActiveView(): Promise<void> {
 	const seq = ++viewLoadSeq;
-	const v = get(activeView);
-	if (v.kind === 'assigned') {
-		let rows: AssignedTask[];
-		try {
-			rows = await taskAssignedGet({ verify: true });
-		} catch (error) {
-			if (seq !== viewLoadSeq) return;
-			if (isConfirmedListAccessLoss(error)) assignedTasks.set([]);
-			throw error;
-		}
-		if (seq === viewLoadSeq) {
+	const view = get(activeView);
+	const current = () => seq === viewLoadSeq && get(activeView) === view;
+	listViewLoading.set(view.kind !== 'personal');
+	try {
+		if (view.kind === 'assigned') {
+			const rows = await taskAssignedGet({ verify: true });
+			if (!current()) return;
 			assignedTasks.set(rows.filter((row) => !row.listId || !withdrawnListIds.has(row.listId)));
+			listLoadError.set(null);
+		} else if (view.kind === 'list') {
+			await fetchAndPublishListTasks(view.listId, current);
 		}
-	} else if (v.kind === 'list') {
-		const listId = v.listId;
-		await fetchAndPublishListTasks(listId, () => {
-			const current = get(activeView);
-			return seq === viewLoadSeq && current.kind === 'list' && current.listId === listId;
-		});
+	} catch (error) {
+		if (!current()) return;
+		if (view.kind === 'assigned' && isConfirmedListAccessLoss(error)) assignedTasks.set([]);
+		listLoadError.set({ listId: view.kind === 'list' ? view.listId : null, cause: error });
+		throw error;
+	} finally {
+		if (current()) listViewLoading.set(false);
 	}
 }
 
 function runBackgroundActiveViewLoad(): void {
-	const v = get(activeView);
-	const expectedListId = v.kind === 'list' ? v.listId : null;
-	void loadActiveView().catch((err) => {
-		if (!expectedListId) return;
-		const current = get(activeView);
-		if (current.kind === 'list' && current.listId === expectedListId) {
-			listLoadError.set({ listId: expectedListId, cause: err });
-		}
-	});
+	// The owning read publishes a scoped failure above before rethrowing.
+	void loadActiveView().catch(() => {});
 }
 
 export function setActiveView(v: TasksView): void {
+	const previous = get(activeView);
+	const sameList = previous.kind === 'list' && v.kind === 'list' && previous.listId === v.listId;
+	if (previous.kind === 'list' && !sameList) nextListLoadSeq(previous.listId);
+	if (!sameList && (previous.kind === 'list' || v.kind === 'list')) {
+		listTasks.set([]);
+		listState.set('0');
+	}
+	listLoadError.set(null);
 	activeView.set(v);
 	runBackgroundActiveViewLoad();
 }

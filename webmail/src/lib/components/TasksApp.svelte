@@ -26,7 +26,7 @@
 		formatDateShort, isOverdue, computeReorderSortOrder
 	} from '$lib/stores/tasks';
 	import {
-		taskLists, activeView, assignedTasks, listTasks, listLoadError,
+		taskLists, activeView, assignedTasks, listTasks, listLoadError, listViewLoading,
 		loadLists, setActiveView, createTaskList, renameTaskList, deleteTaskList,
 		createListTask, updateListTask, deleteListTask, refreshListTaskTarget,
 		setAssignedStatus, onTaskListPush
@@ -56,16 +56,18 @@
 	// Session and list setup precede the initial personal query. Until that
 	// query settles, an empty store cannot establish an empty or filtered list.
 	let personalLoading = $state(true);
-	const loading = $derived($activeView.kind === 'personal' && personalLoading);
+	const loading = $derived($activeView.kind === 'personal' ? personalLoading : $listViewLoading);
 	let error = $state('');
 	let personalRefreshError = $state('');
 	let listRefreshError = $state.raw<{ listId: string; message: string } | null>(null);
 	const refreshError = $derived(
 		$activeView.kind === 'personal'
 			? personalRefreshError
-			: $activeView.kind === 'list' && listRefreshError?.listId === $activeView.listId
-				? listRefreshError.message
-				: ''
+			: $listLoadError?.listId === ($activeView.kind === 'list' ? $activeView.listId : null)
+				? t('tasks.read.failed')
+				: $activeView.kind === 'list' && listRefreshError?.listId === $activeView.listId
+					? listRefreshError.message
+					: ''
 	);
 
 	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown, access: number | null) {
@@ -144,6 +146,7 @@
 	let mentionShow = $state(false);
 	let mentionTimer: ReturnType<typeof setTimeout> | null = null;
 	let mentionStart = $state(-1); // index of the '@' currently being completed
+	let mentionQuery = '';
 	let mentionActiveIndex = $state(-1);
 	let mentionSearchSeq = 0;
 	let commentTextarea = $state<HTMLTextAreaElement | null>(null);
@@ -180,10 +183,6 @@
 		const listId = $activeView.listId;
 		nextListRefreshSeq(listId);
 		if (listRefreshError?.listId === listId) listRefreshError = null;
-	});
-	let offListLoadError: (() => void) | null = listLoadError.subscribe((next) => {
-		if (!alive || !next) return;
-		listRefreshError = { listId: next.listId, message: parseError(next.cause).message };
 	});
 	let knownListIds = new SvelteSet<string>();
 	let offTaskLists: (() => void) | null = taskLists.subscribe((lists) => {
@@ -290,8 +289,6 @@
 		offTasksSync = null;
 		offListTasks?.();
 		offListTasks = null;
-		offListLoadError?.();
-		offListLoadError = null;
 		offTaskLists?.();
 		offTaskLists = null;
 		if (assigneeTimer) clearTimeout(assigneeTimer);
@@ -334,7 +331,21 @@
 		mentionShow = false;
 		mentionResults = [];
 		mentionActiveIndex = -1;
+		mentionQuery = '';
 		mentionStart = -1;
+	}
+
+	function mentionCaretMatches(ta: HTMLTextAreaElement): boolean {
+		if (mentionStart < 0) return false;
+		const caret = ta.selectionStart;
+		if (caret !== mentionStart + mentionQuery.length + 1) return false;
+		const m = /(?:^|\s)@([^\s@]*)$/.exec(ta.value.slice(0, caret));
+		return !!m && m[1] === mentionQuery && caret - m[1].length - 1 === mentionStart;
+	}
+
+	function onMentionCaretMove(e: Event & { currentTarget: EventTarget & HTMLTextAreaElement }) {
+		if (mentionStart < 0) return;
+		if (!mentionCaretMatches(e.currentTarget)) closeMentionSuggestions();
 	}
 
 	function scheduleMentionSearch(q: string, epoch: number, taskId: string | undefined) {
@@ -347,7 +358,8 @@
 			const current = () =>
 				alive && seq === mentionSearchSeq && showModal && modalMode === 'detail' &&
 				modalEpoch === epoch && editingTask?.id === taskId &&
-				!coordinator.disposed && coordinator.sessionGeneration === generation;
+				!coordinator.disposed && coordinator.sessionGeneration === generation &&
+				commentTextarea !== null && mentionCaretMatches(commentTextarea);
 			if (!current()) return;
 			try {
 				const results = await galSearch(q, 8);
@@ -373,6 +385,7 @@
 		closeMentionSuggestions();
 		if (!m) return;
 		mentionStart = caret - m[1].length - 1;
+		mentionQuery = m[1];
 		if (m[1].length < 1) return;
 		scheduleMentionSearch(m[1], modalEpoch, editingTask?.id);
 	}
@@ -389,12 +402,24 @@
 		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
 		if (!m || m[1].length < 1) return;
 		mentionStart = caret - m[1].length - 1;
+		mentionQuery = m[1];
 		scheduleMentionSearch(m[1], modalEpoch, editingTask?.id);
 	}
 
 	function onMentionKeydown(e: KeyboardEvent) {
 		if (!mentionOpen || e.isComposing || e.key === 'Process') return;
 		const count = mentionResults.length;
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			closeMentionSuggestions();
+			return;
+		}
+		if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+		if (!commentTextarea || !mentionCaretMatches(commentTextarea)) {
+			closeMentionSuggestions();
+			return;
+		}
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			e.stopPropagation();
@@ -409,18 +434,19 @@
 			const index = mentionActiveIndex >= 0 ? mentionActiveIndex : 0;
 			const c = mentionResults[index];
 			if (c) pickMention(c);
-		} else if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopPropagation();
-			closeMentionSuggestions();
 		}
 	}
 
 	function pickMention(c: ContactCard) {
 		const addr = c.email || c.emails?.[0]?.address || '';
-		if (!addr || mentionStart < 0) return;
+		const ta = commentTextarea;
+		if (!addr) return;
+		if (mentionStart < 0 || !ta || !mentionCaretMatches(ta)) {
+			closeMentionSuggestions();
+			return;
+		}
 		const name = c.displayName || addr;
-		const caret = commentTextarea?.selectionStart ?? commentBody.length;
+		const caret = ta.selectionStart ?? commentBody.length;
 		const start = mentionStart;
 		const nextBody = commentBody.slice(0, start) + '@' + name + ' ' + commentBody.slice(caret);
 		const nextCaret = start + name.length + 2;
@@ -1435,7 +1461,12 @@
 {#if !retired}
 	<div class="task-surface">
 	{#if error || refreshError}
-		<div class="error-banner" role="alert">{error || refreshError}</div>
+		<div class="error-banner" role="alert">
+			{error || refreshError}
+			{#if refreshError && $activeView.kind !== 'personal'}
+				<Button variant="secondary" disabled={loading} onclick={() => setActiveView($activeView)}>{t('common.retry')}</Button>
+			{/if}
+		</div>
 	{/if}
 
 	<PimShell title={t('tasks.title')}>
@@ -1552,12 +1583,16 @@
 		{/snippet}
 
 		{#snippet main()}
-			{#if $activeView.kind === 'assigned'}
+			{#if loading && ($activeView.kind === 'assigned' ? !$assignedTasks.length : !boardTasks.length)}
+				<div class="loading-wrap">
+					<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
+				</div>
+			{:else if $activeView.kind === 'assigned'}
 				<!-- Assigned-to-me: list-mode only (ponytail: a kanban here would
 				     imply drag = full edit, but the only legal mutation is status —
 				     add a kanban if users ask for one). -->
 				{#if $assignedTasks.length === 0}
-					<EmptyState title={t('tasks.assigned.empty')} />
+					{#if !refreshError && !error}<EmptyState title={t('tasks.assigned.empty')} />{/if}
 				{:else if visibleAssignedTasks.length === 0}
 					<EmptyState title={t('tasks.board.noResults')}>
 						{#snippet action()}
@@ -1596,10 +1631,6 @@
 						{/each}
 					</ul>
 				{/if}
-			{:else if loading && boardTasks.length === 0}
-				<div class="loading-wrap">
-					<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
-				</div>
 			{:else if !boardTasks.length && (refreshError || error)}
 				{#if $activeView.kind === 'personal'}
 					<Button variant="secondary" onclick={() => void refreshTasks()}>{t('common.retry')}</Button>
@@ -2052,6 +2083,9 @@
 								bind:this={commentTextarea}
 								oninput={onCommentInput}
 								onkeydown={onMentionKeydown}
+								onkeyup={onMentionCaretMove}
+								onpointerup={onMentionCaretMove}
+								onselect={onMentionCaretMove}
 							></textarea>
 							<span id={mentionStatusId} class="sr-only" role="status" aria-live="polite" aria-atomic="true">{mentionStatusText}</span>
 							{#if mentionOpen}

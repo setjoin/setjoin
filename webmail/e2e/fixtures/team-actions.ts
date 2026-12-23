@@ -55,7 +55,18 @@ export async function teamPage(
 			if (path === '/api/user/offline/caps') return route.fulfill({ json: { allowed: false } });
 			if (path === '/api/jmap/eventsource' && request.resourceType() === 'eventsource') return route.fulfill({ status: 204 });
 		}
-		const response = await handle(method, path, request.postData() ? request.postDataJSON() : undefined);
+		const payload: unknown = request.postData() ? request.postDataJSON() : undefined;
+		if (!guest && method === 'POST' && path === '/jmap') {
+			// The authenticated shell reads personal reminders before rendering any workspace.
+			const calls = jmapCalls(payload);
+			if (calls.length === 1 && calls[0][0] === 'Reminder/get' && calls[0][2] === '0' &&
+				calls[0][1].accountId === '71' && Object.keys(calls[0][1]).length === 1) {
+				return route.fulfill({ json: {
+					methodResponses: [['Reminder/get', { accountId: '71', list: [] }, '0']], sessionState: '1',
+				} });
+			}
+		}
+		const response = await handle(method, path, payload);
 		if (!response) throw new Error('Unexpected team request ' + method + ' ' + path);
 		return route.fulfill(response);
 	});
