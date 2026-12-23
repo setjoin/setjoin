@@ -57,6 +57,15 @@ notifications. It bounds generated timestamps by the database clock around
 the request. Filter by `mailsec_<slice>::` in that suite. A blocked-read test
 releases the lock after the error and repeats the request through the same pool.
 
+## Link notices
+
+The [two link pages](src/http/link_protect_pages.rs) display the decision
+and explanation before the complete escaped destination. Keep the domain
+readable at mobile widths and use a visible focus outline. A block ends
+the flow. A warning requires the original continuation control. Opening
+a notice must never request the destination. Keep the link decision
+tests and response framing checks in sync when the page size changes.
+
 ## Authorization
 
 `requireMailPerm` accepts any of `domains.read|queue.read|reports.read|mail.pipeline|mail.security`.

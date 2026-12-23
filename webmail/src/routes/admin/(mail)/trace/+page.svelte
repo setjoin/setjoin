@@ -454,11 +454,11 @@
 					<div class='sj-time-controls'>
 						<label class='sj-field'>
 							<span class='sj-field-label'>{t('admin.trace_review.date_from')}</span>
-							<input class='sj-dt' type='datetime-local' value={filters.dateFrom} oninput={(e) => updateDraft('dateFrom', (e.currentTarget as HTMLInputElement).value)} />
+							<input id='trace-start-datetime' class='sj-dt' type='datetime-local' value={filters.dateFrom} oninput={(e) => updateDraft('dateFrom', (e.currentTarget as HTMLInputElement).value)} />
 						</label>
 						<label class='sj-field'>
 							<span class='sj-field-label'>{t('admin.trace_review.date_to')}</span>
-							<input class='sj-dt' type='datetime-local' value={filters.dateTo} oninput={(e) => updateDraft('dateTo', (e.currentTarget as HTMLInputElement).value)} />
+							<input id='trace-end-datetime' class='sj-dt' type='datetime-local' value={filters.dateTo} oninput={(e) => updateDraft('dateTo', (e.currentTarget as HTMLInputElement).value)} />
 						</label>
 					</div>
 				</fieldset>

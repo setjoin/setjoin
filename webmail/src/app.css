@@ -124,12 +124,36 @@ code, .mono { font: var(--weight-regular) var(--text-sm)/var(--leading-normal) v
 }
 .search-bar { display: flex; gap: var(--space-3); align-items: center; }
 
+.sj-filter-field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-secondary);
+  font: var(--weight-medium) var(--text-sm)/var(--leading-normal) var(--font-sans);
+  overflow-wrap: anywhere;
+}
+.sj-filter-field > :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+label.sj-filter-field > :is(input, select):focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  label.sj-filter-field > :is(input, select):focus-visible {
+    outline-color: Highlight;
+  }
+}
+
 /* ── Empty state ─────────────────────────────────────────────────── */
 .empty-state {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   padding: var(--space-12) var(--space-8);
   text-align: center;
-  color: var(--text-tertiary);
+  color: var(--text-caption);
   gap: var(--space-3);
 }
 .empty-state-icon { font-size: var(--text-3xl); opacity: 0.4; }

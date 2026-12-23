@@ -74,7 +74,14 @@ test.describe("Booking owner settings @user", () => {
     await page.getByRole("switch", { name: "Monday" }).click();
     const timeInputs = page.locator('input[type="time"]');
     await expect(timeInputs).toHaveCount(10);
+    const zone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
+    await expect(page.locator(".sj-booking-zone")).toContainText(zone);
     await timeInputs.nth(0).fill("10:00");
+    const sundayEnd = page.getByLabel(/Sunday.*end time/i);
+    await sundayEnd.fill("10:00");
+    await page.getByLabel("Page title").press("Enter");
+    await expect(sundayEnd).toBeFocused();
+    await expect(sundayEnd).toHaveAccessibleDescription(/Sunday.*different/i);
     await timeInputs.nth(1).fill("11:00");
 
     await page
@@ -91,7 +98,7 @@ test.describe("Booking owner settings @user", () => {
         r.url().includes("/api/booking/pages") &&
         r.request().method() === "PUT",
     );
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).press("Enter");
     const [requestSent, response] = await Promise.all([
       putRequest,
       putResponse,
@@ -99,6 +106,7 @@ test.describe("Booking owner settings @user", () => {
     expect(response.status()).toBe(200);
     const emitted = requestSent.postDataJSON() as BookingPageFixture;
     expect(emitted.slug).toBe(slug);
+    expect(emitted.timezone).toBe(zone);
     expect(emitted.durationMinutes).toBe(45);
     expect(emitted.bufferMinutes).toBe(10);
     expect(emitted.maxPerDay).toBe(3);
@@ -162,6 +170,9 @@ test.describe("Booking owner settings @user", () => {
       "Edited description survives reload.",
     );
     await expect(page.getByLabel("Meeting length (minutes)")).toHaveValue("60");
+    await expect(page.getByLabel(/Sunday.*start time/i)).toHaveValue("10:00");
+    await expect(page.getByLabel(/Sunday.*end time/i)).toHaveValue("11:00");
+    await expect(page.locator(".sj-booking-zone")).toContainText(zone);
     await expect(
       page.getByRole("switch", { name: "Page is live" }),
     ).not.toBeChecked();

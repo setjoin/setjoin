@@ -244,9 +244,9 @@
 	.sj-stat-value--danger { color: var(--danger-fg); }
 	.sj-stat-label {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 	.sj-device-name { font-size: var(--text-sm); font-weight: 500; color: var(--text-primary); }
 	.sj-mono-cell { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); }
-	.sj-muted-cell { font-size: var(--text-xs); color: var(--text-tertiary); }
+	.sj-muted-cell { font-size: var(--text-xs); color: var(--text-secondary); }
 </style>

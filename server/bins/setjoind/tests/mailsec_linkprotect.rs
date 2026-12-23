@@ -235,7 +235,7 @@ impl Decision {
                     .replace('<', "&lt;")
                     .replace('>', "&gt;");
                 if body.lines().map(str::trim).collect::<String>()!=format!(
-                    "</head><body><div class=\"glass-pane\"><div class=\"icon\">{icon}</div><h1>{heading}</h1><p>{explanation}</p><div class=\"url-box\">{destination}</div>{action}</div></body></html>"){
+                    "</head><body><main><div class=\"icon\" aria-hidden=\"true\">{icon}</div><h1>{heading}</h1><p>{explanation}</p><h2>Destination</h2><div class=\"url-box\">{destination}</div>{action}</main></body></html>"){
                     return Err("incorrect interstitial or continuation link".into());
                 }
             }

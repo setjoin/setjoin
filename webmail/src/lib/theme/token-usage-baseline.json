@@ -137,7 +137,6 @@
 		"routes/admin/(access)/roles/+page.svelte": [
 			"--color-danger",
 			"--color-success",
-			"--color-text-muted",
 			"--danger",
 			"--success",
 			"--surface-input"
@@ -165,38 +164,12 @@
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"
 		],
-		"routes/admin/mam/devices/+page.svelte": [
-			"--font-size-sm"
-		],
-		"routes/admin/mam/devices/[id]/+page.svelte": [
-			"--font-size-base",
-			"--font-size-sm",
-			"--font-size-xs"
-		],
-		"routes/apps/+page.svelte": [
-			"--danger",
-			"--tile-accent"
-		],
-		"routes/book/[slug]/+page.svelte": [
-			"--surface-elevated"
-		],
 		"routes/inbox/+page.svelte": [
 			"--surface-danger-subtle",
 			"--text-danger"
 		],
-		"routes/settings/booking/+page.svelte": [
-			"--surface-elevated"
-		],
 		"routes/settings/rules/+page.svelte": [
 			"--surface-subtle"
-		],
-		"routes/settings/security/+page.svelte": [
-			"--accent-fg",
-			"--border"
-		],
-		"routes/setup/+page.svelte": [
-			"--font-display",
-			"--warn"
 		]
 	},
 	"literalFallbacks": {
@@ -213,10 +186,8 @@
 		"lib/components/admin/SignInTrace.svelte": 5,
 		"lib/components/mail/MailRow.svelte": 2,
 		"routes/admin/(access)/chat-compliance/RetentionPolicyEditor.svelte": 1,
-		"routes/admin/(access)/my-roles/+page.svelte": 1,
 		"routes/admin/(access)/scope-sets/+page.svelte": 1,
 		"routes/admin/(identity)/device-lockdown/+page.svelte": 1,
-		"routes/admin/(mail)/quarantine/+page.svelte": 1,
 		"routes/blocked/+page.svelte": 7,
 		"routes/security-event/+page.svelte": 2,
 		"routes/settings/storage/+page.svelte": 6

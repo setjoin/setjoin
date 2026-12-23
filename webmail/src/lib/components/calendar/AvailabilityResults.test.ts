@@ -1,0 +1,182 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import AvailabilityResults from './AvailabilityResults.svelte';
+import { setLocale } from '$lib/i18n';
+import type { AvailabilityResult, AvailabilitySlot } from '$lib/types/jmap';
+
+const ZONE = 'America/New_York';
+const EDT_START = '2026-11-01T05:15:00Z';
+const EDT_END = '2026-11-01T05:45:00Z';
+const EST_START = '2026-11-01T06:15:00Z';
+const EST_END = '2026-11-01T06:45:00Z';
+
+function offsetLabel(iso: string): string {
+	const parts = new Intl.DateTimeFormat('en-US', {
+		timeZone: ZONE,
+		timeZoneName: 'shortOffset'
+	}).formatToParts(new Date(iso));
+	return parts.find((part) => part.type === 'timeZoneName')?.value ?? '';
+}
+
+const edtSlot: AvailabilitySlot = {
+	windowIndex: 0,
+	start: EDT_START,
+	end: EDT_END,
+	score: 2,
+	contiguousFreeMinutes: 30,
+	conflictCount: 0
+};
+const estSlot: AvailabilitySlot = {
+	windowIndex: 0,
+	start: EST_START,
+	end: EST_END,
+	score: 1,
+	contiguousFreeMinutes: 30,
+	conflictCount: 0
+};
+const result: AvailabilityResult = {
+	accountId: '93',
+	durationMinutes: 30,
+	windows: [
+		{
+			start: '2026-11-01T04:00:00Z',
+			end: '2026-11-01T08:00:00Z',
+			people: [{ index: 0, state: 'known', busy: [] }]
+		}
+	],
+	slots: [edtSlot, estSlot]
+};
+
+function renderResults(overrides: { loading?: boolean; pickingKey?: string } = {}) {
+	const onPick = vi.fn();
+	render(AvailabilityResults, {
+		props: {
+			result,
+			labels: [],
+			checkedAt: null,
+			zone: ZONE,
+			loading: false,
+			pickingKey: '',
+			onPick,
+			...overrides
+		}
+	});
+	return { onPick };
+}
+
+beforeEach(() => {
+	setLocale('en');
+});
+
+describe('AvailabilityResults', () => {
+	it('labels both fallback 01:15 options and picks the chosen slot', async () => {
+		const { onPick } = renderResults();
+		const buttons = screen.getAllByRole('button');
+		expect(buttons).toHaveLength(2);
+		expect(offsetLabel(EDT_START)).not.toBe(offsetLabel(EST_START));
+		const firstText = buttons[0].textContent ?? '';
+		const secondText = buttons[1].textContent ?? '';
+		expect(firstText).toContain(`01:15 (${offsetLabel(EDT_START)})`);
+		expect(secondText).toContain(`01:15 (${offsetLabel(EST_START)})`);
+		expect(firstText).not.toBe(secondText);
+		await fireEvent.click(buttons[0]);
+		expect(onPick).toHaveBeenCalledTimes(1);
+		expect(onPick).toHaveBeenCalledWith(edtSlot);
+	});
+
+	it('disables slot buttons while rechecking and marks the picking slot', () => {
+		const pickingKey = `${edtSlot.windowIndex}-${edtSlot.start}-${edtSlot.end}`;
+		renderResults({ loading: true, pickingKey });
+		const buttons = screen.getAllByRole('button');
+		expect(buttons).toHaveLength(2);
+		expect(buttons.every((button) => button.hasAttribute('disabled'))).toBe(true);
+		expect(buttons[0].textContent).toContain('Rechecking…');
+		expect(buttons[1].textContent).not.toContain('Rechecking…');
+	});
+	it('shows mixed free, busy and unknown availability as read-only results with gaps', () => {
+		const mixed: AvailabilityResult = {
+			accountId: '93', durationMinutes: 30,
+			windows: [
+				{
+					start: '2026-06-15T09:00:00Z',
+					end: '2026-06-15T12:00:00Z',
+					people: [
+						{
+							index: 0,
+							state: 'known',
+							busy: [
+								{ start: '2026-06-15T09:30:00Z', end: '2026-06-15T10:00:00Z' },
+								{ start: '2026-06-15T11:00:00Z', end: '2026-06-15T11:30:00Z' }
+							]
+						},
+						{ index: 1, state: 'known', busy: [] },
+						{ index: 2, state: 'unknown' }
+					]
+				}
+			],
+			slots: []
+		};
+		render(AvailabilityResults, {
+			props: {
+				result: mixed,
+				labels: ['Ada Fixture', 'Grace Fixture', 'Hidden Fixture'],
+				checkedAt: Date.UTC(2026, 5, 15, 8, 5, 9),
+				zone: 'UTC',
+				onPick: vi.fn()
+			}
+		});
+
+		expect(screen.getByRole('heading', { name: /Mon, Jun 15/ })).toBeInTheDocument();
+		const people = screen.getByRole('list', { name: 'People' });
+		const rows = Array.from(people.querySelectorAll('li'));
+		const rowText = (name: string) => rows.find((row) => row.textContent?.includes(name))?.textContent ?? '';
+		expect(rowText('Ada Fixture')).toContain('Busy');
+		expect(rowText('Ada Fixture')).toContain('Busy: 09:30 – 10:00, 11:00 – 11:30');
+		expect(rowText('Ada Fixture')).toContain('Free: 09:00 – 09:30, 10:00 – 11:00, 11:30 – 12:00');
+		expect(rowText('Grace Fixture')).toContain('Free');
+		expect(rowText('Grace Fixture')).toContain('Free: 09:00 – 12:00');
+		expect(rowText('Hidden Fixture')).toContain('Unknown');
+		expect(screen.getByText('Last checked 08:05:09')).toBeInTheDocument();
+		expect(screen.getByRole('status')).toHaveTextContent('Times are hidden because availability is unknown for at least one person.');
+		expect(screen.getByRole('heading', { name: 'Read-only conflicts' })).toBeInTheDocument();
+		const conflicts = screen.getAllByRole('list')[1];
+		expect(conflicts).toHaveTextContent(/Ada Fixture\s*09:30 – 10:00/);
+		expect(conflicts).toHaveTextContent(/Ada Fixture\s*11:00 – 11:30/);
+		expect(conflicts.querySelectorAll('button, a')).toHaveLength(0);
+		expect(screen.queryAllByRole('button')).toHaveLength(0);
+		expect(screen.queryAllByRole('link')).toHaveLength(0);
+		expect(screen.queryByRole('heading', { name: /Recommended times/ })).not.toBeInTheDocument();
+	});
+
+	it('identifies a fully busy window without inventing a free gap', () => {
+		const covered: AvailabilityResult = {
+			accountId: '93', durationMinutes: 30,
+			windows: [{
+				start: '2026-06-15T09:00:00Z',
+				end: '2026-06-15T12:00:00Z',
+				people: [{
+					index: 0,
+					state: 'known',
+					busy: [
+						{ start: '2026-06-15T09:00:00Z', end: '2026-06-15T12:00:00Z' }
+					]
+				}]
+			}],
+			slots: []
+		};
+		render(AvailabilityResults, {
+			props: {
+				result: covered,
+				labels: ['Covered Fixture'],
+				checkedAt: Date.UTC(2026, 5, 15, 8, 5, 9),
+				zone: 'UTC',
+				onPick: vi.fn()
+			}
+		});
+		const people = screen.getByRole('list', { name: 'People' });
+		expect(people).toHaveTextContent('Covered Fixture');
+		expect(people).toHaveTextContent('Busy');
+		expect(people).toHaveTextContent('No free gaps');
+		expect(people).not.toHaveTextContent(/Free:/);
+	});
+});

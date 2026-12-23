@@ -51,6 +51,21 @@ async fn serve_gateway(
     outer: bool,
     table: RouteTable,
 ) -> Server {
+    let gw = configured_gateway(public, outer, table);
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
+    run_gateway(gw).await
+}
+
+pub async fn authority_gateway(
+    authority: Arc<dyn setjoin_authz::auth_authority::AuthAuthority>,
+) -> Server {
+    let gw = configured_gateway(true, false, RouteTable::default()).with_auth_authority(authority);
+    run_gateway(gw).await
+}
+
+fn configured_gateway(public: bool, outer: bool, table: RouteTable) -> Gateway {
     let gw = Gateway::new(
         setjoind::Config {
             upstream_header_timeout: std::time::Duration::from_secs(30),
@@ -64,16 +79,16 @@ async fn serve_gateway(
         table,
     )
     .unwrap();
-    let gw = if outer {
+    if outer {
         gw.with_edge_routes(|route| route.scope.gateway())
     } else if public {
         gw
     } else {
         gw.with_auth_routes()
-    };
-    let gw = gw
-        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-        .unwrap();
+    }
+}
+
+async fn run_gateway(gw: Gateway) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();

@@ -82,6 +82,12 @@ export const CAPABILITIES: CapabilityCap[] = [
     page: "DLP",
   },
   {
+    perm: "mail.export",
+    label: "Preview quarantined messages and export message traces",
+    console: "mail",
+    page: "Quarantine / Message trace",
+  },
+  {
     perm: "security.write",
     label: "Quarantine, spam, TLS, alerts & threat rules",
     console: "mail",

@@ -1,6 +1,8 @@
+import { isPositiveBigIntId } from '$lib/jmap/calendarAvailability';
 import { writable, derived } from 'svelte/store';
 import {
 	calendarGet,
+	calendarEventGet,
 	calendarEventSet,
 	calendarEventImport,
 	calendarEventRsvp,
@@ -16,7 +18,9 @@ import {
 	calendarEventSetOccurrence,
 	calendarEventResourceList,
 	calendarEventSendUpdate,
-	calendarEventRsvpOnBehalf
+	calendarEventRsvpOnBehalf,
+	calendarEventQueryAvailability,
+	calendarDirectorySearch
 } from '$lib/jmap/client';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
 import type {
@@ -28,7 +32,10 @@ import type {
 	CalendarShare,
 	CalendarResource,
 	Delegation,
-	CalendarShareLevel
+	CalendarShareLevel,
+	ContactCard,
+	AvailabilityQuery,
+	AvailabilityResult
 } from '$lib/types/jmap';
 
 export type ViewMode = 'month' | 'week' | 'workweek' | 'day' | 'agenda';
@@ -173,7 +180,16 @@ export async function findFreeSlots(params: {
 }): Promise<FreeSlot[]> {
 	await loadSession();
 	const result = await calendarEventQueryFreeSlots(params);
-	return (result.list as FreeSlot[]) ?? [];
+	// The calendar method returns a ranked array. Older clients also wrap it in list.
+	const slots = Array.isArray(result) ? result : result.list;
+	if (!Array.isArray(slots)) throw new Error(result.description || 'Invalid free slot response');
+	return slots as FreeSlot[];
+}
+
+/** Read back a single confirmed event after an uncertain meeting response. */
+export async function readCalendarEvent(id: string): Promise<CalendarEvent | undefined> {
+	await loadSession();
+	return (await calendarEventGet([id])).find((event) => event.id === id);
 }
 
 // ── A3: sharing, shared reads, occurrence edit, delegate, rooms, send update ──
@@ -320,4 +336,86 @@ export function getViewRange(date: Date, mode: ViewMode): { start: Date; end: Da
 		default:
 			return getViewRange(d, 'month');
 	}
+}
+
+const CALENDAR_CAPABILITY = 'urn:ietf:params:jmap:calendars';
+const CONTACTS_CAPABILITY = 'urn:ietf:params:jmap:contacts';
+
+function assertStillCurrent(stillCurrent?: () => boolean, signal?: AbortSignal): void {
+	signal?.throwIfAborted();
+	if (stillCurrent && !stillCurrent()) {
+		const error = new Error('Calendar request is no longer current');
+		error.name = 'AbortError';
+		throw error;
+	}
+}
+
+function hasAccountCapability(
+	account: Awaited<ReturnType<typeof loadSession>>['accounts'][string],
+	capability: string
+): boolean {
+	const capabilities = account.accountCapabilities;
+	return !!capabilities && Object.prototype.hasOwnProperty.call(capabilities, capability);
+}
+
+type CalendarActor = {
+	readonly accountId: string;
+	readonly username: string;
+};
+
+function calendarActorAccountId(
+	session: Awaited<ReturnType<typeof loadSession>>,
+	actor: CalendarActor
+): string {
+	const accountId = session.primaryAccounts?.[CALENDAR_CAPABILITY];
+	if (!isPositiveBigIntId(accountId) || actor.accountId !== accountId ||
+		session.primaryAccounts?.[CONTACTS_CAPABILITY] !== accountId) {
+		throw new Error('Primary calendar account is unavailable');
+	}
+	const account = session.accounts?.[accountId];
+	const apps = session.effectiveCapabilities?.apps;
+	if (!account || account.isPersonal !== true ||
+		!hasAccountCapability(account, CALENDAR_CAPABILITY) ||
+		!hasAccountCapability(account, CONTACTS_CAPABILITY) ||
+		apps?.calendar !== true || apps.contacts !== true) {
+		throw new Error('Calendar and contacts capabilities are unavailable');
+	}
+	if (typeof actor.username !== 'string' || !actor.username.trim() ||
+		actor.username !== session.username) {
+		throw new Error('Calendar account identity does not match');
+	}
+	return accountId;
+}
+
+export async function readCalendarAvailability(
+	query: AvailabilityQuery,
+	signal: AbortSignal | undefined,
+	stillCurrent: (() => boolean) | undefined,
+	actor: CalendarActor
+): Promise<AvailabilityResult> {
+	assertStillCurrent(stillCurrent, signal);
+	const session = await loadSession({ fresh: true, signal, stillCurrent });
+	assertStillCurrent(stillCurrent, signal);
+	const accountId = calendarActorAccountId(session, actor);
+	const result = await calendarEventQueryAvailability(accountId, query, signal, stillCurrent);
+	assertStillCurrent(stillCurrent, signal);
+	return result;
+}
+
+export async function searchCalendarPeople(
+	text: string,
+	signal: AbortSignal | undefined,
+	stillCurrent: (() => boolean) | undefined,
+	actor: CalendarActor
+): Promise<ContactCard[]> {
+	if (typeof text !== 'string' || text.trim().length === 0) {
+		throw new Error('Enter a name to search the directory');
+	}
+	assertStillCurrent(stillCurrent, signal);
+	const session = await loadSession({ fresh: true, signal, stillCurrent });
+	assertStillCurrent(stillCurrent, signal);
+	const accountId = calendarActorAccountId(session, actor);
+	const people = await calendarDirectorySearch(accountId, text, signal, stillCurrent);
+	assertStillCurrent(stillCurrent, signal);
+	return people;
 }
