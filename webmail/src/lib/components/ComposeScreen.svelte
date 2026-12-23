@@ -793,6 +793,7 @@
 		if (e.key === 'Escape') {
 			if (e.repeat) return;
 			e.preventDefault();
+			e.stopPropagation();
 			requestClose('escape');
 			return;
 		}
@@ -1743,7 +1744,7 @@
 				<div class="editor-container">
 					<RichTextEditorToolbar editor={tipTapEditor} onInlineImageFile={stageInlineImage} />
 					<RichTextEditor bind:this={editorRef} content={compose.bodyHtml} placeholder={t('compose.body_placeholder')}
-						onUpdate={handleUpdate} onEditorReady={handleEditorReady}
+						onUpdate={handleUpdate} onEditorReady={handleEditorReady} onEditorEscape={handleDialogKeydown}
 						onMentionPick={(label, email) => compose.mentionRecipient(label, email)}
 						onInlineImageFile={stageInlineImage} onNonInlineFiles={onNonInlineFiles} inlineUploads={inlineUploads} />
 				</div>
