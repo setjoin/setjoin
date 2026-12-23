@@ -1,8 +1,10 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import type { MAMGroupPolicyItem, MAMPolicyItem } from '$lib/admin/client';
 import { setDeviceAccess } from '../devices/deviceTestSession';
+import { jmapSession } from '$lib/stores/session';
 
 const api = vi.hoisted(() => ({
 	list: vi.fn(),
@@ -44,6 +46,12 @@ const groupPolicy: MAMGroupPolicyItem = {
 async function mountPolicies() {
 	await renderAsUser(Page, {}, { isAdmin: true });
 	setDeviceAccess();
+}
+
+function replaceSessionSameGrant() {
+	const current = get(jmapSession);
+	if (!current) throw new Error('missing synthetic JMAP session');
+	jmapSession.set({ ...current });
 }
 
 describe('admin MAM policy review states', () => {
@@ -344,5 +352,49 @@ describe('admin MAM policy review states', () => {
 		expect(key).toHaveValue('require_pin');
 		expect(value).toHaveValue('true');
 		expect(screen.queryByRole('button', { name: 'Check status' })).not.toBeInTheDocument();
+	});
+
+	it('invalidates prior policy rows when the JMAP session is replaced with the same grant', async () => {
+		let resolveFresh: (value: { global: MAMPolicyItem[]; groups: MAMGroupPolicyItem[] }) => void = () => {};
+		api.list
+			.mockResolvedValueOnce({ global: [globalPolicy], groups: [] })
+			.mockImplementationOnce(() => new Promise((resolve) => { resolveFresh = resolve; }));
+		await mountPolicies();
+
+		expect(await screen.findByRole('row', { name: /require_pin/i })).toBeVisible();
+		replaceSessionSameGrant();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('row', { name: /require_pin/i })).toBeNull());
+
+		resolveFresh({ global: [emptyGlobalPolicy], groups: [] });
+		expect(await screen.findByRole('row', { name: /require_pin/i })).toHaveTextContent(/empty value retained/i);
+		expect(api.setGlobal).not.toHaveBeenCalled();
+	});
+
+	it('invalidates a pending policy write when the JMAP session is replaced with the same grant', async () => {
+		api.list.mockResolvedValue({ global: [], groups: [] });
+		let deliver: (value: { status: string }) => void = () => {};
+		api.setGlobal.mockImplementationOnce(() => new Promise((resolve) => { deliver = resolve; }));
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save global policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing global form');
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: 'require_pin' } });
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value: 'true' } });
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledTimes(1));
+		const call = api.setGlobal.mock.calls[0];
+		if (!call) throw new Error('missing global write');
+		const [, stillCurrent] = call;
+		if (typeof stillCurrent !== 'function') throw new Error('missing scope guard');
+		expect(stillCurrent()).toBe(true);
+
+		replaceSessionSameGrant();
+		await waitFor(() => expect(stillCurrent()).toBe(false));
+
+		deliver({ status: 'ok' });
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(api.setGlobal).toHaveBeenCalledTimes(1);
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
 	});
 });

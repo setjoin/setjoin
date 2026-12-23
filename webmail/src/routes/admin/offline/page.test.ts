@@ -5,7 +5,7 @@ import Page from './+page.svelte';
 import * as client from '$lib/admin/client';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
-import { authenticated, authInitializing, user } from '$lib/stores/auth';
+import { authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
 const MAIL_CAP = 'urn:setjoin:params:jmap:mail';
 function deferred<T>() {
 	let resolve: (value: T) => void = () => {};
@@ -13,10 +13,19 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 const httpError = (status: number) => Object.assign(new Error('request failed'), { status });
-function setGrants(permissions: readonly string[]) {
+function setAdminAccess(consoles: readonly string[], permissions: readonly string[]) {
 	jmapSession.update((session) => {
 		if (!session) throw new Error('expected synthetic session');
-		return { ...session, capabilities: { ...session.capabilities, [MAIL_CAP]: { admin: { consoles: ['system'], permissions: [...permissions] } } } };
+		return { ...session, capabilities: { ...session.capabilities, [MAIL_CAP]: { admin: { consoles: [...consoles], permissions: [...permissions] } } } };
+	});
+}
+function setGrants(permissions: readonly string[]) {
+	setAdminAccess(['system'], permissions);
+}
+function replaceMailbox(username: string) {
+	jmapSession.update((session) => {
+		if (!session) throw new Error('expected synthetic session');
+		return { ...session, username };
 	});
 }
 async function mountPage(grants: readonly string[], options: { resolved?: boolean } = {}) {
@@ -570,5 +579,198 @@ describe('policy authority and lookup', () => {
 		expect(manual).toHaveValue('305');
 		expect(page.queryByText(/access denied/i)).toBeNull();
 		expect(page.getByRole('button', { name: /new policy/i })).toBeVisible();
+	});
+});
+
+describe('offline console session admission', () => {
+	const policy = (name: string, id: number): client.OfflinePolicy => ({
+		id, name, scope_type: 'global', scope_id: null, enabled: true, max_offline_days: 7,
+		require_approval: false, background_sync_allowed: false, automatic_network_max: 'never',
+		attachment_prefetch_max: 'never', wipe_on_logout: 'never', priority: 1,
+	});
+
+	it('reviews admission under unchanged grants after a same-grant mailbox session replacement', async () => {
+		const stale = deferred<client.OfflinePolicy[]>();
+		const current = deferred<client.OfflinePolicy[]>();
+		const list = vi.spyOn(client, 'adminOfflinePolicyList')
+			.mockImplementationOnce(() => stale.promise)
+			.mockImplementationOnce(() => current.promise);
+		const page = await mountPage(['mail.offline_policy']);
+		await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+		const staleSignal = list.mock.calls[0]?.[0];
+		expect(staleSignal?.aborted).toBe(false);
+		replaceMailbox('replacement@other.example.test');
+		await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+		expect(staleSignal?.aborted).toBe(true);
+		stale.resolve([policy('Stale mailbox policy', 901)]);
+		await tick();
+		await Promise.resolve();
+		await tick();
+		expect(page.queryByText('Stale mailbox policy')).toBeNull();
+		current.resolve([policy('Replacement mailbox policy', 902)]);
+		expect(await page.findByText('Replacement mailbox policy')).toBeVisible();
+		expect(page.getByRole('button', { name: /edit/i })).toBeVisible();
+	});
+
+	it('clears private panels, aborts reads and suppresses late results across impersonation transitions', async () => {
+		const delegated = deferred<client.OfflinePolicy[]>();
+		const own = deferred<client.OfflinePolicy[]>();
+		const list = vi.spyOn(client, 'adminOfflinePolicyList')
+			.mockResolvedValueOnce([policy('Original actor policy', 911)])
+			.mockImplementationOnce(() => delegated.promise)
+			.mockImplementationOnce(() => own.promise);
+		const page = await mountPage(['mail.offline_policy']);
+		expect(await page.findByText('Original actor policy')).toBeVisible();
+		impersonating.set(true);
+		await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+		await tick();
+		expect(page.queryByText('Original actor policy')).toBeNull();
+		const delegatedSignal = list.mock.calls[1]?.[0];
+		impersonating.set(false);
+		await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+		expect(delegatedSignal?.aborted).toBe(true);
+		delegated.resolve([policy('Late delegated policy', 912)]);
+		await tick();
+		await Promise.resolve();
+		await tick();
+		expect(page.queryByText('Late delegated policy')).toBeNull();
+		own.resolve([policy('Current actor policy', 913)]);
+		expect(await page.findByText('Current actor policy')).toBeVisible();
+		expect(page.getByRole('button', { name: /edit/i })).toBeVisible();
+	});
+
+	it('clears the device panel, aborts reads and suppresses late results across auth generation rotation', async () => {
+		const stale = deferred<client.OfflinePendingDevice[]>();
+		const current = deferred<client.OfflinePendingDevice[]>();
+		const list = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice({ id: 501, device_name: 'Before rotation' })])
+			.mockImplementationOnce(() => stale.promise)
+			.mockImplementationOnce(() => current.promise);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		expect(await page.findByText('Before rotation')).toBeVisible();
+		authGeneration.update((generation) => generation + 1);
+		await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+		await tick();
+		expect(page.queryByText('Before rotation')).toBeNull();
+		const staleSignal = list.mock.calls[1]?.[0];
+		authGeneration.update((generation) => generation + 1);
+		await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+		expect(staleSignal?.aborted).toBe(true);
+		stale.resolve([pendingDevice({ id: 502, device_name: 'Late rotation device' })]);
+		await tick();
+		await Promise.resolve();
+		await tick();
+		expect(page.queryByText('Late rotation device')).toBeNull();
+		current.resolve([pendingDevice({ id: 503, device_name: 'Current rotation device' })]);
+		expect(await page.findByText('Current rotation device')).toBeVisible();
+		expect(page.getByRole('button', { name: /approve offline/i })).toBeVisible();
+	});
+
+	it('does not fetch or expose panels for a non-system console with matching grants', async () => {
+		const listPolicies = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		const listDevices = vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await renderAsUser(Page, {}, { email: 'sample@example.test', userId: 101, isAdmin: false, accountType: 'member' });
+		setAdminAccess(['mail'], ['mail.offline_policy', 'mam.read', 'mam.write']);
+		sessionResolved.set(true);
+		await tick();
+		await Promise.resolve();
+		await tick();
+		expect(listPolicies).not.toHaveBeenCalled();
+		expect(listDevices).not.toHaveBeenCalled();
+		expect(page.queryAllByRole('tab')).toHaveLength(0);
+		expect(page.queryByRole('button', { name: /new policy|approve offline|retry/i })).toBeNull();
+	});
+});
+
+describe('offline device receipts and recovery', () => {
+	function pendingAction() {
+		let reject: (reason?: unknown) => void = () => {};
+		const promise = new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; });
+		return { promise, reject };
+	}
+
+	it('clears an earlier approval receipt while a follow-up command is pending and after it is rejected', async () => {
+		const secondAction = pendingAction();
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice()])
+			.mockResolvedValueOnce([pendingDevice({ id: 502, user_id: 4343, device_name: 'Backup Tablet' })]);
+		const approve = vi.spyOn(client, 'adminOfflineApproveDevice')
+			.mockResolvedValueOnce(undefined)
+			.mockReturnValueOnce(secondAction.promise);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
+		await vi.waitFor(() => expect(pending).toHaveBeenCalledTimes(2));
+		expect(await page.findByText('Backup Tablet')).toBeVisible();
+		expect(await page.findByText(/approved offline mail/i)).toBeVisible();
+		await fireEvent.click(page.getByRole('button', { name: /approve offline/i }));
+		await tick();
+		expect(approve).toHaveBeenCalledTimes(2);
+		expect(approve).toHaveBeenNthCalledWith(2, 502, expect.any(Function));
+		expect(page.queryByText(/approved offline mail/i)).toBeNull();
+		secondAction.reject(httpError(409));
+		expect(await page.findByRole('alert')).toBeVisible();
+		expect(page.queryByText(/approved offline mail/i)).toBeNull();
+		expect(page.getByText('Backup Tablet')).toBeVisible();
+		expect(pending).toHaveBeenCalledTimes(2);
+	});
+
+	it('treats a malformed device list as unavailable and withdraws recovery when the access claim is gone', async () => {
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice({ id: Number.NaN, user_id: Number.NaN, last_seen_at: 'not-a-timestamp' })])
+			.mockResolvedValue([]);
+		const page = await mountPage(['mam.read', 'mam.write']);
+		expect(await page.findByRole('alert')).toBeVisible();
+		expect(page.queryByText('Field Laptop')).toBeNull();
+		expect(page.queryByRole('button', { name: /approve offline|deny offline/i })).toBeNull();
+		expect(page.getByRole('button', { name: /retry|try again/i })).toBeVisible();
+		expect(pending).toHaveBeenCalledTimes(1);
+		setGrants([]);
+		await tick();
+		expect(page.queryByRole('tab')).toBeNull();
+		expect(page.queryByRole('button', { name: /retry|try again/i })).toBeNull();
+		expect(page.queryByRole('button', { name: /approve offline|deny offline/i })).toBeNull();
+		expect(page.queryByText('Field Laptop')).toBeNull();
+		await tick();
+		expect(pending).toHaveBeenCalledTimes(1);
+	});
+
+	it('replaces an approval receipt with the unconfirmed device recovery state', async () => {
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice()])
+			.mockResolvedValueOnce([pendingDevice({ id: 502, user_id: 4343, device_name: 'Backup Tablet' })]);
+		const approve = vi.spyOn(client, 'adminOfflineApproveDevice')
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValueOnce({});
+		const page = await mountPage(['mam.read', 'mam.write']);
+		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
+		await vi.waitFor(() => expect(pending).toHaveBeenCalledTimes(2));
+		expect(await page.findByText('Backup Tablet')).toBeVisible();
+		expect(await page.findByText(/approved offline mail/i)).toBeVisible();
+		await fireEvent.click(page.getByRole('button', { name: /approve offline/i }));
+		expect(await page.findByRole('alert')).toBeVisible();
+		await tick();
+		expect(approve).toHaveBeenCalledTimes(2);
+		expect(page.queryByText(/approved offline mail/i)).toBeNull();
+		expect(page.queryByText('Backup Tablet')).toBeNull();
+		expect(page.getByRole('button', { name: /retry|try again/i })).toBeVisible();
+		expect(pending).toHaveBeenCalledTimes(2);
+	});
+
+	it('retries only the pending-device read after an unconfirmed outcome with no command replay', async () => {
+		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
+			.mockResolvedValueOnce([pendingDevice()])
+			.mockResolvedValueOnce([]);
+		const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValueOnce({});
+		const page = await mountPage(['mam.read', 'mam.write']);
+		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
+		const retry = await page.findByRole('button', { name: /retry|try again/i });
+		expect(pending).toHaveBeenCalledTimes(1);
+		await fireEvent.click(retry);
+		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
+		await tick();
+		expect(pending).toHaveBeenCalledTimes(2);
+		expect(approve).toHaveBeenCalledExactlyOnceWith(501, expect.any(Function));
+		expect(page.queryByRole('alert')).toBeNull();
+		expect(page.queryByText(/approved offline mail/i)).toBeNull();
 	});
 });

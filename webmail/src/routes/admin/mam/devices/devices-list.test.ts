@@ -1,4 +1,5 @@
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
@@ -18,6 +19,7 @@ vi.mock('$lib/admin/client', () => ({
 
 import Page from './+page.svelte';
 import {setDeviceAccess} from './deviceTestSession';
+import { jmapSession } from '$lib/stores/session';
 
 const devices: MAMDevice[] = [
 	{
@@ -98,6 +100,12 @@ async function renderDevices() {
 	await renderAsUser(Page, {}, { isAdmin: true });
 	setDeviceAccess();
 	await waitFor(() => expect(screen.getByRole('table')).toBeInTheDocument());
+}
+
+function replaceSessionSameGrant() {
+	const current = get(jmapSession);
+	if (!current) throw new Error('missing synthetic JMAP session');
+	jmapSession.set({ ...current });
 }
 
 describe('admin MAM device list selection and disclosure', () => {
@@ -442,5 +450,60 @@ describe('admin MAM device list selection and disclosure', () => {
 		await pending;
 		await tick();
 		expect(api.lock).toHaveBeenCalledTimes(1);
+	});
+
+	it('invalidates a pending device write when the JMAP session is replaced with the same grant', async () => {
+		await renderDevices();
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+
+		let settle: ((value: { status: string; device_id: string }) => void) | undefined;
+		let guard: (() => boolean) | undefined;
+		const pending = new Promise<{ status: string; device_id: string }>((resolve) => {
+			settle = resolve;
+		});
+		api.lock.mockImplementationOnce((_id: number, stillCurrent?: () => boolean) => {
+			guard = stillCurrent;
+			return pending;
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Lock all' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm lock' }));
+		await waitFor(() => expect(guard).toEqual(expect.any(Function)));
+		if (!guard) throw new Error('lock request did not receive a callback');
+		const currentGuard = guard;
+		expect(currentGuard()).toBe(true);
+
+		replaceSessionSameGrant();
+		await waitFor(() => expect(currentGuard()).toBe(false));
+
+		settle?.({ status: 'locked', device_id: '101' });
+		await pending;
+		await tick();
+		expect(api.lock).toHaveBeenCalledTimes(1);
+		expect(screen.queryByText(/^Accepted$/i)).not.toBeInTheDocument();
+	});
+
+	it('invalidates loaded device rows when the JMAP session is replaced with the same grant', async () => {
+		await renderDevices();
+		expect(getDeviceRow('Field Phone', 101)).toBeVisible();
+
+		let resolveFresh: ((value: { devices: MAMDevice[]; total: number }) => void) | undefined;
+		const fresh = new Promise<{ devices: MAMDevice[]; total: number }>((resolve) => {
+			resolveFresh = resolve;
+		});
+		api.list.mockImplementationOnce(() => fresh);
+
+		replaceSessionSameGrant();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(screen.queryByRole('table')).not.toBeInTheDocument();
+		expect(screen.queryByText('Field Phone')).not.toBeInTheDocument();
+		expect(screen.queryByText('101')).not.toBeInTheDocument();
+
+		resolveFresh?.({ devices: devices.slice(0, 1), total: 1 });
+		await waitFor(() => expect(getDeviceRow('Field Phone', 101)).toBeVisible());
+		expect(screen.queryByText('Warehouse Scanner')).not.toBeInTheDocument();
+		expect(api.lock).not.toHaveBeenCalled();
+		expect(api.unlock).not.toHaveBeenCalled();
 	});
 });
