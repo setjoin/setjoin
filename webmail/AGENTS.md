@@ -32,7 +32,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - [4. Features / Capabilities](DOX.md#4-features--capabilities)
   - [App shell (`src/routes/+layout.svelte`)](DOX.md#app-shell-srcrouteslayoutsvelte) — app and console menus, focus return, Assist and guest Meet discovery
   - [Login and first-boot setup](DOX.md#login-srcroutespagesvelte) — hints, verification, support and readiness
-  - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte) includes virtual list keyboard navigation and sender actions.
+  - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte) covers All Mail scope, virtual list keyboard navigation and sender actions.
   - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) covers local time, [directory availability](../server/crates/domains/jmap/DOX.md#personal-calendar-availability), session changes, narrow controls, partial saves, agenda printing, [picker regression](e2e/DOX.md#calendar-availability) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
