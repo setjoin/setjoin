@@ -346,7 +346,11 @@
 	const rosterKey = $derived(JSON.stringify([
 		member?.key, chatStore.activeChannelId, activeConversation?.memberIds, activeConversation?.kind,
 		activeConversation?.federatedRemoteId, activeConversation?.federatedPeerDomain,
-		activeConversation?.federatedRoomId, activeConversation?.federatedRoomRemoved, rosterRevision,
+		activeConversation?.federatedRoomId, activeConversation?.federatedRoomRemoved,
+		activeConversation?.isFederatedRoomHub, activeConversation?.hasExternalMembers,
+		activeConversation != null && 'archived' in activeConversation && activeConversation.archived,
+		activeConversation != null && 'removed' in activeConversation && activeConversation.removed,
+		rosterRevision,
 	]));
 	const known = $derived(member && rosterOwner === rosterKey
 		? visibleRoster(activeConversation, activeRoster, member.self) : []);
@@ -480,8 +484,9 @@
 	function openDmDialog() { setMode('local'); }
 	function openCreate() { setMode('create'); }
 	function currentDialog(intent: Intent) {
-		return dialog === intent && member === intent.member && intent.roster === rosterKey &&
-			(intent.mode !== 'add' || canEnlarge);
+		return dialog === intent && member === intent.member &&
+			((intent.mode === 'create' || intent.mode === 'external') ||
+				(intent.roster === rosterKey && (intent.mode !== 'add' || canEnlarge)));
 	}
 	$effect(() => {
 		if (dialog && !currentDialog(dialog)) closeDialog();
@@ -543,6 +548,7 @@
 		const { channelId } = recheck;
 		const read = new AbortController();
 		receiptRead = read;
+		problem = null;
 		const live = () => !read.signal.aborted && member === intent.member;
 		busy = true;
 		try {
@@ -1060,17 +1066,17 @@
 						{/if}
 					</div>
 					{#if phase === 'pending'}
-						<Button variant="secondary" disabled aria-label={t('chat.browse.joining') + ' ' + channel.name}>
+						<Button variant="secondary" disabled aria-label={t('chat.browse.joining_named', { name: channel.name })}>
 							{t('chat.browse.joining')}
 						</Button>
 					{:else if joined(channel)}
 						<span role="status">{t('chat.browse.joined')}</span>
 					{:else if phase === 'unknown'}
-						<Button variant="secondary" aria-label={t('chat.browse.check') + ' ' + channel.name} onclick={loadBrowse}>
+						<Button variant="secondary" aria-label={t('chat.browse.check_named', { name: channel.name })} onclick={loadBrowse}>
 							{t('chat.browse.check')}
 						</Button>
 					{:else}
-						<Button variant="secondary" aria-label={t('chat.browse.join') + ' ' + channel.name}
+						<Button variant="secondary" aria-label={t('chat.browse.join_named', { name: channel.name })}
 							onclick={() => joinBrowsed(channel)}>{t('chat.browse.join')}</Button>
 					{/if}
 				</li>

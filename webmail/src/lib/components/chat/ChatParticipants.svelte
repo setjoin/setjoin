@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
 	import { Button, Input } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { DirectoryAccessError, searchParticipants, validateParticipants, type Participant } from '$lib/chat/participants';
@@ -76,9 +76,25 @@
 		}
 	}
 
-	function add(person: Participant) {
-		if (disabled || !current() || person.id === self || existing.includes(person.id) || isSelected(person.id)) return;
-		selected = [...selected, person];
+	// A keyed result or chip disappears on activation. Prefer its next
+	// sibling, falling back to the preceding action and then the field.
+	async function changeSelection(event: MouseEvent, person: Participant, remove = false) {
+		if (disabled || !current()) return;
+		if (!remove && (person.id === self || existing.includes(person.id) || isSelected(person.id))) return;
+		const source = event.currentTarget;
+		if (!(source instanceof HTMLButtonElement)) return;
+		const list = source.closest('ul');
+		const picker = source.closest('.picker');
+		const actions = Array.from(list?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? []);
+		const index = actions.indexOf(source);
+		const nearby = actions[index + 1] ?? actions[index - 1];
+		const hadFocus = document.activeElement === source;
+		selected = remove ? selected.filter((p) => p.id !== person.id) : [...selected, person];
+		if (!hadFocus) return;
+		await tick();
+		if (!picker?.isConnected || !current() || disabled || document.activeElement !== document.body) return;
+		const target = nearby?.isConnected && !nearby.disabled ? nearby : picker.querySelector<HTMLInputElement>('input:enabled');
+		target?.focus();
 	}
 	function addManual() {
 		if (disabled || !manualCheck?.ok || manualError || !current()) return;
@@ -109,7 +125,7 @@
 					<span class="muted">{t('chat.people.already')}</span>
 				{:else}
 					<Button variant="secondary" {disabled} aria-label={t('chat.people.add', { person: label(person) })}
-						onclick={() => add(person)}>
+						onclick={(event) => void changeSelection(event, person)}>
 						{@render personText(person)}
 					</Button>
 				{/if}
@@ -175,7 +191,7 @@
 				<li>
 					{@render personText(person)}
 					<Button variant="ghost" {disabled} aria-label={t('chat.people.remove', { person: label(person) })}
-						onclick={() => (selected = selected.filter((p) => p.id !== person.id))}>
+						onclick={(event) => void changeSelection(event, person, true)}>
 						{t('common.remove')}
 					</Button>
 				</li>

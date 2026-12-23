@@ -1439,7 +1439,7 @@ test.describe('Team actions (#901) @admin', () => {
 				expect(issues.filter((issue) => issue.impact && FAILING_IMPACTS.has(issue.impact))).toEqual([]);
 			}
 
-			test('scope and status remain accessible across personal, shared and assigned tasks', async ({ page, baseURL }) => {
+			test('scope and status remain accessible across personal, shared and assigned tasks at ' + width + 'x' + height + ' ' + locale, async ({ page, baseURL }) => {
 				const backend = teamTasks();
 				await teamPage(page, baseURL, 'tasks', backend.handle, { locale });
 				const status = page.getByRole('combobox', { name: labels.status });
@@ -1477,7 +1477,7 @@ test.describe('Team actions (#901) @admin', () => {
 				expect(backend.writes).toEqual([{ taskId: '104', status: 'in-progress' }]);
 			});
 
-			test('an approval removed by polling returns to a focused surviving row', async ({ page, baseURL }) => {
+			test('an approval removed by polling returns to a focused surviving row at ' + width + 'x' + height + ' ' + locale, async ({ page, baseURL }) => {
 				await page.clock.install();
 				const { initial, after } = teamRequests();
 				let removed = false;
@@ -1508,7 +1508,7 @@ test.describe('Team actions (#901) @admin', () => {
 				await expect(second).toBeFocused();
 			});
 
-			test('choose one of two names, reject partial IDs and isolate external addressing', async ({ page, baseURL }) => {
+			test('choose one of two names, reject partial IDs and isolate external addressing at ' + width + 'x' + height + ' ' + locale, async ({ page, baseURL }) => {
 				const posts: unknown[] = [];
 				await teamPage(page, baseURL, 'chat', async (method, path, body) => {
 					if (path === '/api/chat/conversations' && method === 'GET') return { json: { conversations: [], attachmentsEnabled: false } };

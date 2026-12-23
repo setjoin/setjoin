@@ -118,6 +118,11 @@ gate and is intentionally absent from the default protocol `all` lane. Use
 
 ### Team actions (#901)
 
+Keep the width, height and language in the individual title of each repeated
+interaction. The full-stack evidence check compares the source position
+and test title within each project. Each of the six profiles must remain
+distinct even without its parent suite name.
+
 The Webmail Tasks, Approvals and Chat owners run `design-system-patterns.spec.ts`, group `Team actions (#901) @admin`, with `fixtures/team-actions.ts`. The tag selects admin-chromium in the existing PR browser project. The fixture supplies a synthetic ordinary member or guest, empty storage, blocked service workers, intercepted HTTP and local mock sockets. Use the loopback production build. No external request, live delivery or privilege change is part of this check.
 
 | Owner and route | Setup and observable result |
