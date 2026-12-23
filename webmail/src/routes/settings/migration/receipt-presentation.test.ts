@@ -154,4 +154,54 @@ describe('MigrationReceipt presentation', () => {
 		expect(callbacks.onControl).not.toHaveBeenCalled();
 		expect(callbacks.onRefresh).not.toHaveBeenCalled();
 	});
+
+	it('renders supported mail-only connector counts under mail', async () => {
+		await mount(
+			makeReceipt('importing', ['imap'], {
+				connector: { imported: 2, items_done: 5, items_failed: 3 },
+			}),
+		);
+		const mail = category(/^mail$/i);
+		expect(mail).toHaveTextContent(/imported\s+2/i);
+		expect(mail).toHaveTextContent(/skip.*unknown/i);
+		expect(mail).toHaveTextContent(/processed\s+5/i);
+		expect(mail).toHaveTextContent(/failed\s+3/i);
+		expect(screen.queryByRole('heading', { name: /^connector$/i })).toBeNull();
+	});
+
+	it('keeps missing connector fields unknown under mail', async () => {
+		await mount(makeReceipt('importing', ['imap'], { connector: { imported: 3 } }));
+		const mail = category(/^mail$/i);
+		expect(mail).toHaveTextContent(/imported\s+3/i);
+		expect(mail).toHaveTextContent(/skip.*unknown/i);
+		expect(mail).toHaveTextContent(/processed.*unknown/i);
+		expect(mail).toHaveTextContent(/failed.*unknown/i);
+	});
+
+	it('shows connector-only counts without an empty category list', async () => {
+		await mount(
+			makeReceipt('importing', ['ews'], {
+				connector: { imported: 7, items_done: 9, items_failed: 2 },
+			}),
+		);
+		expect(screen.queryByRole('heading', { name: /^mail$/i })).toBeNull();
+		expect(screen.getAllByRole('list')).toHaveLength(1);
+		const connector = category(/^connector$/i);
+		expect(connector).toHaveTextContent(/reported imported\s+7/i);
+		expect(connector).toHaveTextContent(/processed\s+9/i);
+		expect(connector).toHaveTextContent(/failed\s+2/i);
+		expect(connector).toHaveTextContent(/split.*unknown/i);
+		expect(connector).toHaveTextContent(/skip.*unknown/i);
+	});
+
+	it('shows unknown connector counters without an empty category list when counters are absent', async () => {
+		await mount(makeReceipt('importing', ['m365'], {}));
+		expect(screen.queryByRole('heading', { name: /^mail$/i })).toBeNull();
+		expect(screen.getAllByRole('list')).toHaveLength(1);
+		const connector = category(/^connector$/i);
+		expect(connector).toHaveTextContent(/reported.*unknown/i);
+		expect(connector).toHaveTextContent(/processed.*unknown/i);
+		expect(connector).toHaveTextContent(/failed.*unknown/i);
+		expect(connector).toHaveTextContent(/skip.*unknown/i);
+	});
 });
