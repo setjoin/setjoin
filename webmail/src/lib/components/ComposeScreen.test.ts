@@ -318,6 +318,53 @@ describe('ComposeScreen', () => {
 			expect(document.querySelector('.tiptap-editor')).toHaveTextContent('Early leaving body');
 			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
 		});
+		it.each(['Keep editing', 'Minimize'] as const)('allows %s to withdraw a pending close without losing the draft', async (control) => {
+			await mountDraft();
+			vi.useFakeTimers();
+			await editDraft('Pending exit subject', 'Pending exit body');
+			const sessionRoot = screen.getByTestId('compose-screen');
+			const sessionId = get(composeStore).sessions[0].id;
+			const acknowledged = deferred<JmapMethodResponse>();
+			emailSetMock.mockClear().mockReturnValueOnce(acknowledged.promise);
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const prompt = screen.getByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
+			await vi.advanceTimersByTimeAsync(0);
+			await tick();
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			const action = within(prompt).getByRole('button', { name: control });
+			expect(within(prompt).getByRole('button', { name: 'Discard changes' })).toBeDisabled();
+			expect(within(prompt).getByRole('button', { name: 'Save and close' })).toBeDisabled();
+			expect(action).toBeEnabled();
+			await fireEvent.click(action);
+			await tick();
+			expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull();
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			if (control === 'Minimize') {
+				expect(sessionRoot.style.display).toBe('none');
+				const docked = get(composeStore).sessions.find((item) => item.id === sessionId);
+				expect(docked?.minimized).toBe(true);
+			} else {
+				expect(sessionRoot.style.display).not.toBe('none');
+				await fireEvent.input(within(sessionRoot).getByLabelText('Subject'), { target: { value: 'Newer pending subject' } });
+				await tick();
+				expect(within(sessionRoot).getByLabelText('Subject')).toHaveValue('Newer pending subject');
+			}
+			acknowledged.resolve({ created: { 'draft-1': { id: 'saved-pending-exit' } } });
+			await vi.advanceTimersByTimeAsync(0);
+			await tick();
+			expect(get(composeStore).sessions.some((item) => item.id === sessionId)).toBe(true);
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			if (control === 'Minimize') {
+				composeStore.restore(sessionId);
+				await tick();
+				expect(sessionRoot.style.display).not.toBe('none');
+			}
+			expect(screen.getByLabelText('Subject')).toHaveValue(control === 'Minimize' ? 'Pending exit subject' : 'Newer pending subject');
+			expect(document.querySelector('.tiptap-editor')).toHaveTextContent('Pending exit body');
+			expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull();
+		});
 		it('restores and focuses a dirty minimized draft through tick while another compose stays mounted', async () => {
 			await mountDraft('draft-exit-minimized-focus');
 			await editDraft('Minimized dirty subject', 'Minimized dirty body');
