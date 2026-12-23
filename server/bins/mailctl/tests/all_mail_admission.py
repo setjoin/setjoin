@@ -33,6 +33,7 @@ def exercise(dsn, setup, failure=None, *, checks=""):
             "BEGIN;",
             GUARD,
             setup,
+            "SELECT 'fixture ready';",
             MIGRATION.read_text(encoding="utf-8"),
             checks,
             "ROLLBACK;",
@@ -48,6 +49,7 @@ def exercise(dsn, setup, failure=None, *, checks=""):
         timeout=25,
     )
     require(sql(dsn, CHECK) == before, "V010 admission probe escaped rollback")
+    require("fixture ready" in result.stdout.splitlines(), "invalid V010 admission setup")
     if failure:
         require(
             result.returncode == 3 and f"ERROR:  V010 {failure}" in result.stderr,
@@ -159,7 +161,8 @@ def installed(owner):
         header + " LANGUAGE sql AS 'SELECT NULL::jsonb';",
         header.replace("RETURNS jsonb", "RETURNS text")
         + " LANGUAGE sql AS 'SELECT NULL::text';",
-        header.replace("RETURNS jsonb", "RETURNS SETOF jsonb") + body,
+        header.replace("RETURNS jsonb", "RETURNS SETOF jsonb")
+        + " LANGUAGE plpgsql AS $$BEGIN RETURN NEXT '{}'::jsonb; RETURN; END;$$;",
         header.replace("50\n    )", "50, OUT row_data jsonb\n    )")
         + " LANGUAGE sql AS 'SELECT NULL::jsonb';",
     ):
