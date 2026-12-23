@@ -29,6 +29,7 @@
     type RecoveredDraft,
   } from '$lib/stores/draftRecovery';
   import { t } from '$lib/i18n';
+  import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
   import { Toast, Button } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
@@ -105,6 +106,11 @@
           ? $effectiveCaps.enabledApps.filter((app) => GUEST_APPS.includes(app))
           : ['chat'])
       : $effectiveCaps.enabledApps
+  );
+  // Keep the exact in-app link while discovery runs. Never mount the Meet
+  // child (which immediately reads the list or slug) without an entitlement.
+  const guestMeetBlocked = $derived(
+    guestSession && page.url.pathname === '/meet' && !shellEnabledApps.includes('meet')
   );
 
   // ToU remediation: pending ToU list fetched when http.ts signals remediation=="terms".
@@ -234,25 +240,35 @@
     };
   });
 
-  // Active app detection from current route
-  let activeApp = $derived.by((): string => {
-    const p = page.url.pathname;
-    const app = appForPath(p);
-    if (app) return app;
-    if (p.startsWith('/settings'))  return 'settings';
-    if (p.startsWith('/admin'))     return 'admin';
-    return 'mail';
-  });
-
   // Admin consoles — guard by isAdmin first (UX only; real enforcement is 403),
   // then derive from the session's admin.consoles (Go admin.ConsolesForPerms).
   let adminConsoleIds = $derived<AdminConsoleId[]>(
     $user?.isAdmin ? $adminConsoles : []
   );
+
+  // Active app detection from current route. Admin ids are prefixed so a
+  // console never collides with the capability app that shares its name.
+  let activeApp = $derived.by((): string => {
+    const p = page.url.pathname;
+    const app = appForPath(p);
+    if (app) return app;
+    if (p === '/settings' || p.startsWith('/settings/')) return 'settings';
+    if (p === '/admin' || p.startsWith('/admin/')) {
+      const consoleId = adminConsoleForPath(p);
+      if (consoleId && adminConsoleIds.includes(consoleId)) {
+        return `admin:${consoleId}`;
+      }
+      return 'admin';
+    }
+    if (p === '/apps' || p.startsWith('/apps/')) return 'view:apps';
+    if (p === '/directory' || p.startsWith('/directory/')) return 'view:directory';
+    if (p === '/agent/confirm' || p.startsWith('/agent/confirm/')) return 'view:agent_confirm';
+    if (p === '/agent/oauth/authorize' || p.startsWith('/agent/oauth/authorize/')) return 'view:agent_oauth';
+    return 'view:unknown';
+  });
   let publicRoute = $derived(
     page.url.pathname === '/' ||
     page.url.pathname === '/setup' ||
-    page.url.pathname === '/recover' ||
     page.url.pathname.startsWith('/security-event') ||
     page.url.pathname.startsWith('/guest-invite/') ||
     page.url.pathname.startsWith('/book') ||
@@ -342,7 +358,7 @@
   $effect(() => {
     if (!$authInitializing && !$authenticated && $authResolution.state === 'anonymous') {
       const p = page.url.pathname;
-      // '/' is the login page itself; /setup, /recover, /security-event, and
+      // '/' is the login page itself; /setup, /security-event, and
       // /guest-invite/* are the
       // other public landing pages — none should redirect. Redirecting '/' → '/'
       // re-fires this effect on every navigation, an infinite loop that pegs the
@@ -354,7 +370,7 @@
       // second: the guest lobby page — an authenticated visitor who lands
       // there is redirected into the app by the page itself (/meet?slug=…),
       // not by this guard.
-      if (p !== '/' && p !== '/setup' && p !== '/recover' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
+      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
     }
   });
 
@@ -411,6 +427,7 @@
     if (!$authenticated || $authInitializing) return;
     const p = page.url.pathname;
     if ($user?.accountType === 'guest') {
+      if (guestMeetBlocked && !$sessionResolved && !$jmapSession?.effectiveCapabilities) return;
       const app = appForPath(p);
       if (!app || !shellEnabledApps.includes(app)) {
         const fallback = shellEnabledApps.includes('chat') ? '/chat'
@@ -532,12 +549,20 @@
     if (activeApp === 'meet')      return t('app.meet') || 'Meet';
     if (activeApp === 'drive')     return t('app.drive') || 'Drive';
     if (activeApp === 'settings')  return t('app.settings') || 'Settings';
-    return t('app.admin') || 'Admin';
+    if (activeApp === 'admin' || activeApp.startsWith('admin:')) {
+      return t('app.admin') || 'Admin';
+    }
+    if (activeApp === 'view:apps') return t('shell.view_apps');
+    if (activeApp === 'view:directory') return t('shell.view_directory');
+    if (activeApp === 'view:agent_confirm') return t('shell.view_agent_confirm');
+    if (activeApp === 'view:agent_oauth') return t('shell.view_agent_oauth');
+    return t('shell.view_unknown');
   }
 
   function focusMainContent(e: Event) {
     e.preventDefault();
-    document.getElementById('main-content')?.focus();
+    const main = document.getElementById('main-content');
+    (main?.querySelector<HTMLElement>('.admin-content') ?? main)?.focus();
   }
 
   let showAuthenticatedShell = $derived(
@@ -658,6 +683,7 @@
     <GlobalDrawer
       open={drawerOpen}
       enabledApps={shellEnabledApps}
+      appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
       activeApp={activeApp}
       adminConsoles={adminConsoleIds}
       theme={theme}
@@ -738,14 +764,18 @@
           {/if}
           <main class="sj-main-content" id="main-content" tabindex="-1">
             <svelte:boundary>
-              {@render children?.()}
+              {#if guestMeetBlocked}
+                <p role="status">{t('common.loading')}</p>
+              {:else}
+                {@render children?.()}
+              {/if}
               {#snippet failed(error, reset)}
                 <ErrorFallback
                   {error}
                   onRetry={reset}
                   showInboxLink={true}
                   inboxHref={guestSession ? (shellEnabledApps.includes('chat') ? '/chat' : '/meet') : '/inbox'}
-                  surface={activeApp === 'admin' ? 'admin' : 'user'}
+                  surface={activeApp === 'admin' || activeApp.startsWith('admin:') ? 'admin' : 'user'}
                 />
               {/snippet}
             </svelte:boundary>
@@ -811,7 +841,7 @@
     <button type="button" onclick={() => void checkAuth()}>{t('common.retry')}</button>
   </main>
 {:else}
-  <!-- Unauthenticated: login, setup, recover pages render without shell -->
+  <!-- Unauthenticated public landing pages render without the mail shell. -->
   <main class="sj-unauthenticated-content">
     <svelte:boundary>
       {@render children?.()}

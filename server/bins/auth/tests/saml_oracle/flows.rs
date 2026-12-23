@@ -1,23 +1,48 @@
 //! Configure the actual service provider, then host its auth or outer routes.
+pub use super::service::{access, access_age, config, fixture, ENC};
 use super::*;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-pub use super::service::{ENC,config,access,access_age,fixture};
 pub const ENTITY: &str = "idfed3";
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoginRoute {
+    Direct,
+    CoLocated,
+    Remote,
+    Upstream,
+}
+
 pub struct Env {
+    route: LoginRoute,
     pub c: tokio_postgres::Client,
     pub gw: Server,
     auth: Server,
-    pub outer:bool,
+    pub outer: bool,
     old: Vec<(&'static str, Option<bool>)>,
 }
 impl Env {
-    pub async fn start(outer:bool)->Result<Self,Err>{
-        Self::configured(outer,"Redirect",ENTITY).await
+    pub async fn start(outer: bool) -> Result<Self, Err> {
+        Self::configured(outer, "Redirect", ENTITY).await
     }
-    pub async fn configured(outer:bool,binding:&str,entity:&str)->Result<Self,Err>{
+    pub async fn configured(outer: bool, binding: &str, entity: &str) -> Result<Self, Err> {
+        Self::routed(outer, binding, entity, LoginRoute::Upstream).await
+    }
+
+    pub fn login_addr(&self) -> std::net::SocketAddr {
+        match self.route {
+            LoginRoute::Direct => self.auth.addr,
+            _ => self.gw.addr,
+        }
+    }
+
+    pub async fn routed(
+        outer: bool,
+        binding: &str,
+        entity: &str,
+        route: LoginRoute,
+    ) -> Result<Self, Err> {
         let db = Db::for_case("IDFED3-saml").expect("assigned DB required");
         let c = db.connect().await?;
         c.query_one(
@@ -49,13 +74,40 @@ impl Env {
             )
             .await?,
         );
-        let auth=auth_server(native).await;
-        let gw=gateway(auth.addr,outer).await;
-        Ok(Self{c,gw,auth,old,outer})
+        let auth = auth_server(native.clone()).await;
+        let gw = match route {
+            LoginRoute::CoLocated => {
+                common::listener::authority_gateway(Arc::new(
+                    setjoin_auth::InProcessAuthAuthority::new(native),
+                ))
+                .await
+            }
+            LoginRoute::Remote => {
+                let base = format!("http://{}", auth.addr);
+                let remote = setjoin_authz::auth_authority::RemoteAuthAuthority::new(
+                    &base,
+                    None,
+                    String::new(),
+                    None,
+                )?;
+                common::listener::authority_gateway(Arc::new(remote)).await
+            }
+            // Keep the standard companion listener for the common metrics and teardown checks.
+            LoginRoute::Direct | LoginRoute::Upstream => gateway(auth.addr, outer).await,
+        };
+        Ok(Self {
+            c,
+            gw,
+            auth,
+            old,
+            outer,
+            route,
+        })
     }
     pub async fn close(self) -> Result<(), Err> {
         let metrics = request(self.gw.addr, "GET", "/_gateway/metrics", String::new(), &[])
-                .await.map(|r| setjoin_conformance::active_metrics(&r.2));
+            .await
+            .map(|r| setjoin_conformance::active_metrics(&r.2));
         self.gw.close().await;
         self.auth.close().await;
         self.c
@@ -94,7 +146,9 @@ impl Env {
                 &[],
             )
             .await?;
-        if !metrics? {return Err("invalid gateway metrics".into());}
+        if !metrics? {
+            return Err("invalid gateway metrics".into());
+        }
         Ok(())
     }
 }
@@ -131,23 +185,29 @@ pub fn sp_session(audience: &str) -> Result<String, Err> {
     Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
 
-pub const LOGIN:&str="/auth/saml/idfed3/login";
+pub const LOGIN: &str = "/auth/saml/idfed3/login";
 
 /// Observe the live configuration through HTTP while the listener catches up.
 /// Validate every old and new response and reject any intermediate failure.
-pub async fn wait(env:&Env,entity:&str,available:bool)->Result<(),Err>{
-    let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(12);
-    let path=format!("/auth/saml/{entity}/login");
-    loop{
-        let watch=observation::Watch::start(env,&[]).await?;
-        let reply=request(env.gw.addr,"GET",&path,String::new(),&[]).await?;
-        let present=reply.0==302;
-        if present{
-            tracking::login(reply,watch.started,entity,&path,false,false)?;
-        }else{verify(&path,reply,not_found())?;}
+pub async fn wait(env: &Env, entity: &str, available: bool) -> Result<(), Err> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+    let path = format!("/auth/saml/{entity}/login");
+    loop {
+        let watch = observation::Watch::start(env, &[]).await?;
+        let reply = request(env.gw.addr, "GET", &path, String::new(), &[]).await?;
+        let present = reply.0 == 302;
+        if present {
+            tracking::login(reply, watch.started, entity, &path, false, false)?;
+        } else {
+            verify(&path, reply, not_found())?;
+        }
         watch.unchanged(env).await?;
-        if present==available{return Ok(())}
-        if tokio::time::Instant::now()>=deadline{return Err("SAML provider registration failed to change".into())}
+        if present == available {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("SAML provider registration failed to change".into());
+        }
         // Failed reloads reconnect after five seconds. Pace HTTP reads within the normal login budget.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }

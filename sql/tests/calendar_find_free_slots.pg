@@ -11,7 +11,7 @@ BEGIN;
 -- timezone. Pin UTC so the assertions don't depend on the server's TZ (e.g. the CI
 -- box runs Asia/Shanghai, which would shift the window entirely out of range).
 SET LOCAL timezone = 'UTC';
-SELECT plan(4);
+SELECT plan(20);
 
 CREATE TEMP TABLE _o AS SELECT mk_account('ffs-organizer') AS mb_id;
 CREATE TEMP TABLE _busy AS SELECT mk_account('ffs-busy') AS mb_id;
@@ -85,6 +85,111 @@ SELECT is(
   )::INT,
   0,
   'a genuinely free window still ranks conflictCount=0 slots first (backward compatible)'
+);
+
+-- #923 / #899: when both working-hour values cover the entire day, the
+-- caller has already clipped the workday to two *instants*. Database
+-- midnight is not a new work boundary. Keep the legacy nine-argument call.
+CREATE FUNCTION pg_temp.ffs_window(
+  p_start TIMESTAMPTZ, p_end TIMESTAMPTZ,
+  p_opens TIME DEFAULT '00:00', p_closes TIME DEFAULT '24:00',
+  p_step INT DEFAULT 15
+) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT calendar_find_free_slots(
+    mb_id, ARRAY[mb_id], p_start, p_end, 30, p_step, p_opens, p_closes, 5
+  ) FROM _busy
+$$;
+
+-- This past Monday has no proximity or weekend adjustment. A midnight
+-- midpoint and a full 30-minute block produce the legacy score of -13.3.
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 23:45+00', '2020-06-16 00:15+00'),
+  '[{"start":"2020-06-15T23:45:00+00:00","end":"2020-06-16T00:15:00+00:00",
+     "conflictCount":0,"contiguousFreeMinutes":30,"score":-13.3}]'::JSONB,
+  'one complete interval straddles UTC midnight and uses the exact query bounds'
+);
+SELECT is(
+  (pg_temp.ffs_window('2020-06-15 23:30+00', '2020-06-16 00:00+00')->0->>'end')::TIMESTAMPTZ,
+  '2020-06-16 00:00+00'::TIMESTAMPTZ,
+  'an exact midnight finish is allowed'
+);
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 23:45+00', '2020-06-16 00:14+00'),
+  '[]'::JSONB, 'a candidate still needs its full duration inside the query'
+);
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 23:45+00', '2020-06-16 00:15+00', '00:00', '23:59'),
+  '[]'::JSONB, 'a midnight opening alone does not disable the closing limit'
+);
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 23:45+00', '2020-06-16 00:15+00', '00:01', '24:00'),
+  '[]'::JSONB, 'a midnight closing alone does not disable the opening limit'
+);
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 08:45+00', '2020-06-15 09:15+00', '09:00', '17:00'),
+  '[]'::JSONB, 'ordinary working hours still reject a start before opening'
+);
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 16:45+00', '2020-06-15 17:15+00', '09:00', '17:00'),
+  '[]'::JSONB, 'ordinary working hours still reject an end after closing'
+);
+SELECT is(
+  (pg_temp.ffs_window('2020-06-15 16:30+00', '2020-06-15 17:00+00', '09:00', '17:00')
+    ->0->>'contiguousFreeMinutes')::INT,
+  480, 'ordinary working hours retain the full working-day block at closing'
+);
+SELECT is(
+  ARRAY(SELECT (slot->>'start')::TIMESTAMPTZ
+          FROM jsonb_array_elements(pg_temp.ffs_window(
+            '2020-06-15 23:45+00', '2020-06-17 00:15+00', p_step => 1440)) AS slot
+         ORDER BY 1),
+  ARRAY['2020-06-15 23:45+00'::TIMESTAMPTZ, '2020-06-16 23:45+00'::TIMESTAMPTZ],
+  'both midnight crossings preserve the requested stride over multiple days'
+);
+SELECT is(
+  (pg_temp.ffs_window('1900-01-01 00:00+00', '1970-01-01 00:00+00')
+    ->0->>'contiguousFreeMinutes')::INT,
+  25567 * 1440, 'long legacy windows count minutes without overflowing 32-bit seconds'
+);
+
+SET LOCAL timezone = 'Asia/Shanghai';
+SELECT is(
+  (pg_temp.ffs_window('2020-06-15 15:45+00', '2020-06-15 16:15+00')->0->>'start')::TIMESTAMPTZ,
+  '2020-06-15 15:45+00'::TIMESTAMPTZ, 'Shanghai midnight does not drop a UTC afternoon slot'
+);
+SET LOCAL timezone = 'America/Los_Angeles';
+SELECT is(
+  (pg_temp.ffs_window('2020-06-16 06:45+00', '2020-06-16 07:15+00')->0->>'end')::TIMESTAMPTZ,
+  '2020-06-16 07:15+00'::TIMESTAMPTZ, 'Los Angeles midnight does not drop a UTC morning slot'
+);
+SELECT is(
+  (pg_temp.ffs_window('2020-03-08 01:45-08', '2020-03-08 03:15-07')
+    ->0->>'contiguousFreeMinutes')::INT,
+  30, 'spring gap from 01:45 to 03:15 spans 30 elapsed minutes'
+);
+SELECT is(
+  (pg_temp.ffs_window('2020-11-01 01:45-07', '2020-11-01 01:15-08')
+    ->0->>'contiguousFreeMinutes')::INT,
+  30, 'fall fold from first 01:45 to second 01:15 spans 30 elapsed minutes'
+);
+
+SET LOCAL timezone = 'UTC';
+INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at) VALUES
+  (95001, 'ffs-before', 'Before', '2020-06-15 23:15+00', '2020-06-15 23:45+00'),
+  (95001, 'ffs-after', 'After', '2020-06-16 00:15+00', '2020-06-16 00:45+00');
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 23:15+00', '2020-06-16 00:45+00')->0,
+  '{"start":"2020-06-15T23:45:00+00:00","end":"2020-06-16T00:15:00+00:00",
+    "conflictCount":0,"contiguousFreeMinutes":30,"score":-13.3}'::JSONB,
+  'touching neighbors bound the one free slot, ranked ahead of four conflicts'
+);
+INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at)
+VALUES (95001, 'ffs-overlap', 'Overlap', '2020-06-16 00:00+00', '2020-06-16 00:30+00');
+SELECT is(
+  pg_temp.ffs_window('2020-06-15 23:45+00', '2020-06-16 00:15+00'),
+  '[{"start":"2020-06-15T23:45:00+00:00","end":"2020-06-16T00:15:00+00:00",
+     "conflictCount":1,"contiguousFreeMinutes":15,"score":-48.3}]'::JSONB,
+  'busy after midnight remains a ranked conflict, never a free suggestion'
 );
 
 SELECT * FROM finish();

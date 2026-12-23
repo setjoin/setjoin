@@ -71,7 +71,7 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		mocks.provePossessionWebAuthn.mockReset();
 		mocks.fetchPasskeyCredentials.mockReset();
 		mocks.fetchPasskeyCredentials.mockResolvedValue([]);
-		mocks.user.set({ email: 'alice@example.com', isAdmin: false, hasMailbox: true });
+		mocks.user.set({ email: 'alice@example.com', isAdmin: false, hasMailbox: true, totp_enabled: false });
 		mocks.authGeneration.set(0);
 		vi.stubGlobal('fetch', vi.fn(async () =>
 			new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -79,6 +79,73 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 	});
 
 	afterEach(() => vi.unstubAllGlobals());
+
+	it('retries the failed passkey list without starting a new enrollment', async () => {
+		mocks.fetchPasskeyCredentials.mockRejectedValueOnce(new Error('Unavailable'));
+		render(Page);
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		expect(screen.queryByText(/no passkeys/i)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
+		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+	});
+
+	it('waits for a confirmed passkey list and never treats an unresolved read as a password fallback', async () => {
+		const pending = Promise.withResolvers<unknown[]>();
+		mocks.fetchPasskeyCredentials.mockReturnValueOnce(pending.promise);
+		render(Page);
+		expect(await screen.findByText(/loading passkeys/i)).toBeVisible();
+		expect(screen.queryByText(/no passkeys/i)).toBeNull();
+		expect(screen.getByText('Add passkey').closest('button')).toBeDisabled();
+		pending.reject(new Error('offline'));
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		expect(screen.getByText('Add passkey').closest('button')).toBeDisabled();
+		expect(screen.queryByLabelText('Account password')).toBeNull();
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledExactlyOnceWith({ requireList: true });
+		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+	});
+
+	it('does not infer that the authenticator is absent when account metadata is missing', async () => {
+		mocks.user.update((user) => user && { ...user, totp_enabled: undefined });
+		render(Page);
+		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
+		expect(screen.getByText(/could not confirm.*authenticator/i)).toBeVisible();
+		expect(screen.queryByText('Set up authenticator')).toBeNull();
+		expect(screen.queryByText('Disable authenticator')).toBeNull();
+		expect(screen.getByText('Add passkey').closest('button')).toBeDisabled();
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+		expect(mocks.beginMFAReauth).not.toHaveBeenCalled();
+	});
+
+	it('does not repeat a successful enrollment when only its list refresh failed', async () => {
+		mocks.fetchPasskeyCredentials.mockResolvedValueOnce([])
+			.mockRejectedValueOnce(new Error('Unavailable'))
+			.mockResolvedValueOnce([{ id: 'fixture', device_name: 'Office laptop', created_at: '2026-05-01T12:00:00Z' }]);
+		mocks.enrollPasskey.mockResolvedValueOnce(undefined);
+		render(Page);
+		const add = await screen.findByText('Add passkey');
+		await waitFor(() => expect(add.closest('button')).toBeEnabled());
+		await fireEvent.click(add);
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText(/Office laptop/)).toBeVisible();
+		expect(mocks.enrollPasskey).toHaveBeenCalledTimes(1);
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(3);
+	});
+
+	it('discards an old identity’s delayed passkey metadata', async () => {
+		const pending = Promise.withResolvers<unknown[]>();
+		mocks.fetchPasskeyCredentials.mockReturnValueOnce(pending.promise);
+		render(Page);
+		await waitFor(() => expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(1));
+		mocks.user.update((user) => user && { ...user, userId: 83 });
+		await waitFor(() => expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2));
+		pending.resolve([{ id: 'old', device_name: 'Retired laptop', created_at: '2026-05-01T12:00:00Z' }]);
+		await pending.promise;
+		await waitFor(() => expect(screen.getByText(/no passkeys/i)).toBeVisible());
+		expect(screen.queryByText(/Retired laptop/)).toBeNull();
+	});
 
 	it('PASSKEY REGISTRATION: a gated begin opens the handoff, and the fresh proof retries with the token', async () => {
 		mocks.enrollPasskey
@@ -156,5 +223,119 @@ describe('settings page — v7 §3.1 possession handoff', () => {
 		mocks.user.set({ email: 'mallory@example.com', isAdmin: false, hasMailbox: true });
 		await waitFor(() => expect(screen.queryByText('MINE-ONLY')).toBeNull());
 		expect(screen.queryByTestId('mfa-reauth-form')).toBeNull();
+	});
+
+	it('does not let a stale passkey metadata success overwrite a remounted session', async () => {
+		const stale = Promise.withResolvers<unknown[]>();
+		mocks.fetchPasskeyCredentials.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([]);
+		const first = render(Page);
+		await waitFor(() => expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(1));
+		first.unmount();
+
+		render(Page);
+		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
+		await waitFor(() => expect(screen.getByText('Add passkey').closest('button')).toBeEnabled());
+
+		stale.resolve([{ id: 'retired-fixture', device_name: 'Retired fixture', created_at: '2026-05-01T12:00:00Z' }]);
+		await stale.promise;
+
+		await waitFor(() => {
+			expect(screen.getByText(/no passkeys/i)).toBeVisible();
+			expect(screen.queryByText(/Retired fixture/)).toBeNull();
+			expect(screen.queryByText(/could not load passkeys/i)).toBeNull();
+			expect(screen.queryByText(/loading passkeys/i)).toBeNull();
+			expect(screen.queryByTestId('mfa-reauth-form')).toBeNull();
+			expect(screen.getByText('Add passkey').closest('button')).toBeEnabled();
+			expect(screen.getByText('Set up authenticator')).toBeVisible();
+			expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
+		});
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenNthCalledWith(1, { requireList: true });
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenNthCalledWith(2, { requireList: true });
+		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+		expect(mocks.confirmTOTP).not.toHaveBeenCalled();
+		expect(mocks.beginMFAReauth).not.toHaveBeenCalled();
+		expect(mocks.beginTOTPRemoval).not.toHaveBeenCalled();
+		expect(mocks.removeTOTP).not.toHaveBeenCalled();
+		expect(mocks.provePossessionWebAuthn).not.toHaveBeenCalled();
+		expect(mocks.possessionTOTPProof).not.toHaveBeenCalled();
+	});
+
+	it('does not let a stale passkey metadata rejection overwrite a remounted session', async () => {
+		const stale = Promise.withResolvers<unknown[]>();
+		mocks.fetchPasskeyCredentials.mockReturnValueOnce(stale.promise).mockResolvedValueOnce([]);
+		const first = render(Page);
+		await waitFor(() => expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(1));
+		first.unmount();
+
+		render(Page);
+		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
+		await waitFor(() => expect(screen.getByText('Add passkey').closest('button')).toBeEnabled());
+
+		stale.reject(new Error('stale offline metadata'));
+		await expect(stale.promise).rejects.toThrow('stale offline metadata');
+
+		await waitFor(() => {
+			expect(screen.getByText(/no passkeys/i)).toBeVisible();
+			expect(screen.queryByText(/could not load passkeys/i)).toBeNull();
+			expect(screen.queryByText(/loading passkeys/i)).toBeNull();
+			expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+			expect(screen.queryByTestId('mfa-reauth-form')).toBeNull();
+			expect(screen.getByText('Add passkey').closest('button')).toBeEnabled();
+			expect(screen.getByText('Set up authenticator')).toBeVisible();
+			expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
+		});
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenNthCalledWith(1, { requireList: true });
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenNthCalledWith(2, { requireList: true });
+		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+		expect(mocks.confirmTOTP).not.toHaveBeenCalled();
+		expect(mocks.beginMFAReauth).not.toHaveBeenCalled();
+		expect(mocks.beginTOTPRemoval).not.toHaveBeenCalled();
+		expect(mocks.removeTOTP).not.toHaveBeenCalled();
+		expect(mocks.provePossessionWebAuthn).not.toHaveBeenCalled();
+		expect(mocks.possessionTOTPProof).not.toHaveBeenCalled();
+	});
+
+	it('keeps Retry reachable for an HTTP 200 malformed passkey list until a valid empty read confirms zero', async () => {
+		let responseBody: unknown = {};
+		const fetchMock = vi.fn(async () =>
+			new Response(JSON.stringify(responseBody), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		vi.stubGlobal('fetch', fetchMock);
+		const actualAuth = await vi.importActual<typeof import('$lib/stores/auth')>('$lib/stores/auth');
+		mocks.fetchPasskeyCredentials.mockImplementation(actualAuth.fetchPasskeyCredentials);
+
+		render(Page);
+
+		expect(await screen.findByText(/could not load passkeys/i)).toBeVisible();
+		expect(screen.queryByText(/no passkeys/i)).toBeNull();
+		expect(screen.getByText('Add passkey').closest('button')).toBeDisabled();
+		expect(screen.queryByTestId('mfa-reauth-form')).toBeNull();
+		const retry = screen.getByRole('button', { name: 'Retry' });
+		expect(retry).toBeVisible();
+
+		responseBody = { credentials: [] };
+		await fireEvent.click(retry);
+
+		expect(await screen.findByText(/no passkeys/i)).toBeVisible();
+		expect(screen.queryByText(/could not load passkeys/i)).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		await waitFor(() => expect(screen.getByText('Add passkey').closest('button')).toBeEnabled());
+		expect(screen.getByText('Set up authenticator')).toBeVisible();
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenCalledTimes(2);
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenNthCalledWith(1, { requireList: true });
+		expect(mocks.fetchPasskeyCredentials).toHaveBeenNthCalledWith(2, { requireList: true });
+		expect(mocks.enrollPasskey).not.toHaveBeenCalled();
+		expect(mocks.setupTOTP).not.toHaveBeenCalled();
+		expect(mocks.confirmTOTP).not.toHaveBeenCalled();
+		expect(mocks.beginMFAReauth).not.toHaveBeenCalled();
+		expect(mocks.beginTOTPRemoval).not.toHaveBeenCalled();
+		expect(mocks.removeTOTP).not.toHaveBeenCalled();
+		expect(mocks.provePossessionWebAuthn).not.toHaveBeenCalled();
+		expect(mocks.possessionTOTPProof).not.toHaveBeenCalled();
 	});
 });

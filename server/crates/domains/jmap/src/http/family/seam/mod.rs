@@ -44,6 +44,20 @@ pub(super) fn parse_rfc3339(raw: &str) -> Option<String> {
     ))
 }
 
+/// The shared parser validates with rfc3339::parse_strict before converting
+/// the supplied offset. Refuse unsupported dates and sub-microsecond values
+/// before comparing instants at the PostgreSQL timestamp resolution.
+pub(super) fn availability_micros(raw: &str) -> Option<i64> {
+    let (local, _, instant) = go_time::parse_rfc3339_jiff(raw)?;
+    if local.year() < 1
+        || instant.to_zoned(jiff::tz::TimeZone::UTC).year() < 1
+        || instant.subsec_nanosecond() % 1_000 != 0
+    {
+        return None;
+    }
+    Some(instant.as_microsecond())
+}
+
 /// Family statements always name a catalog entry. The tests resolve each
 /// name back to SQL and verify the actor and operation guards.
 macro_rules! read_sql {

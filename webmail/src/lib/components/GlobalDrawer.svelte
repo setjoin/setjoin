@@ -21,6 +21,7 @@
 		onToggleTheme?: () => void;
 		onSignOut: () => void;
 		onClose: () => void;
+		appBadges?: Partial<Record<AppId, number>>;
 		settingsBadge?: number;
 		guest?: boolean;
 	}
@@ -37,6 +38,7 @@
 		onToggleTheme,
 		onSignOut,
 		onClose,
+		appBadges,
 		settingsBadge = 0,
 		guest = false,
 	}: Props = $props();
@@ -59,6 +61,12 @@
 		onNavigate(path);
 		onClose();
 	}
+
+	function badgeLabel(label: string, count?: number) {
+		return count && count > 0
+			? t('shell.view_pending', { label, count: String(count) })
+			: label;
+	}
 </script>
 
 {#if open}
@@ -66,18 +74,24 @@
 	<div class="sj-drawer-backdrop" onclick={onClose} aria-hidden="true"></div>
 
 	<!-- Drawer panel -->
-	<div class="sj-drawer" role="dialog" aria-modal="true" aria-label="Navigation menu" tabindex="-1" use:focusTrap={{ onEscape: () => onClose() }}>
+	<div class="sj-drawer" role="dialog" aria-modal="true" aria-label={t('shell.view_menu')} tabindex="-1" use:focusTrap={{ onEscape: () => onClose() }}>
 		<!-- App rows -->
 		{#each visibleApps as app (app.id)}
 			{@const isActive = activeApp === app.id}
 			<button
 				class="sj-drawer-row"
 				class:is-active={isActive}
+				aria-label={badgeLabel(appLabel(app.id), appBadges?.[app.id])}
 				aria-current={isActive ? 'page' : undefined}
 				onclick={() => handleRowClick(app.path)}
 			>
 				<Icon name={app.icon} size={17} strokeWidth={1.75} />
 				<span>{appLabel(app.id)}</span>
+				{#if (appBadges?.[app.id] ?? 0) > 0}
+					<span class="sj-drawer-badge" aria-hidden="true">
+						{(appBadges?.[app.id] ?? 0) > 99 ? '99+' : appBadges?.[app.id]}
+					</span>
+				{/if}
 			</button>
 		{/each}
 
@@ -86,7 +100,7 @@
 		<!-- Admin rows (only when non-empty) -->
 		{#if visibleAdmin.length > 0}
 			{#each visibleAdmin as admin (admin.id)}
-				{@const isActive = activeApp === admin.id}
+				{@const isActive = activeApp === `admin:${admin.id}`}
 				<button
 					class="sj-drawer-row"
 					class:is-active={isActive}
@@ -114,11 +128,17 @@
 
 		{#if !guestSession}
 			<!-- Settings row -->
-			<button class="sj-drawer-row" onclick={() => handleRowClick('/settings')}>
+			<button
+				class="sj-drawer-row"
+				class:is-active={activeApp === 'settings'}
+				aria-label={badgeLabel(t('app.settings'), settingsBadge)}
+				aria-current={activeApp === 'settings' ? 'page' : undefined}
+				onclick={() => handleRowClick('/settings')}
+			>
 				<Icon name="Settings" size={17} strokeWidth={1.75} />
 				<span>{t('app.settings')}</span>
 				{#if settingsBadge > 0}
-					<span class="sj-drawer-badge" data-testid="settings-drawer-badge">
+					<span class="sj-drawer-badge" data-testid="settings-drawer-badge" aria-hidden="true">
 						{settingsBadge > 99 ? '99+' : settingsBadge}
 					</span>
 				{/if}

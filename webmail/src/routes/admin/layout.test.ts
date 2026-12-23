@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet, mount, tick, unmount } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
@@ -10,6 +11,21 @@ import type { ConsoleId } from '$lib/admin/consoles';
 import type { JmapSession } from '$lib/types/jmap';
 import AdminLayout from './+layout.svelte';
 import MyRolesPage from './(access)/my-roles/+page.svelte';
+const initialPath = Object.getOwnPropertyDescriptor(page.url, 'pathname');
+afterAll(() => {
+	if (initialPath) Object.defineProperty(page.url, 'pathname', initialPath);
+	else Reflect.deleteProperty(page.url, 'pathname');
+});
+
+const routePath = new SvelteMap<string, string>();
+// Make the mocked page URL reactive so route changes in tests drive layout effects.
+Object.defineProperty(page.url, 'pathname', {
+	configurable: true,
+	get: () => routePath.get('pathname') ?? '/inbox',
+	set: (value: string) => {
+		routePath.set('pathname', value);
+	},
+});
 
 const selfService = '/admin/my-roles';
 const member: AuthUser = { email: 'member@example.test', userId: 17, isAdmin: false, hasMailbox: true };
@@ -197,5 +213,74 @@ describe('authenticated my-roles entry', () => {
 		await tick();
 		expect(screen.queryByText('Audit operator')).not.toBeInTheDocument();
 		expectNoConsole();
+	});
+
+	it('returns focus to the menu trigger after an unfocused touch-style open and Escape', async () => {
+		jmapSession.set(session(['access']));
+		stubFetchRoutes([[/\/api\/admin\/me\/roles$/, []]]);
+		open();
+		const trigger = await screen.findByRole('button', { name: /open admin menu/i });
+		await fireEvent.click(trigger);
+		const drawer = await screen.findByRole('dialog');
+		expect(drawer).toHaveFocus();
+		const signOut = within(drawer).getByRole('button', { name: 'Sign out' });
+		expect(signOut).toHaveTextContent('Sign out');
+		await fireEvent.keyDown(drawer, { key: 'Escape' });
+		await tick();
+		expect(trigger).toHaveFocus();
+	});
+
+	it('closes the mobile admin drawer and returns focus to its trigger after switching console', async () => {
+		jmapSession.set(session(['access', 'mail']));
+		open('/admin/roles');
+		const trigger = await screen.findByRole('button', { name: /open admin menu/i });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const drawer = await screen.findByRole('dialog');
+		expect(drawer).toHaveFocus();
+		const mailTab = within(drawer).getByRole('button', { name: /^mail/i });
+		await fireEvent.click(mailTab);
+		expect(goto).toHaveBeenCalledWith('/admin');
+		await tick();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(trigger).toHaveFocus();
+	});
+	it('marks only the most specific sidebar item current for system paths and follows a path change into the mail console', async () => {
+		jmapSession.set(session(['system', 'mail']));
+		open('/admin/system');
+
+		let nav = await screen.findByRole('navigation');
+		let systemLink = await within(nav).findByRole('button', { name: /^system$/i });
+		const welcomeLink = await within(nav).findByRole('button', { name: /welcome email/i });
+		expect(systemLink).toHaveAttribute('aria-current', 'true');
+		expect(welcomeLink).not.toHaveAttribute('aria-current');
+		expect(
+			within(nav).getAllByRole('button').filter((link) => link.getAttribute('aria-current') === 'true')
+		).toHaveLength(1);
+
+		page.url.pathname = '/admin/system/welcome-email';
+		await waitFor(() => {
+			nav = screen.getByRole('navigation');
+			expect(within(nav).getByRole('button', { name: /welcome email/i })).toHaveAttribute('aria-current', 'true');
+		});
+
+		nav = screen.getByRole('navigation');
+		systemLink = within(nav).getByRole('button', { name: /^system$/i });
+		expect(systemLink).not.toHaveAttribute('aria-current');
+		expect(
+			within(nav).getAllByRole('button').filter((link) => link.getAttribute('aria-current') === 'true')
+		).toHaveLength(1);
+
+		page.url.pathname = '/admin/queue';
+		await waitFor(() => {
+			expect(screen.getByRole('navigation')).toHaveTextContent(/queue/i);
+		});
+
+		nav = screen.getByRole('navigation');
+		const queueLink = within(nav).getByRole('button', { name: /^queue$/i });
+		expect(queueLink).toHaveAttribute('aria-current', 'true');
+		expect(
+			within(nav).getAllByRole('button').filter((link) => link.getAttribute('aria-current') === 'true')
+		).toHaveLength(1);
 	});
 });

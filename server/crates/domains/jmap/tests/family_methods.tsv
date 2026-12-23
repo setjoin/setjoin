@@ -16,6 +16,7 @@ CalendarEvent/get	true	false	false
 CalendarEvent/getShared	true	false	false
 CalendarEvent/import	true	true	false
 CalendarEvent/query	true	false	false
+CalendarEvent/queryAvailability	true	false	false
 CalendarEvent/queryFreeSlots	true	false	false
 CalendarEvent/resourceList	true	false	false
 CalendarEvent/rsvp	true	true	false

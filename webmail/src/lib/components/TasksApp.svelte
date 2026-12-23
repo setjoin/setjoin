@@ -1424,9 +1424,9 @@
 
 	function statusColumnBorderColor(status: string): string {
 		switch (status) {
-			case 'in-progress': return 'var(--accent)';
+			case 'in-progress': return 'var(--link)';
 			case 'completed': return 'var(--success-fg)';
-			case 'cancelled': return 'var(--text-disabled)';
+			case 'cancelled': return 'var(--text-secondary)';
 			default: return 'var(--info-fg)';
 		}
 	}
@@ -2367,7 +2367,7 @@
 
 	.assigned-provenance {
 		font-size: var(--text-sm);
-		color: var(--text-caption);
+		color: var(--text-secondary);
 		overflow-wrap: anywhere;
 	}
 
@@ -2570,7 +2570,7 @@
 
 	.due-date {
 		font-size: var(--text-xs);
-		color: var(--text-caption);
+		color: var(--text-secondary);
 	}
 
 	.due-date.overdue,
@@ -2665,6 +2665,7 @@
 	}
 
 	.list-title.done {
+		text-decoration: line-through;
 		color: var(--text-secondary);
 	}
 
@@ -2706,7 +2707,7 @@
 
 	.list-desc {
 		font-size: var(--text-xs);
-		color: var(--text-caption);
+		color: var(--text-secondary);
 		overflow-wrap: anywhere;
 	}
 
@@ -2724,8 +2725,8 @@
 	}
 
 	.status-in-progress {
-		background: var(--indigo-100);
-		color: var(--accent);
+		background: var(--accent-subtle);
+		color: var(--accent-fg-on-subtle);
 	}
 
 	.status-completed {
@@ -2901,7 +2902,7 @@
 	.detail-field .field-label,
 	.detail-description .field-label {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		font-weight: var(--weight-semibold);
 		display: block;
 		margin-bottom: 0.2rem;
@@ -2958,7 +2959,7 @@
 	.activity-loading,
 	.activity-empty {
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		padding: 0.5rem 0;
 	}
 
@@ -2996,7 +2997,7 @@
 
 	.activity-time {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		white-space: nowrap;
 	}
 
@@ -3054,9 +3055,9 @@
 		border: 0;
 		border-radius: var(--radius-sm);
 		background: transparent;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		font-family: var(--font-sans);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		text-align: start;
 		cursor: pointer;
 	}
