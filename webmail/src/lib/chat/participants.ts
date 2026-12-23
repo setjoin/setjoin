@@ -65,6 +65,7 @@ export async function searchParticipants(
 		if (signal.aborted) fail('Participant search was aborted');
 		if (!current()) fail('Participant search is no longer current');
 		if (isRecord(error) && (error.status === 401 || error.status === 403)) throw new DirectoryAccessError(error.status);
+		if (error instanceof Error && error.message === 'device_blocked') throw new DirectoryAccessError(403);
 		fail('Participant search failed');
 	}
 	if (signal.aborted) fail('Participant search was aborted');
@@ -73,9 +74,14 @@ export async function searchParticipants(
 	if (!Array.isArray(responses) || responses.length !== 1) {
 		fail('Participant search returned an invalid response');
 	}
-	const reply = responses[0];
-	if (Array.isArray(reply) && reply.length === 3 && String(reply[0]) === 'error' &&
-		reply[2] === SEARCH_CALL_ID && reply[1]?.type === 'forbidden') throw new DirectoryAccessError(403);
+	const reply: unknown = responses[0];
+	if (Array.isArray(reply) && reply.length === 3 && reply[0] === 'error' &&
+		reply[2] === SEARCH_CALL_ID && isRecord(reply[1]) &&
+		(reply[1].type === 'forbidden' ||
+			reply[1].type === 'accountNotFound' ||
+			reply[1].type === 'unknownMethod')) {
+		throw new DirectoryAccessError(403);
+	}
 	if (!Array.isArray(reply) || reply.length !== 3 || reply[0] !== SEARCH_METHOD ||
 		reply[2] !== SEARCH_CALL_ID || !isRecord(reply[1])) {
 		fail('Participant search returned an invalid response');
