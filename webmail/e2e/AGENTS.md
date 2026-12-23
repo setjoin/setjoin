@@ -5,13 +5,14 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 ## DOX sections
 
 - [Stack and phase evidence](DOX.md#stack) and [local ports, cleanup and self-tests](DOX.md#local-stack-checks)
-- [Browser coverage details](DOX.md#browser-coverage-details) and [continuation documents](DOX.md#continuation-document)
+- [Browser coverage details](DOX.md#browser-coverage-details), [navigation checks](DOX.md#browser-navigation-checks) and [continuation documents](DOX.md#continuation-document)
 - [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria) and [nightly dates and phase timing](DOX.md#offline-nightly-review)
 - [Evidence review](DOX.md#evidence-review) checks simulated purges, holds and selected MBOX bytes
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures and isolated policy setup](DOX.md#seeded-fixtures-fixturesseedsql)
 - [Team actions](DOX.md#team-actions-901) — synthetic task, approval and Chat receipts on desktop and touch
 - [Approval workflows](DOX.md#approval-workflows) — isolated held mail, signed confirmation and policy persistence
+- [Migration receipts](DOX.md#migration-receipts) — synthetic setup and recovery
 - [Calendar availability](DOX.md#calendar-availability) and [import receipts](DOX.md#calendar-import-receipts) with the four-event sample
 - [The rules that keep the suite deterministic, including personal and admin policy replay](DOX.md#the-rules-that-keep-the-suite-deterministic)
 - [Helpers (helpers.ts)](DOX.md#helpers-helpersts)
