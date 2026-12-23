@@ -1,6 +1,6 @@
 import { derived } from 'svelte/store';
 import { adminConsoles, adminPermissions, authenticated, authGeneration, authInitializing, impersonating, user } from '$lib/stores/auth';
-import { isGuestSession, sessionResolved } from '$lib/stores/session';
+import { discoveryRevision, isGuestSession, sessionResolved } from '$lib/stores/session';
 
 export interface MailScope {
 	signal: AbortSignal;
@@ -19,11 +19,11 @@ export function canChooseOwner(scope: MailScope) {
 }
 
 const identity = derived(
-	[authenticated, authInitializing, authGeneration, user, impersonating, isGuestSession, sessionResolved, adminConsoles, adminPermissions],
-	([signedIn, loading, generation, actor, delegated, guest, settled, consoles, grants]) => ({
+	[authenticated, authInitializing, authGeneration, user, impersonating, isGuestSession, sessionResolved, adminConsoles, adminPermissions, discoveryRevision],
+	([signedIn, loading, generation, actor, delegated, guest, settled, consoles, grants, revision]) => ({
 		ready: !loading && signedIn && !!actor && actor.accountType !== 'guest' && !guest && settled && consoles.includes('mail'),
 		key: JSON.stringify([signedIn, loading, generation, actor?.userId, actor?.email, actor?.accountType, actor?.isAdmin,
-			delegated, guest, settled, [...consoles].sort(), [...grants].sort()]),
+			delegated, guest, settled, revision, [...consoles].sort(), [...grants].sort()]),
 		grants
 	})
 );

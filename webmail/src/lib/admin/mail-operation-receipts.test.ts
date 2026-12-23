@@ -208,6 +208,7 @@ const liveRequest = { stillCurrent: () => true };
 const requestModes: Array<[string, Parameters<typeof adminUserList>[3]]> = [
   ["without request options", undefined],
   ["with live request options", liveRequest],
+  ["with a caller signal", new AbortController().signal],
 ];
 const invalidIds = [0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1];
 const user: AdminUser = {

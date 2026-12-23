@@ -191,20 +191,24 @@ export interface AdminUser {
   isSelf: boolean;
 }
 
+function asMailRequest(request?: MailRequest | AbortSignal): MailRequest | undefined {
+  if (!request) return undefined;
+  return "aborted" in request ? { signal: request } : request;
+}
+
 export async function adminUserList(
   q?: string,
   limit = 50,
   offset = 0,
-  request?: MailRequest,
+  request?: MailRequest | AbortSignal,
 ): Promise<AdminUser[]> {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
   params.set("limit", String(limit));
   params.set("offset", String(offset));
-  const rows = await mailJson<AdminUser[] | null>("/admin/users?" + params.toString(), request, 200);
-  // Go marshals a nil slice as `null` — normalize so an empty result (e.g. a
-  // non-matching ?q= filter) doesn't wedge the page render on users.length.
-  return request ? requireRows(rows ?? [], row => typeof row.email === "string") : rows ?? [];
+  const rows = await mailJson<AdminUser[] | null>("/admin/users?" + params.toString(), asMailRequest(request), 200);
+  // Older servers can encode an empty user list as null.
+  return requireRows(rows ?? [], row => typeof row.email === "string");
 }
 
 export async function adminUserCreate(data: {
@@ -955,17 +959,17 @@ export interface AdminFolder {
 export async function adminMailboxList(
   q?: string,
   userId?: number,
-  request?: MailRequest,
+  request?: MailRequest | AbortSignal,
 ): Promise<AdminMailbox[]> {
   const sp = new URLSearchParams();
   if (q) sp.set("q", q);
   if (userId) sp.set("user_id", String(userId));
-  const result = await mailJson<AdminMailbox[]>("/admin/mailboxes?" + sp.toString(), request, 200);
-  if (!request) return result;
+  const result = await mailJson<AdminMailbox[]>("/admin/mailboxes?" + sp.toString(), asMailRequest(request), 200);
   return requireRows(result, row => typeof row.email === "string" && row.email.trim().length > 0
     && typeof row.displayName === "string" && typeof row.userEmail === "string"
     && (row.userId === null || validId(row.userId)) && typeof row.enabled === "boolean"
-    && Number.isSafeInteger(row.usedBytes) && Number.isSafeInteger(row.quotaBytes));
+    && Number.isSafeInteger(row.usedBytes) && row.usedBytes >= 0
+    && Number.isSafeInteger(row.quotaBytes) && row.quotaBytes >= 0);
 }
 
 export async function adminMailboxCreate(data: {

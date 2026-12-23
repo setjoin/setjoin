@@ -1184,6 +1184,12 @@ gateway.
 
 ### Exchange replacement assessment
 
+A new discovery session retires open mailbox dialogs and assessment
+results even when the new grants match. The shared account pickers
+validate rows whether or not the caller provides cancellation options.
+An older server can still return a null user list to indicate no matches.
+Nonpositive identifiers and negative byte counts are invalid.
+
 The [assessment console](src/routes/admin/(mail)/exchange-replacement/+page.svelte)
 keeps six views and all 31 registry outcomes. The interface uses the active
 locale. Document language selects the English or Chinese registry wording.
