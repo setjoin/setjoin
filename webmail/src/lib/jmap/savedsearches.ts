@@ -16,8 +16,17 @@ function assertOk(resp: JmapMethodResponse): JmapMethodResponse {
 	return resp;
 }
 
-/** Normalize a raw saved-search row (ids may be numbers server-side). */
-function normalize(row: SavedSearch): SavedSearch {
+/** Validate and normalize a raw saved-search row. */
+function normalize(row: unknown): SavedSearch {
+	if (typeof row !== 'object' || row === null || Array.isArray(row) ||
+		!('id' in row) || !(typeof row.id === 'string' && row.id.trim() ||
+			typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0) ||
+		!('name' in row) || typeof row.name !== 'string' ||
+		!('query' in row) || typeof row.query !== 'string' ||
+		!('position' in row) || typeof row.position !== 'number' ||
+		!Number.isSafeInteger(row.position) || row.position < 0) {
+		throw new Error('Malformed saved search row');
+	}
 	return { id: String(row.id), name: row.name, query: row.query, position: row.position };
 }
 
@@ -31,8 +40,14 @@ export async function savedSearchList(stillCurrent?: () => boolean): Promise<Sav
 		undefined,
 		stillCurrent,
 	);
-	const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
-	return ((resp.list as SavedSearch[]) ?? []).map(normalize);
+	const [method, value, callId] = data.methodResponses[0];
+	const resp = assertOk(value as JmapMethodResponse);
+	if (data.methodResponses.length !== 1 || method !== 'SavedSearch/list' || callId !== '0' ||
+		typeof resp.accountId !== 'string' || resp.accountId !== accountId ||
+		!Array.isArray(resp.list)) {
+		throw new Error('Unexpected saved search response');
+	}
+	return resp.list.map(normalize);
 }
 
 /** Create a saved search from a name + raw query string. Returns the created row. */
@@ -55,15 +70,11 @@ export async function savedSearchSet(
 		typeof resp.accountId !== 'string' || resp.accountId !== accountId) {
 		throw new Error('Unexpected saved search response');
 	}
-	const row: unknown = resp.created;
-	if (typeof row !== 'object' || row === null || Array.isArray(row) ||
-		!('id' in row) || !(typeof row.id === 'string' && row.id.trim() ||
-			typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0) ||
-		!('name' in row) || row.name !== name || !('query' in row) || row.query !== query ||
-		!('position' in row) || typeof row.position !== 'number' || !Number.isSafeInteger(row.position) || row.position < 0) {
+	const row = normalize(resp.created);
+	if (row.name !== name || row.query !== query) {
 		throw new Error('Saved search was not confirmed');
 	}
-	return { id: String(row.id), name, query, position: row.position };
+	return row;
 }
 
 /** Delete a saved search by id. */

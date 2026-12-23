@@ -358,6 +358,9 @@ The personal Save search dialog holds the original query and typed name.
 Enter submits once. Cancel and Escape keep the query without submitting.
 A rejected save leaves the name in place and Retry repeats that save.
 A stale response cannot dismiss a later dialog in another mailbox.
+The list response must match the request, account and saved search format.
+If the refresh fails after a confirmed save, the current mailbox keeps
+the confirmed row and existing entries without repeating the write.
 Selecting a saved row reruns the recorded query in All Mail.
 
 Move to Trash requires a single applicable Trash mailbox and the current

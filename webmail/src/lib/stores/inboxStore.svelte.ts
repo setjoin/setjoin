@@ -535,8 +535,18 @@ export class InboxStore {
 	/** Save the current raw search under `name`, then reload the saved-search list. */
 	async saveSearch(name: string, query = this.rawSearch, current: () => boolean = () => true): Promise<void> {
 		if (this.accountOverride || !current()) return;
-		await savedSearchSet(name, query, current);
-		if (current()) await this.loadSavedSearches(current);
+		const created = await savedSearchSet(name, query, current);
+		if (!current()) return;
+		try {
+			const saved = await savedSearchList(current);
+			if (current()) this.savedSearches = saved;
+		} catch {
+			// The write is confirmed. Keep it available without replaying the create.
+			if (current()) {
+				const others = this.savedSearches.filter((s) => s.id !== created.id);
+				this.savedSearches = [...others, created];
+			}
+		}
 	}
 
 	/** Delete a saved search, then reload the list. */

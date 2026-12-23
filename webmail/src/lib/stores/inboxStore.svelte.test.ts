@@ -548,7 +548,7 @@ describe('InboxStore — saved-search folders', () => {
 		expect(s.savedSearches).toEqual([existing, created]);
 		s.view = 'inbox';
 		s.tagFilter = 'mb-finance';
-		s.selectSavedSearch(s.savedSearches[1]!);
+		s.selectSavedSearch(s.savedSearches[1]);
 		expect(s.rawSearch).toBe('tag:finance');
 		expect(s.view).toBe('all');
 		expect(s.tagFilter).toBeNull();
