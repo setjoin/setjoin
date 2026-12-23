@@ -896,7 +896,7 @@ describe('ChatApp', () => {
 		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
 		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable');
 		expect(input).toHaveValue(' one@example.test ');
-		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test', expect.any(Function));
+		expect(openFederatedDM).toHaveBeenCalledWith('one@example.test', expect.any(Function));
 		expect(lookup).toHaveBeenCalledTimes(1);
 		expect(openDM).not.toHaveBeenCalled();
 		await fireEvent.click(dialog.getByRole('button', { name: 'In this organization' }));
