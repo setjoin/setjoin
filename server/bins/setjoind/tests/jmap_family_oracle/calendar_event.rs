@@ -1,6 +1,114 @@
 use super::*;
 
 impl<'a> Call<'a> {
+    // Fixed instants and scores from the synthetic schedules, independent of
+    // the SQL projection. Matching the entire document rejects extra fields.
+    fn availability(&self) -> Result<Answer<'a>> {
+        let time = |at: &str| format!("2020-06-{at}:00+00:00");
+        let span = |start: &str, end: &str| json!({"start":time(start),"end":time(end)});
+        let known =
+            |index: usize, busy: Vec<Value>| json!({"index":index,"state":"known","busy":busy});
+        let unknown = |index: usize| json!({"index":index,"state":"unknown"});
+        let window = |start: &str, end: &str, people: Vec<Value>| json!({"start":time(start),"end":time(end),"people":people});
+        let slot = |index: usize, start: &str, end: &str, score: f64, minutes: i32| {
+            json!({"windowIndex":index,"start":time(start),"end":time(end),"score":score,
+                   "contiguousFreeMinutes":minutes,"conflictCount":0})
+        };
+        let mut duration = 30;
+        let mut windows = Vec::new();
+        let mut slots = Vec::new();
+        match self.case.kind {
+            "availability-ranked" | "availability-mixed" => {
+                let first = known(0, vec![span("15T09:00", "15T09:15")]);
+                let busy = vec![span("15T09:15", "15T09:30")];
+                let people = if self.case.kind == "availability-ranked" {
+                    slots = vec![
+                        slot(0, "15T09:45", "15T10:15", 70.0, 75),
+                        slot(0, "15T10:00", "15T10:30", 70.0, 75),
+                        slot(0, "15T10:15", "15T10:45", 70.0, 75),
+                        slot(0, "15T09:30", "15T10:00", 61.7, 75),
+                    ];
+                    vec![first, known(1, busy), known(2, vec![])]
+                } else {
+                    vec![
+                        first,
+                        known(1, vec![]),
+                        unknown(2),
+                        known(3, busy),
+                        unknown(4),
+                    ]
+                };
+                windows.push(window("15T09:00", "15T10:45", people));
+            }
+            "availability-self" => {
+                windows.push(window("15T23:45", "16T00:15", vec![known(0, vec![])]));
+                slots.push(slot(0, "15T23:45", "16T00:15", 53.3, 30));
+            }
+            "availability-unknown" | "availability-revoked" => {
+                let peer = if self.step == Step::Setup && self.case.kind == "availability-revoked" {
+                    slots.push(slot(0, "15T09:45", "15T10:15", 70.0, 30));
+                    known(1, vec![])
+                } else {
+                    unknown(1)
+                };
+                windows.push(window("15T09:45", "15T10:15", vec![known(0, vec![]), peer]));
+            }
+            "availability-later" => {
+                windows.push(window(
+                    "15T09:00",
+                    "15T17:00",
+                    vec![
+                        known(0, vec![]),
+                        known(1, vec![span("15T09:00", "15T17:00")]),
+                    ],
+                ));
+                windows.push(window(
+                    "16T09:45",
+                    "16T10:15",
+                    vec![known(0, vec![]), known(1, vec![])],
+                ));
+                slots.push(slot(1, "16T09:45", "16T10:15", 70.0, 30));
+            }
+            "availability-max" => {
+                duration = 90;
+                let mut people = vec![known(0, vec![])];
+                people.extend((1..=32).map(unknown));
+                for (start, end) in [
+                    ("15T00:00", "16T02:00"),
+                    ("16T02:00", "16T03:30"),
+                    ("17T12:00", "17T13:30"),
+                    ("18T12:00", "18T13:30"),
+                    ("19T12:00", "19T13:30"),
+                    ("20T12:00", "20T13:30"),
+                    ("22T22:30", "23T00:00"),
+                ] {
+                    windows.push(window(start, end, people.clone()));
+                }
+            }
+            "availability-prefix" => {
+                windows.push(window("16T12:00", "16T17:00", vec![known(0, vec![])]));
+                windows.push(window("17T09:30", "17T10:15", vec![known(0, vec![])]));
+                slots.push(slot(1, "17T09:45", "17T10:15", 70.0, 45));
+                slots.push(slot(1, "17T09:30", "17T10:00", 61.7, 45));
+                let clock = |n: usize| format!("16T{:02}:{:02}", 12 + n / 4, 15 * (n % 4));
+                for (n, score) in [
+                    53.3, 53.3, 53.3, 45.0, 45.0, 45.0, 45.0, 36.7, 36.7, 36.7, 36.7, 28.3, 28.3,
+                    28.3, 28.3, 20.0, 20.0, 20.0,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    slots.push(slot(0, &clock(n), &clock(n + 2), score, 300));
+                }
+            }
+            _ => return Err("no availability expectation for this case".into()),
+        }
+        self.ok(
+            json!({"accountId":self.fx.a.mailbox.to_string(),"durationMinutes":duration,
+                       "windows":windows,"slots":slots}),
+        )
+    }
+
     pub(super) fn calendar_event(&self, e: &mut Effects) -> Result<Answer<'a>> {
         let fx = self.fx;
         let account = fx.a.mailbox.to_string();
@@ -14,6 +122,7 @@ impl<'a> Call<'a> {
                 "CalendarEvent/import" => "ics is required",
                 "CalendarEvent/freeBusy" => "invalid userIds[0]",
                 "CalendarEvent/queryFreeSlots" => "at least one userId is required",
+                "CalendarEvent/queryAvailability" => "Invalid availability request",
                 "CalendarEvent/rsvp" => "status must be accepted, tentative, or declined",
                 "CalendarEvent/counter" => "start and end are required",
                 "CalendarEvent/getShared" => "ownerEmail is required",
@@ -153,10 +262,29 @@ impl<'a> Call<'a> {
                 }
                 self.ok(json!({"accountId":fx.a.user.to_string(),"ownerEmail":e.mailbox(fx.f.mailbox)?["email"],"list":list}))
             }
+            "CalendarEvent/queryAvailability" => self.availability(),
             // This path takes mailbox IDs despite the parameter name.
             // User IDs are in a distinct range from both mailbox IDs.
             "CalendarEvent/freeBusy" => {
                 self.ok(json!([{"userId":fx.a.user.to_string(),"intervals":[]}]))
+            }
+            // #923: a past Monday with midpoint 00:00 UTC. Adjacent meetings
+            // leave 30 minutes. A midnight start blocks the last 15 minutes
+            // and costs one conflict penalty under the legacy score contract.
+            "CalendarEvent/queryFreeSlots" if self.case.kind == "midnight-adjacent" => {
+                self.ok(json!([{
+                    "start":"2020-06-15T23:45:00+00:00","end":"2020-06-16T00:15:00+00:00",
+                    "score":-13.3,"conflictCount":0,"contiguousFreeMinutes":30
+                }]))
+            }
+            "CalendarEvent/queryFreeSlots" if self.case.kind == "midnight-busy" => {
+                self.ok(json!([{
+                    "start":"2020-06-15T23:45:00+00:00","end":"2020-06-16T00:15:00+00:00",
+                    "score":-48.3,"conflictCount":1,"contiguousFreeMinutes":15
+                }]))
+            }
+            "CalendarEvent/queryFreeSlots" if self.case.kind == "working-hours-cutoff" => {
+                self.ok(json!([]))
             }
             "CalendarEvent/queryFreeSlots" => {
                 // Empty Monday, 09:00–17:00 UTC, five 30-minute candidates at

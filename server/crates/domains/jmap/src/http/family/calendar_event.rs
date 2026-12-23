@@ -78,6 +78,16 @@ pub(super) const METHODS: &[Method] = &[
         run: free_busy,
     },
     Method {
+        name: "CalendarEvent/queryAvailability",
+        capability: CAPABILITY,
+        app: "calendar",
+        gate: Gate::Personal,
+        account: true,
+        mutator: false,
+        state: false,
+        run: query_availability,
+    },
+    Method {
         name: "CalendarEvent/queryFreeSlots",
         capability: CAPABILITY,
         app: "calendar",
@@ -603,6 +613,306 @@ fn free_busy<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     })
 }
 
+// Availability is a separate personal read. The legacy free/busy routes
+// take mailbox IDs and cannot distinguish a denied read from an empty one.
+const MINUTE_US: i64 = 60_000_000;
+const SLOT_STRIDE_US: i64 = 15 * MINUTE_US;
+const MAX_SLOTS: usize = 20;
+
+fn invalid_availability() -> MethodError {
+    MethodError::new("invalidArguments", "Invalid availability request")
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Period {
+    start: i64,
+    end: i64,
+}
+
+impl Period {
+    fn parse(start: &str, end: &str) -> Option<Self> {
+        let start = seam::availability_micros(start)?;
+        let end = seam::availability_micros(end)?;
+        (start < end).then_some(Self { start, end })
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct RequestedWindow {
+    start: String,
+    end: String,
+}
+
+struct AvailabilityQuery {
+    account: String,
+    people: Vec<Option<i64>>,
+    windows: Vec<Period>,
+    windows_json: String,
+    minutes: i32,
+    zone: String,
+}
+
+impl AvailabilityQuery {
+    fn decode(raw: &str) -> Result<Self, MethodError> {
+        let args = decode(
+            raw,
+            &[
+                ("accountId", Kind::Str),
+                ("personIds", Kind::Raw),
+                ("windows", Kind::Raw),
+                ("durationMinutes", Kind::Int),
+                ("timeZone", Kind::Str),
+            ],
+        )
+        .map_err(|_| invalid_availability())?;
+        let minutes = match args.int("durationMinutes") {
+            n @ (15 | 30 | 45 | 60 | 90) => n as i32,
+            _ => return Err(invalid_availability()),
+        };
+        // PostgreSQL verifies membership in its actual time zone catalog.
+        let zone = args.str("timeZone");
+        if zone.len() > 128
+            || zone.split('/').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+'))
+            })
+        {
+            return Err(invalid_availability());
+        }
+        let roster: Vec<Option<String>> =
+            serde_json::from_str(args.raw("personIds").ok_or_else(invalid_availability)?)
+                .map_err(|_| invalid_availability())?;
+        if roster.len() > 32 {
+            return Err(invalid_availability());
+        }
+        let mut people = Vec::with_capacity(roster.len());
+        for entry in roster {
+            let Some(text) = entry else {
+                people.push(None);
+                continue;
+            };
+            let id = text.parse::<i64>().map_err(|_| invalid_availability())?;
+            if id <= 0 || id.to_string() != text || people.contains(&Some(id)) {
+                return Err(invalid_availability());
+            }
+            people.push(Some(id));
+        }
+        let requested: Vec<RequestedWindow> =
+            serde_json::from_str(args.raw("windows").ok_or_else(invalid_availability)?)
+                .map_err(|_| invalid_availability())?;
+        if !(1..=7).contains(&requested.len()) {
+            return Err(invalid_availability());
+        }
+        let mut windows: Vec<Period> = Vec::with_capacity(requested.len());
+        for w in &requested {
+            let span = Period::parse(&w.start, &w.end).ok_or_else(invalid_availability)?;
+            if span.start % MINUTE_US != 0
+                || span.end % MINUTE_US != 0
+                || span.end - span.start > 26 * 60 * MINUTE_US
+                || windows
+                    .last()
+                    .is_some_and(|previous| span.start < previous.end)
+                || windows
+                    .first()
+                    .is_some_and(|first| span.end - first.start > 8 * 24 * 60 * MINUTE_US)
+            {
+                return Err(invalid_availability());
+            }
+            windows.push(span);
+        }
+        // Re-encode only the two validated fields. Unknown JMAP extensions do
+        // not become inputs to the privileged calendar projection.
+        let windows_json =
+            serde_json::to_string(&requested).map_err(|_| MethodError::server_fail())?;
+        Ok(Self {
+            account: args.str("accountId").to_owned(),
+            people,
+            windows,
+            windows_json,
+            minutes,
+            zone: zone.to_owned(),
+        })
+    }
+
+    fn verify(&self, mailbox: i64, raw: &str) -> Result<(), MethodError> {
+        let result: AvailabilityResult =
+            seam::parse_json(raw.as_bytes()).map_err(|_| MethodError::server_fail())?;
+        if result.account_id != mailbox.to_string()
+            || result.duration_minutes != self.minutes
+            || result.windows.is_empty()
+            || result.windows.len() > self.windows.len()
+            || result.slots.len() > MAX_SLOTS
+        {
+            return Err(MethodError::server_fail());
+        }
+        let mut eligible = BTreeMap::new();
+        for (index, window) in result.windows.iter().enumerate() {
+            if eligible.len() >= MAX_SLOTS
+                || Period::parse(&window.start, &window.end).as_ref() != Some(&self.windows[index])
+                || window.people.len() != self.people.len() + 1
+            {
+                return Err(MethodError::server_fail());
+            }
+            self.check_coverage(index, window, &mut eligible)?;
+        }
+        if (eligible.len() < MAX_SLOTS && result.windows.len() != self.windows.len())
+            || result.slots.len() != eligible.len().min(MAX_SLOTS)
+        {
+            return Err(MethodError::server_fail());
+        }
+        let mut previous = None;
+        for slot in result.slots {
+            let span =
+                Period::parse(&slot.start, &slot.end).ok_or_else(MethodError::server_fail)?;
+            if slot.conflict_count != 0
+                || !slot.score.is_finite()
+                || span.end - span.start != i64::from(self.minutes) * MINUTE_US
+                || eligible.remove(&(slot.window_index, span.start))
+                    != Some(slot.contiguous_free_minutes)
+                || previous.is_some_and(|(score, at)| {
+                    slot.score > score || (slot.score == score && span.start <= at)
+                })
+            {
+                return Err(MethodError::server_fail());
+            }
+            previous = Some((slot.score, span.start));
+        }
+        Ok(())
+    }
+
+    // Validate the receipt's own coverage. The reducer alone authorizes the
+    // reads, expands events and scores slots. No extra database reads here.
+    fn check_coverage(
+        &self,
+        index: usize,
+        window: &CheckedWindow,
+        eligible: &mut BTreeMap<(usize, i64), i64>,
+    ) -> Result<(), MethodError> {
+        let bounds = &self.windows[index];
+        let mut complete = true;
+        let mut blocked = Vec::new();
+        for (ordinal, row) in window.people.iter().enumerate() {
+            match row {
+                PersonCoverage::Unknown { index } if *index == ordinal => complete = false,
+                PersonCoverage::Known { index, busy } if *index == ordinal => {
+                    if busy.len() > 256 || (ordinal > 0 && self.people[ordinal - 1].is_none()) {
+                        return Err(MethodError::server_fail());
+                    }
+                    let mut previous_end = None;
+                    for range in busy {
+                        let span = Period::parse(&range.start, &range.end)
+                            .ok_or_else(MethodError::server_fail)?;
+                        if span.start < bounds.start
+                            || span.end > bounds.end
+                            || previous_end.is_some_and(|prior| span.start <= prior)
+                        {
+                            return Err(MethodError::server_fail());
+                        }
+                        previous_end = Some(span.end);
+                        blocked.push(span);
+                    }
+                }
+                _ => return Err(MethodError::server_fail()),
+            }
+        }
+        if !complete {
+            return Ok(());
+        }
+
+        // A terminal boundary closes the last gap. Merge the individual
+        // people's overlaps when checking a slot's contiguous free minutes.
+        blocked.sort_unstable();
+        let mut left = bounds.start;
+        for busy in blocked.into_iter().chain([Period {
+            start: bounds.end,
+            end: bounds.end,
+        }]) {
+            let mut start = left + (bounds.start - left).rem_euclid(SLOT_STRIDE_US);
+            while start + i64::from(self.minutes) * MINUTE_US <= busy.start {
+                eligible.insert((index, start), (busy.start - left) / MINUTE_US);
+                start += SLOT_STRIDE_US;
+            }
+            left = left.max(busy.end);
+        }
+        Ok(())
+    }
+}
+
+// Every object in the result has a closed schema. In particular an unknown
+// row may contain neither busy spans nor a reason for withholding the data.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AvailabilityResult {
+    account_id: String,
+    duration_minutes: i32,
+    windows: Vec<CheckedWindow>,
+    slots: Vec<AvailableSlot>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckedWindow {
+    start: String,
+    end: String,
+    people: Vec<PersonCoverage>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
+enum PersonCoverage {
+    Known { index: usize, busy: Vec<BusySpan> },
+    Unknown { index: usize },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BusySpan {
+    start: String,
+    end: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AvailableSlot {
+    window_index: usize,
+    start: String,
+    end: String,
+    score: f64,
+    contiguous_free_minutes: i64,
+    conflict_count: i32,
+}
+
+fn query_availability<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
+    Box::pin(async move {
+        let request = AvailabilityQuery::decode(cx.args())?;
+        let scope = seam::resolve(cx, &request.account).await?;
+        let raw = read(
+            cx,
+            &scope,
+            read_sql!(FAMILY_CALENDAR_QUERY_AVAILABILITY),
+            &[
+                (&request.people, Type::INT8_ARRAY),
+                (&request.windows_json, Type::TEXT),
+                (&request.minutes, Type::INT4),
+                (&request.zone, Type::TEXT),
+            ],
+        )
+        .await
+        .map_err(|err| match err.kind.as_str() {
+            "invalidArguments" => invalid_availability(),
+            "forbidden" => MethodError::new("forbidden", "access denied"),
+            _ => MethodError::server_fail(),
+        })?;
+        request.verify(scope.id(), &raw)?;
+        Ok(Answer {
+            name: cx.method().name,
+            args: raw,
+        })
+    })
+}
+
 fn query_free_slots<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
@@ -912,8 +1222,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thirteen_methods_match_registry_contract() {
-        assert_eq!(METHODS.len(), 13);
+    fn fourteen_methods_match_registry_contract() {
+        assert_eq!(METHODS.len(), 14);
         let mut mutators = Vec::new();
         let mut state_methods = Vec::new();
         for m in METHODS {
@@ -939,6 +1249,150 @@ mod tests {
             ]
         );
         assert_eq!(state_methods, ["CalendarEvent/changes"]);
+    }
+
+    fn availability_fixture() -> (AvailabilityQuery, Value) {
+        let body = serde_json::json!({
+            "accountId":"41","windows":[{"start":"2020-06-16T09:30:00Z","end":"2020-06-16T10:45:00Z"}],
+            "personIds":["9007199254740993"],"durationMinutes":30,"timeZone":"UTC"
+        });
+        let query = AvailabilityQuery::decode(&body.to_string()).unwrap();
+        let receipt = serde_json::json!({
+            "accountId":"41","durationMinutes":30,"windows":[{
+                "start":"2020-06-16T09:30:00+00:00","end":"2020-06-16T10:45:00Z",
+                "people":[{"index":0,"state":"known","busy":[]},
+                          {"index":1,"state":"known","busy":[
+                              {"start":"2020-06-16T09:30:00Z","end":"2020-06-16T10:00:00Z"}]}]
+            }],
+            "slots":[
+                {"windowIndex":0,"start":"2020-06-16T10:00:00Z","end":"2020-06-16T10:30:00Z",
+                 "score":70.0,"contiguousFreeMinutes":45,"conflictCount":0},
+                {"windowIndex":0,"start":"2020-06-16T10:15:00Z","end":"2020-06-16T10:45:00Z",
+                 "score":70.0,"contiguousFreeMinutes":45,"conflictCount":0}
+            ]
+        });
+        (query, receipt)
+    }
+
+    #[test]
+    fn calendar_availability_validates_the_whole_read_before_publishing() {
+        let (query, valid) = availability_fixture();
+        assert_eq!(query.people, [Some(9_007_199_254_740_993)]);
+        let raw = valid.to_string();
+        assert_eq!(query.verify(41, &raw), Ok(()));
+        assert_eq!(query.verify(42, &raw), Err(MethodError::server_fail()));
+        for rejected in [
+            String::new(),
+            "null".to_owned(),
+            format!("{raw}{{}}"),
+            raw.replace(
+                r#""accountId":"41""#,
+                r#""accountId":"42","accountId":"41""#,
+            ),
+        ] {
+            assert_eq!(query.verify(41, &rejected), Err(MethodError::server_fail()));
+        }
+        for (path, value) in [
+            ("/durationMinutes", serde_json::json!(15)),
+            (
+                "/windows/0/start",
+                serde_json::json!("2020-06-16T09:15:00Z"),
+            ),
+            ("/windows/0/people/1/index", serde_json::json!(0)),
+            ("/windows/0/people/1/state", serde_json::json!("unknown")),
+            ("/windows/0/people/1/state", serde_json::json!("free")),
+            (
+                "/windows/0/people/1/busy/0/start",
+                serde_json::json!("2020-06-16T09:29:59Z"),
+            ),
+            (
+                "/windows/0/people/1/busy/0/end",
+                serde_json::json!("2020-06-16T10:00:00.000001Z"),
+            ),
+            (
+                "/windows/0/people/1/busy/0/end",
+                serde_json::json!("2020-06-16T09:30:00Z"),
+            ),
+            ("/slots/0/windowIndex", serde_json::json!(1)),
+            ("/slots/0/conflictCount", serde_json::json!(1)),
+            ("/slots/0/contiguousFreeMinutes", serde_json::json!(75)),
+            ("/slots/0/score", serde_json::json!(65)),
+            ("/slots/0/score", serde_json::json!("NaN")),
+            ("/slots/0/end", serde_json::json!("2020-06-16T10:31:00Z")),
+            ("/slots/1/end", serde_json::json!("2020-06-16T11:00:00Z")),
+            ("/slots/1", valid["slots"][0].clone()),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert_eq!(
+                query.verify(41, &bad.to_string()),
+                Err(MethodError::server_fail()),
+                "{path}"
+            );
+        }
+        let mut withheld = valid.clone();
+        withheld["windows"][0]["people"][1] = serde_json::json!({"index":1,"state":"unknown"});
+        assert_eq!(
+            query.verify(41, &withheld.to_string()),
+            Err(MethodError::server_fail())
+        );
+        withheld["slots"] = serde_json::json!([]);
+        assert_eq!(query.verify(41, &withheld.to_string()), Ok(()));
+        withheld["windows"][0]["people"][1]["reason"] = serde_json::json!("private");
+        assert_eq!(
+            query.verify(41, &withheld.to_string()),
+            Err(MethodError::server_fail())
+        );
+    }
+
+    #[test]
+    fn calendar_availability_rejects_partial_or_misaligned_results() {
+        let (mut query, valid) = availability_fixture();
+        for path in [
+            "",
+            "/windows/0",
+            "/windows/0/people/0",
+            "/windows/0/people/1/busy/0",
+            "/slots/0",
+        ] {
+            let mut extra = valid.clone();
+            extra.pointer_mut(path).unwrap()["title"] = serde_json::json!("private");
+            assert_eq!(
+                query.verify(41, &extra.to_string()),
+                Err(MethodError::server_fail())
+            );
+        }
+        for path in ["/windows", "/windows/0/people", "/slots"] {
+            let mut missing = valid.clone();
+            missing
+                .pointer_mut(path)
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            assert_eq!(
+                query.verify(41, &missing.to_string()),
+                Err(MethodError::server_fail())
+            );
+        }
+        let mut swapped = valid.clone();
+        swapped["slots"].as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(
+            query.verify(41, &swapped.to_string()),
+            Err(MethodError::server_fail())
+        );
+        let mut shifted = valid.clone();
+        shifted["slots"][0]["start"] = serde_json::json!("2020-06-16T10:01:00Z");
+        shifted["slots"][0]["end"] = serde_json::json!("2020-06-16T10:31:00Z");
+        assert_eq!(
+            query.verify(41, &shifted.to_string()),
+            Err(MethodError::server_fail())
+        );
+        query.people[0] = None;
+        assert_eq!(
+            query.verify(41, &valid.to_string()),
+            Err(MethodError::server_fail())
+        );
     }
 
     #[test]

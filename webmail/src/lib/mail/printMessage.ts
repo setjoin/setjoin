@@ -1,4 +1,5 @@
 import { renderEmailBodyHTML } from '$lib/sanitize';
+import { localeCode, t } from '$lib/i18n';
 import { escapeHtml, openPrintWindow } from '$lib/utils/printWindow';
 import type { Email } from '$lib/types/jmap';
 
@@ -24,7 +25,7 @@ export function printMessage(email: Email): void {
 	const fromName = from?.name || from?.email || '';
 	const fromEmail = from?.email || '';
 	const date = email.receivedAt ? new Date(email.receivedAt).toLocaleString() : '';
-	const subject = email.subject || '(no subject)';
+	const subject = email.subject || t('offline.conflict.no_subject');
 
 	const bodyHTML = renderEmailBodyHTML(email);
 	const body = bodyHTML || `<pre class="sj-print-text">${escapeHtml(email.bodyText || email.preview || '')}</pre>`;
@@ -34,10 +35,11 @@ export function printMessage(email: Email): void {
 		: escapeHtml(fromName);
 
 	const doc = `<!doctype html>
-<html>
+<html lang="${localeCode()}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(subject)}</title>
 <style>
   body { font-family: system-ui, sans-serif; color: #111; margin: 24px; }
@@ -46,15 +48,22 @@ export function printMessage(email: Email): void {
   .sj-print-meta { font-size: 13px; color: #555; }
   .sj-print-text { white-space: pre-wrap; font-family: inherit; font-size: 14px; }
   img { max-width: 100%; }
+  @media screen and (max-width: 767px) {
+    body { margin: 16px; overflow-wrap: anywhere; }
+    main pre { white-space: pre-wrap; }
+    main table { max-width: 100%; }
+  }
 </style>
 </head>
 <body>
+<main>
 <div class="sj-print-head">
-  <p class="sj-print-subject">${escapeHtml(subject)}</p>
+  <h1 class="sj-print-subject">${escapeHtml(subject)}</h1>
   <div class="sj-print-meta">${fromLine}</div>
   <div class="sj-print-meta">${escapeHtml(date)}</div>
 </div>
 ${body}
+</main>
 </body>
 </html>`;
 

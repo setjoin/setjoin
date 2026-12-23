@@ -256,7 +256,7 @@
 	}
 	.sj-sub {
 		margin: 2px 0 0;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-sm);
 	}
 	.sj-loading {
@@ -305,6 +305,6 @@
 		margin: 0;
 		max-width: 420px;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 </style>

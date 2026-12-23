@@ -436,7 +436,7 @@
     .sj-alert-danger { padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; font-size: var(--text-sm); background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-fg); }
     .sj-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
     .sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-secondary); font-weight: 600; border-bottom: 1px solid var(--border-default); white-space: nowrap; }
-    .sj-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+    .sj-table td { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); }
     .sj-mono { font-family: var(--font-mono); font-size: var(--text-xs); }
     .sj-actions { display: flex; gap: 2px; }
     .sj-inline-edit { display: flex; gap: 4px; align-items: center; }
