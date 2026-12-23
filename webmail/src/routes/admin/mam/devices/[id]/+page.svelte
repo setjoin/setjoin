@@ -119,11 +119,11 @@
 		void loadRegistry(next.routeId, scopeSeq);
 		void loadHistory(next.routeId, scopeSeq);
 	}
-	async function loadRegistry(id: number, token: number) {
+	async function loadRegistry(id: number, capturedScope: number) {
 		const request = ++registrySeq;
 		const keyAtStart = scope.key;
 		const currentRegistry = () =>
-			token === scopeSeq &&
+			capturedScope === scopeSeq &&
 			request === registrySeq &&
 			scope.key === keyAtStart &&
 			scope.routeId === id &&
@@ -142,11 +142,11 @@
 			registry = { kind: 'error' };
 		}
 	}
-	async function loadHistory(id: number, token: number) {
+	async function loadHistory(id: number, capturedScope: number) {
 		const request = ++historySeq;
 		const keyAtStart = scope.key;
 		const currentHistory = () =>
-			token === scopeSeq &&
+			capturedScope === scopeSeq &&
 			request === historySeq &&
 			scope.key === keyAtStart &&
 			scope.routeId === id &&
@@ -219,11 +219,11 @@
 			}
 			override = pendingOverride;
 		}
-		const token = scopeSeq;
+		const capturedScope = scopeSeq;
 		const key = scope.key;
 		const pending = pendingOverride;
 		const stillCurrentAction = () =>
-			token === scopeSeq &&
+			capturedScope === scopeSeq &&
 			key === scope.key &&
 			targetId === scope.routeId &&
 			!scope.loading &&

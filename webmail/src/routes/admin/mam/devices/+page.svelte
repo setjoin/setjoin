@@ -54,6 +54,18 @@
 	function unresolved(id: number): boolean {
 		return outcomes.some((item) => item.id === id && item.status === 'unconfirmed');
 	}
+	function reconcileOutcomes(registry: MAMDevice[]) {
+		const present = new SvelteSet(registry.map((device) => device.id));
+		const next: OutcomeRow[] = [];
+		for (const outcome of outcomes) {
+			if (outcome.status === 'rejected' && !present.has(outcome.id)) {
+				next.push({ ...outcome, status: 'unavailable' });
+			} else if (outcome.status === 'unconfirmed' || outcome.status === 'unavailable' || present.has(outcome.id)) {
+				next.push(outcome);
+			}
+		}
+		outcomes = next;
+	}
 
 	function labelOf(d: MAMDevice): string {
 		return d.device_name.trim() || t('admin.device_review.unnamed');
@@ -110,8 +122,8 @@
 			if (!currentRequest()) return false;
 			const list = readRegistry(raw);
 			devices = list; total = list.length; selectedIds.clear();
-			// A refreshed list has no authoritative lock state. It cannot settle a lost receipt.
-			outcomes = outcomes.filter((outcome) => list.some((device) => device.id === outcome.id));
+			// A refreshed list has no authoritative lock state and never verifies an unknown outcome.
+			reconcileOutcomes(list);
 			return true;
 		} catch (error) {
 			if (!currentRequest()) return false;
@@ -212,12 +224,6 @@
 			const ok = await loadRegistry();
 			if (!ok || access.key !== keyAtStart || !access.write || receiptAction !== action) return;
 			const present = rejectedIds.filter((id) => filteredDevices.some((d) => d.id === id));
-			for (const id of rejectedIds) {
-				if (!present.includes(id)) {
-					const existing = outcomes.find((o) => o.id === id);
-					if (existing) setOutcome({ ...existing, status: 'unavailable' });
-				}
-			}
 			if (present.length > 0) confirmation = { action, ids: present };
 		} finally {
 			if (retrySequence === loadSequence) retrying = false;

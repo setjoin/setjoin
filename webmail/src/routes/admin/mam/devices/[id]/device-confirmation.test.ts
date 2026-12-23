@@ -313,12 +313,13 @@ describe('device confirmation', () => {
     await tick();
     await tick();
     expect(screen.queryByText(receiptFor('lock', 101))).toBeNull();
-    expect(screen.queryByRole('alert')).toBeNull();
     expect(api.lock).toHaveBeenCalledTimes(1);
     expect(api.unlock).not.toHaveBeenCalled();
     if (removed === 'mam.read') {
-      expect(await screen.findByText(t('admin.device_review.detail_denied_title'))).toBeVisible();
+      expect(await screen.findByRole('alert')).toHaveTextContent(t('admin.device_review.detail_denied_title'));
+      expect(screen.queryByRole('button', { name: detailLabel('lock') })).toBeNull();
     } else {
+      expect(screen.queryByRole('alert')).toBeNull();
       await waitFor(() => expect(screen.getByRole('button', { name: detailLabel('lock') })).toBeDisabled());
       expect(screen.getByRole('button', { name: detailLabel('unlock') })).toBeDisabled();
     }
