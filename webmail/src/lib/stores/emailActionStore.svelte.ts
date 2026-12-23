@@ -11,7 +11,7 @@
 // reaches it through the small `ActionHost` interface so the two stores stay
 // decoupled and the action store is unit-testable against a plain host object.
 
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { Email, Mailbox } from '$lib/types/jmap';
 import { httpRequest } from '$lib/http';
 import { captureMailLogin } from '$lib/offline/personalSession';
@@ -323,7 +323,7 @@ export class EmailActionStore {
 		requireCurrent(scope.current);
 		const currentMailboxes = this.host.mailboxes;
 		const currentMailboxIds = currentMailboxes.map((m) => m.id);
-		if (new Set(currentMailboxIds).size !== currentMailboxIds.length) {
+		if (new SvelteSet(currentMailboxIds).size !== currentMailboxIds.length) {
 			throw new TrashReviewError('invalid_target');
 		}
 		const currentTrash = currentMailboxes.filter((m) => m.role === 'trash');
