@@ -375,6 +375,7 @@ it('keeps the original import receipt separate from a replacement with the same 
 	await waitFor(() => expect(pick).toBeEnabled());
 	expect(reads).toBe(2);
 	expect(pick).toHaveValue('');
+	expect(dialog).toHaveTextContent('This receipt belongs to the original address below.');
 	expect(within(dialog).getByText('second@example.test')).toBeVisible();
 	expect(within(dialog).getByRole('button', { name: 'Import' })).toBeDisabled();
 	await fireEvent.change(pick, { target: { value: '8' } });

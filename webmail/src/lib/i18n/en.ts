@@ -2807,6 +2807,9 @@ const en: Record<string, string> = {
   "admin.assessment.published": "Publication receipt recorded",
   "admin.assessment.requested": "Deletion requested",
 
+  "admin.transfer.original_receipt": "The mailbox is no longer in these results. This receipt belongs to the original address below.",
+  "admin.assessment.removal.viewed_run": "Run in view · all runs are affected",
+
   "settings.migration_receipt.phase_pending": "Migration pending",
   "settings.migration_receipt.phase_testing": "Testing connection",
   "settings.migration_receipt.phase_fetching": "Fetching items",

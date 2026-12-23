@@ -105,8 +105,8 @@
 				<p>{t('admin.assessment.removal.confirmIntro')}</p>
 				<dl>
 					<dt>{t('admin.assessment.removal.project')}</dt><dd>{project.name} (#{project.id})</dd>
-					{#if target !== 'project' && selectedRun}
-						<dt>{t('admin.assessment.removal.run')}</dt><dd>#{selectedRun.id} · {t('admin.assessment.removal.generation')} {selectedRun.generation}</dd>
+					{#if selectedRun}
+						<dt>{t(target === 'project' ? 'admin.assessment.removal.viewed_run' : 'admin.assessment.removal.run')}</dt><dd>#{selectedRun.id} · {t('admin.assessment.removal.generation')} {selectedRun.generation}</dd>
 					{/if}
 					{#if target === 'artifact' && artifact !== null}
 						<dt>{t('admin.assessment.removal.artifact')}</dt><dd>{artifact}</dd>

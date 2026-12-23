@@ -63,7 +63,7 @@
 		const id = raw === '' ? NaN : Number(raw);
 		const next = Number.isSafeInteger(id) && id > 0 ? mailboxes.find((mb) => mb.id === id) ?? null : null;
 		if (!next) { clearSelection(); return; }
-		if (next.id !== selected?.id) resetSelectionState();
+		if (!sameTarget(next)) resetSelectionState();
 		selected = { id: next.id, email: next.email, userId: next.userId };
 	}
 
@@ -152,7 +152,7 @@
 			{/if}
 			<div class='transfer-field'>
 				<label for={`${uid}-mailbox`}>{t('admin.transfer.mailbox')}</label>
-				<select id={`${uid}-mailbox`} value={selected?.id ?? ''} onchange={onMailboxChange} disabled={busy || loading || readError || revoked}>
+				<select id={`${uid}-mailbox`} value={target?.id ?? ''} onchange={onMailboxChange} disabled={busy || loading || readError || revoked}>
 					<option value='' disabled>{t('admin.transfer.chooseMailbox')}</option>
 					{#each mailboxes as mb (mb.id)}
 						<option value={mb.id}>{`${mb.displayName} — ${mb.email} (${mb.id})`}</option>
@@ -160,6 +160,9 @@
 				</select>
 			</div>
 			{#if selected}
+				{#if result && !target}
+					<p role="status">{t('admin.transfer.original_receipt')}</p>
+				{/if}
 				<p class="destination"><bdi>{selected.email}</bdi> · #{selected.id}</p>
 			{/if}
 			{#if readError}

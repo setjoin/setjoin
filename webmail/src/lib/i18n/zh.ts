@@ -2678,6 +2678,9 @@ const zh: Record<string, string> = {
   "admin.assessment.published": "发布回执已记录",
   "admin.assessment.requested": "删除请求已记录",
 
+  "admin.transfer.original_receipt": "当前结果中已无原邮箱。此回执对应下方原邮箱地址。",
+  "admin.assessment.removal.viewed_run": "当前查看的运行（影响全部运行）",
+
   "settings.migration_receipt.phase_pending": "迁移等待中",
   "settings.migration_receipt.phase_testing": "正在测试连接",
   "settings.migration_receipt.phase_fetching": "正在获取项目",

@@ -246,7 +246,10 @@ describe('Exchange T52 assessment selection', () => {
       const review = await screen.findByRole('dialog');
       expect(review).toHaveTextContent('Project nine');
       expect(review).toHaveTextContent('#17');
-      if (item.scope === 'project') expect(review).toHaveTextContent(/entire project/i);
+      if (item.scope === 'project') {
+        expect(review).toHaveTextContent(/entire project/i);
+        expect(review).toHaveTextContent(/all runs are affected/i);
+      }
       await fireEvent.click(await screen.findByRole('button', { name: /confirm/i }));
       await waitFor(() => expect(api.delete).toHaveBeenCalledTimes(index + 1));
       expect(api.delete.mock.calls[index]?.[0]).toBe(9);

@@ -2823,6 +2823,9 @@ const de: Record<string, string> = {
   "admin.assessment.published": "Veröffentlichungsbeleg gespeichert",
   "admin.assessment.requested": "Löschung angefordert",
 
+  "admin.transfer.original_receipt": "Das Postfach ist nicht mehr in diesen Ergebnissen. Dieser Beleg gehört zur ursprünglichen Adresse unten.",
+  "admin.assessment.removal.viewed_run": "Angezeigter Lauf · betroffen sind alle Läufe",
+
   "settings.migration_receipt.phase_pending": "Migration ausstehend",
   "settings.migration_receipt.phase_testing": "Verbindung wird getestet",
   "settings.migration_receipt.phase_fetching": "Elemente werden abgerufen",
