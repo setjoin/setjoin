@@ -30,6 +30,12 @@
 
 ## Verification
 
+The host supplies the monotonic clock for every shutdown budget calculation.
+The positive TLS reap test fixes the elapsed samples at cooperative expiry
+and worker timeout so a busy runner cannot select the expired branch. The
+worker, cancellation, timers and blocked destructor still run in real time.
+Run the full `runtime::tests` family to cover both expired and positive budgets.
+
 Use the [isolated PostgreSQL lane](../../DOX.md#parallel-full-lane-550)
 with `REQUIRE_DB=1`. The host tests send real requests and check complete
 responses, committed rows, permission denials, audit, notifications and
