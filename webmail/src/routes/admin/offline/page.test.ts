@@ -412,3 +412,70 @@ describe('/admin/offline', () => {
 		expect(page.getByRole('button', { name: /^cancel$/i })).toHaveFocus();
 	});
 });
+
+describe('current policy receipts', () => {
+	const stored: client.OfflinePolicy = {
+		id: 44, name: 'Example group', scope_type: 'group', scope_id: 51, enabled: true,
+		max_offline_days: 7, require_approval: false, background_sync_allowed: true,
+		automatic_network_max: 'unmetered', attachment_prefetch_max: 'never', wipe_on_logout: 'admin_default',
+		priority: 20
+	};
+
+	async function saveCurrent() {
+		const page = await mountPage(['mail.offline_policy']);
+		await fireEvent.click(await page.findByRole('button', { name: /edit/i }));
+		await fireEvent.click(page.getByRole('button', { name: /^save$/i }));
+		return page;
+	}
+
+	it('keeps a confirmed save when the read fails, then focuses the receipt after retry', async () => {
+		const list = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValueOnce([stored])
+			.mockRejectedValueOnce(httpError(503)).mockResolvedValueOnce([stored]);
+		const update = vi.spyOn(client, 'adminOfflinePolicyUpdate').mockResolvedValue({ id: 44 });
+		const page = await saveCurrent();
+		const message = await page.findByText('Saved Example group (ID 44).');
+		expect(message).toHaveAttribute('role', 'status');
+		const retry = await page.findByRole('button', { name: /retry/i });
+		await vi.waitFor(() => expect(retry).toHaveFocus());
+		expect(page.queryByRole('button', { name: /edit/i })).toBeNull();
+		await fireEvent.click(retry);
+		await vi.waitFor(() => expect(message).toHaveFocus());
+		expect(list).toHaveBeenCalledTimes(3);
+		expect(update).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([404, 500])('retires every stale action on %i until one explicit current read', async (status) => {
+		const list = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValueOnce([stored]).mockResolvedValue([]);
+		const update = vi.spyOn(client, 'adminOfflinePolicyUpdate').mockRejectedValue(httpError(status));
+		const page = await saveCurrent();
+		const retry = await page.findByRole('button', { name: /retry/i });
+		expect(page.getByRole('alert')).toHaveTextContent(status === 404 ? /no longer available/i : /could not be confirmed/i);
+		expect(page.queryByText('Example group')).toBeNull();
+		expect(page.queryByRole('button', { name: /new policy|edit|delete policy/i })).toBeNull();
+		expect(list).toHaveBeenCalledTimes(1);
+		await fireEvent.click(retry);
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		expect(list).toHaveBeenCalledTimes(2);
+		expect(update).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([401, 403])('retires a write before a same-turn grant restoration and suppresses its late %i', async (status) => {
+		const list = vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValueOnce([stored]).mockResolvedValue([]);
+		const response = deferred<{ id: number }>();
+		const update = vi.spyOn(client, 'adminOfflinePolicyUpdate').mockImplementationOnce(async () => {
+			await response.promise;
+			throw httpError(status);
+		});
+		const page = await saveCurrent();
+		const current = update.mock.calls[0]?.[2];
+		expect(current?.()).toBe(true);
+		setGrants([]);
+		setGrants(['mail.offline_policy']);
+		expect(current?.()).toBe(false);
+		response.resolve({ id: 44 });
+		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		expect(page.queryByText('Example group')).toBeNull();
+		expect(page.queryByText(/access denied/i)).toBeNull();
+		expect(list).toHaveBeenCalledTimes(2);
+	});
+});
