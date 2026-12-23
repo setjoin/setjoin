@@ -349,6 +349,13 @@
 			}
 		};
 	});
+	$effect(() => {
+		const selected = $selectedAddressBookId;
+		if (!showModal || modalMode !== 'create' || editorBook !== null) return;
+		if (!active() || !personal || !selected || !$addressBooks.some((book) => book.id === selected)) return;
+		// The create modal may open before the initial book selection resolves.
+		editorBook = selected;
+	});
 
 	function selectAddressBook(ab: { id: string; name: string }) {
 		clearGroupSelection();

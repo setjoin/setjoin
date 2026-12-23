@@ -64,6 +64,17 @@ run sets `E2E_CSP_REQUIRE_GATEWAY_HEADER=1` so `csp.spec.ts` checks the actual
 the meta policy and the standalone response matrix using a fresh loopback server through
 `scripts/ci/playwright-supported.sh`.
 
+### Browser navigation checks
+
+[Public API reference](csp.spec.ts) keeps the selected group expanded
+through keyboard focus and verifies the operation heading after activation.
+[Forced colors](a11y.spec.ts) checks the visible Mail compose button.
+[Contact photo](tasks-contacts-features.spec.ts) requires the actual
+contact creation response after the preview loads. For the last edit the
+test removes its own synthetic contact after dispatch and forwards the
+unchanged request to observe the service rejection. The component test
+separately checks that a removal already known to the editor blocks Save.
+
 ## Continuation document
 
 For the [auth compatibility check](../../server/bins/auth/DOX.md#continuation-compatibility),
