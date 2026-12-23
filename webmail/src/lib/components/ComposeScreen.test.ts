@@ -576,6 +576,17 @@ describe('ComposeScreen', () => {
 			expect(screen.getByText('failed.pdf', { exact: true })).toBeInTheDocument();
 			expect(screen.getByLabelText('Subject')).toHaveValue('Keep the attachment');
 			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Remove attachment failed.pdf' }));
+			await fireEvent.click(screen.getByLabelText('Close'));
+			const retry = screen.getByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(retry).getByRole('button', { name: 'Save and close' }));
+			await vi.advanceTimersByTimeAsync(0);
+			await tick();
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(emailSetMock.mock.calls[0][0]?.['draft-1']).toMatchObject({ subject: 'Keep the attachment' });
+			expect(get(composeStore).sessions).toHaveLength(0);
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
 		});
 
 		it('keeps a large typed body after an overQuota draft rejection and retries manually', async () => {

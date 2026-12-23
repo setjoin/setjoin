@@ -669,7 +669,8 @@
 		if (!currentSession || closed || exitPromptOpen || !mountedLogin()) return;
 		// A confirmed draft has no local text to discard. Submission state
 		// remains attached to the original draft aliases after close.
-		if (!isDirty() && !exitSaveBusy && !compose.draftSaving && !compose.uploading && !compose.draftSaveError && !localSaveError) {
+		if (!isDirty() && !exitSaveBusy && !compose.draftSaving && !compose.uploading &&
+			compose.failedUploads.length === 0 && !compose.draftSaveError && !localSaveError) {
 			composeStore.close(currentSession.id);
 			return;
 		}
@@ -1051,7 +1052,9 @@
 	}
 
 	async function saveDraft(current = captureEditor()): Promise<DraftOutcome | undefined> {
-		if (writeBlocked || !current()) return undefined;
+		// buildMsg omits incomplete attachments. A receipt for that partial
+		// payload must never mark the editor as safe to close.
+		if (writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
 		const edit = revision;
 		const snapshot = draftFingerprint();
 		const write = beginWrite('saving');
