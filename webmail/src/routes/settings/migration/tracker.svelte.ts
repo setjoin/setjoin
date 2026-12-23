@@ -208,13 +208,19 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 		});
 	}
 
+	function missingControl() {
+		// Keep a locally acknowledged receipt until we can verify that exact ID.
+		if (!createdId) job = null;
+		block(N.missing);
+	}
+
 	async function control(action: Action) {
 		const base = job;
 		if (step !== 'job' || !base || stale || !legalActions(base.status).includes(action)) return;
 		await exclusive(async (signal) => {
 			const before = await readReceipt(signal);
 			if (signal.aborted) return;
-			if (before.status === 'none') { block(N.missing); return; }
+			if (before.status === 'none') { missingControl(); return; }
 			if (before.id !== base.id || !legalActions(before.status).includes(action)) {
 				block(N.review);
 				return;
@@ -230,9 +236,14 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 			if (signal.aborted) return;
 			const after = await readReceipt(signal);
 			if (signal.aborted) return;
-			if (after.status === 'none') { block(N.missing); return; }
+			if (after.status === 'none') { missingControl(); return; }
 			if (after.id !== base.id) { block(N.review); return; }
-			if (after.status === before.status) { block(N.unconfirmed); return; }
+			// Moving between active phases is not confirmation of pause or cancel.
+			// Terminal outcomes are authoritative even when work won the race.
+			const confirmed = isTerminal(after.status)
+				|| (action === 'pause' && after.status === 'paused')
+				|| (action === 'resume' && after.status !== 'paused');
+			if (!confirmed) { block(N.unconfirmed); return; }
 			display(after);
 		});
 	}
