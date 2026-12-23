@@ -251,16 +251,23 @@
     if (dialogTrigger === null) dialogTrigger = activeElement();
     activeAction = token; actionBusy = true;
     if (kind === 'deny') denyBusy = true; else if (kind === 'revoke') revokeBusy = true; else if (kind === 'wipe') wipeBusy = true;
+    const stillCurrent = (): boolean =>
+      !destroyed
+      && activeAction === token
+      && publishEpoch === epoch
+      && devices === listRef
+      && actionAllowed(kind, target)
+      && isCurrent?.() !== false;
     actionAlert = ''; liveStatus = ''; liveAssertive = '';
     denyError = ''; revokeError = ''; wipeError = '';
     onBusyChange?.(true);
     if (kind !== 'approve') void focusDialog();
     let result: unknown;
     try {
-      if (kind === 'approve') result = await adminOfflineApproveDevice(target.id);
-      else if (kind === 'deny') result = await adminOfflineDenyDevice(target.id);
-      else if (kind === 'revoke') result = await adminOfflineRevokeDevice(target.id);
-      else result = await adminOfflineWipeDevice(target.id);
+      if (kind === 'approve') result = await adminOfflineApproveDevice(target.id, stillCurrent);
+      else if (kind === 'deny') result = await adminOfflineDenyDevice(target.id, stillCurrent);
+      else if (kind === 'revoke') result = await adminOfflineRevokeDevice(target.id, stillCurrent);
+      else result = await adminOfflineWipeDevice(target.id, stillCurrent);
       if (destroyed || activeAction !== token || publishEpoch !== epoch || isCurrent?.() === false) return;
       if (result !== undefined) { unconfirm(token, epoch); return; }
       if (devices !== listRef || !actionAllowed(kind, target)) return;

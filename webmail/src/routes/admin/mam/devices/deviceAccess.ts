@@ -37,7 +37,8 @@ export type DeviceOutcome = 'accepted' | ReturnType<typeof commandFailure>;
 export async function requestDeviceAction(
 	id: number,
 	action: DeviceAction,
-	override?: { key: string; value: string }
+	override?: { key: string; value: string },
+	...scope: [stillCurrent?: () => boolean]
 ): Promise<DeviceOutcome> {
 	if (!get(deviceAccess).write) return 'denied';
 	if (!Number.isSafeInteger(id) || id <= 0) return 'unavailable';
@@ -45,9 +46,9 @@ export async function requestDeviceAction(
 		let reply: unknown;
 		if (action === 'policy') {
 			if (!override || policyProblem(override.key, override.value) !== null) return 'rejected';
-			reply = await adminMAMSetPerDevicePolicy(id, { [override.key]: override.value });
+			reply = await adminMAMSetPerDevicePolicy(id, { [override.key]: override.value }, ...scope);
 		} else {
-			reply = await (action === 'lock' ? adminMAMLockDevice(id) : adminMAMUnlockDevice(id));
+			reply = await (action === 'lock' ? adminMAMLockDevice(id, ...scope) : adminMAMUnlockDevice(id, ...scope));
 		}
 		return acknowledged(reply, id, action) ? 'accepted' : 'unconfirmed';
 	} catch (failure) {

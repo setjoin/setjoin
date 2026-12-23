@@ -92,22 +92,22 @@ export function readBack(change: PolicyChange, fresh: MAMPolicyListResponse): bo
 	return false;
 }
 
-export async function applyChange(change: PolicyChange): Promise<boolean> {
+export async function applyChange(change: PolicyChange, ...scope: [stillCurrent?: () => boolean]): Promise<boolean> {
 	if (change.scope === 'global') {
 		if (change.action === 'save' && policyProblem(change.key, change.value) === null) {
-			return (await adminMAMSetGlobalPolicy({ [change.key]: change.value }))?.status === 'ok';
+			return (await adminMAMSetGlobalPolicy({ [change.key]: change.value }, ...scope))?.status === 'ok';
 		}
 		if (change.action === 'clear' && change.value !== '' && validFields(change.key, change.value)) {
-			return (await adminMAMSetGlobalPolicy({ [change.key]: '' }))?.status === 'ok';
+			return (await adminMAMSetGlobalPolicy({ [change.key]: '' }, ...scope))?.status === 'ok';
 		}
 		return false;
 	}
 	if (!validGroupTarget(change.groupType, change.groupId)) return false;
 	if (change.action === 'save' && policyProblem(change.key, change.value) === null) {
-		return (await adminMAMSetGroupPolicy(change.groupType, change.groupId, { [change.key]: change.value }))?.status === 'ok';
+		return (await adminMAMSetGroupPolicy(change.groupType, change.groupId, { [change.key]: change.value }, ...scope))?.status === 'ok';
 	}
 	if (change.action === 'remove' && validFields(change.key, change.value)) {
-		return (await adminMAMUnsetGroupPolicy(change.groupType, change.groupId, change.key))?.status === 'removed';
+		return (await adminMAMUnsetGroupPolicy(change.groupType, change.groupId, change.key, ...scope))?.status === 'removed';
 	}
 	return false;
 }

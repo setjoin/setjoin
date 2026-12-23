@@ -78,11 +78,17 @@
 		if (access.loading || !access.read || accessDenied || busy || loading || review) return;
 		const deliberateCheck = locked && pending !== null && !automatic;
 		const sequence = ++loadSequence, atAuthority = authority, keyAtStart = access.key;
+		const stillCurrent = () =>
+			sequence === loadSequence &&
+			atAuthority === authority &&
+			keyAtStart === access.key &&
+			access.read &&
+			!access.loading &&
+			!accessDenied;
 		current = null; readError = false; loading = true; review = null; dialogError = ''; status = null;
 		try {
-			const fresh = await adminMAMListPolicies();
-			if (sequence !== loadSequence || atAuthority !== authority || keyAtStart !== access.key) return;
-			if (access.loading || !access.read || accessDenied) return;
+			const fresh = await adminMAMListPolicies(stillCurrent);
+			if (!stillCurrent()) return;
 			loading = false; current = fresh; readError = false;
 			if (pending) {
 				const item = pending;
@@ -101,7 +107,7 @@
 				void focusStatus();
 			}
 		} catch (error) {
-			if (sequence !== loadSequence || atAuthority !== authority || keyAtStart !== access.key) return;
+			if (!stillCurrent()) return;
 			if (commandFailure(error) === 'denied') { denyAccess(); return; }
 			loading = false; current = null; readError = true;
 			if (pending || locked) setStatus('notice', t('admin.policy_review.page_check_pending'));
@@ -127,18 +133,26 @@
 		void runWrite(active.change, true);
 	}
 	async function runWrite(change: PolicyChange, fromDialog: boolean): Promise<void> {
-		if (!access.read || !access.write || access.loading || accessDenied || busy || loading || locked) return;
-		const atAuthority = authority, keyAtStart = access.key;
+		if (!access.read || !access.write || access.loading || accessDenied || busy || loading || locked || !current) return;
+		const atAuthority = authority, keyAtStart = access.key, currentAtStart = current;
+		const stillCurrent = () =>
+			atAuthority === authority &&
+			keyAtStart === access.key &&
+			current === currentAtStart &&
+			access.read &&
+			access.write &&
+			!access.loading &&
+			!accessDenied &&
+			busy;
 		status = null; dialogError = ''; busy = true;
 		try {
-			const acknowledged = await applyChange(change);
-			if (atAuthority !== authority || keyAtStart !== access.key) return;
-			if (access.loading || !access.read || !access.write || accessDenied) return;
+			const acknowledged = await applyChange(change, stillCurrent);
+			if (!stillCurrent()) return;
 			if (!acknowledged) { beginUncertain(change, 'check'); return; }
 			review = null; pending = { change, kind: 'accepted' }; locked = true; busy = false;
 			await loadPolicies(true);
 		} catch (error) {
-			if (atAuthority !== authority || keyAtStart !== access.key) return;
+			if (!stillCurrent()) return;
 			const failure = commandFailure(error);
 			if (failure === 'denied') { denyAccess(); return; }
 			if (failure === 'rejected') {

@@ -121,27 +121,45 @@
 	}
 	async function loadRegistry(id: number, token: number) {
 		const request = ++registrySeq;
+		const keyAtStart = scope.key;
+		const currentRegistry = () =>
+			token === scopeSeq &&
+			request === registrySeq &&
+			scope.key === keyAtStart &&
+			scope.routeId === id &&
+			!scope.loading &&
+			scope.read &&
+			!denied;
 		registry = { kind: 'loading' };
 		try {
-			const raw = await adminMAMListDevices();
-			if (token !== scopeSeq || request !== registrySeq || scope.routeId !== id || scope.loading || !scope.read || denied) return;
+			const raw = await adminMAMListDevices(currentRegistry);
+			if (!currentRegistry()) return;
 			const found = readRegistry(raw).find((item) => item.id === id) ?? null;
 			registry = found ? { kind: 'ready', device: found } : { kind: 'absent' };
 		} catch (error) {
-			if (token !== scopeSeq || request !== registrySeq || scope.routeId !== id || scope.loading) return;
+			if (!currentRegistry()) return;
 			if (commandFailure(error) === 'denied') { revoke(); return; }
 			registry = { kind: 'error' };
 		}
 	}
 	async function loadHistory(id: number, token: number) {
 		const request = ++historySeq;
+		const keyAtStart = scope.key;
+		const currentHistory = () =>
+			token === scopeSeq &&
+			request === historySeq &&
+			scope.key === keyAtStart &&
+			scope.routeId === id &&
+			!scope.loading &&
+			scope.read &&
+			!denied;
 		history = { kind: 'loading' };
 		try {
-			const raw = await adminMAMGetDeviceEvents(id);
-			if (token !== scopeSeq || request !== historySeq || scope.routeId !== id || scope.loading || !scope.read || denied) return;
+			const raw = await adminMAMGetDeviceEvents(id, 50, currentHistory);
+			if (!currentHistory()) return;
 			history = { kind: 'ready', items: readHistory(raw), request };
 		} catch (error) {
-			if (token !== scopeSeq || request !== historySeq || scope.routeId !== id || scope.loading) return;
+			if (!currentHistory()) return;
 			if (commandFailure(error) === 'denied') { revoke(); return; }
 			history = { kind: 'error' };
 		}
@@ -203,14 +221,23 @@
 		}
 		const token = scopeSeq;
 		const key = scope.key;
+		const pending = pendingOverride;
+		const stillCurrentAction = () =>
+			token === scopeSeq &&
+			key === scope.key &&
+			targetId === scope.routeId &&
+			!scope.loading &&
+			canWrite &&
+			confirmation === action &&
+			pendingOverride === pending;
 		busy = true;
 		let outcome: Awaited<ReturnType<typeof requestDeviceAction>>;
 		try {
-			outcome = await requestDeviceAction(targetId, action, override);
+			outcome = await requestDeviceAction(targetId, action, override, stillCurrentAction);
 		} catch {
 			outcome = 'unconfirmed';
 		}
-		if (token !== scopeSeq || key !== scope.key || targetId !== scope.routeId || scope.loading) return;
+		if (!stillCurrentAction()) return;
 		busy = false;
 		confirmation = null;
 		pendingOverride = null;

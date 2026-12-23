@@ -2733,25 +2733,31 @@ export interface MAMDeviceEventsResponse {
   total: number;
 }
 
-export async function adminMAMListDevices(): Promise<MAMDeviceListResponse> {
-  const res = await adminFetch("/admin/mam/devices");
+export async function adminMAMListDevices(
+  stillCurrent?: () => boolean,
+): Promise<MAMDeviceListResponse> {
+  const res = await adminFetch("/admin/mam/devices", { stillCurrent });
   return (await res.json()) as MAMDeviceListResponse;
 }
 
 export async function adminMAMLockDevice(
   deviceId: number,
+  stillCurrent?: () => boolean,
 ): Promise<{ status: string; device_id: string }> {
   const res = await adminFetch(`/admin/mam/devices/${deviceId}/lock`, {
     method: "POST",
+    stillCurrent,
   });
   return (await res.json()) as { status: string; device_id: string };
 }
 
 export async function adminMAMUnlockDevice(
   deviceId: number,
+  stillCurrent?: () => boolean,
 ): Promise<{ status: string; device_id: string }> {
   const res = await adminFetch(`/admin/mam/devices/${deviceId}/unlock`, {
     method: "POST",
+    stillCurrent,
   });
   return (await res.json()) as { status: string; device_id: string };
 }
@@ -2759,9 +2765,11 @@ export async function adminMAMUnlockDevice(
 export async function adminMAMGetDeviceEvents(
   deviceId: number,
   limit = 50,
+  stillCurrent?: () => boolean,
 ): Promise<MAMDeviceEventsResponse> {
   const res = await adminFetch(
     `/admin/mam/devices/${deviceId}/events?limit=${limit}`,
+    { stillCurrent },
   );
   return (await res.json()) as MAMDeviceEventsResponse;
 }
@@ -2769,10 +2777,12 @@ export async function adminMAMGetDeviceEvents(
 export async function adminMAMSetPerDevicePolicy(
   deviceId: number,
   policies: Record<string, string>,
+  stillCurrent?: () => boolean,
 ): Promise<{ status: string; device_id: string }> {
   const res = await adminFetch(`/admin/mam/devices/${deviceId}/policy`, {
     method: "PUT",
     body: JSON.stringify({ policies }),
+    stillCurrent,
   });
   return (await res.json()) as { status: string; device_id: string };
 }
@@ -2780,26 +2790,31 @@ export async function adminMAMSetPerDevicePolicy(
 export async function adminMAMUnsetPerDevicePolicy(
   deviceId: number,
   key: string,
+  stillCurrent?: () => boolean,
 ): Promise<{ status: string }> {
   const res = await adminFetch(
     `/admin/mam/devices/${deviceId}/policy/${encodeURIComponent(key)}`,
-    { method: "DELETE" },
+    { method: "DELETE", stillCurrent },
   );
   return (await res.json()) as { status: string };
 }
 
-export async function adminMAMListPolicies(): Promise<MAMPolicyListResponse> {
-  const res = await adminFetch("/admin/mam/policies");
+export async function adminMAMListPolicies(
+  stillCurrent?: () => boolean,
+): Promise<MAMPolicyListResponse> {
+  const res = await adminFetch("/admin/mam/policies", { stillCurrent });
   const body: unknown = await res.json();
   return decodeMAMPolicyListResponse(body);
 }
 
 export async function adminMAMSetGlobalPolicy(
   policies: Record<string, string>,
+  stillCurrent?: () => boolean,
 ): Promise<{ status: string }> {
   const res = await adminFetch("/admin/mam/policies", {
     method: "PUT",
     body: JSON.stringify({ policies }),
+    stillCurrent,
   });
   return (await res.json()) as { status: string };
 }
@@ -2808,6 +2823,7 @@ export async function adminMAMSetGroupPolicy(
   groupType: string,
   groupId: number,
   policies: Record<string, string>,
+  stillCurrent?: () => boolean,
 ): Promise<{ status: string }> {
   const res = await adminFetch("/admin/mam/policies/group", {
     method: "PUT",
@@ -2816,6 +2832,7 @@ export async function adminMAMSetGroupPolicy(
       group_id: groupId,
       policies,
     }),
+    stillCurrent,
   });
   return (await res.json()) as { status: string };
 }
@@ -2824,10 +2841,11 @@ export async function adminMAMUnsetGroupPolicy(
   groupType: string,
   groupId: number,
   key: string,
+  stillCurrent?: () => boolean,
 ): Promise<{ status: string }> {
   const res = await adminFetch(
     `/admin/mam/policies/group/${encodeURIComponent(groupType)}/${groupId}/${encodeURIComponent(key)}`,
-    { method: "DELETE" },
+    { method: "DELETE", stillCurrent },
   );
   return (await res.json()) as { status: string };
 }
@@ -3269,6 +3287,7 @@ export async function adminOfflineListPendingDevices(signal?: AbortSignal): Prom
 async function offlineDeviceAction(
   id: number,
   action: "approve" | "deny" | "revoke" | "wipe",
+  stillCurrent?: () => boolean,
 ): Promise<void> {
   if (!Number.isSafeInteger(id) || id <= 0) {
     throw new Error("Invalid offline device id");
@@ -3276,6 +3295,7 @@ async function offlineDeviceAction(
 
   const res = await adminFetch(`/admin/offline/devices/${id}/${action}`, {
     method: "POST",
+    stillCurrent,
   });
 
   const expectedStatus = action === "wipe" ? 202 : 200;
@@ -3313,15 +3333,23 @@ async function offlineDeviceAction(
   }
 }
 
-export const adminOfflineApproveDevice = (id: number) =>
-  offlineDeviceAction(id, "approve");
-export const adminOfflineDenyDevice = (id: number) =>
-  offlineDeviceAction(id, "deny");
-export const adminOfflineRevokeDevice = (id: number) =>
-  offlineDeviceAction(id, "revoke");
+export const adminOfflineApproveDevice = (
+  id: number,
+  stillCurrent?: () => boolean,
+) => offlineDeviceAction(id, "approve", stillCurrent);
+export const adminOfflineDenyDevice = (
+  id: number,
+  stillCurrent?: () => boolean,
+) => offlineDeviceAction(id, "deny", stillCurrent);
+export const adminOfflineRevokeDevice = (
+  id: number,
+  stillCurrent?: () => boolean,
+) => offlineDeviceAction(id, "revoke", stillCurrent);
 // WipeDevice: POST /admin/offline/devices/{id}/wipe → 202 Accepted (async wipe push).
-export const adminOfflineWipeDevice = (id: number) =>
-  offlineDeviceAction(id, "wipe");
+export const adminOfflineWipeDevice = (
+  id: number,
+  stillCurrent?: () => boolean,
+) => offlineDeviceAction(id, "wipe", stillCurrent);
 
 // ── Bulk role assignment ──
 

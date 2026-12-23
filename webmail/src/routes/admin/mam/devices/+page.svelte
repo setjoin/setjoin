@@ -97,18 +97,24 @@
 		if (!access.read || accessDenied || busy) return false;
 		const sequence = ++loadSequence;
 		const keyAtStart = access.key;
-		dataGeneration += 1; confirmation = null; loading = true; readError = null;
+		dataGeneration += 1;
+		confirmation = null; loading = true; readError = null;
 		devices = []; total = 0; selectedIds.clear();
+		const currentRequest = () =>
+			sequence === loadSequence &&
+			access.key === keyAtStart &&
+			access.read &&
+			!accessDenied;
 		try {
-			const raw = await adminMAMListDevices();
-			if (sequence !== loadSequence || access.key !== keyAtStart || !access.read) return false;
+			const raw = await adminMAMListDevices(currentRequest);
+			if (!currentRequest()) return false;
 			const list = readRegistry(raw);
 			devices = list; total = list.length; selectedIds.clear();
 			// A refreshed list has no authoritative lock state. It cannot settle a lost receipt.
 			outcomes = outcomes.filter((outcome) => list.some((device) => device.id === outcome.id));
 			return true;
 		} catch (error) {
-			if (sequence !== loadSequence || access.key !== keyAtStart) return false;
+			if (!currentRequest()) return false;
 			if (commandFailure(error) === 'denied' || !access.read) { invalidateScope(); accessDenied = true; return false; }
 			devices = []; total = 0; selectedIds.clear(); confirmation = null; readError = error;
 			return false;
@@ -173,13 +179,16 @@
 			confirmation = null;
 			return;
 		}
+		const currentCommand = () =>
+			stillCurrent(keyAtStart, generationAtStart) &&
+			confirmation === command;
 		receiptAction = command.action;
 		busy = true;
 		try {
 			for (const target of targets) {
-				if (!stillCurrent(keyAtStart, generationAtStart)) return;
-				const status = await requestDeviceAction(target.id, command.action);
-				if (!stillCurrent(keyAtStart, generationAtStart)) return;
+				if (!currentCommand()) return;
+				const status = await requestDeviceAction(target.id, command.action, undefined, currentCommand);
+				if (!currentCommand()) return;
 				if (status === 'denied') { denyAccess(); return; }
 				setOutcome({ id: target.id, label: labelOf(target), status, action: command.action });
 			}
