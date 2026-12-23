@@ -431,7 +431,7 @@ describe('ChatApp', () => {
 
 		await fireEvent.click(screen.getByText('eng'));
 
-		await waitFor(() => expect(listMembers).toHaveBeenCalledWith(1));
+		await waitFor(() => expect(listMembers).toHaveBeenCalledWith(1, { signal: expect.any(AbortSignal), stillCurrent: expect.any(Function) }));
 		await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
 		expect(screen.queryByText('Select a conversation')).toBeNull();
 	});

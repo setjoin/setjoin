@@ -406,7 +406,8 @@ export const removeMember = (channelId: number, userId: number) =>
 
 // ── roster (Task 11) ─────────────────────────────────────────────────────
 
-export const listMembers = (channelId: number) => chatFetch<RosterMember[]>(`/channels/${channelId}/members`);
+export const listMembers = (channelId: number, opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>) =>
+	chatFetch<RosterMember[]>(`/channels/${channelId}/members`, opts);
 
 export const searchMembers = (channelId: number, q: string) =>
 	chatFetch<RosterMember[]>(`/channels/${channelId}/members/search?q=${encodeURIComponent(q)}`);
