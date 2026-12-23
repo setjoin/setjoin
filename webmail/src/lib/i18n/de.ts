@@ -2667,6 +2667,7 @@ const de: Record<string, string> = {
   "settings.migration_receipt.progress_heading": "Migrationsstatus",
   "settings.migration_receipt.progress_created": "Auftrag {id} erstellt",
   "settings.migration_receipt.progress_reading": "Neuester Migrationsstatus wird geladen",
+  "settings.migration_receipt.stale_last_known": "Letzter bekannter Stand. Prüfen Sie den Status, bevor Sie fortfahren.",
   "settings.migration_receipt.progress_retry": "Erneut versuchen",
   "settings.migration_receipt.progress_cancel_title": "Migrationsauftrag {id} abbrechen?",
   "settings.migration_receipt.progress_cancel_body": "Dadurch wird der aktuelle Auftrag beendet. Bereits importierte Elemente bleiben importiert.",

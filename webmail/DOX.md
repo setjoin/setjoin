@@ -876,7 +876,11 @@ when the admission or reconnect reports an active recording.
 [Migration settings](src/routes/settings/migration/+page.svelte) first reads the
 [owner receipt](../server/crates/domains/identity/SELF_SERVICE.md) with
 `GET /auth/me/migration?projection=latest`. A failed or incompatible read
-offers retry. Only a verified empty result or a deliberate start after reviewing
+offers retry. Keep the last verified receipt visible with a stale status label
+and disable its actions until the operator checks again. A background read
+must leave keyboard focus in place and allow closing the cancel dialog.
+Advancing to another active phase cannot confirm a pause or cancellation.
+Only a verified empty result or a deliberate start after reviewing
 a terminal job opens setup. Mail console administrators can load optional
 defaults. Members can enter IMAP and EWS details manually. Every connection
 edit invalidates an IMAP test, including an edit back to the previous value.

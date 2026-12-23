@@ -2651,6 +2651,7 @@ const en: Record<string, string> = {
   "settings.migration_receipt.progress_heading": "Migration status",
   "settings.migration_receipt.progress_created": "Created job {id}",
   "settings.migration_receipt.progress_reading": "Loading the latest migration status",
+  "settings.migration_receipt.stale_last_known": "Last known status. Check again before taking action.",
   "settings.migration_receipt.progress_retry": "Retry",
   "settings.migration_receipt.progress_cancel_title": "Cancel migration job {id}?",
   "settings.migration_receipt.progress_cancel_body": "This stops the current job. Items already imported remain imported.",

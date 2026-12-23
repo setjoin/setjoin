@@ -26,7 +26,7 @@ async function expectKeyboardFocus(locator: Locator) {
 	expect(await locator.evaluate((element) => element.matches(':focus-visible'))).toBe(true);
 }
 
-async function installSyntheticSession(page: Page, latest: () => MigrationReply, locale = 'en') {
+async function installSyntheticSession(page: Page, latest: () => MigrationReply, locale = 'en', onCancel?: () => void) {
 	const baseURL = test.info().project.use.baseURL;
 	if (!baseURL) throw new Error('Missing project baseURL');
 	const origin = new URL(baseURL).origin;
@@ -76,6 +76,10 @@ async function installSyntheticSession(page: Page, latest: () => MigrationReply,
 			return route.fulfill({ json: reply.body, status: reply.status ?? 200 });
 		}
 		if (path === '/api/user/offline/caps') return route.fulfill({ json: { allowed: false } });
+		if (onCancel && path === '/auth/me/migration/cancel' && request.method() === 'POST' && !url.search) {
+			onCancel();
+			return route.fulfill({ status: 204 });
+		}
 		if (path.startsWith('/auth/me/migration/') || path.startsWith('/api/admin/migration/')) {
 			external.push(path);
 			return route.fulfill({ json: {}, status: 405 });
@@ -179,6 +183,74 @@ test.describe('Migration latest receipt @user', () => {
 			await expect(page.locator('.migration-receipt button')).toHaveCount(2);
 			expect(await page.locator('.migration-receipt').evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
 			expect(calls.migration).toEqual([{ method: 'GET', search: '?projection=latest' }]);
+			expect(calls.external).toEqual([]);
+		});
+	}
+});
+
+test.describe('Migration latest receipt at the smallest viewport @user', () => {
+	test.use({ viewport: { width: 320, height: 568 }, serviceWorkers: 'block', storageState: { cookies: [], origins: [] } });
+
+	test('shows a full 64-bit job ID and all categories without horizontal overflow', async ({ page }) => {
+		const job = {
+			...completedIcs,
+			id: '9223372036854775807',
+			sources: ['imap', 'ics', 'vcf'],
+			progress: {
+				...completedIcs.progress,
+				connector: { imported: 128, items_done: 130, items_failed: 2 },
+				vcf: { imported: 9, skipped: 1 },
+			},
+		};
+		const calls = await installSyntheticSession(page, () => ({ body: job }));
+		await page.goto('/settings/migration');
+		const receipt = page.locator('.migration-receipt');
+		await expect(receipt.getByText('Job ID 9223372036854775807', { exact: true })).toBeVisible();
+		for (const name of ['Mail', 'Calendar', 'Contacts']) {
+			await expect(receipt.getByRole('heading', { name, exact: true })).toBeVisible();
+		}
+		expect(await receipt.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+		expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+		expect(calls.migration).toEqual([{ method: 'GET', search: '?projection=latest' }]);
+		expect(calls.external).toEqual([]);
+	});
+
+	for (const acknowledged of [false, true]) {
+		test(acknowledged ? 'focuses the progress heading after cancellation' : 'keeps the last receipt until a deliberate check', async ({ page }) => {
+			let cancels = 0;
+			const current = {
+				...pausedJob,
+				status: acknowledged ? 'cancelled' : 'paused',
+				progress: { connector: { imported: 5, items_done: 5, items_failed: 0 } },
+			};
+			const calls = await installSyntheticSession(page, () => ({ body: cancels ? current : pausedJob }), 'en', () => { cancels++; });
+			await page.goto('/settings/migration');
+			const receipt = page.locator('.migration-receipt');
+			await expect(receipt.getByText('Job ID 77', { exact: true })).toBeVisible();
+			await receipt.getByRole('button', { name: 'Cancel migration' }).focus();
+			await page.keyboard.press('Enter');
+			const dialog = page.getByRole('dialog');
+			await expectKeyboardFocus(dialog.getByRole('button', { name: 'Keep job' }));
+			await page.keyboard.press('Tab');
+			await expectKeyboardFocus(dialog.getByRole('button', { name: 'Cancel job' }));
+			await page.keyboard.press('Enter');
+			await expect(dialog).toBeHidden();
+			await expect(page.locator('#migration-progress-heading')).toBeFocused();
+			if (acknowledged) {
+				await expect(receipt.getByRole('heading', { name: /cancelled/i })).toBeVisible();
+				await expect(receipt.getByRole('button', { name: 'Cancel migration' })).toHaveCount(0);
+			} else {
+				await expect(receipt.getByText(/last known status/i)).toBeVisible();
+				await expect(receipt).toContainText(/imported\s+4\b/i);
+				await expect(receipt.getByRole('button', { name: 'Cancel migration' })).toBeDisabled();
+				await page.getByRole('button', { name: 'Retry' }).click();
+				await expect(receipt.getByText(/last known status/i)).toHaveCount(0);
+				await expect(receipt.getByRole('button', { name: 'Cancel migration' })).toBeEnabled();
+			}
+			await expect(receipt).toContainText(/imported\s+5\b/i);
+			expect(cancels).toBe(1);
+			expect(calls.migration.length).toBeGreaterThanOrEqual(acknowledged ? 3 : 4);
+			for (const call of calls.migration) expect(call).toEqual({ method: 'GET', search: '?projection=latest' });
 			expect(calls.external).toEqual([]);
 		});
 	}
