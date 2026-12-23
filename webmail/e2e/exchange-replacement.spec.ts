@@ -69,7 +69,7 @@ test.describe('Exchange replacement evidence-gated admin journey @admin',()=>{
   test('all six views, 31 outcomes, and every authorized mutation stay visible and bounded',async({page})=>{
     const mutations:string[]=[]; await install(page,permissions,mutations); await page.goto('/admin/exchange-replacement');
     await expect(page.getByText(/仅用于评估/)).toBeVisible();
-    for(const name of ['概览','评估运行','功能结果','映射','文档','设置']) await expect(page.getByRole('button',{name,exact:true})).toBeVisible();
+    for(const name of ['概览','评估运行','功能结果','映射','文档','设置']) await expect(page.getByRole('navigation',{name:'评估视图'}).getByRole('button',{name,exact:true})).toBeVisible();
     await page.getByRole('button',{name:'功能结果'}).click(); await expect(page.locator('.outcomes article')).toHaveCount(31); await expect(page.getByText('EX-CAP-00')).toBeVisible();
     await page.getByRole('button',{name:'评估运行'}).click();
     await page.getByLabel('域 ID').fill('1'); await page.getByLabel('新项目名称').fill('迁移评估');
@@ -95,7 +95,7 @@ test.describe('Exchange replacement evidence-gated admin journey @admin',()=>{
     await page.getByLabel('投影摘要').fill('d'.repeat(64)); const publish = page.getByRole('button',{name:'发布',exact:true}); await clickMutation(page,publish,'/runs/17/publications','发布回执已记录',page.getByLabel('投影摘要'));
     await expect(publish).toBeDisabled();
     await page.getByLabel('投影摘要').fill('e'.repeat(64)); await expect(publish).toBeEnabled();
-    await page.getByRole('button',{name:'设置'}).click(); await page.getByLabel('原因').fill('保留期结束'); await page.getByRole('button',{name:'提交删除请求'}).click();
+    await page.getByRole('navigation',{name:'评估视图'}).getByRole('button',{name:'设置',exact:true}).click(); await page.getByLabel('原因').fill('保留期结束'); await page.getByRole('button',{name:'提交删除请求'}).click();
     await expect(page.getByRole('dialog')).toContainText('Exchange 华东');
     const deletion = page.getByRole('button',{name:'确认删除请求'});
     await clickMutation(page,deletion,'/projects/9/deletions','删除请求已记录',page.getByRole('button',{name:'提交删除请求'}));
@@ -109,6 +109,6 @@ test.describe('Exchange replacement evidence-gated admin journey @admin',()=>{
     await page.setViewportSize({width:375,height:812}); await install(page,['exchange.assessment.read']); await page.goto('/admin/exchange-replacement');
     await expect(page.getByText('评估状态')).toBeVisible(); await page.getByRole('button',{name:'评估运行'}).click();
     for(const name of ['新建运行','创建项目','记录证明']) await expect(page.getByRole('button',{name})).toHaveCount(0);
-    await page.getByRole('button',{name:'设置'}).click(); await expect(page.getByText('已授予')).toHaveCount(1); await expect(page.getByText('未授予')).toHaveCount(6);
+    await page.getByRole('navigation',{name:'评估视图'}).getByRole('button',{name:'设置',exact:true}).click(); await expect(page.getByText('已授予')).toHaveCount(1); await expect(page.getByText('未授予')).toHaveCount(6);
   });
 });

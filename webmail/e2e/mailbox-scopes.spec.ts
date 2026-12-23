@@ -87,7 +87,9 @@ test.describe('Mailbox targeting @admin', () => {
       await expect(emailCell).toBeInViewport({ ratio: 1 });
       expect(await emailCell.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
-      for (const cell of [row8.getByRole('cell').filter({ hasText: '/' }), row8.getByRole('cell').filter({ hasText: /^Active$/ })]) {
+      await expect(row8.getByRole('cell', { name: 'Active', exact: true })).toBeVisible();
+      await expect(row8.getByRole('cell', { name: 'Active', exact: true })).toHaveText('Active');
+      for (const cell of [row8.getByRole('cell').filter({ hasText: '/' }), row8.getByRole('cell', { name: 'Active', exact: true })]) {
         await cell.scrollIntoViewIfNeeded();
         await expect(cell).toBeInViewport({ ratio: 1 });
         expect(await cell.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);

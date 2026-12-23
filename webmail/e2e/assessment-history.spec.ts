@@ -100,7 +100,7 @@ test.describe('Exchange replacement assessment history @admin', () => {
       await project.focus();
       await expectKeyboardFocus(project);
       for (const tab of ['Documents', 'Mappings', 'Outcomes', 'Settings']) {
-        await page.getByRole('button', { name: tab, exact: true }).click();
+        await page.getByRole('navigation', { name: 'Assessment views' }).getByRole('button', { name: tab, exact: true }).click();
         await expect(project).toBeVisible();
         await expect(page.getByLabel('Run')).toBeVisible();
         await expectNoOverflow(page);
