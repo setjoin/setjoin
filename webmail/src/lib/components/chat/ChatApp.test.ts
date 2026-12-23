@@ -821,6 +821,118 @@ describe('ChatApp', () => {
 		expect(second.queryByText('Alex')).toBeNull();
 	});
 
+	it('cannot replay a pending DM by closing and reopening its dialog', async () => {
+		verified();
+		directory([alex]);
+		const attempt = Promise.withResolvers<{ channelId: number }>();
+		openDM.mockReturnValueOnce(attempt.promise);
+		await emptyChat();
+		const first = await newDm();
+		await search(first, 'Alex');
+		await fireEvent.click(await first.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
+		await fireEvent.click(localSubmit(first));
+		expect(openDM).toHaveBeenCalledWith([43]);
+		await fireEvent.click(first.getByRole('button', { name: 'Cancel' }));
+		await fireEvent.click(screen.getByText('Start a direct message'));
+		expect(screen.queryByRole('dialog')).toBeNull();
+		attempt.resolve({ channelId: 3 });
+		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
+		expect(chatStore.activeChannelId).toBeNull();
+		expect(openDM).toHaveBeenCalledTimes(1);
+	});
+
+	it('retains the external address when external messaging is denied', async () => {
+		verified();
+		openFederatedDM.mockRejectedValueOnce(refusal(403));
+		await emptyChat();
+		const dialog = await newDm();
+		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
+		const address = dialog.getByLabelText('Address');
+		await fireEvent.input(address, { target: { value: ' sample@example.test ' } });
+		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable for this address.');
+		expect(address).toHaveValue(' sample@example.test ');
+		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test');
+	});
+
+	it('treats an unreadable DM receipt as an unknown outcome', async () => {
+		verified();
+		directory([alex]);
+		openDM.mockRejectedValueOnce(new ChatReceiptError('unreadable receipt'));
+		await emptyChat();
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
+		await fireEvent.click(localSubmit(dialog));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('The outcome is unclear. Check your conversations before trying again.');
+		expect(dialog.getByRole('button', { name: /Remove Alex.*alex.one@example.test/ })).toBeVisible();
+		expect(dialog.getByRole('button', { name: 'Check conversations' })).toBeVisible();
+		expect(localSubmit(dialog)).toBeDisabled();
+	});
+
+	it('refreshes conversations after a confirmed DM refresh fails', async () => {
+		verified();
+		directory([alex]);
+		listMembers.mockResolvedValue(members);
+		openDM.mockResolvedValue({ channelId: 3 });
+		await emptyChat();
+		listConversations.mockRejectedValueOnce(new Error('private details'))
+			.mockResolvedValueOnce({ conversations: [conv({ channelId: 3, kind: 'dm', name: null, memberIds: [42, 43] })], attachmentsEnabled: true });
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
+		await fireEvent.click(localSubmit(dialog));
+		expect(await dialog.findByRole('alert')).toBeVisible();
+		await fireEvent.click(dialog.getByRole('button', { name: 'Check conversations' }));
+		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(3));
+		expect((await screen.findAllByText('Bob')).length).toBeGreaterThan(0);
+		expect(openDM.mock.calls).toEqual([[[43]]]);
+		expect(chatStore.activeChannelId).toBe(3);
+	});
+
+	it('does not open a DM whose request resolves after unmount', async () => {
+		verified();
+		directory([alex]);
+		const attempt = Promise.withResolvers<{ channelId: number }>();
+		openDM.mockReturnValueOnce(attempt.promise);
+		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
+		const view = render(ChatApp);
+		await screen.findByText('No channels yet');
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex/ }));
+		await fireEvent.click(localSubmit(dialog));
+		view.unmount();
+		attempt.resolve({ channelId: 3 });
+		await attempt.promise;
+		expect(chatStore.activeChannelId).toBeNull();
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('does not search the directory when the primary account has no corresponding account row', async () => {
+		verified({ accounts: {} });
+		const lookup = directory([alex]);
+		await emptyChat();
+		const dialog = await newDm();
+		expect(dialog.queryByRole('searchbox')).toBeNull();
+		expect(dialog.getByText('No verified local members are available.')).toBeVisible();
+		expect(localSubmit(dialog)).toBeDisabled();
+		expect(lookup).not.toHaveBeenCalled();
+	});
+
+	it('shows a retryable error when the directory search fails', async () => {
+		verified();
+		const lookup = directory(() => Promise.reject(new Error('private details')));
+		await emptyChat();
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		expect(await dialog.findByRole('alert')).toHaveTextContent('Could not search the directory. Try again.');
+		expect(dialog.queryByText('Alex')).toBeNull();
+		expect(localSubmit(dialog)).toBeDisabled();
+		expect(lookup).toHaveBeenCalledTimes(1);
+		await search(dialog, 'Alex');
+		expect(lookup).toHaveBeenCalledTimes(2);
+	});
 	// [UX #17, whole-pipeline review] selfUserId used to be resolved by
 	// matching displayName against a fetched DM roster — wrong in
 	// duplicate-displayName orgs. It now reads /auth/me's own `user_id`
