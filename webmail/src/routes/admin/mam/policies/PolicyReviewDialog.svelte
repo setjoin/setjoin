@@ -2,8 +2,7 @@
 
 <script lang="ts">
 	import { t } from '$lib/i18n';
-	import Button from '$lib/components/ui/Button.svelte';
-	import Dialog from '$lib/components/ui/Dialog.svelte';
+	import { Button, Dialog } from '$lib/components/ui';
 
 	let {
 		title,

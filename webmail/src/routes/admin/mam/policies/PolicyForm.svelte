@@ -1,6 +1,5 @@
 <script lang="ts">
-  import Button from '$lib/components/ui/Button.svelte';
-  import Input from '$lib/components/ui/Input.svelte';
+  import { Button, Input } from '$lib/components/ui';
   import type { MAMPolicyListResponse } from '$lib/admin/client';
   import { t } from '$lib/i18n';
   import { parseGroupId, policyProblem } from '../policyFields';
