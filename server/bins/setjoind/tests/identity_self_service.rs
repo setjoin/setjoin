@@ -244,6 +244,162 @@ case!(
     "migration-status",
     "null-dates"
 );
+case!(
+    projection_empty_none,
+    "migration-status",
+    "projection-empty"
+);
+case!(
+    projection_completed_only,
+    "migration-status",
+    "projection-completed-only"
+);
+case!(
+    projection_counts_all_categories,
+    "migration-status",
+    "projection-counts"
+);
+case!(
+    projection_non_object_progress,
+    "migration-status",
+    "projection-non-object"
+);
+case!(
+    projection_invalid_numeric_mixed,
+    "migration-status",
+    "projection-mixed"
+);
+case!(
+    projection_source_canonical,
+    "migration-status",
+    "projection-canonical"
+);
+case!(
+    projection_unknown_source_empty,
+    "migration-status",
+    "projection-unknown-source"
+);
+case!(
+    projection_overlong_source_unknown,
+    "migration-status",
+    "projection-long-source"
+);
+case!(
+    projection_active_before_terminal,
+    "migration-status",
+    "projection-pending"
+);
+case!(
+    projection_active_testing,
+    "migration-status",
+    "projection-testing"
+);
+case!(
+    projection_active_fetching,
+    "migration-status",
+    "projection-fetching"
+);
+case!(
+    projection_active_importing,
+    "migration-status",
+    "projection-importing"
+);
+case!(
+    projection_active_paused,
+    "migration-status",
+    "projection-paused"
+);
+case!(projection_tie_id_desc, "migration-status", "projection-tie");
+case!(
+    projection_foreign_only_none,
+    "migration-status",
+    "projection-foreign-only"
+);
+case!(
+    projection_foreign_newer_active_ignored,
+    "migration-status",
+    "projection-foreign-active"
+);
+case!(
+    projection_unauth_denied,
+    "migration-status",
+    "projection-anonymous"
+);
+case!(
+    projection_revoked_denied,
+    "migration-status",
+    "projection-revoked-no-mailbox"
+);
+case!(
+    projection_guest_denied,
+    "migration-status",
+    "projection-guest"
+);
+case!(
+    projection_lifecycle_denied,
+    "migration-status",
+    "projection-suspended"
+);
+case!(
+    projection_zero_mailbox,
+    "migration-status",
+    "projection-no-mailbox"
+);
+case!(
+    projection_head_matches_legacy,
+    "migration-status",
+    "projection-head"
+);
+case!(
+    projection_selector_duplicate_ignored,
+    "migration-status",
+    "projection-duplicate"
+);
+case!(
+    projection_selector_combined_ignored,
+    "migration-status",
+    "projection-combined"
+);
+case!(
+    projection_selector_alias_ignored,
+    "migration-status",
+    "projection-alias"
+);
+case!(
+    projection_query_failure,
+    "migration-status",
+    "projection-db-error"
+);
+case!(
+    projection_repeat_stable,
+    "migration-status",
+    "projection-repeat"
+);
+case!(
+    projection_same_tenant_other_owner,
+    "migration-status",
+    "projection-same-domain"
+);
+case!(
+    projection_nonpositive_id,
+    "migration-status",
+    "projection-nonpositive"
+);
+case!(
+    projection_empty_source_part,
+    "migration-status",
+    "projection-empty-source"
+);
+case!(
+    projection_completed_no_fields,
+    "migration-status",
+    "projection-empty-progress"
+);
+case!(
+    projection_invalid_case_source,
+    "migration-status",
+    "projection-source-case"
+);
 case!(migration_delete_success, "migration-delete", "success");
 case!(
     migration_delete_cross_tenant,

@@ -13,8 +13,11 @@ pub struct Env {
     receipts: Vec<String>,
 }
 impl Env {
-    pub async fn start(outer:bool)->Result<Self,Err>{
-        let base=flows::Env::start(outer).await?;
+    pub async fn start(outer: bool) -> Result<Self, Err> {
+        Self::with_base(flows::Env::start(outer).await?).await
+    }
+
+    pub async fn with_base(base: flows::Env) -> Result<Self, Err> {
         let a = fixture::account(&base.c, "idfed3-actor").await?;
         let b = fixture::account(&base.c, "idfed3-foreign").await?;
         let token = flows::access(&base.c, a.user, "aal2", "gofree-idfed3-session-a").await?;
@@ -74,8 +77,17 @@ impl Env {
                     &[&user],
                 )
                 .await?;
-            self.base.c.execute("DELETE FROM ws_subscriptions WHERE user_id=$1",&[&user]).await?;
-            self.base.c.execute("DELETE FROM identity_media_admissions WHERE user_id=$1",&[&user]).await?;
+            self.base
+                .c
+                .execute("DELETE FROM ws_subscriptions WHERE user_id=$1", &[&user])
+                .await?;
+            self.base
+                .c
+                .execute(
+                    "DELETE FROM identity_media_admissions WHERE user_id=$1",
+                    &[&user],
+                )
+                .await?;
             cleanup_identity(&self.base.c, user).await?;
         }
         common::assert_receipts_unchanged(&self.base.c, &self.receipts).await;
@@ -83,17 +95,16 @@ impl Env {
         fixture::remove(&self.base.c, &self.b).await?;
         self.base.close().await
     }
-    pub async fn watch(&self)->Result<observation::Watch,Err>{
-        observation::Watch::start(&self.base,&[&self.a,&self.b]).await
+    pub async fn watch(&self) -> Result<observation::Watch, Err> {
+        observation::Watch::start(&self.base, &[&self.a, &self.b]).await
     }
 }
 pub use super::service::cleanup_identity;
 
-
-pub async fn list(kind:&str)->Result<(),Err>{
-    let _serial=SERIAL.lock().await;
-    for outer in [false,true]{
-        let env=Env::start(outer).await?;
+pub async fn list(kind: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
+    for outer in [false, true] {
+        let env = Env::start(outer).await?;
         let result=async {
             let path=if kind=="cross-tenant"{format!("/auth/identity-links?user_id={}",env.b.user)}else{"/auth/identity-links".into()};
             if kind=="infinity" {

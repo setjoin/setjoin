@@ -43,10 +43,17 @@ describe('message trace page', () => {
 		await fireEvent.input(screen.getByPlaceholderText('To'), { target: { value: 'recipient@example.test' } });
 		await fireEvent.input(screen.getByPlaceholderText('Subject'), { target: { value: 'quarterly' } });
 		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+		const start = screen.getByLabelText('Start date and time');
+		const end = screen.getByLabelText('End date and time');
+		await fireEvent.input(start, { target: { value: '2026-04-05T07:30' } });
+		await fireEvent.input(end, { target: { value: '2026-04-06T11:00' } });
+		expect(start).toHaveAccessibleName('Start date and time');
+		expect(end).toHaveAccessibleName('End date and time');
 		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 		await waitFor(() => expect(api.search).toHaveBeenCalledTimes(2));
 		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
 			from: 'sender@example.test', to: 'recipient@example.test', subject: 'quarterly', event: 'bounced', limit: 50, offset: 0,
+			dateFrom: '2026-04-05T07:30', dateTo: '2026-04-06T11:00',
 		}));
 	});
 

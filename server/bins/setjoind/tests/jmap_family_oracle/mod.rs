@@ -92,6 +92,24 @@ struct Fx {
     a: Account,
     f: Account,
     seeds: Vec<i64>,
+    // #923 deliberately gives another directory user the foreign mailbox
+    // number. Do not relax the distinct-ID check for ordinary fixtures.
+    calendar_peer: Option<i64>,
+}
+
+impl Fx {
+    async fn peer_mailboxes(&self, owner: &Client) -> Result<Vec<i64>, BoxError> {
+        let Some(peer) = self.calendar_peer else {
+            return Ok(Vec::new());
+        };
+        let rows = owner
+            .query(
+                "SELECT id FROM mailboxes WHERE domain_id=$1 AND user_id=$2 ORDER BY is_primary,id",
+                &[&self.f.domain, &peer],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
 }
 
 fn pattern(cell: &'static OnceLock<Regex>, source: &str) -> &'static Regex {
@@ -281,6 +299,8 @@ pub async fn verify_journal(case: &Case, datatypes: &[&str]) -> Result<(), BoxEr
         toggles.push((*key, rows.first().map(|row| row.get::<_, bool>(0))));
     }
     let mut fx = Fx {
+        calendar_peer: matches!(case.kind, "availability-ranked" | "availability-mixed")
+            .then_some(f.mailbox),
         a,
         f,
         seeds: Vec::new(),
@@ -413,6 +433,37 @@ impl Runner<'_> {
             mailboxes.push(row.try_get(0)?);
         }
         let mut scope = Scope::new(mailboxes, vec![fx.a.user, fx.f.user]);
+        if self.case.method == "CalendarEvent/queryAvailability" {
+            let app = self.db.connect_command().await?;
+            let role = app
+                .query_one(
+                    "SELECT current_user='setjoin_app' AND NOT rolsuper AND NOT rolbypassrls
+                 FROM pg_catalog.pg_roles WHERE rolname=current_user",
+                    &[],
+                )
+                .await?;
+            assert!(
+                role.get::<_, bool>(0),
+                "availability requires the scoped app role"
+            );
+            if let Some(peer) = fx.calendar_peer {
+                let boxes = fx.peer_mailboxes(self.owner).await?;
+                assert_eq!(boxes.len(), 2);
+                assert_eq!(
+                    boxes[1], fx.f.user,
+                    "the other user's primary must collide with the directory ID"
+                );
+                scope.users.push(peer);
+                scope.mailboxes.extend(boxes);
+            }
+            scope.mail();
+            scope.mailbox(&["booking_pages", "booking_requests"]);
+            scope.include("meetings", "owner_user_id=ANY($2)");
+            scope.include(
+                "outbound_queue",
+                "from_addr IN (SELECT email FROM mailboxes WHERE id=ANY($1))",
+            );
+        }
         scope.mailbox(&["mailbox_delegates"]);
         match self.case.family {
             "calendar" | "calendar_event" => {
@@ -578,14 +629,15 @@ impl Runner<'_> {
         } else {
             let (status, headers, text) =
                 http(self.address, "POST", "/jmap", Some(token), body).await?;
-            check::reply(
+            wire::framed(
                 status,
                 &headers,
                 text.as_bytes(),
                 200,
-                Some("application/json"),
+                "application/json",
+                REQUEST_ID,
+                &[],
             )?;
-            check::api_headers(&headers, REQUEST_ID, &[])?;
             text
         };
         assert_eq!(
@@ -715,7 +767,7 @@ async fn cleanup(
     // (#372, #374): their mail-work operations pin the fixture users
     // (ON DELETE RESTRICT), so they go before the fixtures.
     let domains = vec![fx.a.domain, fx.f.domain];
-    let shared: Vec<i64> = owner
+    let mut shared: Vec<i64> = owner
         .query_typed(
             "SELECT id FROM mailboxes WHERE user_id IS NULL AND domain_id = ANY($1)",
             &[(&domains, Type::INT8_ARRAY)],
@@ -724,6 +776,8 @@ async fn cleanup(
         .iter()
         .map(|row| row.get::<_, i64>(0))
         .collect();
+    shared.extend(fx.peer_mailboxes(owner).await?);
+    let peer_primary = fx.calendar_peer.map(|_| fx.f.user);
     let every: Vec<i64> = mailboxes.iter().chain(shared.iter()).copied().collect();
     // Comment edits reference their original (replaces_comment_id, ON DELETE
     // RESTRICT): remove leaves first until none are left (#372).
@@ -818,12 +872,14 @@ async fn cleanup(
                 &[(mailbox, Type::INT8)],
             )
             .await?;
-        owner
-            .query_typed(
-                "DELETE FROM mailboxes WHERE id = $1",
-                &[(mailbox, Type::INT8)],
-            )
-            .await?;
+        if Some(*mailbox) != peer_primary {
+            owner
+                .query_typed(
+                    "DELETE FROM mailboxes WHERE id = $1",
+                    &[(mailbox, Type::INT8)],
+                )
+                .await?;
+        }
     }
     // Clear department references and seeded #370 test departments before
     // removing the fixture users.
@@ -836,6 +892,25 @@ async fn cleanup(
     owner
         .batch_execute("DELETE FROM departments WHERE path LIKE '/jmap370-%'")
         .await?;
+    if let Some(peer) = fx.calendar_peer {
+        // The additional primary mailbox and its owner must disappear together.
+        // One statement keeps both rows or neither even if fixture cleanup fails.
+        let removed = owner
+            .execute(
+                "WITH removed AS (
+                    DELETE FROM mailboxes WHERE id=$1 AND user_id=$2 AND domain_id=$3
+                    RETURNING user_id, domain_id
+                 )
+                 DELETE FROM users u USING removed m
+                 WHERE u.id=$2 AND u.domain_id=$3 AND m.user_id=u.id AND m.domain_id=u.domain_id",
+                &[&fx.f.user, &peer, &fx.f.domain],
+            )
+            .await?;
+        assert_eq!(
+            removed, 1,
+            "the extra calendar fixture owner must be removed"
+        );
+    }
     fixture::remove(owner, &fx.a).await?;
     fixture::remove(owner, &fx.f).await?;
     Ok(())

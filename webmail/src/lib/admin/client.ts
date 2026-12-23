@@ -5,6 +5,7 @@ import type { EffectiveCapabilitiesPayload } from "$lib/types/jmap";
 import { problemDetail } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
+import { roleInstant } from "./jitStatus";
 import {
   decodeOfficeAdminState,
   decodeOfficeAppsState,
@@ -488,7 +489,7 @@ export interface RetentionPolicy {
   name: string;
   description?: string;
   retainDays: number | null; // null = forever
-  action: "delete" | "hold";
+  action: "delete" | "hold" | "archive";
   isDefault: boolean;
   domainId?: number;
   createdAt: string;
@@ -497,56 +498,78 @@ export interface RetentionPolicy {
 export interface LogRetentionSettings {
   messageTraceDays: number | null;
   mailboxAuditLogDays: number | null;
-  authEventDays: number;
+  authEventDays: number | null;
+  webhookDeliveryDays: number | null;
 }
 
-export async function adminRetentionPolicies(): Promise<RetentionPolicy[]> {
-  const res = await adminFetch("/admin/retention/policies");
+type RetentionRequest = { signal?: AbortSignal; stillCurrent?: () => boolean };
+
+function requireReceipt(response: Response, status: number): void {
+  if (response.status !== status) throw new Error("Unconfirmed retention response");
+}
+
+export async function adminRetentionPolicies(request?: RetentionRequest): Promise<RetentionPolicy[]> {
+  const res = await adminFetch("/admin/retention/policies", request);
+  requireReceipt(res, 200);
   return (await res.json()) as RetentionPolicy[];
 }
 
 export async function adminRetentionCreate(
   data: Omit<RetentionPolicy, "id" | "createdAt">,
+  request?: RetentionRequest,
 ): Promise<{ id: number }> {
   const res = await adminFetch("/admin/retention/policies", {
+    ...request,
     method: "POST",
     body: JSON.stringify(data),
   });
-  return (await res.json()) as { id: number };
+  requireReceipt(res, 201);
+  const result = await res.json();
+  if (!Number.isSafeInteger(result?.id) || result.id <= 0) throw new Error("Unconfirmed policy ID");
+  return { id: result.id };
 }
 
 export async function adminRetentionUpdate(
   id: number,
   patch: Partial<Omit<RetentionPolicy, "id" | "createdAt">>,
+  request?: RetentionRequest,
 ): Promise<void> {
-  await adminFetch(`/admin/retention/policies/${id}`, {
+  const response = await adminFetch(`/admin/retention/policies/${id}`, {
+    ...request,
     method: "PUT",
     body: JSON.stringify(patch),
   });
+  requireReceipt(response, 204);
 }
 
-export async function adminRetentionDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/retention/policies/${id}`, { method: "DELETE" });
+export async function adminRetentionDelete(id: number, request?: RetentionRequest): Promise<void> {
+  const response = await adminFetch(`/admin/retention/policies/${id}`, { ...request, method: "DELETE" });
+  requireReceipt(response, 204);
 }
 
-export async function adminLogRetention(): Promise<LogRetentionSettings> {
-  const res = await adminFetch("/admin/retention/logs");
+export async function adminLogRetention(request?: RetentionRequest): Promise<LogRetentionSettings> {
+  const res = await adminFetch("/admin/retention/logs", request);
+  requireReceipt(res, 200);
   return (await res.json()) as LogRetentionSettings;
 }
 
 export async function adminLogRetentionSet(
   settings: LogRetentionSettings,
+  request?: RetentionRequest,
 ): Promise<void> {
-  await adminFetch("/admin/retention/logs", {
+  const response = await adminFetch("/admin/retention/logs", {
+    ...request,
     method: "PUT",
     body: JSON.stringify(settings),
   });
+  requireReceipt(response, 204);
 }
 
-export async function adminRetentionPrune(): Promise<
+export async function adminRetentionPrune(request?: RetentionRequest): Promise<
   { table: string; deleted: number }[]
 > {
-  const res = await adminFetch("/admin/retention/prune", { method: "POST" });
+  const res = await adminFetch("/admin/retention/prune", { ...request, method: "POST" });
+  requireReceipt(res, 200);
   return (await res.json()) as { table: string; deleted: number }[];
 }
 
@@ -634,8 +657,9 @@ export interface ConfigItem {
   encrypted: boolean;
 }
 
-export async function adminConfigGet(key: string): Promise<ConfigItem> {
-  const res = await adminFetch(`/admin/system/config/${adminPathSegment(key)}`);
+export async function adminConfigGet(key: string, request?: RetentionRequest): Promise<ConfigItem> {
+  const res = await adminFetch(`/admin/system/config/${adminPathSegment(key)}`, request);
+  if (request) requireReceipt(res, 200);
   return (await res.json()) as ConfigItem;
 }
 
@@ -643,11 +667,15 @@ export async function adminConfigSet(
   key: string,
   value: unknown,
   encrypted = false,
+  options: RetentionRequest & { requireNoContent?: boolean } = {},
 ): Promise<void> {
-  await adminFetch(`/admin/system/config/${adminPathSegment(key)}`, {
+  const { requireNoContent, ...request } = options;
+  const res = await adminFetch(`/admin/system/config/${adminPathSegment(key)}`, {
+    ...request,
     method: "PUT",
     body: JSON.stringify({ value, encrypted }),
   });
+  if (requireNoContent) requireReceipt(res, 204);
 }
 
 // ── Auth Methods ──
@@ -1495,8 +1523,11 @@ export interface M365Config {
 
 export async function getGlobalSourceConfig(
   sourceType: string,
+  request?: { signal?: AbortSignal; stillCurrent?: () => boolean },
 ): Promise<GlobalIMAPConfig | GlobalEWSConfig | M365Config | null> {
   const res = await httpRequest(`/api/admin/migration/source/${adminPathSegment(sourceType)}`, {
+    signal: request?.signal,
+    stillCurrent: request?.stillCurrent,
     cache: "no-store",
     loginRedirect: "/login",
     forbiddenMessage: "Admin access required",
@@ -3468,16 +3499,30 @@ export interface MyRole {
   policy: ActivationPolicy;
 }
 
-export interface ActivateResult {
-  activatedUntil: string;
-  /** D6 cold-start: the live token predates the eligible grant — refresh before treating the console as active. */
-  tokenRefreshRequired?: boolean;
-}
+export type ActivateResult =
+  | { activatedUntil: string; tokenRefreshRequired?: boolean }
+  | { status: "pending_approval"; pendingApproval: true };
 
 /** GET /admin/me/roles — the caller's roles with eligible/active state + policy. */
 export async function adminMyRoles(): Promise<MyRole[]> {
   const res = await adminFetch("/admin/me/roles");
-  return (await res.json()) as MyRole[];
+  const roles: unknown = await res.json();
+  if (
+    res.status !== 200 ||
+    !Array.isArray(roles) ||
+    !roles.every((role) =>
+      Number.isSafeInteger(role?.roleGroupId) && role.roleGroupId > 0 &&
+      typeof role.name === "string" && role.name.trim().length > 0 &&
+      typeof role.eligible === "boolean" &&
+      Number.isSafeInteger(role.policy?.maxDurationMinutes) &&
+      role.policy.maxDurationMinutes > 0 &&
+      typeof role.policy.requireJustification === "boolean"
+    ) ||
+    new Set(roles.map((role) => role.roleGroupId)).size !== roles.length
+  ) {
+    throw new Error("Invalid personal role assignments");
+  }
+  return roles;
 }
 
 /**
@@ -3502,7 +3547,32 @@ export async function adminActivateRole(
     loginRedirect: "/login",
     onError: problemDetail,
   });
-  return (await res.json()) as ActivateResult;
+  // A successful HTTP response can acknowledge an application without opening a window.
+  const result: unknown = await res.json();
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const refresh = "tokenRefreshRequired" in result ? result.tokenRefreshRequired : undefined;
+    if (
+      res.status === 200 &&
+      "activatedUntil" in result && typeof result.activatedUntil === "string" &&
+      roleInstant(result.activatedUntil) !== null &&
+      !("pendingApproval" in result) && !("status" in result) &&
+      (refresh === undefined || typeof refresh === "boolean")
+    ) {
+      return {
+        activatedUntil: result.activatedUntil,
+        ...(refresh !== undefined && { tokenRefreshRequired: refresh }),
+      };
+    }
+    if (
+      res.status === 202 &&
+      "status" in result && result.status === "pending_approval" &&
+      "pendingApproval" in result && result.pendingApproval === true &&
+      !("activatedUntil" in result) && (refresh === undefined || refresh === false)
+    ) {
+      return { status: "pending_approval", pendingApproval: true };
+    }
+  }
+  throw new Error("Unconfirmed role activation response");
 }
 
 /** POST /admin/me/roles/{id}/deactivate — end the caller's active window early. */

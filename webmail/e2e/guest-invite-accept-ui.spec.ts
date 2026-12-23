@@ -59,6 +59,10 @@ test.describe('Guest invitation acceptance UI @user', () => {
     await expect(page.getByRole('heading', { name: '加入 示例协作空间' })).toBeVisible();
     await expect(page.getByText('外部来宾')).toBeVisible();
     await expect(page.getByLabel('创建密码')).toHaveAttribute('minlength', '12');
+    const requirements = page.getByRole('list', { name: '密码要求' });
+    await expect(requirements).toContainText('至少 12 个字符');
+    await expect(requirements).toContainText('最多 72 个 UTF-8 字节');
+    await expect(page.getByText(/2026.*12:00.*UTC/)).toBeVisible();
     await expect(page.getByRole('button', { name: '激活来宾账号' })).toBeDisabled();
     await page.evaluate(() => document.fonts.ready);
 
@@ -114,6 +118,9 @@ test.describe('Guest invitation acceptance UI @user', () => {
     const acceptance = page.getByText('我理解并接受数据保留和监控说明。', { exact: true });
     await acceptance.scrollIntoViewIfNeeded();
     await expect(acceptance).toBeVisible();
+    await expect.poll(() => acceptanceInput.evaluate((input) =>
+      (input as HTMLInputElement).labels?.[0]?.getBoundingClientRect().height ?? 0
+    )).toBeGreaterThanOrEqual(44);
     await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 
     await page.getByLabel('创建密码').fill('StrongGuestPassword1!');
@@ -147,6 +154,8 @@ test.describe('Guest invitation desktop and responsive layout @user', () => {
   test('renders a stable dark desktop hierarchy', async ({ page }) => {
     await page.goto('/guest-invite/accept?token=desktop-visual-secret');
     await expect(page.getByRole('heading', { name: 'Join 示例协作空间' })).toBeVisible();
+    await expect(page.getByRole('list', { name: 'Password requirements' })).toContainText('72 UTF-8 bytes');
+    await expect(page.getByText(/2026.*12:00.*UTC/)).toBeVisible();
     // The visual contract fixes the rendered theme explicitly. Theme
     // persistence/boot is covered separately; the static preview has no
     // gateway response-header CSP and is not that integration boundary.
@@ -167,6 +176,10 @@ test.describe('Guest invitation desktop and responsive layout @user', () => {
       await expect(page.getByRole('heading', { name: 'Join 示例协作空间' })).toBeVisible();
       await expect(page.getByLabel('Create password')).toBeVisible();
       await expect(page.getByText('I understand and accept the data retention and monitoring disclosure.')).toBeVisible();
+      const consent = page.getByRole('checkbox', { name: /understand and accept/ });
+      await expect.poll(() => consent.evaluate((input) =>
+        (input as HTMLInputElement).labels?.[0]?.getBoundingClientRect().height ?? 0
+      )).toBeGreaterThanOrEqual(44);
       await expect(page.getByRole('button', { name: 'Activate guest account' })).toBeVisible();
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 

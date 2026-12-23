@@ -385,12 +385,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(mail)/retention/+page.svelte": {
-		"occurrences": [
-			"{#each pruneResult as r}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/rules/+page.svelte": {
 		"occurrences": [
 			"{#each dlpTestResults as r}"
@@ -462,13 +456,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/settings/migration/+page.svelte": {
-		"occurrences": [
-			"{#each Object.entries(progress) as [phase, stats]}",
-			"{#each errorLog as err}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/settings/notifications/+page.svelte": {
 		"occurrences": [
 			"{#each dayNames as day, i}"
@@ -512,7 +499,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/components/CalendarApp.svelte": {
 		"occurrences": [
 			"new Date($selectedDate)",
-			"new Date($selectedDate)",
 			"new Date(d.getFullYear(), d.getMonth(), 1)",
 			"new Date(start)",
 			"new Date(date)",
@@ -521,11 +507,8 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date(start)",
 			"new Date(date)",
 			"new Date(date)",
-			"new Date(date)",
-			"new Date(d)",
 			"new Date(ms)",
 			"new Date(d.evStart)",
-			"new Date(startBase)",
 			"new Map<string, any[]>()",
 			"new Map<string, Task[]>()"
 		],
@@ -899,21 +882,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/(mail)/quarantine/+page.svelte": {
-		"occurrences": [
-			"new URLSearchParams({ status, limit: '50' })"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/(mail)/queue/+page.svelte": {
-		"occurrences": [
-			"new Set(retrying)",
-			"new Set(retrying)",
-			"new Set(retrying)",
-			"new Set(retrying)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/(mail)/rules/+page.svelte": {
 		"occurrences": [
 			"new Set(toggling)"
@@ -937,29 +905,9 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/content-search/+page.svelte": {
-		"occurrences": [
-			"new Set(selected)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/ediscovery/+page.svelte": {
-		"occurrences": [
-			"new Set(selected)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/mam/devices/+page.svelte": {
 		"occurrences": [
 			"new Set(selectedIds)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/book/[slug]/+page.svelte": {
-		"occurrences": [
-			"new Date()",
-			"new Date(start)",
-			"new Map<string, BookingSlot[]>()"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -968,23 +916,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date()",
 			"new URLSearchParams()",
 			"new URLSearchParams()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/quarantine/+page.svelte": {
-		"occurrences": [
-			"new Map<number, ReturnType<typeof setTimeout>>()",
-			"new Set(acting)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/recover/+page.svelte": {
-		"occurrences": [
-			"new Set(processing)",
-			"new Set(selectedIds)",
-			"new Set(processing)",
-			"new Set(selectedIds)",
-			"new Set(selectedIds)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -1266,22 +1197,9 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
-	"src/routes/admin/+layout.svelte": {
-		"occurrences": [
-			"<button title={consoleLabel(c.id)}>",
-			"<button title={t('admin.assist.title')}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/routes/admin/+page.svelte": {
 		"occurrences": [
 			"<span title={r.details ?? ''}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/recover/+page.svelte": {
-		"occurrences": [
-			"<span title=\"Protected by litigation hold\">"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	}

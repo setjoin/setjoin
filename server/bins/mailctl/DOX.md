@@ -86,7 +86,10 @@ only synthetic credentials. Do not run against an existing operator config.
 
 `tests/process.py` accepts `commands`, `accounts`, `wire` and `self-test`
 followed by the absolute binary path. The three input files `cases.json`,
-`cases-b.json` and `cases-c.json` supply 274, 984 and 31 invocations.
+`cases-b.json` and `cases-c.json` supply 274, 984 and 31 cases.
+The A0 report case also runs in Simplified Chinese with the same collector
+input and timestamp in a fresh directory. Both languages check the exact
+warning, HTML, report JSON and manifest digests.
 The command checks use loopback HTTP peers and verify the method, route,
 authorization, content type, audit and idempotency headers, exact request
 bytes, exit code, streams and file effects. Host, port and HTTP transport
@@ -196,6 +199,12 @@ grammar. Entitlements bind purpose-specific Ed25519 roots, installation,
 channel and time. Keep canonical signed JSON separate from console rendering.
 Replacement checks the displaced inode before deletion and restores an
 intervening target on a race. Preserve that entry on rollback failure.
+
+Exchange HTML reports are self-contained. A0 uses English or Simplified
+Chinese and V1 uses Simplified Chinese. Keep one main region and a device
+viewport. Wrap long fields and confine horizontal scrolling to the named,
+keyboard-focusable results area. Preserve row order, displayed values,
+assessment decisions and the digest of the input evidence.
 
 Exchange A0 reports cannot be imported. V1 validates registry, catalog,
 support cell, collector, artifact digests and probe denominator before
@@ -311,6 +320,15 @@ full test schema on a disposable loopback `TEST_DB_DSN`. Run
 that checkout. The harness rebuilds the exact predecessor using the
 [numbered files and canonical reducers](tests/schema_preimage.py), checks refusal
 and rollback, then verifies one committed apply and a repeatable no-op.
+
+The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
+and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).
+The historical path restores the V007 slot body only for that prefix and
+removes the newer reader from these two empty disposable predecessors.
+The replay path keeps already installed current definitions. Both paths
+check the function identities, bodies and execution privileges before
+ledger insertion, after rollback, after apply and on the next no-op.
+
 The PG owner test on the same fixture checks authenticated evidence, expiry and
 atomic rollback of a two-step batch.
 

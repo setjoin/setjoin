@@ -1559,6 +1559,7 @@ pub async fn run_with_options(
         coop_budget,
         hard_deadline,
         hub_reserve,
+        std::time::Instant::now,
     )
     .await
     {
@@ -1591,6 +1592,7 @@ async fn settle_drain(
     coop_budget: Duration,
     hard_deadline: std::time::Instant,
     hub_reserve: Duration,
+    now: impl Fn() -> std::time::Instant,
 ) -> Option<String> {
     let mut first_error: Option<String> = None;
     let tls_error = Arc::new(std::sync::Mutex::new(None::<String>));
@@ -1639,7 +1641,7 @@ async fn settle_drain(
         );
         bg_tasks.abort_all();
         let reap_budget = hard_deadline
-            .saturating_duration_since(std::time::Instant::now())
+            .saturating_duration_since(now())
             .min(Duration::from_secs(2));
         if reap_budget.is_zero() {
             while let Some(joined) = bg_tasks.try_join_next() {
@@ -1668,12 +1670,12 @@ async fn settle_drain(
     // Never drop a still-pending TLS shutdown without bounded settlement and explicit reporting.
     if let Some(mut handle) = tls_handle.take() {
         let tls_budget = hard_deadline
-            .saturating_duration_since(std::time::Instant::now())
+            .saturating_duration_since(now())
             .saturating_sub(hub_reserve)
             .min(Duration::from_secs(2));
         if tls_budget.is_zero() {
             handle.abort();
-            let reap = tls_abort_reap_budget(std::time::Instant::now(), hard_deadline);
+            let reap = tls_abort_reap_budget(now(), hard_deadline);
             if !reap.is_zero() {
                 let _ = tokio::time::timeout(reap, handle).await;
             }
@@ -1691,7 +1693,7 @@ async fn settle_drain(
                 }
                 Err(_) => {
                     handle.abort();
-                    let reap = tls_abort_reap_budget(std::time::Instant::now(), hard_deadline);
+                    let reap = tls_abort_reap_budget(now(), hard_deadline);
                     if !reap.is_zero() {
                         let _ = tokio::time::timeout(reap, handle).await;
                     }
@@ -1707,7 +1709,7 @@ async fn settle_drain(
     // using the full remaining deadline minus the ListenHub teardown reserve (no 4s clamp).
     if let Some(handle) = sup_shutdown_handle {
         let sup_budget = hard_deadline
-            .saturating_duration_since(std::time::Instant::now())
+            .saturating_duration_since(now())
             .saturating_sub(hub_reserve);
         if let Err(error) = finish_supervisor_shutdown(handle, sup_budget).await {
             first_error.get_or_insert(error);
@@ -1717,7 +1719,7 @@ async fn settle_drain(
     // Tear down shared ListenHub before the hard 30s ceiling.
     if let Some(hub) = listen_hub_shutdown {
         let hub_budget = hard_deadline
-            .saturating_duration_since(std::time::Instant::now())
+            .saturating_duration_since(now())
             .min(Duration::from_secs(2));
         if hub_budget.is_zero() {
             first_error.get_or_insert_with(|| {
@@ -1898,6 +1900,7 @@ mod tests {
             Duration::from_millis(25),
             t0 + Duration::from_millis(200),
             Duration::from_secs(2),
+            std::time::Instant::now,
         )
         .await
         .expect("completed TLS shutdown error must survive cooperative timeout");
@@ -1923,6 +1926,7 @@ mod tests {
             Duration::from_millis(30),
             t0 + Duration::from_millis(15),
             Duration::from_secs(2),
+            std::time::Instant::now,
         )
         .await
         .expect("exhausted hard deadline before ListenHub shutdown must fail");
@@ -1952,6 +1956,7 @@ mod tests {
             Duration::from_millis(30),
             t0 + Duration::from_millis(15),
             Duration::from_secs(2),
+            std::time::Instant::now,
         )
         .await
         .expect("zero reap budget with non-empty JoinSet must fail");
@@ -1998,6 +2003,7 @@ mod tests {
             Duration::from_millis(20),
             t0 + Duration::from_millis(60),
             Duration::ZERO,
+            std::time::Instant::now,
         )
         .await
         .expect("pending TLS shutdown timing out before hard deadline must fail");
@@ -2022,6 +2028,10 @@ mod tests {
         assert_eq!(
             tls_abort_reap_budget(t0, t0 + Duration::from_millis(20)),
             Duration::from_millis(20)
+        );
+        assert_eq!(
+            tls_abort_reap_budget(t0, t0 + Duration::from_millis(45)),
+            Duration::from_millis(45)
         );
         assert_eq!(
             tls_abort_reap_budget(t0, t0 + MAX_TLS_ABORT_REAP_WAIT),
@@ -2055,17 +2065,20 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel();
 
+        // Capture the gate before spawn so aborting before the first poll
+        // still exercises the real cancellation destructor.
+        let gate = Gate {
+            entered_tx: Some(entered_tx),
+            allow_exit: allow_exit_rx,
+        };
         let mut bg_tasks = tokio::task::JoinSet::new();
         let t0 = std::time::Instant::now();
-        let err = settle_drain(
+        let result = settle_drain(
             std::future::ready(()),
             &mut bg_tasks,
             std::future::ready(()),
             async move {
-                let _gate = Gate {
-                    entered_tx: Some(entered_tx),
-                    allow_exit: allow_exit_rx,
-                };
+                let _gate = gate;
                 let _ = ready_tx.send(());
                 std::future::pending::<()>().await;
                 Ok(())
@@ -2079,15 +2092,15 @@ mod tests {
             Duration::from_millis(20),
             t0,
             Duration::ZERO,
+            std::time::Instant::now,
         )
-        .await
-        .expect("already-expired hard deadline must fail without waiting on stalled drop");
+        .await;
         let elapsed = t0.elapsed();
-        assert!(
-            entered_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
-            "aborted TLS worker must enter Gate::drop"
-        );
+        let entered = entered_rx.recv_timeout(Duration::from_secs(1));
         let _ = allow_exit_tx.send(());
+        let err = result
+            .expect("already-expired hard deadline must fail without waiting on stalled drop");
+        assert!(entered.is_ok(), "aborted TLS worker must enter Gate::drop");
         assert_eq!(
             err,
             "tls worker shutdown skipped: hard drain deadline exceeded"
@@ -2121,18 +2134,36 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (allow_exit_tx, allow_exit_rx) = std::sync::mpsc::channel();
 
+        // Capture the gate before spawn so aborting before the first poll
+        // still exercises the real cancellation destructor.
+        let gate = Gate {
+            entered_tx: Some(entered_tx),
+            allow_exit: allow_exit_rx,
+        };
         let mut bg_tasks = tokio::task::JoinSet::new();
         let t0 = std::time::Instant::now();
         let hard_budget = Duration::from_millis(80);
-        let err = settle_drain(
+        let cooperative = Duration::from_millis(15);
+        let reserve = Duration::from_millis(45);
+        let after_tls = hard_budget - reserve;
+        let samples = std::cell::Cell::new(0_u32);
+        let reap_started = std::cell::Cell::new(None);
+        // Script only the deadline observations. Tokio timers, the spawned
+        // worker, its abort and the blocked drop all use real elapsed time.
+        let clock = || {
+            let n = samples.get().saturating_add(1);
+            samples.set(n);
+            if n == 3 {
+                reap_started.set(Some(std::time::Instant::now()));
+            }
+            t0 + if n <= 2 { cooperative } else { after_tls }
+        };
+        let result = settle_drain(
             std::future::ready(()),
             &mut bg_tasks,
             std::future::ready(()),
             async move {
-                let _gate = Gate {
-                    entered_tx: Some(entered_tx),
-                    allow_exit: allow_exit_rx,
-                };
+                let _gate = gate;
                 let _ = ready_tx.send(());
                 std::future::pending::<()>().await;
                 Ok(())
@@ -2143,18 +2174,40 @@ mod tests {
             None,
             None,
             hard_budget,
-            Duration::from_millis(15),
+            cooperative,
             t0 + hard_budget,
-            Duration::from_millis(45),
+            reserve,
+            clock,
         )
-        .await
-        .expect("positive remaining hard deadline under 50ms must time out cleanly");
-        let elapsed = t0.elapsed();
+        .await;
+        let finished = std::time::Instant::now();
+        let elapsed = finished.duration_since(t0);
+        let entered = entered_rx.recv_timeout(Duration::from_secs(1));
+        let _ = allow_exit_tx.send(());
+        let err =
+            result.expect("positive remaining hard deadline under 50ms must time out cleanly");
         assert!(
-            entered_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+            entered.is_ok(),
             "aborted TLS shutdown must have entered Gate::drop during reap"
         );
-        let _ = allow_exit_tx.send(());
+        assert_eq!(
+            samples.get(),
+            3,
+            "background, TLS and abort-reap checkpoints"
+        );
+        assert_eq!(
+            hard_budget - cooperative - reserve,
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            tls_abort_reap_budget(t0 + after_tls, t0 + hard_budget),
+            Duration::from_millis(45)
+        );
+        let waited = finished.duration_since(reap_started.get().expect("missing reap checkpoint"));
+        assert!(
+            waited >= Duration::from_millis(40),
+            "positive TLS reap must wait for the blocked drop (waited {waited:?})"
+        );
         assert_eq!(
             err,
             "tls worker shutdown timed out before hard drain deadline"
@@ -2213,6 +2266,7 @@ mod tests {
                 Duration::from_millis(10),
                 t0 + Duration::from_millis(200),
                 Duration::ZERO,
+                std::time::Instant::now,
             )
             .await
         });
@@ -2251,6 +2305,7 @@ mod tests {
             Duration::from_millis(20),
             t0 + Duration::from_millis(70),
             Duration::ZERO,
+            std::time::Instant::now,
         )
         .await
         .expect("positive ListenHub budget expiring must fail");
