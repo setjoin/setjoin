@@ -135,6 +135,102 @@ describe("adminMAMListPolicies", () => {
 		await expect(adminMAMListPolicies()).resolves.toEqual(legacyRows);
 	});
 
+	it("accepts zero and negative group IDs through the real policy list client", async () => {
+		const groups = [
+			groupPolicy({ id: 11, group_type: "department", group_id: 0 }),
+			groupPolicy({
+				id: 12,
+				group_type: "role",
+				group_id: -5,
+				policy_key: "microphone.disabled",
+			}),
+			groupPolicy({
+				id: 13,
+				group_type: "domain",
+				group_id: -1,
+				policy_key: "clipboard.disabled",
+			}),
+		];
+		respondWith({ global: [], groups });
+
+		await expect(adminMAMListPolicies()).resolves.toEqual({ global: [], groups });
+	});
+
+	it.each([
+		["minimum safe integer", Number.MIN_SAFE_INTEGER],
+		["maximum safe integer", Number.MAX_SAFE_INTEGER],
+	])("accepts group_id at the %s boundary", async (_name, groupId) => {
+		const row = groupPolicy({ group_id: groupId });
+		respondWith({ global: [], groups: [row] });
+
+		await expect(adminMAMListPolicies()).resolves.toEqual({
+			global: [],
+			groups: [row],
+		});
+	});
+
+	const invalidGroupIds: Array<[string, unknown]> = [
+		["fractional", 1.5],
+		["below the minimum safe integer", Number.MIN_SAFE_INTEGER - 1],
+		["above the maximum safe integer", Number.MAX_SAFE_INTEGER + 1],
+		["NaN", Number.NaN],
+		["positive infinity", Number.POSITIVE_INFINITY],
+		["negative infinity", Number.NEGATIVE_INFINITY],
+		["a numeric string", "0"],
+	];
+
+	it.each(invalidGroupIds)(
+		"still rejects a group_id that is %s",
+		async (_name, groupId) => {
+			respondWith({ global: [], groups: [{ ...groupPolicy(), group_id: groupId }] });
+
+			await expect(adminMAMListPolicies()).rejects.toThrow(
+				"Invalid MAM policy list response",
+			);
+		},
+	);
+
+	it("accepts a row primary key at the maximum safe integer", async () => {
+		const row = globalPolicy({ id: Number.MAX_SAFE_INTEGER });
+		respondWith({ global: [row], groups: [] });
+
+		await expect(adminMAMListPolicies()).resolves.toEqual({
+			global: [row],
+			groups: [],
+		});
+	});
+
+	const invalidRowIds: Array<[string, unknown]> = [
+		["zero", 0],
+		["negative", -1],
+		["below the minimum safe integer", Number.MIN_SAFE_INTEGER - 1],
+		["above the maximum safe integer", Number.MAX_SAFE_INTEGER + 1],
+		["fractional", 1.5],
+		["a numeric string", "1"],
+	];
+
+	it.each(invalidRowIds)(
+		"keeps the row primary key id a positive safe integer: rejects %s",
+		async (_name, id) => {
+			respondWith({ global: [{ ...globalPolicy(), id }], groups: [] });
+
+			await expect(adminMAMListPolicies()).rejects.toThrow(
+				"Invalid MAM policy list response",
+			);
+		},
+	);
+
+	it("applies the positive row id rule to group rows as well", async () => {
+		respondWith({
+			global: [],
+			groups: [{ ...groupPolicy(), id: 0, group_id: 0 }],
+		});
+
+		await expect(adminMAMListPolicies()).rejects.toThrow(
+			"Invalid MAM policy list response",
+		);
+	});
+
 	const invalidEnvelopes: Array<[string, unknown]> = [
 		["non-object response", null],
 		["array response", []],

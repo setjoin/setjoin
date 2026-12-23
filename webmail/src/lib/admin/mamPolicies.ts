@@ -31,8 +31,12 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
+function isSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
 function isSafeId(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  return isSafeInteger(value) && value > 0;
 }
 
 function isPolicyItem(value: unknown): value is MAMPolicyItem {
@@ -59,7 +63,9 @@ function isGroupPolicyItem(value: unknown): value is MAMGroupPolicyItem {
     hasOwn(value, "group_type") &&
     typeof value.group_type === "string" &&
     hasOwn(value, "group_id") &&
-    isSafeId(value.group_id)
+    // group_id is a bigint reference: the service accepts 0 and negative IDs.
+    // Row primary keys (id) remain positive safe integers.
+    isSafeInteger(value.group_id)
   );
 }
 
