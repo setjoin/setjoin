@@ -10,7 +10,7 @@ import * as writes from '$lib/jmap/offline-client';
 import * as inboxModel from '$lib/stores/inboxModel';
 import { EmailActionStore } from '$lib/stores/emailActionStore.svelte';
 import { InboxStore } from '$lib/stores/inboxStore.svelte';
-import { endMailLogin } from '$lib/offline/personalSession';
+import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 
 vi.mock('$app/stores', async (original) => {
 	const { writable } = await import('svelte/store');
@@ -22,6 +22,25 @@ function mailbox(account?: string) {
 	if (account) url.searchParams.set('mbx', account);
 	(page as unknown as { set(value: { url: URL }): void }).set({ url });
 }
+
+// #924's All Mail reads require the confirmed primary personal account. The
+// shared test auth helpers expose the login profile without that mail identity,
+// so the inbox page tests opt into the same confirmation B's All Mail tests use.
+const inboxMember = {
+	email: 'alice@test.local',
+	userId: 1,
+	accountType: 'member' as const,
+	hasMailbox: true,
+};
+const inboxSession = {
+	username: 'alice@test.local',
+	accounts: { '1': { name: 'alice@test.local', isPrimary: true, isPersonal: true } },
+	primaryAccounts: { 'urn:ietf:params:jmap:mail': '1' },
+};
+async function renderInbox() {
+	return renderAsUser(InboxPage, undefined, undefined, inboxSession);
+}
+
 function savedDeleteButton(name: string): HTMLButtonElement {
 	const row = screen.getByRole('button', { name }).closest('.sj-mail-sidebar__saved-row');
 	const button = row instanceof HTMLElement ? within(row).getByRole('button', { name: 'Delete saved search' }) : null;
@@ -73,8 +92,8 @@ const sessionResponse = {
 	uploadUrl: '/blobs',
 	eventSourceUrl: '',
 	state: 's1',
-	accounts: { a1: { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
-	primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
+	accounts: { '1': { name: 'alice@test.local', isPersonal: true, accountCapabilities: {} } },
+	primaryAccounts: { 'urn:ietf:params:jmap:mail': '1' },
 	username: 'alice@test.local',
 	capabilities: { 'urn:ietf:params:jmap:core': {} },
 };
@@ -162,15 +181,20 @@ function setupInboxTest(
 					case 'Mailbox/get':
 						mailboxRequests.push(_args.accountId);
 						if (mailboxGetGates.length) await mailboxGetGates.shift();
-						responses.push([name, { list: [...defaultMailboxes, ...extraFolders], state: 's1' }, callId]);
+						responses.push([name, { accountId: _args.accountId, list: [...defaultMailboxes, ...extraFolders], state: 's1' }, callId]);
 						break;
-					case 'Email/query':
+					case 'Email/query': {
+						const offset = _args.position ?? 0;
+						const limit = _args.limit ?? 50;
 						responses.push([name, {
-							ids: emails.map((e: any) => e.id),
+							accountId: _args.accountId,
+							ids: emails.slice(offset, offset + limit).map((e: any) => e.id),
 							total: emails.length,
-							position: emails.length,
+							position: offset,
+							queryState: 's1',
 						}, callId]);
 						break;
+					}
 					case 'EmailSubmission/set':
 						responses.push([name, submissionResponse, callId]);
 						break;
@@ -180,9 +204,12 @@ function setupInboxTest(
 						break;
 					case 'Email/get': {
 						const list = Array.isArray(_args.ids) ? emails.filter((email) => _args.ids.includes(email.id)) : emails;
-						responses.push([name, { list, state: 's1' }, callId]);
+						responses.push([name, { accountId: _args.accountId, list, state: 's1' }, callId]);
 						break;
 					}
+					case 'SearchSnippet/get':
+						responses.push([name, { accountId: _args.accountId, list: [] }, callId]);
+						break;
 					case 'SavedSearch/list': {
 						savedSearchLists.push({ method: name, accountId: _args.accountId, callId });
 						const list = [...savedSearchRows];
@@ -298,9 +325,11 @@ describe('Inbox Page - Coordinator', () => {
 	beforeEach(() => {
 		mailbox();
 		resetStores();
+		updateMailIdentity(inboxMember, true, false);
 	});
 
 	afterEach(() => {
+		endMailLogin();
 		vi.unstubAllGlobals();
 	});
 
@@ -308,7 +337,7 @@ describe('Inbox Page - Coordinator', () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
 
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		expect(container).toBeTruthy();
 	});
 
@@ -316,7 +345,7 @@ describe('Inbox Page - Coordinator', () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => {
 			expect(screen.getByText('Test Email')).toBeTruthy();
 		});
@@ -326,7 +355,7 @@ describe('Inbox Page - Coordinator', () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => {
 			expect(screen.getByText('Inbox')).toBeTruthy();
 		});
@@ -342,7 +371,7 @@ describe('Inbox Page - Coordinator', () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => {
 			expect(screen.getByPlaceholderText(/Search mail/)).toBeTruthy();
 		});
@@ -350,7 +379,7 @@ describe('Inbox Page - Coordinator', () => {
 
 	it('quick-filter chips update the query, execute it, and toggle off cleanly', async () => {
 		const harness = setupInboxTest([testEmail()]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => expect(screen.getByPlaceholderText(/Search mail/)).toBeTruthy());
 
 		const unread = screen.getByRole('button', { name: 'Unread' });
@@ -368,7 +397,7 @@ describe('Inbox Page - Coordinator', () => {
 
 	it('keeps the last result scope while a search is being typed, then clears it on empty Enter', async () => {
 		setupInboxTest([]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		const search = await screen.findByRole('textbox', { name: 'Search mail' });
 		expect(await screen.findByText('Your inbox is empty')).toBeVisible();
 		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
@@ -385,7 +414,7 @@ describe('Inbox Page - Coordinator', () => {
 
 	it('shows distinct empty states and clears a Drafts quick filter without leaving Drafts', async () => {
 		setupInboxTest([], undefined, undefined, [{ id: 'dr1', name: 'Drafts', role: 'drafts' }]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		expect(await screen.findByText('Your inbox is empty')).toBeTruthy();
 
 		await fireEvent.click(screen.getByText('Drafts'));
@@ -407,7 +436,7 @@ describe('Inbox Page - Coordinator', () => {
 	it('returns to the shared mailbox when clearing a work filter', async () => {
 		mailbox('shared');
 		const harness = setupInboxTest([testEmail()], ['read']);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		expect(await screen.findByText('Test Email')).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: 'Mine' }));
 		expect(await screen.findByText('No messages match this work filter')).toBeTruthy();
@@ -423,7 +452,7 @@ describe('Inbox Page - Coordinator', () => {
 			addEventListener: vi.fn(), removeEventListener: vi.fn(),
 		}));
 		setupInboxTest([], undefined, undefined, [{ id: 'dr1', name: 'Drafts', role: 'drafts' }]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		const opener = await screen.findByRole('button', { name: 'Mail folders, Inbox' });
 		opener.focus();
 		for (const label of ['Drafts', 'Personal']) {
@@ -443,7 +472,7 @@ describe('Inbox Page - Coordinator', () => {
 
 	it.each(['Cancel', 'Escape'])('keeps the search and performs no save on %s', async (action) => {
 		const harness = setupInboxTest();
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		const search = await screen.findByRole('textbox', { name: 'Search mail' });
 		await fireEvent.input(search, { target: { value: 'is:unread' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
@@ -464,7 +493,7 @@ describe('Inbox Page - Coordinator', () => {
 
 	it('executes typed search, saves it by name, and changes sort direction', async () => {
 		const harness = setupInboxTest([testEmail()]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		const search = await screen.findByPlaceholderText(/Search mail/);
 		await fireEvent.input(search, { target: { value: 'from:sender@test.com' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
@@ -495,7 +524,7 @@ describe('Inbox Page - Coordinator', () => {
 		const harness = setupInboxTest([testEmail()], undefined, undefined, [], {
 			description: 'Temporary save failure',
 		});
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		const search = await screen.findByPlaceholderText(/Search mail/) as HTMLInputElement;
 		await fireEvent.input(search, { target: { value: 'hello' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
@@ -526,7 +555,7 @@ describe('Inbox Page - Coordinator', () => {
 	});
 	it('clears the active saved-search label when the filter is cleared and re-entered', async () => {
 		const harness = setupInboxTest([]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		const search = await screen.findByRole('textbox', { name: 'Search mail' });
 		await fireEvent.input(search, { target: { value: 'subject:quarterly' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
@@ -559,7 +588,7 @@ describe('Inbox Page - Coordinator', () => {
 		]);
 		const pending = Promise.withResolvers<SavedSearchDeleteReply>();
 		harness.queueSavedSearchDelete(pending.promise);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await screen.findByRole('button', { name: 'First saved' });
 		const firstDelete = savedDeleteButton('First saved');
 		const secondDelete = savedDeleteButton('Second saved');
@@ -572,7 +601,7 @@ describe('Inbox Page - Coordinator', () => {
 		await fireEvent.click(firstDelete);
 		await tick();
 		expect(harness.savedSearchDeletes).toEqual([
-			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
+			{ method: 'SavedSearch/delete', accountId: '1', id: 'ss1', callId: '0' },
 		]);
 		expect(harness.savedSearchDeleteResults).toHaveLength(0);
 
@@ -581,7 +610,7 @@ describe('Inbox Page - Coordinator', () => {
 		expect(screen.getByRole('button', { name: 'Second saved' })).toBeTruthy();
 		expect(harness.savedSearchDeleteResults).toEqual([{ id: 'ss1', deleted: true }]);
 		expect(harness.savedSearchLists.slice(listCallsBefore)).toEqual([
-			{ method: 'SavedSearch/list', accountId: 'a1', callId: '0' },
+			{ method: 'SavedSearch/list', accountId: '1', callId: '0' },
 		]);
 	});
 
@@ -594,7 +623,7 @@ describe('Inbox Page - Coordinator', () => {
 			ok: false,
 			description: 'Temporary delete failure',
 		}));
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await screen.findByRole('button', { name: 'First saved' });
 		const listCallsBefore = harness.savedSearchLists.length;
 
@@ -604,7 +633,7 @@ describe('Inbox Page - Coordinator', () => {
 		expect(screen.getByRole('button', { name: 'Second saved' })).toBeTruthy();
 		expect(savedDeleteButton('First saved')).toBeEnabled();
 		expect(harness.savedSearchDeletes).toEqual([
-			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
+			{ method: 'SavedSearch/delete', accountId: '1', id: 'ss1', callId: '0' },
 		]);
 		expect(harness.savedSearchDeleteResults).toEqual([{ id: 'ss1', deleted: false }]);
 		expect(harness.savedSearchLists).toHaveLength(listCallsBefore);
@@ -613,15 +642,15 @@ describe('Inbox Page - Coordinator', () => {
 		await waitFor(() => expect(screen.queryByRole('button', { name: 'First saved' })).toBeNull());
 		expect(screen.getByRole('button', { name: 'Second saved' })).toBeTruthy();
 		expect(harness.savedSearchDeletes).toEqual([
-			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
-			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
+			{ method: 'SavedSearch/delete', accountId: '1', id: 'ss1', callId: '0' },
+			{ method: 'SavedSearch/delete', accountId: '1', id: 'ss1', callId: '0' },
 		]);
 		expect(harness.savedSearchDeleteResults).toEqual([
 			{ id: 'ss1', deleted: false },
 			{ id: 'ss1', deleted: true },
 		]);
 		expect(harness.savedSearchLists.slice(listCallsBefore)).toEqual([
-			{ method: 'SavedSearch/list', accountId: 'a1', callId: '0' },
+			{ method: 'SavedSearch/list', accountId: '1', callId: '0' },
 		]);
 	});
 
@@ -635,7 +664,7 @@ describe('Inbox Page - Coordinator', () => {
 		]);
 		const pending = Promise.withResolvers<SavedSearchDeleteReply>();
 		harness.queueSavedSearchDelete(pending.promise);
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		await screen.findByRole('button', { name: 'First saved' });
 
 		await fireEvent.click(savedDeleteButton('First saved'));
@@ -671,7 +700,7 @@ describe('Inbox Page - Coordinator', () => {
 		]);
 		const first = Promise.withResolvers<SavedSearchDeleteReply>();
 		harness.queueSavedSearchDelete(first.promise);
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		await screen.findByRole('button', { name: 'First saved' });
 
 		await fireEvent.click(savedDeleteButton('First saved'));
@@ -687,8 +716,8 @@ describe('Inbox Page - Coordinator', () => {
 		await fireEvent.click(savedDeleteButton('First saved'));
 		await waitFor(() => expect(harness.savedSearchDeletes).toHaveLength(2));
 		expect(harness.savedSearchDeletes).toEqual([
-			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
-			{ method: 'SavedSearch/delete', accountId: 'a1', id: 'ss1', callId: '0' },
+			{ method: 'SavedSearch/delete', accountId: '1', id: 'ss1', callId: '0' },
+			{ method: 'SavedSearch/delete', accountId: '1', id: 'ss1', callId: '0' },
 		]);
 		expect(savedDeleteButton('First saved')).toBeDisabled();
 		const listCallsBeforeOldSettles = harness.savedSearchLists.length;
@@ -723,7 +752,7 @@ describe('Inbox Page - Coordinator', () => {
 			{ id: 'ss1', name: 'First saved', query: 'is:unread', position: 0 },
 			{ id: 'ss2', name: 'Second saved', query: 'from:sample@example.test', position: 1 },
 		]);
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		await screen.findByRole('button', { name: 'First saved' });
 		const listCallsBeforeDelete = harness.savedSearchLists.length;
 		const listResultsBeforeDelete = harness.savedSearchListResults.length;
@@ -759,7 +788,7 @@ describe('Inbox Page - Coordinator', () => {
 			{ id: 'ss1', name: 'First saved', query: 'is:unread', position: 0 },
 			{ id: 'ss2', name: 'Second saved', query: 'from:sample@example.test', position: 1 },
 		]);
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		await screen.findByRole('button', { name: 'First saved' });
 		const listCallsBeforeDelete = harness.savedSearchLists.length;
 		const listResultsBeforeDelete = harness.savedSearchListResults.length;
@@ -789,7 +818,7 @@ describe('Inbox Page - Coordinator', () => {
 	it('does not load personal saved queries on the initial delegated route', async () => {
 		const harness = setupInboxTest([testEmail()], ['read']);
 		mailbox('shared');
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
 		expect(await screen.findByText('Test Email')).toBeVisible();
 		expect(harness.savedSearchLists).toHaveLength(0);
@@ -801,7 +830,7 @@ describe('Inbox Page - Coordinator', () => {
 		harness.queueMailboxLoad(gate.promise);
 		const reads = vi.spyOn(InboxStore.prototype, 'refreshMailboxes');
 		try {
-			const { unmount } = await renderAsUser(InboxPage);
+			const { unmount } = await renderInbox();
 			await waitFor(() => expect(harness.mailboxRequests).toHaveLength(1));
 			expect(reads).toHaveBeenCalledTimes(1);
 			const pending = reads.mock.results[0]?.value;
@@ -819,7 +848,7 @@ describe('Inbox Page - Coordinator', () => {
 	it('archives from the reading pane and restores the same message through undo', async () => {
 		clearToasts();
 		const harness = setupInboxTest([testEmail()]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await fireEvent.click(await screen.findByText('Test Email'));
 		const archive = document.querySelector('.sj-reading-pane__toolbar [aria-label="Archive"]') as HTMLButtonElement;
 		expect(archive).toBeTruthy();
@@ -840,7 +869,7 @@ describe('Inbox Page - Coordinator', () => {
 
 	it('links to deleted mail from personal Trash and withdraws the link in a shared mailbox', async () => {
 		setupInboxTest([testEmail()], ['full_access']);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await screen.findByText('Test Email');
 		const recovery = () => screen.queryByRole('link', { name: 'Recover deleted mail' });
 		expect(recovery()).toBeNull();
@@ -855,7 +884,7 @@ describe('Inbox Page - Coordinator', () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => {
 			expect(screen.getByText('Test Email')).toBeTruthy();
 		});
@@ -880,7 +909,7 @@ describe('Inbox Page - Coordinator', () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => {
 			expect(screen.getByText('Test Email')).toBeTruthy();
 		});
@@ -901,7 +930,7 @@ describe('Inbox Page - Coordinator', () => {
 		clearToasts();
 		const harness = setupInboxTest([testEmail()]);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => expect(screen.getByText('Test Email')).toBeTruthy());
 		await fireEvent.click(screen.getByText('Test Email'));
 		await waitFor(() => expect(document.querySelector('.sj-reading-body__reply')).toBeTruthy());
@@ -943,13 +972,13 @@ describe('Inbox Page - Coordinator', () => {
 		expect(submissionCall).toBeTruthy();
 		await sendToast!.onAction!();
 		await sendToast!.onAction!();
-		expect(harness.cancellations).toEqual([{ accountId: 'a1', emailId: 'reply-1' }]);
+		expect(harness.cancellations).toEqual([{ accountId: '1', emailId: 'reply-1' }]);
 	});
 
 	it('preserves edits during inline submission and ignores Cancel after switching mailboxes', async () => {
 		clearToasts();
 		const harness = setupInboxTest([testEmail({ id: 'source', keywords: { $seen: true } })], ['full_access']);
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		await fireEvent.click(await screen.findByText('Test Email'));
 		const input = container.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
 		await fireEvent.input(input, { target: { value: 'First reply' } });
@@ -974,7 +1003,7 @@ describe('Inbox Page - Coordinator', () => {
 	])('offers no Cancel action for a $status inline reply', async ({ status, response, copy, retained }) => {
 		clearToasts();
 		const harness = setupInboxTest([testEmail({ id: status, keywords: { $seen: true } })], undefined, response);
-		const { container } = await renderAsUser(InboxPage);
+		const { container } = await renderInbox();
 		await fireEvent.click(await screen.findByText('Test Email'));
 		const input = container.querySelector('.sj-reading-body__reply textarea') as HTMLTextAreaElement;
 		await fireEvent.input(input, { target: { value: 'Keep my reply' } });
@@ -992,7 +1021,7 @@ describe('Inbox Page - Coordinator', () => {
 		mailbox('shared');
 		const messages = [testEmail(), testEmail({ id: 'e2', subject: 'Second' })];
 		const harness = setupInboxTest(messages, [grant]);
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => expect(document.body.textContent).toContain('shared@example.test'));
 		const button = await screen.findByRole('button', { name: 'Archive thread' });
 		await fireEvent.click(button);
@@ -1025,7 +1054,7 @@ describe('Inbox Page - Coordinator', () => {
 		const e2 = testEmail({ id: 'e2', subject: 'Thread reply', threadId: 'tA' });
 		setupInboxTest([e1, e2]);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => {
 			expect(screen.getByText('Thread root')).toBeTruthy();
 		});
@@ -1057,7 +1086,7 @@ describe('Inbox Page - Coordinator', () => {
 		clearToasts();
 		const harness = setupInboxTest([testEmail()]);
 
-		await renderAsUser(InboxPage);
+		await renderInbox();
 		await waitFor(() => {
 			expect(screen.getByText('Test Email')).toBeTruthy();
 		});
@@ -1113,10 +1142,12 @@ describe('Inbox action receipts and lifetimes', () => {
 	beforeEach(() => {
 		mailbox();
 		resetStores();
+		updateMailIdentity(inboxMember, true, false);
 		clearToasts();
 	});
 
 	afterEach(() => {
+		endMailLogin();
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		clearToasts();
@@ -1157,7 +1188,7 @@ describe('Inbox action receipts and lifetimes', () => {
 		const harness = setupInboxTest(messages, [grant ?? 'full_access'], undefined, [
 			{ id: 'other', name: 'Other' }, { id: 'sent', name: 'Sent', role: 'sent' }, { id: 'junk', name: 'Spam', role: 'spam' },
 		]);
-		const view = await renderAsUser(InboxPage);
+		const view = await renderInbox();
 		if (grant) await waitFor(() => expect(view.container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
 		if (mode === 'sent') await fireEvent.click(await screen.findByText('Sent'));
 		return { ...harness, ...view };
@@ -1186,7 +1217,7 @@ describe('Inbox action receipts and lifetimes', () => {
 		await open('Other message');
 		await cancel();
 		await cancel();
-		expect(view.cancellations).toEqual([{ accountId: 'a1', emailId: 'first-reply' }]);
+		expect(view.cancellations).toEqual([{ accountId: '1', emailId: 'first-reply' }]);
 	});
 
 	it.each(['before submission', 'refused', 'unknown'])('closes and reopens the same reply across %s', async (phase) => {
@@ -1254,7 +1285,7 @@ describe('Inbox action receipts and lifetimes', () => {
 			if (grant === 'unresolved') {
 				mailbox('shared');
 				setupInboxTest([testEmail({ keywords: { $seen: true } })]);
-				await renderAsUser(InboxPage);
+				await renderInbox();
 			} else {
 				await inbox('limited', 'inbox', grant);
 			}

@@ -1,11 +1,12 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, onDestroy, getContext } from 'svelte';
+	import { onMount, onDestroy, getContext, untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { user } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
 	import {
 		loadSession,
@@ -24,7 +25,7 @@
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
-	import { captureMailLogin, mailLoginGeneration } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginGeneration, onlineMailPrimary } from '$lib/offline/personalSession';
 	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import { EmailActionStore, sharedWriteDenied, TrashReviewError, type TrashReviewReason, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
@@ -34,7 +35,7 @@
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
 	import { Input, IconButton, Button, Dialog, Drawer, Tabs, Badge, Select, Toast, showToast, EmptyState } from '$lib/components/ui';
-	import { t, locale } from '$lib/i18n';
+	import { formatNumber, t, locale } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 	import SearchIntentRail from '$lib/components/mail/SearchIntentRail.svelte';
 	import { buildSearchIntentPreview } from '$lib/search/searchIntent';
@@ -42,7 +43,7 @@
 	import BiometricUnlock from '$lib/components/BiometricUnlock.svelte';
 	import { offline } from '$lib/offline/state.svelte';
 	import { installIdleRelock, lockMail } from '$lib/offline/biometric';
-	import MailSidebar, { VIEWS } from '$lib/components/mail/MailSidebar.svelte';
+	import MailSidebar, { SHARED_VIEW_IDS, VIEWS, viewLabel } from '$lib/components/mail/MailSidebar.svelte';
 	import ResponsiveComposeAction from '$lib/components/mail/ResponsiveComposeAction.svelte';
 	import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 	import MessageList, { type MessageListActions } from '$lib/components/mail/MessageList.svelte';
@@ -133,7 +134,16 @@
 		const selfId = $user?.userId == null ? null : String($user.userId);
 		return store.threadList.filter((thread) => mailWorkMatchesFilter(mailWorkByThread[thread.id], mailWorkFilter, selfId));
 	});
-	const SHARED_VIEW_IDS: ViewId[] = ['inbox', 'drafts', 'sent', 'trash'];
+	const memberMailbox = $derived($user?.hasMailbox && $user.accountType !== 'guest' && !$jmapSession?.isGuest);
+	let compactViews = $state(false);
+
+	$effect(() => {
+		if (store.view !== 'all' || inSharedContext) return;
+		const primary = onlineMailPrimary($jmapSession);
+		const disconnected = !store.online || offline.effectiveOffline || offline.needsUnlock;
+		untrack(() => store.checkAllMailScope(primary, disconnected));
+	});
+
 	let compactInbox = $state(false);
 	let folderDrawerOpen = $state(false);
 	let selectedSearch = $state<string | null>(null);
@@ -167,23 +177,13 @@
 		if (store.appliedSearch) {
 			return { title: t('inbox.list.search'), action: { label: t('inbox.list.clear_search'), run: clearSearchFilter } };
 		}
+		// #924: All Mail has no inbox-zero copy; a confirmed empty page reads No messages found.
+		if (store.view === 'all') return { title: t('inbox.no_results') };
 		if (!store.tagFilter && store.view === 'drafts') return { title: t('inbox.list.drafts') };
 		if (!store.tagFilter && store.view === 'inbox' && (!showFocusTabs || store.focusTab === 'focused')) {
 			return { title: t('inbox.list.inbox') };
 		}
 		return { title: t('inbox.list.empty') };
-	});
-
-	onMount(() => {
-		if (!window.matchMedia) return;
-		const media = window.matchMedia('(max-width: 1279px)');
-		function update() {
-			compactInbox = media.matches;
-			if (!compactInbox) folderDrawerOpen = false;
-		}
-		update();
-		media.addEventListener?.('change', update);
-		return () => media.removeEventListener?.('change', update);
 	});
 
 	function closeFolderDrawer() {
@@ -201,6 +201,7 @@
 		closeFolderDrawer();
 		goto('/inbox?mbx=' + encodeURIComponent(id));
 	}
+
 
 	async function loadMailWorkList(): Promise<void> {
 		const epoch = ++mailWorkLoadEpoch;
@@ -273,9 +274,11 @@
 	 *  the shared 4 (Inbox/Drafts/Sent/Trash) collapse to Inbox — the personal-only
 	 *  views (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail) don't exist
 	 *  in shared context. */
-	async function switchContext(mbx: string | null) {
+	async function switchContext(mbx: string | null, initial = false) {
 		workspaceEpoch++;
-		const current = routeCurrent();
+		const route = routeCurrent();
+		const current = () => route() && store.accountOverride === mbx && mbxParam === mbx;
+		paneEpoch++;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
 		leaveFilters();
@@ -293,14 +296,23 @@
 		// loadEmails reading the STALE (pre-switch) mailbox list, so the very
 		// first shared-context load filtered by the caller's OWN inbox mailbox
 		// id (invalid under the new accountId) and read as a denied/empty load.
-		await store.refreshMailboxes();
-		if (!current()) return;
-		store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
-		if (!mbx) {
-			const savedSearchCurrent = () => current() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
-			if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
+		store.listIssue = null;
+		store.loading = true;
+		try {
+			await store.refreshMailboxes();
+			if (!current() || store.accessRevoked) return;
+			store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
+			if (initial) consumeFolderParam();
+			if (!mbx) {
+				const savedSearchCurrent = () => current() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
+				if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
+			}
+			await loadEmails();
+		} catch {
+			if (!current()) return;
+			store.loading = false;
+			store.listIssue = 'folders';
 		}
-		await loadEmails();
 	}
 
 	// React to URL ?mbx= changes AFTER the initial mount (a sidebar click, the
@@ -310,11 +322,7 @@
 	let mbxInitialized = false;
 	$effect(() => {
 		const mbx = mbxParam;
-		if (!mbxInitialized) {
-			mbxInitialized = true;
-			return;
-		}
-		switchContext(mbx);
+		if (mbxInitialized) untrack(() => { void switchContext(mbx); });
 	});
 
 	// Wave 2.8 (#555): attach the active mailbox scope (personal or shared ?mbx=)
@@ -371,18 +379,30 @@
 	// loadEmails surfaces store errors onto the page error banner (the store
 	// rethrows non-abort failures so the page owns the user-facing message).
 	async function loadEmails(reset = true) {
+		const epoch = workspaceEpoch;
+		const login = captureMailLogin();
+		const current = () => login() && epoch === workspaceEpoch && !store.accessRevoked;
 		if (reset) tourHost?.setInboxReadiness('loading');
 		try {
 			await store.loadEmails(reset);
+			if (!current() || store.listIssue || !store.listConfirmed) return;
 			await loadMailWorkList();
-			if (reset) {
+			if (current() && reset && store.listConfirmed) {
 				tourHost?.setInboxReadiness(store.emails.length > 0 ? 'loaded-populated' : 'loaded-empty');
 				markProductReady('inbox-list-visible');
 				markProductInteractive('inbox-interactive');
 			}
 		} catch (e) {
-			store.error = parseError(e).message;
+			if (current()) store.error = parseError(e).message;
 		}
+	}
+
+	/** Retry a failed list read/folder load; a confirmed retry restores ?t= like
+	 *  a first load or a WS reload does. */
+	async function retryList(reset = true) {
+		if (store.listIssue === 'folders') await switchContext(mbxParam, true);
+		else await loadEmails(reset);
+		if (reset && !store.listIssue && store.listConfirmed) restoreDeepLink();
 	}
 
 	async function loadQuarantineCount() {
@@ -426,12 +446,19 @@
 
 	// ── View / tag selection ──
 	function selectView(v: ViewId) {
+		// An explicit destination replaces the previous query (#947): keeping an old
+		// `in:` scope would silently override the chosen view (and hide Trash's
+		// /recover link). Searches typed while in All Mail still keep its scope
+		// because they stay in the same view.
 		leaveFilters();
 		store.selectView(v);
 		if (v === 'inbox') loadBundles();
 	}
 
 	function selectTag(tagId: string) {
+		// Choosing a label is an explicit range choice; an old `in:` search must not
+		// override it. Typing a label (or text/date) from the All Mail search box
+		// keeps All Mail's scope.
 		leaveFilters();
 		if (store.view === 'trash') store.view = 'all';
 		store.selectTag(tagId);
@@ -504,7 +531,9 @@
 	}
 
 	async function openEmail(email: Email) {
-		paneEpoch++;
+		const epoch = ++paneEpoch;
+		const login = captureMailLogin();
+		const current = () => login() && epoch === paneEpoch && !store.accessRevoked && store.selectedEmail?.id === email.id;
 		store.selectedEmail = email; // instant: list item carries metadata + preview
 		store.threadEmails = []; // clear the previous conversation; pane falls back to [selectedEmail] until loadThread
 		try {
@@ -516,10 +545,10 @@
 		// and HTML mail never renders. Merge so the pane doesn't flash empty.
 		try {
 			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, undefined, store.accountOverride);
-			if (full && store.selectedEmail?.id === email.id) store.selectedEmail = full;
+			if (full && current()) store.selectedEmail = full;
 		} catch { /* keep the list item on fetch failure */ }
 		// Conversation-view depth: stack the whole thread as collapsible cards.
-		store.loadThread(email);
+		if (current()) store.loadThread(email);
 	}
 
 	function closeReadingPane() {
@@ -539,7 +568,8 @@
 		try {
 			const folder = $page?.url?.searchParams?.get('folder');
 			if (!folder || !VIEWS.some((v) => v.id === folder)) return;
-			store.view = folder as ViewId;
+			const view = folder as ViewId;
+			if (!inSharedContext || SHARED_VIEW_IDS.includes(view)) store.view = view;
 			const url = new URL($page.url);
 			url.searchParams.delete('folder');
 			goto(url.pathname + url.search, { replaceState: true, keepFocus: true, noScroll: true });
@@ -1194,56 +1224,58 @@
 	let accountIdVal = $state('');
 
 	// ── Lifecycle ──
+	onMount(() => {
+		const compact = window.matchMedia?.('(max-width: 1279px)');
+		const update = () => {
+			compactInbox = compact?.matches ?? false;
+			compactViews = compact?.matches ?? false;
+			if (!compactInbox) folderDrawerOpen = false;
+		};
+		update();
+		compact?.addEventListener?.('change', update);
+		store.online = isOnline();
+		const stopNetwork = onNetworkChange(status => { store.online = status; });
+		return () => {
+			compact?.removeEventListener?.('change', update);
+			stopNetwork?.();
+		};
+	});
+
 	onMount(async () => {
 		logger.log('inbox: onMount start');
-		const active = routeCurrent();
-		getAccountId().then((id) => { if (active()) accountIdVal = id ?? ''; }).catch(() => {});
-		if (!$user?.hasMailbox) {
+		const login = captureMailLogin();
+		if (!memberMailbox) {
 			logger.log('inbox: no mailbox, redirecting to /apps');
 			goto('/apps');
 			return;
 		}
 		try {
-			store.online = isOnline();
-			onNetworkChange((status) => { store.online = status; });
+			getAccountId().then((id) => { if (login()) accountIdVal = id ?? ''; }).catch(() => {});
 			vipSenders.load().catch(() => {});
 
 			await loadSession();
-			if (!active()) return;
+			if (!login() || workspaceEpoch !== 0) return;
 			loadSharedAccounts();
-			// #13: the initial load goes through switchContext so a deep link
-			// straight into a shared workspace (/inbox?mbx=<id>) threads
-			// accountOverride from the very first Mailbox/get — mbxInitialized
-			// is set true here so the reactive $effect above only fires on
-			// LATER ?mbx= changes (sidebar clicks, back-to-my-mail), never twice.
 			mbxInitialized = true;
-			store.accountOverride = mbxParam;
-			if (mbxParam && !SHARED_VIEW_IDS.includes(store.view)) store.view = 'inbox';
-			await store.refreshMailboxes();
-			if (!active()) return;
-			store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
+			const initial = switchContext(mbxParam, true);
+			const firstWorkspace = workspaceEpoch;
+			// SyncCoordinator drives Email/Mailbox wakeups + reconnect resync; the
+			// deep-link hook must exist even when the first read fails, so a later
+			// retry or WS reload can still restore ?t=.
+			store.onAfterPushReload = restoreDeepLink;
 			loadQuarantineCount();
 			loadReadReceiptPolicy();
 			loadBundles();
 			loadQuickSteps();
-			if (!mbxParam) {
-				const savedSearchCurrent = () => active() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
-				if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
-			}
 
-			consumeFolderParam();
-
-			await loadEmails();
-			if (!active()) return;
+			await initial;
+			if (!login() || workspaceEpoch !== firstWorkspace) return;
+			if (!store.listConfirmed) return;
 
 			// Deep link restore on initial load
 			restoreDeepLink();
-
-			// SyncCoordinator drives Email/Mailbox wakeups + reconnect resync;
-			// the page wires its deep-link restore as the post-reload hook.
-			store.onAfterPushReload = restoreDeepLink;
 		} catch (e) {
-			if (active()) store.error = parseError(e).message;
+			if (login() && workspaceEpoch === 0) store.error = parseError(e).message;
 		} finally {
 			initialLoad = false;
 		}
@@ -1251,6 +1283,7 @@
 
 	onDestroy(() => {
 		workspaceEpoch++;
+		store.onAfterPushReload = null;
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
 		tourHost?.setInboxReadiness('inactive');
@@ -1318,7 +1351,7 @@
 				<Icon name="AlertTriangle" size={16} strokeWidth={1.75} />
 			</span>
 			<span class="sj-inbox-error__msg">{store.error}</span>
-			<Button variant="ghost" size="sm" onclick={() => loadEmails()}>{t('common.retry')}</Button>
+			<Button variant="ghost" size="sm" onclick={() => retryList()}>{t('common.retry')}</Button>
 			<IconButton label={t('common.dismiss')} size="sm" onclick={() => (store.error = '')}>
 				<Icon name="X" size={14} strokeWidth={1.75} />
 			</IconButton>
@@ -1492,7 +1525,7 @@
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
-			zeroResults={!initialLoad && !store.loading && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
+			zeroResults={store.listConfirmed && !initialLoad && !store.loading && !store.listIssue && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
 			onEdit={(raw) => (store.rawSearch = raw)}
 			onApply={applySearchIntent}
 		/>
@@ -1536,7 +1569,7 @@
 					{/snippet}
 				</EmptyState>
 			</div>
-		{:else}
+		{:else if memberMailbox}
 		{#if compactInbox && folderDrawerOpen}
 			<Drawer open mode="overlay" title={t('inbox.folders')} onClose={closeFolderDrawer}>
 				{@render mailSidebar(true)}
@@ -1546,6 +1579,38 @@
 		{/if}
 
 		<section class="sj-inbox__list">
+			{#if compactViews && !inSharedContext}
+				<div class="sj-inbox__views">
+					<Select
+						label={t('inbox.view.choose')}
+						value={store.view}
+						options={VIEWS.map(view => ({ value: view.id, label: viewLabel(view) }))}
+						onchange={(event: Event & { currentTarget: HTMLSelectElement }) => {
+							const target = VIEWS.find(view => view.id === event.currentTarget.value);
+							if (target) selectView(target.id);
+						}}
+					/>
+				</div>
+			{/if}
+			{#if store.listIssue}
+				<div class="sj-inbox__read-error" role="alert">
+					<span>{store.listIssue === 'offline' ? t('inbox.list.offline')
+						: store.listIssue === 'more' ? t('inbox.list.more_failed') : t('inbox.list.failed')}</span>
+					<Button variant="ghost" onclick={() => retryList(store.listIssue !== 'more')}>
+						{t('common.retry')}
+					</Button>
+				</div>
+			{:else if store.view === 'all' && store.listConfirmed && store.totalEmails > 0}
+				<div class="sj-inbox__range" role="status">
+					{#if store.emails.length === store.currentPosition}
+						{t('inbox.list.range', {
+							first: formatNumber(1), last: formatNumber(store.currentPosition), total: formatNumber(store.totalEmails),
+						})}
+					{:else}
+						{t('inbox.list.shown', { shown: formatNumber(store.emails.length), total: formatNumber(store.totalEmails) })}
+					{/if}
+				</div>
+			{/if}
 			{#if !inSharedContext && store.view === 'trash' && !store.tagFilter && !store.rawSearch && $user?.hasMailbox && $user.accountType !== 'guest'}
 				<a class="sj-inbox__recover" href="/recover">{t('deletedMail.title')}</a>
 			{/if}
@@ -1582,6 +1647,7 @@
 			{#if showNudges}
 				<NudgeBanner onreply={nudgeReply} />
 			{/if}
+			{#if !store.listIssue || store.listIssue === 'more'}
 			<MessageList
 				threads={visibleThreadList}
 				viewMode={store.effectiveViewMode}
@@ -1589,7 +1655,7 @@
 				tags={store.mailboxes}
 				loading={initialLoad || store.loading}
 				loadingMore={store.loadingMore}
-				hasMore={store.hasMore}
+				hasMore={store.hasMore && !store.listIssue}
 				remaining={store.totalEmails - store.currentPosition}
 				scheduledTimes={store.view === 'scheduled' ? store.scheduledMap : undefined}
 				otherTagId={store.otherTagId}
@@ -1601,6 +1667,7 @@
 				emptyTitle={emptyList.title}
 				clearFilter={emptyList.action}
 			/>
+			{/if}
 		</section>
 
 		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail}>
@@ -2028,6 +2095,37 @@
 		flex-direction: column;
 	}
 
+	.sj-inbox__views,
+	.sj-inbox__range,
+	.sj-inbox__read-error {
+		padding: var(--space-2) var(--space-3);
+		border-bottom: 1px solid var(--border-subtle);
+	}
+
+	.sj-inbox__views :global(.sj-select) {
+		inline-size: 100%;
+	}
+
+	.sj-inbox__range {
+		color: var(--text-caption);
+		font-size: var(--text-xs);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.sj-inbox__read-error {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+	}
+
+	.sj-inbox__read-error span {
+		flex: 1 1 12rem;
+		overflow-wrap: anywhere;
+	}
+
 	/* ── Reading pane ── */
 	.sj-inbox__reading {
 		flex: 1;
@@ -2044,11 +2142,17 @@
 		justify-content: center;
 	}
 
+	/* ── Responsive ── */
 	@media (max-width: 767px), (pointer: coarse) {
 		.sj-inbox__topbar :global(button),
 		.sj-inbox__topbar :global(select) {
 			min-width: var(--touch-target-min);
 			min-height: var(--touch-target-min);
+		}
+		.sj-inbox__shared-strip :global(.sj-iconbtn) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+			flex-shrink: 0;
 		}
 	}
 

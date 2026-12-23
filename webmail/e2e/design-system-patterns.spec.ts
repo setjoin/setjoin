@@ -25,6 +25,8 @@ async function installShellMocks(page: Page, density: 'comfortable' | 'compact')
 				display_name: 'Admin',
 				is_admin: true,
 				has_mailbox: true,
+				user_id: 1,
+				account_type: 'member',
 				totp_enabled: true,
 				delegates: [],
 				impersonating: false,
@@ -378,6 +380,8 @@ async function installInboxCommandBarMocks(
 				display_name: 'Admin',
 				is_admin: true,
 				has_mailbox: true,
+				user_id: 1,
+				account_type: 'member',
 				totp_enabled: true,
 				delegates: [],
 				impersonating: false,
@@ -396,7 +400,9 @@ async function installInboxCommandBarMocks(
 				state: 'state-1',
 				username: 'admin@test.local',
 				accounts: {
-					a1: { name: 'admin@test.local', isPersonal: true, accountCapabilities: {} },
+					// Server account ids are canonical positive int64; All Mail's online
+					// primary guard validates this before reading.
+					1: { name: 'admin@test.local', isPersonal: true, accountCapabilities: {} },
 					...(options.extendedInbox ? {
 						shared: {
 							name: 'support@example.test', isPersonal: false, isReadOnly: true,
@@ -404,7 +410,7 @@ async function installInboxCommandBarMocks(
 						},
 					} : {}),
 				},
-				primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
+				primaryAccounts: { 'urn:ietf:params:jmap:mail': '1' },
 				effectiveCapabilities: { apps: { mail: true, drive: true }, features: {} },
 				capabilities: {
 					'urn:ietf:params:jmap:core': {},
@@ -507,7 +513,7 @@ async function installInboxCommandBarMocks(
 				const ids = filter?.inMailbox === 'mb4' ? drafts.map((draft) => draft.id)
 					: filter?.inMailbox === 'mb2' && options.trashFixture === 'message' ? [trashedEmail.id]
 						: filter?.subject || filter?.inMailbox === 'mb5' ? [] : [mockedEmail.id];
-				methodResponses.push([name, { ids, total: ids.length, position: 0 }, callId]);
+				methodResponses.push([name, { accountId: _args.accountId, ids, total: ids.length, position: 0 }, callId]);
 			} else if (name === 'Email/get' && options.extendedInbox) {
 				const ids = _args.ids as string[];
 				const list = [mockedEmail, ...(options.trashFixture === 'message' ? [trashedEmail] : []), ...drafts].filter((email) => ids.includes(String(email.id)));
@@ -517,15 +523,15 @@ async function installInboxCommandBarMocks(
 				const destroy = _args.destroy as string[] | undefined;
 				if (destroy?.length) destroys.push(...destroy);
 				const update = _args.update as Record<string, Record<string, unknown>> | undefined;
-				if (options.trashFixture && update && Object.keys(update).length > 0 && _args.accountId === 'a1') {
+				if (options.trashFixture && update && Object.keys(update).length > 0 && _args.accountId === '1') {
 					updates.push(update);
 					const updated = Object.fromEntries(Object.keys(update).map((id) => [id, null]));
-					methodResponses.push([name, { accountId: 'a1', updated }, callId]);
+					methodResponses.push([name, { accountId: '1', updated }, callId]);
 					continue;
 				}
 				const create = _args.create as Record<string, { subject: string; bodyValues: { text: { value: string } } }>;
 				const draft = create?.['draft-1'];
-				if (!draft || _args.accountId !== 'a1') {
+				if (!draft || _args.accountId !== '1') {
 					methodResponses.push(['error', { type: 'forbidden' }, callId]);
 					continue;
 				}
@@ -533,7 +539,7 @@ async function installInboxCommandBarMocks(
 				const bodyText = draft.bodyValues.text.value;
 				drafts.push({ ...mockedEmail, ...draft, id, threadId: id, bodyText, preview: bodyText, keywords: { $draft: true, $seen: true } });
 				await options.emailSetGate;
-				methodResponses.push([name, { accountId: 'a1', created: { 'draft-1': { id } } }, callId]);
+				methodResponses.push([name, { accountId: '1', created: { 'draft-1': { id } } }, callId]);
 			} else if (name === 'EmailSubmission/set' && options.extendedInbox) {
 				writes.push(name);
 				methodResponses.push(['error', { type: 'forbidden' }, callId]);

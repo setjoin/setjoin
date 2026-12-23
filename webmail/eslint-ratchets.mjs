@@ -756,7 +756,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date(a.receivedAt ?? 0)",
 			"new Date(b.receivedAt ?? 0)",
 			"new Map()",
-			"new Map(snippets.map((s) => [s.emailId, s]))",
 			"new Map<string, InboxThread>()",
 			"new Map<string, InboxThread>()",
 			"new Map()",

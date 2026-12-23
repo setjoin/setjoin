@@ -26,7 +26,7 @@
 	} from './virtualList';
 	import type { Email, Mailbox } from '$lib/types/jmap';
 	import type { MailWorkItem } from '$lib/mail/mailWork';
-	import { t } from '$lib/i18n';
+	import { formatNumber, t } from '$lib/i18n';
 
 	/**
 	 * The message-list action facade (candidate 7 — EmailActionStore seam). The
@@ -224,16 +224,39 @@
 		return findBoundaryNavigableIndex(virtualItems, 'start');
 	});
 
-	/** Ensure one mounted row is always tabbable even when effectiveActiveIndex scrolls out of view. */
-	const tabbableIndex = $derived.by(() => {
-		if (effectiveActiveIndex >= startIndex && effectiveActiveIndex < endIndex) {
-			return effectiveActiveIndex;
+	// Sending Tab into the overscan would scroll earlier rows into the DOM
+	// and change the target of Shift+Tab. The measured layout already owns
+	// row positions, so no synchronous per-row DOM reads are needed.
+	const tabWindow = $derived.by(() => {
+		const rows = visibleItems.filter(isNavigableItem);
+		const top = Math.max(0, Math.min(scrollTop, layout.totalHeight - viewportHeight));
+		const bottom = top + viewportHeight;
+		let eligible = rows;
+		if (viewportHeight > 0) {
+			const full = rows.filter(({ index }) =>
+				layout.offsets[index] >= top && layout.offsets[index + 1] <= bottom
+			);
+			const candidates = full.length ? full : rows.filter(({ index }) =>
+				layout.offsets[index] < bottom && layout.offsets[index + 1] > top
+			);
+			// A very short viewport might show only a non-interactive section label.
+			if (candidates.length) eligible = candidates;
 		}
-		for (const item of visibleItems) {
-			if (isNavigableItem(item)) return item.index;
-		}
-		return -1;
+		return {
+			first: eligible[0]?.index ?? -1,
+			last: eligible.at(-1)?.index ?? -1,
+		};
 	});
+
+	function auxiliaryTabIndexFor(index: number): 0 | -1 {
+		return index >= tabWindow.first && index <= tabWindow.last ? 0 : -1;
+	}
+
+	const tabbableIndex = $derived(
+		effectiveActiveIndex >= 0 && auxiliaryTabIndexFor(effectiveActiveIndex) === 0
+			? effectiveActiveIndex
+			: tabWindow.first
+	);
 
 	function captureAnchor(nextScrollTop: number) {
 		if (virtualItems.length === 0 || nextScrollTop <= 0) {
@@ -415,6 +438,14 @@
 		});
 	}
 
+	function focusedNavigableRowIndex(target: HTMLElement | null): number {
+		const rowEl = target?.closest<HTMLElement>('[data-vindex]');
+		if (!rowEl) return -1;
+		const idx = Number(rowEl.dataset.vindex);
+		if (!Number.isInteger(idx) || idx < 0 || idx >= virtualItems.length) return -1;
+		return isNavigableItem(virtualItems[idx]) ? idx : -1;
+	}
+
 	function handleListKeydown(e: KeyboardEvent) {
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
 		const target = e.target as HTMLElement | null;
@@ -423,15 +454,17 @@
 			return;
 		}
 
+		const focusedOrigin = focusedNavigableRowIndex(target);
+		const navigationOrigin = focusedOrigin >= 0 ? focusedOrigin : effectiveActiveIndex;
 		let nextIdx = -1;
 		switch (e.key) {
 			case 'ArrowDown':
 			case 'j':
-				nextIdx = findNextNavigableIndex(virtualItems, effectiveActiveIndex, 1);
+				nextIdx = findNextNavigableIndex(virtualItems, navigationOrigin, 1);
 				break;
 			case 'ArrowUp':
 			case 'k':
-				nextIdx = findNextNavigableIndex(virtualItems, effectiveActiveIndex, -1);
+				nextIdx = findNextNavigableIndex(virtualItems, navigationOrigin, -1);
 				break;
 			case 'Home':
 				nextIdx = findBoundaryNavigableIndex(virtualItems, 'start');
@@ -440,10 +473,10 @@
 				nextIdx = findBoundaryNavigableIndex(virtualItems, 'end');
 				break;
 			case 'PageDown':
-				nextIdx = findPageNavigableIndex(virtualItems, layout, effectiveActiveIndex, 1, viewportHeight);
+				nextIdx = findPageNavigableIndex(virtualItems, layout, navigationOrigin, 1, viewportHeight);
 				break;
 			case 'PageUp':
-				nextIdx = findPageNavigableIndex(virtualItems, layout, effectiveActiveIndex, -1, viewportHeight);
+				nextIdx = findPageNavigableIndex(virtualItems, layout, navigationOrigin, -1, viewportHeight);
 				break;
 			default:
 				return;
@@ -620,6 +653,7 @@
 							<IconButton
 								label={item.thread.muted ? 'Unmute thread' : 'Mute thread'}
 								size="sm"
+								tabindex={auxiliaryTabIndexFor(item.index)}
 								onclick={(e) => handleMuteClick(e, item.thread.id)}
 							>
 								<Icon name={item.thread.muted ? 'BellOff' : 'Bell'} size={14} strokeWidth={1.75} />
@@ -627,6 +661,7 @@
 							<IconButton
 								label="Archive thread"
 								size="sm"
+								tabindex={auxiliaryTabIndexFor(item.index)}
 								onclick={(e) => handleArchiveClick(e, item.thread.id)}
 							>
 								<Icon name="Archive" size={14} strokeWidth={1.75} />
@@ -650,6 +685,7 @@
 								tags={tagsForEmail(item.email)}
 								selected={isSelected(item.email)}
 								rowTabIndex={item.index === tabbableIndex ? 0 : -1}
+								auxiliaryTabIndex={auxiliaryTabIndexFor(item.index)}
 								tour={item.kind === 'row' ? item.tour : undefined}
 								onOpen={() => {
 									activeIndex = item.index;
@@ -691,7 +727,7 @@
 					disabled={loadingMore}
 					onclick={onLoadMore}
 				>
-					{loadingMore ? t('inbox.list.loading_more') : t('inbox.list.more', { count: String(remaining) })}
+					{loadingMore ? t('inbox.list.loading_more') : t('inbox.list.more', { remaining: formatNumber(remaining) })}
 				</Button>
 			</div>
 		{/if}
@@ -702,6 +738,7 @@
 	.sj-msglist {
 		display: flex;
 		flex-direction: column;
+		min-block-size: 0;
 		height: 100%;
 		overflow: hidden;
 		background: var(--surface-card);
@@ -799,6 +836,13 @@
 	@media (max-width: 767px), (pointer: coarse) {
 		.sj-msglist__thread-header {
 			min-height: var(--touch-target-min);
+		}
+
+		.sj-msglist__load-more-wrap :global(.sj-msglist__load-more) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+			height: auto;
+			white-space: normal;
 		}
 	}
 

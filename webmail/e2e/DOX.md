@@ -364,6 +364,21 @@ release on hold.
   help against its painted surface in both themes at 4.5 to 1 or better,
   including after typing. Verify navigation and labels in German as well.
 
+## All Mail (#924)
+
+[all-mail.spec.ts](all-mail.spec.ts) runs under `@user-parallel` against the real
+disposable stack (PostgreSQL, `setjoind`, gateway and Webmail) for one worker
+mailbox. It arranges messages through the product `deliver()` reducer and the
+JMAP `Email/set`/`Mailbox/set` endpoints, then drives the browser: All Mail
+contains a tagless archive and a two-label archive once, text and ordinary
+label searches stay in All Mail with the filtered total and page two, Trash and
+Spam stay excluded, archiving from the reading pane keeps the row and count,
+and choosing Trash replaces the cleared query and restores `/recover`. Two
+non-marker Inbox controls keep unfiltered All Mail at 53 against 51 for the
+marker search and label-only at 3 against 2 for label plus text, so each
+narrowing must remove rows. Teardown destroys only IDs still live before each
+pass, so the initially-Trash row is tombstoned once.
+
 ## Browser coverage details
 
 - `server-version.spec.ts` checks both System and the read-only server deep link on the PR static build, including nullable metadata, staged guidance, and the absence of server upgrade controls and requests.

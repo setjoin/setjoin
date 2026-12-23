@@ -40,9 +40,11 @@
 		workStatus?: MailWorkStatus;
 		/** Tabindex for opening the message (MessageList owns the roving tab stop). */
 		rowTabIndex?: number;
+		/** Tabindex for auxiliary row controls; -1 keeps overscan rows out of Tab order. */
+		auxiliaryTabIndex?: 0 | -1;
 	}
 
-	let { email, tags, selected, onOpen, onArchive, onStar, onTrash, onToggleRead, sendAt, onCancel, isOther = false, onMoveFocus, tour, onSnooze, workStatus, rowTabIndex = 0 }: Props = $props();
+	let { email, tags, selected, onOpen, onArchive, onStar, onTrash, onToggleRead, sendAt, onCancel, isOther = false, onMoveFocus, tour, onSnooze, workStatus, rowTabIndex = 0, auxiliaryTabIndex = 0 }: Props = $props();
 
 	const unread = $derived(!email.keywords?.['$seen']);
 
@@ -324,7 +326,7 @@
 		></span>
 		<span class="sj-mailrow__sender" data-unread={unread ? 'true' : 'false'}>
 			{#if senderEmail}
-				<PersonCard email={senderEmail} name={senderName} />
+				<PersonCard email={senderEmail} name={senderName} triggerTabIndex={auxiliaryTabIndex} />
 			{:else}
 				{senderName}
 			{/if}
@@ -395,24 +397,26 @@
 
 	<!-- Hover action cluster: floating bottom-right -->
 	<div class="sj-mailrow__cluster">
-		<IconButton label="Archive" size="sm" onclick={handleArchive}>
+		<IconButton label="Archive" size="sm" tabindex={auxiliaryTabIndex} onclick={handleArchive}>
 			<Icon name="Archive" size={14} strokeWidth={1.75} />
 		</IconButton>
 		<IconButton
 			label={email.keywords?.['$flagged'] ? 'Unstar' : 'Star'}
 			size="sm"
+			tabindex={auxiliaryTabIndex}
 			active={!!email.keywords?.['$flagged']}
 			onclick={handleStar}
 		>
 			<Icon name="Star" size={14} strokeWidth={1.75} />
 		</IconButton>
-		<IconButton label="Trash" size="sm" onclick={handleTrash}>
+		<IconButton label="Trash" size="sm" tabindex={auxiliaryTabIndex} onclick={handleTrash}>
 			<Icon name="Trash2" size={14} strokeWidth={1.75} />
 		</IconButton>
 		{#if onMoveFocus}
 			<IconButton
 				label={isOther ? 'Move to Focused' : 'Move to Other'}
 				size="sm"
+				tabindex={auxiliaryTabIndex}
 				onclick={handleMoveFocus}
 			>
 				<Icon name="ArrowLeftRight" size={14} strokeWidth={1.75} />
@@ -422,13 +426,14 @@
 			<IconButton
 				label={unread ? t('triage.mark_read') : t('triage.mark_unread')}
 				size="sm"
+				tabindex={auxiliaryTabIndex}
 				onclick={handleToggleRead}
 			>
 				<Icon name={unread ? 'MailOpen' : 'Mail'} size={14} strokeWidth={1.75} />
 			</IconButton>
 		{/if}
 		{#if onCancel}
-			<IconButton label="Cancel send" size="sm" onclick={handleCancel}>
+			<IconButton label="Cancel send" size="sm" tabindex={auxiliaryTabIndex} onclick={handleCancel}>
 				<Icon name="X" size={14} strokeWidth={1.75} />
 			</IconButton>
 		{/if}
