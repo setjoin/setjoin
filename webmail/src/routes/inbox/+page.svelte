@@ -262,6 +262,12 @@
 				(send ? !sharedReadOnly : sharedCanMutate)));
 	}
 
+	function routeCurrent() {
+		const login = captureMailLogin();
+		const epoch = workspaceEpoch;
+		return () => login() && epoch === workspaceEpoch;
+	}
+
 	/** Switch the store's accountOverride + reload for a context change (initial
 	 *  mount, a sidebar shared-mailbox click, or "back to my mail"). Views outside
 	 *  the shared 4 (Inbox/Drafts/Sent/Trash) collapse to Inbox — the personal-only
@@ -269,6 +275,7 @@
 	 *  in shared context. */
 	async function switchContext(mbx: string | null) {
 		workspaceEpoch++;
+		const current = routeCurrent();
 		pendingSavedDeletes.clear();
 		store.resetSavedSearches();
 		leaveFilters();
@@ -287,10 +294,11 @@
 		// first shared-context load filtered by the caller's OWN inbox mailbox
 		// id (invalid under the new accountId) and read as a denied/empty load.
 		await store.refreshMailboxes();
+		if (!current()) return;
 		store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
 		if (!mbx) {
-			const current = workspace();
-			if (current()) void store.loadSavedSearches(current);
+			const savedSearchCurrent = () => current() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
+			if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
 		}
 		await loadEmails();
 	}
@@ -1188,7 +1196,8 @@
 	// ── Lifecycle ──
 	onMount(async () => {
 		logger.log('inbox: onMount start');
-		getAccountId().then((id) => { accountIdVal = id ?? ''; }).catch(() => {});
+		const active = routeCurrent();
+		getAccountId().then((id) => { if (active()) accountIdVal = id ?? ''; }).catch(() => {});
 		if (!$user?.hasMailbox) {
 			logger.log('inbox: no mailbox, redirecting to /apps');
 			goto('/apps');
@@ -1200,6 +1209,7 @@
 			vipSenders.load().catch(() => {});
 
 			await loadSession();
+			if (!active()) return;
 			loadSharedAccounts();
 			// #13: the initial load goes through switchContext so a deep link
 			// straight into a shared workspace (/inbox?mbx=<id>) threads
@@ -1210,19 +1220,21 @@
 			store.accountOverride = mbxParam;
 			if (mbxParam && !SHARED_VIEW_IDS.includes(store.view)) store.view = 'inbox';
 			await store.refreshMailboxes();
+			if (!active()) return;
 			store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
 			loadQuarantineCount();
 			loadReadReceiptPolicy();
 			loadBundles();
 			loadQuickSteps();
 			if (!mbxParam) {
-				const current = workspace();
-				if (current()) void store.loadSavedSearches(current);
+				const savedSearchCurrent = () => active() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
+				if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
 			}
 
 			consumeFolderParam();
 
 			await loadEmails();
+			if (!active()) return;
 
 			// Deep link restore on initial load
 			restoreDeepLink();
@@ -1231,7 +1243,7 @@
 			// the page wires its deep-link restore as the post-reload hook.
 			store.onAfterPushReload = restoreDeepLink;
 		} catch (e) {
-			store.error = parseError(e).message;
+			if (active()) store.error = parseError(e).message;
 		} finally {
 			initialLoad = false;
 		}
