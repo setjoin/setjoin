@@ -5,12 +5,17 @@ function normalizeEmail(value: string | undefined): string {
 	return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
+export function isValidApprovalRequestId(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 export function isPendingApprovalForUser(
 	pending: ApprovalRequest,
 	userEmail: string,
 	userId?: number
 ): boolean {
-	if (pending.status !== 'pending' || !isPersonalApproval(pending)) return false;
+	if (!isValidApprovalRequestId(pending.id) ||
+		pending.status !== 'pending' || !isPersonalApproval(pending)) return false;
 	const idMatches =
 		typeof userId === 'number' &&
 		typeof pending.requesterUserId === 'number' &&
@@ -28,7 +33,9 @@ export function countPendingApprovals(
 	userEmail: string,
 	userId?: number
 ): number {
-	return pendingForMe.filter((r) => isPendingApprovalForUser(r, userEmail, userId)).length;
+	return pendingForMe.filter((r) =>
+		isValidApprovalRequestId(r.id) && isPendingApprovalForUser(r, userEmail, userId)
+	).length;
 }
 
 // Singleton for the pending-count rail badge; hydrated lazily after idle and updated by ApprovalsApp.

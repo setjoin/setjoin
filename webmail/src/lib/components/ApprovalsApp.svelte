@@ -2,10 +2,12 @@
 <script lang="ts">
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { user, authIdentity, registerAuthSessionTeardown } from '$lib/stores/auth';
+	import { derived } from 'svelte/store';
+	import { authGeneration, authenticated, authInitializing, impersonating, user, authIdentity, registerAuthSessionTeardown } from '$lib/stores/auth';
+	import { jmapSession, sessionResolved } from '$lib/stores/session';
 	import { ProblemError, problemFromResponse, typedFetch } from '$lib/http';
 	import { parseError } from '$lib/errors';
-	import { approvalsCount, countPendingApprovals, isPendingApprovalForUser } from '$lib/stores/approvals.svelte';
+	import { approvalsCount, countPendingApprovals, isPendingApprovalForUser, isValidApprovalRequestId } from '$lib/stores/approvals.svelte';
 	import { t } from '$lib/i18n';
 	import { Button } from '$lib/components/ui';
 	import ApprovalQueue from '$lib/components/ApprovalQueue.svelte';
@@ -58,8 +60,19 @@
 	let showDetail = $state(false); // mobile: true when a row is selected
 
 	const session = approvalsCount.generation;
-	let activeOwner = $derived($user ? authIdentity($user) : '');
-	let localOwner = $state($user ? authIdentity($user) : '');
+	const approvalOwner = derived(
+		[authenticated, authInitializing, authGeneration, user, impersonating, jmapSession, sessionResolved],
+		([signedIn, initializing, generation, actor, delegated, discovery, resolved]) => {
+			if (initializing || !signedIn || !actor || delegated || !resolved ||
+				actor.accountType === 'guest' || !discovery || discovery.isGuest ||
+				discovery.effectiveCapabilities?.apps?.approvals !== true) return '';
+			return JSON.stringify([generation, authIdentity(actor), actor.email, discovery.username,
+				discovery.primaryAccounts?.['urn:ietf:params:jmap:mail']]);
+		},
+	);
+	const activeOwner = $derived($approvalOwner);
+	let localOwner = $state('');
+	let stopAccessWatch: (() => void) | null = null;
 	let queueEl: HTMLDivElement | null = $state(null);
 	let loadVersion = 0;
 	let accessEpoch = 0;
@@ -67,12 +80,6 @@
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	let unregisterTeardown: (() => void) | null = null;
 
-	function isValidId(value: unknown): value is number {
-		return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-	}
-
-	// The queue owns its own action. A reused ID or grant revision must not
-	// inherit a draft, pending command or receipt from another request.
 	function requestKey(forTab: ApprovalTab, request: ApprovalRequest): string {
 		return JSON.stringify([
 			forTab, request.id, request.consumerType, request.createdAt,
@@ -167,12 +174,6 @@
 		if (clearCount) approvalsCount.setForGeneration(session, 0);
 	}
 
-	$effect(() => {
-		if (activeOwner === localOwner) return;
-		localOwner = activeOwner;
-		clearLocalState(true);
-	});
-
 	function pruneMissingState(nextPending: ApprovalRequest[], nextMy: ApprovalRequest[]) {
 		const present = new SvelteSet<string>();
 		for (const item of nextPending) present.add(requestKey('pending', item));
@@ -216,9 +217,9 @@
 			if (version !== loadVersion || epoch !== accessEpoch || !isCurrentOwner(localOwner)) return;
 			if (!Array.isArray(data.pendingForMe) || !Array.isArray(data.myRequests)) throw new Error(t('approvals.error.load'));
 			const nextPending = data.pendingForMe.filter((item) =>
-				isValidId(item.id) && isPendingApprovalForUser(item, $user?.email ?? '', $user?.userId)
+				isValidApprovalRequestId(item.id) && isPendingApprovalForUser(item, $user?.email ?? '', $user?.userId)
 			);
-			const nextMy = data.myRequests.filter((item) => isValidId(item.id) && isPersonalApproval(item));
+			const nextMy = data.myRequests.filter((item) => isValidApprovalRequestId(item.id) && isPersonalApproval(item));
 			const previousSelectedKey = selectedKey;
 			const previousSelected = selectedRequest;
 			const previousTab = tab;
@@ -267,11 +268,21 @@
 			}
 			clearLocalState(false);
 		});
-		load();
-		pollTimer = setInterval(load, POLL_MS);
+		// Do not wait for a reactive flush to abort an old read or command.
+		stopAccessWatch = approvalOwner.subscribe((owner) => {
+			if (pollTimer !== null) clearInterval(pollTimer);
+			pollTimer = null;
+			clearLocalState(true);
+			localOwner = owner;
+			if (!owner || session !== approvalsCount.generation) return;
+			void load();
+			pollTimer = setInterval(load, POLL_MS);
+		});
 	});
 
 	onDestroy(() => {
+		stopAccessWatch?.();
+		stopAccessWatch = null;
 		clearLocalState(false);
 		unregisterTeardown?.();
 		unregisterTeardown = null;
@@ -309,7 +320,7 @@
 	}
 
 	function isDecisionAllowed(action: ApprovalAction, request: ApprovalRequest): boolean {
-		if (!isValidId(request.id) || !isPersonalApproval(request) || request.status !== 'pending' ||
+		if (!isValidApprovalRequestId(request.id) || !isPersonalApproval(request) || request.status !== 'pending' ||
 			!(Date.parse(request.expiresAt) > Date.now())) return false;
 		// The server owns assignment and the separate myRequests projection.
 		if (action === 'cancel') return tab === 'my_requests';
@@ -377,6 +388,11 @@
 				const message: TranslatableMessage = { key: 'approvals.decision.blocked' };
 				setDecisionError(key, message);
 				showNotice(key, message, subject);
+			} else if (e instanceof Error && 'status' in e && e.status === 403) {
+				// An uncoded denial can mean access changed since the last poll.
+				// Retire the old snapshot now. Only a new read can restore it.
+				clearLocalState(true);
+				await load();
 			} else if (reference) {
 				lockUncertain(key, action, { key: 'approvals.decision.delivery_unknown', params: { reference } }, subject);
 			} else {
