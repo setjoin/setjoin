@@ -266,7 +266,7 @@ describe('/admin/offline', () => {
 		await fireEvent.click(page.getByRole('button', { name: /retry|try again/i }));
 		expect(await page.findByText('No devices awaiting approval')).toBeVisible();
 		expect(pending).toHaveBeenCalledTimes(3);
-		expect(approve).toHaveBeenCalledExactlyOnceWith(501);
+		expect(approve).toHaveBeenCalledExactlyOnceWith(501, expect.any(Function));
 	});
 
 	it('does not start an approval from the stale DOM after a same-turn grant loss', async () => {
@@ -368,7 +368,7 @@ describe('/admin/offline', () => {
 		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
 		await fireEvent.click(await page.findByRole('button', { name: /deny offline/i }));
 		await fireEvent.click(page.getByRole('button', { name: /^deny$/i }));
-		expect(deny).toHaveBeenCalledExactlyOnceWith(501);
+		expect(deny).toHaveBeenCalledExactlyOnceWith(501, expect.any(Function));
 		action.reject(httpError(status));
 		expect(await page.findByRole('alert')).toBeVisible();
 		await tick();
@@ -392,7 +392,7 @@ describe('/admin/offline', () => {
 		const submit = page.getByRole('button', { name: /^deny$/i });
 		await fireEvent.click(submit);
 		await tick();
-		expect(deny).toHaveBeenCalledExactlyOnceWith(501);
+		expect(deny).toHaveBeenCalledExactlyOnceWith(501, expect.any(Function));
 		expect(dialog).toHaveFocus();
 		expect(page.queryByRole('button', { name: /^close$/i })).toBeNull();
 		expect((page.getByRole('button', { name: /refresh/i }) as HTMLButtonElement).disabled).toBe(true);
