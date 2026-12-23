@@ -340,13 +340,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(logs)/threats/+page.svelte": {
-		"occurrences": [
-			"{#each RISK_OPTIONS as opt}",
-			"{#each [0, 1, 2] as i}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/dmarc/+page.svelte": {
 		"occurrences": [
 			"{#each stats.byDomain as d}",
@@ -390,12 +383,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 			"{#each s.pools as pool}",
 			"{#each srv.drives as d}",
 			"{#each a.details as d}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/(mail)/trace/+page.svelte": {
-		"occurrences": [
-			"{#each eventOptions as opt}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
@@ -838,12 +825,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/(logs)/auth-log/+page.svelte": {
-		"occurrences": [
-			"new URLSearchParams()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/(mail)/background-jobs/+page.svelte": {
 		"occurrences": [
 			"new Set(confirming)",
@@ -860,14 +841,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/routes/admin/(mail)/rules/+page.svelte": {
 		"occurrences": [
 			"new Set(toggling)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/(system)/logs/+page.svelte": {
-		"occurrences": [
-			"new URLSearchParams({ since, limit: '200' })",
-			"new URLSearchParams({ since, limit: '200' })",
-			"new URLSearchParams({ since, limit: '10000' })"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
@@ -1114,19 +1087,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
-	"src/routes/admin/(logs)/threats/+page.svelte": {
-		"occurrences": [
-			"<div title={f.risk}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/admin/(mail)/background-jobs/+page.svelte": {
-		"occurrences": [
-			"<span title={item.label || ''}>",
-			"<span title={item.lastError || ''}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/routes/admin/(mail)/dmarc/+page.svelte": {
 		"occurrences": [
 			"<div title={d.date + ': Pass ' + d.pass + ', Fail ' + d.fail + ', None ' + d.none}>"
@@ -1139,22 +1099,10 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
-	"src/routes/admin/(mail)/trace/+page.svelte": {
-		"occurrences": [
-			"<button title={r.messageId}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/routes/admin/(system)/system/welcome-email/+page.svelte": {
 		"occurrences": [
 			"<Button title={isMac ? '⌘S' : 'Ctrl+S'}>",
 			"<Button title={t('admin.welcome_email.test_hint', { lang: langLabel(active), email: adminEmail })}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/admin/+page.svelte": {
-		"occurrences": [
-			"<span title={r.details ?? ''}>"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	}

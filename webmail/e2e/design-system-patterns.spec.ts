@@ -51,7 +51,7 @@ async function installShellMocks(page: Page, density: 'comfortable' | 'compact')
 					'urn:setjoin:params:jmap:mail': {
 						admin: {
 							consoles: ['access', 'logs'],
-							permissions: ['roles.manage'],
+							permissions: ['roles.manage', 'audit.read'],
 						},
 					},
 				},
@@ -90,6 +90,8 @@ async function installShellMocks(page: Page, density: 'comfortable' | 'compact')
 					},
 				],
 				total: 1,
+				limit: 25,
+				offset: 0,
 			}),
 		}),
 	);
@@ -1174,7 +1176,6 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 			const rawUrl = route.request().url();
 			threatRequests.push(rawUrl);
 			const parsed = new URL(rawUrl);
-			const risk = parsed.searchParams.get('risk');
 			const q = parsed.searchParams.get('q');
 			const since = parsed.searchParams.get('since');
 
@@ -1184,7 +1185,7 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 				await gate24hRelease;
 			}
 
-			if (risk === 'medium' && q === '203.0.113.5') {
+			if (q === '203.0.113.5') {
 				return route.fulfill({
 					status: 200,
 					contentType: 'application/json',
@@ -1194,13 +1195,15 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 								sourceIp: '203.0.113.5',
 								targetUsername: 'bob@test.local',
 								protocol: 'smtp',
-								outcome: 'challenged',
+								outcome: 'captcha_needed',
 								failureReason: 'rate_limit',
 								geoCountry: 'DE',
 								occurredAt: NOW,
 							},
 						],
 						total: 1,
+						limit: Number(parsed.searchParams.get('limit')),
+						offset: Number(parsed.searchParams.get('offset')),
 					}),
 				});
 			}
@@ -1214,7 +1217,7 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 							sourceIp: '198.51.100.7',
 							targetUsername: 'alice@test.local',
 							protocol: 'imap',
-							outcome: 'blocked',
+							outcome: 'threat_blocked',
 							failureReason: 'bad_password',
 							geoCountry: 'US',
 							occurredAt: NOW,
@@ -1223,13 +1226,15 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 							sourceIp: '198.51.100.8',
 							targetUsername: 'carol@test.local',
 							protocol: 'https',
-							outcome: 'challenged',
+							outcome: 'captcha_needed',
 							failureReason: 'captcha_failed',
 							geoCountry: 'GB',
 							occurredAt: NOW,
 						},
 					],
 					total: 2,
+					limit: Number(parsed.searchParams.get('limit')),
+					offset: Number(parsed.searchParams.get('offset')),
 				}),
 			});
 		});
@@ -1289,7 +1294,7 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		await expect(page.locator('.sj-table tbody tr')).toHaveCount(1);
 		await expect(filtersTrigger).toBeFocused();
 		await expect(filtersTrigger.locator('.badge--count')).toHaveText('3');
-		await expect(liveStatus).toContainText('1 results · Last 24h');
+		await expect(liveStatus).toContainText('This page: 1 shown · 1 loaded · 1 matching · Last 24h');
 
 		// Axe scan on FilterBar + table surface with active chips
 		const pageAxe = await new AxeBuilder({ page })
