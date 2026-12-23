@@ -533,6 +533,47 @@ describe('InboxStore — saved-search folders', () => {
 		expect(savedSearchList).toHaveBeenCalledOnce();
 		expect(s.savedSearches.map((x) => x.name)).toEqual(['Finance mail']);
 	});
+	it('keeps the confirmed saved search reopenable when the list read fails', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const created = { id: '2', name: 'Tagged', query: 'tag:finance', position: 1 };
+		savedSearchSet.mockResolvedValueOnce(created);
+		savedSearchList.mockRejectedValueOnce(new Error('list unavailable'));
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		await s.saveSearch('Tagged', 'tag:finance');
+
+		expect(savedSearchSet).toHaveBeenCalledOnce();
+		expect(savedSearchList).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([existing, created]);
+		s.view = 'inbox';
+		s.tagFilter = 'mb-finance';
+		s.selectSavedSearch(s.savedSearches[1]!);
+		expect(s.rawSearch).toBe('tag:finance');
+		expect(s.view).toBe('all');
+		expect(s.tagFilter).toBeNull();
+	});
+
+	it('does not install a late confirmed save after invalidation when the list read fails', async () => {
+		const created = { id: '2', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let current = true;
+		let rejectList!: (reason: Error) => void;
+		savedSearchSet.mockResolvedValueOnce(created);
+		savedSearchList.mockImplementationOnce(
+			() => new Promise((_resolve, reject) => { rejectList = reject; }),
+		);
+		const s = new InboxStore();
+
+		const pending = s.saveSearch('Tagged', 'tag:finance', () => current);
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalled());
+
+		current = false;
+		rejectList(new Error('list unavailable'));
+		await pending;
+
+		expect(savedSearchSet).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([]);
+	});
 
 	it('deleteSavedSearch deletes by id, then reloads the list', async () => {
 		const s = new InboxStore();

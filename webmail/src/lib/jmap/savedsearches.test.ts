@@ -25,6 +25,65 @@ function jsonResponse(body: unknown): Response {
 	});
 }
 
+type ListMethodResponse = [string, Record<string, unknown>, string];
+
+const invalidSavedSearchListResponses: Array<[string, ListMethodResponse[]]> = [
+	['wrong method', [['SavedSearch/set', { accountId: 'acct-primary', list: [] }, '0']]],
+	['wrong call id', [['SavedSearch/list', { accountId: 'acct-primary', list: [] }, '1']]],
+	['wrong account', [['SavedSearch/list', { accountId: 'other-account', list: [] }, '0']]],
+	['missing account', [['SavedSearch/list', { list: [] }, '0']]],
+	['missing list', [['SavedSearch/list', { accountId: 'acct-primary' }, '0']]],
+	['malformed row', [['SavedSearch/list', { accountId: 'acct-primary', list: [{ id: '9', position: -1 }] }, '0']]],
+	['multiple replies', [
+		['SavedSearch/list', { accountId: 'acct-primary', list: [] }, '0'],
+		['SavedSearch/list', { accountId: 'acct-primary', list: [] }, '1'],
+	]],
+];
+
+describe('savedSearchList guard', () => {
+	beforeEach(() => {
+		getAccountIdMock.mockReset();
+		fetchMock.mockReset();
+		vi.stubGlobal('fetch', fetchMock);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it('lists with exact account-scoped wire arguments and returns a normal server response', async () => {
+		getAccountIdMock.mockResolvedValueOnce('acct-primary');
+		fetchMock.mockResolvedValueOnce(jsonResponse({
+			methodResponses: [['SavedSearch/list', {
+				accountId: 'acct-primary',
+				list: [
+					{ id: '7', name: 'Example saved search', query: 'from:sample@example.test', position: 0 },
+					{ id: 9, name: 'Second saved search', query: 'proposal', position: 2 },
+				],
+			}, '0']],
+		}));
+
+		const listed = await savedSearchList(() => true);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const init = fetchMock.mock.calls[0]?.[1];
+		const body = JSON.parse(String(init?.body)) as { methodCalls: unknown };
+		expect(body.methodCalls).toEqual([
+			['SavedSearch/list', { accountId: 'acct-primary' }, '0'],
+		]);
+		expect(listed).toEqual([
+			{ id: '7', name: 'Example saved search', query: 'from:sample@example.test', position: 0 },
+			{ id: '9', name: 'Second saved search', query: 'proposal', position: 2 },
+		]);
+	});
+
+	it.each(invalidSavedSearchListResponses)('rejects a SavedSearch/list response with %s', async (_case, methodResponses) => {
+		getAccountIdMock.mockResolvedValueOnce('acct-primary');
+		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses }));
+		await expect(savedSearchList()).rejects.toThrow();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+});
 describe('savedSearchSet guard', () => {
 	beforeEach(() => {
 		getAccountIdMock.mockReset();

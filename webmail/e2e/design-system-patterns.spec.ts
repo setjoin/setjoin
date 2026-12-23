@@ -480,11 +480,13 @@ async function installInboxCommandBarMocks(
 					callId,
 				]);
 			} else if (name === 'SavedSearch/list' && options.extendedInbox) {
+				const listArgs = _args as { accountId: string };
 				methodResponses.push([
 					name,
 					{
-						list: searches,
+						accountId: listArgs.accountId,
 						state: 's1',
+						list: searches,
 					},
 					callId,
 				]);

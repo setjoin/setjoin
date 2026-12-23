@@ -163,7 +163,7 @@ function setupInboxTest(
 						break;
 					}
 					case 'SavedSearch/list':
-						responses.push([name, { list: savedSearchRows }, callId]);
+						responses.push([name, { accountId: _args.accountId, list: savedSearchRows }, callId]);
 						break;
 					case 'SavedSearch/set':
 						savedSearchSets.push({ name: _args.name, query: _args.query });
