@@ -244,6 +244,14 @@ One dispatcher checks origin and method before serving any fixture. An unexpecte
 method, update or request fails the test. No account setup,
 event creation or invitation is needed.
 
+## Migration receipts
+
+[Personal migration](migration-receipts.spec.ts) uses a mocked member on the
+static PR build. Only reads of the latest receipt are expected. Cover calendar
+counts, recovery after a failed read, a paused job after reload, keyboard
+dismissal of cancellation and editing source settings on compact and wide
+screens. The fixture sends no credentials or files to another service.
+
 ## Calendar import receipts
 
 The serial [calendar smoke test](calendar-features.spec.ts) waits for a writable

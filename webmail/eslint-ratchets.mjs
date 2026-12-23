@@ -456,13 +456,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/settings/migration/+page.svelte": {
-		"occurrences": [
-			"{#each Object.entries(progress) as [phase, stats]}",
-			"{#each errorLog as err}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/settings/notifications/+page.svelte": {
 		"occurrences": [
 			"{#each dayNames as day, i}"
