@@ -111,19 +111,20 @@ export class TasksActionCoordinator {
 		taskId: string,
 		patch: Partial<Task>,
 		action: Extract<TaskAction, 'update' | 'move' | 'reorder'> = 'update',
+		isCurrent?: () => boolean,
 	): Promise<ActionCompletion<void>> {
 		return this.#run(target, taskId, action, async () => {
 			await this.adapter.update(target, taskId, patch);
-			const refreshError = await this.#refreshError(target);
+			const refreshError = await this.#refreshError(target, isCurrent);
 			return { target: cloneTarget(target), value: undefined, refreshError };
 		});
 	}
 
-	remove(target: ActionTarget, task: Task): Promise<ActionCompletion<RestoreCopyRecipe>> {
+	remove(target: ActionTarget, task: Task, isCurrent?: () => boolean): Promise<ActionCompletion<RestoreCopyRecipe>> {
 		const recipe = this.restoreRecipe(target, task);
 		return this.#run(target, task.id, 'delete', async () => {
 			await this.adapter.remove(target, task.id);
-			const refreshError = await this.#refreshError(target);
+			const refreshError = await this.#refreshError(target, isCurrent);
 			return { target: cloneTarget(target), value: recipe, refreshError };
 		});
 	}
@@ -136,7 +137,7 @@ export class TasksActionCoordinator {
 		};
 	}
 
-	restoreCopy(recipe: RestoreCopyRecipe): Promise<ActionCompletion<string>> {
+	restoreCopy(recipe: RestoreCopyRecipe, isCurrent?: () => boolean): Promise<ActionCompletion<string>> {
 		return this.#run(recipe.target, recipe.originalTaskId, 'restore-copy', async () => {
 			if (this.#attemptedCopies.has(recipe)) throw new TasksActionConflictError();
 			this.#attemptedCopies.add(recipe);
@@ -144,7 +145,7 @@ export class TasksActionCoordinator {
 				...recipe.fields,
 				categories: recipe.fields.categories ? [...recipe.fields.categories] : undefined,
 			});
-			const refreshError = await this.#refreshError(recipe.target);
+			const refreshError = await this.#refreshError(recipe.target, isCurrent);
 			if (!id || id === recipe.originalTaskId) throw new TasksActionNotConfirmedError('restore-copy');
 			return { target: cloneTarget(recipe.target), value: id, refreshError };
 		});

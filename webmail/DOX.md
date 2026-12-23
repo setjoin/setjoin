@@ -631,6 +631,12 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
 
+Task reads and updates remain tied to the login that sent them. A late
+response cannot redirect a replacement session. Restore a copy only for
+the captured task owner and original list membership. Confirm the one
+requested creation or removal even when other result sections are null.
+A fresh list summary can withdraw one list and restore another together.
+
 - **View modes**: Kanban (columns by status) vs. list toggle; `viewMode` store.
 - **Drag-and-drop reorder + kanban move (QoL #20)**: native HTML5 DnD (no drag lib). Cards/rows are `draggable`; dropping ON a card/row reorders (a fractional `sortOrder` computed by the pure `computeReorderSortOrder(prev,next)` helper in `stores/tasks.ts`, unit-tested in `tasks.test.ts`), dropping on empty column space moves to that status appended at the end. Both ride the existing `Task/set` patch path (`updateTask(id,{status?,sortOrder})`) — no new endpoint. Backed by the V103 `tasks.sort_order` (DOUBLE PRECISION, global/mailbox-wide, backfilled from the old derived order); `jmap_task_get`/`jmap_task_query` lead their ORDER BY with `sort_order ASC`. The Start/Done buttons remain the keyboard/a11y fallback.
 - **Scopes and status.** The compact toolbar and desktop sidebar use the same personal, assigned and shared-list selections. The PimShell container switches at 768px. Personal searches use `Task/query`. Assigned and shared views filter only their loaded rows by status and clear that local filter on a scope change. A matching subtask remains reachable when its parent is outside the result. Keep first-use, filtered, pending and failed reads distinct.

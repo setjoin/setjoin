@@ -65,13 +65,15 @@ export async function loadLists(): Promise<void> {
 	}
 	if (seq !== listsLoadSeq) return;
 	const nextIds = new Set(lists.map((list) => list.id));
-	for (const list of get(taskLists)) {
-		if (!nextIds.has(list.id)) withdrawTaskList(list.id);
-	}
-	// Only a fresh later membership read can restore eligibility. It never
-	// restores rows, draft content, the withdrawn selection or an old request.
+	// Restore members from this response before withdrawing lists it omits:
+	// a fresh summary can re-add B while removing A, and removing A must not
+	// invalidate B's restoration. An overlapping denial still changes
+	// accessRevision before this read resolves, so it stays withdrawn.
 	if (revision === accessRevision) {
 		for (const id of nextIds) withdrawnListIds.delete(id);
+	}
+	for (const list of get(taskLists)) {
+		if (!nextIds.has(list.id)) withdrawTaskList(list.id);
 	}
 	taskLists.set(lists.filter((list) => !withdrawnListIds.has(list.id)));
 }
@@ -207,19 +209,25 @@ export async function removeTaskListMember(listId: string, userId: string): Prom
 }
 
 export async function createListTask(listId: string, taskData: Partial<Task>, refresh = true): Promise<string | undefined> {
+	const view = get(activeView);
+	const revision = accessRevision;
 	const result = await taskListTaskSet(listId, { k1: taskData }, null, null, { verify: true });
-	if (refresh) await loadActiveView();
+	if (refresh && get(activeView) === view && revision === accessRevision && !withdrawnListIds.has(listId)) await loadActiveView();
 	return (result.created as Record<string, { id: string }> | undefined)?.k1?.id;
 }
 
 export async function updateListTask(listId: string, id: string, patch: Partial<Task>, refresh = true): Promise<void> {
+	const view = get(activeView);
+	const revision = accessRevision;
 	await taskListTaskSet(listId, null, { [id]: patch }, null);
-	if (refresh) await loadActiveView();
+	if (refresh && get(activeView) === view && revision === accessRevision && !withdrawnListIds.has(listId)) await loadActiveView();
 }
 
 export async function deleteListTask(listId: string, id: string, refresh = true): Promise<void> {
+	const view = get(activeView);
+	const revision = accessRevision;
 	await taskListTaskSet(listId, null, null, [id], { verify: true });
-	if (refresh) await loadActiveView();
+	if (refresh && get(activeView) === view && revision === accessRevision && !withdrawnListIds.has(listId)) await loadActiveView();
 }
 
 /** Refresh one captured list target without retargeting to the currently active view. */

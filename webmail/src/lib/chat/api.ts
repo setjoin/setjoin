@@ -276,9 +276,9 @@ function assertStillCurrent(stillCurrent?: () => boolean): void {
 	if (stillCurrent?.() === false) throw new DOMException('Operation expired', 'AbortError');
 }
 
-function assertListCurrent(opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>): void {
+function assertRequestCurrent(opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>): void {
 	if (opts?.signal?.aborted || opts?.stillCurrent?.() === false) {
-		throw new DOMException('Channel list is no longer current', 'AbortError');
+		throw new DOMException('Chat request is no longer current', 'AbortError');
 	}
 }
 
@@ -290,12 +290,19 @@ async function withCurrent<T>(
 	try {
 		value = await request;
 	} catch (error) {
-		assertListCurrent(opts);
+		assertRequestCurrent(opts);
 		throw error;
 	}
-	assertListCurrent(opts);
+	assertRequestCurrent(opts);
 	return value;
 }
+
+const chatCommandResponse = (
+	path: string,
+	init: Omit<HttpOptions, 'stillCurrent'>,
+	stillCurrent?: () => boolean,
+): Promise<Response> =>
+	withCurrent(chatFetchResponse(path, { ...init, stillCurrent }), { stillCurrent });
 
 async function readChannelReceipt(
 	res: Response,
@@ -316,23 +323,23 @@ export const createChannel = async (
 	body: { name: string; topic?: string; visibility?: 'public' | 'private' },
 	stillCurrent?: () => boolean,
 ) =>
-	readChannelReceipt(await chatFetchResponse('/channels', {
-		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body), stillCurrent,
-	}), 201, stillCurrent);
+	readChannelReceipt(await chatCommandResponse('/channels', {
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body),
+	}, stillCurrent), 201, stillCurrent);
 
 export const openDM = async (userIds: number[], stillCurrent?: () => boolean) =>
-	readChannelReceipt(await chatFetchResponse('/dm', {
-		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ userIds }), stillCurrent,
-	}), 200, stillCurrent);
+	readChannelReceipt(await chatCommandResponse('/dm', {
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ userIds }),
+	}, stillCurrent), 200, stillCurrent);
 
 /** POST /chat/dm/federated {remoteAddr} -> {channelId}. Pillar C1 Task 3 —
  *  the ONLY user path that starts a federated DM. 404s (via ChatError) while
  *  `feature.federation` is off; a peer domain that isn't locally allow-
  *  listed/enabled surfaces as a 403 (BZ204). */
 export const openFederatedDM = async (remoteAddr: string, stillCurrent?: () => boolean) =>
-	readChannelReceipt(await chatFetchResponse('/dm/federated', {
-		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ remoteAddr }), stillCurrent,
-	}), 200, stillCurrent);
+	readChannelReceipt(await chatCommandResponse('/dm/federated', {
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ remoteAddr }),
+	}, stillCurrent), 200, stillCurrent);
 
 // ── room federation (Pillar C2 Task 7) ───────────────────────────────────
 
@@ -396,7 +403,7 @@ export async function browseChannels(opts?: Pick<HttpOptions, 'signal' | 'stillC
 }
 
 export const joinChannel = async (channelId: number, stillCurrent?: () => boolean): Promise<void> => {
-	const res = await chatFetchResponse(`/channels/${channelId}/join`, { method: 'POST', stillCurrent });
+	const res = await chatCommandResponse(`/channels/${channelId}/join`, { method: 'POST' }, stillCurrent);
 	assertStillCurrent(stillCurrent);
 	if (res.status !== 204) throw new ChatReceiptError();
 };

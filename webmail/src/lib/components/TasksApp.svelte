@@ -1006,9 +1006,9 @@
 		}, { title: normalize(form.title), description: normalize(form.description) });
 		if (!result.valid) { formErrors = result.errors; return; }
 		submittedEpoch = operationEpoch;
-		const session = modalMode === 'create' ? getWebmailSyncCoordinator('member') : null;
-		const generation = session?.sessionGeneration;
-		const ownsRead = () => alive && (!session || (!session.disposed && session.sessionGeneration === generation)) && isTargetAccessible(target, targetAccess);
+		const session = getWebmailSyncCoordinator('member');
+		const generation = session.sessionGeneration;
+		const ownsRead = () => alive && !session.disposed && session.sessionGeneration === generation && isTargetAccessible(target, targetAccess);
 		const ownsDialog = () => ownsRead() && modalEpoch === operationEpoch && actionTargetEquals(target, currentActionTarget());
 		try {
 			const data: Partial<Task> = {
@@ -1042,7 +1042,7 @@
 				// Update path uses NULLIF(...,'') so a present '' clears the parent
 				// (back to top-level); the reducer rejects self/cross-tenant parents.
 				data.parentId = form.parentId;
-				const updated = await taskActions.update(target, editingTask.id, data);
+				const updated = await taskActions.update(target, editingTask.id, data, 'update', ownsRead);
 				if (ownsDialog()) {
 					closeModal();
 					reportRefreshErrorIfCurrent(target, updated.refreshError, targetAccess);
@@ -1172,7 +1172,7 @@
 		const sameSession = () => get(taskLifetime) === lifetime && !coordinator.disposed && coordinator.sessionGeneration === generation;
 		const belongsToTarget = () => sameSession() && isTargetAccessible(target, access);
 		try {
-			const completion = await taskActions.remove(target, task);
+			const completion = await taskActions.remove(target, task, belongsToTarget);
 			if (!belongsToTarget()) return;
 			const recipe = completion.value;
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
@@ -1183,7 +1183,7 @@
 					if (consumed || !belongsToTarget()) return;
 					consumed = true;
 					try {
-						const restored = await taskActions.restoreCopy(recipe);
+						const restored = await taskActions.restoreCopy(recipe, belongsToTarget);
 						if (!belongsToTarget()) return;
 						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError, access);
 						showToast(t('tasks.receipt.restored'), { variant: 'success' });
@@ -1212,8 +1212,11 @@
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, task.id)) return;
 		const access = captureTargetAccess(target);
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const isCurrent = () => alive && !coordinator.disposed && coordinator.sessionGeneration === generation && isTargetAccessible(target, access);
 		try {
-			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move');
+			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move', isCurrent);
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
@@ -1230,8 +1233,11 @@
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, id)) return;
 		const access = captureTargetAccess(target);
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const isCurrent = () => alive && !coordinator.disposed && coordinator.sessionGeneration === generation && isTargetAccessible(target, access);
 		try {
-			const completion = await taskActions.update(target, id, patch, 'reorder');
+			const completion = await taskActions.update(target, id, patch, 'reorder', isCurrent);
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;

@@ -1455,8 +1455,14 @@ function isCanonicalTaskId(value: unknown): value is string {
     (value.length === max.length && value <= max);
 }
 
+function callTaskMethod(call: JmapMethodCall): Promise<JmapResponse> {
+  const generation = authGeneration;
+  return jmapCall([call], undefined, undefined, () => generation === authGeneration);
+}
+
 function emptyTaskSection(value: unknown): boolean {
-  return value === undefined || (!!value && typeof value === "object" && !Object.keys(value).length);
+  return value === undefined || value === null ||
+    (!!value && typeof value === "object" && !Object.keys(value).length);
 }
 
 // Single-item TasksApp commands need proof of the requested operation.
@@ -1502,7 +1508,7 @@ export async function taskGet(
   opts?: { verify: true },
 ): Promise<Task[]> {
   const scope = accountId;
-  const data = await jmapCall([["Task/get", { accountId: scope, ids }, "0"]]);
+  const data = await callTaskMethod(["Task/get", { accountId: scope, ids }, "0"]);
   if (!opts?.verify) {
     return (
       ((data.methodResponses[0][1] as JmapMethodResponse).list as Task[]) ?? []
@@ -1517,7 +1523,7 @@ export async function taskQuery(
   opts?: { verify: true },
 ): Promise<string[]> {
   const args = { accountId, filter, limit };
-  const data = await jmapCall([["Task/query", args, "0"]]);
+  const data = await callTaskMethod(["Task/query", args, "0"]);
   if (!opts?.verify) {
     return (data.methodResponses[0][1] as JmapMethodResponse).ids ?? [];
   }
@@ -1540,9 +1546,7 @@ export async function taskSet(
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
   if (opts?.verify && (update || (!!create === !!destroy))) throw new Error("Expected one task command");
-  const generation = authGeneration;
-  const data = await jmapCall([["Task/set", args, "0"]], undefined, undefined,
-    opts?.verify ? () => generation === authGeneration : undefined);
+  const data = await callTaskMethod(["Task/set", args, "0"]);
   return opts?.verify
     ? verifiedTaskWrite(data, "Task/set", args.accountId, create, destroy)
     : assertOk(data.methodResponses[0][1] as JmapMethodResponse);
@@ -1601,7 +1605,7 @@ function taskResponse(
 }
 
 export async function taskListGet(opts?: { verify: true }): Promise<TaskList[]> {
-  const data = await jmapCall([["TaskList/get", {}, "0"]]);
+  const data = await callTaskMethod(["TaskList/get", {}, "0"]);
   const resp = opts?.verify
     ? taskResponse(data, "TaskList/get")
     : assertOk(data.methodResponses[0][1]);
@@ -1639,7 +1643,7 @@ export async function taskListTasks(
   listId: string,
   opts?: { verify: true },
 ): Promise<{ state: string; list: Task[] }> {
-  const data = await jmapCall([["TaskList/tasks", { listId }, "0"]]);
+  const data = await callTaskMethod(["TaskList/tasks", { listId }, "0"]);
   const resp = opts?.verify
     ? taskResponse(data, "TaskList/tasks", listId)
     : assertOk(data.methodResponses[0][1]);
@@ -1664,9 +1668,7 @@ export async function taskListTaskSet(
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
   if (opts?.verify && (update || (!!create === !!destroy))) throw new Error("Expected one task command");
-  const generation = authGeneration;
-  const data = await jmapCall([["TaskList/taskSet", args, "0"]], undefined, undefined,
-    opts?.verify ? () => generation === authGeneration : undefined);
+  const data = await callTaskMethod(["TaskList/taskSet", args, "0"]);
   return opts?.verify
     ? verifiedTaskWrite(data, "TaskList/taskSet", listId, create, destroy)
     : assertOk(data.methodResponses[0][1] as JmapMethodResponse);
@@ -1675,7 +1677,7 @@ export async function taskListTaskSet(
 export async function taskAssignedGet(
   opts?: { verify: true },
 ): Promise<AssignedTask[]> {
-  const data = await jmapCall([["TaskAssigned/get", {}, "0"]]);
+  const data = await callTaskMethod(["TaskAssigned/get", {}, "0"]);
   if (!opts?.verify) {
     const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
     return (resp.list as AssignedTask[]) ?? [];
