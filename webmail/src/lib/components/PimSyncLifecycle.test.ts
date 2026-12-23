@@ -656,7 +656,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			calViewMode.set('day');
 			const h = createLifecycleHarness();
 
-			// 1. Live failure (same instance, not superseded) still rolls back to 10:00 AM - 11:00 AM and shows error.
+			// 1. Live failure (same instance, not superseded) still rolls back to 10:00 - 11:00 and shows error.
 			h.holdCalendarSetOnce();
 			const vLive = render(CalendarApp);
 			await waitFor(() => expect(screen.getByText('Cal Initial Event')).toBeInTheDocument());
@@ -677,12 +677,12 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				window.dispatchEvent(new MouseEvent('pointermove', { clientX: 30, clientY: 720, bubbles: true, cancelable: true }));
 				await flushMicrotasks();
 				window.dispatchEvent(new MouseEvent('pointerup', { clientX: 30, clientY: 720, bubbles: true }));
-				expect(vLive.container.querySelector('.timed-event .ev-time')?.textContent).toBe('11:00 AM – 12:00 PM');
+				expect(vLive.container.querySelector('.timed-event .ev-time')?.textContent).toBe('11:00 – 12:00');
 
 				h.pendingCalendarSet[0].reject(new Error('live drag rejected'));
 				await waitFor(() => {
 					expect(vLive.container.querySelector('.cal-error')?.textContent).toContain('live drag rejected');
-					expect(vLive.container.querySelector('.timed-event .ev-time')?.textContent).toBe('10:00 AM – 11:00 AM');
+					expect(vLive.container.querySelector('.timed-event .ev-time')?.textContent).toBe('10:00 – 11:00');
 				});
 			} finally {
 				document.elementFromPoint = origElementFromPoint;
@@ -690,7 +690,7 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 			}
 			vLive.unmount();
 
-			// 2. Same-instance subsequent refresh before late drag failure must NOT roll back refreshed 2:00 PM - 3:00 PM times.
+			// 2. Same-instance subsequent refresh before late drag failure must NOT roll back refreshed 14:00 - 15:00 times.
 			calendarEvents.reset();
 			h.pendingCalendarSet.length = 0;
 			h.setEvents([CAL_INIT_EVENT]);
@@ -714,18 +714,18 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				await triggerControlledReconnect();
 				await waitFor(() => expect(screen.getByText('Refreshed Event')).toBeInTheDocument());
 				const refreshedTime = vSame.container.querySelector('.timed-event .ev-time')?.textContent;
-				expect(refreshedTime).toBe('2:00 PM – 3:00 PM');
+				expect(refreshedTime).toBe('14:00 – 15:00');
 
 				h.pendingCalendarSet[0].reject(new Error('superseded drag failure'));
 				await flushMicrotasks();
-				expect(vSame.container.querySelector('.timed-event .ev-time')?.textContent).toBe('2:00 PM – 3:00 PM');
+				expect(vSame.container.querySelector('.timed-event .ev-time')?.textContent).toBe('14:00 – 15:00');
 			} finally {
 				document.elementFromPoint = origElementFromPoint;
 				sameColSpy.mockRestore();
 			}
 			vSame.unmount();
 
-			// 3. Drag failure after old CalendarApp unmounts and new CalendarApp loads 2:00 PM - 3:00 PM must NOT roll back.
+			// 3. Drag failure after old CalendarApp unmounts and new CalendarApp loads 14:00 - 15:00 must NOT roll back.
 			calendarEvents.reset();
 			h.pendingCalendarSet.length = 0;
 			h.setEvents([CAL_INIT_EVENT]);
@@ -751,11 +751,11 @@ describe('Calendar, Contacts, and Tasks SyncCoordinator lifecycle (#845)', () =>
 				const vReopened = render(CalendarApp);
 				await waitFor(() => expect(screen.getByText('Fresh copy')).toBeInTheDocument());
 				const visibleTime = () => vReopened.container.querySelector('.timed-event .ev-time')?.textContent;
-				expect(visibleTime()).toBe('2:00 PM – 3:00 PM');
+				expect(visibleTime()).toBe('14:00 – 15:00');
 
 				h.pendingCalendarSet[0].reject(new Error('old drag rejected after close'));
 				await flushMicrotasks();
-				expect(visibleTime()).toBe('2:00 PM – 3:00 PM');
+				expect(visibleTime()).toBe('14:00 – 15:00');
 				expect(vReopened.container.querySelector('.cal-error')).toBeNull();
 			} finally {
 				document.elementFromPoint = origElementFromPoint;

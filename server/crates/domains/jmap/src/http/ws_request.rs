@@ -538,6 +538,7 @@ pub(super) fn metadata(name: &str) -> Option<&'static str> {
         | "CalendarEvent/set"
         | "CalendarEvent/import"
         | "CalendarEvent/freeBusy"
+        | "CalendarEvent/queryAvailability"
         | "CalendarEvent/queryFreeSlots"
         | "CalendarEvent/rsvp"
         | "CalendarEvent/counter"

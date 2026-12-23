@@ -320,6 +320,15 @@ full test schema on a disposable loopback `TEST_DB_DSN`. Run
 that checkout. The harness rebuilds the exact predecessor using the
 [numbered files and canonical reducers](tests/schema_preimage.py), checks refusal
 and rollback, then verifies one committed apply and a repeatable no-op.
+
+The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
+and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).
+The historical path restores the V007 slot body only for that prefix and
+removes the newer reader from these two empty disposable predecessors.
+The replay path keeps already installed current definitions. Both paths
+check the function identities, bodies and execution privileges before
+ledger insertion, after rollback, after apply and on the next no-op.
+
 The PG owner test on the same fixture checks authenticated evidence, expiry and
 atomic rollback of a two-step batch.
 

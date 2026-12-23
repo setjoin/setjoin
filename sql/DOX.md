@@ -606,9 +606,75 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 - `calendar_free_busy(p_mailbox_id, …)` returns recurring and single busy intervals for the requested target mailboxes. Sharing defaults gate the caller’s visibility. `calendar_find_free_slots` passes the authenticated mailbox positionally.
 - `calendar_free_busy_multi(p_mailbox_id, …)` serves `POST /api/calendar/free-busy` for personal and resource calendars. A missing caller mailbox raises `BZ001`. The batch test covers divergent mailbox and user IDs.
 - **`calendar_check_conflict()`** — returns event IDs that overlap a proposed slot (excludes cancelled + self). Conflicts are scoped solely to the target `p_calendar_id`. Auth is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`) plus the calendar's existence — **not** per-calendar ownership, because rooms are org-shared resources whose `mailbox_id` differs from the booker. (A prior `mailboxes.user_id = p_mailbox_id` ownership PERFORM was a type-confusion bug — `p_mailbox_id` is a mailbox id — that broke `decline-conflict` for every room; fixed.)
-- **`calendar_find_free_slots()`** — ranked free slots for a group of attendees (time-of-day + proximity + contiguous-block scoring).
+- [`calendar_find_free_slots()`](#scheduling-windows) ranks candidates by conflict count and score.
 - **`calendar_book_resource()`** — books a room/equipment calendar with conflict detection (returns `status` confirmed/tentative on success, `{type:'conflict', conflictingEventIds}` for a declined overlap, `{type:'forbidden'}` for a personal calendar). Rooms are **org-shared** — any authenticated caller may book one — so authorization is governed by `booking_policy`, not per-calendar ownership; the only auth gate is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`, BZ001 if absent). The Go `calendarEventSet` create path calls it per `role='resource'` attendee.
 - **`jmap_calendar_resource_list(p_mailbox_id)`** — A3: bookable room/equipment calendars for the RoomFinder (`{id,name,email,resourceType,capacity,bookingPolicy}`); excludes personal calendars. STABLE, read-only.
+
+#### Scheduling windows
+
+`CalendarEvent/queryFreeSlots` passes target mailbox IDs in `userIds`.
+With working hours exactly `00:00`–`24:00`, [the reducer](reducers/calendar_freebusy.sql)
+treats the requested instants as one continuous window. A meeting may cross
+database midnight and end exactly at the upper bound. A busy interval ending
+at the candidate start bounds the free block without creating a conflict.
+The block is measured in whole minutes, capped at the signed integer maximum.
+Other working hours, including the default `09:00`–`17:00`, apply per day in
+the database session time zone. The ranked array can include conflicts.
+[V008](dbschema/V008__continuous_calendar_windows.sql) replaces this invoker in
+place for an existing installation. Its signature, defaults and grants stay
+independent of the directory reader.
+
+[pgTAP](tests/calendar_find_free_slots.pg) covers working hours, time zones,
+daylight saving transitions and interval boundaries. The [JMAP cases](../server/bins/setjoind/tests/jmap_family_369.rs)
+check the same method over HTTP and WebSocket.
+
+#### Verified calendar availability
+
+[calendar_query_availability](reducers/calendar_query_availability.sql)
+is a stable, worker-owned `SECURITY DEFINER` read with a fixed search path
+and UTC clock calculations. Revoke public execution through the existing
+ownership helper. The [personal JMAP method](../server/crates/domains/jmap/DOX.md#personal-calendar-availability)
+uses the scoped app connection. Require both transaction-local identity
+settings to match the first two arguments, then check mailbox scope,
+primary ownership, member eligibility, lifecycle and Calendar entitlement.
+A caller refusal is `BZ002`. Invalid arguments are `BZ040`.
+
+Resolve self directly even when hidden from the directory. Resolve peers
+only for callers with Contacts. Use the visible organization directory
+across local domains, then the enabled primary personal mailbox, current
+lifecycle, Calendar entitlement and personal calendars. With
+`sharing.defaults` off, eligible peers follow existing organization-wide
+free/busy visibility. With it on, require at least `freebusy` through
+`calendar_effective_acl` on every read. Withheld, unmatched and unresolved
+positions all produce the same `unknown` row. Never emit peer identifiers,
+event details or an explanation specific to the target.
+
+Use half-open intervals. Clip and merge overlapping or touching busy spans.
+Tentative events block even when marked transparent. Cancelled events and
+transparent confirmed events leave time free. Expand supported date-level
+rules in UTC, selecting positions over complete frequency periods. Match
+exceptions by calendar, UID and exact original instant. Apply RDATE,
+EXDATE and moved occurrences at their actual instants. A legacy
+`recurrence_id` without a matching `recurrence_override`, an orphaned
+exception or uncertain timing leaves that person’s page unknown.
+
+Bound candidate rows and in-window occurrences to 4,096 each per person,
+expansion to 36,600 UTC dates and merged busy spans to 256 per person.
+Over-budget coverage is unknown. Never publish a partial busy list.
+Rank only fully verified common openings at a 15-minute stride. Finish
+the first window reaching 20 cumulative openings, then order checked
+suggestions by score descending and start ascending and return at most 20.
+The read books nothing and changes no calendar state.
+[Isolated pgTAP](tests/calendar_query_availability.pg) exercises the app role,
+scope settings, directory and sharing transitions, recurrence and limits.
+[V009](dbschema/V009__calendar_availability.sql) installs the same reader
+under the worker role. The direct owner grants schema creation only for
+the ownership transfer and revokes it in the same transaction. The
+[calendar upgrade tests](../server/bins/mailctl/tests/calendar_schedule_upgrade.py)
+compare the catalog, exact bodies, stable routine IDs, grants and settings
+at the V007 and V008 boundaries. They include a refused ledger write and
+repeated application. No release action is part of this fixture.
+
 
 ### Self-service booking pages (feature #6; `reducers/booking_pages.sql`, `dbschema/V113__booking_pages.sql`)
 
