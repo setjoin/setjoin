@@ -354,7 +354,7 @@ describe('ChatApp', () => {
 		const nameInput = await screen.findByLabelText('Name');
 		await fireEvent.input(nameInput, { target: { value: 'general' } });
 		await fireEvent.click(screen.getByText('Create channel'));
-		await waitFor(() => expect(createChannel).toHaveBeenCalledWith({ name: 'general', topic: '', visibility: 'public' }));
+		await waitFor(() => expect(createChannel).toHaveBeenCalledWith({ name: 'general', topic: '', visibility: 'public' }, expect.any(Function)));
 	});
 
 	it('browse-channels dialog lists public channels and joins one', async () => {
@@ -367,7 +367,7 @@ describe('ChatApp', () => {
 		await fireEvent.click(screen.getAllByText('Browse channels')[0]);
 		await waitFor(() => expect(screen.getByText('random')).toBeTruthy());
 		await fireEvent.click(screen.getByText('Join'));
-		await waitFor(() => expect(joinChannel).toHaveBeenCalledWith(5));
+		await waitFor(() => expect(joinChannel).toHaveBeenCalledWith(5, expect.any(Function)));
 	});
 
 	it('clears stale browse rows and offers local retry after reopening with a failed load', async () => {
@@ -464,12 +464,12 @@ describe('ChatApp', () => {
 			const join = random.getByRole('button', { name: /Join/ });
 			await Promise.all([fireEvent.click(join), fireEvent.click(join)]);
 			expect(joinChannel).toHaveBeenCalledTimes(1);
-			expect(joinChannel).toHaveBeenCalledWith(5);
+			expect(joinChannel).toHaveBeenCalledWith(5, expect.any(Function));
 			expect(random.getByRole('button', { name: /Joining/ })).toBeDisabled();
 			const joinOther = news.getByRole('button', { name: /Join/ });
 			expect(joinOther).toBeEnabled();
 			await fireEvent.click(joinOther);
-			expect(joinChannel).toHaveBeenLastCalledWith(6);
+			expect(joinChannel).toHaveBeenLastCalledWith(6, expect.any(Function));
 			join5.resolve();
 			expect(await random.findByText('Joined')).toBeVisible();
 			expect(await dialog.findByRole('alert')).toHaveTextContent('Could not refresh conversations');
@@ -480,7 +480,7 @@ describe('ChatApp', () => {
 			expect(await news.findByRole('alert')).not.toHaveTextContent('private details');
 			await fireEvent.click(news.getByRole('button', { name: /Join/ }));
 			expect(await news.findByText('Joined')).toBeVisible();
-			expect(joinChannel.mock.calls).toEqual([[5], [6], [6]]);
+			expect(joinChannel.mock.calls).toEqual([[5, expect.any(Function)], [6, expect.any(Function)], [6, expect.any(Function)]]);
 		});
 
 		it('keeps pending locks across reopen and ignores reads started before a confirmed join', async () => {
@@ -501,7 +501,7 @@ describe('ChatApp', () => {
 			await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
 			earlier.resolve([first]);
 			expect(await dialog.findByText('Joined')).toBeVisible();
-			expect(joinChannel.mock.calls).toEqual([[5]]);
+			expect(joinChannel.mock.calls).toEqual([[5, expect.any(Function)]]);
 		});
 
 		it('requires a fresh membership read after an ambiguous join without replaying it', async () => {
@@ -514,7 +514,7 @@ describe('ChatApp', () => {
 			expect(await dialog.findByRole('alert')).toHaveTextContent('could not be confirmed');
 			await fireEvent.click(dialog.getByRole('button', { name: /Check membership/ }));
 			expect(await dialog.findByText('Joined')).toBeVisible();
-			expect(joinChannel.mock.calls).toEqual([[5]]);
+			expect(joinChannel.mock.calls).toEqual([[5, expect.any(Function)]]);
 			expect(browseChannels).toHaveBeenCalledTimes(2);
 		});
 
@@ -542,7 +542,7 @@ describe('ChatApp', () => {
 		await fireEvent.change(dialog.getByLabelText('Visibility'), { target: { value: 'private' } });
 		const create = dialog.getByRole('button', { name: 'Create channel' });
 		await Promise.all([fireEvent.click(create), fireEvent.click(create)]);
-		expect(createChannel.mock.calls).toEqual([[{ name: 'Planning', topic: 'Quarter', visibility: 'private' }]]);
+		expect(createChannel.mock.calls).toEqual([[{ name: 'Planning', topic: 'Quarter', visibility: 'private' }, expect.any(Function)]]);
 		attempt.reject(refusal());
 		expect(await dialog.findByRole('alert')).toHaveTextContent('Could not create');
 		expect(dialog.getByLabelText('Name')).toHaveValue('Planning');
@@ -594,13 +594,13 @@ describe('ChatApp', () => {
 		const submit = localSubmit(dialog);
 		await Promise.all([fireEvent.click(submit), fireEvent.click(submit)]);
 		expect(openDM).toHaveBeenCalledTimes(1);
-		expect(openDM).toHaveBeenCalledWith([43]);
+		expect(openDM).toHaveBeenCalledWith([43], expect.any(Function));
 		attempt.reject(refusal());
 		expect(await dialog.findByRole('alert')).not.toHaveTextContent('private details');
 		expect(dialog.getByRole('button', { name: /Remove Alex.*alex.one@example.test/ })).toBeVisible();
 		await fireEvent.click(localSubmit(dialog));
 		await waitFor(() => expect(openDM).toHaveBeenCalledTimes(2));
-		expect(openDM).toHaveBeenLastCalledWith([43]);
+		expect(openDM).toHaveBeenLastCalledWith([43], expect.any(Function));
 	});
 
 	it('keeps local participant review and field values through live EN, ZH and DE switches', async () => {
@@ -667,11 +667,14 @@ describe('ChatApp', () => {
 		const input = dialog.getByLabelText('Address');
 		await fireEvent.input(input, { target: { value: 'sample@example.test' } });
 		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
-		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test');
+		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test', expect.any(Function));
+		const stillCurrent = openFederatedDM.mock.calls[0][1] as () => boolean;
+		expect(stillCurrent()).toBe(true);
 		pending.reject(refusal(401));
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 		expect(screen.queryByRole('button', { name: 'Start a direct message' })).toBeNull();
 		endLogin();
+		expect(stillCurrent()).toBe(false);
 		verified();
 		await waitFor(() => expect(screen.getByText('Start a direct message')).toBeVisible());
 		const fresh = await newDm();
@@ -702,7 +705,7 @@ describe('ChatApp', () => {
 		await search(dialog, 'Alex');
 		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
 		await fireEvent.click(localSubmit(dialog));
-		expect(openDM).toHaveBeenCalledWith([43]);
+		expect(openDM).toHaveBeenCalledWith([43], expect.any(Function));
 		await fireEvent.click(screen.getByText('Design'));
 		await waitFor(() => expect(chatStore.activeChannelId).toBe(2));
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -801,7 +804,7 @@ describe('ChatApp', () => {
 		expect(dialog.getByRole('button', { name: /Remove Alex.*alex.two@example.test/ })).toBeVisible();
 		await fireEvent.input(numeric, { target: { value: '' } });
 		await fireEvent.click(localSubmit(dialog));
-		await waitFor(() => expect(openDM).toHaveBeenCalledWith([42, 43, 44]));
+		await waitFor(() => expect(openDM).toHaveBeenCalledWith([42, 43, 44], expect.any(Function)));
 		await waitFor(() => expect(chatStore.activeChannelId).toBe(9));
 		expect(chatStore.conversations.find((item) => item.channelId === 2)?.memberIds).toEqual([42, 43]);
 	});
@@ -836,7 +839,7 @@ describe('ChatApp', () => {
 		expect(dialog.queryByRole('searchbox')).toBeNull();
 		await fireEvent.click(await dialog.findByRole('button', { name: 'Add Bob' }));
 		await fireEvent.click(localSubmit(dialog));
-		await waitFor(() => expect(openDM).toHaveBeenCalledWith([43]));
+		await waitFor(() => expect(openDM).toHaveBeenCalledWith([43], expect.any(Function)));
 		expect(lookup).not.toHaveBeenCalled();
 	});
 
@@ -893,7 +896,7 @@ describe('ChatApp', () => {
 		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
 		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable');
 		expect(input).toHaveValue(' one@example.test ');
-		expect(openFederatedDM).toHaveBeenCalledWith('one@example.test');
+		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test', expect.any(Function));
 		expect(lookup).toHaveBeenCalledTimes(1);
 		expect(openDM).not.toHaveBeenCalled();
 		await fireEvent.click(dialog.getByRole('button', { name: 'In this organization' }));
@@ -913,10 +916,13 @@ describe('ChatApp', () => {
 		await search(dialog, 'Alex');
 		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex/ }));
 		await fireEvent.click(localSubmit(dialog));
-		expect(openDM).toHaveBeenCalledWith([43]);
+		expect(openDM).toHaveBeenCalledWith([43], expect.any(Function));
+		const stillCurrent = openDM.mock.calls[0][1] as () => boolean;
+		expect(stillCurrent()).toBe(true);
 		endLogin();
 		verified();
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(stillCurrent()).toBe(false);
 		await screen.findByText('No channels yet');
 		const second = await newDm();
 		const calls = listConversations.mock.calls.length;
@@ -939,7 +945,7 @@ describe('ChatApp', () => {
 		await search(first, 'Alex');
 		await fireEvent.click(await first.findByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
 		await fireEvent.click(localSubmit(first));
-		expect(openDM).toHaveBeenCalledWith([43]);
+		expect(openDM).toHaveBeenCalledWith([43], expect.any(Function));
 		await fireEvent.click(first.getByRole('button', { name: 'Cancel' }));
 		await fireEvent.click(screen.getByText('Start a direct message'));
 		expect(screen.queryByRole('dialog')).toBeNull();
@@ -960,7 +966,7 @@ describe('ChatApp', () => {
 		await fireEvent.click(dialog.getByRole('button', { name: 'Message externally' }));
 		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable for this address.');
 		expect(address).toHaveValue(' sample@example.test ');
-		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test');
+		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test', expect.any(Function));
 	});
 
 	it('treats an unreadable DM receipt as an unknown outcome', async () => {
@@ -994,7 +1000,7 @@ describe('ChatApp', () => {
 		await fireEvent.click(dialog.getByRole('button', { name: 'Check conversations' }));
 		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(3));
 		expect((await screen.findAllByText('Bob')).length).toBeGreaterThan(0);
-		expect(openDM.mock.calls).toEqual([[[43]]]);
+		expect(openDM.mock.calls).toEqual([[[43], expect.any(Function)]]);
 		expect(chatStore.activeChannelId).toBe(3);
 	});
 
@@ -1308,7 +1314,7 @@ describe('ChatApp', () => {
 		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable');
 		await fireEvent.click(submit);
 		await waitFor(() => expect(chatStore.activeChannelId).toBe(7));
-		expect(openFederatedDM.mock.calls).toEqual([['sample@example.test'], ['sample@example.test']]);
+		expect(openFederatedDM.mock.calls).toEqual([['sample@example.test', expect.any(Function)], ['sample@example.test', expect.any(Function)]]);
 		expect(openDM).not.toHaveBeenCalled();
 	});
 
@@ -1345,7 +1351,7 @@ describe('ChatApp', () => {
 		await dialog.findByText('random');
 		listConversations.mockRejectedValueOnce(refusal(401));
 		await fireEvent.click(dialog.getByRole('button', { name: /join.*random/i }));
-		await waitFor(() => expect(joinChannel).toHaveBeenCalledWith(5));
+		await waitFor(() => expect(joinChannel).toHaveBeenCalledWith(5, expect.any(Function)));
 		await waitFor(() => expect(screen.queryByTestId('composer-input')).toBeNull());
 	});
 

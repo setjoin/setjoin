@@ -1,3 +1,5 @@
+import { get } from 'svelte/store';
+import { touRemediation } from '$lib/stores/touRemediation';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	browseChannels,
@@ -189,4 +191,103 @@ describe('browseChannels read options', () => {
 		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new DOMException('timed out', 'TimeoutError')));
 		await expect(browseChannels({ signal: new AbortController().signal })).rejects.toThrow();
 	});
+});
+
+type GuardedWriteCase = [
+	name: string,
+	invoke: (stillCurrent: () => boolean) => Promise<unknown>,
+	path: string,
+	method: string,
+	body: string | undefined,
+	response: () => Response,
+	expected: unknown,
+];
+
+const GUARDED_WRITES: GuardedWriteCase[] = [
+	[
+		'createChannel',
+		(stillCurrent) => createChannel({ name: 'Ops', visibility: 'private' }, stillCurrent),
+		'/api/chat/channels',
+		'POST',
+		JSON.stringify({ name: 'Ops', visibility: 'private' }),
+		() => new Response(JSON.stringify({ channelId: 42 }), { status: 201, headers: JSON_HEADERS }),
+		{ channelId: 42 },
+	],
+	[
+		'openDM',
+		(stillCurrent) => openDM([7, 8], stillCurrent),
+		'/api/chat/dm',
+		'POST',
+		JSON.stringify({ userIds: [7, 8] }),
+		() => new Response(JSON.stringify({ channelId: 42 }), { status: 200, headers: JSON_HEADERS }),
+		{ channelId: 42 },
+	],
+	[
+		'openFederatedDM',
+		(stillCurrent) => openFederatedDM('sample@example.test', stillCurrent),
+		'/api/chat/dm/federated',
+		'POST',
+		JSON.stringify({ remoteAddr: 'sample@example.test' }),
+		() => new Response(JSON.stringify({ channelId: 42 }), { status: 200, headers: JSON_HEADERS }),
+		{ channelId: 42 },
+	],
+	[
+		'joinChannel',
+		(stillCurrent) => joinChannel(3, stillCurrent),
+		'/api/chat/channels/3/join',
+		'POST',
+		undefined,
+		() => new Response(null, { status: 204 }),
+		undefined,
+	],
+];
+
+describe('chat guarded writes', () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		touRemediation.set({ pending: false });
+	});
+
+	it.each(GUARDED_WRITES)(
+		'%s keeps its granted positive receipt and exact public request',
+		async (_name, invoke, path, method, body, response, expected) => {
+			const fetchMock = vi.fn().mockResolvedValue(response());
+			vi.stubGlobal('fetch', fetchMock);
+			const stillCurrent = vi.fn(() => true);
+			await expect(invoke(stillCurrent)).resolves.toEqual(expected);
+			expect(stillCurrent).toHaveBeenCalled();
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			const [actualPath, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+			expect(actualPath).toBe(path);
+			expect(options.method).toBe(method);
+			expect(options.body).toBe(body);
+			expect(options.signal?.aborted).toBe(false);
+		},
+	);
+
+	it.each(GUARDED_WRITES)(
+		'%s ignores a delayed 403 terms response after replacement without aborting the write',
+		async (_name, invoke, path, method, body) => {
+			let release: (value: Response) => void = () => {};
+			const delayed = new Promise<Response>((resolve) => { release = resolve; });
+			const fetchMock = vi.fn().mockReturnValueOnce(delayed);
+			vi.stubGlobal('fetch', fetchMock);
+			let current = true;
+			const pending = invoke(() => current);
+			await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+			const [actualPath, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+			expect(actualPath).toBe(path);
+			expect(options.method).toBe(method);
+			expect(options.body).toBe(body);
+			current = false;
+			expect(options.signal?.aborted).toBe(false);
+			release(new Response(
+				JSON.stringify({ type: 'about:blank', title: 'Forbidden', status: 403, remediation: 'terms' }),
+				{ status: 403, headers: { 'Content-Type': 'application/problem+json' } },
+			));
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+			expect(get(touRemediation).pending).toBe(false);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		},
+	);
 });
