@@ -278,6 +278,33 @@ describe('createReceiptTracker', () => {
     await tracker.start({ source_type: 'imap' }, null, null, () => true);
     expect(post).toHaveBeenCalledTimes(1);
   });
+  it('surfaces the previous terminal receipt after an ambiguous create without adopting it', async () => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, job('completed', '42'));
+    read.mockResolvedValue(job('completed', '42'));
+    await tracker.another();
+    expect(tracker.step).toBe('setup');
+    post.mockRejectedValueOnce(httpError(500));
+    await tracker.start({ source_type: 'imap' }, null, null, () => true);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.job).toBeNull();
+    expect(tracker.createdId).toBe('');
+    expect(tracker.notice).not.toBe('settings.migration_receipt.track_previous');
+    await tracker.check();
+    expect(tracker.step).toBe('job');
+    expect(tracker.job).toMatchObject({ id: '42', status: 'completed' });
+    expect(tracker.notice).toBe('settings.migration_receipt.track_previous');
+    expect(tracker.createdId).toBe('');
+    expect(post).toHaveBeenCalledTimes(1);
+    const readsBeforeAnother = read.mock.calls.length;
+    await tracker.another();
+    expect(read.mock.calls.length).toBe(readsBeforeAnother + 1);
+    expect(tracker.step).toBe('setup');
+    expect(tracker.job).toBeNull();
+    expect(tracker.createdId).toBe('');
+    expect(post).toHaveBeenCalledTimes(1);
+  });
   it.each<[string, Error]>([
     ['unknown 500', httpError(500, 'raw server failure')],
     ['lost response', new Error('raw transport failure')],
