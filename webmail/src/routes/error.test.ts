@@ -224,8 +224,7 @@ describe('+error.svelte', () => {
 			finishInvalidation();
 			expect(main).not.toHaveFocus();
 
-
-			expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
+			expect(await screen.findByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
 			await waitFor(() => expect(main).toHaveFocus());
 		} finally {
 			unmount();
@@ -269,7 +268,6 @@ describe('+error.svelte', () => {
 			expect(document.getElementById('main-content')).toBe(replacement);
 			expect(replacement).toHaveTextContent('Updated route content');
 			expect(replacement).not.toHaveFocus();
-
 
 			await waitFor(() => expect(replacement).toHaveFocus());
 		} finally {
