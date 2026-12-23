@@ -76,11 +76,6 @@
 		"lib/components/mail/MessageCard.svelte": [
 			"--font-weight-semibold"
 		],
-		"lib/components/mail/SearchIntentRail.svelte": [
-			"--border-focus",
-			"--surface-default",
-			"--text-danger"
-		],
 		"lib/components/mail/SenderControlPanel.svelte": [
 			"--text-danger"
 		],
@@ -166,10 +161,6 @@
 		],
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"
-		],
-		"routes/inbox/+page.svelte": [
-			"--surface-danger-subtle",
-			"--text-danger"
 		],
 		"routes/settings/rules/+page.svelte": [
 			"--surface-subtle"

@@ -219,7 +219,6 @@ export class ComposeStore {
 	sharedDraftSession = $state<MailDraftSession | null>(null);
 	sharedDraftReadOnly = $state(false);
 	sharedDraftConflict = $state(false);
-	#draftSaveErrorTimer: ReturnType<typeof setTimeout> | null = null;
 
 	// ── $derived ──
 	/** Total size in bytes of the staged attachments. */
@@ -1063,13 +1062,17 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<DraftOutcome> {
-		if (!this.subject && !this.getBodyText(editor) && !this.to) return 'skipped';
+		// The reopen path restores bodyText. A recipient or subject cannot
+		// make a body consisting only of non-text content recoverable.
+		if (!this.getBodyText(editor).trim()) {
+			if (!this.subject && !this.to) return 'skipped';
+			if (/<(?:img|table|hr)\b/i.test(this.getBodyHTML(editor))) return 'skipped';
+		}
 		if (this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
 			this.sharedDraftReadOnly || !allowed()) return 'skipped';
 		const { current, account, ticket, draft, shared, setDraft } = this.#captureWrite(allowed);
 		this.draftSaving = true;
-		this.draftSaved = this.draftSaveError = false;
-		if (this.#draftSaveErrorTimer) clearTimeout(this.#draftSaveErrorTimer);
+		this.draftSaved = false;
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		try {
 			await loadSession();
@@ -1104,6 +1107,7 @@ export class ComposeStore {
 				if (draft && draft !== id) await this.#cleanup(draft, account, current, 1);
 			}
 			requireCurrent(current);
+			this.draftSaveError = false;
 			this.sharedDraftConflict = false;
 			this.draftSaved = true;
 			this.#draftSavedTimer = setTimeout(() => { if (current()) this.draftSaved = false; }, 2000);
@@ -1118,8 +1122,8 @@ export class ComposeStore {
 				this.sharedDraftReadOnly = true;
 				this.sharedDraftConflict = true;
 			}
+			// A failure persists until a confirmed save, reset, or teardown.
 			this.draftSaveError = true;
-			this.#draftSaveErrorTimer = setTimeout(() => { if (current()) this.draftSaveError = false; }, 3000);
 			return outcome;
 		} finally {
 			if (this.#activeWrite === ticket) {
@@ -1134,6 +1138,7 @@ export class ComposeStore {
 	teardown() {
 		this.#closed = true;
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
+		this.draftSaveError = false;
 		for (const a of this.attachments) this.#revokeInlinePreview(a);
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);
@@ -1146,10 +1151,6 @@ export class ComposeStore {
 		if (this.#dlpTimer) {
 			clearTimeout(this.#dlpTimer);
 			this.#dlpTimer = null;
-		}
-		if (this.#draftSaveErrorTimer) {
-			clearTimeout(this.#draftSaveErrorTimer);
-			this.#draftSaveErrorTimer = null;
 		}
 	}
 }

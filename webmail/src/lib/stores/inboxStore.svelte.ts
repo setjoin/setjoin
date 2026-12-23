@@ -111,6 +111,8 @@ export class InboxStore {
 	view = $state<ViewId>('inbox');
 	tagFilter = $state<string | null>(null);
 	rawSearch = $state('');
+	/** The query whose result is on screen. Editing the input alone does not run it. */
+	appliedSearch = $state('');
 	/** Flat vs threaded list mode — driven by the topbar Tabs (user intent). */
 	viewMode = $state<'flat' | 'threaded'>('threaded');
 	loading = $state(false);
@@ -137,6 +139,11 @@ export class InboxStore {
 	applyingQuickStep = $state<string | null>(null);
 	/** User-defined saved-search folders (named re-runnable queries). */
 	savedSearches = $state<SavedSearch[]>([]);
+	/** Monotonic sequence for saved-search list reads; stale responses are ignored. */
+	private savedSearchReadSeq = 0;
+	/** Bumped by resetSavedSearches so pre-switch mutations cannot publish. */
+	private savedSearchGeneration = 0;
+	private confirmedSearches: SavedSearch[] | null = null;
 	/** List-sort property + direction passed to Email/query (backend whitelist:
 	 *  receivedAt/sentAt/size/subject/from). Seeded from localStorage; default date-desc. */
 	sortProperty = $state<string>(loadSortPref().property);
@@ -232,6 +239,9 @@ export class InboxStore {
 
 	#clearList(): void {
 		this.#loadedCriteria = null;
+		// The screen no longer shows the previously applied query once its rows
+		// are cleared (reset load, mailbox switch, or All Mail scope withdrawal).
+		this.appliedSearch = '';
 		this.#emailState = null;
 		this.#mailboxState = null;
 		this.#pageAccount = null;
@@ -325,6 +335,7 @@ export class InboxStore {
 		const login = captureMailLogin();
 		const criteria = this.#criteria;
 		const gen = ++this.#loadGen;
+		const query = this.rawSearch.trim();
 		this.#abortController?.abort();
 		const controller = new AbortController();
 		this.#abortController = controller;
@@ -517,6 +528,7 @@ export class InboxStore {
 			syncExec?.fence?.assertCommitAllowed();
 			this.buildThreads();
 			this.#loadedCriteria = criteria;
+			if (reset && gen === this.#loadGen) this.appliedSearch = query;
 		} catch (e) {
 			if (!current() || (e as Error | null)?.name === 'SyncFenceAbortedError') return;
 			if (allMail) {
@@ -640,12 +652,31 @@ export class InboxStore {
 	}
 
 	// ── Saved-search folders ──
-	/** Load the account's saved searches. Optional chrome — a failure clears the list. */
-	async loadSavedSearches(): Promise<void> {
+	resetSavedSearches(): void {
+		this.savedSearchGeneration++;
+		this.savedSearchReadSeq++;
+		this.confirmedSearches = null;
+		this.savedSearches = [];
+	}
+
+	private personalSearchScope(current: () => boolean) {
+		const owner = this.savedSearchGeneration;
+		return () => owner === this.savedSearchGeneration && !this.accountOverride && current();
+	}
+
+	/** A failed read after a write preserves all confirmed changes, never a replay. */
+	async loadSavedSearches(current: () => boolean = () => true): Promise<void> {
+		const owner = this.personalSearchScope(current);
+		if (!owner()) return;
+		const request = ++this.savedSearchReadSeq;
+		const live = () => request === this.savedSearchReadSeq && owner();
 		try {
-			this.savedSearches = await savedSearchList();
+			const saved = await savedSearchList(live);
+			if (live()) this.savedSearches = saved;
 		} catch {
-			this.savedSearches = [];
+			if (live()) this.savedSearches = this.confirmedSearches ?? [];
+		} finally {
+			if (request === this.savedSearchReadSeq) this.confirmedSearches = null;
 		}
 	}
 
@@ -661,16 +692,24 @@ export class InboxStore {
 		this.rawSearch = s.query;
 	}
 
-	/** Save the current raw search under `name`, then reload the saved-search list. */
-	async saveSearch(name: string): Promise<void> {
-		await savedSearchSet(name, this.rawSearch);
-		await this.loadSavedSearches();
+	async saveSearch(name: string, query = this.rawSearch, current: () => boolean = () => true): Promise<void> {
+		const live = this.personalSearchScope(current);
+		if (!live()) return;
+		const created = await savedSearchSet(name, query, live);
+		if (!live()) return;
+		const rows = this.confirmedSearches ?? this.savedSearches;
+		this.confirmedSearches = [...rows.filter((row) => row.id !== created.id), created];
+		await this.loadSavedSearches(live);
 	}
 
-	/** Delete a saved search, then reload the list. */
-	async deleteSavedSearch(id: string): Promise<void> {
-		await savedSearchDelete(id);
-		await this.loadSavedSearches();
+	async deleteSavedSearch(id: string, current: () => boolean = () => true): Promise<void> {
+		const live = this.personalSearchScope(current);
+		if (!live()) return;
+		await savedSearchDelete(id, live);
+		if (!live()) return;
+		const rows = this.confirmedSearches ?? this.savedSearches;
+		this.confirmedSearches = rows.filter((row) => row.id !== id);
+		await this.loadSavedSearches(live);
 	}
 
 	/** Change the list sort property/direction, persist it, and re-query. The property

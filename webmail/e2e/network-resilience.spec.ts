@@ -301,15 +301,21 @@ test.describe('Network resilience @user-parallel', () => {
     expect(postCount).toBe(1);
 
     releaseMutation();
-    const ack = await ackPromise;
-    await page.unroute(isJmapUrl, slowHandler);
-    createdTaskIds.push(await extractCreatedTaskId(ack));
+    // Keep the route active through the board refresh. Removing the last
+    // route at receipt time can race the page's next discovery request.
+    try {
+      const ack = await ackPromise;
+      createdTaskIds.push(await extractCreatedTaskId(ack));
 
-    expect(postCount).toBe(1);
-    await expect(dialog).toBeHidden({ timeout: 10000 });
-    await expect(page.locator('.task-card', { hasText: title })).toHaveCount(1, {
-      timeout: 10000,
-    });
+      expect(postCount).toBe(1);
+      await expect(dialog).toBeHidden({ timeout: 10000 });
+      await expect(page.locator('.task-card', { hasText: title })).toHaveCount(1, {
+        timeout: 10000,
+      });
+      expect(postCount).toBe(1);
+    } finally {
+      await page.unroute(isJmapUrl, slowHandler);
+    }
   });
 
   test.describe(() => {
@@ -361,6 +367,14 @@ test.describe('Network resilience @user-parallel', () => {
       );
 
       await restoredCompose.getByRole('button', { name: 'Close' }).click();
+      const decision = page.getByRole('dialog', { name: 'Unsaved draft' });
+      await expect(decision).toBeVisible();
+      await expect(decision.getByRole('button', { name: 'Keep editing' })).toBeFocused();
+      await decision.getByRole('button', { name: 'Keep editing' }).click();
+      await expect(restoredCompose.getByRole('textbox', { name: 'Subject' })).toHaveValue(draftSubject);
+      await expect(restoredCompose.locator('.ProseMirror')).toContainText(draftBody);
+      await restoredCompose.getByRole('button', { name: 'Close' }).click();
+      await decision.getByRole('button', { name: 'Discard changes' }).click();
       await expect(restoredCompose).toBeHidden({ timeout: 10000 });
 
       const freshTo = TEST_USERS.alice.email;

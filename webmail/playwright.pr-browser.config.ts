@@ -65,6 +65,7 @@ export default defineConfig({
 				'design-system-patterns.spec.ts',
 				'admin-agent-access.spec.ts',
 				'admin-evidence.spec.ts',
+				'mam-selection.spec.ts',
 			],
 			use: { ...devices['Desktop Chrome'] },
 		},
