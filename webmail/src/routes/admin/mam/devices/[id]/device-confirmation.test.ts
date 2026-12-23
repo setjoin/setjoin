@@ -1,7 +1,9 @@
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { setDeviceAccess } from '../deviceTestSession';
 import { renderAsUser, resetStores } from '$lib/test-utils';
+import { t } from '$lib/i18n';
 import type { MAMDevice } from '$lib/admin/client';
 
 const api = vi.hoisted(() => ({
@@ -11,10 +13,11 @@ const api = vi.hoisted(() => ({
   unlock: vi.fn(),
   setPolicy: vi.fn(),
 }));
+const pageState = vi.hoisted(() => ({ set: null as ((value: { params: { id: string } }) => void) | null }));
 
 vi.mock('$app/stores', async () => {
   const { readable } = await import('svelte/store');
-  return { page: readable({ params: { id: '101' } }) };
+  return { page: readable({ params: { id: '101' } }, (set) => { pageState.set = set; }) };
 });
 
 vi.mock('$lib/admin/client', () => ({
@@ -39,6 +42,39 @@ const device: MAMDevice = {
   wipe_requested: false,
   created_at: '2026-01-01T00:00:00Z',
 };
+
+type CommandReceipt = { status: 'locked' | 'unlocked' | 'ok' | 'unknown'; device_id: string };
+
+const replacement: MAMDevice = {
+  ...device,
+  id: 102,
+  user_id: 9208,
+  device_name: 'Birch Replacement Phone',
+  platform: 'android',
+};
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => {};
+  let reject: (reason?: unknown) => void = () => {};
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function detailLabel(action: 'lock' | 'unlock'): string {
+  return t(action === 'lock' ? 'admin.device_review.detail_lock' : 'admin.device_review.detail_unlock');
+}
+
+function confirmLabel(action: 'lock' | 'unlock' | 'policy'): string {
+  return t(action === 'lock' ? 'admin.device_review.list_confirm_lock'
+    : action === 'unlock' ? 'admin.device_review.list_confirm_unlock'
+    : 'admin.device_review.list_confirm_policy');
+}
+
+function receiptFor(action: 'lock' | 'unlock' | 'policy', id: number): string {
+  return t(action === 'lock' ? 'admin.device_review.lock_received'
+    : action === 'unlock' ? 'admin.device_review.unlock_received'
+    : 'admin.device_review.policy_received', { id: String(id) });
+}
 
 function confirmation() {
   return screen.queryByRole('dialog') ?? screen.queryByRole('alertdialog');
@@ -79,7 +115,7 @@ async function fillOverride(key: string, value: string) {
 
 describe('device confirmation', () => {
   beforeEach(() => {
-    resetStores();
+    resetStores(); pageState.set?.({ params: { id: '101' } });
     vi.clearAllMocks();
     api.listDevices.mockResolvedValue({ devices: [device], total: 1 });
     api.getEvents.mockResolvedValue({ events: [], total: 0 });
@@ -201,5 +237,186 @@ describe('device confirmation', () => {
     expect(screen.getAllByText('Alder Consent Phone').length).toBeGreaterThan(0);
     expect(fn).toHaveBeenCalledTimes(1);
     if (kind === 'policy') expect(overrideInputs().value.value).toBe('true');
+  });
+
+  it.each([
+    ['lock', { status: 'locked', device_id: '101' }],
+    ['unlock', { status: 'unlocked', device_id: '101' }],
+  ] as const)('shows the typed %s receipt and sends the confirmed device once', async (action, reply) => {
+    await renderReady();
+    const fn = action === 'lock' ? api.lock : api.unlock;
+    const other = action === 'lock' ? api.unlock : api.lock;
+    fn.mockResolvedValueOnce(reply);
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel(action) }));
+    const dialog = await findConfirmation();
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel(action) }));
+    await waitFor(() => expect(fn).toHaveBeenCalledTimes(1));
+    expect(fn).toHaveBeenCalledWith(101, expect.any(Function));
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(receiptFor(action, 101)));
+    expect(confirmation()).toBeNull();
+    expect(other).not.toHaveBeenCalled();
+  });
+
+  it('ignores double click, Enter, and opposite unlock while lock is pending', async () => {
+    await renderReady();
+    const pending = deferred<CommandReceipt>();
+    api.lock.mockReturnValueOnce(pending.promise);
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel('lock') }));
+    const dialog = await findConfirmation();
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel('lock') }));
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel('lock') }));
+    const busyConfirm = within(dialog).getByRole('button', { name: confirmLabel('lock') });
+    await fireEvent.keyDown(busyConfirm, { key: 'Enter', code: 'Enter' });
+    const unlock = screen.queryByRole('button', { name: detailLabel('unlock') });
+    if (unlock) await fireEvent.click(unlock);
+    expect(api.lock).toHaveBeenCalledTimes(1);
+    expect(api.unlock).not.toHaveBeenCalled();
+    expect(busyConfirm).toBeDisabled();
+    expect(within(dialog).getByRole('status')).toHaveTextContent(t('admin.device_review.list_sending'));
+    pending.resolve({ status: 'locked', device_id: '101' });
+    await pending.promise;
+    await tick();
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(receiptFor('lock', 101)));
+    expect(api.lock).toHaveBeenCalledTimes(1);
+    expect(api.unlock).not.toHaveBeenCalled();
+    expect(confirmation()).toBeNull();
+  });
+
+  it.each(['mam.read', 'mam.write'] as const)('closes an open confirmation when %s is removed', async (removed) => {
+    await renderReady();
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel('lock') }));
+    await findConfirmation();
+    setDeviceAccess(removed === 'mam.read' ? ['mam.write'] : ['mam.read']);
+    await waitFor(() => expect(confirmation()).toBeNull());
+    expect(api.lock).not.toHaveBeenCalled();
+    expect(api.unlock).not.toHaveBeenCalled();
+    if (removed === 'mam.read') {
+      expect(await screen.findByText(t('admin.device_review.detail_denied_title'))).toBeVisible();
+    } else {
+      await waitFor(() => expect(screen.getByRole('button', { name: detailLabel('lock') })).toBeDisabled());
+      expect(screen.getByRole('button', { name: detailLabel('unlock') })).toBeDisabled();
+    }
+  });
+
+  it.each(['mam.read', 'mam.write'] as const)('ignores a completed lock after %s is removed while pending', async (removed) => {
+    await renderReady();
+    const pending = deferred<CommandReceipt>();
+    api.lock.mockReturnValueOnce(pending.promise);
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel('lock') }));
+    const dialog = await findConfirmation();
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel('lock') }));
+    expect(api.lock).toHaveBeenCalledTimes(1);
+    setDeviceAccess(removed === 'mam.read' ? ['mam.write'] : ['mam.read']);
+    await waitFor(() => expect(confirmation()).toBeNull());
+    pending.resolve({ status: 'locked', device_id: '101' });
+    await pending.promise;
+    await tick();
+    await tick();
+    expect(screen.queryByText(receiptFor('lock', 101))).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.lock).toHaveBeenCalledTimes(1);
+    expect(api.unlock).not.toHaveBeenCalled();
+    if (removed === 'mam.read') {
+      expect(await screen.findByText(t('admin.device_review.detail_denied_title'))).toBeVisible();
+    } else {
+      await waitFor(() => expect(screen.getByRole('button', { name: detailLabel('lock') })).toBeDisabled());
+      expect(screen.getByRole('button', { name: detailLabel('unlock') })).toBeDisabled();
+    }
+  });
+
+  it.each([401, 403] as const)('revokes access when a background read returns %i during confirmation', async (status) => {
+    const pending = deferred<never>();
+    api.getEvents.mockReturnValueOnce(pending.promise);
+    await renderReady();
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel('lock') }));
+    await findConfirmation();
+    pending.reject(Object.assign(new Error('Fixture'), { status }));
+    expect(await screen.findByText(t('admin.device_review.detail_denied_title'))).toBeVisible();
+    expect(confirmation()).toBeNull();
+    expect(api.lock).not.toHaveBeenCalled();
+    expect(screen.queryByText(receiptFor('lock', 101))).toBeNull();
+  });
+
+  it.each([401, 403] as const)('revokes access when a confirmed lock returns %i while pending', async (status) => {
+    await renderReady();
+    const pending = deferred<CommandReceipt>();
+    api.lock.mockReturnValueOnce(pending.promise);
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel('lock') }));
+    const dialog = await findConfirmation();
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel('lock') }));
+    expect(api.lock).toHaveBeenCalledTimes(1);
+    expect(within(dialog).getByRole('status')).toHaveTextContent(t('admin.device_review.list_sending'));
+    pending.reject(Object.assign(new Error('Fixture'), { status }));
+    expect(await screen.findByText(t('admin.device_review.detail_denied_title'))).toBeVisible();
+    expect(confirmation()).toBeNull();
+    expect(screen.queryByText(receiptFor('lock', 101))).toBeNull();
+    expect(api.lock).toHaveBeenCalledTimes(1);
+    expect(api.unlock).not.toHaveBeenCalled();
+  });
+
+  it('ignores an old completion after the route moves to its replacement', async () => {
+    await renderReady();
+    const pending = deferred<CommandReceipt>();
+    api.lock.mockReturnValueOnce(pending.promise);
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel('lock') }));
+    const dialog = await findConfirmation();
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel('lock') }));
+    expect(api.lock).toHaveBeenCalledTimes(1);
+    api.listDevices.mockResolvedValueOnce({ devices: [replacement], total: 1 });
+    pageState.set?.({ params: { id: '102' } });
+    expect(await screen.findByText('Birch Replacement Phone')).toBeVisible();
+    await waitFor(() => expect(screen.getByRole('button', { name: detailLabel('lock') })).toBeEnabled());
+    pending.resolve({ status: 'locked', device_id: '101' });
+    await pending.promise;
+    await tick();
+    await tick();
+    expect(screen.queryByText(receiptFor('lock', 101))).toBeNull();
+    expect(screen.queryByText(receiptFor('lock', 102))).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(confirmation()).toBeNull();
+    expect(screen.getByRole('button', { name: detailLabel('lock') })).toBeEnabled();
+    expect(api.lock).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends the current per-device policy override and renders its accepted receipt', async () => {
+    await renderReady();
+    api.setPolicy.mockResolvedValueOnce({ status: 'ok', device_id: '101' });
+    await fillOverride('require_pin_915', 'true');
+    await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    const dialog = await findConfirmation();
+    expect(dialog.textContent ?? '').toContain('require_pin_915');
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel('policy') }));
+    await waitFor(() => expect(api.setPolicy).toHaveBeenCalledTimes(1));
+    expect(api.setPolicy).toHaveBeenCalledWith(101, { require_pin_915: 'true' }, expect.any(Function));
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(receiptFor('policy', 101)));
+    expect(confirmation()).toBeNull();
+    expect(overrideInputs().key.value).toBe('');
+    expect(overrideInputs().value.value).toBe('');
+    expect(api.lock).not.toHaveBeenCalled();
+    expect(api.unlock).not.toHaveBeenCalled();
+  });
+
+  it.each(['lock', 'unlock'] as const)('blocks both directions after an unconfirmed %s', async (action) => {
+    await renderReady();
+    const fn = action === 'lock' ? api.lock : api.unlock;
+    const other = action === 'lock' ? api.unlock : api.lock;
+    fn.mockResolvedValueOnce({ status: 'unknown', device_id: '101' });
+    await fireEvent.click(screen.getByRole('button', { name: detailLabel(action) }));
+    const dialog = await findConfirmation();
+    await fireEvent.click(within(dialog).getByRole('button', { name: confirmLabel(action) }));
+    await waitFor(() => expect(fn).toHaveBeenCalledTimes(1));
+    expect(fn).toHaveBeenCalledWith(101, expect.any(Function));
+    expect(await screen.findByRole('alert')).toHaveTextContent(t('admin.device_review.detail_action_unconfirmed'));
+    expect(screen.queryByText(receiptFor(action, 101))).toBeNull();
+    const lockButton = screen.getByRole('button', { name: detailLabel('lock') });
+    const unlockButton = screen.getByRole('button', { name: detailLabel('unlock') });
+    expect(lockButton).toBeDisabled();
+    expect(unlockButton).toBeDisabled();
+    await fireEvent.click(lockButton);
+    await fireEvent.click(unlockButton);
+    expect(api.lock).toHaveBeenCalledTimes(action === 'lock' ? 1 : 0);
+    expect(api.unlock).toHaveBeenCalledTimes(action === 'unlock' ? 1 : 0);
+    expect(other).not.toHaveBeenCalled();
+    expect(confirmation()).toBeNull();
   });
 });
