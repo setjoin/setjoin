@@ -53,7 +53,14 @@ let listsLoadSeq = 0;
 export async function loadLists(): Promise<void> {
 	const seq = ++listsLoadSeq;
 	const revision = accessRevision;
-	const lists = await taskListGet();
+	let lists: TaskList[];
+	try {
+		lists = await taskListGet();
+	} catch (error) {
+		if (seq !== listsLoadSeq) return;
+		if (isConfirmedListAccessLoss(error)) reset();
+		throw error;
+	}
 	if (seq !== listsLoadSeq) return;
 	const nextIds = new Set(lists.map((list) => list.id));
 	for (const list of get(taskLists)) {
@@ -128,7 +135,14 @@ export async function loadActiveView(): Promise<void> {
 	const seq = ++viewLoadSeq;
 	const v = get(activeView);
 	if (v.kind === 'assigned') {
-		const rows = await taskAssignedGet();
+		let rows: AssignedTask[];
+		try {
+			rows = await taskAssignedGet({ verify: true });
+		} catch (error) {
+			if (seq !== viewLoadSeq) return;
+			if (isConfirmedListAccessLoss(error)) assignedTasks.set([]);
+			throw error;
+		}
 		if (seq === viewLoadSeq) {
 			assignedTasks.set(rows.filter((row) => !row.listId || !withdrawnListIds.has(row.listId)));
 		}
@@ -189,7 +203,7 @@ export async function removeTaskListMember(listId: string, userId: string): Prom
 }
 
 export async function createListTask(listId: string, taskData: Partial<Task>, refresh = true): Promise<string | undefined> {
-	const result = await taskListTaskSet(listId, { k1: taskData }, null, null);
+	const result = await taskListTaskSet(listId, { k1: taskData }, null, null, { verify: true });
 	if (refresh) await loadActiveView();
 	return (result.created as Record<string, { id: string }> | undefined)?.k1?.id;
 }
@@ -200,7 +214,7 @@ export async function updateListTask(listId: string, id: string, patch: Partial<
 }
 
 export async function deleteListTask(listId: string, id: string, refresh = true): Promise<void> {
-	await taskListTaskSet(listId, null, null, [id]);
+	await taskListTaskSet(listId, null, null, [id], { verify: true });
 	if (refresh) await loadActiveView();
 }
 

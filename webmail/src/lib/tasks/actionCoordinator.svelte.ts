@@ -77,6 +77,9 @@ function copyRestorableFields(task: Task): Partial<Task> {
 
 export class TasksActionCoordinator {
 	#busyKeys = $state(new Set<string>());
+	// A restore recipe authorizes one attempt, including an attempt whose
+	// response is lost. In-flight callers still share the same promise.
+	#attemptedCopies = new WeakSet<RestoreCopyRecipe>();
 	#inFlight = new Map<string, Promise<unknown>>();
 	#resourceOwners = new Map<string, string>();
 
@@ -135,12 +138,14 @@ export class TasksActionCoordinator {
 
 	restoreCopy(recipe: RestoreCopyRecipe): Promise<ActionCompletion<string>> {
 		return this.#run(recipe.target, recipe.originalTaskId, 'restore-copy', async () => {
+			if (this.#attemptedCopies.has(recipe)) throw new TasksActionConflictError();
+			this.#attemptedCopies.add(recipe);
 			const id = await this.adapter.create(recipe.target, {
 				...recipe.fields,
 				categories: recipe.fields.categories ? [...recipe.fields.categories] : undefined,
 			});
 			const refreshError = await this.#refreshError(recipe.target);
-			if (!id) throw new TasksActionNotConfirmedError('restore-copy');
+			if (!id || id === recipe.originalTaskId) throw new TasksActionNotConfirmedError('restore-copy');
 			return { target: cloneTarget(recipe.target), value: id, refreshError };
 		});
 	}

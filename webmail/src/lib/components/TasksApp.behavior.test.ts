@@ -27,6 +27,8 @@ const h = vi.hoisted(() => {
 });
 
 vi.mock('$lib/stores/tasks', () => ({
+	reset: () => { h.tasks.set([]); h.searchText.set(''); h.statusFilter.set(null); },
+	isTaskAccessLoss: (error: { status?: number }) => error.status === 401 || error.status === 403,
 	tasks: h.tasks, viewMode: h.viewMode, searchText: h.searchText, statusFilter: h.statusFilter,
 	loadTasks: h.loadTasks, createTask: h.createTask, updateTask: h.updateTask, deleteTask: h.deleteTask,
 	groupByStatus: (tasks: Array<{ status: string }>) => Object.groupBy(tasks, (task) => task.status),
@@ -39,6 +41,10 @@ vi.mock('$lib/stores/tasks', () => ({
 }));
 
 vi.mock('$lib/stores/taskLists', () => ({
+	reset: () => {
+		h.taskLists.set([]); h.assignedTasks.set([]); h.listTasks.set([]);
+		h.activeView.set({ kind: 'personal' }); h.listLoadError.set(null);
+	},
 	taskLists: h.taskLists, activeView: h.activeView, assignedTasks: h.assignedTasks, listTasks: h.listTasks, listLoadError: h.listLoadError,
 	loadLists: h.loadLists, setActiveView: h.setActiveView, createTaskList: h.createTaskList, renameTaskList: h.renameTaskList,
 	deleteTaskList: h.deleteTaskList, createListTask: h.createListTask, updateListTask: h.updateListTask,
@@ -247,6 +253,7 @@ describe('TasksApp behavior', () => {
 			await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'New task' })).toBeNull());
 			const later = await openDraft('Later');
 			await fireEvent.click(later.getByRole('button', { name: 'Cancel' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
 		} finally {
 			refresh.reject(new Error('team board unavailable'));
 		}
@@ -1386,5 +1393,73 @@ describe('TasksApp behavior', () => {
 		render(TasksApp);
 		const row = await screen.findByRole('row', { name: /Notify support/i });
 		expect(row).toBeVisible();
+	});
+
+	it('keeps an uncertain shared-list delete visible until an explicit list refresh', async () => {
+		const list = { id: 'list-delete-uncertain-91', name: 'Uncertain Delete Board 91', role: 'owner', members: [] };
+		const listTask = { ...parent, id: 'list-delete-task-91', title: 'Uncertain delete task 91' };
+		h.taskLists.set([list]);
+		h.listTasks.set([listTask]);
+		h.activeView.set({ kind: 'list', listId: list.id });
+		h.refreshListTaskTarget.mockResolvedValue(true);
+		h.deleteListTask.mockRejectedValueOnce(new Error('synthetic delete transport detail 901'));
+		render(TasksApp);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete task — Uncertain delete task 91' }));
+		const confirm = screen.getByRole('dialog', { name: 'Delete task — Uncertain delete task 91' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteListTask).toHaveBeenCalledTimes(1));
+
+		const alert = await within(confirm).findByRole('alert');
+		expect(alert).toBeVisible();
+		expect(alert.textContent ?? '').not.toContain('synthetic delete transport detail 901');
+		expect(screen.getByText('Uncertain delete task 91')).toBeVisible();
+		expect(screen.queryByText('Restore copy')).toBeNull();
+		expect(h.showToast.mock.calls.some((call) => call[1]?.actionLabel === 'Restore copy')).toBe(false);
+		expect(h.deleteListTask).toHaveBeenCalledTimes(1);
+		expect(h.refreshListTaskTarget).not.toHaveBeenCalled();
+
+		expect(within(confirm).getByRole('button', { name: 'Delete' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh list' }));
+		await vi.waitFor(() => expect(h.refreshListTaskTarget).toHaveBeenCalledTimes(1));
+		await settled();
+		expect(screen.getByText('Uncertain delete task 91')).toBeVisible();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete task — Uncertain delete task 91' }));
+		const retry = screen.getByRole('dialog', { name: 'Delete task — Uncertain delete task 91' });
+		await fireEvent.click(within(retry).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteListTask).toHaveBeenCalledTimes(2));
+	});
+
+	it('does not revive a retired shared-list restore action after route unmount', async () => {
+		const list = { id: 'list-unmount-91', name: 'Unmount Board 91', role: 'owner', members: [] };
+		const listTask = { ...parent, id: 'list-unmount-task-91', title: 'Unmount task 91' };
+		h.taskLists.set([list]);
+		h.listTasks.set([listTask]);
+		h.activeView.set({ kind: 'list', listId: list.id });
+		h.createListTask.mockResolvedValue('restored-unmount-91');
+		const view = render(TasksApp);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete task — Unmount task 91' }));
+		const confirm = screen.getByRole('dialog', { name: 'Delete task — Unmount task 91' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteListTask).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() => expect(h.showToast).toHaveBeenCalledWith('Task deleted', expect.objectContaining({ onAction: expect.any(Function) })));
+		const restoreAction = h.showToast.mock.calls.at(-1)?.[1]?.onAction;
+		if (typeof restoreAction !== 'function') throw new Error('Expected a stale restore action after list delete');
+
+		view.unmount();
+		h.taskLists.set([]);
+		h.listTasks.set([]);
+		h.activeView.set({ kind: 'personal' });
+		h.taskLists.set([list]);
+		h.listTasks.set([{ ...listTask, title: 'Unmount task restored 91' }]);
+		h.activeView.set({ kind: 'list', listId: list.id });
+		await settled();
+		await restoreAction();
+
+		expect(h.createListTask).not.toHaveBeenCalled();
+		expect(h.createTask).not.toHaveBeenCalled();
+		expect(h.deleteListTask).toHaveBeenCalledTimes(1);
 	});
 });

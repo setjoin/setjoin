@@ -110,7 +110,7 @@ describe('Tasks Page - Loading States', () => {
 		// Observe the real post-save refresh so the final assertions run after its error handling.
 		const create = vi.spyOn(TasksActionCoordinator.prototype, 'create');
 		onTestFinished(() => { create.mockRestore(); });
-		const created = { id: 't42', title: 'Slow lock', status: 'needs-action', priority: 0 };
+		const created = { id: '42', title: 'Slow lock', status: 'needs-action', priority: 0 };
 		const rows: typeof created[] = [];
 		const held = Promise.withResolvers<void>();
 		let reads = 0;
@@ -197,7 +197,7 @@ describe('Tasks Page - Loading States', () => {
 		saveCtrl.resolve({
 			ok: true, status: 200,
 			json: async () => ({ methodResponses: [[
-				'Task/set', { created: { k1: { id: 't1' } }, updated: {}, destroyed: [] }, '0'
+				'Task/set', { created: { k1: { id: '11' } }, updated: {}, destroyed: [] }, '0'
 			]] }),
 			text: async () => '',
 		});
@@ -209,7 +209,7 @@ describe('Tasks Page - Loading States', () => {
 	});
 
 	it('shows tasks when store has data', async () => {
-		const mockTask = { id: 't1', title: 'Task to delete', status: 'needs-action' as const, priority: 0 };
+		const mockTask = { id: '11', title: 'Task to delete', status: 'needs-action' as const, priority: 0 };
 		// Pre-populate the store and set up fetch for onMount calls
 		tasks.set([mockTask as any]);
 		setupFetch([mockTask]);
@@ -223,7 +223,7 @@ describe('Tasks Page - Loading States', () => {
 	});
 
 	it('keeps native task rows and keyboard activation on their own detail buttons', async () => {
-		const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
+		const mockTask = { id: '11', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
 		tasks.set([mockTask as any]);
 		setupFetch([mockTask]);
 		viewMode.set('list');
@@ -252,7 +252,7 @@ describe('Tasks Page - Loading States', () => {
 	});
 
 	it('deletes a task after explicit in-app confirmation without native confirm() (act-then-undo)', async () => {
-		const mockTask = { id: 't1', title: 'Task to delete', status: 'needs-action' as const, priority: 0 };
+		const mockTask = { id: '11', title: 'Task to delete', status: 'needs-action' as const, priority: 0 };
 		tasks.set([mockTask]);
 		setupFetch([mockTask]);
 		// confirm() must NOT be used for reversible actions (AGENTS.md voice rule).
@@ -285,7 +285,7 @@ describe('Tasks Page - Loading States', () => {
 		deleteCtrl.resolve({
 			ok: true, status: 200,
 			json: async () => ({ methodResponses: [[
-				'Task/set', { destroyed: ['t1'] }, '0'
+				'Task/set', { destroyed: ['11'] }, '0'
 			]] }),
 			text: async () => '',
 		});
@@ -329,7 +329,7 @@ describe('Tasks Page - Loading States', () => {
 
 		saveCtrl.resolve({
 			ok: true, status: 200,
-			json: async () => ({ methodResponses: [['Task/set', { created: { k1: { id: 't1' } } }, '0']] }),
+			json: async () => ({ methodResponses: [['Task/set', { created: { k1: { id: '11' } } }, '0']] }),
 			text: async () => '',
 		});
 	});

@@ -73,6 +73,15 @@ beforeEach(() => {
 });
 
 describe('view switching', () => {
+	it('checks assigned rows before publishing and clears a confirmed read denial', async () => {
+		activeView.set({ kind: 'assigned' });
+		assignedTasks.set([assignedRow('42')]);
+		taskAssignedGet.mockRejectedValueOnce(Object.assign(new Error('Denied'), { status: 403 }));
+		await expect(loadActiveView()).rejects.toThrow();
+		expect(get(assignedTasks)).toEqual([]);
+		expect(taskAssignedGet).toHaveBeenCalledWith({ verify: true });
+	});
+
 	it('personal view is the default and loads nothing', async () => {
 		expect(get(activeView)).toEqual({ kind: 'personal' });
 		await loadActiveView();

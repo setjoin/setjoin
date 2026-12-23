@@ -39,6 +39,7 @@ vi.mock('$lib/stores/tasks', () => ({
 }));
 
 vi.mock('$lib/jmap/client', () => ({
+	resetJmapAuthContext: vi.fn(),
 	loadSession: vi.fn(),
 	galSearch: vi.fn(() => Promise.resolve([])),
 	taskActivityList: vi.fn(() => Promise.resolve([])),

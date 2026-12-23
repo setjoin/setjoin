@@ -7,6 +7,7 @@
 	import { parseError } from '$lib/errors';
 	import { approvalsCount, countPendingApprovals, isPendingApprovalForUser } from '$lib/stores/approvals.svelte';
 	import { t } from '$lib/i18n';
+	import { Button } from '$lib/components/ui';
 	import ApprovalQueue from '$lib/components/ApprovalQueue.svelte';
 	import ApprovalDetail from '$lib/components/ApprovalDetail.svelte';
 	import { isPersonalApproval } from '$lib/types/approvals';
@@ -19,23 +20,25 @@
 		cancel: { status: 'cancelled', message: 'approvals.decision.cancelled' },
 	} as const;
 	type ApprovalAction = keyof typeof decisions;
+	type ApprovalTab = 'pending' | 'my_requests';
 
 	let pendingItems = $state<ApprovalRequest[]>([]);
 	let myRequests = $state<ApprovalRequest[]>([]);
 	let loading = $state(false);
 	let error = $state('');
-	let tab = $state<'pending' | 'my_requests'>('pending');
-	let selectedId = $state<number | null>(null);
-	let pendingById = $state<Record<string, ApprovalAction>>({});
-	let uncertainById = $state<Record<string, ApprovalAction>>({});
-	let decideErrorsById = $state<Record<string, string>>({});
-	let draftsById = $state<Record<string, string>>({});
+	let tab = $state<ApprovalTab>('pending');
+	let selectedKey = $state<string | null>(null);
+	let pendingByKey = $state<Record<string, ApprovalAction>>({});
+	let uncertainByKey = $state<Record<string, ApprovalAction>>({});
+	let decideErrorsByKey = $state<Record<string, string>>({});
+	let draftsByKey = $state<Record<string, string>>({});
 	let notices = $state<DecisionNotice[]>([]);
 	let showDetail = $state(false); // mobile: true when a row is selected
 
 	interface DecisionNotice {
-		id: number;
+		key: string;
 		message: string;
+		checkQueue: boolean;
 	}
 
 	const session = approvalsCount.generation;
@@ -47,17 +50,32 @@
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	let unregisterTeardown: (() => void) | null = null;
 
+	function isValidId(value: unknown): value is number {
+		return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+	}
+
+	// The queue owns its own action. A reused ID or grant revision must not
+	// inherit a draft, pending command or receipt from another request.
+	function requestKey(forTab: ApprovalTab, request: ApprovalRequest): string {
+		return JSON.stringify([
+			forTab, request.id, request.consumerType, request.createdAt,
+			request.requesterUserId ?? request.requesterEmail?.trim().toLowerCase() ?? null,
+			request.consumerType === 'drive.access' ? request.payload?.expectedEpoch : null,
+		]);
+	}
+
+	function selectedRequestFor(list: ApprovalRequest[], forTab: ApprovalTab, key: string | null): ApprovalRequest | null {
+		return key === null ? null : list.find((request) => requestKey(forTab, request) === key) ?? null;
+	}
+
 	let selectedRequest = $derived.by(() => {
-		if (selectedId === null) return null;
-		if (tab === 'my_requests') return myRequests.find(r => r.id === selectedId) ?? null;
-		return pendingItems.find(
-			(r) => r.id === selectedId && isPendingApprovalForUser(r, $user?.email ?? '', $user?.userId)
-		) ?? null;
+		return selectedRequestFor(tab === 'my_requests' ? myRequests : pendingItems, tab, selectedKey);
 	});
-	let selectedKey = $derived(selectedId === null ? null : String(selectedId));
-	let selectedDraft = $derived(selectedKey === null ? '' : draftsById[selectedKey] ?? '');
-	let selectedDeciding = $derived(selectedKey === null ? null : pendingById[selectedKey] ?? uncertainById[selectedKey] ?? null);
-	let selectedDecideError = $derived(selectedKey === null ? '' : decideErrorsById[selectedKey] ?? '');
+	let selectedId = $derived(selectedRequest?.id ?? null);
+	let selectedDraft = $derived(selectedKey === null ? '' : draftsByKey[selectedKey] ?? '');
+	let selectedDeciding = $derived(selectedKey === null ? null : pendingByKey[selectedKey] ?? null);
+	let selectedLocked = $derived(selectedKey !== null && Object.hasOwn(uncertainByKey, selectedKey));
+	let selectedDecideError = $derived(selectedKey === null ? '' : decideErrorsByKey[selectedKey] ?? '');
 
 	function isCurrentOwner(owner: string): boolean {
 		return owner !== '' && session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
@@ -74,24 +92,26 @@
 		return next;
 	}
 
-	function setDecisionError(id: number, message: string) {
-		decideErrorsById = { ...decideErrorsById, [String(id)]: message };
+	function setDecisionError(key: string, message: string) {
+		decideErrorsByKey = { ...decideErrorsByKey, [key]: message };
 	}
 
-	function lockUncertain(id: number, action: ApprovalAction, message: string) {
-		setDecisionError(id, message);
-		uncertainById = { ...uncertainById, [String(id)]: action };
+	function lockUncertain(key: string, action: ApprovalAction, message: string, subject: string) {
+		loadVersion++;
+		loading = false;
+		setDecisionError(key, message);
+		uncertainByKey = { ...uncertainByKey, [key]: action };
+		showNotice(key, `${message}: ${subject}`, true);
 	}
 
-	function clearDraftState(id: number) {
-		const key = String(id);
-		draftsById = omitKey(draftsById, key);
-		decideErrorsById = omitKey(decideErrorsById, key);
-		uncertainById = omitKey(uncertainById, key);
+	function clearDraftState(key: string) {
+		draftsByKey = omitKey(draftsByKey, key);
+		decideErrorsByKey = omitKey(decideErrorsByKey, key);
+		uncertainByKey = omitKey(uncertainByKey, key);
 	}
 
-	function showNotice(id: number, message: string) {
-		notices = [...notices.filter((notice) => notice.id !== id), { id, message }];
+	function showNotice(key: string, message: string, checkQueue = false) {
+		notices = [...notices.filter((notice) => notice.key !== key), { key, message, checkQueue }];
 	}
 
 	function decisionReceipt(action: ApprovalAction, subject: string): string {
@@ -103,11 +123,7 @@
 	}
 
 	function selectionLostReceipt(subject: string): string {
-		const key = 'approvals.detail.selection_lost';
-		const translated = t(key);
-		const base = translated === key
-			? 'The list changed; this request is no longer available'
-			: translated;
+		const base = t('approvals.detail.selection_lost');
 		return subject ? `${base}: ${subject}` : base;
 	}
 
@@ -123,12 +139,12 @@
 		loading = false;
 		error = '';
 		tab = 'pending';
-		selectedId = null;
+		selectedKey = null;
 		showDetail = false;
-		pendingById = {};
-		uncertainById = {};
-		decideErrorsById = {};
-		draftsById = {};
+		pendingByKey = {};
+		uncertainByKey = {};
+		decideErrorsByKey = {};
+		draftsByKey = {};
 		notices = [];
 		if (clearCount) approvalsCount.setForGeneration(session, 0);
 	}
@@ -140,14 +156,14 @@
 	});
 
 	function pruneMissingState(nextPending: ApprovalRequest[], nextMy: ApprovalRequest[]) {
-		const present = new SvelteSet<number>();
-		for (const item of nextPending) present.add(item.id);
-		for (const item of nextMy) present.add(item.id);
+		const present = new SvelteSet<string>();
+		for (const item of nextPending) present.add(requestKey('pending', item));
+		for (const item of nextMy) present.add(requestKey('my_requests', item));
 		const prune = <T>(source: Record<string, T>): Record<string, T> => {
 			let changed = false;
 			const next: Record<string, T> = {};
 			for (const [key, value] of Object.entries(source)) {
-				if (present.has(Number(key)) || Object.hasOwn(pendingById, key)) {
+				if (present.has(key) || Object.hasOwn(pendingByKey, key)) {
 					next[key] = value;
 				} else {
 					changed = true;
@@ -155,8 +171,8 @@
 			}
 			return changed ? next : source;
 		};
-		draftsById = prune(draftsById);
-		decideErrorsById = prune(decideErrorsById);
+		draftsByKey = prune(draftsByKey);
+		decideErrorsByKey = prune(decideErrorsByKey);
 	}
 
 	async function focusQueueAfterLoss(index: number) {
@@ -179,28 +195,32 @@
 				stillCurrent: () => version === loadVersion && isOperationCurrent(localOwner, epoch),
 			});
 			if (version !== loadVersion || epoch !== accessEpoch || !isCurrentOwner(localOwner)) return;
-			const nextPending = (data.pendingForMe ?? []).filter((item) =>
-				isPendingApprovalForUser(item, $user?.email ?? '', $user?.userId)
+			if (!Array.isArray(data.pendingForMe) || !Array.isArray(data.myRequests)) throw new Error(t('approvals.error.load'));
+			const nextPending = data.pendingForMe.filter((item) =>
+				isValidId(item.id) && isPendingApprovalForUser(item, $user?.email ?? '', $user?.userId)
 			);
-			const nextMy = (data.myRequests ?? []).filter(isPersonalApproval);
-			const previousSelectedId = selectedId;
-			const previousSelected = selectedId === null ? null : selectedRequest;
-			const previousTabItems = tab === 'pending' ? pendingItems : myRequests;
-			const previousIndex = previousSelectedId === null
+			const nextMy = data.myRequests.filter((item) => isValidId(item.id) && isPersonalApproval(item));
+			const previousSelectedKey = selectedKey;
+			const previousSelected = selectedRequest;
+			const previousTab = tab;
+			const previousTabItems = previousTab === 'pending' ? pendingItems : myRequests;
+			const previousIndex = previousSelected === null
 				? 0
-				: Math.max(0, previousTabItems.findIndex((item) => item.id === previousSelectedId));
+				: Math.max(0, previousTabItems.findIndex((item) => requestKey(previousTab, item) === previousSelectedKey));
 			pendingItems = nextPending;
 			myRequests = nextMy;
-			uncertainById = {};
+			uncertainByKey = {};
+			notices = notices.filter((notice) => !notice.checkQueue);
 			pruneMissingState(nextPending, nextMy);
 			updateCount();
-			if (previousSelectedId !== null &&
-				!nextPending.some((item) => item.id === previousSelectedId) &&
-				!nextMy.some((item) => item.id === previousSelectedId) &&
-				!Object.hasOwn(pendingById, String(previousSelectedId))) {
-				selectedId = null;
+			if (previousSelectedKey !== null &&
+				!nextPending.some((item) => requestKey('pending', item) === previousSelectedKey) &&
+				!nextMy.some((item) => requestKey('my_requests', item) === previousSelectedKey)) {
+				selectedKey = null;
 				showDetail = false;
-				showNotice(previousSelectedId, selectionLostReceipt(previousSelected?.subject ?? ''));
+				if (!Object.hasOwn(pendingByKey, previousSelectedKey)) {
+					showNotice(previousSelectedKey, selectionLostReceipt(previousSelected?.subject ?? ''));
+				}
 				void focusQueueAfterLoss(previousIndex);
 			}
 		} catch (e) {
@@ -236,59 +256,70 @@
 	});
 
 	function selectRequest(id: number) {
-		selectedId = id;
+		const list = tab === 'my_requests' ? myRequests : pendingItems;
+		const request = list.find((item) => item.id === id);
+		if (!request) return;
+		selectedKey = requestKey(tab, request);
 		showDetail = true;
 	}
 
 	function handleBack() {
 		showDetail = false;
-		selectedId = null;
+		selectedKey = null;
 	}
 
-	function finishDecision(id: number, action: ApprovalAction, subject: string, stale = false) {
+	function finishDecision(key: string, action: ApprovalAction, subject: string, stale = false) {
 		// A poll started before the decision may still contain this pending row.
 		loadVersion++;
 		loading = false;
-		clearDraftState(id);
+		clearDraftState(key);
 		if (action === 'cancel') {
-			myRequests = stale ? myRequests.filter(r => r.id !== id)
-				: myRequests.map(r => r.id === id ? { ...r, status: 'cancelled' } : r);
+			myRequests = stale
+				? myRequests.filter((r) => requestKey('my_requests', r) !== key)
+				: myRequests.map((r) => requestKey('my_requests', r) === key ? { ...r, status: 'cancelled' } : r);
 		} else {
-			pendingItems = pendingItems.filter(r => r.id !== id);
+			pendingItems = pendingItems.filter((r) => requestKey('pending', r) !== key);
 			updateCount();
 		}
-		showNotice(id, stale ? staleReceipt(subject) : decisionReceipt(action, subject));
-		if (selectedId === id) handleBack();
+		showNotice(key, stale ? staleReceipt(subject) : decisionReceipt(action, subject));
+		if (selectedKey === key) handleBack();
+	}
+
+	function isDecisionAllowed(action: ApprovalAction, request: ApprovalRequest): boolean {
+		if (!isValidId(request.id) || !isPersonalApproval(request) || request.status !== 'pending' ||
+			!(Date.parse(request.expiresAt) > Date.now())) return false;
+		// The server owns assignment and the separate myRequests projection.
+		if (action === 'cancel') return tab === 'my_requests';
+		return tab === 'pending' && isPendingApprovalForUser(request, $user?.email ?? '', $user?.userId);
 	}
 
 	async function handleDecide(action: ApprovalAction, narrowing?: DriveAccessDecisionInput) {
-		if (!selectedRequest || !activeOwner || !isCurrentOwner(activeOwner)) return;
-		if ((action === 'cancel') !== (tab === 'my_requests')) return;
-		if (
-			action !== 'cancel' &&
-			!isPendingApprovalForUser(selectedRequest, $user?.email ?? '', $user?.userId)
-		) {
-			return;
-		}
-		const { id, consumerType, subject } = selectedRequest;
-		const key = String(id);
-		if (Object.hasOwn(pendingById, key) || Object.hasOwn(uncertainById, key)) return;
+		const request = selectedRequest;
+		if (!request || !activeOwner || !isCurrentOwner(activeOwner)) return;
+		if (!isDecisionAllowed(action, request)) return;
+		const { id, consumerType, subject } = request;
+		const key = requestKey(tab, request);
+		if (key !== selectedKey) return;
+		if (Object.hasOwn(pendingByKey, key) || Object.hasOwn(uncertainByKey, key)) return;
 		const requestOwner = activeOwner;
 		const requestEpoch = accessEpoch;
-		const draftComment = draftsById[key] ?? '';
+		const draftComment = draftsByKey[key] ?? '';
+		if (action === 'deny' && !draftComment.trim()) return;
+		if (action === 'approve' && consumerType === 'drive.access' &&
+			(!narrowing || narrowing.expectedEpoch !== request.payload?.expectedEpoch)) return;
 		const releasingMail = action === 'approve' &&
 			(consumerType === 'mail.external_send' || consumerType === 'mail.group_moderation');
 		const cancel = action === 'cancel';
 		const path = cancel ? `/api/me/approvals/${id}/cancel` : `/api/me/approvals/${id}/decide`;
 		let reference = '';
-		pendingById = { ...pendingById, [key]: action };
-		decideErrorsById = omitKey(decideErrorsById, key);
+		pendingByKey = { ...pendingByKey, [key]: action };
+		decideErrorsByKey = omitKey(decideErrorsByKey, key);
 		try {
 			const result = await typedFetch<{ status: string }>(path, {
 				method: 'POST',
 				...(cancel ? {} : {
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ decision: action, comment: draftComment, ...(action === 'approve' ? narrowing : undefined) }),
+					body: JSON.stringify({ decision: action, comment: draftComment, ...(action === 'approve' && consumerType === 'drive.access' ? narrowing : undefined) }),
 				}),
 				onError: async (response) => {
 					if (releasingMail && response.status === 503) {
@@ -300,27 +331,35 @@
 			});
 			if (!isOperationCurrent(requestOwner, requestEpoch)) return;
 			if (result?.status === decisions[action].status) {
-				finishDecision(id, action, subject);
+				finishDecision(key, action, subject);
 			} else {
-				lockUncertain(id, action, t('approvals.decision.unconfirmed'));
+				lockUncertain(key, action, t('approvals.decision.unconfirmed'), subject);
 			}
 		} catch (e) {
 			if (!isOperationCurrent(requestOwner, requestEpoch)) return;
+			if (e instanceof Error && 'status' in e && e.status === 401) {
+				clearLocalState(true);
+				return;
+			}
 			const code = e instanceof ProblemError ? e.code : '';
 			if (code === (cancel ? 'BZ125' : 'BZ108')) {
-				finishDecision(id, action, subject, true);
+				finishDecision(key, action, subject, true);
 			} else if (code === 'BZ107') {
-				setDecisionError(id, t('approvals.decision.not_yours'));
+				const message = t('approvals.decision.not_yours');
+				setDecisionError(key, message);
+				showNotice(key, `${message}: ${subject}`);
 			} else if (releasingMail && code === 'BZ005') {
-				setDecisionError(id, t('approvals.decision.blocked'));
+				const message = t('approvals.decision.blocked');
+				setDecisionError(key, message);
+				showNotice(key, `${message}: ${subject}`);
 			} else if (reference) {
-				lockUncertain(id, action, t('approvals.decision.delivery_unknown', { reference }));
+				lockUncertain(key, action, t('approvals.decision.delivery_unknown', { reference }), subject);
 			} else {
-				lockUncertain(id, action, t('approvals.decision.unconfirmed'));
+				lockUncertain(key, action, t('approvals.decision.unconfirmed'), subject);
 			}
 		} finally {
-			if (isOperationCurrent(requestOwner, requestEpoch) && pendingById[key] === action) {
-				pendingById = omitKey(pendingById, key);
+			if (isOperationCurrent(requestOwner, requestEpoch) && pendingByKey[key] === action) {
+				pendingByKey = omitKey(pendingByKey, key);
 			}
 		}
 	}
@@ -329,8 +368,15 @@
 <div class="aa-page">
 	{#if notices.length}
 		<div class="aa-notices">
-			{#each notices as notice (notice.id)}
-				<p class="aa-notice" role="status" aria-label={notice.message}>{notice.message}</p>
+			{#each notices as notice (notice.key)}
+				<div class="aa-notice" role="status" aria-label={notice.message}>
+					<span>{notice.message}</span>
+					{#if notice.checkQueue}
+						<Button variant="secondary" disabled={loading} onclick={() => void load()}>
+							{t('approvals.checkQueue')}
+						</Button>
+					{/if}
+				</div>
 			{/each}
 		</div>
 	{/if}
@@ -352,21 +398,24 @@
 		</div>
 
 		<div class="aa-detail" class:aa-detail--visible={showDetail || selectedRequest !== null}>
-			<ApprovalDetail
-				request={selectedRequest}
-				deciding={selectedDeciding}
-				decideError={selectedDecideError}
-				comment={selectedDraft}
-				{tab}
-				onCommentChange={(v) => {
-					if (selectedKey === null) return;
-					draftsById = v === '' ? omitKey(draftsById, selectedKey) : { ...draftsById, [selectedKey]: v };
-				}}
-				onApprove={(narrowing) => handleDecide('approve', narrowing)}
-				onDeny={() => handleDecide('deny')}
-				onCancel={() => handleDecide('cancel')}
-				onBack={handleBack}
-			/>
+			{#key selectedKey}
+				<ApprovalDetail
+					request={selectedRequest}
+					deciding={selectedDeciding}
+					locked={selectedLocked}
+					decideError={selectedDecideError}
+					comment={selectedDraft}
+					{tab}
+					onCommentChange={(v) => {
+						if (selectedKey === null || selectedDeciding) return;
+						draftsByKey = v === '' ? omitKey(draftsByKey, selectedKey) : { ...draftsByKey, [selectedKey]: v };
+					}}
+					onApprove={(narrowing) => handleDecide('approve', narrowing)}
+					onDeny={() => handleDecide('deny')}
+					onCancel={() => handleDecide('cancel')}
+					onBack={handleBack}
+				/>
+			{/key}
 		</div>
 	</div>
 </div>
@@ -399,6 +448,10 @@
 		flex-direction: column;
 	}
 	.aa-notice {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-2);
 		margin: 0;
 		padding: var(--space-3) var(--space-4);
 		font-size: var(--text-sm);
@@ -421,15 +474,12 @@
 		.aa-detail {
 			display: none;
 		}
-		/* When detail is active on mobile, show it fullscreen */
+		/* Keep receipts and the queue check reachable above the active detail. */
 		.aa-shell--detail .aa-queue--hidden {
 			display: none;
 		}
 		.aa-shell--detail .aa-detail {
 			display: flex;
-			position: fixed;
-			inset: 0;
-			z-index: 20;
 			background: var(--surface-card);
 		}
 	}

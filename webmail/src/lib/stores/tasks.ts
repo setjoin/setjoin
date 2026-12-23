@@ -1,5 +1,5 @@
 import { writable } from 'svelte/store';
-import { t } from '$lib/i18n';
+import { localeCode, t } from '$lib/i18n';
 import { taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
 import type { Task, JmapMethodResponse } from '$lib/types/jmap';
 
@@ -7,6 +7,12 @@ export const tasks = writable<Task[]>([]);
 export const viewMode = writable<'kanban' | 'list'>('kanban');
 export const searchText = writable<string>('');
 export const statusFilter = writable<string | null>(null);
+
+export function isTaskAccessLoss(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false;
+	return ('status' in error && (error.status === 401 || error.status === 403)) ||
+		('jmapType' in error && error.jmapType === 'forbidden');
+}
 
 export function reset() {
 	tasksLoadSeq += 1;
@@ -40,9 +46,9 @@ export async function fetchTasks(
 	await loadSession();
 	if (isCurrent && !isCurrent()) return [];
 	const f = filter || {};
-	const ids = await taskQuery(f, 500);
+	const ids = await taskQuery(f, 500, { verify: true });
 	if (isCurrent && !isCurrent()) return [];
-	const list = ids && ids.length > 0 ? (await taskGet(ids)) || [] : [];
+	const list = ids.length > 0 ? await taskGet(ids, { verify: true }) : [];
 	if (isCurrent && !isCurrent()) return [];
 	return list;
 }
@@ -57,14 +63,19 @@ export async function loadTasks(
 		!opts?.signal?.aborted &&
 		(opts?.isCurrent ? opts.isCurrent() : true);
 	if (!stillCurrent()) return;
-	const list = await fetchTasks(filter, stillCurrent);
-	if (!stillCurrent()) return; // superseded by a newer load, aborted, or caller unmounted
-	tasks.set(list);
+	try {
+		const list = await fetchTasks(filter, stillCurrent);
+		if (stillCurrent()) tasks.set(list);
+	} catch (error) {
+		if (!stillCurrent()) return;
+		if (isTaskAccessLoss(error)) tasks.set([]);
+		throw error;
+	}
 }
 
 export async function createTask(taskData: Partial<Task>): Promise<string | undefined> {
 	await loadSession();
-	const result = (await taskSet({ k1: taskData as Task }, null, null)) as JmapMethodResponse;
+	const result = (await taskSet({ k1: taskData as Task }, null, null, { verify: true })) as JmapMethodResponse;
 	return result.created?.k1?.id;
 }
 
@@ -75,7 +86,7 @@ export async function updateTask(id: string, patch: Partial<Task>): Promise<void
 
 export async function deleteTask(id: string): Promise<void> {
 	await loadSession();
-	await taskSet(null, null, [id]);
+	await taskSet(null, null, [id], { verify: true });
 }
 
 /**
@@ -140,7 +151,7 @@ export function formatDateShort(d?: string): string {
 	if (!d) return '';
 	const date = new Date(d);
 	if (isNaN(date.getTime())) return '';
-	return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+	return date.toLocaleDateString(localeCode(), { month: 'short', day: 'numeric' });
 }
 
 export function isOverdue(d?: string): boolean {

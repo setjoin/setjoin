@@ -10,6 +10,7 @@
 		request: ApprovalRequest | null;
 		deciding: 'approve' | 'deny' | 'cancel' | null;
 		decideError: string;
+		locked?: boolean;
 		comment: string;
 		tab: 'pending' | 'my_requests';
 		onCommentChange: (v: string) => void;
@@ -19,7 +20,7 @@
 		onBack: () => void;
 	}
 
-	let { request, deciding, decideError, comment, tab, onCommentChange, onApprove, onDeny, onCancel, onBack }: Props = $props();
+	let { request, deciding, locked = false, decideError, comment, tab, onCommentChange, onApprove, onDeny, onCancel, onBack }: Props = $props();
 
 	// Live countdown
 	let now = $state(Date.now());
@@ -292,6 +293,7 @@
 						<textarea
 							id="ad-comment-input"
 							class="ad-textarea"
+							readonly={deciding !== null}
 							value={comment}
 							placeholder={t('approvals.comment.deny_placeholder')}
 							oninput={(e) => onCommentChange((e.currentTarget as HTMLTextAreaElement).value)}
@@ -310,7 +312,7 @@
 						<Button
 							variant="danger"
 							size="md"
-							disabled={isExpired || deciding !== null || !canDeny}
+							disabled={isExpired || locked || deciding !== null || !canDeny}
 							aria-label={`${t('approvals.btn.deny')}: ${request.subject}`}
 							onclick={onDeny}
 						>
@@ -325,7 +327,7 @@
 							variant="primary"
 							size="md"
 							aria-label={`${t('approvals.btn.approve')}: ${request.subject}`}
-							disabled={isExpired || deciding !== null || (isDriveAccess && !driveDecision)}
+							disabled={isExpired || locked || deciding !== null || (isDriveAccess && !driveDecision)}
 							onclick={approve}
 						>
 							{#if deciding === 'approve'}
@@ -351,7 +353,7 @@
 					<Button
 						variant="secondary"
 						size="md"
-						disabled={isExpired || deciding !== null}
+						disabled={isExpired || locked || deciding !== null}
 						onclick={onCancel}
 					>
 						{#if deciding === 'cancel'}

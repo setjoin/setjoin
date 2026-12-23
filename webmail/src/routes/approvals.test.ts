@@ -205,7 +205,6 @@ describe('Approvals App', () => {
 		await fireEvent.click(screen.getByText(next.subject));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'For billing' } });
 		finish(Response.json({ status: 'applied' }));
-		await vi.advanceTimersByTimeAsync(0);
 		await waitFor(() => expect(screen.queryByRole('option', { name: new RegExp(PENDING_ROW.subject) })).not.toBeInTheDocument());
 		const receipt = await screen.findByRole('status');
 		expect(receipt).toHaveTextContent(PENDING_ROW.subject);
@@ -720,6 +719,7 @@ describe('Approvals App', () => {
 	});
 
 	it('reports an uncertain decision outside its detail, preserves the draft, and reconciles only through Check queue', async () => {
+		vi.useRealTimers();
 		const first = { ...PENDING_ROW, subject: 'Release external customer mail' };
 		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
 		let reads = 0;

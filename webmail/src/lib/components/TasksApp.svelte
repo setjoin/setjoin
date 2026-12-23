@@ -17,9 +17,10 @@
 	import PimShell from '$lib/components/PimShell.svelte';
 	import TaskListMembersDialog from '$lib/components/TaskListMembersDialog.svelte';
 	import { registerEscapeLayer } from '$lib/actions/focusTrap';
-	import { t } from '$lib/i18n';
+	import { listEpoch, taskLifetime } from '$lib/tasks/lifetime';
+	import { t, formatDateTime, formatNumber } from '$lib/i18n';
 	import {
-		tasks, viewMode, searchText, statusFilter,
+		tasks, viewMode, searchText, statusFilter, isTaskAccessLoss,
 		loadTasks, createTask, updateTask, deleteTask,
 		groupByStatus, priorityLabel, priorityColor, statusLabel,
 		formatDateShort, isOverdue, computeReorderSortOrder
@@ -105,6 +106,12 @@
 	let formServerErrorElement = $state<HTMLDivElement | null>(null);
 	let modalEpoch = 0;
 	let modalActionTarget = $state<ActionTarget | null>(null);
+	type UnsavedGuard = { surface: 'task' | 'list'; action: 'close' | 'new' };
+	let pendingUnsaved = $state.raw<UnsavedGuard | null>(null);
+	let unsavedReturnFocus = $state.raw<HTMLElement | null>(null);
+	let modalBaseline = $state('');
+	let submittedEpoch = $state<number | null>(null);
+	const modalDirty = $derived(showModal && modalMode !== 'detail' && submittedEpoch !== modalEpoch && modalBaseline !== JSON.stringify(form));
 
 	// Shared task lists (always enabled).
 	const sharedListsEnabled = true;
@@ -112,7 +119,11 @@
 	let listDialogMode = $state<'create' | 'rename'>('create');
 	let listDialogListId = $state<string | null>(null);
 	let listDialogName = $state('');
+	let listDialogBaseline = $state('');
+	const listDialogDirty = $derived(showListDialog && listDialogName !== listDialogBaseline);
 	let listDialogSaving = $state(false);
+	let listDialogEpoch = 0;
+	let listDialogError = $state('');
 	let membersDialogList = $state<TaskList | null>(null);
 
 	// Assignee GAL autocomplete (mirrors the compose recipient picker: debounced
@@ -140,21 +151,24 @@
 	const mentionOpen = $derived(mentionShow && mentionResults.length > 0);
 	const mentionStatusText = $derived.by(() => {
 		if (!mentionOpen) return t('tasks.keyboard.mention_status_closed');
-		const openText = t('tasks.keyboard.mention_status_open', { count: String(mentionResults.length) });
+		const openText = t('tasks.keyboard.mention_status_open', { count: formatNumber(mentionResults.length) });
 		const active = mentionActiveIndex >= 0 ? mentionResults[mentionActiveIndex] : undefined;
 		if (!active) return openText;
 		const name = active.displayName || active.email || active.emails?.[0]?.address || '';
 		if (!name) return openText;
 		const activeText = t('tasks.keyboard.mention_status_active', {
-			position: String(mentionActiveIndex + 1),
-			count: String(mentionResults.length),
+			position: formatNumber(mentionActiveIndex + 1),
+			count: formatNumber(mentionResults.length),
 		});
 		return `${openText} ${activeText} ${name}`;
 	});
 
 	let mounted = $state(false);
 	let alive = true;
+	const lifetime = get(taskLifetime);
+	let retired = $state(false);
 	let tasksRefreshSeq = 0;
+	let personalAccess = 0;
 	let offTasksSync: (() => void) | null = null;
 	let listTasksInitialized = false;
 	let offListTasks: (() => void) | null = listTasks.subscribe(() => {
@@ -172,7 +186,6 @@
 		listRefreshError = { listId: next.listId, message: parseError(next.cause).message };
 	});
 	let knownListIds = new SvelteSet<string>();
-	const listAccessEpochs: Record<string, number> = Object.create(null);
 	let offTaskLists: (() => void) | null = taskLists.subscribe((lists) => {
 		if (!alive) return;
 		const nextIds = new SvelteSet(lists.map((list) => list.id));
@@ -253,7 +266,24 @@
 		}
 	});
 
+	const offLifetime = taskLifetime.subscribe((next) => {
+		if (next === lifetime) return;
+		retired = true;
+		alive = false;
+		tasksRefreshSeq++;
+		offTasksSync?.();
+		offTasksSync = null;
+		retireTaskModal();
+		closeListDialog();
+		pendingDeleteTask = null;
+		pendingDeleteList = null;
+		membersDialogList = null;
+		error = '';
+		personalRefreshError = '';
+		listRefreshError = null;
+	});
 	onDestroy(() => {
+		offLifetime();
 		alive = false;
 		tasksRefreshSeq += 1;
 		offTasksSync?.();
@@ -584,6 +614,11 @@
 			}
 		} catch (e) {
 			if (!isCurrent() || (e as Error)?.name === 'AbortError') return;
+			if (isTaskAccessLoss(e)) {
+				personalAccess++;
+				if (modalActionTarget?.kind === 'personal') retireTaskModal();
+				if (pendingDeleteTask?.target.kind === 'personal') pendingDeleteTask = null;
+			}
 			if (rethrowIfCurrent) throw e;
 			personalRefreshError = parseError(e).message;
 		} finally {
@@ -600,7 +635,7 @@
 	$effect(() => {
 		// Dependencies tracked automatically by Svelte via store accesses
 		void $searchText; void $statusFilter;
-		if (!mounted) return;
+		if (!mounted || !alive) return;
 		refreshTasks();
 	});
 
@@ -609,6 +644,20 @@
 	// assigned is a separate, list-mode-only view with its own reducer contract.
 	const currentListId = $derived($activeView.kind === 'list' ? $activeView.listId : null);
 	const boardTasks = $derived(currentListId ? $listTasks : $tasks);
+	let localStatusFilter = $state<Task['status'] | null>(null);
+	const activeStatusFilter = $derived(
+		$activeView.kind === 'personal' ? $statusFilter : localStatusFilter
+	);
+	const visibleBoardTasks = $derived(
+		$activeView.kind === 'list' && localStatusFilter
+			? boardTasks.filter((task) => task.status === localStatusFilter)
+			: boardTasks
+	);
+	const visibleAssignedTasks = $derived(
+		$activeView.kind === 'assigned' && localStatusFilter
+			? $assignedTasks.filter((task) => task.status === localStatusFilter)
+			: $assignedTasks
+	);
 	const currentListMembers = $derived($taskLists.find((l) => l.id === currentListId)?.members);
 	const modalTaskId = $derived(modalMode === 'create' ? 'new' : editingTask?.id ?? 'new');
 	const modalSaving = $derived(modalActionTarget ? taskActions.isTaskBusy(modalActionTarget, modalTaskId) : false);
@@ -627,11 +676,11 @@
 		$assignedTasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').length
 	);
 
-	const listMenuItems: MenuItem[] = [
+	const listMenuItems = $derived<MenuItem[]>([
 		{ id: 'rename', label: t('tasks.lists.rename') },
 		{ id: 'members', label: t('tasks.lists.members') },
 		{ id: 'delete', label: t('tasks.lists.delete'), destructive: true }
-	];
+	]);
 
 	const compactListPrefix = 'list:';
 	const compactScopeOptions = $derived([
@@ -646,6 +695,10 @@
 				? 'assigned'
 				: `${compactListPrefix}${$activeView.listId}`
 	);
+	$effect(() => {
+		void compactScopeValue;
+		localStatusFilter = null;
+	});
 	const compactManageList = $derived(
 		$activeView.kind === 'list'
 			? ($taskLists.find((list) => list.id === currentListId && list.role === 'owner') ?? null)
@@ -668,39 +721,71 @@
 	}
 
 	function openNewListDialog() {
+		if (showListDialog && listDialogDirty) {
+			openUnsavedGuard({ surface: 'list', action: 'new' });
+			return;
+		}
+		openNewListDialogNow();
+	}
+
+	function openNewListDialogNow() {
+		listDialogEpoch++;
+		listDialogError = '';
 		listDialogMode = 'create';
 		listDialogListId = null;
 		listDialogName = '';
+		listDialogBaseline = '';
 		showListDialog = true;
 	}
 
 	function openRenameListDialog(list: TaskList) {
+		listDialogEpoch++;
+		listDialogError = '';
 		listDialogMode = 'rename';
 		listDialogListId = list.id;
 		listDialogName = list.name;
+		listDialogBaseline = list.name;
 		showListDialog = true;
 	}
 
 	function closeListDialog() {
+		listDialogEpoch++;
+		listDialogError = '';
 		showListDialog = false;
 		listDialogName = '';
 		listDialogListId = null;
+		listDialogBaseline = '';
+		if (pendingUnsaved?.surface === 'list') {
+			pendingUnsaved = null;
+			unsavedReturnFocus = null;
+		}
+	}
+
+	function requestCloseListDialog() {
+		if (listDialogDirty) {
+			openUnsavedGuard({ surface: 'list', action: 'close' });
+			return;
+		}
+		closeListDialog();
 	}
 
 	async function saveListDialog() {
 		const name = listDialogName.trim();
 		if (!name || listDialogSaving) return;
 		listDialogSaving = true;
+		listDialogError = '';
+		const epoch = listDialogEpoch;
+		const current = () => alive && listDialogEpoch === epoch && listDialogName.trim() === name;
 		try {
 			if (listDialogMode === 'create') {
 				const id = await createTaskList(name);
-				if (id) setActiveView({ kind: 'list', listId: id });
+				if (id && current()) setActiveView({ kind: 'list', listId: id });
 			} else if (listDialogListId) {
 				await renameTaskList(listDialogListId, name);
 			}
-			closeListDialog();
-		} catch (e) {
-			error = parseError(e).message;
+			if (current()) closeListDialog();
+		} catch {
+			if (current()) listDialogError = t('tasks.receipt.unconfirmed');
 		} finally {
 			listDialogSaving = false;
 		}
@@ -741,6 +826,14 @@
 	}
 
 	function openCreateModal() {
+		if (modalDirty) {
+			openUnsavedGuard({ surface: 'task', action: 'new' });
+			return;
+		}
+		openCreateModalNow();
+	}
+
+	function openCreateModalNow() {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
 		modalMode = 'create';
@@ -763,6 +856,8 @@
 		};
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
+		submittedEpoch = null;
+		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
 
@@ -790,6 +885,8 @@
 		};
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
+		submittedEpoch = null;
+		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
 
@@ -815,6 +912,48 @@
 		closeMentionSuggestions();
 		formServerError = '';
 		modalActionTarget = null;
+		submittedEpoch = null;
+		modalBaseline = '';
+		if (pendingUnsaved?.surface === 'task') {
+			pendingUnsaved = null;
+			unsavedReturnFocus = null;
+		}
+	}
+
+	function requestCloseModal() {
+		if (modalDirty) {
+			openUnsavedGuard({ surface: 'task', action: 'close' });
+			return;
+		}
+		closeModal();
+	}
+
+	function openUnsavedGuard(guard: UnsavedGuard) {
+		const active = typeof document === 'undefined' ? null : document.activeElement;
+		unsavedReturnFocus = active instanceof HTMLElement ? active : null;
+		pendingUnsaved = guard;
+	}
+
+	async function keepEditing() {
+		pendingUnsaved = null;
+		const returnFocus = unsavedReturnFocus;
+		unsavedReturnFocus = null;
+		await tick();
+		if (returnFocus?.isConnected) returnFocus.focus();
+	}
+
+	function discardUnsaved() {
+		const guard = pendingUnsaved;
+		pendingUnsaved = null;
+		unsavedReturnFocus = null;
+		if (!guard) return;
+		if (guard.surface === 'task') {
+			if (guard.action === 'new') openCreateModalNow();
+			else closeModal();
+		} else {
+			if (guard.action === 'new') openNewListDialogNow();
+			else closeListDialog();
+		}
 	}
 
 	/** Jump from a task to the email it was created from (email→task linkage).
@@ -836,10 +975,11 @@
 		formErrors = {};
 		formServerError = '';
 		const result = validate({
-			title: [required('Title is required'), maxLength(255)],
+			title: [required(t('tasks.form.titleRequired')), maxLength(255)],
 			description: [maxLength(5000)],
 		}, { title: normalize(form.title), description: normalize(form.description) });
 		if (!result.valid) { formErrors = result.errors; return; }
+		submittedEpoch = operationEpoch;
 		const session = modalMode === 'create' ? getWebmailSyncCoordinator('member') : null;
 		const generation = session?.sessionGeneration;
 		const ownsRead = () => alive && (!session || (!session.disposed && session.sessionGeneration === generation)) && isTargetAccessible(target, targetAccess);
@@ -889,6 +1029,8 @@
 				await tick();
 				if (ownsDialog()) formServerErrorElement?.focus();
 			}
+		} finally {
+			if (modalEpoch === operationEpoch) submittedEpoch = null;
 		}
 	}
 
@@ -964,22 +1106,22 @@
 		// The restore action belongs to this session, even after leaving Tasks.
 		const coordinator = getWebmailSyncCoordinator('member');
 		const generation = coordinator.sessionGeneration;
-		const sameSession = () => !coordinator.disposed && coordinator.sessionGeneration === generation;
+		const sameSession = () => get(taskLifetime) === lifetime && !coordinator.disposed && coordinator.sessionGeneration === generation;
 		const belongsToTarget = () => sameSession() && isTargetAccessible(target, access);
 		try {
 			const completion = await taskActions.remove(target, task);
 			if (!belongsToTarget()) return;
 			const recipe = completion.value;
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
-			showToast('Task deleted', {
-				actionLabel: 'Restore copy',
+			showToast(t('tasks.receipt.deleted'), {
+				actionLabel: t('tasks.receipt.restore'),
 				onAction: async () => {
 					if (!belongsToTarget()) return;
 					try {
 						const restored = await taskActions.restoreCopy(recipe);
 						if (!belongsToTarget()) return;
 						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError, access);
-						showToast('Task copy restored', { variant: 'success' });
+						showToast(t('tasks.receipt.restored'), { variant: 'success' });
 					} catch (restoreError) {
 						if (!belongsToTarget()) return;
 						showToast(parseError(restoreError).message, { variant: 'danger', durationMs: 8000 });
@@ -1117,12 +1259,13 @@
 	}
 
 	function captureTargetAccess(target: ActionTarget): number | null {
-		return target.kind === 'list' ? (listAccessEpochs[target.listId] ?? 0) : null;
+		return target.kind === 'list' ? listEpoch(target.listId) : personalAccess;
 	}
 
 	function isTargetAccessible(target: ActionTarget, access: number | null): boolean {
-		if (target.kind !== 'list') return true;
-		if (access === null || (listAccessEpochs[target.listId] ?? 0) !== access) return false;
+		if (get(taskLifetime) !== lifetime) return false;
+		if (target.kind !== 'list') return access === personalAccess;
+		if (access === null || listEpoch(target.listId) !== access) return false;
 		return get(taskLists).some((list) => list.id === target.listId);
 	}
 
@@ -1155,7 +1298,6 @@
 	}
 
 	function retireListScope(listId: string): void {
-		listAccessEpochs[listId] = (listAccessEpochs[listId] ?? 0) + 1;
 		nextListRefreshSeq(listId);
 		if (listRefreshError?.listId === listId) listRefreshError = null;
 		const modalTarget = modalActionTarget;
@@ -1171,6 +1313,19 @@
 		if (active?.kind === 'list' && active.listId === listId) draggingId = null;
 	}
 	const statusColumns: Task['status'][] = ['needs-action', 'in-progress', 'completed', 'cancelled'];
+
+	function onStatusFilterChange(value: string) {
+		if ($activeView.kind === 'personal') {
+			statusFilter.set(value || null);
+		} else {
+			localStatusFilter = value ? (value as Task['status']) : null;
+		}
+	}
+
+	function clearStatusFilter() {
+		if ($activeView.kind === 'personal') statusFilter.set(null);
+		else localStatusFilter = null;
+	}
 
 	function clearFilters() {
 		searchText.set('');
@@ -1198,6 +1353,11 @@
 		return map;
 	});
 	const topLevelTasks = $derived(boardTasks.filter((tk) => !tk.parentId));
+	const visibleChildrenByParent = $derived(Object.groupBy(visibleBoardTasks, (task) => task.parentId ?? ''));
+	const visibleTopLevelTasks = $derived.by(() => {
+		const visibleIds = new SvelteSet(visibleBoardTasks.map((tk) => tk.id));
+		return visibleBoardTasks.filter((tk) => !tk.parentId || !visibleIds.has(tk.parentId));
+	});
 
 	// Parent picker options: top-level tasks only (excludes self + all children →
 	// keeps nesting flat and acyclic). A task that already HAS children can't be
@@ -1236,6 +1396,8 @@
 	}
 </script>
 
+{#if !retired}
+	<div class="task-surface">
 	{#if error || refreshError}
 		<div class="error-banner" role="alert">{error || refreshError}</div>
 	{/if}
@@ -1248,6 +1410,12 @@
 					value={compactScopeValue}
 					onchange={(e) => onCompactScopeChange((e.currentTarget as HTMLSelectElement).value)}
 					options={compactScopeOptions}
+				/>
+				<Select
+					aria-label={t('tasks.board.filter')}
+					value={activeStatusFilter ?? ''}
+					onchange={(e) => onStatusFilterChange((e.currentTarget as HTMLSelectElement).value)}
+					options={statusFilterOptions}
 				/>
 				{#if compactManageList}
 					<Menu
@@ -1263,18 +1431,18 @@
 				{/if}
 			</div>
 			{#if $activeView.kind === 'personal'}
-				<Input bind:value={$searchText} placeholder="Search tasks" aria-label="Search tasks" maxlength={255} size="md" />
+				<Input bind:value={$searchText} placeholder={t('tasks.form.search')} aria-label={t('tasks.form.search')} maxlength={255} size="md" />
 			{/if}
 			{#if $activeView.kind !== 'assigned'}
 				<div class="view-toggle">
-					<IconButton label="Kanban view" variant="ghost" size="sm" active={$viewMode === 'kanban'} onclick={() => viewMode.set('kanban')}>
+					<IconButton label={t('tasks.form.kanban')} variant="ghost" size="sm" active={$viewMode === 'kanban'} onclick={() => viewMode.set('kanban')}>
 						<Icon name="Kanban" size={18} />
 					</IconButton>
-					<IconButton label="List view" variant="ghost" size="sm" active={$viewMode === 'list'} onclick={() => viewMode.set('list')}>
+					<IconButton label={t('tasks.form.list')} variant="ghost" size="sm" active={$viewMode === 'list'} onclick={() => viewMode.set('list')}>
 						<Icon name="List" size={18} />
 					</IconButton>
 				</div>
-				<Button variant="primary" size="md" onclick={openCreateModal}>New task</Button>
+				<Button variant="primary" size="md" onclick={openCreateModal}>{t('tasks.form.new')}</Button>
 			{/if}
 		{/snippet}
 
@@ -1337,16 +1505,14 @@
 					{/each}
 				{/if}
 			</nav>
-			{#if $activeView.kind === 'personal'}
-				<div class="sidebar-filter">
-					<Select
-						label={t('tasks.board.filter')}
-						value={$statusFilter || ''}
-						onchange={(e) => statusFilter.set((e.currentTarget as HTMLSelectElement).value || null)}
-						options={statusFilterOptions}
-					/>
-				</div>
-			{/if}
+			<div class="sidebar-filter">
+				<Select
+					label={t('tasks.board.filter')}
+					value={activeStatusFilter ?? ''}
+					onchange={(e) => onStatusFilterChange((e.currentTarget as HTMLSelectElement).value)}
+					options={statusFilterOptions}
+				/>
+			</div>
 		{/snippet}
 
 		{#snippet main()}
@@ -1356,9 +1522,15 @@
 				     add a kanban if users ask for one). -->
 				{#if $assignedTasks.length === 0}
 					<EmptyState title={t('tasks.assigned.empty')} />
+				{:else if visibleAssignedTasks.length === 0}
+					<EmptyState title={t('tasks.board.noResults')}>
+						{#snippet action()}
+							<Button variant="secondary" onclick={clearStatusFilter}>{t('tasks.board.clear')}</Button>
+						{/snippet}
+					</EmptyState>
 				{:else}
 					<ul class="assigned-list">
-						{#each $assignedTasks as row (row.id)}
+						{#each visibleAssignedTasks as row (row.id)}
 							<li class="assigned-row">
 								<div class="assigned-row-main">
 									<span class="list-title" class:done={row.status === 'completed'}>{row.title}</span>
@@ -1404,8 +1576,14 @@
 				</EmptyState>
 			{:else if boardTasks.length === 0}
 				<EmptyState title={t('tasks.board.empty')} />
+			{:else if visibleBoardTasks.length === 0 && $activeView.kind === 'list' && localStatusFilter}
+				<EmptyState title={t('tasks.board.noResults')}>
+					{#snippet action()}
+						<Button variant="secondary" onclick={clearStatusFilter}>{t('tasks.board.clear')}</Button>
+					{/snippet}
+				</EmptyState>
 			{:else if $viewMode === 'kanban'}
-				{@const grouped = groupByStatus(boardTasks)}
+				{@const grouped = groupByStatus(visibleBoardTasks)}
 				<div class="kanban" aria-busy={loading}>
 					{#each statusColumns as status (status)}
 						<div
@@ -1562,9 +1740,9 @@
 									</td>
 								</tr>
 							{/snippet}
-							{#each topLevelTasks as task (task.id)}
+							{#each visibleTopLevelTasks as task (task.id)}
 								{@render taskRow(task, false)}
-								{#each childrenByParent[task.id] || [] as child (child.id)}
+								{#each visibleChildrenByParent[task.id] || [] as child (child.id)}
 									{@render taskRow(child, true)}
 								{/each}
 							{/each}
@@ -1574,12 +1752,13 @@
 			{/if}
 		{/snippet}
 	</PimShell>
+	</div>
 
 	<!-- Create / Edit modal -->
 	<Dialog
 		open={showModal && modalMode !== 'detail'}
-		title={modalMode === 'create' ? 'New task' : 'Edit task'}
-		onClose={closeModal}
+		title={modalMode === 'create' ? t('tasks.form.new') : t('tasks.form.edit')}
+		onClose={requestCloseModal}
 	>
 		{#snippet children()}
 			<form class="tasks-form" onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
@@ -1587,33 +1766,33 @@
 					<div class="error-banner" role="alert" tabindex="-1" bind:this={formServerErrorElement}>{formServerError}</div>
 				{/if}
 				<div class="form-group">
-					<Input label="Title" bind:value={form.title} placeholder="Task title" maxlength={255} required error={formErrors.title} />
+					<Input label={t('tasks.form.title')} bind:value={form.title} placeholder={t('tasks.form.titlePlaceholder')} maxlength={255} required error={formErrors.title} />
 				</div>
 				<div class="form-row">
 					<div class="form-group">
-						<Select label="Status" bind:value={form.status} options={[
-							{value: 'needs-action', label: 'To Do'},
-							{value: 'in-progress', label: 'In Progress'},
-							{value: 'completed', label: 'Done'},
-							{value: 'cancelled', label: 'Cancelled'}
+						<Select label={t('tasks.board.status')} bind:value={form.status} options={[
+							{value: 'needs-action', label: t('tasks.board.needsAction')},
+							{value: 'in-progress', label: t('tasks.board.inProgress')},
+							{value: 'completed', label: t('tasks.board.completed')},
+							{value: 'cancelled', label: t('tasks.board.cancelled')}
 						]} />
 					</div>
 					<div class="form-group">
-						<Select label="Priority" value={String(form.priority)} onchange={(e) => form.priority = parseInt((e.target as HTMLSelectElement).value)} options={[
-							{value: '0', label: 'None'},
-							{value: '1', label: 'Low'},
-							{value: '5', label: 'Medium'},
-							{value: '9', label: 'High'}
+						<Select label={t('tasks.priority')} value={String(form.priority)} onchange={(e) => form.priority = parseInt((e.target as HTMLSelectElement).value)} options={[
+							{value: '0', label: t('tasks.board.priorityNone')},
+							{value: '1', label: t('tasks.board.priorityLow')},
+							{value: '5', label: t('tasks.board.priorityMedium')},
+							{value: '9', label: t('tasks.board.priorityHigh')}
 						]} />
 					</div>
 				</div>
 				<div class="form-row">
 					<div class="form-group">
-						<Input label="Start date" type="datetime-local" bind:value={form.startAt} />
-						<Input label="Due date" type="datetime-local" bind:value={form.dueAt} />
+						<Input label={t('tasks.form.start')} type="datetime-local" bind:value={form.startAt} />
+						<Input label={t('tasks.form.due')} type="datetime-local" bind:value={form.dueAt} />
 					</div>
 					<div class="form-group">
-						<Input label="Reminder" type="datetime-local" bind:value={form.reminderAt} />
+						<Input label={t('tasks.form.reminder')} type="datetime-local" bind:value={form.reminderAt} />
 					</div>
 				</div>
 				<div class="form-row">
@@ -1682,20 +1861,20 @@
 					<Select label={t('tasks.parent')} bind:value={form.parentId} options={parentOptions} />
 				</div>
 				<div class="form-group">
-					<Textarea label="Description" bind:value={form.description} rows={3} placeholder="Add details..." maxlength={5000} error={formErrors.description} />
+					<Textarea label={t('tasks.form.description')} bind:value={form.description} rows={3} placeholder={t('tasks.form.details')} maxlength={5000} error={formErrors.description} />
 				</div>
 				<div class="form-group">
-					<span class="field-label">Categories</span>
+					<span class="field-label">{t('tasks.form.categories')}</span>
 					<div class="categories-list">
 						{#each form.categories as cat, idx (idx)}
 							<div class="category-row">
-								<Input value={cat} oninput={(e) => updateCategory(idx, e.currentTarget.value)} placeholder="Category" maxlength={100} />
-								<IconButton label="Remove category" variant="ghost" size="sm" onclick={() => removeCategory(idx)}>
+								<Input value={cat} oninput={(e) => updateCategory(idx, e.currentTarget.value)} placeholder={t('tasks.form.category')} maxlength={100} />
+								<IconButton label={t('tasks.form.removeCategory')} variant="ghost" size="sm" onclick={() => removeCategory(idx)}>
 									<Icon name="X" size={14} />
 								</IconButton>
 							</div>
 						{/each}
-						<Button variant="ghost" size="sm" onclick={addCategory}>Add category</Button>
+						<Button variant="ghost" size="sm" onclick={addCategory}>{t('tasks.form.addCategory')}</Button>
 					</div>
 				</div>
 				<div class="form-group">
@@ -1705,7 +1884,7 @@
 							<div class="checklist-row">
 								<Checkbox checked={item.done} ariaLabel={item.text} onchange={() => toggleChecklistItem(idx)} />
 								<Input value={item.text} oninput={(e) => updateChecklistText(idx, e.currentTarget.value)} maxlength={500} />
-								<IconButton label="Remove item" variant="ghost" size="sm" onclick={() => removeChecklistItem(idx)}>
+								<IconButton label={t('tasks.form.removeItem')} variant="ghost" size="sm" onclick={() => removeChecklistItem(idx)}>
 									<Icon name="X" size={14} />
 								</IconButton>
 							</div>
@@ -1727,9 +1906,9 @@
 		{#snippet footer()}
 			<div class="form-actions">
 				<Button variant="primary" type="submit" disabled={modalSaving} onclick={saveTask}>
-					{modalSaving ? 'Saving...' : 'Save'}
+					{modalSaving ? t('tasks.form.saving') : t('tasks.form.save')}
 				</Button>
-				<Button variant="secondary" onclick={closeModal}>Cancel</Button>
+				<Button variant="secondary" onclick={requestCloseModal}>{t('common.cancel')}</Button>
 			</div>
 		{/snippet}
 	</Dialog>
@@ -1745,17 +1924,17 @@
 				<div class="detail-content">
 					<div class="detail-grid">
 						<div class="detail-field">
-							<span class="field-label">Status</span>
+							<span class="field-label">{t('tasks.board.status')}</span>
 							<span class="status-badge {statusBadgeClass(editingTask.status)}">{statusLabel(editingTask.status)}</span>
 						</div>
 						<div class="detail-field">
-							<span class="field-label">Priority</span>
+							<span class="field-label">{t('tasks.priority')}</span>
 							<span style="color: {priorityColor(editingTask.priority)}">{priorityLabel(editingTask.priority)}</span>
 						</div>
 						{#if editingTask.dueAt}
 							<div class="detail-field">
-								<span class="field-label">Due</span>
-								<span class:overdue={isOverdue(editingTask.dueAt)}>{new Date(editingTask.dueAt).toLocaleString()}</span>
+								<span class="field-label">{t('tasks.due')}</span>
+								<span class:overdue={isOverdue(editingTask.dueAt)}>{formatDateTime(editingTask.dueAt)}</span>
 							</div>
 						{/if}
 						{#if editingTask.assigneeName || editingTask.assigneeEmail}
@@ -1781,7 +1960,7 @@
 					</div>
 					{#if editingTask.description}
 						<div class="detail-description">
-							<span class="field-label">Description</span>
+							<span class="field-label">{t('tasks.form.description')}</span>
 							<p>{editingTask.description}</p>
 						</div>
 					{/if}
@@ -1807,13 +1986,13 @@
 										{#if a.kind === 'comment'}
 											<div class="activity-head">
 												<span class="activity-author">{t('tasks.activity_commented', { name: a.authorName || a.authorEmail })}</span>
-												<span class="activity-time">{new Date(a.createdAt).toLocaleString()}</span>
+											<span class="activity-time">{formatDateTime(a.createdAt)}</span>
 											</div>
 											<p class="activity-body">{a.body}</p>
 										{:else}
 											<div class="activity-head">
 												<span class="activity-system">{activitySystemText(a)}</span>
-												<span class="activity-time">{new Date(a.createdAt).toLocaleString()}</span>
+											<span class="activity-time">{formatDateTime(a.createdAt)}</span>
 											</div>
 										{/if}
 									</li>
@@ -1877,9 +2056,9 @@
 		{/snippet}
 		{#snippet footer()}
 			<div class="detail-actions">
-				<Button variant="secondary" size="sm" onclick={() => editingTask && openEditModal(editingTask)}>Edit</Button>
+				<Button variant="secondary" size="sm" onclick={() => editingTask && openEditModal(editingTask)}>{t('common.edit')}</Button>
 				<Button variant="danger" size="sm" disabled={editingTask ? isTaskBusy(editingTask.id) : false} onclick={() => { if (editingTask) { const task = editingTask; requestTaskDelete(task, null); closeModal(); } }}>
-					{editingTask && isTaskBusy(editingTask.id) ? 'Deleting...' : 'Delete'}
+					{editingTask && isTaskBusy(editingTask.id) ? t('tasks.form.deleting') : t('common.delete')}
 				</Button>
 			</div>
 		{/snippet}
@@ -1889,9 +2068,10 @@
 	<Dialog
 		open={showListDialog}
 		title={listDialogMode === 'create' ? t('tasks.lists.new') : t('tasks.lists.rename')}
-		onClose={closeListDialog}
+		onClose={requestCloseListDialog}
 	>
 		{#snippet children()}
+			{#if listDialogError}<p role="alert">{listDialogError}</p>{/if}
 			<form class="tasks-form" onsubmit={(e) => { e.preventDefault(); saveListDialog(); }}>
 				<Input
 					label={t('tasks.lists.title')}
@@ -1905,9 +2085,25 @@
 		{#snippet footer()}
 			<div class="form-actions">
 				<Button variant="primary" type="submit" disabled={listDialogSaving || !listDialogName.trim()} onclick={saveListDialog}>
-					{listDialogSaving ? 'Saving...' : 'Save'}
+					{listDialogSaving ? t('tasks.form.saving') : t('tasks.form.save')}
 				</Button>
-				<Button variant="secondary" onclick={closeListDialog}>Cancel</Button>
+				<Button variant="secondary" onclick={requestCloseListDialog}>{t('common.cancel')}</Button>
+			</div>
+		{/snippet}
+	</Dialog>
+	<!-- Unsaved changes confirmation -->
+	<Dialog
+		open={pendingUnsaved !== null}
+		title={t('common.unsaved_title')}
+		onClose={keepEditing}
+	>
+		{#snippet children()}
+			<p>{t('tasks.form.discardBody')}</p>
+		{/snippet}
+		{#snippet footer()}
+			<div class="form-actions">
+				<Button variant="ghost" onclick={keepEditing}>{t('tasks.form.keep')}</Button>
+				<Button variant="danger" onclick={discardUnsaved}>{t('common.unsaved_leave')}</Button>
 			</div>
 		{/snippet}
 	</Dialog>
@@ -1957,7 +2153,44 @@
 		{/snippet}
 	</Dialog>
 
+{/if}
+
 <style>
+
+	.task-surface {
+		display: flex;
+		flex-direction: column;
+		height: 100%;
+		min-height: 0;
+	}
+	.task-surface :global(.pim-shell) { min-height: 0; }
+
+	@container (max-width: 767px) {
+		.task-surface :global(.pim-topbar) {
+			height: auto;
+			padding: var(--space-2) var(--space-3);
+		}
+		.task-surface :global(.pim-topbar__title) { display: none; }
+		.task-surface :global(.pim-topbar__actions) {
+			min-width: 0;
+			width: 100%;
+			flex-wrap: wrap;
+		}
+		.compact-scope { flex: 1 0 100%; }
+		.compact-scope :global(.sj-select-wrap) { flex: 1 1 0; }
+		.task-surface :global(.pim-topbar__actions > .sj-field) { flex: 1 1 35%; min-width: 0; }
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.task-surface :global(.pim-topbar button),
+		.task-surface :global(.pim-topbar input),
+		.task-surface :global(.assigned-row select) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+		.assigned-row { flex-wrap: wrap; }
+		.assigned-row-main { flex-basis: 50%; }
+	}
 
 	/* — Error — */
 	.error-banner {
@@ -2089,8 +2322,9 @@
 	}
 
 	.assigned-provenance {
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		font-size: var(--text-sm);
+		color: var(--text-caption);
+		overflow-wrap: anywhere;
 	}
 
 	/* — View toggle — */
@@ -2111,9 +2345,21 @@
 		max-width: min(100%, 24ch);
 	}
 
+	.compact-scope :global(select),
+	.sidebar-filter :global(select) {
+		min-height: var(--touch-target-min);
+	}
+
 	@container (min-width: 768px) {
 		.compact-scope {
 			display: none;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.compact-scope :global(select),
+		.sidebar-filter :global(select) {
+			border-color: CanvasText;
 		}
 	}
 

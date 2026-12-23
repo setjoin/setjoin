@@ -109,7 +109,7 @@ const CONTACT_RECONNECT: ContactCard = {
 };
 
 const TASK_INIT: Task = {
-	id: 'tk-init',
+	id: '81',
 	title: 'Task Initial Item',
 	status: 'needs-action',
 	priority: 5,
@@ -340,7 +340,7 @@ function createLifecycleHarness() {
 					if (args.create) {
 						const created = args.create as { k1: { title: string } };
 						restoredTitles.push(created.k1.title);
-						responses.push([name, { created: { k1: { id: 'copy-id' } } }, callId]);
+						responses.push([name, { created: { k1: { id: '82' } } }, callId]);
 					} else if (args.destroy) {
 						responses.push([name, { destroyed: args.destroy }, callId]);
 					} else {

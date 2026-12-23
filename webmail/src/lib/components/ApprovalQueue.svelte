@@ -100,18 +100,20 @@
 		<div class="aq-loading">
 			<Spinner size={20} label={t('approvals.loading')} />
 		</div>
-	{:else if error}
+	{/if}
+	{#if error}
 		<div class="aq-error">
 			<p class="aq-error__text">{t('approvals.error.load')}</p>
 			<Button variant="secondary" size="sm" onclick={onRetry}>{t('approvals.retry')}</Button>
 		</div>
-	{:else if items.length === 0}
+	{/if}
+	{#if items.length === 0 && !error && !loading}
 		{#if tab === 'pending'}
 			<EmptyState watermark title={t('approvals.empty.pending_title')} />
 		{:else}
 			<EmptyState title={t('approvals.empty.my_requests_title')} />
 		{/if}
-	{:else}
+	{:else if items.length}
 		<div class="aq-list" role="listbox" aria-label={tab === 'pending' ? t('approvals.tab.pending') : t('approvals.tab.my_requests')}>
 			{#each items as item, i (item.id)}
 				<button
