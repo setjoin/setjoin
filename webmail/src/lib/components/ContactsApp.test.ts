@@ -348,6 +348,57 @@ describe('ContactsApp', () => {
 			expect(screen.getByText('New selection')).toBeVisible();
 			expect(screen.queryByText('Old selection')).toBeNull();
 		});
+	describe('creating before the initial address book resolves', () => {
+		beforeEach(() => {
+			localStorage.setItem('directoryMode', 'false');
+			addressBooks.set([]);
+			selectedAddressBookId.set(null);
+		});
+
+		it('creates a draft opened before the initial address book selection resolves', async () => {
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByRole('button', { name: 'New contact' }));
+			const editor = within(screen.getByRole('dialog', { name: 'New contact' }));
+			addressBooks.set([
+				{ id: '42', name: 'Contacts' },
+				{ id: '43', name: 'Archive' }
+			]);
+			selectedAddressBookId.set('42');
+			await tick();
+			const book = editor.getByLabelText('Address Book');
+			await fireEvent.change(book, { target: { value: '42' } });
+			expect(book).toHaveValue('42');
+			await fireEvent.input(editor.getByLabelText('Display Name'), { target: { value: 'Alex' } });
+			await fireEvent.click(editor.getByRole('button', { name: 'Create' }));
+			await waitFor(() => expect(createContact).toHaveBeenCalledWith(expect.objectContaining({
+				addressbookId: '42',
+				displayName: 'Alex'
+			})));
+			await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		});
+
+		it('invalidates the draft when the resolved book changes again', async () => {
+			render(ContactsApp);
+			await fireEvent.click(await screen.findByRole('button', { name: 'New contact' }));
+			const editor = within(screen.getByRole('dialog', { name: 'New contact' }));
+			addressBooks.set([
+				{ id: '42', name: 'Contacts' },
+				{ id: '43', name: 'Archive' }
+			]);
+			selectedAddressBookId.set('42');
+			await tick();
+			const book = editor.getByLabelText('Address Book');
+			await fireEvent.change(book, { target: { value: '42' } });
+			expect(book).toHaveValue('42');
+			await fireEvent.input(editor.getByLabelText('Display Name'), { target: { value: 'Alex' } });
+			selectedAddressBookId.set('43');
+			await tick();
+			await fireEvent.click(editor.getByRole('button', { name: 'Create' }));
+			const alert = await editor.findByRole('alert');
+			expect(alert).toHaveTextContent(/changed|review/i);
+			expect(createContact).not.toHaveBeenCalled();
+		});
+	});
 	});
 
 	describe('contact groups + CSV import (A4)', () => {
