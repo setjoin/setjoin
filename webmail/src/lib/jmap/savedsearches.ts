@@ -29,11 +29,11 @@ function singleResponse(
 	if (data.methodResponses.length !== 1) {
 		throw new Error('Unexpected saved search response');
 	}
-	const [name, value, callId] = data.methodResponses[0];
+	// The response can also carry JMAP's error tuple, outside the request method union.
+	const [name, resp, callId]: [string, JmapMethodResponse, string] = data.methodResponses[0];
 	if (callId !== '0') {
 		throw new Error('Unexpected saved search response');
 	}
-	const resp = value as JmapMethodResponse;
 	if (name === 'error') {
 		assertOk(resp);
 		throw new Error('Unexpected saved search response');
