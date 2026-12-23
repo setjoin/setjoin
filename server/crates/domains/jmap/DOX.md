@@ -66,6 +66,48 @@ and coverage wrappers under `http::family::seam`. Use the conformance
 harness for disposable fixtures. The [domain tests](tests/domain_seams.rs)
 cover scope narrowing, batch correlation and actor-bound blob projection.
 
+## Personal calendar availability
+
+`CalendarEvent/queryAvailability` uses `urn:ietf:params:jmap:calendars` over
+HTTP and WebSocket. The Calendar app and `Gate::Personal` require the
+organizer’s verified primary `accountId`. The [handler](src/http/family/calendar_event.rs)
+calls the [catalogued read](src/sql.rs) through `family::seam`. The app
+connection supplies the mailbox and verified actor. Delegated mail access
+cannot substitute for either. The method has no mutation or state flag.
+
+Supply `personIds` in attendee order. Each of at most 32 additional positions
+is a distinct positive decimal user ID string in signed bigint range or a
+JSON null for an unresolved attendee. Empty means self only. Fold a verified
+self alias into the organizer before sending. An explicit self ID is invalid.
+Keep the mailbox-ID contract of `CalendarEvent/queryFreeSlots` separate.
+
+Supply one to seven ordered, non-overlapping `windows` with `start` and `end`
+RFC 3339 instants at whole minutes with explicit offsets. Each interval has
+positive length up to 26 elapsed hours. The first start through the last
+end spans at most eight elapsed days. Use `durationMinutes` of 15, 30, 45,
+60 or 90 and an IANA `timeZone` for ranking.
+
+The response echoes `accountId` and `durationMinutes`. Its `windows` are the
+checked prefix. Each includes `start`, `end` and ordered `people`. Index zero
+is the organizer and additional indices preserve the input positions.
+A `known` row has `index`, `state` and a complete `busy` list for that window.
+An `unknown` row has only `index` and `state`. Keep verified rows visible
+when another participant is unknown. Never infer that person is free.
+The [projection](../../../../sql/DOX.md#verified-calendar-availability)
+returns up to 20 `slots` with zero-based `windowIndex`, `start`, `end`,
+`score`, `contiguousFreeMinutes` and `conflictCount` equal to zero.
+
+Check the entire response before publishing. Invalid input returns
+`invalidArguments`. Preserve account and entitlement refusals, including
+the existing app-denial audit. Unexpected database, transaction or result
+failures return `serverFail`. Never substitute the older mailbox query.
+The [mounted cases](../../../bins/setjoind/tests/jmap_family_369.rs) use a
+restricted app connection and inspect both transports, journal, booking,
+outbound and notification effects. Run the family registration, binding and
+receipt checks in `setjoin-jmap`. This source contract alone does not
+establish installed schema support, client enablement or release approval.
+
+
 ## Contact cards
 
 `ContactCard/set` runs the registered `jmap_contact_set_create`,

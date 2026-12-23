@@ -1,0 +1,643 @@
+-- #923. Isolated pgTAP connection only. All availability reads run as the
+-- constrained application role. No fixture writes survive this transaction.
+BEGIN;
+SET LOCAL timezone = 'UTC';
+SELECT plan(100);
+
+SELECT has_function('public', 'calendar_query_availability',
+  ARRAY['bigint','bigint','bigint[]','jsonb','integer','text'],
+  'the personal availability method exists with the reviewed typed arguments');
+SELECT ok(EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = to_regprocedure('public.calendar_query_availability(bigint,bigint,bigint[],jsonb,integer,text)')
+     AND p.prorettype = 'jsonb'::regtype AND NOT p.proretset
+     AND p.provolatile = 's' AND p.prosecdef
+     AND pg_get_userbyid(p.proowner) = 'setjoin_worker'
+     AND 'search_path=pg_catalog,public' = ANY (
+       SELECT replace(setting, ' ', '') FROM unnest(p.proconfig) AS s(setting))
+     AND has_function_privilege('setjoin_app', p.oid, 'EXECUTE')
+     AND NOT EXISTS (
+       SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
+        WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')
+), 'stable scoped worker reader returns one JSON document, executable by app, never PUBLIC');
+-- V008 and V009 expose only reviewed live metadata. The existing availability
+-- controls above stay intact; these complementary checks cover the invoker
+-- routine and the remaining signature, ACL and UTC settings of the definer.
+SELECT ok(to_regprocedure('public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer)') IS NOT NULL,
+  'the existing free-slot routine keeps all nine typed arguments');
+SELECT ok(EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = to_regprocedure('public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer)')
+     AND p.proargnames = ARRAY['p_mailbox_id','p_user_ids','p_start','p_end','p_duration_minutes','p_slot_interval_min','p_working_start','p_working_end','p_max_slots']::text[]
+     AND p.pronargdefaults = 5
+     AND p.prorettype = 'jsonb'::regtype AND NOT p.proretset
+     AND p.proallargtypes IS NULL AND p.proargmodes IS NULL
+     AND NOT p.prosecdef
+     AND pg_get_userbyid(p.proowner) <> 'setjoin_app'
+), 'the free-slot invoker keeps its complete signature, jsonb output and non-definer role without application ownership');
+SELECT ok(EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = to_regprocedure('public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer)')
+     AND has_function_privilege('setjoin_app', p.oid, 'EXECUTE')
+     AND has_function_privilege('setjoin_worker', p.oid, 'EXECUTE')
+     AND has_function_privilege(pg_get_userbyid(p.proowner), p.oid, 'EXECUTE')
+     AND NOT EXISTS (
+       SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
+        WHERE a.privilege_type <> 'EXECUTE'
+           OR a.grantee NOT IN (p.proowner, 'setjoin_app'::regrole::oid, 'setjoin_worker'::regrole::oid)
+           OR (a.is_grantable AND a.grantee <> p.proowner))
+), 'the free-slot invoker grants EXECUTE only to application, owner and worker, never PUBLIC');
+SELECT ok(EXISTS (
+  SELECT 1 FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = to_regprocedure('public.calendar_query_availability(bigint,bigint,bigint[],jsonb,integer,text)')
+     AND p.proargnames = ARRAY['p_mailbox_id','p_actor_user_id','p_person_ids','p_windows','p_duration_minutes','p_time_zone']::text[]
+     AND p.pronargdefaults = 0
+     AND p.proallargtypes IS NULL AND p.proargmodes IS NULL
+     AND has_function_privilege('setjoin_worker', p.oid, 'EXECUTE')
+     AND has_function_privilege('setjoin_owner', p.oid, 'EXECUTE')
+     AND EXISTS (
+       SELECT 1 FROM unnest(p.proconfig) AS s(setting)
+        WHERE lower(replace(setting, ' ', '')) = 'timezone=utc')
+     AND NOT EXISTS (
+       SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
+        WHERE a.privilege_type <> 'EXECUTE'
+           OR a.grantee NOT IN (p.proowner, 'setjoin_app'::regrole::oid, 'setjoin_owner'::regrole::oid)
+           OR (a.is_grantable AND a.grantee <> p.proowner))
+), 'the availability reader keeps its named signature without extra output columns, UTC setting and explicit application, owner and worker execution');
+
+-- Only the uninstalled method returns SQL NULL here. This lets every assertion
+-- report its result during the first red without a cascade of undefined calls.
+-- An installed reader always runs directly under the calling role.
+CREATE FUNCTION pg_temp.av923(
+  ids bigint[] DEFAULT ARRAY[]::bigint[],
+  windows jsonb DEFAULT '[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T11:00:00Z"}]',
+  minutes integer DEFAULT 30, zone text DEFAULT 'UTC',
+  mailbox bigint DEFAULT 923201, actor bigint DEFAULT 923101
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER AS $$
+BEGIN
+  IF to_regprocedure('public.calendar_query_availability(bigint,bigint,bigint[],jsonb,integer,text)') IS NULL THEN
+    RETURN NULL;
+  END IF;
+  RETURN public.calendar_query_availability(mailbox, actor, ids, windows, minutes, zone);
+END;
+$$;
+
+CREATE FUNCTION pg_temp.rejected923(
+  expected text, ids bigint[] DEFAULT ARRAY[923102]::bigint[],
+  windows jsonb DEFAULT '[{"start":"2020-06-15T09:00:00Z","end":"2020-06-15T11:00:00Z"}]',
+  minutes integer DEFAULT 30, zone text DEFAULT 'UTC',
+  mailbox bigint DEFAULT 923201, actor bigint DEFAULT 923101
+) RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER AS $$
+DECLARE
+  hint text;
+  detail text;
+  message text;
+BEGIN
+  PERFORM pg_temp.av923(ids, windows, minutes, zone, mailbox, actor);
+  RETURN false;
+EXCEPTION WHEN SQLSTATE 'BZ002' OR SQLSTATE 'BZ040' THEN
+  GET STACKED DIAGNOSTICS hint = PG_EXCEPTION_HINT, detail = PG_EXCEPTION_DETAIL, message = MESSAGE_TEXT;
+  RETURN SQLSTATE = expected
+     AND concat_ws(' ', message, detail) !~ 'Marker923|923[0-9]{3}|av923[.]test|other923[.]test'
+     AND hint::jsonb = CASE expected
+    WHEN 'BZ002' THEN '{"type":"forbidden"}'::jsonb
+    WHEN 'BZ040' THEN '{"type":"invalidArguments"}'::jsonb END;
+END;
+$$;
+
+CREATE FUNCTION pg_temp.win923(a text, b text)
+RETURNS jsonb LANGUAGE sql IMMUTABLE SECURITY INVOKER AS $$
+  SELECT jsonb_build_array(jsonb_build_object('start', a, 'end', b))
+$$;
+
+-- Keep actual sequence and compare instants across session offset spellings.
+-- A missing array, an unknown person or a missing result can never equal [].
+CREATE FUNCTION pg_temp.spans923(spans jsonb)
+RETURNS tstzrange[] LANGUAGE sql STABLE SECURITY INVOKER AS $$
+  SELECT CASE WHEN jsonb_typeof(spans) = 'array' THEN ARRAY(
+    SELECT tstzrange((value->>'start')::timestamptz, (value->>'end')::timestamptz, '[)')
+      FROM jsonb_array_elements(spans) WITH ORDINALITY AS t(value, n) ORDER BY n
+  ) END
+$$;
+
+CREATE FUNCTION pg_temp.busy923(doc jsonb, person integer, w integer DEFAULT 0)
+RETURNS tstzrange[] LANGUAGE sql STABLE SECURITY INVOKER AS $$
+  SELECT CASE WHEN row_data->>'state' = 'known' THEN pg_temp.spans923(row_data->'busy') END
+    FROM (SELECT doc->'windows'->w->'people'->person AS row_data) AS r
+$$;
+
+-- Additional participants with uncertain coverage get exactly the same
+-- minimal row as unresolved selections. Never infer a free slot from them.
+CREATE FUNCTION pg_temp.withheld923(doc jsonb, i integer DEFAULT 1)
+RETURNS boolean LANGUAGE sql IMMUTABLE SECURITY INVOKER AS $$
+  SELECT doc->'windows'->0->'people'->i = jsonb_build_object('index', i, 'state', 'unknown')
+     AND doc->'slots' = '[]'::jsonb
+$$;
+
+INSERT INTO public.domains (id, name, is_local) VALUES
+  (923001, 'av923.test', true), (923002, 'other923.test', true);
+
+-- A (101) is hidden, B (102) has two mailboxes and two personal calendars
+-- on the primary, C (103) has B's user ID as its mailbox ID and no meetings.
+-- D (104) belongs to a second domain. Later IDs isolate coverage faults.
+INSERT INTO public.users (id, username, domain_id, email, display_name, enabled)
+SELECT i, 'av-' || i, d.id, 'av-' || i || '@' || d.name, 'Marker923-' || i, i <> 923106
+  FROM generate_series(923101, 923126) AS n(i)
+  JOIN public.domains AS d ON d.id = CASE i WHEN 923104 THEN 923002 ELSE 923001 END
+ WHERE i <> 923110;
+
+INSERT INTO public.users (id, username, domain_id, email, display_name, enabled)
+SELECT 923110, 'guest923@external.example', id, 'guest923@external.example', 'Guest923', true
+  FROM public.domains WHERE name = 'guest.invalid';
+INSERT INTO public.guest_accounts (user_id, invited_email, invited_by_email, host_domain_id, status)
+VALUES (923110, 'guest923@external.example', 'av-923101@av923.test', 923001, 'active');
+
+INSERT INTO public.mailboxes
+       (id, user_id, domain_id, email, display_name, type, is_primary, enabled, hidden_from_gal)
+SELECT CASE id WHEN 923103 THEN 923102 ELSE id + 100 END, id,
+       domain_id, email, display_name, 'personal', true, id <> 923111, id IN (923101, 923105)
+  FROM public.users
+ WHERE id BETWEEN 923101 AND 923126 AND id NOT IN (923107, 923110);
+INSERT INTO public.mailboxes (id, user_id, domain_id, email, display_name, type, is_primary)
+VALUES (923299, 923102, 923001, 'second@av923.test', 'Marker923-secondary', 'personal', false);
+
+INSERT INTO public.calendars (id, mailbox_id, name, is_default, resource_type)
+SELECT user_id + 200, id, 'Marker923-cal-' || user_id, true,
+       CASE user_id WHEN 923109 THEN 'room' ELSE 'personal' END
+  FROM public.mailboxes
+ WHERE user_id BETWEEN 923101 AND 923125 AND is_primary;
+INSERT INTO public.calendars (id, mailbox_id, name, is_default, resource_type) VALUES
+  (923397, 923213, 'Marker923-other-series', false, 'personal'),
+  (923398, 923202, 'Marker923-other-calendar', false, 'personal'),
+  (923399, 923299, 'Marker923-other-mailbox', true, 'personal');
+
+INSERT INTO public.user_app_entitlements (user_id, app, enabled) VALUES (923108, 'calendar', false);
+UPDATE public.feature_toggles SET enabled = false WHERE key = 'sharing.defaults';
+UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.mailbox_lifecycle_retention';
+UPDATE public.mailbox_lifecycle SET access_state = 'suspended' WHERE mailbox_id = 923212;
+
+INSERT INTO public.calendar_events
+       (calendar_id, uid, title, start_at, end_at, status, transp, classification, location)
+VALUES (923301, 'left', 'Marker923-first', '2020-06-15 08:45Z', '2020-06-15 09:15Z',
+        'confirmed', 'OPAQUE', 'PRIVATE', 'Marker923-location'),
+       (923301, 'right', 'Marker923-last', '2020-06-15 10:45Z', '2020-06-15 11:30Z',
+        'confirmed', 'OPAQUE', 'PRIVATE', NULL),
+       (923301, 'clear', 'Marker923-clear', '2020-06-15 09:00Z', '2020-06-15 11:00Z',
+        'confirmed', 'TRANSPARENT', 'PUBLIC', NULL),
+       (923302, 'private', 'Marker923-secret', '2020-06-15 09:15Z', '2020-06-15 09:30Z',
+        'confirmed', 'OPAQUE', 'CONFIDENTIAL', 'Marker923-here'),
+       (923302, 'overlap', 'Marker923-overlap', '2020-06-15 09:20Z', '2020-06-15 09:25Z',
+        'confirmed', 'OPAQUE', 'PRIVATE', NULL),
+       (923398, 'touch', 'Marker923-touch', '2020-06-15 09:30Z', '2020-06-15 09:45Z',
+        'tentative', 'TRANSPARENT', 'PRIVATE', NULL),
+       (923302, 'cancel', 'Marker923-cancel', '2020-06-15 09:15Z', '2020-06-15 11:00Z',
+        'cancelled', 'OPAQUE', 'PUBLIC', NULL),
+       (923399, 'extra', 'Marker923-secondary', '2020-06-15 08:00Z', '2020-06-15 12:00Z',
+        'confirmed', 'OPAQUE', 'PUBLIC', NULL);
+
+INSERT INTO public.calendar_events (calendar_id, uid, title, start_at, end_at, all_day) VALUES
+  (923317, 'away', 'Marker923-day', '2020-06-15 00:00Z', '2020-06-16 00:00Z', true),
+  (923318, 'precise', 'Marker923-edge', '2020-06-16 09:29:59.999999Z', '2020-06-16 09:30Z', false),
+  (923319, 'unusable', 'Marker923-unknown', '2020-06-15 10:00Z', NULL, false);
+
+-- A grant that would permit delegated mail operations must not change who
+-- can use B's personal calendar as the organizer.
+INSERT INTO public.mailbox_delegates (mailbox_id, user_id, permission, granted_by)
+VALUES (923202, 923101, 'full_access', 923102);
+
+-- The same original instant occurs in two calendars. Only the first moves.
+-- The RDATE at a different instant on the same day remains in the first one.
+INSERT INTO public.calendar_events (calendar_id, uid, title, start_at, end_at, rrule, rdate, exdate)
+VALUES (923313, 'move', 'Marker923-master', '2020-06-14 09:00Z', '2020-06-14 09:10Z',
+        'FREQ=DAILY;COUNT=3', ARRAY['2020-06-15 10:00Z'::timestamptz], ARRAY['2020-06-14 09:00Z'::timestamptz]),
+       (923397, 'move', 'Marker923-same', '2020-06-14 09:00Z', '2020-06-14 09:05Z',
+        'FREQ=DAILY;COUNT=3', NULL, NULL),
+       (923313, 'skip', 'Marker923-skip', '2020-06-14 09:15Z', '2020-06-14 09:25Z',
+        'FREQ=DAILY;COUNT=2', NULL, ARRAY['2020-06-15 09:15Z'::timestamptz]),
+       (923313, 'cancel', 'Marker923-canceled', '2020-06-14 09:45Z', '2020-06-14 09:55Z',
+        'FREQ=DAILY;COUNT=2', NULL, NULL),
+       (923313, 'inclusive', 'Marker923-until', '2020-06-14 10:15Z', '2020-06-14 10:20Z',
+        'FREQ=DAILY;UNTIL=20200615T101500Z', NULL, NULL),
+       (923313, 'done', 'Marker923-ended', '2020-06-13 10:30Z', '2020-06-13 10:55Z',
+        'FREQ=DAILY;COUNT=2', NULL, NULL),
+       (923315, 'bad', 'Marker923-rule', '2020-06-14 09:20Z', '2020-06-14 09:25Z',
+        'FREQ=INVALID', NULL, NULL),
+       (923316, 'daily', 'Marker923-long', '2018-01-01 09:20Z', '2018-01-01 09:25Z',
+        'FREQ=DAILY', NULL, NULL),
+       (923320, 'last', 'Marker923-position', '2020-05-29 09:00Z', '2020-05-29 09:30Z',
+        'FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1', NULL, NULL),
+       (923321, 'old', 'Marker923-horizon', '1900-01-01 09:00Z', '1900-01-01 09:30Z',
+        'FREQ=DAILY', NULL, NULL),
+       (923322, 'clash', 'Marker923-clash', '2020-06-14 09:00Z', '2020-06-14 09:20Z',
+        'FREQ=DAILY;COUNT=3', NULL, NULL);
+
+INSERT INTO public.calendar_events
+       (calendar_id, uid, title, start_at, end_at, status, recurrence_override, recurrence_id)
+VALUES (923313, 'move', 'Marker923-in', '2020-06-15 09:30Z', '2020-06-15 09:40Z',
+        'confirmed', '2020-06-14 09:00Z', '2020-06-14 09:00Z'),
+       (923313, 'move', 'Marker923-out', '2020-06-17 11:00Z', '2020-06-17 11:10Z',
+        'confirmed', '2020-06-15 09:00Z', NULL),
+       (923313, 'cancel', 'Marker923-off', '2020-06-15 09:45Z', '2020-06-15 09:55Z',
+        'cancelled', '2020-06-15 09:45Z', NULL),
+       (923314, 'legacy', 'Marker923-legacy', '2020-06-15 09:10Z', '2020-06-15 09:20Z',
+        'confirmed', NULL, '2020-06-15 09:00Z'),
+       (923322, 'clash', 'Marker923-mismatch', '2020-06-15 09:30Z', '2020-06-15 09:50Z',
+        'confirmed', '2020-06-15 09:00Z', '2020-06-14 09:00Z'),
+       (923323, 'orphan', 'Marker923-no-parent', '2020-06-15 09:10Z', '2020-06-15 09:20Z',
+        'confirmed', '2020-06-15 09:00Z', NULL);
+
+-- Compact occurrence and output cap witnesses. Dense starts overlap into a
+-- single interval, while 257 separated minutes cannot fit the output budget.
+INSERT INTO public.calendar_events (calendar_id, uid, title, start_at, end_at, rrule, rdate)
+VALUES (923324, 'dense', 'Marker923-dense', '2020-06-15 09:00Z', '2020-06-15 09:01Z',
+        'FREQ=DAILY;COUNT=1', ARRAY(
+          SELECT '2020-06-15 09:00Z'::timestamptz + i * interval '1 second'
+            FROM generate_series(1,4096) AS n(i)));
+INSERT INTO public.calendar_events (calendar_id, uid, title, start_at, end_at)
+SELECT 923325, 'span-' || i, 'Marker923-sparse', t, t + interval '1 minute'
+  FROM generate_series(0,256) AS n(i)
+ CROSS JOIN LATERAL (
+   SELECT '2020-06-15 09:00Z'::timestamptz + i * interval '2 minutes' AS t
+ ) AS times;
+
+-- Observe only the dedicated fixture's calendar and journal state.
+CREATE TEMP VIEW av923_states AS
+SELECT c.id, c.jmap_state, count(e.id) AS event_count,
+       (SELECT max(j.state_seq) FROM public.jmap_changes_journal AS j
+         WHERE j.mailbox_id = c.mailbox_id AND j.datatype = 'CalendarEvent') AS last_change
+  FROM public.calendars AS c
+  JOIN public.mailboxes AS m ON m.id = c.mailbox_id AND m.user_id BETWEEN 923101 AND 923126
+  LEFT JOIN public.calendar_events AS e ON e.calendar_id = c.id
+ GROUP BY c.id;
+CREATE TEMP TABLE av923_before AS SELECT * FROM av923_states;
+
+-- Positive witnesses establish that these denial cases are meaningful.
+SELECT is((SELECT count(*) FROM public.mailbox_lifecycle WHERE mailbox_id = 923212
+            AND binding_state = 'bound' AND access_state = 'suspended'),
+          1::bigint, 'the blocked target retains an otherwise valid mailbox binding');
+SELECT is((SELECT count(*) FROM public.guest_accounts WHERE user_id = 923110 AND status = 'active'),
+          1::bigint, 'the active guest exists and is not simply a nonexistent ID');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '923101';
+SET LOCAL app.current_mailbox_id = '923201';
+
+SELECT ok(current_user = 'setjoin_app' AND public.rls_mailbox_in_scope(923201)
+          AND NOT public.rls_caller_is_privileged(), 'the app role uses the organizer mailbox scope');
+SELECT is((SELECT array_agg(id ORDER BY id) FROM public.directory_visible_users(923201)
+            WHERE id IN (923101,923102,923103,923104,923105,923106,923110)),
+          ARRAY[923102,923103,923104]::bigint[],
+          'the live directory includes B, C and D across domains and excludes hidden, disabled and guest users');
+
+-- Known and empty, unknown and busy are three different outcomes.
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923102,923103,923104]) AS d)
+SELECT ok(d->'accountId' = '"923201"' AND d->'durationMinutes' = '30'
+          AND d - ARRAY['accountId','durationMinutes','windows','slots'] = '{}'
+          AND jsonb_array_length(d->'windows') = 1
+          AND jsonb_array_length(d->'slots') = 3
+          AND (d#>'{windows,0}') - ARRAY['start','end','people'] = '{}'
+          AND (d#>>'{windows,0,start}')::timestamptz = '2020-06-15 09:00Z'::timestamptz
+          AND (d#>>'{windows,0,end}')::timestamptz = '2020-06-15 11:00Z'::timestamptz
+          AND jsonb_array_length(d#>'{windows,0,people}') = 4
+          AND d::text !~ 'Marker923|av923[.]test|other923[.]test|PRIVATE|CONFIDENTIAL',
+          'exact account, prefix and window fields without calendar or event metadata') FROM q;
+
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923102,923103,923104]) AS d)
+SELECT ok(jsonb_array_length(d#>'{windows,0,people}') = 4 AND NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements(d#>'{windows,0,people}') WITH ORDINALITY AS p(person, pos)
+     WHERE person - 'busy' IS DISTINCT FROM jsonb_build_object('state','known','index',pos - 1)
+        OR jsonb_typeof(person->'busy') IS DISTINCT FROM 'array'
+        OR EXISTS (SELECT 1 FROM jsonb_array_elements(person->'busy') AS spans(span)
+                    WHERE span - ARRAY['start','end'] <> '{}'
+                       OR jsonb_typeof(span->'start') IS DISTINCT FROM 'string'
+                       OR jsonb_typeof(span->'end') IS DISTINCT FROM 'string')),
+          'only positional known rows and start/end spans are exposed') FROM q;
+
+SELECT is(pg_temp.busy923(pg_temp.av923(), 0), ARRAY[
+            tstzrange('2020-06-15 09:00Z','2020-06-15 09:15Z'),
+            tstzrange('2020-06-15 10:45Z','2020-06-15 11:00Z')],
+          'hidden self remains known with clipped ordered busy spans, ignoring transparent meetings');
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923102,923103]), 1),
+          ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')],
+          'B merges touching tentative and overlapping busy spans across primary-mailbox calendars only');
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923102,923103]), 2), ARRAY[]::tstzrange[],
+          'C has no events despite having B''s user ID for a mailbox ID');
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923104]), 1), ARRAY[]::tstzrange[],
+          'cross-domain organization member D is positively free');
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923103,923102]), 2),
+          ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')],
+          'changing roster order moves B to index two');
+
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923102,923103,923104]) AS d)
+SELECT is(pg_temp.spans923(d->'slots'), ARRAY[
+            tstzrange('2020-06-15 09:45Z','2020-06-15 10:15Z'),
+            tstzrange('2020-06-15 10:00Z','2020-06-15 10:30Z'),
+            tstzrange('2020-06-15 10:15Z','2020-06-15 10:45Z')],
+          'the three half-open common slots are ordered by exact start on a score tie') FROM q;
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923102,923103,923104]) AS d)
+SELECT ok(jsonb_array_length(d->'slots') = 3 AND NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements(d->'slots') AS s(slot)
+     WHERE slot - ARRAY['start','end'] IS DISTINCT FROM
+           '{"windowIndex":0,"score":70,"contiguousFreeMinutes":60,"conflictCount":0}'::jsonb),
+          'every slot has the exact projected rank, index, jointly free block and zero conflicts') FROM q;
+
+WITH q AS MATERIALIZED (
+  SELECT pg_temp.av923(ARRAY[923102,NULL,923105,923103,923104,923999]) AS d)
+SELECT ok(jsonb_array_length(d#>'{windows,0,people}') = 7
+          AND pg_temp.busy923(d,0) = ARRAY[
+            tstzrange('2020-06-15 09:00Z','2020-06-15 09:15Z'),
+            tstzrange('2020-06-15 10:45Z','2020-06-15 11:00Z')]
+          AND pg_temp.busy923(d,1) = ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')]
+          AND pg_temp.withheld923(d,2) AND pg_temp.withheld923(d,3)
+          AND d#>'{windows,0,people,4}' = '{"index":4,"state":"known","busy":[]}'
+          AND d#>'{windows,0,people,5}' = '{"index":5,"state":"known","busy":[]}'
+          AND pg_temp.withheld923(d,6),
+          'gaps, hidden and missing targets keep their positions, preserve known rows and suppress joint picks') FROM q;
+
+WITH q AS MATERIALIZED (
+  SELECT pg_temp.av923(ARRAY[923105,923106,923107,923108,923109,923110,923111,923112,923126,923999,NULL]) AS d)
+SELECT ok(jsonb_array_length(d#>'{windows,0,people}') = 12
+          AND pg_temp.busy923(d,0) IS NOT NULL
+          AND (SELECT bool_and(pg_temp.withheld923(d,i) IS TRUE) FROM generate_series(1,11) AS n(i)),
+          'hidden, departed, unbound, app-denied, room, guest, disabled, suspended, no calendar, absent and unresolved look identical') FROM q;
+
+-- Once the source itself is incomplete, suppress the affected coverage.
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923113]), 1), ARRAY[
+            tstzrange('2020-06-15 09:00Z','2020-06-15 09:05Z'),
+            tstzrange('2020-06-15 09:30Z','2020-06-15 09:40Z'),
+            tstzrange('2020-06-15 10:00Z','2020-06-15 10:10Z'),
+            tstzrange('2020-06-15 10:15Z','2020-06-15 10:20Z')],
+          'exact overrides, same UID in another calendar, EXDATE, omitted COUNT tail, RDATE and inclusive UNTIL');
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923116]), 1),
+          ARRAY[tstzrange('2020-06-15 09:20Z','2020-06-15 09:25Z')],
+          'a valid unbounded series still blocks the right occurrence beyond day 366');
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923120],
+            pg_temp.win923('2020-06-30T09:10:00Z','2020-06-30T09:50:00Z')), 1),
+          ARRAY[tstzrange('2020-06-30 09:10Z','2020-06-30 09:30Z')],
+          'the last weekday of June is selected before clipping its occurrence');
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923120],
+            pg_temp.win923('2020-06-29T08:50:00Z','2020-06-29T09:50:00Z')), 1),
+          ARRAY[]::tstzrange[], 'a window ending before the last weekday cannot change its position');
+
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923114])), 'legacy recurrence_id alone leaves coverage unknown');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923122])), 'disagreeing recurrence instants cannot establish coverage');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923123])), 'a detached occurrence without a master is uncertain');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923115])), 'unrecognized imported rule cannot be treated as free');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923119])), 'missing end time cannot be treated as free');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923121])), 'over 36600 expansion days require unknown coverage');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923124])), '4097 overlapping starts exceed the occurrence budget');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923125],
+            pg_temp.win923('2020-06-15T09:00:00Z','2020-06-15T18:00:00Z'))),
+          '257 disjoint busy spans exceed the output budget');
+
+-- Exact clipping and independent ranking across the verified prefix.
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923117]) AS d)
+SELECT ok(pg_temp.busy923(d,1) = ARRAY[tstzrange('2020-06-15 09:00Z','2020-06-15 11:00Z')]
+          AND d->'slots' = '[]', 'an all-day span clips to the entire window and leaves no actionable conflict') FROM q;
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923117],
+    pg_temp.win923('2020-06-15T00:00:00Z','2020-06-16T00:00:00Z') ||
+    pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T09:30:00Z')) AS d)
+SELECT ok(jsonb_array_length(d->'windows') = 2 AND pg_temp.busy923(d,1,1) = ARRAY[]::tstzrange[]
+          AND pg_temp.spans923(d->'slots') = ARRAY[tstzrange('2020-06-16 09:00Z','2020-06-16 09:30Z')]
+          AND d#>'{slots,0,windowIndex}' = '1' AND d#>'{slots,0,conflictCount}' = '0',
+          'a full day of conflicts cannot exhaust the budget before the next day') FROM q;
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923118],
+    pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T10:00:00Z')) AS d)
+SELECT ok(pg_temp.busy923(d,1) = ARRAY[tstzrange('2020-06-16 09:29:59.999999Z','2020-06-16 09:30Z')]
+          AND pg_temp.spans923(d->'slots') = ARRAY[tstzrange('2020-06-16 09:30Z','2020-06-16 10:00Z')],
+          'even one microsecond blocks the earlier picks without blocking the adjacent one') FROM q;
+
+-- Nineteen starts on Tuesday. On Wednesday a later but higher-scoring
+-- candidate still belongs to the checked day. Thursday must stay unchecked.
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(windows =>
+    pg_temp.win923('2020-06-16T12:00:00Z','2020-06-16T17:00:00Z') ||
+    pg_temp.win923('2020-06-17T09:30:00Z','2020-06-17T10:15:00Z') ||
+    pg_temp.win923('2020-06-18T10:00:00Z','2020-06-18T10:30:00Z')) AS d)
+SELECT ok(jsonb_array_length(d->'windows') = 2 AND jsonb_array_length(d->'slots') = 20
+          AND (d#>>'{slots,0,start}')::timestamptz = '2020-06-17 09:45Z'
+          AND (d#>>'{slots,1,start}')::timestamptz = '2020-06-17 09:30Z'
+          AND (d#>>'{slots,19,start}')::timestamptz = '2020-06-16 16:15Z'
+          AND (SELECT count(DISTINCT (slot->>'start')::timestamptz)
+                 FROM jsonb_array_elements(d->'slots') AS s(slot)
+                WHERE slot->'windowIndex' IN ('0','1') AND slot->'conflictCount' = '0') = 20,
+          'rank all checked dates, cap at the best twenty, stop at the first sufficient prefix') FROM q;
+
+SET LOCAL timezone = 'America/Los_Angeles';
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(windows =>
+    pg_temp.win923('2020-06-16T07:45:00+08:00','2020-06-16T08:15:00+08:00'), zone => 'Asia/Shanghai') AS d)
+SELECT ok(pg_temp.spans923(d->'slots') = ARRAY[tstzrange('2020-06-15 23:45Z','2020-06-16 00:15Z')]
+          AND d#>'{slots,0,contiguousFreeMinutes}' = '30' AND d#>'{slots,0,score}' = '53.3',
+          'Shanghai scoring uses its own morning across UTC midnight under a different session zone') FROM q;
+SET LOCAL timezone = 'UTC';
+SELECT is(pg_temp.spans923(pg_temp.av923(windows =>
+          pg_temp.win923('2020-06-16T07:45:00+08:00','2020-06-16T08:15:00+08:00'),
+          zone => 'Asia/Shanghai')->'slots'),
+          ARRAY[tstzrange('2020-06-15 23:45Z','2020-06-16 00:15Z')],
+          'a single continuous candidate crosses database midnight');
+SELECT is(pg_temp.spans923(pg_temp.av923(windows =>
+          pg_temp.win923('2020-03-08T01:45:00-08:00','2020-03-08T03:15:00-07:00'),
+          zone => 'America/Los_Angeles')->'slots'),
+          ARRAY[tstzrange('2020-03-08 09:45Z','2020-03-08 10:15Z')],
+          'Los Angeles spring gap retains exactly thirty elapsed minutes');
+SELECT is(pg_temp.spans923(pg_temp.av923(windows =>
+          pg_temp.win923('2020-11-01T01:45:00-07:00','2020-11-01T01:15:00-08:00'),
+          zone => 'America/Los_Angeles')->'slots'),
+          ARRAY[tstzrange('2020-11-01 08:45Z','2020-11-01 09:15Z')],
+          'Los Angeles repeated hour orders by actual instant');
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(windows =>
+    pg_temp.win923('2020-06-16T09:45:00+05:45','2020-06-16T10:15:00+05:45'), zone => 'Asia/Kathmandu') AS d)
+SELECT ok(pg_temp.spans923(d->'slots') = ARRAY[tstzrange('2020-06-16 04:00Z','2020-06-16 04:30Z')]
+          AND d#>'{slots,0,score}' = '70',
+          'a fractional offset still ranks by the local midpoint') FROM q;
+
+-- SQL validates typed boundaries independently of the transport parser.
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(array_fill(NULL::bigint, ARRAY[32])) AS d)
+SELECT ok(jsonb_array_length(d#>'{windows,0,people}') = 33
+          AND (SELECT bool_and(pg_temp.withheld923(d,i) IS TRUE) FROM generate_series(1,32) AS n(i)),
+          'all 32 unresolved positions survive without lookup or suggestions') FROM q;
+SELECT ok(pg_temp.rejected923('BZ040', array_fill(NULL::bigint, ARRAY[33])), 'never truncate an oversized roster');
+SELECT ok(pg_temp.rejected923('BZ040', NULL), 'a missing array differs from a self-only request');
+SELECT ok(pg_temp.rejected923('BZ040', ARRAY[[923102,923103]]), 'reject nested rosters');
+SELECT ok(pg_temp.rejected923('BZ040', ARRAY[0]), 'reject zero IDs');
+SELECT ok(pg_temp.rejected923('BZ040', ARRAY[-1]), 'reject negative IDs');
+SELECT ok(pg_temp.rejected923('BZ040', ARRAY[923102,NULL,923102]), 'reject duplicate non-null IDs across a gap');
+SELECT ok(pg_temp.rejected923('BZ040', ARRAY[NULL,923101]), 'reject explicit self before GAL filtering');
+
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(windows =>
+    pg_temp.win923('2020-06-16T00:00:00Z','2020-06-17T02:00:00Z') ||
+    pg_temp.win923('2020-06-17T02:00:00Z','2020-06-17T02:30:00Z')) AS d)
+SELECT ok(jsonb_array_length(d->'windows') = 1 AND jsonb_array_length(d->'slots') = 20
+          AND d#>'{slots,0,contiguousFreeMinutes}' = '1560', 'a full 26 elapsed hours may be checked together') FROM q;
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(windows =>
+    pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T09:30:00Z') ||
+    pg_temp.win923('2020-06-16T09:30:00Z','2020-06-16T10:00:00Z') ||
+    pg_temp.win923('2020-06-17T09:00:00Z','2020-06-17T09:30:00Z') ||
+    pg_temp.win923('2020-06-18T09:00:00Z','2020-06-18T09:30:00Z') ||
+    pg_temp.win923('2020-06-19T09:00:00Z','2020-06-19T09:30:00Z') ||
+    pg_temp.win923('2020-06-22T09:00:00Z','2020-06-22T09:30:00Z') ||
+    pg_temp.win923('2020-06-24T08:30:00Z','2020-06-24T09:00:00Z')) AS d)
+SELECT ok(jsonb_array_length(d->'windows') = 7 AND jsonb_array_length(d->'slots') = 7
+          AND (SELECT count(DISTINCT slot->'windowIndex') FROM jsonb_array_elements(d->'slots') AS s(slot)
+                WHERE slot->'contiguousFreeMinutes' = '30') = 7,
+          'accept seven ordered windows, adjacency and exactly eight elapsed days, keeping blocks separate') FROM q;
+SELECT ok(pg_temp.rejected923('BZ040', windows => NULL), 'reject SQL null windows');
+SELECT ok(pg_temp.rejected923('BZ040', windows => '{}'), 'windows must be an array');
+SELECT ok(pg_temp.rejected923('BZ040', windows => '[]'), 'reject no windows');
+SELECT ok(pg_temp.rejected923('BZ040', windows => '[null]'), 'reject a null window');
+SELECT ok(pg_temp.rejected923('BZ040', windows => '[{"start":"2020-06-15T09:00:00Z"}]'), 'reject a missing endpoint');
+SELECT ok(pg_temp.rejected923('BZ040', windows => (
+            SELECT jsonb_agg(jsonb_build_object('start', t, 'end', t + interval '30 minutes') ORDER BY t)
+              FROM generate_series('2020-06-15 09:00Z'::timestamptz, '2020-06-22 09:00Z', interval '1 day') AS g(t))),
+          'reject an eighth window even when the span is valid');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T09:00:00Z')), 'reject zero duration windows');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T08:59:00Z')), 'reject reversed bounds');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T00:00:00Z','2020-06-17T02:01:00Z')), 'reject 26 hours plus one minute');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T09:30:00Z') ||
+          pg_temp.win923('2020-06-24T08:30:00Z','2020-06-24T09:01:00Z')), 'reject eight days plus one minute');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T09:30:00Z') ||
+          pg_temp.win923('2020-06-16T09:29:00Z','2020-06-16T10:00:00Z')), 'reject one minute of overlap');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-17T09:00:00Z','2020-06-17T09:30:00Z') ||
+          pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T09:30:00Z')), 'reject out-of-order windows');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T09:00:00','2020-06-16T09:30:00Z')), 'do not guess a missing offset');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T09:00:01Z','2020-06-16T09:30:00Z')), 'reject sub-minute precision');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-02-30T09:00:00Z','2020-03-01T09:30:00Z')), 'bad dates return a typed safe hint');
+SELECT ok(pg_temp.rejected923('BZ040', windows =>
+          pg_temp.win923('2020-06-16T09:00:00Z','infinity')), 'reject unbounded timestamps');
+SELECT ok(pg_temp.rejected923('BZ040', zone => 'Marker923/NoZone'), 'invalid zone returns a typed safe hint');
+SELECT ok(pg_temp.rejected923('BZ040', zone => NULL), 'do not default a missing zone');
+SELECT ok(pg_temp.rejected923('BZ040', minutes => NULL), 'do not default a missing duration');
+SELECT ok(pg_temp.rejected923('BZ040', minutes => 75), 'reject unsupported durations even on a 15-minute stride');
+WITH q AS MATERIALIZED (
+  SELECT n, pg_temp.av923(windows => pg_temp.win923('2020-06-16T09:00:00Z','2020-06-16T10:30:00Z'),
+                          minutes => n) AS d
+    FROM unnest(ARRAY[15,30,45,60,90]) AS v(n))
+SELECT ok(bool_and((d->'durationMinutes' = to_jsonb(n)
+          AND jsonb_array_length(d->'slots') = 1 + (90 - n) / 15
+          AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(d->'slots') AS s(slot)
+                           WHERE (slot->>'end')::timestamptz - (slot->>'start')::timestamptz
+                                 IS DISTINCT FROM n * interval '1 minute')) IS TRUE),
+          'five supported durations have the requested elapsed length and a fixed stride') FROM q;
+
+-- Both authenticated settings must match. Keep the first two arguments
+-- unchanged where the supplied settings alone are wrong, and vice versa.
+SELECT ok(pg_temp.rejected923('BZ002', actor => 923102), 'the actor parameter must match the verified caller');
+SELECT ok(pg_temp.rejected923('BZ002', mailbox => 923202), 'the account parameter must match the verified mailbox');
+SELECT ok(pg_temp.rejected923('BZ002', actor => NULL), 'a null caller cannot pass the actor check');
+SELECT ok(pg_temp.rejected923('BZ002', mailbox => NULL), 'a null account cannot pass the mailbox check');
+SET LOCAL app.current_user_id = '';
+SELECT ok(pg_temp.rejected923('BZ002'), 'no actor setting cannot fall back to mailbox ownership');
+SET LOCAL app.current_user_id = '923102';
+SELECT ok(pg_temp.rejected923('BZ002'), 'another actor setting cannot use the matching mailbox');
+SET LOCAL app.current_user_id = '923101';
+SET LOCAL app.current_mailbox_id = '';
+SELECT ok(pg_temp.rejected923('BZ002'), 'no mailbox setting cannot fall back to a user setting');
+SET LOCAL app.current_mailbox_id = '923202';
+SELECT ok(pg_temp.rejected923('BZ002'), 'another mailbox setting cannot use the matching actor');
+SELECT ok(pg_temp.rejected923('BZ002', mailbox => 923202),
+          'matching delegated scope and full mail access cannot replace organizer ownership');
+SET LOCAL app.current_user_id = '923102';
+SET LOCAL app.current_mailbox_id = '923299';
+SELECT ok(pg_temp.rejected923('BZ002', ARRAY[]::bigint[], mailbox => 923299, actor => 923102),
+          'the owner of a secondary mailbox cannot organize through it');
+SET LOCAL app.current_user_id = '923112';
+SET LOCAL app.current_mailbox_id = '923212';
+SELECT ok(pg_temp.rejected923('BZ002', mailbox => 923212, actor => 923112),
+          'a suspended primary mailbox denies the whole request');
+SET LOCAL app.current_user_id = '923106';
+SET LOCAL app.current_mailbox_id = '923206';
+SELECT ok(pg_temp.rejected923('BZ002', mailbox => 923206, actor => 923106),
+          'a disabled member cannot organize even with both settings');
+SET LOCAL app.current_user_id = '923110';
+SET LOCAL app.current_mailbox_id = '923201';
+SELECT ok(pg_temp.rejected923('BZ002', actor => 923110), 'a guest cannot organize through a member mailbox');
+SET LOCAL app.current_user_id = '923108';
+SET LOCAL app.current_mailbox_id = '923208';
+SELECT ok(pg_temp.rejected923('BZ002', mailbox => 923208, actor => 923108),
+          'calendar denial applies to the caller before resolving the roster');
+SET LOCAL app.current_user_id = '923101';
+SET LOCAL app.current_mailbox_id = '923201';
+RESET ROLE;
+
+SELECT ok(NOT EXISTS (
+  (SELECT * FROM av923_before EXCEPT SELECT * FROM av923_states)
+  UNION ALL
+  (SELECT * FROM av923_states EXCEPT SELECT * FROM av923_before)
+), 'successful, partial and rejected probes leave fixture events, calendar state and event journal unchanged');
+
+-- Contacts denial changes the target projection only. Restore it before
+-- comparing the owner-level delegation ladder in subsequent statements.
+INSERT INTO public.user_app_entitlements (user_id, app, enabled) VALUES (923101, 'contacts', false);
+SET LOCAL ROLE setjoin_app;
+WITH q AS MATERIALIZED (SELECT pg_temp.av923(ARRAY[923102,NULL,923103,923999]) AS d)
+SELECT ok(jsonb_array_length(d#>'{windows,0,people}') = 5
+          AND pg_temp.busy923(d,0) = ARRAY[
+            tstzrange('2020-06-15 09:00Z','2020-06-15 09:15Z'),
+            tstzrange('2020-06-15 10:45Z','2020-06-15 11:00Z')]
+          AND (SELECT bool_and(pg_temp.withheld923(d,i) IS TRUE) FROM generate_series(1,4) AS n(i)),
+          'without Contacts every additional position is equally unknown and self stays known') FROM q;
+SELECT is(jsonb_array_length(pg_temp.av923()->'slots'), 5, 'self-only scheduling survives Contacts denial');
+SELECT ok(pg_temp.rejected923('BZ040', ARRAY[923101]), 'Contacts denial does not bypass explicit-self validation');
+RESET ROLE;
+
+DELETE FROM public.user_app_entitlements WHERE user_id = 923101 AND app = 'contacts';
+UPDATE public.feature_toggles SET enabled = true WHERE key = 'sharing.defaults';
+SET LOCAL ROLE setjoin_app;
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923103])),
+          'turning sharing policy on with no grant withholds even a previously free person');
+RESET ROLE;
+INSERT INTO public.calendar_acls (calendar_id, user_id, permission) VALUES (923398, 923101, 'admin');
+SET LOCAL ROLE setjoin_app;
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923102])),
+          'a secondary-calendar-only grant cannot authorize owner availability');
+RESET ROLE;
+INSERT INTO public.calendar_acls (calendar_id, user_id, permission) VALUES (923302, 923101, 'freebusy');
+SET LOCAL ROLE setjoin_app;
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923102]), 1),
+          ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')],
+          'an explicit freebusy grant on the primary establishes coarse owner access');
+RESET ROLE;
+DELETE FROM public.calendar_acls WHERE calendar_id = 923302 AND user_id = 923101;
+SET LOCAL ROLE setjoin_app;
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923102])), 'revocation without a fallback invalidates a previous pick');
+RESET ROLE;
+
+INSERT INTO public.sharing_defaults (resource, owner_scope, owner_ref, audience, audience_ref, level, created_by)
+VALUES ('calendar', 'org', 923001, 'everyone', 923001, 'freebusy', 923102);
+SET LOCAL ROLE setjoin_app;
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923102]), 1),
+          ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')],
+          'an organization default restores access on the next request');
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923105])), 'a sharing default cannot override directory invisibility');
+RESET ROLE;
+INSERT INTO public.sharing_defaults (resource, owner_scope, owner_ref, audience, audience_ref, level, created_by)
+VALUES ('calendar', 'user', 923102, 'everyone', 923001, 'none', 923102);
+SET LOCAL ROLE setjoin_app;
+SELECT ok(pg_temp.withheld923(pg_temp.av923(ARRAY[923102])), 'an owner opt-out overrides the organization default');
+RESET ROLE;
+INSERT INTO public.calendar_acls (calendar_id, user_id, permission) VALUES (923302, 923101, 'read');
+SET LOCAL ROLE setjoin_app;
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923102]), 1),
+          ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')],
+          'an explicit primary calendar grant wins over an opt-out');
+RESET ROLE;
+DELETE FROM public.sharing_defaults
+ WHERE resource = 'calendar' AND owner_scope = 'user' AND owner_ref = 923102
+   AND audience = 'everyone' AND audience_ref = 923001;
+DELETE FROM public.calendar_acls WHERE calendar_id = 923302 AND user_id = 923101;
+SET LOCAL ROLE setjoin_app;
+SELECT is(pg_temp.busy923(pg_temp.av923(ARRAY[923102]), 1),
+          ARRAY[tstzrange('2020-06-15 09:15Z','2020-06-15 09:45Z')],
+          'revocation with a surviving organization default preserves known coverage');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;
