@@ -18,7 +18,7 @@ Owns Electron desktop shell and shared client Rust crates; webmail remains the s
     - [`capability-session` (`clients/rust/capability-session/`)](DOX.md#capability-session-clientsrustcapability-session)
     - [`guard-core` (`clients/rust/guard-core/`)](DOX.md#guard-core-clientsrustguard-core)
     - [`offline-core` (`clients/rust/offline-core/`) — app-agnostic offline substrate (offline #1a, created)](DOX.md#offline-core-clientsrustoffline-core--app-agnostic-offline-substrate-offline-1a-created)
-    - [`setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`](DOX.md#setjoin-agent-clientsrustsetjoin-agent--agent-access-cli-mcp-stdio-bridge--skillmd)
+    - [`setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`](DOX.md#setjoin-agent-clientsrustsetjoin-agent--agent-access-cli-mcp-stdio-bridge--skillmd) and local browser completion
     - [`mail-core` — REMOVED (C2)](DOX.md#mail-core--removed-c2)
 - [Work Guidance](DOX.md#work-guidance)
 - [Verification](DOX.md#verification)

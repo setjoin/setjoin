@@ -244,7 +244,7 @@
 		<div class="sd-add">
 			<Input label={t('calendar.share.add_email')} type="email" bind:value={newEmail} />
 			<Select
-				aria-label="access level"
+				aria-label={t('calendar.share.access_level')}
 				value={newLevel}
 				options={levelOptions}
 				onchange={(e: Event) => (newLevel = (e.currentTarget as HTMLSelectElement).value as CalendarShareLevel)}
@@ -265,7 +265,8 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
-		min-width: 24rem;
+		container-type: inline-size;
+		min-width: 0;
 	}
 	.share-section {
 		margin: 0;
@@ -294,6 +295,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
+		gap: var(--space-2);
 		padding: var(--space-2) var(--space-3);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-sm);
@@ -301,20 +303,29 @@
 	.sd-person {
 		display: flex;
 		flex-direction: column;
+		min-width: 0;
 	}
 	.sd-email {
 		color: var(--text-primary);
+		overflow-wrap: anywhere;
 	}
 	.sd-level {
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
 	}
 	.sd-add {
-		display: flex;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto auto;
 		gap: var(--space-2);
-		align-items: flex-end;
+		align-items: end;
 		border-top: 1px solid var(--border-subtle);
 		padding-top: var(--space-3);
+	}
+
+	@container (max-width: 384px) {
+		.sd-add {
+			grid-template-columns: minmax(0, 1fr);
+		}
 	}
 	.sd-default {
 		display: flex;

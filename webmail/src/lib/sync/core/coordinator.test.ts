@@ -732,4 +732,85 @@ describe('SyncCoordinator core', () => {
 		expect(order).toEqual(['wipe-start', 'wipe-end', 'purge-scope']);
 		coord.dispose();
 	});
+	it('fires onMailboxInvalidated synchronously before asynchronous purge while preserving onScopeRevoked ordering', async () => {
+		const coordinator = new SyncCoordinator();
+		const events: string[] = [];
+		const invalidationArgs: unknown[][] = [];
+		const purgeStarted = Promise.withResolvers<void>();
+		const purgeGate = Promise.withResolvers<void>();
+		const scope = { kind: 'mailbox' as const, id: 'mailbox-a-923' };
+
+		coordinator.register({
+			consumerId: 'mail-923-a',
+			scope,
+			runDeltaStep: async () => ({ kind: 'complete' }),
+			purgeScopeCache: async () => {
+				events.push('purge-start');
+				purgeStarted.resolve();
+				await purgeGate.promise;
+				events.push('purge-end');
+			},
+		});
+		coordinator.onMailboxInvalidated((...args: unknown[]) => {
+			invalidationArgs.push(args);
+			events.push('mailbox-invalidated');
+		});
+		coordinator.onScopeRevoked(() => {
+			events.push('scope-revoked-observer');
+		});
+
+		const revokePromise = coordinator.handleScopeRevoked({
+			scopeKind: 'mailbox',
+			scopeId: 'mailbox-a-923',
+			reason: 'removed',
+		});
+		expect(invalidationArgs).toEqual([[]]);
+		expect(events).toEqual(['mailbox-invalidated']);
+
+		await purgeStarted.promise;
+		expect(events).toEqual(['mailbox-invalidated', 'purge-start']);
+		purgeGate.resolve();
+		await revokePromise;
+		expect(events).toEqual([
+			'mailbox-invalidated',
+			'purge-start',
+			'purge-end',
+			'scope-revoked-observer',
+		]);
+		coordinator.dispose();
+	});
+
+	it('notifies onMailboxInvalidated only for validated mailbox scope revocations', async () => {
+		const coordinator = new SyncCoordinator();
+		const invalidations: unknown[][] = [];
+		const unsubscribe = coordinator.onMailboxInvalidated((...args: unknown[]) => {
+			invalidations.push(args);
+		});
+
+		await coordinator.handleScopeRevoked({ scopeKind: 'channel', scopeId: 'channel-923' });
+		await coordinator.handleScopeRevoked({ scopeKind: 'space', scopeId: 'space-923' });
+		await coordinator.handleScopeRevoked({ scopeKind: 'mailbox' });
+		await coordinator.handleScopeRevoked({ scopeKind: 'bogus-domain', scopeId: 'scope-923' });
+		expect(invalidations).toEqual([]);
+
+		await coordinator.handleScopeRevoked({ scopeKind: 'mailbox', scopeId: 'mailbox-b-923' });
+		expect(invalidations).toEqual([[]]);
+		unsubscribe();
+		coordinator.dispose();
+	});
+
+	it('cleans up onMailboxInvalidated subscribers when unsubscribed', async () => {
+		const coordinator = new SyncCoordinator();
+		let invalidations = 0;
+		const unsubscribe = coordinator.onMailboxInvalidated(() => {
+			invalidations += 1;
+		});
+
+		await coordinator.handleScopeRevoked({ scopeKind: 'mailbox', scopeId: 'mailbox-a-923' });
+		expect(invalidations).toBe(1);
+		unsubscribe();
+		await coordinator.handleScopeRevoked({ scopeKind: 'mailbox', scopeId: 'mailbox-b-923' });
+		expect(invalidations).toBe(1);
+		coordinator.dispose();
+	});
 });

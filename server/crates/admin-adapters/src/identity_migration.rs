@@ -472,6 +472,21 @@ pub(crate) async fn handle(
             _ => c.problem(500, "delete failed", &id),
         };
     }
+    if r.method() == Method::GET
+        && r.uri().path() == "/auth/me/migration"
+        && r.uri().query() == Some("projection=latest")
+    {
+        let value =
+            match setjoin_identity::self_service::migration_receipt::latest(factory, principal)
+                .await
+            {
+                Ok(Some(value)) => value,
+                Ok(None) => "{\"projection\":\"latest\",\"status\":\"none\"}\n".into(),
+                Err(_) => return c.problem(500, "database error", &id),
+            };
+        // The shared JSON responder sets one Cache-Control: no-store header.
+        return crate::jmap::reply::response(value, c.identity.proto, id);
+    }
     match setjoin_identity::self_service::migration_status(factory, principal).await {
         Ok(Some(value)) => crate::jmap::reply::response(value, c.identity.proto, id),
         Ok(None) => {

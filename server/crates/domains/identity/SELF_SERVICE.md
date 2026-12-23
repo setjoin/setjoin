@@ -109,6 +109,32 @@ cancelled jobs. Omit sealed configuration. History deletion removes
 only owned completed, failed and cancelled jobs and cascades their
 source records. Repeated deletion can return a zero count.
 
+### Latest migration receipt
+
+Only `GET /auth/me/migration?projection=latest` with that exact raw query opts in.
+`HEAD`, other selectors and combined parameters retain the existing response.
+The reader uses the same verified principal and returns one owned job. Pending,
+testing, fetching, importing and paused jobs take precedence over terminal jobs.
+Within each group, newest creation time wins, then greatest ID. A successful
+response carries `Cache-Control: no-store`. An empty history yields
+`{"projection":"latest","status":"none"}`. A job yields exactly `projection`,
+`status`, a positive decimal string `id`, `sources` and `progress`. A failed query
+or invalid job identity returns an error. A browser talking to an older server
+must never infer completion from disappearance.
+
+`sources` lists distinct values in `imap`, `ics`, `vcf`, `ews`, `m365` order. The reader
+splits on `|` and trims each part. An empty or unrecognized part, or a source over
+128 bytes, makes the entire list unknown (`[]`). Exchange categories do not
+establish a component breakdown.
+
+`progress` contains only available nonnegative safe integer counters from
+`connector.items_done`, `connector.items_failed`, `connector.imported`,
+`ics.imported`, `ics.skipped`, `vcf.imported` and `vcf.skipped`. Empty categories
+are omitted. The whole object can be empty. Missing counts remain unknown.
+The connector reports no trustworthy total, so it cannot establish a percentage.
+
+### Migration controls
+
 Cancel selects the newest active or paused job. Pause selects a fetching
 or importing job. Resume selects a paused job. Cancel acknowledges the
 signal with 204 and pause or resume with 202. The worker owns subsequent

@@ -1119,9 +1119,8 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public;
 
 SELECT public.apply_worker_ownership('public.calendar_check_conflict(bigint,bigint,timestamptz,timestamptz,bigint,bigint)'::regprocedure);
 
--- calendar_find_free_slots: ranked free time slots for a group of attendees.
--- Given a date range, desired meeting duration, and working hours, finds all
--- time slots where every attendee is free and ranks them by preference score.
+-- calendar_find_free_slots: rank free times ahead of conflicts for the
+-- requested mailboxes. The full-day pair preserves a client-clipped window.
 CREATE OR REPLACE FUNCTION calendar_find_free_slots(
   p_mailbox_id        BIGINT,
   p_user_ids          BIGINT[],
@@ -1145,6 +1144,7 @@ DECLARE
   v_slot_count     INT := 0;
   v_score          FLOAT;
   v_now            TIMESTAMPTZ := NOW();
+  v_full_day       CONSTANT BOOLEAN := p_working_start = TIME '00:00' AND p_working_end = TIME '24:00';
   v_day_start      TIMESTAMPTZ;
   v_day_end        TIMESTAMPTZ;
   v_day            DATE;
@@ -1179,10 +1179,16 @@ BEGIN
         AND v_slot_count < p_max_slots * 10 LOOP
     v_slot_end := v_slot_candidate + (p_duration_minutes || ' minutes')::INTERVAL;
 
-    -- Only consider slots within working hours on each day
-    v_day := v_slot_candidate::DATE;
-    v_day_start := (v_day + p_working_start)::TIMESTAMPTZ;
-    v_day_end := (v_day + p_working_end)::TIMESTAMPTZ;
+    -- #923: a workday clipped in the caller's zone can cross database
+    -- midnight. Use the same bounds for admission and the free block.
+    IF v_full_day THEN
+      v_day_start := p_start;
+      v_day_end := p_end;
+    ELSE
+      v_day := v_slot_candidate::DATE;
+      v_day_start := (v_day + p_working_start)::TIMESTAMPTZ;
+      v_day_end := (v_day + p_working_end)::TIMESTAMPTZ;
+    END IF;
 
     IF v_slot_candidate >= v_day_start AND v_slot_end <= v_day_end THEN
       v_conflict_count := 0;
@@ -1231,7 +1237,8 @@ BEGIN
           COALESCE(
             MAX((ivl->>'end')::TIMESTAMPTZ) FILTER (
               WHERE (ivl->>'status') != 'free'
-                AND (ivl->>'end')::TIMESTAMPTZ < v_slot_candidate
+                AND ((ivl->>'end')::TIMESTAMPTZ < v_slot_candidate
+                     OR (v_full_day AND (ivl->>'end')::TIMESTAMPTZ = v_slot_candidate))
             ),
             v_day_start
           )
@@ -1239,8 +1246,16 @@ BEGIN
         FROM jsonb_array_elements(v_free_busy) AS ub,
              jsonb_array_elements(ub->'intervals') AS vi(ivl);
 
-        v_block_min := EXTRACT(EPOCH FROM (COALESCE(v_block_end, v_day_end) -
-                                           COALESCE(v_block_start, v_day_start)))::INT / 60;
+        IF v_full_day THEN
+          -- A continuous window can span decades. Convert to whole minutes
+          -- before narrowing to the legacy integer field.
+          v_block_min := LEAST(2147483647, TRUNC(
+            (EXTRACT(EPOCH FROM v_block_end) - EXTRACT(EPOCH FROM v_block_start)) / 60
+          ))::INT;
+        ELSE
+          v_block_min := EXTRACT(EPOCH FROM (COALESCE(v_block_end, v_day_end) -
+                                             COALESCE(v_block_start, v_day_start)))::INT / 60;
+        END IF;
 
         -- Score: prefer mid-morning (9–11 = highest), proximity to now, contiguous block size
         v_score := 0.0;
