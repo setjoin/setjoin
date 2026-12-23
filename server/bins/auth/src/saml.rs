@@ -118,7 +118,7 @@ impl AuthServer {
         }
         match reg.authorization(req.uri().path_and_query().map_or("/",|v|v.as_str()), purpose, flow) {
             Ok(flow)=>match flow.post {
-                Some(html)=>finish_response(Response::builder().status(200).header("content-type","text/html").header("content-security-policy","default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;").header("set-cookie",flow.cookie), body(if req.method()==Method::HEAD{String::new()}else{html})),
+                Some(html)=>finish_response(Response::builder().status(200).header("content-type","text/html").header("content-security-policy","default-src 'none'; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE=';").header("referrer-policy","no-referrer").header("set-cookie",flow.cookie), body(if req.method()==Method::HEAD{String::new()}else{html})),
                 None=>finish_response(Response::builder().status(302).header("location",flow.location).header("set-cookie",flow.cookie), body("")),
             },
             Err(_)=>Self::failure(500,"SAML authentication failed",req.uri().path())
@@ -560,7 +560,27 @@ impl AuthServer {
                 .await;
             let next = format!("{}?token={token}", reg.link_complete_path());
             let page = format!(
-                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={next}\"></head><body><a href=\"{next}\">Continue</a></body></html>"
+                r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="0;url={next}">
+<title>Continue linking your account</title>
+</head>
+<body>
+<main>
+<h1>Continue linking your account</h1>
+<p>If this page does not continue automatically, use the link below.</p>
+<svg width="9em" height="4em">
+<a href="{next}" aria-label="Continue">
+<rect x=".5em" y=".5em" width="8em" height="3em" rx=".375em" fill="Canvas" stroke="LinkText" stroke-width="2"/>
+<text x="50%" y="50%" dy=".35em" text-anchor="middle" fill="LinkText">Continue</text>
+</a>
+</svg>
+</main>
+</body>
+</html>"#
             );
             let mut reply = finish_response(
                 Response::builder()

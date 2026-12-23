@@ -187,7 +187,7 @@
 	.sj-version-code {
 		font-size: var(--text-sm);
 		font-family: var(--font-mono);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		background: var(--surface-sunken);
 		padding: 4px 12px;
 		border-radius: var(--radius-sm);
@@ -208,7 +208,7 @@
 	.sj-status-label {
 		font-size: var(--text-xs);
 		font-weight: 500;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 	}
@@ -259,6 +259,6 @@
 	.sj-link-item:hover { background: var(--surface-hover); }
 	.sj-link-arrow { font-size: 18px; }
 
-	.sj-loading { color: var(--text-tertiary); text-align: center; }
+	.sj-loading { color: var(--text-caption); text-align: center; }
 	.sj-error { color: var(--danger-fg); }
 </style>

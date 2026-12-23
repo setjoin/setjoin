@@ -288,7 +288,7 @@ describe('Calendar Page - Loading States', () => {
 
 		// Accept button should show loading text
 		await waitFor(() => {
-			expect(screen.getByText('Responding...')).toBeTruthy();
+			expect(screen.getByRole('button', { name: 'Responding…' })).toBeDisabled();
 		});
 
 		// Resolve the RSVP
@@ -296,7 +296,7 @@ describe('Calendar Page - Loading States', () => {
 
 		// Button should re-enable
 		await waitFor(() => {
-			expect(screen.queryByText('Responding...')).toBeFalsy();
+			expect(screen.queryByText('Responding…')).toBeNull();
 		});
 	});
 
@@ -319,13 +319,13 @@ describe('Calendar Page - Loading States', () => {
 		await fireEvent.click(tentativeBtn);
 
 		await waitFor(() => {
-			expect(screen.getByText('Responding...')).toBeTruthy();
+			expect(screen.getByRole('button', { name: 'Responding…' })).toBeDisabled();
 		});
 
 		fetcher.resolveRsvp();
 
 		await waitFor(() => {
-			expect(screen.queryByText('Responding...')).toBeFalsy();
+			expect(screen.queryByText('Responding…')).toBeNull();
 		});
 	});
 
@@ -348,13 +348,13 @@ describe('Calendar Page - Loading States', () => {
 		await fireEvent.click(declineBtn);
 
 		await waitFor(() => {
-			expect(screen.getByText('Responding...')).toBeTruthy();
+			expect(screen.getByRole('button', { name: 'Responding…' })).toBeDisabled();
 		});
 
 		fetcher.resolveRsvp();
 
 		await waitFor(() => {
-			expect(screen.queryByText('Responding...')).toBeFalsy();
+			expect(screen.queryByText('Responding…')).toBeNull();
 		});
 	});
 

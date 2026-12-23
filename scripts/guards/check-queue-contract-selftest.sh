@@ -9,6 +9,7 @@
 #   2. a fake non-waived table WITH all 4 cols      → guard exits 0.
 #   3. a fake table whose only gap is a WAIVED name → guard exits 0.
 #   4. settle_job.sql absent                         → guard exits 1.
+#   5. large split declarations, with and without the final column.
 # ──────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -62,6 +63,34 @@ SQL
 if run "$TMP/c4/db" "$TMP/c4/red"; then
   bad "missing settle_job — guard did NOT fail"; sed 's/^/        /' "$TMP/out"
 else pass "missing settle_job reducer — caught"; fi
+
+# Case 5 — early matches with more data than a pipe can buffer. All but
+# the last column are shared by the positive and negative controls.
+mkdir -p "$TMP/c5/db"; mk_reducer "$TMP/c5/red"
+cat > "$TMP/c5/db/V001__create.sql" <<'SQL'
+CREATE TABLE public.large_queue (id bigint, status text, attempt_count int);
+ALTER TABLE public.large_queue ADD COLUMN next_attempt_at timestamptz;
+SQL
+awk 'BEGIN {
+  for (i = 0; i < 24576; i++)
+    print "ALTER TABLE public.large_queue ALTER COLUMN id SET DEFAULT " i ";"
+}' > "$TMP/c5/db/V002__defaults.sql"
+run "$TMP/c5/db" "$TMP/c5/red"
+rc=$?
+if [ "$rc" -eq 1 ] && grep -Fxq "  CONTRACT VIOLATION: table 'large_queue' is missing: last_error" "$TMP/out"; then
+  pass "large table names only the missing column"
+else
+  bad "large table should report only last_error"; sed 's/^/        /' "$TMP/out"
+fi
+
+cat > "$TMP/c5/db/V003__complete.sql" <<'SQL'
+ALTER TABLE public.large_queue ADD COLUMN last_error text;
+SQL
+if run "$TMP/c5/db" "$TMP/c5/red" && ! grep -qi 'broken pipe' "$TMP/out"; then
+  pass "large table with columns across migrations passes"
+else
+  bad "large compliant table should pass without a pipe failure"; sed 's/^/        /' "$TMP/out"
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "==> queue-contract guard self-test FAILED"; exit 1

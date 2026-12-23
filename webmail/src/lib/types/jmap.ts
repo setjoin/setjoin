@@ -78,7 +78,8 @@ export interface JmapSession {
   username: string;
   capabilities: Record<string, unknown>;
   branding?: BrandingConfig;
-  purgeConfig?: { deletedPurgeDays: number; spamPurgeDays: number };
+  /** Missing deleted-mail days are unknown. An explicit zero means configured off. */
+  purgeConfig?: { deletedPurgeDays?: number; spamPurgeDays: number };
   effectiveCapabilities?: EffectiveCapabilitiesPayload;
   dengbao?: { sodMode: boolean; sodClass: string };
   /** Org-configured IT helpdesk email (system_config: help_email). Present only when set. */
@@ -133,6 +134,7 @@ export const JMAP_METHOD_NAME_LIST = [
   "CalendarEvent/rsvp",
   "CalendarEvent/counter",
   "CalendarEvent/queryFreeSlots",
+  "CalendarEvent/queryAvailability",
   "Calendar/getShared",
   "CalendarEvent/getShared",
   "Calendar/shareGet",
@@ -237,6 +239,11 @@ export interface JmapMethodResponse {
   >;
   notUpdated?: Record<string, { type: string; description: string }>;
   notDestroyed?: Record<string, { type: string; description: string }>;
+  /** Email/recover and Email/purge report successes and refusals per message. */
+  recovered?: string[];
+  notRecovered?: Record<string, { type: string }>;
+  purged?: string[];
+  notPurged?: Record<string, { type: string }>;
   total?: number;
   position?: number;
   /** Method-level error envelope (the gateway returns name "error" with these). */
@@ -491,6 +498,48 @@ export interface EventAttendee {
   participationStatus?: string;
 }
 
+export interface AvailabilityInterval {
+  start: string;
+  end: string;
+}
+
+export interface AvailabilityKnownPerson {
+  index: number;
+  state: "known";
+  busy: AvailabilityInterval[];
+}
+
+export interface AvailabilityUnknownPerson {
+  index: number;
+  state: "unknown";
+}
+
+export type AvailabilityPerson = AvailabilityKnownPerson | AvailabilityUnknownPerson;
+
+export interface AvailabilityWindow extends AvailabilityInterval {
+  people: AvailabilityPerson[];
+}
+
+export interface AvailabilitySlot extends AvailabilityInterval {
+  windowIndex: number;
+  score: number;
+  contiguousFreeMinutes: number;
+  conflictCount: number;
+}
+
+export interface AvailabilityQuery {
+  personIds: (string | null)[];
+  windows: AvailabilityInterval[];
+  durationMinutes: number;
+  timeZone: string;
+}
+
+export interface AvailabilityResult {
+  accountId: string;
+  durationMinutes: number;
+  windows: AvailabilityWindow[];
+  slots: AvailabilitySlot[];
+}
 export interface CalendarEvent {
   id: string;
   calendarId: string;

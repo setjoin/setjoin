@@ -394,6 +394,44 @@ describe('CommandPalette', () => {
 		expect(css).not.toMatch(/var\(--[a-z0-9-]+,\s*[^)]+\)/);
 		expect(css).toContain('var(--tracking-caps)');
 	});
+
+	it('navigates to the first auth console page from the auth admin command', async () => {
+		user.set({ email: 'operator@example.test', isAdmin: true, hasMailbox: false });
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 's1',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'operator@example.test',
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['auth'], permissions: [] },
+				},
+			},
+			effectiveCapabilities: {
+				apps: {
+					mail: false,
+					calendar: false,
+					contacts: false,
+					tasks: false,
+					approvals: false,
+					drive: false,
+					chat: false,
+					meet: false,
+				},
+				features: {},
+			},
+		} as never);
+		const onClose = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose });
+
+		await fireEvent.click(screen.getByText('Auth admin'));
+		expect(gotoMock).toHaveBeenCalledWith('/admin/users');
+		expect(onClose).toHaveBeenCalled();
+	});
 });
 
 describe('CommandPalette welcome-tour command', () => {

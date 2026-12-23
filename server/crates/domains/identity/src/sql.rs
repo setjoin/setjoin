@@ -1609,6 +1609,62 @@ pub const SELF_SERVICE_L177: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const SELF_SERVICE_LATEST_RECEIPT: SqlContract = SqlContract {
+    id: "identity.self_service_latest_receipt",
+    domain: "identity",
+    sql: "SELECT migration_jobs.id, migration_jobs.status,
+            CASE WHEN octet_length(migration_jobs.source_type) <= 128 THEN migration_jobs.source_type END AS source_type,
+            CASE WHEN jsonb_typeof(migration_jobs.progress #> ARRAY['connector','items_done']) = 'number'
+                 AND length(migration_jobs.progress #>> ARRAY['connector','items_done']) <= 16
+                 THEN migration_jobs.progress #>> ARRAY['connector','items_done']
+            END AS connector_items_done,
+            CASE WHEN jsonb_typeof(migration_jobs.progress #> ARRAY['connector','items_failed']) = 'number'
+                 AND length(migration_jobs.progress #>> ARRAY['connector','items_failed']) <= 16
+                 THEN migration_jobs.progress #>> ARRAY['connector','items_failed']
+            END AS connector_items_failed,
+            CASE WHEN jsonb_typeof(migration_jobs.progress #> ARRAY['connector','imported']) = 'number'
+                 AND length(migration_jobs.progress #>> ARRAY['connector','imported']) <= 16
+                 THEN migration_jobs.progress #>> ARRAY['connector','imported']
+            END AS connector_imported,
+            CASE WHEN jsonb_typeof(migration_jobs.progress #> ARRAY['ics','imported']) = 'number'
+                 AND length(migration_jobs.progress #>> ARRAY['ics','imported']) <= 16
+                 THEN migration_jobs.progress #>> ARRAY['ics','imported']
+            END AS ics_imported,
+            CASE WHEN jsonb_typeof(migration_jobs.progress #> ARRAY['ics','skipped']) = 'number'
+                 AND length(migration_jobs.progress #>> ARRAY['ics','skipped']) <= 16
+                 THEN migration_jobs.progress #>> ARRAY['ics','skipped']
+            END AS ics_skipped,
+            CASE WHEN jsonb_typeof(migration_jobs.progress #> ARRAY['vcf','imported']) = 'number'
+                 AND length(migration_jobs.progress #>> ARRAY['vcf','imported']) <= 16
+                 THEN migration_jobs.progress #>> ARRAY['vcf','imported']
+            END AS vcf_imported,
+            CASE WHEN jsonb_typeof(migration_jobs.progress #> ARRAY['vcf','skipped']) = 'number'
+                 AND length(migration_jobs.progress #>> ARRAY['vcf','skipped']) <= 16
+                 THEN migration_jobs.progress #>> ARRAY['vcf','skipped']
+            END AS vcf_skipped
+        FROM migration_jobs
+        WHERE migration_jobs.user_id = $1
+        ORDER BY CASE WHEN migration_jobs.status IN ('pending','testing','fetching','importing','paused') THEN 0 ELSE 1 END,
+                 migration_jobs.created_at DESC, migration_jobs.id DESC
+        LIMIT 1",
+    params: &[Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SELF_MIGRATION_HISTORY_DELETE: SqlContract = SqlContract {
     id: "identity.self_migration_history_delete",
     domain: "identity",
@@ -2534,6 +2590,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     SELF_SERVICE_L150,
     SELF_SERVICE_L164,
     SELF_SERVICE_L177,
+    SELF_SERVICE_LATEST_RECEIPT,
     SELF_MIGRATION_HISTORY_DELETE,
     SELF_SERVICE_L210,
     SELF_SERVICE_L216,

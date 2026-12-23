@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { t } from '$lib/i18n';
 	import { onMount } from 'svelte';
 	import { parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
@@ -161,7 +162,7 @@
 	<div class="card" style="margin-bottom:1.5rem">
 		<div class="card-header">Global Policies</div>
 		<div class="card-body">
-			<p style="color:var(--text-tertiary); font-size:var(--text-sm); margin-bottom:0.75rem">
+			<p style="color:var(--text-caption); font-size:var(--text-sm); margin-bottom:0.75rem">
 				Global policies apply to all devices unless overridden by group or per-device policies.
 			</p>
 
@@ -188,14 +189,14 @@
 				<tbody>
 					{#if globalPolicies.length === 0}
 						<tr>
-							<td colspan="4" style="color:var(--text-tertiary)">No global policies configured.</td>
+							<td colspan="4" style="color:var(--text-caption)">No global policies configured.</td>
 						</tr>
 					{:else}
 						{#each globalPolicies as p (p.policy_key)}
 							<tr>
 								<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{p.policy_key}</td>
 								<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{p.policy_value}</td>
-								<td style="font-size:var(--text-xs); color:var(--text-tertiary)">
+								<td style="font-size:var(--text-xs); color:var(--text-caption)">
 									{p.updated_at ? new Date(p.updated_at as string).toLocaleString() : '–'}
 								</td>
 								<td>
@@ -215,16 +216,19 @@
 	<div class="card">
 		<div class="card-header">Group Policies</div>
 		<div class="card-body">
-			<p style="color:var(--text-tertiary); font-size:var(--text-sm); margin-bottom:0.75rem">
+			<p style="color:var(--text-caption); font-size:var(--text-sm); margin-bottom:0.75rem">
 				Group policies apply to devices belonging to specific departments, roles, or domains.
 			</p>
 
-			<div class="policy-add" style="display:flex; gap:0.5rem; margin-bottom:1rem; flex-wrap:wrap;">
-				<select class="input" style="width:auto" bind:value={newGroupType}>
-					<option value="department">Department</option>
-					<option value="role">Role</option>
-					<option value="domain">Domain</option>
-				</select>
+			<div class="policy-add" style="display:flex; gap:0.5rem; margin-bottom:1rem; flex-wrap:wrap; align-items: end;">
+				<label class="sj-filter-field" for="policies-target-type">
+					<span>{t('admin.filter.target_type')}</span>
+					<select id="policies-target-type" class="input" style="width:auto" bind:value={newGroupType}>
+						<option value="department">Department</option>
+						<option value="role">Role</option>
+						<option value="domain">Domain</option>
+					</select>
+				</label>
 				<input class="input" type="number" placeholder="Group ID" bind:value={newGroupId}
 					min={1} style="width:120px" />
 				<input class="input" type="text" placeholder="Policy key"
@@ -251,7 +255,7 @@
 				<tbody>
 					{#if groupPolicies.length === 0}
 						<tr>
-							<td colspan="6" style="color:var(--text-tertiary)">No group policies configured.</td>
+							<td colspan="6" style="color:var(--text-caption)">No group policies configured.</td>
 						</tr>
 					{:else}
 						{#each groupPolicies as p (`${p.group_type}:${p.group_id}:${p.policy_key}`)}
@@ -260,7 +264,7 @@
 								<td style="font-family:var(--font-mono)">{p.group_id}</td>
 								<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{p.policy_key}</td>
 								<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{p.policy_value}</td>
-								<td style="font-size:var(--text-xs); color:var(--text-tertiary)">
+								<td style="font-size:var(--text-xs); color:var(--text-caption)">
 									{p.updated_at ? new Date(p.updated_at as string).toLocaleString() : '–'}
 								</td>
 								<td>
@@ -280,7 +284,7 @@
 <style>
 	.subtitle {
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin-top: 0.15rem;
 	}
 	.header-actions { display: flex; align-items: center; gap: 1rem; }

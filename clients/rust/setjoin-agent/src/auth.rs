@@ -459,7 +459,25 @@ fn wait_for_oauth_callback(server: &Server, expected_state: &str) -> Result<Stri
                     ));
                 };
                 let mut resp = Response::from_string(
-                    "<html><body><h1>Setjoin authorization complete</h1><p>You may close this tab.</p></body></html>",
+                    r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Setjoin authorization complete</title>
+<style>
+body { margin: 0; font: 1rem/1.5 system-ui, sans-serif; color: #20212a; background: #fff; }
+main { max-width: 32rem; margin: 8vh auto; padding: 0 20px; overflow-wrap: anywhere; }
+h1 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 16px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Setjoin authorization complete</h1>
+<p>You may close this tab.</p>
+</main>
+</body>
+</html>"#,
                 )
                 .with_status_code(StatusCode(200));
                 if let Ok(hdr) = Header::from_bytes(b"Content-Type", b"text/html; charset=utf-8") {

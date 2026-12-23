@@ -121,7 +121,7 @@
 	}
 	.sj-explainer__chevron {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 	.sj-explainer__body {
 		padding: 12px 14px;
@@ -149,7 +149,7 @@
 	}
 	.sj-explainer__wins {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		padding-inline-start: 8px;
 	}
 	.sj-explainer__gate {
@@ -161,7 +161,7 @@
 	.sj-explainer__and {
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 	.sj-explainer__gate-caption,
 	.sj-explainer__window-math {
