@@ -66,6 +66,9 @@
 	// behind a typed dispatch()→Snapshot seam. The page keeps only the toast/undo
 	// copy + the compose hand-offs + the DOM glue.
 	const store = new InboxStore();
+	// Discovery and the initial mailbox read precede the first query. Do
+	// not present a genuine empty result before that query has completed.
+	let initialLoad = $state(true);
 	const actionStore = new EmailActionStore(store);
 	const tourHost = getContext<TourHostContext>(TOUR_HOST_CONTEXT);
 	tourHost?.setInboxReadiness('loading');
@@ -1189,6 +1192,8 @@
 			store.onAfterPushReload = restoreDeepLink;
 		} catch (e) {
 			store.error = parseError(e).message;
+		} finally {
+			initialLoad = false;
 		}
 	});
 
@@ -1432,7 +1437,7 @@
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
-			zeroResults={!store.loading && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
+			zeroResults={!initialLoad && !store.loading && store.totalEmails === 0 && store.rawSearch.trim() === store.appliedSearch}
 			onEdit={(raw) => (store.rawSearch = raw)}
 			onApply={applySearchIntent}
 		/>
@@ -1527,7 +1532,7 @@
 				viewMode={store.effectiveViewMode}
 				selectedId={store.selectedEmail?.id ?? null}
 				tags={store.mailboxes}
-				loading={store.loading}
+				loading={initialLoad || store.loading}
 				loadingMore={store.loadingMore}
 				hasMore={store.hasMore}
 				remaining={store.totalEmails - store.currentPosition}

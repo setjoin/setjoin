@@ -365,6 +365,33 @@ describe('ComposeScreen', () => {
 			expect(document.querySelector('.tiptap-editor')).toHaveTextContent('Pending exit body');
 			expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull();
 		});
+		it('requires a fresh choice when the user reopens the prompt before a save settles', async () => {
+			await mountDraft();
+			vi.useFakeTimers();
+			await editDraft('Same subject', 'Same body');
+			const acknowledged = deferred<JmapMethodResponse>();
+			emailSetMock.mockReturnValueOnce(acknowledged.promise);
+			const close = () => fireEvent.click(screen.getByLabelText('Close'));
+			await close();
+			const prompt = () => within(screen.getByRole('dialog', { name: 'Unsaved draft' }));
+			await fireEvent.click(prompt().getByRole('button', { name: 'Save and close' }));
+			await vi.advanceTimersByTimeAsync(0);
+			await fireEvent.click(prompt().getByRole('button', { name: 'Keep editing' }));
+			await tick();
+			expect(screen.getByRole('button', { name: 'Discard' })).toBeDisabled();
+			await close();
+			expect(prompt().getByRole('status')).toHaveTextContent('Saving draft');
+			acknowledged.resolve({ created: { 'draft-1': { id: 'saved-while-reconsidering' } } });
+			await vi.advanceTimersByTimeAsync(0);
+			await tick();
+			const save = prompt().getByRole('button', { name: 'Save and close' });
+			expect(save).toBeEnabled();
+			await fireEvent.click(save);
+			expect(get(composeStore).sessions).toHaveLength(0);
+			expect(emailSetMock).toHaveBeenCalledTimes(1);
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+		});
+
 		it('restores and focuses a dirty minimized draft through tick while another compose stays mounted', async () => {
 			await mountDraft('draft-exit-minimized-focus');
 			await editDraft('Minimized dirty subject', 'Minimized dirty body');

@@ -111,6 +111,7 @@
 	let exitPromptOpen = $state(false);
 	let exitSaveBusy = $state(false);
 	let exitSaveOutcome = $state<'idle' | 'failed' | 'unknown' | 'blocked'>('idle');
+	let exitCloseIntent = 0;
 	let exitKeepEditingWrap = $state<HTMLSpanElement | null>(null);
 
 
@@ -592,7 +593,7 @@
 		if (isMax && !wasOpen) {
 			previousFocus = (typeof document !== 'undefined' ? (document.activeElement as HTMLElement) : null);
 			tick().then(() => {
-				if (exitPromptOpen || exitSaveBusy || hasActiveEscapeLayer()) return;
+				if (exitPromptOpen || hasActiveEscapeLayer()) return;
 				if (!session || session.minimized || closed) return;
 				document.getElementById(`${uid}-to`)?.focus();
 			});
@@ -665,10 +666,10 @@
 
 	function requestClose(source: 'escape' | 'close' | 'dock') {
 		const currentSession = session;
-		if (!currentSession || closed || exitPromptOpen || exitSaveBusy || !mountedLogin()) return;
+		if (!currentSession || closed || exitPromptOpen || !mountedLogin()) return;
 		// A confirmed draft has no local text to discard. Submission state
 		// remains attached to the original draft aliases after close.
-		if (!isDirty() && !compose.draftSaving && !compose.uploading && !compose.draftSaveError && !localSaveError) {
+		if (!isDirty() && !exitSaveBusy && !compose.draftSaving && !compose.uploading && !compose.draftSaveError && !localSaveError) {
 			composeStore.close(currentSession.id);
 			return;
 		}
@@ -677,22 +678,24 @@
 			draftTimer = null;
 		}
 		if (exitSaveOutcome === 'blocked') exitSaveOutcome = 'idle';
+		// A save can finish after Keep editing or Minimize and a second close
+		// request. That old completion can update save status, but cannot close
+		// an editor on behalf of the newer prompt.
+		exitCloseIntent += 1;
 		exitPromptOpen = true;
 		if (currentSession.minimized || source === 'dock') composeStore.restore(currentSession.id);
 		tick().then(() => {
-			if (closed || !exitPromptOpen || exitSaveBusy) return;
+			if (closed || !exitPromptOpen) return;
 			focusExitKeepEditing();
 		});
 	}
 
 	function keepEditing() {
-		if (exitSaveBusy) return;
 		exitPromptOpen = false;
 		focusDraftAfterPrompt();
 	}
 
 	function minimizeExitPrompt() {
-		if (exitSaveBusy) return;
 		exitPromptOpen = false;
 		if (session) composeStore.minimize(session.id);
 	}
@@ -733,12 +736,13 @@
 		}
 		const edit = revision;
 		const snapshot = draftFingerprint();
+		const closeIntent = exitCloseIntent;
 		const stillCurrent = () => !closed && mountedLogin() && session?.id === targetId &&
 			$composeStore.sessions.some((entry) => entry.id === targetId);
 		exitSaveBusy = true;
 		try {
 			const outcome = await saveDraft(current);
-			if (!stillCurrent()) return;
+			if (!stillCurrent() || exitCloseIntent !== closeIntent || !exitPromptOpen || session?.minimized) return;
 			const exact = current() && revision === edit && draftFingerprint() === snapshot;
 			if (outcome === 'saved') {
 				if (exact) {
@@ -1073,7 +1077,7 @@
 	}
 
 	async function handleSend() {
-		if (writeBlocked || compose.uploading || compose.sharedDraftReadOnly ||
+		if (writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1754,7 +1758,7 @@
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={!compose.to.trim() || writeBlocked || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={!compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
@@ -1823,7 +1827,7 @@
 						<span class="draft-save-error" role="button" tabindex="0" onclick={() => { void saveDraft(); }} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void saveDraft(); } }}>
 							{t('compose.draftNotSaved')}</span>
 					{/if}
-					<IconButton label={t('compose.discard')} onclick={discard} variant="ghost" size="sm">
+					<IconButton label={t('compose.discard')} onclick={discard} disabled={exitSaveBusy || compose.draftSaving || sending} variant="ghost" size="sm">
 						<Icon name="Trash2" size={16} />
 					</IconButton>
 				</div>
@@ -2009,11 +2013,11 @@
 			</Button>
 		{/if}
 		<span bind:this={exitKeepEditingWrap}>
-			<Button variant="secondary" size="sm" disabled={exitSaveBusy} onclick={keepEditing}>
+			<Button variant="secondary" size="sm" onclick={keepEditing}>
 				{t('compose.exit_keepEditing')}
 			</Button>
 		</span>
-		<Button variant="secondary" size="sm" disabled={exitSaveBusy} onclick={minimizeExitPrompt}>
+		<Button variant="secondary" size="sm" onclick={minimizeExitPrompt}>
 			{t('compose.exit_minimize')}
 		</Button>
 		<Button variant="ghost" size="sm" disabled={exitSaveBusy || compose.draftSaving || sending} onclick={discardExitPrompt}>

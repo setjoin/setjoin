@@ -576,7 +576,9 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 - **Draft autosave** waits five seconds. `editingDraftId` tracks the in-progress draft.
   Escape, header Close and the dock close button ask the owning editor to close.
   A nested popup consumes Escape first. A dirty editor offers Save and close,
-  Keep editing, Minimize or Discard changes. Discard abandons local edits and
+  Keep editing, Minimize or Discard changes. Keep editing and Minimize
+  withdraw a close request during a save. They leave the write in progress.
+  Its receipt cannot close a later prompt. Discard abandons local edits and
   leaves an existing server draft intact. A failed save remains visible in the
   editor and on its dock entry. Only a confirmed save for the same editor,
   revision, login and source mailbox can finish the exit. A rejected save can

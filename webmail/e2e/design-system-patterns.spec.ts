@@ -357,6 +357,7 @@ async function installInboxCommandBarMocks(
 		otherMailbox?: boolean;
 		trashFixture?: 'label' | 'missing' | 'message';
 		failSaveSearchOnce?: boolean;
+		emailSetGate?: Promise<void>;
 	} = {},
 ) {
 	await page.addInitScript(({ tour, locale, theme }) => {
@@ -529,6 +530,7 @@ async function installInboxCommandBarMocks(
 				const id = 'draft-' + (drafts.length + 1);
 				const bodyText = draft.bodyValues.text.value;
 				drafts.push({ ...mockedEmail, ...draft, id, threadId: id, bodyText, preview: bodyText, keywords: { $draft: true, $seen: true } });
+				await options.emailSetGate;
 				methodResponses.push([name, { accountId: 'a1', created: { 'draft-1': { id } } }, callId]);
 			} else if (name === 'EmailSubmission/set' && options.extendedInbox) {
 				writes.push(name);
@@ -1829,5 +1831,56 @@ test.describe('Inbox navigation and editing (#902) @admin', () => {
 		await savedRow.click();
 		await expect(page.locator('.sj-inbox__reading').getByText(body, { exact: true })).toBeVisible();
 		expect(writes).toEqual(['Email/set']);
+	});
+
+	test('keeps the draft prompt escapable while save is deferred and leaves the editor usable', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		const subject = 'Synthetic deferred draft', body = 'Synthetic draft stays editable.';
+		let releaseEmailSet!: () => void;
+		const emailSetGate = new Promise<void>((resolve) => { releaseEmailSet = resolve; });
+		const { writes, drafts } = await installInboxCommandBarMocks(page, {
+			extendedInbox: true,
+			emailSetGate,
+		});
+		await page.goto('/inbox');
+		await page.getByRole('button', { name: 'Compose', exact: true }).tap();
+		const compose = page.getByTestId('compose-screen');
+		await compose.getByLabel('Subject').fill(subject);
+		const editor = compose.locator('.tiptap-editor');
+		await editor.fill(body);
+		await compose.getByRole('button', { name: 'Close', exact: true }).tap();
+		const prompt = page.getByRole('dialog', { name: 'Unsaved draft' });
+		await expect(prompt).toBeVisible();
+		for (const name of ['Save and close', 'Keep editing', 'Minimize', 'Discard changes']) {
+			const action = prompt.getByRole('button', { name, exact: true });
+			const box = await requiredBox(action, name);
+			expect(box.height).toBeGreaterThanOrEqual(44);
+		}
+		const emailSetResponse = page.waitForResponse((response) => response.request().method() === 'POST' &&
+			/\/jmap(?:\?|$)/.test(response.url()) &&
+			((response.request().postDataJSON() as { methodCalls?: Array<[string, unknown, unknown]> } | null)?.methodCalls
+				?.some(([name]) => name === 'Email/set') ?? false));
+		try {
+			await prompt.getByRole('button', { name: 'Save and close' }).tap();
+			await expect(prompt.getByRole('status')).toHaveText('Saving draft…');
+			await expect.poll(() => writes.length).toBe(1);
+			await expect(prompt.getByRole('button', { name: 'Keep editing' })).toBeEnabled();
+			await prompt.getByRole('button', { name: 'Keep editing' }).tap();
+			await expect(prompt).toHaveCount(0);
+			await expect(compose).toBeVisible();
+			await expect(compose.getByLabel('Subject')).toHaveValue(subject);
+			await expect(editor).toHaveText(body);
+			await expect(compose.getByRole('button', { name: 'Discard', exact: true })).toBeDisabled();
+		} finally {
+			releaseEmailSet();
+		}
+		const emailSetAck = await emailSetResponse;
+		expect(emailSetAck.ok()).toBe(true);
+		await expect(compose.getByText('Draft saved', { exact: true })).toBeVisible();
+		await expect(editor).toHaveText(body);
+		await expect(editor).toBeEditable();
+		expect(writes).toEqual(['Email/set']);
+		expect(drafts).toHaveLength(1);
+		expect(drafts[0]).toEqual(expect.objectContaining({ subject, bodyText: body }));
 	});
 });
