@@ -361,6 +361,14 @@ test.describe('Network resilience @user-parallel', () => {
       );
 
       await restoredCompose.getByRole('button', { name: 'Close' }).click();
+      const decision = page.getByRole('dialog', { name: 'Unsaved draft' });
+      await expect(decision).toBeVisible();
+      await expect(decision.getByRole('button', { name: 'Keep editing' })).toBeFocused();
+      await decision.getByRole('button', { name: 'Keep editing' }).click();
+      await expect(restoredCompose.getByRole('textbox', { name: 'Subject' })).toHaveValue(draftSubject);
+      await expect(restoredCompose.locator('.ProseMirror')).toContainText(draftBody);
+      await restoredCompose.getByRole('button', { name: 'Close' }).click();
+      await decision.getByRole('button', { name: 'Discard changes' }).click();
       await expect(restoredCompose).toBeHidden({ timeout: 10000 });
 
       const freshTo = TEST_USERS.alice.email;
