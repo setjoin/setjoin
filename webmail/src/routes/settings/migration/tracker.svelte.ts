@@ -129,8 +129,11 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 			const fresh = await readReceipt(signal);
 			if (signal.aborted) return;
 			if (fresh.status === 'none') {
+				// A control already reported the first missing read. Keep the
+				// last receipt until the operator explicitly confirms absence.
+				const confirmedMissing = deliberate && step === 'blocked' && notice === N.missing;
 				if (createdId) block(N.missing);
-				else if (job) { job = null; block(N.missing); }
+				else if (job && !confirmedMissing) { job = null; block(N.missing); }
 				else setup();
 				return;
 			}
@@ -232,7 +235,12 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 			if (signal.aborted) return;
 			if (after.status === 'none') { block(N.missing); return; }
 			if (after.id !== base.id) { block(N.review); return; }
-			if (after.status === before.status) { block(N.unconfirmed); return; }
+			// Moving between active phases is not confirmation of pause or cancel.
+			// Terminal outcomes are authoritative even when work won the race.
+			const confirmed = isTerminal(after.status)
+				|| (action === 'pause' && after.status === 'paused')
+				|| (action === 'resume' && after.status !== 'paused');
+			if (!confirmed) { block(N.unconfirmed); return; }
 			display(after);
 		});
 	}

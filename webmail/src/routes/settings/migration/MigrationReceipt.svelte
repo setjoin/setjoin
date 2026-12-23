@@ -9,11 +9,12 @@
 	interface Props {
 		receipt: Exclude<LatestReceipt, { status: 'none' }>;
 		disabled: boolean;
+		stale?: boolean;
 		onControl: (action: Action) => void;
 		onAnother: () => void;
 		onRefresh: () => void;
 	}
-	let { receipt, disabled, onControl, onAnother, onRefresh }: Props = $props();
+	let { receipt, disabled, stale = false, onControl, onAnother, onRefresh }: Props = $props();
 
 	const heading = $derived(phaseHeading(receipt.status));
 	const terminal = $derived(isTerminal(receipt.status));
@@ -71,6 +72,9 @@
 </script>
 
 <section class="migration-receipt" aria-labelledby="migration-receipt-heading">
+	{#if stale}
+		<p class="receipt-note">{t('settings.migration_receipt.stale_last_known')}</p>
+	{/if}
 	<div class="receipt-status" role="status" aria-live="polite">
 		<h2 id="migration-receipt-heading">{heading}</h2>
 		<p class="receipt-id">{t('settings.migration_receipt.job_id', { id: receipt.id })}</p>
@@ -89,7 +93,7 @@
 
 	{#if showCountsUnavailable}
 		<p class="receipt-note">{t('settings.migration_receipt.counts_unavailable')}</p>
-	{:else}
+	{:else if showMail || showCalendar || showContacts}
 		<ul class="receipt-counts">
 			{#if showMail}
 				<li class="receipt-category">

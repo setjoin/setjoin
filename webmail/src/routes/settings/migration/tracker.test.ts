@@ -140,6 +140,64 @@ describe('createReceiptTracker', () => {
     await tracker.control(action);
     expect(control).not.toHaveBeenCalled(); expect(tracker.stale).toBe(true);
   });
+  it.each<[Action, Job['status'], Job['status']]>([
+    ['pause', 'fetching', 'importing'],
+    ['cancel', 'fetching', 'importing'],
+    ['cancel', 'pending', 'testing'],
+    ['cancel', 'importing', 'paused'],
+  ])('does not interpret %s while advancing from %s to %s as a confirmed operation', async (action, initial, advanced) => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, job(initial));
+    read.mockResolvedValueOnce(job(initial)).mockResolvedValueOnce(job(advanced));
+    control.mockResolvedValueOnce(undefined);
+    await tracker.control(action);
+    expect(tracker.stale).toBe(true);
+    expect(tracker.notice).toBe('settings.migration_receipt.track_unconfirmed');
+    expect(tracker.job).toMatchObject({ id: '7', status: initial });
+    await tracker.control('cancel');
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(3);
+    read.mockResolvedValueOnce(job(advanced));
+    await tracker.check();
+    expect(tracker.stale).toBe(false);
+    expect(tracker.job?.status).toBe(advanced);
+    expect(control).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['before', 'after'])('returns to setup on the first deliberate absent read %s a control', async (when) => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, job('fetching'));
+    if (when === 'after') read.mockResolvedValueOnce(job('fetching'));
+    read.mockResolvedValueOnce(none).mockResolvedValueOnce(none);
+    control.mockResolvedValueOnce(undefined);
+    await tracker.control('pause');
+    expect(tracker.step).toBe('blocked');
+    expect(tracker.stale).toBe(true);
+    expect(control).toHaveBeenCalledTimes(when === 'after' ? 1 : 0);
+    expect(tracker.job).toMatchObject({ id: '7', status: 'fetching' });
+    await tracker.check();
+    expect(tracker.step).toBe('setup');
+    expect(tracker.job).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each<[Action, Job['status'], Job['status']]>([
+    ['pause', 'fetching', 'completed'],
+    ['resume', 'paused', 'importing'],
+    ['cancel', 'testing', 'cancelled'],
+    ['cancel', 'importing', 'failed'],
+  ])('displays a current %s result from %s to %s without another write', async (action, initial, finalStatus) => {
+    const { tracker } = makeTracker();
+    await attachWith(tracker, job(initial));
+    read.mockResolvedValueOnce(job(initial)).mockResolvedValueOnce(job(finalStatus));
+    control.mockResolvedValueOnce(undefined);
+    await tracker.control(action);
+    expect(tracker.job?.status).toBe(finalStatus);
+    expect(tracker.step).toBe('job');
+    expect(tracker.stale).toBe(false);
+    expect(control).toHaveBeenCalledTimes(1);
+  });
+
   it('waits for an authoritative status after a control acknowledgement', async () => {
     const { tracker } = makeTracker();
     await attachWith(tracker, job('fetching', '7'));

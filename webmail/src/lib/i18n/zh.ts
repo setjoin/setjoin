@@ -2736,6 +2736,7 @@ const zh: Record<string, string> = {
   "settings.migration_receipt.progress_heading": "迁移状态",
   "settings.migration_receipt.progress_created": "已创建任务 {id}",
   "settings.migration_receipt.progress_reading": "正在加载最新迁移状态",
+  "settings.migration_receipt.stale_last_known": "这是上次确认的状态。请重新核对后再操作。",
   "settings.migration_receipt.progress_retry": "重试",
   "settings.migration_receipt.progress_cancel_title": "取消迁移任务 {id}？",
   "settings.migration_receipt.progress_cancel_body": "这将停止当前任务。已导入的项目会保留。",

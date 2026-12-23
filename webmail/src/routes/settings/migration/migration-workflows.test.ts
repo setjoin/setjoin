@@ -152,8 +152,11 @@ describe('migration settings workflows', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Resume migration' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent(/not confirmed/i);
 		expect(screen.queryByText(/private service detail/i)).toBeNull();
+		expect(screen.getByRole('button', { name: 'Cancel migration' })).toBeDisabled();
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-		await fireEvent.click(await screen.findByRole('button', { name: 'Cancel migration' }));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel migration' })).toBeEnabled());
+		expect(screen.queryByText(/last known status/i)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel migration' }));
 		expect(posts).toHaveLength(2);
 		const keep = await screen.findByRole('button', { name: 'Keep job' });
 		await fireEvent.click(keep);
@@ -218,5 +221,101 @@ describe('migration settings workflows', () => {
 		await screen.findByRole('button', { name: 'Test connection' });
 		expect(screen.queryByText('Connection successful')).not.toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Next: Upload data' })).toBeDisabled();
+	});
+
+	it('retains last known counts through a failed poll and unconfirmed cancel', async () => {
+		let phase = 'fetching';
+		let connector = { imported: 4, items_done: 5, items_failed: 1 };
+		let failNextRead = false;
+		const posts: string[] = [];
+		let reads = 0;
+		vi.mocked(fetch).mockImplementation(async (input, init) => {
+			const url = String(input);
+			if (init?.method === 'POST') {
+				posts.push(url);
+				phase = 'importing';
+				connector = { imported: 9, items_done: 10, items_failed: 2 };
+				return new Response(null, { status: 204 });
+			}
+			reads += 1;
+			if (failNextRead) { failNextRead = false; throw new Error('poll offline'); }
+			return response({ projection: 'latest', status: phase, id: '42', sources: ['imap'], progress: { connector: { ...connector } } });
+		});
+		await renderAsUser(Page);
+		await screen.findByRole('heading', { name: 'Mail' });
+		const mailCounts = () => screen.getByRole('heading', { name: 'Mail' }).closest('li');
+		expect(mailCounts()).toHaveTextContent(/imported\s+4\b/i);
+		expect(mailCounts()).toHaveTextContent(/processed\s+5\b/i);
+		expect(mailCounts()).toHaveTextContent(/failed\s+1\b/i);
+
+		failNextRead = true;
+		await fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/unable to check/i);
+		expect(reads).toBe(2);
+		expect(posts).toEqual([]);
+		expect((await screen.findAllByText(/last known|stale|last successful/i)).length).toBeGreaterThan(0);
+		expect(mailCounts()).toHaveTextContent(/imported\s+4\b/i);
+		expect(mailCounts()).toHaveTextContent(/processed\s+5\b/i);
+		expect(mailCounts()).toHaveTextContent(/failed\s+1\b/i);
+		expect(screen.getByRole('button', { name: 'Pause migration' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Cancel migration' })).toBeDisabled();
+		const retry = screen.getByRole('button', { name: 'Retry' });
+		expect(retry).toBeEnabled();
+
+		connector = { imported: 6, items_done: 7, items_failed: 1 };
+		await fireEvent.click(retry);
+		expect(await screen.findByText(/imported\s+6\b/i)).toBeVisible();
+		expect(reads).toBe(3);
+		expect(posts).toEqual([]);
+
+		const cancel = screen.getByRole('button', { name: 'Cancel migration' });
+		cancel.focus();
+		await fireEvent.click(cancel);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Keep job' })).toHaveFocus());
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel job' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(/not confirmed/i);
+		expect((await screen.findAllByText(/last known|stale|last successful/i)).length).toBeGreaterThan(0);
+		expect(mailCounts()).toHaveTextContent(/imported\s+6\b/i);
+		expect(mailCounts()).toHaveTextContent(/processed\s+7\b/i);
+		expect(mailCounts()).toHaveTextContent(/failed\s+1\b/i);
+		expect(mailCounts()).not.toHaveTextContent(/imported\s+9\b/i);
+		expect(screen.getByRole('button', { name: 'Pause migration' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Cancel migration' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+		await waitFor(() => expect(screen.queryByRole('button', { name: 'Keep job' })).toBeNull());
+		await waitFor(() => expect(document.getElementById('migration-progress-heading')).toHaveFocus());
+		expect(posts).toEqual(['/auth/me/migration/cancel']);
+		expect(reads).toBe(5);
+	});
+
+	it('keeps dialog focus and an available way out while an automatic status check is pending', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			let finish!: (value: Response) => void;
+			const poll = new Promise<Response>((resolve) => { finish = resolve; });
+			vi.mocked(fetch).mockResolvedValueOnce(receipt('fetching')).mockReturnValueOnce(poll);
+			await renderAsUser(Page);
+			await vi.advanceTimersByTimeAsync(0);
+			await fireEvent.click(screen.getByRole('button', { name: 'Cancel migration' }));
+			const keep = screen.getByRole('button', { name: 'Keep job' });
+			const confirm = screen.getByRole('button', { name: 'Cancel job' });
+			expect(keep).toHaveFocus();
+			confirm.focus();
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(fetch).toHaveBeenCalledTimes(2);
+			expect(keep).toBeEnabled();
+			expect(confirm).toHaveFocus();
+			await fireEvent.click(confirm);
+			expect(fetch).toHaveBeenCalledTimes(2);
+			finish(receipt('importing'));
+			await vi.advanceTimersByTimeAsync(0);
+			expect(confirm).toHaveFocus();
+			expect(keep).toBeEnabled();
+			await fireEvent.click(keep);
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(fetch).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

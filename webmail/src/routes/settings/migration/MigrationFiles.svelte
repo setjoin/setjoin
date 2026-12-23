@@ -96,7 +96,7 @@
   {/if}
   <div class="migration-field">
     <label class="migration-label" for={conflictId}>{t('settings.migration.field.conflict')}</label>
-    <select id={conflictId} class="sj-select-native migration-select" bind:value={conflictStrategy} disabled={disabled}>
+    <select id={conflictId} class="migration-select" bind:value={conflictStrategy} disabled={disabled}>
       <option value="skip">{t('settings.migration.conflict.skip')}</option>
       <option value="overwrite">{t('settings.migration.conflict.overwrite')}</option>
       <option value="rename">{t('settings.migration.conflict.rename')}</option>
@@ -118,6 +118,16 @@
   .migration-label { color: var(--text-primary); font-size: var(--text-sm); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
   .migration-file, .migration-select { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
   .migration-file { color: var(--text-primary); font-family: var(--font-sans); font-size: var(--text-sm); }
+  .migration-select {
+    padding: 0 var(--space-2);
+    height: var(--control-height);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+    background: var(--surface-card);
+  }
   .migration-file:focus-visible, .migration-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .migration-error { margin: 0; color: var(--danger-fg); font-size: var(--text-sm); overflow-wrap: anywhere; }
   .migration-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }

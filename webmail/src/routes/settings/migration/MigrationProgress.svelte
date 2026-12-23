@@ -12,6 +12,7 @@
 	let { tracker }: Props = $props();
 	let confirmOpen = $state(false);
 	let confirmId = $state('');
+	let submitting = $state(false);
 	let headingEl = $state<HTMLHeadingElement | undefined>();
 	let returnFocus: HTMLElement | null = null;
 	let dialogText = $state<HTMLParagraphElement>();
@@ -19,17 +20,17 @@
 	$effect(() => {
 		if (!confirmOpen || !dialogText) return;
 		const dialog = dialogText.closest<HTMLElement>('[role="dialog"]');
-		if (tracker.busy) dialog?.focus();
+		if (submitting) dialog?.focus();
 		else dialog?.querySelector<HTMLButtonElement>('button[data-keep-job]')?.focus();
 	});
 	const locked = $derived(tracker.busy || tracker.stale);
-	const canDismiss = $derived(!tracker.busy);
+	const canDismiss = $derived(!submitting);
 
 	$effect(() => {
 		if (!confirmOpen) return;
 		const job = tracker.job;
 		const eligible = job !== null && job.id === confirmId && !tracker.stale && legalActions(job.status).includes('cancel');
-		if (!eligible && !tracker.busy) hideConfirm();
+		if (!eligible && !submitting) hideConfirm();
 	});
 
 	function openConfirm() {
@@ -52,12 +53,17 @@
 		});
 	}
 
-	function closeConfirm() { if (!tracker.busy) hideConfirm(); }
+	function closeConfirm() { if (canDismiss) hideConfirm(); }
 
 	function confirmCancel() {
 		const job = tracker.job;
 		if (!confirmOpen || tracker.busy || tracker.stale || !job || job.id !== confirmId || !legalActions(job.status).includes('cancel')) return;
-		void tracker.control('cancel').finally(hideConfirm);
+		if (submitting) return;
+		submitting = true;
+		void tracker.control('cancel').finally(() => {
+			submitting = false;
+			hideConfirm();
+		});
 	}
 
 	function control(action: Action) {
@@ -92,12 +98,14 @@
 	</div>
 	{#if tracker.step === 'reading'}
 		<p class="progress-copy" role="status">{t('settings.migration_receipt.progress_reading')}</p>
-	{:else if tracker.step === 'blocked'}
+	{:else if tracker.job}
+		<MigrationReceipt receipt={tracker.job} disabled={locked} stale={tracker.stale}
+			onControl={control} onAnother={another} onRefresh={refresh} />
+	{/if}
+	{#if tracker.step === 'blocked'}
 		<div class="progress-actions">
 			<Button variant="secondary" onclick={refresh} disabled={tracker.busy}>{t('settings.migration_receipt.progress_retry')}</Button>
 		</div>
-	{:else if tracker.job}
-		<MigrationReceipt receipt={tracker.job} disabled={locked} onControl={control} onAnother={another} onRefresh={refresh} />
 	{/if}
 </section>
 <Dialog open={confirmOpen} title={t('settings.migration_receipt.progress_cancel_title', { id: confirmId })} onClose={canDismiss ? closeConfirm : undefined}>
@@ -107,7 +115,9 @@
 	{#snippet footer()}
 		<div class="progress-dialog-actions">
 			<Button variant="secondary" data-keep-job onclick={closeConfirm} disabled={!canDismiss}>{t('settings.migration_receipt.progress_cancel_back')}</Button>
-			<Button variant="danger" onclick={confirmCancel} disabled={!canDismiss || locked}>{t('settings.migration_receipt.progress_cancel_confirm')}</Button>
+			<!-- An automatic status check must not evict keyboard focus. -->
+			<Button variant="danger" onclick={confirmCancel} disabled={submitting}
+				aria-disabled={submitting || locked}>{t('settings.migration_receipt.progress_cancel_confirm')}</Button>
 		</div>
 	{/snippet}
 </Dialog>

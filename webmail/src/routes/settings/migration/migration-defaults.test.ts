@@ -40,6 +40,17 @@ describe('migration optional provider defaults', () => {
 		vi.stubGlobal('fetch', fetchMock);
 	});
 	afterEach(() => { resetStores(); sessionResolved.set(false); vi.unstubAllGlobals(); });
+	it('prefills only the EWS endpoint and username when a source is already configured', async () => {
+		defaultsSpy.mockImplementation(async (source: string) => source === 'ews'
+			? { serverURL: 'https://calendar.example.test/EWS/Exchange.asmx', username: 'member@example.test', password: 'not-for-reuse' }
+			: null);
+		await mountPage(true);
+		await fireEvent.click(screen.getByRole('button', { name: 'Exchange EWS' }));
+		await waitFor(() => expect(screen.getByLabelText('Server URL')).toHaveValue('https://calendar.example.test/EWS/Exchange.asmx'));
+		expect(screen.getByLabelText('Username')).toHaveValue('member@example.test');
+		expect(screen.getByLabelText('Password')).toHaveValue('');
+	});
+
 	it('preserves an exact custom default port', async () => {
 		await mountPage(true);
 		expect(await screen.findByLabelText('Custom port')).toHaveValue('1993');
