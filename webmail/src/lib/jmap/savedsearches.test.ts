@@ -118,7 +118,21 @@ describe('savedSearchSet guard', () => {
 		});
 	});
 
-	it('keeps existing two-argument callers working without a signal fallback', async () => {
+	it.each([
+		['SavedSearch/list', '0', { id: '1', name: 'Example', query: 'proposal', position: 0 }],
+		['SavedSearch/set', 'wrong', { id: '1', name: 'Example', query: 'proposal', position: 0 }],
+		['SavedSearch/set', '0', { id: '1', name: 'Example', query: 'other', position: 0 }],
+		['SavedSearch/set', '0', { id: '1', name: 'Other', query: 'proposal', position: 0 }],
+		['SavedSearch/set', '0', { id: '', name: 'Example', query: 'proposal', position: 0 }],
+		['SavedSearch/set', '0', { id: '1', name: 'Example', query: 'proposal', position: -1 }],
+	])('rejects mismatched %s call %s and row %j', async (method, callId, created) => {
+		getAccountIdMock.mockResolvedValueOnce('acct-primary');
+		fetchMock.mockResolvedValueOnce(jsonResponse({ methodResponses: [[method, { accountId: 'acct-primary', created }, callId]] }));
+		await expect(savedSearchSet('Example', 'proposal')).rejects.toThrow();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('uses the normal live HTTP timeout signal for an unchanged two-argument caller', async () => {
 		getAccountIdMock.mockResolvedValueOnce('acct-primary');
 		fetchMock.mockResolvedValueOnce(
 			jsonResponse(
@@ -134,7 +148,7 @@ describe('savedSearchSet guard', () => {
 		const created = await savedSearchSet('Legacy saved search', 'from:beta@example.test');
 
 		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeUndefined();
+		expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
 		expect(created).toEqual({
 			id: '43',
 			name: 'Legacy saved search',

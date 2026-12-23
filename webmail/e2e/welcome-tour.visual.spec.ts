@@ -87,11 +87,30 @@ async function expectInsideViewport(locator: Locator, page: Page) {
   expect(box!.y + box!.height).toBeLessThanOrEqual(viewport!.height);
 }
 
+async function intendedVisibleAnchor(page: Page, step: Step): Promise<Locator> {
+  const hosts = page.locator(`[data-tour="${step}"]:visible`);
+  expect(await hosts.count()).toBeGreaterThan(0);
+  if (step === "apps") {
+    const buttons = page.locator('button[data-tour="apps"]:visible');
+    if ((await buttons.count()) > 0) {
+      await expect(buttons).toHaveCount(1);
+      await expect(buttons).toBeEnabled();
+      return buttons;
+    }
+  }
+  if (step === "organize") {
+    const subjects = page.locator(
+      '[data-tour="organize"]:visible .sj-mailrow__subject:visible',
+    );
+    expect(await subjects.count()).toBeGreaterThan(0);
+    return subjects.first();
+  }
+  return hosts.first();
+}
+
 async function expectAttachedWithoutOverlap(page: Page, step: Step) {
   const card = tour(page);
-  const targets = page.locator(`[data-tour="${step}"]:visible`);
-  expect(await targets.count()).toBeGreaterThan(0);
-  const target = targets.first();
+  const target = await intendedVisibleAnchor(page, step);
   const [cardBox, targetBox, className] = await Promise.all([
     card.boundingBox(),
     target.boundingBox(),
@@ -176,7 +195,8 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
             if (canonical) {
               // Park the pointer away from the row under the previous Next button.
               await page.mouse.move(0, 0);
-              await expect(page).toHaveScreenshot(
+              // Record every step for diagnosis; each mismatch still fails this case.
+              await expect.soft(page).toHaveScreenshot(
                 `welcome-tour-${width}-${locale}-${theme}-${step}.png`,
                 {
                   animations: "disabled",
@@ -202,6 +222,7 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
               );
             }
           }
+          expect(test.info().errors).toHaveLength(0);
         });
       }
     }

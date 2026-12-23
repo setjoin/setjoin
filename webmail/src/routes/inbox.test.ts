@@ -178,7 +178,7 @@ function setupInboxTest(
 								position: savedSearchRows.length,
 							};
 							savedSearchRows.push(row);
-							responses.push([name, { created: row }, callId]);
+							responses.push([name, { accountId: _args.accountId, created: row }, callId]);
 						}
 						break;
 					default:

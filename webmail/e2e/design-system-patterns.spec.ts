@@ -489,7 +489,7 @@ async function installInboxCommandBarMocks(
 					callId,
 				]);
 			} else if (name === 'SavedSearch/set' && options.extendedInbox) {
-				const set = _args as { name: string; query: string };
+				const set = _args as { name: string; query: string; accountId: string };
 				savedSearchSets.push({ name: set.name, query: set.query });
 				if (failSaveSearchSet) {
 					failSaveSearchSet = false;
@@ -497,7 +497,7 @@ async function installInboxCommandBarMocks(
 				} else {
 					const created = { id: 'ss' + (searches.length + 1), name: set.name, query: set.query, position: searches.length };
 					searches.push(created);
-					methodResponses.push([name, { created }, callId]);
+					methodResponses.push([name, { accountId: set.accountId, created }, callId]);
 				}
 			} else if (name === 'Email/query' && options.extendedInbox) {
 				queries.push(_args);

@@ -529,7 +529,7 @@ describe('InboxStore — saved-search folders', () => {
 
 		await s.saveSearch('Finance mail');
 
-		expect(savedSearchSet).toHaveBeenCalledWith('Finance mail', 'tag:finance');
+		expect(savedSearchSet).toHaveBeenCalledWith('Finance mail', 'tag:finance', expect.any(Function));
 		expect(savedSearchList).toHaveBeenCalledOnce();
 		expect(s.savedSearches.map((x) => x.name)).toEqual(['Finance mail']);
 	});
