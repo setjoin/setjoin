@@ -8103,6 +8103,9 @@ const en: Record<string, string> = {
   "delivery.outbound.smtp_code": "SMTP {code}",
   "delivery.outbound.to_host": "to {mx}",
   "delivery.outbound.not_yet_attempted": "not yet attempted",
+  "delivery.outbound.to_prefix": "to",
+  "delivery.outbound.rejected_by_prefix": "rejected by",
+  "delivery.outbound.rejected_by_suffix": "",
 
   // Pagination (shared UI primitive)
   "pagination.rows_per_page": "Rows per page",

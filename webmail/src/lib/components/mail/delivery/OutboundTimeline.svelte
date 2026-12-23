@@ -185,13 +185,13 @@
 						{#if r.status === 'delivered'}
 							<!-- D-D11: no {code} inline on the happy path -->
 							{#if r.mxHost}
-								{t('delivery.outbound.delivered_to', { mx: r.mxHost, when: agoFragment(r.deliveredAt) })}
+								{t('delivery.outbound.to_prefix')} <span class="mx">{r.mxHost}</span> · {t('delivery.outbound.delivered', { when: agoFragment(r.deliveredAt) })}
 							{:else}
 								{t('delivery.outbound.delivered', { when: agoFragment(r.deliveredAt) })}
 							{/if}
 						{:else if r.status === 'bounced'}
 							{#if r.mxHost}
-								{t('delivery.outbound.rejected_by', { mx: r.mxHost })}
+								{t('delivery.outbound.rejected_by_prefix')} <span class="mx">{r.mxHost}</span>{t('delivery.outbound.rejected_by_suffix')}
 							{:else}
 								{t('delivery.outbound.rejected')}
 							{/if}
@@ -313,6 +313,11 @@
 	.rcpt__sub {
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
+	}
+
+	.rcpt__sub .mx {
+		font-family: var(--font-mono);
+		color: var(--text-primary);
 	}
 
 	.rcpt__code {

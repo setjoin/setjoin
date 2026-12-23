@@ -99,6 +99,11 @@ describe('OutboundTimeline', () => {
 		expect(container.querySelector('.chip--warn')).toBeNull();
 	});
 
+	it('keeps the MX host in the primary mono span on a recipient sub-line', () => {
+		const { container } = render(OutboundTimeline, { recipients: [delivered] });
+		expect(container.querySelector('.rcpt__sub .mx')?.textContent).toBe('mx1.example.com');
+	});
+
 	it('never renders a per-recipient "Sending" chip (C3: sending lives only on the overall digest)', () => {
 		// The per-recipient surface dropped 'sending'; only delivered/bounced/deferred/queued chips exist.
 		render(OutboundTimeline, { recipients: all });

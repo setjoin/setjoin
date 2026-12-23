@@ -237,6 +237,8 @@ describe('DeliveryTimelineDetail', () => {
 		});
 		expect(screen.getAllByText('投递中').length).toBeGreaterThan(0);
 		expect(screen.queryByText('sending')).toBeNull();
+		const badges = Array.from(document.querySelectorAll('.badge'));
+		expect(badges.some((badge) => badge.getAttribute('style')?.includes('--info-bg'))).toBe(true);
 	});
 
 	it('renders the detail-expired retention note when recipients are empty but detailExpired is true', () => {

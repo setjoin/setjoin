@@ -7718,6 +7718,9 @@ const zh: Record<string, string> = {
   "delivery.outbound.smtp_code": "SMTP {code}",
   "delivery.outbound.to_host": "发送至 {mx}",
   "delivery.outbound.not_yet_attempted": "尚未尝试",
+  "delivery.outbound.to_prefix": "发送至",
+  "delivery.outbound.rejected_by_prefix": "被",
+  "delivery.outbound.rejected_by_suffix": " 拒收",
 
   // Pagination (shared UI primitive)
   "pagination.rows_per_page": "每页行数",

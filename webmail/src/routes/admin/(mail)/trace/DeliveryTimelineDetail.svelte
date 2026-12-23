@@ -14,8 +14,6 @@
 
 	let { timeline, record = null }: { timeline: TraceTimeline; record?: TraceRecord | null } = $props();
 
-	type EventVariant = ReturnType<typeof traceEventVariant>;
-
 	function fmtDate(iso: string): string {
 		void $locale;
 		return formatTraceDateTime(iso);
@@ -57,18 +55,6 @@
 			case 'deferred':
 			case 'queued': return 'var(--warning-solid)';
 			default: return 'var(--text-tertiary)';
-		}
-	}
-
-	function queueStatusVariant(status: string): EventVariant {
-		switch (status) {
-			case 'delivered': return 'success';
-			case 'bounced':
-			case 'failed': return 'danger';
-			case 'queued':
-			case 'pending':
-			case 'deferred': return 'warning';
-			default: return 'neutral';
 		}
 	}
 
@@ -195,7 +181,7 @@
 		<p class='dtd-status-line'>
 			<span class='dtd-status-label'>{t('admin.trace_review.overall_status')}:</span>
 			{#if timeline.overallStatus}
-				<Badge variant={queueStatusVariant(timeline.overallStatus)} dot label={traceEventLabel(timeline.overallStatus)} />
+				<Badge variant={traceEventVariant(timeline.overallStatus)} dot label={traceEventLabel(timeline.overallStatus)} />
 			{:else}
 				<span>{t('admin.trace_review.not_reported')}</span>
 			{/if}
@@ -204,7 +190,7 @@
 			{@const q = timeline.queue}
 			<p class='dtd-queue-label'>{t('admin.trace_review.live_queue')}</p>
 			<div class='dtd-queue-row'>
-				<Badge variant={queueStatusVariant(q.status)} dot label={traceEventLabel(q.status)} />
+					<Badge variant={traceEventVariant(q.status)} dot label={traceEventLabel(q.status)} />
 				<span class='dtd-queue-attempts'>{q.attemptCount} {q.attemptCount === 1 ? t('admin.trace_review.attempt') : t('admin.trace_review.attempts')}</span>
 			</div>
 			<p class='dtd-queue-next'>{t('admin.trace_review.next_attempt')}: {#if q.nextAttemptAt}<span class='dtd-mono'>{fmtDate(q.nextAttemptAt)}</span>{:else}<span>{t('admin.trace_review.not_reported')}</span>{/if}</p>
