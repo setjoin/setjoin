@@ -740,7 +740,7 @@ describe('offline device receipts and recovery', () => {
 			.mockResolvedValueOnce([pendingDevice({ id: 502, user_id: 4343, device_name: 'Backup Tablet' })]);
 		const approve = vi.spyOn(client, 'adminOfflineApproveDevice')
 			.mockResolvedValueOnce(undefined)
-			.mockResolvedValueOnce({});
+			.mockRejectedValueOnce(new Error('Invalid offline device action response body'));
 		const page = await mountPage(['mam.read', 'mam.write']);
 		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
 		await vi.waitFor(() => expect(pending).toHaveBeenCalledTimes(2));
@@ -760,7 +760,7 @@ describe('offline device receipts and recovery', () => {
 		const pending = vi.spyOn(client, 'adminOfflineListPendingDevices')
 			.mockResolvedValueOnce([pendingDevice()])
 			.mockResolvedValueOnce([]);
-		const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValueOnce({});
+		const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockRejectedValueOnce(new TypeError('Response interrupted'));
 		const page = await mountPage(['mam.read', 'mam.write']);
 		await fireEvent.click(await page.findByRole('button', { name: /approve offline/i }));
 		const retry = await page.findByRole('button', { name: /retry|try again/i });
