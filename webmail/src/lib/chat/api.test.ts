@@ -5,6 +5,7 @@ import {
 	browseChannels,
 	createChannel,
 	joinChannel,
+	listMembers,
 	openDM,
 	openFederatedDM,
 	sinceMessages,
@@ -287,6 +288,97 @@ describe('chat guarded writes', () => {
 			));
 			await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
 			expect(get(touRemediation).pending).toBe(false);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		},
+	);
+});
+
+describe('chat stale decode guards', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('rejects a late 204 join after the browse context is replaced without aborting the write', async () => {
+		let release: (value: Response) => void = () => {};
+		const delayed = new Promise<Response>((resolve) => { release = resolve; });
+		const fetchMock = vi.fn().mockReturnValueOnce(delayed);
+		vi.stubGlobal('fetch', fetchMock);
+		let current = true;
+		const pending = joinChannel(3, () => current);
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+		const [actualPath, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(actualPath).toBe('/api/chat/channels/3/join');
+		expect(options.method).toBe('POST');
+		current = false;
+		expect(options.signal?.aborted).toBe(false);
+		release(new Response(null, { status: 204 }));
+		await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+		expect(options.signal?.aborted).toBe(false);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(GUARDED_WRITES.filter(([name]) => name !== 'joinChannel'))(
+		'%s rejects a stale positive receipt after decoding begins without aborting the write',
+		async (_name, invoke, _path, _method, _body, response) => {
+			const reply = response();
+			let release: (value: unknown) => void = () => {};
+			const decoded = new Promise<unknown>((resolve) => { release = resolve; });
+			const json = vi.spyOn(reply, 'json').mockReturnValue(decoded);
+			const fetchMock = vi.fn().mockResolvedValue(reply);
+			vi.stubGlobal('fetch', fetchMock);
+			let current = true;
+			const pending = invoke(() => current);
+			await vi.waitFor(() => expect(json).toHaveBeenCalled());
+			const [, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+			current = false;
+			expect(options.signal?.aborted).toBe(false);
+			release({ channelId: 42 });
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+			expect(options.signal?.aborted).toBe(false);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it.each(GUARDED_WRITES.filter(([name]) => name !== 'joinChannel'))(
+		'%s rejects a delayed bad receipt body as stale without aborting the write',
+		async (_name, invoke, _path, _method, _body, response) => {
+			const reply = response();
+			let rejectBody: (reason?: unknown) => void = () => {};
+			const decoded = new Promise<unknown>((_resolve, reject) => { rejectBody = reject; });
+			const json = vi.spyOn(reply, 'json').mockReturnValue(decoded);
+			const fetchMock = vi.fn().mockResolvedValue(reply);
+			vi.stubGlobal('fetch', fetchMock);
+			let current = true;
+			const pending = invoke(() => current);
+			await vi.waitFor(() => expect(json).toHaveBeenCalled());
+			const [, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+			current = false;
+			expect(options.signal?.aborted).toBe(false);
+			rejectBody(new SyntaxError('malformed receipt'));
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+			expect(options.signal?.aborted).toBe(false);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it.each(['signal', 'stillCurrent'] as const)(
+		'listMembers rejects a decoded roster after %s becomes stale',
+		async (trigger) => {
+			const response = new Response('[]', { status: 200, headers: JSON_HEADERS });
+			let release: (value: unknown) => void = () => {};
+			const decoded = new Promise<unknown>((resolve) => { release = resolve; });
+			const json = vi.spyOn(response, 'json').mockReturnValue(decoded);
+			const fetchMock = vi.fn().mockResolvedValue(response);
+			vi.stubGlobal('fetch', fetchMock);
+			const controller = new AbortController();
+			let current = true;
+			const pending = listMembers(10, {
+				signal: controller.signal,
+				stillCurrent: () => current,
+			});
+			await vi.waitFor(() => expect(json).toHaveBeenCalled());
+			if (trigger === 'signal') controller.abort();
+			else current = false;
+			release([]);
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 		},
 	);

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { jmapCall } from '$lib/jmap/client';
-import { searchParticipants, validateParticipants, type Participant } from './participants';
+import { DirectoryAccessError, searchParticipants, validateParticipants, type Participant } from './participants';
 
 vi.mock('$lib/jmap/client', () => ({ jmapCall: vi.fn() }));
 
@@ -115,6 +115,102 @@ describe('searchParticipants', () => {
     live = false;
     finish(reply('71', [{ id: '42', displayName: 'Alex', email: 'alex@example.test' }]));
     await expect(lookup).rejects.toThrow();
+  });
+  it('treats HTTP 401 and 403 from the client as directory access loss', async () => {
+    for (const status of [401, 403] as const) {
+      mockedJmapCall.mockRejectedValueOnce(
+        Object.assign(new Error(`JMAP error: ${status}`), { status }),
+      );
+      const error = await searchParticipants('71', 'Alex', 1, new AbortController().signal, () => true)
+        .catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(DirectoryAccessError);
+      expect((error as DirectoryAccessError).status).toBe(status);
+    }
+    expect(mockedJmapCall).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['forbidden', 'accountNotFound', 'unknownMethod'])('treats an exact %s reply as directory access loss', async (type) => {
+    mockedJmapCall.mockResolvedValue({
+      methodResponses: [['error', { type }, 'people']],
+    } as unknown as JmapReply);
+    const error = await searchParticipants('71', 'Alex', 1, new AbortController().signal, () => true)
+      .catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(DirectoryAccessError);
+    expect((error as DirectoryAccessError).status).toBe(403);
+  });
+
+  it('does not treat other JMAP errors, wrong call ids or mismatched replies as access loss', async () => {
+    const payloads: JmapReply[] = [
+      { methodResponses: [['error', { type: 'serverFail' }, 'people']] } as unknown as JmapReply,
+      { methodResponses: [['error', { type: 'unknownMethod' }, 'wrong']] } as unknown as JmapReply,
+      { methodResponses: [['error', { type: 'forbidden' }, 'other']] } as unknown as JmapReply,
+      reply('other', [], 'ContactCard/directorySearch', 'people'),
+      reply('71', [], 'ContactCard/directoryMembers', 'people'),
+      { methodResponses: [['ContactCard/directorySearch', { type: 'forbidden' }, 'people']] } as unknown as JmapReply,
+    ];
+    for (const payload of payloads) {
+      mockedJmapCall.mockResolvedValue(payload);
+      const error = await searchParticipants('71', 'Alex', 1, new AbortController().signal, () => true)
+        .catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(DirectoryAccessError);
+    }
+  });
+
+  it('treats the device block from the JMAP client as directory access loss', async () => {
+    mockedJmapCall.mockRejectedValue(new Error('device_blocked'));
+    const error = await searchParticipants('71', 'Alex', 1, new AbortController().signal, () => true)
+      .catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(DirectoryAccessError);
+    expect((error as DirectoryAccessError).status).toBe(403);
+    expect((error as Error).message).not.toContain('device_blocked');
+  });
+
+  it('enforces cancellation before dispatch and after awaiting the lookup', async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(searchParticipants('71', 'Alex', 1, aborted.signal, () => true))
+      .rejects.toThrow('Participant search was aborted');
+    expect(mockedJmapCall).not.toHaveBeenCalled();
+
+    let finish!: (value: JmapReply) => void;
+    const pending = new Promise<JmapReply>((resolve) => { finish = resolve; });
+    mockedJmapCall.mockReturnValue(pending);
+    const controller = new AbortController();
+    const lookup = searchParticipants('71', 'Alex', 1, controller.signal, () => true);
+    await Promise.resolve();
+    expect(mockedJmapCall).toHaveBeenCalledTimes(1);
+    controller.abort();
+    finish(reply('71', [{ id: '42', displayName: 'Alex', email: 'sample@example.test' }]));
+    await expect(lookup).rejects.toThrow('Participant search was aborted');
+  });
+
+  it('rejects retirement before dispatch and after the lookup resolves', async () => {
+    await expect(searchParticipants('71', 'Alex', 1, new AbortController().signal, () => false))
+      .rejects.toThrow('Participant search is no longer current');
+    expect(mockedJmapCall).not.toHaveBeenCalled();
+
+    mockedJmapCall.mockResolvedValue(reply('71', []));
+    let live = true;
+    const lookup = searchParticipants('71', 'Alex', 1, new AbortController().signal, () => live);
+    live = false;
+    await expect(lookup).rejects.toThrow('Participant search is no longer current');
+    expect(mockedJmapCall).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts 20 valid results and rejects more than 20', async () => {
+    const rows = (count: number) => Array.from({ length: count }, (_, index) => ({
+      id: String(42 + index),
+      displayName: 'Alex',
+      email: `person${index}@example.test`,
+    }));
+    mockedJmapCall.mockResolvedValueOnce(reply('71', rows(20)));
+    await expect(searchParticipants('71', 'Alex', 1, new AbortController().signal, () => true))
+      .resolves.toHaveLength(20);
+    mockedJmapCall.mockResolvedValueOnce(reply('71', rows(21)));
+    await expect(searchParticipants('71', 'Alex', 1, new AbortController().signal, () => true))
+      .rejects.toThrow('Participant search returned an invalid response');
   });
 });
 
