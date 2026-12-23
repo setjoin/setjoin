@@ -15,8 +15,8 @@ const KNOWN_ENTRY = {
 	id: 1,
 	userId: 42,
 	email: 'operator@example.test',
-	event: 'mfa_failure',
-	provider: 'password',
+	event: 'login_failed',
+	provider: 'webauthn',
 	ipAddress: '203.0.113.4',
 	occurredAt: '2026-01-02T03:04:05Z',
 };
@@ -77,8 +77,8 @@ describe('admin logs workflows', () => {
 		expect(await screen.findByText(KNOWN_ENTRY.email)).toBeInTheDocument();
 		expect(screen.getByText(KNOWN_ENTRY.ipAddress)).toBeVisible();
 
-		await fireEvent.change(screen.getByLabelText(/provider/i), { target: { value: 'webauthn' } });
-		await fireEvent.change(screen.getByLabelText(/event/i), { target: { value: 'mfa_failure' } });
+		await fireEvent.change(screen.getByLabelText(/^provider$/i), { target: { value: 'threat' } });
+		await fireEvent.change(screen.getByLabelText(/^event$/i), { target: { value: 'login_failed' } });
 		await fireEvent.input(screen.getByLabelText(/email/i), {
 			target: { value: 'filtered@example.test' },
 		});
@@ -89,11 +89,11 @@ describe('admin logs workflows', () => {
 			const calls = vi.mocked(api.fetch).mock.calls;
 			expect(calls.length).toBeGreaterThanOrEqual(2);
 			lastUrl = String(calls[calls.length - 1][0]);
-			expect(lastUrl).toContain('provider=webauthn');
+			expect(lastUrl).toContain('provider=threat');
 		});
 		const params = new URLSearchParams(lastUrl.split('?')[1]);
-		expect(params.get('provider')).toBe('webauthn');
-		expect(params.get('event')).toBe('mfa_failure');
+		expect(params.get('provider')).toBe('threat');
+		expect(params.get('event')).toBe('login_failed');
 		expect(params.get('email')).toBe('filtered@example.test');
 		expect(params.get('limit')).toBe('200');
 		expect(await screen.findByText(KNOWN_ENTRY.email)).toBeInTheDocument();
@@ -105,8 +105,8 @@ describe('admin logs workflows', () => {
 		await fireEvent.click(await screen.findByRole('tab', { name: /auth/i }));
 		expect(await screen.findByText(KNOWN_ENTRY.email)).toBeInTheDocument();
 
-		await fireEvent.change(screen.getByLabelText(/provider/i), { target: { value: 'webauthn' } });
-		await fireEvent.change(screen.getByLabelText(/event/i), { target: { value: 'mfa_failure' } });
+		await fireEvent.change(screen.getByLabelText(/^provider$/i), { target: { value: 'threat' } });
+		await fireEvent.change(screen.getByLabelText(/^event$/i), { target: { value: 'login_failed' } });
 		await fireEvent.change(screen.getByLabelText(/time scope/i), { target: { value: '24h' } });
 		await fireEvent.input(screen.getByLabelText(/email/i), {
 			target: { value: 'switch@example.test' },
@@ -116,8 +116,8 @@ describe('admin logs workflows', () => {
 			const calls = vi.mocked(api.fetch).mock.calls;
 			expect(calls.length).toBeGreaterThanOrEqual(2);
 			const params = new URLSearchParams(String(calls[calls.length - 1][0]).split('?')[1]);
-			expect(params.get('provider')).toBe('webauthn');
-			expect(params.get('event')).toBe('mfa_failure');
+			expect(params.get('provider')).toBe('threat');
+			expect(params.get('event')).toBe('login_failed');
 			expect(params.get('email')).toBe('switch@example.test');
 			expect(params.get('since')).toBe('24h');
 		});
@@ -130,8 +130,8 @@ describe('admin logs workflows', () => {
 
 		await fireEvent.click(screen.getByRole('tab', { name: /auth/i }));
 		await tick();
-		expect(screen.getByLabelText(/provider/i)).toHaveValue('webauthn');
-		expect(screen.getByLabelText(/event/i)).toHaveValue('mfa_failure');
+		expect(screen.getByLabelText(/^provider$/i)).toHaveValue('threat');
+		expect(screen.getByLabelText(/^event$/i)).toHaveValue('login_failed');
 		expect(screen.getByLabelText(/time scope/i)).toHaveValue('24h');
 		expect(screen.getByLabelText(/email/i)).toHaveValue('switch@example.test');
 		expect(screen.getByText(KNOWN_ENTRY.email)).toBeVisible();
@@ -141,8 +141,8 @@ describe('admin logs workflows', () => {
 		await waitFor(() => expect(vi.mocked(api.fetch).mock.calls.length).toBe(callsBeforeSwitch + 1));
 		const lastUrl = String(vi.mocked(api.fetch).mock.calls[callsBeforeSwitch][0]);
 		const params = new URLSearchParams(lastUrl.split('?')[1]);
-		expect(params.get('provider')).toBe('webauthn');
-		expect(params.get('event')).toBe('mfa_failure');
+		expect(params.get('provider')).toBe('threat');
+		expect(params.get('event')).toBe('login_failed');
 		expect(params.get('email')).toBe('switch@example.test');
 		expect(params.get('since')).toBe('24h');
 	});

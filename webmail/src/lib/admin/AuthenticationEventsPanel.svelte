@@ -8,7 +8,7 @@
 	import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { Button, Checkbox, EmptyState, Input, ListSkeleton, Select } from '$lib/components/ui';
-	import { t } from '$lib/i18n';
+	import { locale, localeCode, t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 
 	interface AuthLogEntry {
@@ -42,59 +42,37 @@
 	const MAX_LIMIT = 10000;
 	const REFRESH_MS = 5000;
 	const PROVIDER_VALUES = [
-		'password',
-		'webauthn',
-		'totp',
-		'sso',
 		'bcrypt',
 		'app_password',
 		'kerberos',
 		'jwt',
 		'ldap',
+		'webauthn',
 		'basic',
+		'threat',
+		'rate_limit',
+		'conditional_access',
 	] as const;
-	const EVENT_VALUES = [
-		'login_success',
-		'login_failure',
-		'login',
-		'login_failed',
-		'logout',
-		'mfa_success',
-		'mfa_failure',
-		'password_change',
-		'password_reset',
-		'account_locked',
-		'account_unlocked',
-		'session_expired',
-	] as const;
+	// Mirrors the auth_event_log CHECK constraints in sql/dbschema/V001__baseline.sql.
+	const EVENT_VALUES = ['login', 'login_failed'] as const;
 	const SINCE_VALUES = ['', '1h', '6h', '24h', '7d'] as const;
 
 	const PROVIDER_KEYS: Record<string, string> = {
-		password: 'admin.logs_review.provider_password',
-		webauthn: 'admin.logs_review.provider_webauthn',
-		totp: 'admin.logs_review.provider_totp',
-		sso: 'admin.logs_review.provider_sso',
 		bcrypt: 'admin.logs_review.provider_bcrypt',
 		app_password: 'admin.logs_review.provider_app_password',
 		kerberos: 'admin.logs_review.provider_kerberos',
 		jwt: 'admin.logs_review.provider_jwt',
 		ldap: 'admin.logs_review.provider_ldap',
+		webauthn: 'admin.logs_review.provider_webauthn',
 		basic: 'admin.logs_review.provider_basic',
+		threat: 'admin.logs_review.provider_threat',
+		rate_limit: 'admin.logs_review.provider_rate_limit',
+		conditional_access: 'admin.logs_review.provider_conditional_access',
 	};
 
 	const EVENT_KEYS: Record<string, string> = {
-		login_success: 'admin.logs_review.event_login_success',
-		login_failure: 'admin.logs_review.event_login_failure',
 		login: 'admin.logs_review.event_login',
 		login_failed: 'admin.logs_review.event_login_failed',
-		logout: 'admin.logs_review.event_logout',
-		mfa_success: 'admin.logs_review.event_mfa_success',
-		mfa_failure: 'admin.logs_review.event_mfa_failure',
-		password_change: 'admin.logs_review.event_password_change',
-		password_reset: 'admin.logs_review.event_password_reset',
-		account_locked: 'admin.logs_review.event_account_locked',
-		account_unlocked: 'admin.logs_review.event_account_unlocked',
-		session_expired: 'admin.logs_review.event_session_expired',
 	};
 
 	let draftProvider = $state(ALL);
@@ -126,11 +104,11 @@
 
 	const providerOptions = $derived([
 		{ value: ALL, label: t('admin.logs_review.all_providers') },
-		...PROVIDER_VALUES.map((value) => ({ value, label: value })),
+		...PROVIDER_VALUES.map((value) => ({ value, label: providerLabel(value) })),
 	]);
 	const eventOptions = $derived([
 		{ value: ALL, label: t('admin.logs_review.all_events') },
-		...EVENT_VALUES.map((value) => ({ value, label: value })),
+		...EVENT_VALUES.map((value) => ({ value, label: eventLabel(value) })),
 	]);
 	const sinceOptions = $derived(SINCE_VALUES.map((value) => ({ value, label: sinceLabel(value) })));
 
@@ -160,17 +138,19 @@
 	}
 
 	function formatOccurredAt(value: string): string {
+		void $locale;
 		const date = new SvelteDate(value);
 		if (!Number.isFinite(date.getTime())) return value;
-		return date.toLocaleString(undefined, {
+		return new Intl.DateTimeFormat(localeCode(), {
 			year: 'numeric',
 			month: 'short',
 			day: '2-digit',
 			hour: '2-digit',
 			minute: '2-digit',
 			second: '2-digit',
+			hourCycle: 'h23',
 			timeZoneName: 'short',
-		});
+		}).format(date);
 	}
 
 	function isRecord(value: unknown): value is Record<string, unknown> {
@@ -448,7 +428,14 @@
 					<p class="auth-count">
 						{t('admin.logs_review.returned_count', { count: String(entries.length) })}
 					</p>
-					<div class="auth-table-wrap">
+					<!-- The overflow region must be keyboard-scrollable (DESIGN_PATTERNS §2.4); it is not an action target. -->
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						class="auth-table-wrap"
+						role="region"
+						tabindex="0"
+						aria-label={t('admin.logs_review.table_region')}
+					>
 						<table class="auth-table">
 							<thead>
 								<tr>
@@ -457,7 +444,9 @@
 									<th scope="col">{t('admin.logs_review.provider')}</th>
 									<th scope="col">{t('admin.logs_review.event')}</th>
 									<th scope="col">{t('admin.logs_review.ip_address')}</th>
-									<th scope="col" class="auth-toggle-cell"></th>
+									<th scope="col" class="auth-toggle-cell">
+										<span class="sr-only">{t('admin.logs_review.details')}</span>
+									</th>
 								</tr>
 							</thead>
 							<tbody>
@@ -477,6 +466,9 @@
 												type="button"
 												class="auth-toggle"
 												aria-expanded={expandedIds.has(entry.id)}
+												aria-label={t('admin.logs_review.details_for', {
+													email: entry.email || t('admin.logs_review.user'),
+												})}
 												onclick={() => toggleDetails(entry.id)}
 											>
 												{t('admin.logs_review.details')}
@@ -572,6 +564,12 @@
 		overflow-x: auto;
 	}
 
+	.auth-table-wrap:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+		border-radius: var(--radius-sm);
+	}
+
 	.auth-table {
 		width: 100%;
 		border-collapse: collapse;
@@ -594,7 +592,7 @@
 
 	.sj-mono-cell {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		white-space: nowrap;
 	}
 
@@ -617,6 +615,18 @@
 
 	.auth-toggle-cell {
 		display: none;
+	}
+
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+		border: 0;
 	}
 
 	@media (max-width: 640px) {
@@ -679,7 +689,7 @@
 			background: var(--surface-card);
 			color: var(--text-secondary);
 			font: inherit;
-			font-size: var(--text-xs);
+			font-size: var(--text-sm);
 			padding: var(--space-0-5) var(--space-2);
 			cursor: pointer;
 		}
@@ -687,6 +697,20 @@
 		.auth-toggle:hover {
 			color: var(--text-primary);
 			background: var(--surface-hover);
+		}
+	}
+
+	@media (pointer: coarse) {
+		.auth-toggle {
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.auth-table-wrap:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			box-shadow: none;
 		}
 	}
 </style>

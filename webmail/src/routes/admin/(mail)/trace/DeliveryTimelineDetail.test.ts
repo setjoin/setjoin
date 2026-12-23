@@ -1,8 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
 import DeliveryTimelineDetail from './DeliveryTimelineDetail.svelte';
 import type { TraceTimeline } from '$lib/admin/client';
 import type { Recipient } from '$lib/types/delivery';
+import { setLocale } from '$lib/i18n';
+
+afterEach(() => {
+	setLocale('en');
+});
 
 // Build fixture helpers
 function makeTimeline(overrides: Partial<TraceTimeline> = {}): TraceTimeline {
@@ -35,8 +40,45 @@ function makeTimeline(overrides: Partial<TraceTimeline> = {}): TraceTimeline {
 describe('DeliveryTimelineDetail', () => {
 	it('renders each event in the timeline', () => {
 		render(DeliveryTimelineDetail, { timeline: makeTimeline() });
-		expect(screen.getByText('received')).toBeTruthy();
-		expect(screen.getByText('delivered')).toBeTruthy();
+		expect(screen.getByText(/^received$/i)).toBeTruthy();
+		expect(screen.getByText(/^delivered$/i)).toBeTruthy();
+	});
+
+	it('distinguishes timeline events one second apart', () => {
+		const timeline = makeTimeline({
+			events: [
+				{
+					event: 'received',
+					rcptAddr: 'alice@example.com',
+					fromAddr: 'bob@remote.test',
+					remoteHost: 'mx.remote.test',
+					details: null,
+					occurredAt: new Date(2026, 5, 21, 10, 0, 0).toISOString(),
+				},
+				{
+					event: 'delivered',
+					rcptAddr: 'alice@example.com',
+					fromAddr: null,
+					remoteHost: null,
+					details: null,
+					occurredAt: new Date(2026, 5, 21, 10, 0, 1).toISOString(),
+				},
+			],
+		});
+		render(DeliveryTimelineDetail, { timeline });
+		expect(screen.getByText(/10:00:00/)).toBeTruthy();
+		expect(screen.getByText(/10:00:01/)).toBeTruthy();
+	});
+
+	it('localizes timeline labels, events and caveats in Chinese', () => {
+		setLocale('zh');
+		render(DeliveryTimelineDetail, { timeline: makeTimeline() });
+		expect(screen.getAllByRole('list', { name: '投递时间线' })).toHaveLength(1);
+		expect(screen.getByText('已接收')).toBeTruthy();
+		expect(screen.getByText('已投递')).toBeTruthy();
+		expect(screen.getByText('早于约 30 天的事件会被清理，可能不会显示。')).toBeTruthy();
+		expect(screen.queryByText(/Delivery timeline/)).toBeNull();
+		expect(screen.queryByText(/Events older than/)).toBeNull();
 	});
 
 	it('shows rcptAddr and remoteHost in mono when present', () => {
@@ -111,7 +153,7 @@ describe('DeliveryTimelineDetail', () => {
 		});
 		render(DeliveryTimelineDetail, { timeline });
 		// Should render the event without erroring (no null shown as text)
-		expect(screen.getByText('bounced')).toBeTruthy();
+		expect(screen.getByText(/^bounced$/i)).toBeTruthy();
 	});
 
 	// ── Phase 2b: per-recipient OutboundTimeline (replaces the first-recipient caveat) ──
@@ -167,8 +209,8 @@ describe('DeliveryTimelineDetail', () => {
 		// (alice also appears in the default event fixtures, so it can occur more than once.)
 		expect(screen.getByText('bob@example.com')).toBeTruthy();
 		expect(screen.getAllByText('alice@example.com').length).toBeGreaterThan(0);
-		expect(screen.getByText('Bounced')).toBeTruthy();
-		expect(screen.getByText('Delivered')).toBeTruthy();
+		expect(screen.getAllByText('Bounced').length).toBeGreaterThan(1);
+		expect(screen.getAllByText('Delivered').length).toBeGreaterThan(1);
 		expect(screen.getByText('Per-recipient delivery')).toBeTruthy();
 		// The old "first recipient only" caveat must NOT render when recipients are present.
 		expect(screen.queryByText(/first recipient/i)).toBeNull();

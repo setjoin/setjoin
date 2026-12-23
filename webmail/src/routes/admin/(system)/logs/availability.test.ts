@@ -19,8 +19,8 @@ const KNOWN_ENTRY = {
 	id: 1,
 	userId: 42,
 	email: 'known@example.test',
-	event: 'mfa_failure',
-	provider: 'password',
+	event: 'login_failed',
+	provider: 'threat',
 	ipAddress: '203.0.113.4',
 	occurredAt: '2026-01-02T03:04:05Z',
 };
@@ -204,17 +204,17 @@ describe('Log availability', () => {
 		expect(authTab).toBeEnabled();
 	});
 
-	it('renders authentication rows with localized known labels, visible unknown codes, real address and zoned time', async () => {
-		const unknownEntry = {
+	it('renders authentication rows with localized real labels, visible address and zoned time', async () => {
+		const secondEntry = {
 			id: 2,
 			email: 'unfamiliar@example.test',
-			event: 'bespoke_event_907',
-			provider: 'bespoke_provider_907',
+			event: 'login',
+			provider: 'conditional_access',
 			ipAddress: '198.51.100.9',
 			occurredAt: '2026-02-03T04:05:06Z',
 		};
 		api.fetch.mockImplementation(async (path: string) => {
-			if (path.startsWith('/admin/auth-log')) return response([KNOWN_ENTRY, unknownEntry]);
+			if (path.startsWith('/admin/auth-log')) return response([KNOWN_ENTRY, secondEntry]);
 			return response([], false, 404);
 		});
 		await renderWithCapabilities(['system', 'logs'], ['system.config', 'audit.read']);
@@ -222,12 +222,13 @@ describe('Log availability', () => {
 		expect(await screen.findByText(KNOWN_ENTRY.email)).toBeInTheDocument();
 		const table = screen.getByRole('table');
 		const tableText = table.textContent ?? '';
-		expect(tableText).toContain(unknownEntry.email);
+		expect(tableText).toContain(secondEntry.email);
 		expect(tableText).toContain(KNOWN_ENTRY.ipAddress);
-		expect(tableText).toContain(unknownEntry.ipAddress);
-		expect(tableText).toMatch(/mfa failure/i);
-		expect(tableText).toContain(unknownEntry.provider);
-		expect(tableText).toContain(unknownEntry.event);
+		expect(tableText).toContain(secondEntry.ipAddress);
+		expect(tableText).toMatch(/login failed/i);
+		expect(tableText).toMatch(/threat protection/i);
+		expect(tableText).toMatch(/conditional access/i);
+		expect(tableText).not.toContain('mfa_failure');
 		expect(tableText).toMatch(/2026/);
 		expect(tableText).toMatch(/(?:UTC|GMT|[A-Z]{2,5}T|[+-]\d{2}:?\d{2})/);
 		expect(screen.queryByRole('button', { name: /export/i })).toBeNull();
@@ -242,8 +243,8 @@ describe('Log availability', () => {
 		expect(initial.has('offset')).toBe(false);
 		expect(initial.has('total')).toBe(false);
 
-		const providerSelect = screen.getByLabelText(/provider/i) as HTMLSelectElement;
-		const eventSelect = screen.getByLabelText(/event/i) as HTMLSelectElement;
+		const providerSelect = screen.getByLabelText(/^provider$/i) as HTMLSelectElement;
+		const eventSelect = screen.getByLabelText(/^event$/i) as HTMLSelectElement;
 		const providerValue = Array.from(providerSelect.options).map((option) => option.value).find((value) => value && value !== 'all');
 		const eventValue = Array.from(eventSelect.options).map((option) => option.value).find((value) => value && value !== 'all');
 		if (!providerValue || !eventValue) throw new Error('Expected selectable provider and event filters');
@@ -271,16 +272,16 @@ describe('Log availability', () => {
 		const manyEntries = Array.from({ length: 200 }, (_, index) => ({
 			id: index + 1,
 			email: `bulk-${index}@example.test`,
-			event: 'login_failure',
-			provider: 'password',
+			event: 'login_failed',
+			provider: 'bcrypt',
 			ipAddress: '203.0.113.4',
 			occurredAt: '2026-01-02T03:04:05Z',
 		}));
 		const replacement = {
 			id: 1001,
 			email: 'replacement@example.test',
-			event: 'login_success',
-			provider: 'password',
+			event: 'login',
+			provider: 'conditional_access',
 			ipAddress: '198.51.100.9',
 			occurredAt: '2026-01-03T03:04:05Z',
 		};

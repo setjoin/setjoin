@@ -1,33 +1,6 @@
 import type { AuditEntry } from './audit';
 import { localeCode, t } from '$lib/i18n';
 
-export type AuditReviewCopyParams = Record<string, string | number>;
-
-export function auditReviewText(
-	key: string,
-	fallback: string,
-	params?: AuditReviewCopyParams,
-): string {
-	let translated: unknown;
-	if (params) {
-		const stringParams: Record<string, string> = {};
-		for (const [name, value] of Object.entries(params)) {
-			stringParams[name] = String(value);
-		}
-		translated = t(key, stringParams);
-	} else {
-		translated = t(key);
-	}
-	if (typeof translated === 'string' && translated.length > 0 && translated !== key) {
-		return translated;
-	}
-	if (!params) return fallback;
-	return fallback.replace(/\{([a-zA-Z0-9_]+)\}/g, (match: string, name: string) => {
-		const value = params[name];
-		return value === undefined ? match : String(value);
-	});
-}
-
 export interface AuditListValidationOk {
 	ok: true;
 	items: AuditEntry[];
@@ -121,7 +94,7 @@ export function validateAuditList(payload: unknown): AuditListValidation {
 export function formatAuditDateTime(iso: string): string {
 	const date = new Date(iso);
 	if (!Number.isFinite(date.getTime())) {
-		return auditReviewText('admin.audit_review.not_recorded', 'Not recorded');
+		return t('admin.audit_review.not_recorded');
 	}
 	try {
 		return new Intl.DateTimeFormat(localeCode(), {
@@ -143,9 +116,9 @@ export function formatAuditActor(userEmail: string, userId?: number | null): str
 	const email = userEmail.trim();
 	if (email.length > 0) return email;
 	if (userId !== undefined && userId !== null) {
-		return auditReviewText('admin.audit_review.user_id', 'User #{id}', { id: userId });
+		return t('admin.audit_review.user_id', { id: String(userId) });
 	}
-	return auditReviewText('admin.audit_review.not_recorded', 'Not recorded');
+	return t('admin.audit_review.not_recorded');
 }
 
 export function formatAuditTargetDisplay(
@@ -157,12 +130,12 @@ export function formatAuditTargetDisplay(
 	if (type.length > 0 && id !== null) return type + ' #' + String(id);
 	if (type.length > 0) return type;
 	if (id !== null) return '#' + String(id);
-	return auditReviewText('admin.audit_review.not_recorded', 'Not recorded');
+	return t('admin.audit_review.not_recorded');
 }
 
 export function formatAuditText(value: string | null | undefined): string {
 	if (typeof value === 'string' && value.length > 0) return value;
-	return auditReviewText('admin.audit_review.not_recorded', 'Not recorded');
+	return t('admin.audit_review.not_recorded');
 }
 
 export function formatAuditState(value: unknown): string {

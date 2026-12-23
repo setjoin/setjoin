@@ -1,10 +1,10 @@
 <svelte:options runes={true} />
 
 <script lang='ts'>
-	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import {
-		Table, Card, Button, Pagination,
+		Table, Card, Button, Input, Pagination,
 		EmptyState, ListSkeleton, Spinner, Tooltip, type TableColumn,
 	} from '$lib/components/ui';
 	import {
@@ -14,14 +14,14 @@
 	} from '$lib/admin/client';
 	import { auditActionChip } from '$lib/admin/audit';
 	import {
-		auditReviewText, evaluateAuditVerification, formatAuditActor,
+		evaluateAuditVerification, formatAuditActor,
 		formatAuditDateTime, formatAuditState, formatAuditTargetDisplay,
 		formatAuditText, isAuditCsvMediaType, isAuthorizationMessage,
 		parseAuditCsv, readAdminErrorStatus, validateAuditList,
 	} from '$lib/admin/auditReview';
 	import { parseError } from '$lib/errors';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 	import Dialog from '$lib/components/ui/Dialog.svelte';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
@@ -49,8 +49,11 @@
 		identity: string;
 	}
 
-	function tr(key: string, fallback: string, params?: CopyParams): string {
-		return auditReviewText(key, fallback, params);
+	function translate(key: string, params?: CopyParams): string {
+		if (!params) return t(key);
+		const values: Record<string, string> = {};
+		for (const [name, value] of Object.entries(params)) values[name] = String(value);
+		return t(key, values);
 	}
 
 	const PAGE_LIMIT_MAX = 100;
@@ -87,6 +90,7 @@
 	);
 
 	async function loadPolicy() {
+		if (!canRead) return;
 		policyLoading = true;
 		policyError = '';
 		try {
@@ -205,19 +209,20 @@
 	let evidenceTriggerWrap = $state<HTMLSpanElement | undefined>(undefined);
 
 	const columns = $derived.by((): TableColumn[] => [
-		{ key: 'id', label: tr('admin.audit_review.col.id', 'ID'), mono: true },
-		{ key: 'occurredAt', label: tr('admin.audit_review.col.timestamp', 'Timestamp'), mono: true },
-		{ key: 'actor', label: tr('admin.audit_review.col.actor', 'Actor'), mono: true },
-		{ key: 'ip', label: tr('admin.audit_review.col.source_ip', 'Source IP'), mono: true },
-		{ key: 'action', label: tr('admin.audit_review.col.action', 'Action') },
-		{ key: 'target', label: tr('admin.audit_review.col.target', 'Target'), mono: true },
-		{ key: 'notes', label: tr('admin.audit_review.col.notes', 'Notes') },
-		{ key: 'protocol', label: tr('admin.audit_review.col.protocol', 'Protocol'), mono: true },
-		{ key: 'verification', label: tr('admin.audit_review.col.verification', 'Verification') },
+		{ key: 'id', label: translate('admin.audit_review.col.id'), mono: true },
+		{ key: 'occurredAt', label: translate('admin.audit_review.col.timestamp'), mono: true },
+		{ key: 'actor', label: translate('admin.audit_review.col.actor'), mono: true },
+		{ key: 'ip', label: translate('admin.audit_review.col.source_ip'), mono: true },
+		{ key: 'action', label: translate('admin.audit_review.col.action') },
+		{ key: 'target', label: translate('admin.audit_review.col.target'), mono: true },
+		{ key: 'notes', label: translate('admin.audit_review.col.notes') },
+		{ key: 'protocol', label: translate('admin.audit_review.col.protocol'), mono: true },
+		{ key: 'verification', label: translate('admin.audit_review.col.verification') },
 	]);
 
 	const tableRows = $derived.by((): Record<string, unknown>[] => items.map((item) => {
-		const missing = tr('admin.audit_review.not_recorded', 'Not recorded');
+		void $locale;
+		const missing = translate('admin.audit_review.not_recorded');
 		const hasBefore = item.beforeState !== undefined;
 		const hasAfter = item.afterState !== undefined;
 		return {
@@ -293,6 +298,7 @@
 		loading = false;
 		listError = '';
 		retryListRequest = null;
+		unfilteredEstimate = null;
 		clearVerification();
 		resetExportDialogState();
 	}
@@ -333,10 +339,7 @@
 			const checked = validateAuditList(data);
 			loading = false;
 			if (!checked.ok) {
-				listError = tr(
-					'admin.audit_review.list.malformed',
-					'The audit list response was malformed. Try again.',
-				);
+				listError = translate('admin.audit_review.list.malformed');
 				retryListRequest = request;
 				return;
 			}
@@ -355,11 +358,11 @@
 			if (status === 401 || status === 403 || isAuthorizationMessage(parsed.message)) {
 				items = [];
 				total = 0;
-				listError = tr('admin.audit_review.list.denied', 'Audit access was denied.');
+				listError = translate('admin.audit_review.list.denied');
 				retryListRequest = null;
 				return;
 			}
-			listError = tr('admin.audit_review.list.failed', 'Could not load audit entries. Try again.');
+			listError = translate('admin.audit_review.list.failed');
 			retryListRequest = request;
 		}
 	}
@@ -404,17 +407,6 @@
 		void loadList(buildListRequest(1));
 	}
 
-	function discardAuditListForDeniedVerification() {
-		listGeneration += 1;
-		items = [];
-		total = 0;
-		loading = false;
-		retryListRequest = null;
-		listError = tr('admin.audit_review.verify.denied', 'Audit access was denied. The list was cleared.');
-		clearVerification();
-		resetExportDialogState();
-	}
-
 	async function runVerification(fromId: number, toId: number): Promise<void> {
 		clearVerification();
 		const token = ++verifyGeneration;
@@ -444,17 +436,13 @@
 			if (token !== verifyGeneration) return;
 			const parsed = parseError(e);
 			const status = readAdminErrorStatus(e) ?? readAdminErrorStatus(parsed);
-			if (status === 401 || status === 403 || isAuthorizationMessage(parsed.message)) {
-				discardAuditListForDeniedVerification();
-				return;
-			}
+			const denied = status === 401 || status === 403 || isAuthorizationMessage(parsed.message);
 			verifyState = 'error';
 			verifyRowsById = new Map();
 			verifyFirstInvalidId = null;
 			verifyChainBreak = false;
-			verifyMessage = tr(
-				'admin.audit_review.verify.failed',
-				'Could not verify the selected rows. Try again.',
+			verifyMessage = translate(
+				denied ? 'admin.audit_review.verify.denied' : 'admin.audit_review.verify.failed',
 			);
 			verifyRetryRequest = { fromId, toId };
 		}
@@ -519,10 +507,7 @@
 			) return;
 			if (!isAuditCsvMediaType(blob.type)) {
 				exportPreparing = false;
-				exportError = tr(
-					'admin.audit_review.export.invalid',
-					'The prepared file does not match the audit CSV contract. Try again.',
-				);
+				exportError = translate('admin.audit_review.export.invalid');
 				exportRetryable = true;
 				return;
 			}
@@ -536,10 +521,7 @@
 			const parsedCsv = parseAuditCsv(text);
 			if (!parsedCsv.ok) {
 				exportPreparing = false;
-				exportError = tr(
-					'admin.audit_review.export.invalid',
-					'The prepared file does not match the audit CSV contract. Try again.',
-				);
+				exportError = translate('admin.audit_review.export.invalid');
 				exportRetryable = true;
 				return;
 			}
@@ -559,14 +541,11 @@
 			const parsed = parseError(e);
 			const status = readAdminErrorStatus(e) ?? readAdminErrorStatus(parsed);
 			if (status === 401 || status === 403 || isAuthorizationMessage(parsed.message)) {
-				exportError = tr('admin.audit_review.export.denied', 'Export not permitted for this account.');
+				exportError = translate('admin.audit_review.export.denied');
 				exportRetryable = false;
 				return;
 			}
-			exportError = tr(
-				'admin.audit_review.export.failed',
-				'The audit file could not be prepared. Try again.',
-			);
+			exportError = translate('admin.audit_review.export.failed');
 			exportRetryable = true;
 		}
 	}
@@ -584,12 +563,21 @@
 		void closeExportDialog(true);
 	}
 
-	onMount(() => {
-		void loadPolicy();
-	});
-
 	onDestroy(() => {
 		if (debounceId !== null) clearTimeout(debounceId);
+	});
+
+	let policyReadKey = '';
+	$effect(() => {
+		const readable = canRead;
+		const key = readKey;
+		if (!readable) {
+			policyReadKey = '';
+			return;
+		}
+		if (key === policyReadKey) return;
+		policyReadKey = key;
+		untrack(() => void loadPolicy());
 	});
 
 	$effect(() => {
@@ -601,6 +589,11 @@
 				untrack(() => {
 					clearListState();
 					page = 1;
+					policy = null;
+					policyError = '';
+					policyLoading = false;
+					draftLevel = 'lean';
+					draftAreas = [];
 				});
 			}
 			return;
@@ -636,7 +629,7 @@
 	<div class='page-header-left'>
 		<h1>{t('admin.sidebar.audit')}</h1>
 		<p class='page-desc'>
-			{tr('admin.audit_review.description', 'Every admin action and security event recorded by the audit service.')}
+			{translate('admin.audit_review.description')}
 		</p>
 	</div>
 	<div class='page-header-actions'>
@@ -645,10 +638,11 @@
 				variant='secondary'
 				size='sm'
 				disabled={!canExport || loading}
+				aria-describedby={canRead && !canExport ? 'audit-export-permission-note' : undefined}
 				onclick={() => openExportDialog('normal')}
 			>
 				<Icon name='Download' size={14} strokeWidth={1.75} aria-hidden='true' />
-				{tr('admin.audit_review.export.trigger', 'Export CSV')}
+				{translate('admin.audit_review.export.trigger')}
 			</Button>
 		</span>
 		<Tooltip text={t('admin.audit.verify.tooltip_action')}>
@@ -668,49 +662,48 @@
 	</div>
 </header>
 
+{#if canRead && !canExport}
+	<p id='audit-export-permission-note' class='audit-permission-note' role='status'>
+		{translate('admin.audit_review.export.permission_required')}
+	</p>
+{/if}
+
+{#if !canRead}
+	<EmptyState title={translate('admin.audit_review.access_required')} watermark={true} />
+{:else}
 <div class='filter-bar'>
 	<div class='filter-field'>
-		<label class='filter-label' for='audit-review-search'>
-			{tr('admin.audit_review.filter.events', 'Filter events')}
-		</label>
-		<input
-			id='audit-review-search'
-			class='filter-input'
-			type='text'
-			placeholder={tr('admin.audit_review.filter.events_placeholder', 'Filter events...')}
+		<Input
+			label={translate('admin.audit_review.filter.events')}
+			placeholder={translate('admin.audit_review.filter.events_placeholder')}
 			bind:value={draftQuery}
 			oninput={scheduleFilterApply}
 		/>
 	</div>
 	<div class='filter-field'>
-		<label class='filter-label' for='audit-review-action'>
-			{tr('admin.audit_review.filter.action', 'Action')}
-		</label>
-		<input
-			id='audit-review-action'
-			class='filter-input'
-			type='text'
-			placeholder={tr('admin.audit_review.filter.action_placeholder', 'e.g. account.update')}
+		<Input
+			label={translate('admin.audit_review.filter.action')}
+			placeholder={translate('admin.audit_review.filter.action_placeholder')}
 			bind:value={draftAction}
 			oninput={scheduleFilterApply}
 		/>
 	</div>
 </div>
 
-<p class='audit-order'>{tr('admin.audit_review.order', 'Fixed order: newest first')}</p>
+<p class='audit-order'>{translate('admin.audit_review.order')}</p>
 
 {#if verifyState === 'verifying'}
 	<div class='verify-banner verify-banner--verifying' role='status'>
 		<Spinner size={16} />
 		<span>
-			{tr('admin.audit_review.verify.verifying', 'Verifying rows {from}–{to}…', { from: verifyFromId, to: verifyToId })}
+			{translate('admin.audit_review.verify.verifying', { from: verifyFromId, to: verifyToId })}
 		</span>
 	</div>
 {:else if verifyState === 'intact'}
 	<div class='verify-banner verify-banner--intact' role='status' aria-live='polite'>
 		<Icon name='ShieldCheck' size={16} strokeWidth={1.75} aria-hidden='true' />
 		<span>
-			{tr('admin.audit_review.verify.intact', 'Chain intact — rows {from}–{to} verified.', { from: verifyFromId, to: verifyToId })}
+			{translate('admin.audit_review.verify.intact', { from: verifyFromId, to: verifyToId })}
 		</span>
 	</div>
 {:else if verifyState === 'invalid' && verifyChainBreak}
@@ -718,9 +711,9 @@
 		<div class='verify-banner__body'>
 			<Icon name='ShieldAlert' size={18} strokeWidth={1.75} aria-hidden='true' />
 			<div>
-				<strong>{tr('admin.audit_review.verify.tamper', 'Tamper detected')}</strong>
+				<strong>{translate('admin.audit_review.verify.tamper')}</strong>
 				<span>
-					{tr('admin.audit_review.verify.tamper_body', ' — the chain breaks at row {row}. Entries after this point cannot be trusted.', { row: verifyFirstInvalidId ?? '?' })}
+					{translate('admin.audit_review.verify.tamper_body', { row: verifyFirstInvalidId ?? '?' })}
 				</span>
 			</div>
 		</div>
@@ -731,19 +724,19 @@
 			<Icon name='ShieldAlert' size={18} strokeWidth={1.75} aria-hidden='true' />
 			{#if verifyState === 'invalid'}
 				<span class='verify-banner__message'>
-					{tr('admin.audit_review.verify.invalid_row', 'Verification incomplete — row {row} has an invalid verdict. Full coverage could not be confirmed.', { row: verifyFirstInvalidId ?? '?' })}
+					{translate('admin.audit_review.verify.invalid_row', { row: verifyFirstInvalidId ?? '?' })}
 				</span>
 			{:else if verifyFirstInvalidId !== null}
 				<span class='verify-banner__message'>
-					{tr('admin.audit_review.verify.invalid_row_incomplete', 'Verification incomplete — row {row} has an invalid verdict and full coverage could not be confirmed.', { row: verifyFirstInvalidId })}
+					{translate('admin.audit_review.verify.invalid_row_incomplete', { row: verifyFirstInvalidId })}
 				</span>
 			{:else if verifyRowsById.size === 0}
 				<span class='verify-banner__message'>
-					{tr('admin.audit_review.verify.no_records', 'Verification incomplete — no verification records were returned; full coverage could not be confirmed.')}
+					{translate('admin.audit_review.verify.no_records')}
 				</span>
 			{:else}
 				<span class='verify-banner__message'>
-					{tr('admin.audit_review.verify.partial', 'Verification incomplete — full coverage could not be confirmed from the returned chain.')}
+					{translate('admin.audit_review.verify.partial')}
 				</span>
 			{/if}
 		</div>
@@ -753,19 +746,19 @@
 		<div class='verify-banner__body'>
 			<Icon name='ShieldAlert' size={18} strokeWidth={1.75} aria-hidden='true' />
 			<div>
-				<strong>{tr('admin.audit_review.verify.failed_title', 'Verification failed')}</strong>
+				<strong>{translate('admin.audit_review.verify.failed_title')}</strong>
 				<span> — {verifyMessage}</span>
 			</div>
 		</div>
 		<Button variant='secondary' size='sm' disabled={!canRead} onclick={retryVerification}>
-			{tr('admin.audit_review.retry', 'Retry')}
+			{translate('admin.audit_review.retry')}
 		</Button>
 	</div>
 {/if}
 
 {#if hasVerificationResult}
 	<p class='verify-note'>
-		{tr('admin.audit_review.verify.outside_filter', 'The inclusive verified ID range can include records outside the current filter; rows outside this page are not shown here.')}
+		{translate('admin.audit_review.verify.outside_filter')}
 	</p>
 	<div class='verify-actions'>
 		<span bind:this={evidenceTriggerWrap} class='export-trigger-wrap'>
@@ -773,10 +766,11 @@
 				variant='secondary'
 				size='sm'
 				disabled={!canExport}
+				aria-describedby={canRead && !canExport ? 'audit-export-permission-note' : undefined}
 				onclick={() => openExportDialog('evidence')}
 			>
 				<Icon name='Download' size={14} strokeWidth={1.75} aria-hidden='true' />
-				{tr('admin.audit_review.export.evidence_trigger', 'Export evidence (CSV)')}
+				{translate('admin.audit_review.export.evidence_trigger')}
 			</Button>
 		</span>
 	</div>
@@ -791,7 +785,7 @@
 			<div>{listError}</div>
 			{#if retryListRequest}
 				<Button variant='secondary' size='sm' disabled={loading} onclick={retryList}>
-					{tr('admin.audit_review.retry', 'Retry')}
+					{translate('admin.audit_review.retry')}
 				</Button>
 			{/if}
 		</div>
@@ -800,8 +794,8 @@
 	{#if items.length === 0 && !loading && !listError}
 		<EmptyState
 			title={total === 0
-				? tr('admin.audit_review.empty', 'No audit entries')
-				: tr('admin.audit_review.empty_page', 'No audit entries on this page')}
+				? translate('admin.audit_review.empty')
+				: translate('admin.audit_review.empty_page')}
 			watermark={true}
 		/>
 	{:else if items.length > 0}
@@ -832,14 +826,14 @@
 						<span>{String(row['notes'] ?? '')}</span>
 						{#if row['hasChanges'] === true}
 							<details class='change-details'>
-								<summary>{tr('admin.audit_review.show_changes', 'Show changes (before and after)')}</summary>
+								<summary>{translate('admin.audit_review.show_changes')}</summary>
 								<div class='change-grid'>
 									<div>
-										<span class='change-label'>{tr('admin.audit_review.before', 'Before')}</span>
+										<span class='change-label'>{translate('admin.audit_review.before')}</span>
 										<pre class='change-value'>{String(row['beforeState'] ?? '')}</pre>
 									</div>
 									<div>
-										<span class='change-label'>{tr('admin.audit_review.after', 'After')}</span>
+										<span class='change-label'>{translate('admin.audit_review.after')}</span>
 										<pre class='change-value'>{String(row['afterState'] ?? '')}</pre>
 									</div>
 								</div>
@@ -853,21 +847,21 @@
 						{#if isValid === true}
 							<Tooltip text={t('admin.audit.verify.tooltip_valid')}>
 								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-								<span class='validity-cell validity-cell--ok' aria-label='valid' tabindex='0'>
+								<span class='validity-cell validity-cell--ok' aria-label={t('admin.audit_review.valid')} tabindex='0'>
 									<Icon name='ShieldCheck' size={13} strokeWidth={2} aria-hidden='true' />
-									<span class='sr-only'>valid</span>
+									<span class='sr-only'>{t('admin.audit_review.valid')}</span>
 								</span>
 							</Tooltip>
 						{:else if isValid === false}
 							<Tooltip text={t('admin.audit.verify.tooltip_invalid')}>
 								<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-								<span class='validity-cell validity-cell--bad' aria-label='INVALID' tabindex='0'>
+								<span class='validity-cell validity-cell--bad' aria-label={t('admin.audit_review.invalid')} tabindex='0'>
 									<Icon name='ShieldAlert' size={13} strokeWidth={2} aria-hidden='true' />
-									<span class='sr-only'>INVALID</span>
+									<span class='sr-only'>{t('admin.audit_review.invalid')}</span>
 								</span>
 							</Tooltip>
 						{:else}
-							<span class='not-verified'>{tr('admin.audit_review.not_verified', 'Not verified')}</span>
+							<span class='not-verified'>{translate('admin.audit_review.not_verified')}</span>
 						{/if}
 					{/if}
 				{/snippet}
@@ -886,54 +880,55 @@
 		</Card>
 	{/if}
 {/if}
+{/if}
 
 <Dialog
 	open={exportDialogOpen}
-	title={tr('admin.audit_review.export.title', 'Export audit CSV')}
+	title={translate('admin.audit_review.export.title')}
 	wide={true}
 	onClose={() => void closeExportDialog(true)}
 >
 	{#snippet children()}
 		<div class='export-explanation'>
 			<p>
-				{tr('admin.audit_review.export.fixed_scope', 'This action prepares the fixed organization-wide audit CSV: the latest up to 10,000 entries, newest first, using the server eight CSV fields. The file is unfiltered; the page search, action filter, page, and verification filters do not apply. Both export actions download this same fixed file and no separate evidence package is created.')}
+				{translate('admin.audit_review.export.fixed_scope')}
 			</p>
 			<p>
-				<strong>{tr('admin.audit_review.export.view', 'Current page view:')}</strong>
+				<strong>{translate('admin.audit_review.export.view')}</strong>
 				{#if appliedQuery.length > 0 || appliedAction.length > 0}
-					{tr('admin.audit_review.export.view_filters', ' search {q}, action {action}, page {page}', { q: appliedQuery || tr('admin.audit_review.export.none', 'none'), action: appliedAction || tr('admin.audit_review.export.none', 'none'), page })}
+					{translate('admin.audit_review.export.view_filters', { q: appliedQuery || translate('admin.audit_review.export.none'), action: appliedAction || translate('admin.audit_review.export.none'), page })}
 				{:else}
-					{tr('admin.audit_review.export.view_unfiltered', ' unfiltered page view, page {page}', { page })}
+					{translate('admin.audit_review.export.view_unfiltered', { page })}
 				{/if}
 			</p>
 			<p>
 				{#if exportInterval}
-					{tr('admin.audit_review.export.interval', 'Verified interval shown for context: IDs {from}–{to} inclusive. The file does not use this interval and can include entries outside it.', { from: exportInterval.fromId, to: exportInterval.toId })}
+					{translate('admin.audit_review.export.interval', { from: exportInterval.fromId, to: exportInterval.toId })}
 				{:else}
-					{tr('admin.audit_review.export.no_interval', 'No verification interval is selected.')}
+					{translate('admin.audit_review.export.no_interval')}
 				{/if}
 			</p>
 			<p>
-				{tr('admin.audit_review.export.counts', 'Loaded rows: {loaded}. Matching rows in the current view: {matching}. The unfiltered file has no preview count; these page counts do not describe the file.', { loaded: items.length, matching: total })}
+				{translate('admin.audit_review.export.counts', { loaded: items.length, matching: total })}
 			</p>
 			{#if unfilteredEstimate}
 				<p>
-					{tr('admin.audit_review.export.estimate', 'Last unfiltered read at {at}: {count} entries (time-stamped estimate only, not the file count).', { at: formatAuditDateTime(unfilteredEstimate.at), count: unfilteredEstimate.count })}
+					{translate('admin.audit_review.export.estimate', { at: formatAuditDateTime(unfilteredEstimate.at), count: unfilteredEstimate.count })}
 				</p>
 			{:else}
 				<p>
-					{tr('admin.audit_review.export.no_estimate', 'No unfiltered count has been loaded; the file has no preview count.')}
+					{translate('admin.audit_review.export.no_estimate')}
 				</p>
 			{/if}
 			{#if exportPreparing}
-				<p role='status'>{tr('admin.audit_review.export.preparing', 'Preparing…')}</p>
+				<p role='status'>{translate('admin.audit_review.export.preparing')}</p>
 			{/if}
 			{#if exportError !== ''}
 				<p class='export-error' role='alert'>{exportError}</p>
 			{/if}
 			{#if exportPrepared !== null && exportRecordCount !== null}
 				<p role='status'>
-					{tr('admin.audit_review.export.prepared', 'Prepared file: {count} records.', { count: exportRecordCount })}
+					{translate('admin.audit_review.export.prepared', { count: exportRecordCount })}
 				</p>
 			{/if}
 		</div>
@@ -942,21 +937,21 @@
 		{#if exportPrepared !== null}
 			<Button variant='primary' size='sm' disabled={!canExport} onclick={downloadPreparedExport}>
 				<Icon name='Download' size={14} strokeWidth={1.75} aria-hidden='true' />
-				{tr('admin.audit_review.export.download', 'Download CSV')}
+				{translate('admin.audit_review.export.download')}
 			</Button>
 		{:else if exportPreparing}
 			<Button variant='primary' size='sm' disabled={true}>
-				{tr('admin.audit_review.export.preparing', 'Preparing…')}
+				{translate('admin.audit_review.export.preparing')}
 			</Button>
 		{:else if exportError !== ''}
 			{#if exportRetryable}
 				<Button variant='secondary' size='sm' disabled={!canExport} onclick={() => void prepareExport()}>
-					{tr('admin.audit_review.retry', 'Retry')}
+					{translate('admin.audit_review.retry')}
 				</Button>
 			{/if}
 		{:else}
 			<Button variant='primary' size='sm' disabled={!canExport} onclick={() => void prepareExport()}>
-				{tr('admin.audit_review.export.prepare', 'Prepare CSV')}
+				{translate('admin.audit_review.export.prepare')}
 			</Button>
 		{/if}
 		<Button variant='ghost' size='sm' onclick={() => void closeExportDialog(true)}>
@@ -966,6 +961,7 @@
 </Dialog>
 
 <!-- ── Audit policy editor ────────────────────────────────────────────── -->
+{#if canRead}
 <details class="policy-editor-wrap" open={false}>
 	<summary class="policy-editor-summary">
 		<Icon name="Settings" size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -993,7 +989,7 @@
 							</span>
 						</Tooltip>
 					</span>
-					<div class="policy-level-control" role="radiogroup" aria-label="Audit level">
+					<div class="policy-level-control" role="radiogroup" aria-label={t('admin.audit.policy.level.label')}>
 						<label class="policy-level-opt" class:policy-level-opt--active={draftLevel === 'lean'}>
 							<input
 								type="radio"
@@ -1071,6 +1067,7 @@
 		{/if}
 	</Card>
 </details>
+{/if}
 
 <!-- Confirm-lower dialog -->
 <Dialog
@@ -1279,35 +1276,18 @@
 		min-width: calc(4 * var(--space-10));
 	}
 
-	.filter-label {
-		font-family: var(--font-sans);
-		font-size: var(--text-xs);
-		font-weight: var(--weight-medium);
-		color: var(--text-secondary);
-	}
-
-	.filter-input {
-		height: var(--control-height);
-		width: 100%;
-		padding: 0 var(--space-3);
+	.audit-permission-note {
+		margin: 0 0 var(--space-3);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
-		color: var(--text-primary);
-		background: var(--surface-card);
-		border: 1px solid var(--border-default);
-		border-radius: var(--radius-sm);
-	}
-
-	.filter-input:focus-visible {
-		outline: none;
-		border-color: var(--accent);
-		box-shadow: var(--focus-ring);
+		color: var(--text-secondary);
+		line-height: var(--leading-normal);
 	}
 
 	.audit-order {
 		font-family: var(--font-sans);
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		font-size: var(--text-sm);
+		color: var(--text-caption);
 		margin: 0 0 var(--space-3);
 	}
 
@@ -1373,9 +1353,9 @@
 	.change-label {
 		display: block;
 		font-family: var(--font-sans);
-		font-size: var(--text-2xs);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		color: var(--text-secondary);
+		color: var(--text-caption);
 	}
 
 	.change-value {
@@ -1415,7 +1395,6 @@
 	}
 
 	@media (pointer: coarse) {
-		.filter-input,
 		.change-details summary,
 		.validity-cell {
 			min-height: var(--control-height-lg);
@@ -1574,14 +1553,14 @@
 
 	.policy-chips-empty {
 		font-family: var(--font-sans);
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		font-size: var(--text-sm);
+		color: var(--text-caption);
 	}
 
 	.policy-recommend {
 		font-family: var(--font-sans);
-		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		font-size: var(--text-sm);
+		color: var(--text-caption);
 		margin: 0;
 	}
 

@@ -247,7 +247,7 @@ describe('audit review through the administrative transport', () => {
 		await runVerification();
 		expect(await screen.findByText(/chain intact/i)).toHaveTextContent(/5.*7/);
 		expect(screen.getByText(/outside.*filter|not .*match.*filter/i)).toBeVisible();
-		expect(screen.getAllByLabelText('valid')).toHaveLength(2);
+		expect(screen.getAllByLabelText(/^valid$/i)).toHaveLength(2);
 		expect(screen.queryByText('Batch 6')).toBeNull();
 	});
 
@@ -264,11 +264,30 @@ describe('audit review through the administrative transport', () => {
 		expect(rowWith('Batch 7')).toBeVisible();
 		const count = requests(audit).length;
 		await fireEvent.click(retry);
-		expect(await screen.findByText(/row 6\b/i)).toBeVisible();
+		const invalidBanner = await screen.findByRole('alert');
+		expect(invalidBanner).toHaveTextContent(/verification failed/i);
+		expect(invalidBanner).toHaveTextContent(/row 6\b/i);
+		expect(invalidBanner).not.toHaveTextContent(/incomplete|could not be confirmed/i);
 		expect(requests(verify)).toHaveLength(2);
 		expect(requests(verify)[1].search).toBe(requests(verify)[0].search);
 		expect(requests(audit)).toHaveLength(count);
 		expect(screen.queryByText(/tamper detected|cannot be trusted/i)).toBeNull();
+	});
+
+	it('reports a complete range with an invalid row as verification failure, not insufficient coverage', async () => {
+		wire(url => url.pathname === audit ? auditRows() : url.pathname === verify
+			? Response.json({ chain: [verdict(5), verdict(6, false), verdict(7)] }) : undefined);
+		render(Audit);
+		await runVerification();
+		await waitFor(() => expect(screen.queryByText(/verifying rows/i)).toBeNull());
+		const banner = screen.getByRole('alert');
+		expect(banner).toHaveTextContent(/verification failed/i);
+		expect(banner).toHaveTextContent(/row 6\b/i);
+		expect(banner).toHaveTextContent(/full range was covered/i);
+		expect(banner).not.toHaveTextContent(/incomplete|could not be confirmed/i);
+		expect(screen.getByRole('table')).toBeVisible();
+		expect(rowWith('Batch 7')).toBeVisible();
+		expect(screen.queryByText(/tamper detected/i)).toBeNull();
 	});
 
 	it.each(['ordinary', 'evidence'])('explains the fixed organization-wide file before %s export, then hands off exact bytes once', async (context) => {
@@ -500,6 +519,7 @@ describe('threat views through the administrative transport', () => {
 		await screen.findByRole('table');
 		await fireEvent.input(screen.getByRole('textbox', { name: /search|filter/i }), { target: { value: 'sample-' } });
 		await waitFor(() => expect(requests(threat + 'attempts').at(-1)?.searchParams.get('q')).toBe('sample-'));
+		await screen.findByText(source('attempts', 10));
 		await fireEvent.click(sortingButton(/^source(?: ip)?$/i));
 		await waitFor(() => expect(requests(threat + 'attempts').at(-1)?.searchParams.get('sort')).toBe('source_ip'));
 		await fireEvent.click(button('Next page'));
@@ -594,19 +614,33 @@ describe('review boundaries', () => {
 		expect(handoff).not.toHaveBeenCalled();
 	});
 
-	it.each([401, 403])('discards the audit list on a %i verification refusal', async (status) => {
+	it.each([401, 403])('keeps the audit list and filters on a %i verification refusal and retries inline', async (status) => {
 		wire(url => {
 			if (url.pathname === audit) return auditRows();
-			if (url.pathname === verify) return Response.json({}, { status });
+			if (url.pathname === verify) {
+				return requests(verify).length === 1
+					? Response.json({}, { status })
+					: Response.json({ chain: [verdict(5), verdict(6), verdict(7)] });
+			}
 		});
 		render(Audit);
 		await waitFor(() => expect(button(/verify integrity/i)).toBeEnabled());
 		await fireEvent.click(button(/verify integrity/i));
-		await waitFor(() => expect(screen.queryByRole('table')).toBeNull());
-		expect(screen.queryByText('Batch 7')).toBeNull();
+		const banner = await screen.findByRole('alert');
+		expect(banner).toHaveTextContent(/verification (?:was )?denied/i);
+		expect(rowWith('Batch 7')).toBeVisible();
+		expect(screen.getByRole('table')).toBeVisible();
+		expect(screen.getByText(/newest first/i)).toBeVisible();
+		expect(requests(audit)).toHaveLength(1);
 		expect(requests(verify)).toHaveLength(1);
 		expect(requests(auditFile)).toHaveLength(0);
 		expect(handoff).not.toHaveBeenCalled();
+		await fireEvent.click(within(banner).getByRole('button', { name: /retry/i }));
+		expect(await screen.findByText(/chain intact/i)).toBeVisible();
+		expect(requests(verify)).toHaveLength(2);
+		expect(requests(verify)[1].search).toBe(requests(verify)[0].search);
+		expect(requests(audit)).toHaveLength(1);
+		expect(rowWith('Batch 7')).toBeVisible();
 		if (status === 401) expect(window.location.href).toBe('/login');
 	});
 

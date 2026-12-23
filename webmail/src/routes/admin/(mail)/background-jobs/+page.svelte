@@ -7,7 +7,7 @@
 	import { jmapSession } from '$lib/stores/session';
 	import { adminFetch } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
-	import { t, locale } from '$lib/i18n';
+	import { t, locale, formatNumber } from '$lib/i18n';
 	import { Card, Table, Badge, Button, EmptyState, Spinner, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 
@@ -137,8 +137,7 @@
 	let activeReadKey = '';
 	let allSeq = 0;
 
-	// Columns are locale-reactive via the {#key $locale} layout wrap; reference
-	// $locale so the labels recompute on a language switch.
+	// Columns are locale-reactive through t()'s rune reads; no root keyed remount.
 	const COLUMNS = $derived.by<TableColumn[]>(() => {
 		void $locale;
 		return [
@@ -589,6 +588,9 @@
 				<Button variant="ghost" size="sm" onclick={() => toggleShowAll(id)} disabled={state.loading}>
 					{state.showAll ? t('admin.jobs.showAttention') : t('admin.jobs.showAll')}
 				</Button>
+				{#if s}
+					<span class="sj-empty-sub">{t('admin.jobs_view.total', { count: formatNumber(s.total) })}</span>
+				{/if}
 				{#if state.loading}
 					<span class="sj-section-spin"><Spinner size={16} /></span>
 				{/if}
@@ -791,7 +793,7 @@
 		align-items: center;
 	}
 	.sj-access {
-		padding: 12px 14px;
+		padding: var(--space-3);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
 		background: var(--surface-card);

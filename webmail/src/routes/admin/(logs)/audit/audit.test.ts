@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { beforeNavigate, goto } from '$app/navigation';
+import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import { authenticated, authInitializing, user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
@@ -54,7 +55,7 @@ function chainFor(items: ReturnType<typeof makeAuditItem>[], invalidIds: readonl
 	return items.map(item => verdict(item, !invalidIds.includes(item.id)));
 }
 
-function grantAuditAccess() {
+function grantAuditAccess(permissions: string[] = ['audit.read', 'audit.export']) {
 	const userId = 11;
 	const email = 'reviewer-' + userId + '@example.test';
 	user.set({ userId, email, accountType: 'member', isAdmin: true, hasMailbox: true });
@@ -63,13 +64,13 @@ function grantAuditAccess() {
 	jmapSession.set({
 		username: email, state: 'fixture', accounts: {}, primaryAccounts: {},
 		apiUrl: '', downloadUrl: '', uploadUrl: '', eventSourceUrl: '',
-		capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['logs'], permissions: ['audit.read', 'audit.export'] } } }
+		capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['logs'], permissions } } }
 	});
 	sessionResolved.set(true);
 }
 
-async function mountAudit() {
-	grantAuditAccess();
+async function mountAudit(permissions?: string[]) {
+	grantAuditAccess(permissions);
 	return render(AuditPage);
 }
 
@@ -150,7 +151,7 @@ describe('Audit page — verify integrity', () => {
 		await waitFor(() => {
 			expect(screen.getByText(/chain intact.*rows 1.*2.*verified/i)).toBeVisible();
 		});
-		expect(screen.getAllByLabelText('valid')).toHaveLength(2);
+		expect(screen.getAllByLabelText(/^valid$/i)).toHaveLength(2);
 	});
 
 	it('complete contiguous inclusive range — shows verified success banner and valid labels', async () => {
@@ -166,9 +167,9 @@ describe('Audit page — verify integrity', () => {
 		});
 		expect(screen.queryByText(/tamper detected|verification incomplete/i)).toBeNull();
 		// ✓ labels (aria-label="valid") present for each row
-		const validLabels = screen.getAllByLabelText('valid');
+		const validLabels = screen.getAllByLabelText(/^valid$/i);
 		expect(validLabels.length).toBe(2);
-		expect(screen.queryByLabelText('INVALID')).toBeNull();
+		expect(screen.queryByLabelText(/^invalid$/i)).toBeNull();
 	});
 
 	it('tamper result — danger banner names the first broken row', async () => {
@@ -183,8 +184,8 @@ describe('Audit page — verify integrity', () => {
 			expect(screen.getByRole('alert')).toHaveTextContent(/tamper detected/i);
 			expect(screen.getByRole('alert')).toHaveTextContent(/chain breaks at row 21/i);
 		});
-		expect(screen.getByLabelText('valid')).toBeInTheDocument();
-		expect(screen.getAllByLabelText('INVALID')).toHaveLength(2);
+		expect(screen.getByLabelText(/^valid$/i)).toBeInTheDocument();
+		expect(screen.getAllByLabelText(/^invalid$/i)).toHaveLength(2);
 	});
 
 	it('tamper result — banner has aria-live="assertive"', async () => {
@@ -223,8 +224,8 @@ describe('Audit page — verify integrity', () => {
 		await clickVerify();
 
 		await waitFor(() => expect(screen.getByText(/chain breaks at row 51/i)).toBeVisible());
-		expect(screen.getByLabelText('valid')).toBeInTheDocument();
-		expect(screen.getByLabelText('INVALID')).toBeInTheDocument();
+		expect(screen.getByLabelText(/^valid$/i)).toBeInTheDocument();
+		expect(screen.getByLabelText(/^invalid$/i)).toBeInTheDocument();
 	});
 
 	it('verify uses id-range not filters — calls with min/max id of loaded rows', async () => {
@@ -254,6 +255,41 @@ describe('Audit page — verify integrity', () => {
 		expect(screen.queryByText(/chain intact/i)).toBeNull();
 		expect(screen.queryByText(/tamper detected/i)).toBeNull();
 		expect(screen.getByRole('table')).toBeVisible();
+	});
+});
+
+describe('Audit page — restricted states', () => {
+	beforeEach(() => {
+		resetStores();
+		vi.clearAllMocks();
+		setLocale('en');
+		mockExportAuditCSV.mockResolvedValue(new Blob(['csv'], { type: 'text/csv' }));
+		mockGetAuditPolicy.mockResolvedValue({ level: 'lean', reasonRequiredAreas: [] });
+		mockPutAuditPolicy.mockResolvedValue(undefined);
+		mockVerifyAuditChain.mockResolvedValue({ chain: [] });
+	});
+
+	it('explains the missing export grant and keeps the read-only list visible', async () => {
+		const items = [makeAuditItem(7)];
+		setAuditItems(items);
+		await mountAudit(['audit.read']);
+		await screen.findByText('note 7');
+		const note = screen.getByText(/export csv requires audit.export/i);
+		const exportButton = screen.getByRole('button', { name: /^export csv$/i });
+		expect(exportButton).toBeDisabled();
+		expect(note).toBeVisible();
+		expect(exportButton).toHaveAttribute('aria-describedby', note.id);
+		expect(screen.getByRole('row', { name: /note 7/ })).toBeVisible();
+	});
+
+	it('renders a restricted state and reads neither the list nor the policy without audit.read', async () => {
+		await mountAudit(['security.write']);
+		await tick();
+		expect(screen.getByText(/audit read access is required/i)).toBeVisible();
+		expect(screen.queryByText(/no audit entries/i)).toBeNull();
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(mockFetchAuditLog).not.toHaveBeenCalled();
+		expect(mockGetAuditPolicy).not.toHaveBeenCalled();
 	});
 });
 

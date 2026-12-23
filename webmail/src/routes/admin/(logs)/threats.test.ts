@@ -105,6 +105,18 @@ describe('Threats page — single initial load', () => {
 		await tick();
 		expect(threatCalls()).toHaveLength(1);
 	});
+
+	it('recomputes view tab labels on a live locale switch', async () => {
+		wire((url) => url.pathname === attempts ? pageResponse(url) : undefined);
+		const { container } = render(ThreatsPage);
+		await screen.findByText('198.51.100.7');
+		expect(screen.getByRole('tab', { name: 'Attempts' })).toBeTruthy();
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('tab', { name: '尝试' })).toBeTruthy();
+		expect(screen.queryByRole('tab', { name: 'Attempts' })).toBeNull();
+		expect(container.querySelector('.tabs')).toHaveTextContent('尝试');
+	});
 });
 
 describe('Threats page — structured FilterBar chips & multi-facet FilterDrawer (#738)', () => {
@@ -347,5 +359,23 @@ describe('Threats page — threat flow columns (V54)', () => {
 		expect(within(secondRow).getByText('203.0.113.9')).toBeTruthy();
 		expect(within(secondRow).getByText('second@example.test')).toBeTruthy();
 		expect(within(secondRow).getByText('pop3')).toBeTruthy();
+	});
+
+	it('shows full zoned time and keeps a real threat_blocked outcome under the High risk filter', async () => {
+		const occurredAt = new Date(2026, 2, 15, 13, 4, 5).toISOString();
+		const row = makeThreatRow({ occurredAt, outcome: 'threat_blocked', sourceIp: '203.0.113.77' });
+		wire((url) => url.pathname === attempts ? pageResponse(url, [row], 1) : undefined);
+
+		render(ThreatsPage);
+		const visibleRow = await screen.findByRole('row', { name: /203\.0\.113\.77/ });
+		const timeCell = within(visibleRow).getAllByRole('cell')[2];
+		expect(timeCell).toHaveTextContent('2026');
+		expect(timeCell).toHaveTextContent('13:04:05');
+		expect(timeCell).toHaveTextContent(/UTC|GMT|[+-]\d{1,2}|[A-Z]{2,5}/);
+		expect(within(visibleRow).getByText('Threat blocked')).toBeVisible();
+
+		await fireEvent.click(screen.getByRole('radio', { name: 'High' }));
+		expect(await screen.findByText('203.0.113.77')).toBeVisible();
+		expect(screen.queryByText(/unrecognized outcome/i)).toBeNull();
 	});
 });

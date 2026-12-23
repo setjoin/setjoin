@@ -5,34 +5,20 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import OutboundTimeline from '$lib/components/mail/delivery/OutboundTimeline.svelte';
 	import type { TraceEvent, TraceRecord, TraceTimeline } from '$lib/admin/client';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
+	import {
+		formatTraceDateTime,
+		traceEventLabel,
+		traceEventVariant,
+	} from '$lib/admin/traceFormat';
 
 	let { timeline, record = null }: { timeline: TraceTimeline; record?: TraceRecord | null } = $props();
 
-	const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
-		year: 'numeric',
-		month: 'short',
-		day: '2-digit',
-		hour: '2-digit',
-		minute: '2-digit',
-	});
+	type EventVariant = ReturnType<typeof traceEventVariant>;
 
 	function fmtDate(iso: string): string {
-		const ms = Date.parse(iso);
-		return Number.isFinite(ms) ? dateTimeFormatter.format(ms) : '—';
-	}
-
-	type EventVariant = 'success' | 'info' | 'danger' | 'warning' | 'neutral';
-
-	function eventVariant(ev: string): EventVariant {
-		switch (ev) {
-			case 'delivered': return 'success';
-			case 'received': return 'info';
-			case 'bounced': return 'danger';
-			case 'deferred': return 'warning';
-			case 'queued': return 'warning';
-			default: return 'neutral';
-		}
+		void $locale;
+		return formatTraceDateTime(iso);
 	}
 
 	type IconName =
@@ -128,12 +114,12 @@
 		<section class='dtd-lead' aria-label={t('admin.trace_review.selected_event')}>
 			<div class='dtd-lead-head'>
 				<p class='dtd-section-label'>{t('admin.trace_review.selected_event')}</p>
-				<Badge variant={eventVariant(record.event)} label={record.event} />
+				<Badge variant={traceEventVariant(record.event)} label={traceEventLabel(record.event)} />
 			</div>
 			<dl class='dtd-lead-grid'>
 				<div class='dtd-lead-item'>
 					<dt>{t('admin.trace_review.event_result')}</dt>
-					<dd>{record.event || '—'}</dd>
+					<dd>{record.event ? traceEventLabel(record.event) : '—'}</dd>
 				</div>
 				<div class='dtd-lead-item'>
 					<dt>{t('admin.trace_review.event_time')}</dt>
@@ -168,9 +154,9 @@
 	{/if}
 
 	{#if timeline.events.length === 0}
-		<p class='dtd-empty'>No delivery events recorded for this message.</p>
+		<p class='dtd-empty'>{t('admin.trace_review.no_delivery_events')}</p>
 	{:else}
-		<ol class='dtd-timeline' aria-label='Delivery timeline'>
+		<ol class='dtd-timeline' aria-label={t('admin.trace_review.delivery_timeline')}>
 			{#each timeline.events as ev, index (eventKey(ev, index))}
 				<li class='dtd-event'>
 					<span class='dtd-dot' style='background: {eventDotColor(ev.event)}' aria-hidden='true'>
@@ -178,13 +164,17 @@
 					</span>
 					<div class='dtd-event-body'>
 						<div class='dtd-event-head'>
-							<Badge variant={eventVariant(ev.event)} label={ev.event} />
+							<Badge variant={traceEventVariant(ev.event)} label={traceEventLabel(ev.event)} />
 							<span class='dtd-ts'>{fmtDate(ev.occurredAt)}</span>
 						</div>
 						<div class='dtd-event-meta'>
 							<span class='dtd-meta'>{t('admin.trace_review.from_label')}: <span class='dtd-mono dtd-break'>{ev.fromAddr || '—'}</span></span>
 							<span class='dtd-meta'>{t('admin.trace_review.to_label')}: <span class='dtd-mono dtd-break'>{ev.rcptAddr || '—'}</span></span>
-							{#if ev.remoteHost}<span class='dtd-meta dtd-mono dtd-host dtd-break'>{ev.remoteHost}</span>{/if}
+							{#if ev.remoteHost}
+								<span class='dtd-meta dtd-mono dtd-host dtd-break'>
+									<span class='dtd-via'>{t('admin.trace_review.via')}</span> {ev.remoteHost}
+								</span>
+							{/if}
 						</div>
 						{#if hasDetails(ev.details)}
 							<details class='dtd-details'>
@@ -205,16 +195,16 @@
 		<p class='dtd-status-line'>
 			<span class='dtd-status-label'>{t('admin.trace_review.overall_status')}:</span>
 			{#if timeline.overallStatus}
-				<Badge variant={queueStatusVariant(timeline.overallStatus)} dot label={timeline.overallStatus} />
+				<Badge variant={queueStatusVariant(timeline.overallStatus)} dot label={traceEventLabel(timeline.overallStatus)} />
 			{:else}
 				<span>{t('admin.trace_review.not_reported')}</span>
 			{/if}
 		</p>
 		{#if timeline.queue}
 			{@const q = timeline.queue}
-			<p class='dtd-queue-label'>Live queue</p>
+			<p class='dtd-queue-label'>{t('admin.trace_review.live_queue')}</p>
 			<div class='dtd-queue-row'>
-				<Badge variant={queueStatusVariant(q.status)} dot label={q.status} />
+				<Badge variant={queueStatusVariant(q.status)} dot label={traceEventLabel(q.status)} />
 				<span class='dtd-queue-attempts'>{q.attemptCount} {q.attemptCount === 1 ? t('admin.trace_review.attempt') : t('admin.trace_review.attempts')}</span>
 			</div>
 			<p class='dtd-queue-next'>{t('admin.trace_review.next_attempt')}: {#if q.nextAttemptAt}<span class='dtd-mono'>{fmtDate(q.nextAttemptAt)}</span>{:else}<span>{t('admin.trace_review.not_reported')}</span>{/if}</p>
@@ -230,18 +220,18 @@
 
 	{#if timeline.recipients && timeline.recipients.length > 0}
 		<div class='dtd-recipients'>
-			<p class='dtd-section-label'>Per-recipient delivery</p>
+			<p class='dtd-section-label'>{t('admin.trace_review.per_recipient_delivery')}</p>
 			<OutboundTimeline recipients={timeline.recipients} overallStatus={timeline.overallStatus} />
 		</div>
 	{:else if timeline.detailExpired}
-		<p class='dtd-caveat'>Per-recipient delivery detail is no longer available (delivery history is kept for the configured retention window). Overall status is from the send queue.</p>
+		<p class='dtd-caveat'>{t('admin.trace_review.recipient_detail_expired')}</p>
 	{:else if timeline.multiRecipient}
-		<p class='dtd-caveat'>Per-recipient delivery detail isn't available for this message.</p>
+		<p class='dtd-caveat'>{t('admin.trace_review.recipient_detail_unavailable')}</p>
 	{/if}
 
 	<div class='dtd-caveats'>
-		<p class='dtd-caveat'>Events older than ~30 days are pruned and may not appear.</p>
-		<p class='dtd-caveat'>Bounce reason is best-effort text, not a remote SMTP response code.</p>
+		<p class='dtd-caveat'>{t('admin.trace_review.retention_caveat')}</p>
+		<p class='dtd-caveat'>{t('admin.trace_review.bounce_reason_caveat')}</p>
 	</div>
 </div>
 
@@ -290,10 +280,10 @@
 	}
 
 	.dtd-lead-item dt {
-		font-size: var(--text-2xs);
+		font-size: var(--text-sm);
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.dtd-lead-item dd {
@@ -338,8 +328,8 @@
 
 	.dtd-missing {
 		margin: var(--space-2) 0 0;
-		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		font-size: var(--text-sm);
+		color: var(--text-caption);
 	}
 
 	.dtd-timeline {
@@ -409,10 +399,9 @@
 		overflow-wrap: anywhere;
 	}
 
-	.dtd-host::before {
-		content: 'via ';
+	.dtd-via {
 		font-family: var(--font-sans);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.dtd-message {
@@ -437,20 +426,20 @@
 	}
 
 	.dtd-section-label {
-		font-size: var(--text-2xs);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-semibold);
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin: 0 0 var(--space-2);
 	}
 
 	.dtd-queue-label {
-		font-size: var(--text-2xs);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-semibold);
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin: var(--space-2) 0 var(--space-1);
 	}
 
@@ -497,8 +486,8 @@
 	}
 
 	.dtd-caveat {
-		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		font-size: var(--text-sm);
+		color: var(--text-caption);
 		margin: 0;
 		overflow-wrap: anywhere;
 	}
@@ -506,6 +495,14 @@
 	@media (max-width: 480px) {
 		.dtd-lead-grid {
 			grid-template-columns: 1fr;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.dtd-details summary {
+			min-height: var(--touch-target-min);
+			display: inline-flex;
+			align-items: center;
 		}
 	}
 

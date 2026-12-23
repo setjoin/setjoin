@@ -64,6 +64,7 @@ export default defineConfig({
 				'server-version.spec.ts',
 				'design-system-patterns.spec.ts',
 				'admin-agent-access.spec.ts',
+				'admin-logs-review.spec.ts',
 				'admin-evidence.spec.ts',
 				'mam-selection.spec.ts',
 			],

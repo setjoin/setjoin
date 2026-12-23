@@ -163,6 +163,7 @@ describe('admin alerts', () => {
 		await tick();
 		expect(api.list).not.toHaveBeenCalled();
 		expect(screen.queryByText(/alerts\.test-no-logs-console/)).not.toBeInTheDocument();
+		expect(screen.getByText(/do not have permission to view alerts/i)).toBeVisible();
 		expect(screen.queryByRole('button', { name: 'Acknowledge' })).not.toBeInTheDocument();
 		expect(api.ack).not.toHaveBeenCalled();
 		expect(api.unsuppress).not.toHaveBeenCalled();
@@ -190,6 +191,8 @@ describe('admin alerts', () => {
 		await tick();
 		expect(api.list).not.toHaveBeenCalled();
 		expect(screen.queryByText(/alerts\.test-write-only/)).not.toBeInTheDocument();
+		expect(screen.getByText(/do not have permission to view alerts/i)).toBeVisible();
+		expect(screen.queryByText(/No active alerts/i)).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Acknowledge' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: /undo/i })).not.toBeInTheDocument();
 		expect(api.ack).not.toHaveBeenCalled();

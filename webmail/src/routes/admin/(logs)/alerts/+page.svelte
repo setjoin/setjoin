@@ -11,7 +11,7 @@
 	import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
 	import { alertSeverity } from '$lib/admin/audit';
 	import { parseError } from '$lib/errors';
-	import { localeCode, t } from '$lib/i18n';
+	import { locale, localeCode, t } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 
 	type MutationKind = 'ack' | 'undo';
@@ -221,6 +221,7 @@
 	}
 
 	function checkTime(a: AlertStatus): string {
+		void $locale;
 		const unknown = t('admin.alerts_view.unknown_time');
 		const raw = a.lastChecked?.trim();
 		if (!raw) return unknown;
@@ -299,6 +300,8 @@
 			{/each}
 		</Card>
 	{/if}
+{:else}
+	<EmptyState title={t('admin.alerts_view.access_required')} watermark={true} />
 {/if}
 
 <style>
@@ -385,5 +388,11 @@
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		text-align: center;
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.alert-row :global(.sj-btn) {
+			min-height: var(--touch-target-min);
+		}
 	}
 </style>

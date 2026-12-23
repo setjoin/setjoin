@@ -181,9 +181,14 @@ export function threatExportBlockReason(state: {
 export function riskForOutcome(outcome: string | null): RiskLevel | null {
 	if (outcome === null) return null;
 	const normalized = outcome.trim().toLowerCase();
-	if (normalized === 'blocked' || normalized === 'denied' || normalized === 'failure' || normalized === 'failed') return 'high';
-	if (normalized === 'challenged' || normalized === 'captcha' || normalized.includes('captcha') || normalized === 'tarpit' || normalized.includes('tarpit')) return 'medium';
-	if (normalized === 'success' || normalized === 'allow' || normalized === 'allowed' || normalized === 'pass' || normalized === 'passed') return 'low';
+	if (normalized === 'threat_blocked' || normalized === 'geo_blocked' || normalized === 'lockout'
+		|| normalized === 'spray_detected' || normalized === 'rate_limited'
+		|| normalized === 'blocked' || normalized === 'denied'
+		|| normalized === 'failure' || normalized === 'failed') return 'high';
+	if (normalized === 'captcha_needed' || normalized === 'challenged' || normalized === 'captcha'
+		|| normalized.includes('captcha') || normalized === 'tarpit' || normalized.includes('tarpit')) return 'medium';
+	if (normalized === 'success' || normalized === 'succeeded' || normalized === 'allow'
+		|| normalized === 'allowed' || normalized === 'pass' || normalized === 'passed') return 'low';
 	return null;
 }
 
@@ -196,6 +201,12 @@ export function filterThreatRowsByRisk(rows: readonly ThreatRow[], risk: ThreatR
 export function outcomeInterpretationKey(outcome: string | null): string | null {
 	if (outcome === null) return null;
 	const normalized = outcome.trim().toLowerCase();
+	if (normalized === 'threat_blocked') return 'admin.threat_review.outcome.threat_blocked';
+	if (normalized === 'geo_blocked') return 'admin.threat_review.outcome.geo_blocked';
+	if (normalized === 'lockout') return 'admin.threat_review.outcome.lockout';
+	if (normalized === 'spray_detected') return 'admin.threat_review.outcome.spray_detected';
+	if (normalized === 'rate_limited') return 'admin.threat_review.outcome.rate_limited';
+	if (normalized === 'captcha_needed') return 'admin.threat_review.outcome.captcha_needed';
 	if (normalized === 'blocked') return 'admin.threat_review.outcome.blocked';
 	if (normalized === 'denied') return 'admin.threat_review.outcome.denied';
 	if (normalized === 'failure' || normalized === 'failed') return 'admin.threat_review.outcome.failed';

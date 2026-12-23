@@ -339,6 +339,7 @@ describe('background-jobs page', () => {
 		const journal = within(journalSection);
 		expect(journal.getByText(/(?:1[ ]*[–-][ ]*100|1[ ]+to[ ]+100)/i)).toBeVisible();
 		expect(journal.getByText(/(?:100[ ]*(?:items?|rows?)?[ ]*(?:per page|page size)|(?:per page|page size)[ ]*:?[ ]*100)/i)).toBeVisible();
+		expect(journal.getByText(/current jobs.*150/i)).toBeVisible();
 		await fireEvent.click(await journal.findByRole('button', { name: /next/i }));
 		await screen.findByText('synthetic-attention-101');
 		const parsedRequests = journalListRequests.map((url) => new URL(url, 'https://synthetic.test'));

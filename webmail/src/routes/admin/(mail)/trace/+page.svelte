@@ -9,12 +9,18 @@
 		type TraceRecord,
 		type TraceTimeline,
 	} from '$lib/admin/client';
-	import { Card, Badge, Button, Input, EmptyState, Spinner, Pagination } from '$lib/components/ui';
+	import { Card, Badge, Button, Input, Select, EmptyState, Spinner, Pagination } from '$lib/components/ui';
 	import DeliveryTimelineDetail from './DeliveryTimelineDetail.svelte';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 	import { adminConsoles, adminPermissions, authGeneration } from '$lib/stores/auth';
 	import { jmapSession } from '$lib/stores/session';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
+	import {
+		TRACE_EVENTS,
+		formatTraceDateTime,
+		traceEventLabel,
+		traceEventVariant,
+	} from '$lib/admin/traceFormat';
 
 	type TraceExportFilters = Parameters<typeof adminTraceExport>[0];
 	type TraceSearchParams = Parameters<typeof adminTraceSearch>[0];
@@ -38,15 +44,24 @@
 	};
 
 	const DEFAULT_LIMIT = 50;
-	const eventOptions = ['', 'received', 'delivered', 'bounced', 'deferred', 'spam_filtered', 'rule_applied', 'quarantined', 'held', 'archived', 'expired'];
 	const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-	const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
-		year: 'numeric',
-		month: 'short',
-		day: '2-digit',
-		hour: '2-digit',
-		minute: '2-digit',
+	const eventOptions = $derived([
+		{ value: '', label: t('admin.trace_review.event_all') },
+		...TRACE_EVENTS.map((value) => ({ value, label: traceEventLabel(value) })),
+	]);
+	const columnLabels = $derived({
+		time: t('admin.trace_review.col_time'),
+		event: t('admin.trace_review.event_label'),
+		from: t('admin.trace_review.from_label'),
+		to: t('admin.trace_review.to_label'),
+		messageId: t('admin.trace_review.message_id'),
+		details: t('admin.trace_review.col_details'),
 	});
+
+	function fmtDate(iso: string): string {
+		void $locale;
+		return formatTraceDateTime(iso);
+	}
 
 	function emptyDraft(): DraftFilters {
 		return { from: '', to: '', subject: '', event: '', dateFrom: '', dateTo: '' };
@@ -72,23 +87,11 @@
 			(a.dateTo ?? '') === b.dateTo;
 	}
 
-	function eventBadgeVariant(ev: string): 'success' | 'info' | 'danger' | 'warning' | 'neutral' {
-		switch (ev) { case 'delivered': return 'success'; case 'received': return 'info'; case 'bounced': return 'danger'; case 'deferred': return 'warning'; default: return 'neutral'; }
-	}
-
-	function fmtDate(iso: string): string {
-		const ms = Date.parse(iso);
-		return Number.isFinite(ms) ? dateTimeFormatter.format(ms) : '—';
-	}
-
 	function dateStamp(): string {
-		const parts = new Intl.DateTimeFormat('en-US', {
-			year: 'numeric',
-			month: '2-digit',
-			day: '2-digit',
-		}).formatToParts(Date.now());
-		const part = (type: 'year' | 'month' | 'day'): string => parts.find((item) => item.type === type)?.value ?? '';
-		return `${part('year')}-${part('month')}-${part('day')}`;
+		const now = new Date();
+		const month = String(now.getMonth() + 1).padStart(2, '0');
+		const day = String(now.getDate()).padStart(2, '0');
+		return `${now.getFullYear()}-${month}-${day}`;
 	}
 
 	function detailsSummary(details: unknown): string {
@@ -111,7 +114,7 @@
 			part(t('admin.trace_review.from_label'), committed.from),
 			part(t('admin.trace_review.to_label'), committed.to),
 			part(t('admin.trace_review.subject_label'), committed.subject),
-			part(t('admin.trace_review.event_label'), committed.event),
+			part(t('admin.trace_review.event_label'), committed.event ? traceEventLabel(committed.event) : ''),
 			part(t('admin.trace_review.date_from'), committed.dateFrom),
 			part(t('admin.trace_review.date_to'), committed.dateTo),
 		].join(' · ');
@@ -275,8 +278,6 @@
 	function onDraftChanged(): void {
 		validationError = '';
 		exportError = '';
-		searchSeq += 1;
-		if (searchLoading) searchLoading = false;
 		exportSeq += 1;
 		if (exporting) exporting = false;
 		resetTimelineSelection();
@@ -405,8 +406,15 @@
 
 <div class='sj-page'>
 	<header class='sj-page-head'>
-		<div class='sj-page-head-left'><h1>Message trace</h1><p>Search delivery and routing events across the mail system.</p></div>
-		<div class='sj-page-head-right'><Button variant='secondary' size='sm' onclick={() => void exportCSV()} disabled={exportDisabled}>Export CSV</Button></div>
+		<div class='sj-page-head-left'>
+			<h1>{t('admin.trace_review.page_title')}</h1>
+			<p>{t('admin.trace_review.page_description')}</p>
+		</div>
+		<div class='sj-page-head-right'>
+			<Button variant='secondary' size='sm' onclick={() => void exportCSV()} disabled={exportDisabled}>
+				{t('admin.trace_review.export_csv')}
+			</Button>
+		</div>
 	</header>
 
 	{#if hasMailConsole}
@@ -431,38 +439,62 @@
 	<Card>
 		{#snippet children()}
 			<div class='sj-filter-bar'>
-				<label class='sj-field'>
-					<span class='sj-field-label'>{t('admin.trace_review.from_label')}</span>
-					<Input placeholder='From' value={filters.from} oninput={(e) => updateDraft('from', (e.currentTarget as HTMLInputElement).value)} />
-				</label>
-				<label class='sj-field'>
-					<span class='sj-field-label'>{t('admin.trace_review.to_label')}</span>
-					<Input placeholder='To' value={filters.to} oninput={(e) => updateDraft('to', (e.currentTarget as HTMLInputElement).value)} />
-				</label>
-				<label class='sj-field'>
-					<span class='sj-field-label'>{t('admin.trace_review.subject_label')}</span>
-					<Input placeholder='Subject' value={filters.subject} oninput={(e) => updateDraft('subject', (e.currentTarget as HTMLInputElement).value)} />
-				</label>
-				<label class='sj-field'>
-					<span class='sj-field-label'>{t('admin.trace_review.event_label')}</span>
-					<select class='sj-select' aria-label='Filter by event' value={filters.event} onchange={(e) => updateDraft('event', (e.currentTarget as HTMLSelectElement).value)}>
-						{#each eventOptions as opt (opt)}<option value={opt}>{opt || 'All events'}</option>{/each}
-					</select>
-				</label>
+				<div class='sj-filter'>
+					<Input
+						label={t('admin.trace_review.from_label')}
+						placeholder={t('admin.trace_review.placeholder_from')}
+						value={filters.from}
+						oninput={(e) => updateDraft('from', (e.currentTarget as HTMLInputElement).value)}
+					/>
+				</div>
+				<div class='sj-filter'>
+					<Input
+						label={t('admin.trace_review.to_label')}
+						placeholder={t('admin.trace_review.placeholder_to')}
+						value={filters.to}
+						oninput={(e) => updateDraft('to', (e.currentTarget as HTMLInputElement).value)}
+					/>
+				</div>
+				<div class='sj-filter'>
+					<Input
+						label={t('admin.trace_review.subject_label')}
+						placeholder={t('admin.trace_review.placeholder_subject')}
+						value={filters.subject}
+						oninput={(e) => updateDraft('subject', (e.currentTarget as HTMLInputElement).value)}
+					/>
+				</div>
+				<div class='sj-filter'>
+					<Select
+						label={t('admin.trace_review.event_label')}
+						options={eventOptions}
+						value={filters.event}
+						onchange={(e) => updateDraft('event', (e.currentTarget as HTMLSelectElement).value)}
+					/>
+				</div>
 				<fieldset class='sj-time-group'>
-					<legend class='sj-field-label'>{t('admin.trace_review.time_range')}</legend>
+					<legend>{t('admin.trace_review.time_range')}</legend>
 					<div class='sj-time-controls'>
-						<label class='sj-field' for='trace-start-datetime'>
-							<span class='sj-field-label'>{t('admin.filter.start_datetime')}</span>
-							<input id='trace-start-datetime' class='sj-dt' type='datetime-local' value={filters.dateFrom} oninput={(e) => updateDraft('dateFrom', (e.currentTarget as HTMLInputElement).value)} />
-						</label>
-						<label class='sj-field' for='trace-end-datetime'>
-							<span class='sj-field-label'>{t('admin.filter.end_datetime')}</span>
-							<input id='trace-end-datetime' class='sj-dt' type='datetime-local' value={filters.dateTo} oninput={(e) => updateDraft('dateTo', (e.currentTarget as HTMLInputElement).value)} />
-						</label>
+						<div class='sj-time-field'>
+							<Input
+								type='datetime-local'
+								label={t('admin.filter.start_datetime')}
+								value={filters.dateFrom}
+								oninput={(e) => updateDraft('dateFrom', (e.currentTarget as HTMLInputElement).value)}
+							/>
+						</div>
+						<div class='sj-time-field'>
+							<Input
+								type='datetime-local'
+								label={t('admin.filter.end_datetime')}
+								value={filters.dateTo}
+								oninput={(e) => updateDraft('dateTo', (e.currentTarget as HTMLInputElement).value)}
+							/>
+						</div>
 					</div>
 				</fieldset>
-				<Button variant='primary' size='sm' onclick={handleSearch} disabled={searchLoading || !hasMailConsole}>Search</Button>
+				<Button variant='primary' size='sm' onclick={handleSearch} disabled={searchLoading || !hasMailConsole}>
+					{t('admin.common.search')}
+				</Button>
 			</div>
 			<p class='sj-time-zone'>{t('admin.trace_review.times_use_zone')} <span class='sj-mono'>{timeZone}</span></p>
 		{/snippet}
@@ -478,40 +510,60 @@
 				{#if searchLoading}<p class='sj-updating' role='status'>{t('admin.trace_review.refreshing')}</p>{/if}
 			</div>
 			{#if result.records.length === 0}
-				<EmptyState title='No records found.' />
+				<EmptyState title={t('admin.trace_review.no_records')} />
 			{:else}
-				<div class='sj-table-wrap'>
+				<!-- The overflow region must be keyboard-scrollable (DESIGN_PATTERNS §2.4); it is not an action target. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div
+					class='sj-table-wrap'
+					role='region'
+					tabindex='0'
+					aria-label={t('admin.trace_review.table_region')}
+				>
 					<table class='sj-table'>
-						<thead><tr><th>Time</th><th>Event</th><th>From</th><th>To</th><th>Message ID</th><th>Details</th></tr></thead>
+						<thead>
+							<tr>
+								<th>{columnLabels.time}</th>
+								<th>{columnLabels.event}</th>
+								<th>{columnLabels.from}</th>
+								<th>{columnLabels.to}</th>
+								<th>{columnLabels.messageId}</th>
+								<th>{columnLabels.details}</th>
+							</tr>
+						</thead>
 						<tbody>
 							{#each result.records as r, i (`${result.generation}:${r.id}:${i}`)}
 								{@const key = rowKey(r, i, result.generation)}
 								{@const detailId = `trace-detail-${result.generation}-${i}`}
 								<tr class:sj-row-expanded={selectedRowKey === key}>
-									<td data-label='Time'>{fmtDate(r.occurredAt)}</td>
-									<td data-label='Event'><Badge variant={eventBadgeVariant(r.event)} label={r.event} /></td>
-									<td data-label='From' class='sj-break'>{r.fromAddr || '—'}</td>
-									<td data-label='To' class='sj-break'>{r.rcptAddr || '—'}</td>
-									<td data-label='Message ID'>
+									<td data-label={columnLabels.time}>{fmtDate(r.occurredAt)}</td>
+									<td data-label={columnLabels.event}>
+										<Badge variant={traceEventVariant(r.event)} label={traceEventLabel(r.event)} />
+									</td>
+									<td data-label={columnLabels.from} class='sj-break'>{r.fromAddr || '—'}</td>
+									<td data-label={columnLabels.to} class='sj-break'>{r.rcptAddr || '—'}</td>
+									<td data-label={columnLabels.messageId}>
 										<button
 											type='button'
 											class='sj-msgid-btn sj-mono'
 											onclick={(event) => void toggleTimeline(r, i, event)}
 											aria-expanded={selectedRowKey === key}
 											aria-controls={selectedRowKey === key ? detailId : undefined}
-											aria-label={t('admin.trace_review.timeline_for', { id: r.messageId })}
 											disabled={!hasAddressableMessageId(r.messageId)}
-										>{r.messageId || '—'}</button>
+										>
+											<span>{r.messageId || '—'}</span>
+											<span class='sr-only'> — {t('admin.trace_review.timeline_action')}</span>
+										</button>
 									</td>
-									<td data-label='Details' class='sj-mono sj-break'>{detailsSummary(r.details)}</td>
+									<td data-label={columnLabels.details} class='sj-mono sj-break'>{detailsSummary(r.details)}</td>
 								</tr>
 								{#if selectedRowKey === key}
 									<tr class='sj-detail-row'>
 										<td colspan='6' class='sj-detail-cell' id={detailId} onkeydown={(event) => void onDetailKeydown(event)}>
 											{#if timelineLoading}
 												<div class='sj-detail-loading'>
-													<Spinner size={16} label='Loading delivery timeline' />
-													<span>Loading delivery timeline…</span>
+													<Spinner size={16} label={t('admin.trace_review.loading_timeline')} />
+													<span>{t('admin.trace_review.loading_timeline')}</span>
 												</div>
 											{:else if timelineError}
 												<p class='sj-detail-error' role='alert'>{timelineError}</p>
@@ -530,7 +582,7 @@
 					onPageSizeChange={handlePageSizeChange} />
 			{/if}
 		{:else if searchLoading}
-			<EmptyState title='Loading…' />
+			<EmptyState title={t('admin.trace_review.loading_results')} />
 		{:else if searchError}
 			<EmptyState title={t('admin.trace_review.search_failed_title')} />
 		{:else}
@@ -549,24 +601,20 @@
 	.sj-page-head-right { display: flex; gap: var(--space-2); align-items: center; }
 	.sj-scope-note { margin: 0 0 var(--space-2); font-size: var(--text-xs); color: var(--text-secondary); }
 	.sj-filter-bar { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: flex-end; }
-	.sj-field { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; flex: 1 1 8rem; }
-	.sj-field :global(input), .sj-field :global(select) { width: 100%; min-width: 0; }
-	.sj-field-label { font-size: var(--text-2xs); font-weight: var(--weight-semibold); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); }
+	.sj-filter { min-width: 0; flex: 1 1 8rem; }
 	.sj-time-group { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: flex-end; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: var(--space-2); margin: 0; min-width: 0; flex: 1 1 auto; }
-	.sj-time-group legend { padding: 0 var(--space-1); }
+	.sj-time-group legend { padding: 0 var(--space-1); font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); }
 	.sj-time-controls { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: flex-end; min-width: 0; flex: 1 1 auto; }
+	.sj-time-field { flex: 1 1 12rem; min-width: 0; }
 	.sj-time-zone { margin: var(--space-2) 0 0; font-size: var(--text-xs); color: var(--text-secondary); }
-	.sj-select { height: var(--control-height); padding: 0 var(--space-2); border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); min-width: 0; }
-	.sj-select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-	.sj-dt { height: var(--control-height); padding: 0 var(--space-2); border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); min-width: 0; max-width: 100%; }
-	.sj-dt:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.sj-results { margin-top: var(--space-3); }
 	.sj-result-meta { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: space-between; padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border-subtle); }
 	.sj-scope { margin: 0; font-size: var(--text-xs); color: var(--text-secondary); overflow-wrap: anywhere; }
-	.sj-updating { margin: 0; font-size: var(--text-xs); color: var(--text-tertiary); }
+	.sj-updating { margin: 0; font-size: var(--text-sm); color: var(--text-caption); }
 	.sj-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; }
+	.sj-table-wrap:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.sj-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-	.sj-table th { text-align: left; padding: var(--space-2) var(--space-3); font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; border-bottom: 1px solid var(--border-default); }
+	.sj-table th { text-align: left; padding: var(--space-2) var(--space-3); font-size: var(--text-xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: var(--weight-semibold); border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: var(--space-2) var(--space-3); font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); vertical-align: top; overflow-wrap: anywhere; }
 	.sj-table th:nth-child(1), .sj-table td:nth-child(1) { width: 18%; }
 	.sj-table th:nth-child(2), .sj-table td:nth-child(2) { width: 12%; }
@@ -587,9 +635,21 @@
 	.sj-detail-loading { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-detail-error { padding: var(--space-3) var(--space-4); font-size: var(--text-sm); color: var(--danger-fg); margin: 0; }
 
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+		border: 0;
+	}
+
 	@media (max-width: 768px) {
 		.sj-filter-bar { align-items: stretch; }
-		.sj-field { flex-basis: 100%; }
+		.sj-filter { flex-basis: 100%; }
 		.sj-time-group { flex-basis: 100%; }
 		.sj-time-controls { flex-direction: column; align-items: stretch; }
 		.sj-table-wrap { overflow-x: visible; }
@@ -597,7 +657,7 @@
 		.sj-table thead { display: none; }
 		.sj-table tr { border-bottom: 1px solid var(--border-default); padding: var(--space-2) var(--space-3); }
 		.sj-table td { display: flex; gap: var(--space-2); align-items: flex-start; width: auto !important; padding: var(--space-1) 0; border-bottom: none; }
-		.sj-table td::before { content: attr(data-label); flex: 0 0 32%; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; }
+		.sj-table td::before { content: attr(data-label); flex: 0 0 32%; font-size: var(--text-xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: var(--weight-semibold); }
 		.sj-table td.sj-detail-cell { display: block; padding: 0 !important; }
 		.sj-table td.sj-detail-cell::before { content: none; }
 		.sj-table tr.sj-detail-row { padding: 0; border-bottom: 2px solid var(--accent); }
@@ -605,9 +665,16 @@
 		.sj-page-head-right { width: 100%; }
 	}
 
+	@media (pointer: coarse) {
+		.sj-msgid-btn {
+			min-height: var(--touch-target-min);
+			display: inline-flex;
+			align-items: center;
+		}
+	}
+
 	@media (forced-colors: active) {
-		.sj-select:focus-visible,
-		.sj-dt:focus-visible,
+		.sj-table-wrap:focus-visible,
 		.sj-msgid-btn:focus-visible { outline: 2px solid Highlight; outline-offset: var(--space-1); box-shadow: none; }
 	}
 </style>

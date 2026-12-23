@@ -5,6 +5,8 @@
  * Missing or empty server fields remain null instead of being guessed.
  */
 
+import { localeCode } from '$lib/i18n';
+
 export const THREAT_VIEWS = ['attempts', 'lockouts', 'feed-blocks', 'rate-counters'] as const;
 export type ThreatViewSlug = (typeof THREAT_VIEWS)[number];
 
@@ -220,10 +222,20 @@ export function formatThreatTime(iso: string | null): string | null {
 	if (iso === null) return null;
 	const date = new Date(iso);
 	if (Number.isNaN(date.getTime())) return null;
-	const hours = String(date.getHours()).padStart(2, '0');
-	const minutes = String(date.getMinutes()).padStart(2, '0');
-	const seconds = String(date.getSeconds()).padStart(2, '0');
-	return `${hours}:${minutes}:${seconds}`;
+	try {
+		return new Intl.DateTimeFormat(localeCode(), {
+			year: 'numeric',
+			month: 'short',
+			day: '2-digit',
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit',
+			hourCycle: 'h23',
+			timeZoneName: 'short',
+		}).format(date);
+	} catch {
+		return null;
+	}
 }
 
 export function riskBars(level: string): number {

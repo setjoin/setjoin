@@ -13,6 +13,7 @@ import Page from './+page.svelte';
 import { get } from 'svelte/store';
 import { jmapSession } from '$lib/stores/session';
 import { tick } from 'svelte';
+import { setLocale } from '$lib/i18n';
 
 const initialSession = get(jmapSession);
 
@@ -57,18 +58,19 @@ describe('message trace page', () => {
 	});
 
 	afterEach(() => {
+		setLocale('en');
 		jmapSession.set(initialSession);
 	});
 
 	it('loads results, renders every event variant, and sends all bounded filters', async () => {
 		render(Page);
-		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
-		for (const event of ['received', 'bounced', 'deferred', 'held']) expect(screen.getAllByText(event).length).toBeGreaterThan(1);
+		await waitFor(() => expect(screen.getByText(/^delivered$/i)).toBeInTheDocument());
+		for (const event of ['received', 'bounced', 'deferred', 'held']) expect(screen.getAllByText(new RegExp('^' + event + '$', 'i')).length).toBeGreaterThan(1);
 		expect(screen.getByText('—')).toBeInTheDocument();
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'sender@example.test' } });
 		await fireEvent.input(screen.getByPlaceholderText('To'), { target: { value: 'recipient@example.test' } });
 		await fireEvent.input(screen.getByPlaceholderText('Subject'), { target: { value: 'quarterly' } });
-		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: /^event$/i }), { target: { value: 'bounced' } });
 		const start = screen.getByLabelText('Start date and time');
 		const end = screen.getByLabelText('End date and time');
 		await fireEvent.input(start, { target: { value: '2026-04-05T07:30' } });
@@ -87,7 +89,7 @@ describe('message trace page', () => {
 		const blob = new Blob(['csv']);
 		api.exportCSV.mockResolvedValueOnce(blob).mockRejectedValueOnce(new Error('export denied'));
 		render(Page);
-		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
+		await waitFor(() => expect(screen.getByText(/^delivered$/i)).toBeInTheDocument());
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'sender@example.test' } });
 
 		const dirtyExport = screen.getByRole('button', { name: /export csv/i });
@@ -117,7 +119,7 @@ describe('message trace page', () => {
 	it('opens and collapses a successful delivery timeline', async () => {
 		api.timeline.mockResolvedValue(timeline);
 		render(Page);
-		const trigger = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
+		const trigger = await screen.findByRole('button', { name: new RegExp(records[0].messageId) });
 		await fireEvent.click(trigger);
 		await waitFor(() => expect(api.timeline).toHaveBeenCalledWith(records[0].messageId));
 		await waitFor(() => expect(screen.getByText('No delivery events recorded for this message.')).toBeInTheDocument());
@@ -133,8 +135,8 @@ describe('message trace page', () => {
 			.mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
 			.mockRejectedValueOnce(new Error('timeline denied'));
 		render(Page);
-		const first = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
-		const second = screen.getByLabelText(`Show delivery timeline for ${records[1].messageId}`);
+		const first = await screen.findByRole('button', { name: new RegExp(records[0].messageId) });
+		const second = screen.getByRole('button', { name: new RegExp(records[1].messageId) });
 		await fireEvent.click(first);
 		expect(screen.getByText('Loading delivery timeline…')).toBeInTheDocument();
 		await fireEvent.click(second);
@@ -156,6 +158,36 @@ describe('message trace page', () => {
 		await waitFor(() => expect(screen.getByText('No records found.')).toBeInTheDocument());
 	});
 
+	it('renders second-level trace times and localizes live', async () => {
+		const localIso = (second: number) => new Date(2026, 6, 22, 10, 0, second).toISOString();
+		const timedRecords = [
+			{ ...records[0], id: 201, occurredAt: localIso(0) },
+			{ ...records[0], id: 202, occurredAt: localIso(1) },
+		];
+		api.search.mockResolvedValueOnce({ records: timedRecords, total: 2, limit: 50, offset: 0 });
+		render(Page);
+		const table = await screen.findByRole('table');
+		expect(within(table).getByText(/10:00:00/)).toBeInTheDocument();
+		expect(within(table).getByText(/10:00:01/)).toBeInTheDocument();
+		setLocale('de');
+		await tick();
+		expect((await screen.findAllByText(/Juli/)).length).toBeGreaterThanOrEqual(2);
+	});
+
+	it('localizes the trace controls, columns, event options and row actions in Chinese', async () => {
+		setLocale('zh');
+		render(Page);
+		const table = await screen.findByRole('table');
+		expect(screen.getByRole('heading', { name: '邮件跟踪' })).toBeInTheDocument();
+		expect(within(table).getByRole('columnheader', { name: '时间' })).toBeInTheDocument();
+		expect(within(table).getByRole('columnheader', { name: '邮件 ID' })).toBeInTheDocument();
+		expect(screen.getByRole('combobox', { name: '事件' })).toBeInTheDocument();
+		expect(within(table).getAllByRole('button', { name: /打开投递时间线/ }).length).toBeGreaterThan(0);
+		expect(screen.getByPlaceholderText('发件人')).toBeInTheDocument();
+		expect(screen.queryByText('Message trace')).toBeNull();
+		expect(screen.queryByRole('button', { name: /Show delivery timeline/ })).toBeNull();
+	});
+
 	it('expands one event row and shows one timeline when multiple events share a message', async () => {
 		const sharedMessageId = 'shared-message-abcdefghijklmnopqrstuvwxyz';
 		const sharedRecords = [
@@ -174,8 +206,8 @@ describe('message trace page', () => {
 
 		const deliveredRow = await screen.findByRole('row', { name: /delivered.*first-recipient@example[.]test/i });
 		const bouncedRow = screen.getByRole('row', { name: /bounced.*second-recipient@example[.]test/i });
-		const deliveredButton = within(deliveredRow).getByRole('button', { name: `Show delivery timeline for ${sharedMessageId}` });
-		const bouncedButton = within(bouncedRow).getByRole('button', { name: `Show delivery timeline for ${sharedMessageId}` });
+		const deliveredButton = within(deliveredRow).getByRole('button', { name: new RegExp(sharedMessageId) });
+		const bouncedButton = within(bouncedRow).getByRole('button', { name: new RegExp(sharedMessageId) });
 
 		await fireEvent.click(deliveredButton);
 
@@ -189,21 +221,21 @@ describe('message trace page', () => {
 	it('leaves the committed search scope in place when filters are edited without submitting', async () => {
 		render(Page);
 		const results = await screen.findByRole('table');
-		expect(within(results).getByText('delivered')).toBeVisible();
+		expect(within(results).getByText(/^delivered$/i)).toBeVisible();
 
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'draft@example.test' } });
-		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: /^event$/i }), { target: { value: 'bounced' } });
 
 		expect(api.search).toHaveBeenCalledTimes(1);
 		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({
 			from: '', to: '', subject: '', event: '', dateFrom: '', dateTo: '', limit: 50, offset: 0,
 		}));
-		expect(within(results).getByText('delivered')).toBeVisible();
+		expect(within(results).getByText(/^delivered$/i)).toBeVisible();
 	});
 	it('blocks an inverted local date range with feedback and preserves the last successful result', async () => {
 		render(Page);
 		const table = await screen.findByRole('table');
-		expect(within(table).getByText('delivered')).toBeVisible();
+		expect(within(table).getByText(/^delivered$/i)).toBeVisible();
 
 		const fromDate = screen.getByLabelText(/from|start|earliest|begin|after/i, { selector: 'input[type="datetime-local"]' });
 		const toDate = screen.getByLabelText(/to|end|latest|before/i, { selector: 'input[type="datetime-local"]' });
@@ -213,7 +245,7 @@ describe('message trace page', () => {
 
 		expect(api.search).toHaveBeenCalledTimes(1);
 		expect(await screen.findByText(/invalid|chronolog|revers|(must|should|can(?:not|'t)|may not|need).*(before|after|earlier|later|precede|follow)|(from|start).*(before|after|earlier|later).*(to|end)|(to|end).*(before|after|earlier|later).*(from|start)/i)).toBeInTheDocument();
-		expect(within(screen.getByRole('table')).getByText('delivered')).toBeVisible();
+		expect(within(screen.getByRole('table')).getByText(/^delivered$/i)).toBeVisible();
 		expect(screen.queryByText('Loading…')).toBeNull();
 	});
 
@@ -231,10 +263,10 @@ describe('message trace page', () => {
 		api.exportCSV.mockResolvedValueOnce(blob);
 		render(Page);
 		const table = await screen.findByRole('table');
-		expect(within(table).getByText('delivered')).toBeVisible();
+		expect(within(table).getByText(/^delivered$/i)).toBeVisible();
 
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'changed@example.test' } });
-		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: /^event$/i }), { target: { value: 'bounced' } });
 		expect(screen.getByRole('button', { name: /export csv/i })).toBeDisabled();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
@@ -258,6 +290,35 @@ describe('message trace page', () => {
 		expect(exported).not.toHaveProperty('offset');
 	});
 
+	it('keeps an in-flight applied search when the draft is edited before it resolves', async () => {
+		const committed = { records, total: 125, limit: 50, offset: 0 };
+		const applied = {
+			records: [{ id: 207, messageId: 'applied-message-abcdefghijklmnopqrstuvwxyz', event: 'bounced', fromAddr: 'applied@example.test', rcptAddr: 'other@example.test', details: null, occurredAt: '2026-07-23T09:30:00Z' }],
+			total: 1, limit: 50, offset: 0,
+		};
+		let resolveApplied!: (value: typeof committed) => void;
+		api.search
+			.mockResolvedValueOnce(committed)
+			.mockImplementationOnce(() => new Promise((resolve) => { resolveApplied = resolve; }));
+		render(Page);
+		await screen.findByRole('table');
+
+		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'applied@example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await waitFor(() => expect(api.search).toHaveBeenCalledTimes(2));
+		expect(screen.getByText('Updating results…')).toBeVisible();
+
+		await fireEvent.input(screen.getByPlaceholderText('Subject'), { target: { value: 'edited while pending' } });
+		expect(screen.getByText('Updating results…')).toBeVisible();
+
+		resolveApplied(applied);
+		await waitFor(() => expect(within(screen.getByRole('table')).getByText('applied@example.test')).toBeInTheDocument());
+		const scope = screen.getByText(/Last successful query/i).parentElement;
+		expect(scope).toHaveTextContent(/applied@example.test/);
+		expect(screen.getByText(/Select Search to apply the edited filters/i)).toBeVisible();
+		expect(screen.getByRole('button', { name: /export csv/i })).toBeDisabled();
+	});
+
 	it('paginates with the committed search snapshot and keeps that result when a replacement search fails', async () => {
 		const pageOne = { records, total: 125, limit: 50, offset: 0 };
 		const pageTwoRecords = [{ id: 211, messageId: 'page-two-message-abcdefghijklmnopqrstuvwxyz', event: 'deferred', fromAddr: 'page-two@example.test', rcptAddr: 'page-two-rcpt@example.test', details: null, occurredAt: '2026-07-21T08:00:00Z' }];
@@ -267,10 +328,10 @@ describe('message trace page', () => {
 			.mockRejectedValueOnce(new Error('replacement failed'));
 		render(Page);
 		const firstTable = await screen.findByRole('table');
-		expect(within(firstTable).getByText('delivered')).toBeVisible();
+		expect(within(firstTable).getByText(/^delivered$/i)).toBeVisible();
 
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'changed@example.test' } });
-		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: /^event$/i }), { target: { value: 'bounced' } });
 		await fireEvent.click(screen.getByRole('button', { name: /next/i }));
 
 		await waitFor(() => expect(api.search).toHaveBeenCalledTimes(2));
@@ -295,9 +356,9 @@ describe('message trace page', () => {
 		render(Page);
 
 		const table = await screen.findByRole('table');
-		expect(within(table).getByText('delivered')).toBeVisible();
+		expect(within(table).getByText(/^delivered$/i)).toBeVisible();
 
-		const trigger = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
+		const trigger = await screen.findByRole('button', { name: new RegExp(records[0].messageId) });
 		await fireEvent.click(trigger);
 		await waitFor(() => expect(api.timeline).toHaveBeenCalledWith(records[0].messageId));
 		expect(await screen.findByText('No delivery events recorded for this message.')).toBeInTheDocument();
@@ -315,7 +376,7 @@ describe('message trace page', () => {
 		let resolveExport!: (value: Blob) => void;
 		api.exportCSV.mockImplementationOnce(() => new Promise<Blob>((resolve) => { resolveExport = resolve; }));
 		render(Page);
-		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
+		await waitFor(() => expect(screen.getByText(/^delivered$/i)).toBeInTheDocument());
 
 		await fireEvent.click(screen.getByRole('button', { name: /export csv/i }));
 		await waitFor(() => expect(api.exportCSV).toHaveBeenCalledTimes(1));
@@ -335,7 +396,7 @@ describe('message trace page', () => {
 	it('prevents row display and export when the mail console is lost', async () => {
 		render(Page);
 		const table = await screen.findByRole('table');
-		expect(within(table).getByText('delivered')).toBeVisible();
+		expect(within(table).getByText(/^delivered$/i)).toBeVisible();
 		expect(within(table).getByText(records[0].fromAddr)).toBeVisible();
 		expect(within(table).getByText(records[1].rcptAddr)).toBeVisible();
 		expect(within(table).getByText(records[0].messageId)).toBeVisible();
@@ -377,8 +438,8 @@ describe('message trace page', () => {
 			.mockResolvedValueOnce({ messageId: records[1].messageId, events: [], queue: null, multiRecipient: false })
 			.mockResolvedValueOnce(freshTimeline);
 		render(Page);
-		const first = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
-		const second = screen.getByLabelText(`Show delivery timeline for ${records[1].messageId}`);
+		const first = await screen.findByRole('button', { name: new RegExp(records[0].messageId) });
+		const second = screen.getByRole('button', { name: new RegExp(records[1].messageId) });
 
 		await fireEvent.click(first);
 		await fireEvent.click(second);
@@ -412,7 +473,7 @@ describe('message trace page', () => {
 			multiRecipient: false,
 		});
 		render(Page);
-		const trigger = await screen.findByLabelText(`Show delivery timeline for ${records[0].messageId}`);
+		const trigger = await screen.findByRole('button', { name: new RegExp(records[0].messageId) });
 		await fireEvent.click(trigger);
 		await waitFor(() => expect(api.timeline).toHaveBeenCalledWith(records[0].messageId));
 		await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
@@ -430,7 +491,7 @@ describe('message trace page', () => {
 		api.exportCSV.mockImplementationOnce(() => new Promise<Blob>((resolve) => { resolveExport = resolve; }));
 		render(Page);
 		const table = await screen.findByRole('table');
-		expect(within(table).getByText('delivered')).toBeVisible();
+		expect(within(table).getByText(/^delivered$/i)).toBeVisible();
 
 		const exportButton = screen.getByRole('button', { name: /export csv/i });
 		await fireEvent.click(exportButton);
@@ -443,7 +504,7 @@ describe('message trace page', () => {
 		await tick();
 
 		expect(api.download).not.toHaveBeenCalled();
-		expect(within(screen.getByRole('table')).getByText('delivered')).toBeVisible();
+		expect(within(screen.getByRole('table')).getByText(/^delivered$/i)).toBeVisible();
 		expect(exportButton).toBeDisabled();
 	});
 
@@ -452,7 +513,7 @@ describe('message trace page', () => {
 		api.exportCSV.mockImplementationOnce(() => new Promise<Blob>((_resolve, reject) => { rejectExport = reject; }));
 		render(Page);
 		const table = await screen.findByRole('table');
-		expect(within(table).getByText('delivered')).toBeVisible();
+		expect(within(table).getByText(/^delivered$/i)).toBeVisible();
 
 		const exportButton = screen.getByRole('button', { name: /export csv/i });
 		await fireEvent.click(exportButton);
@@ -466,7 +527,7 @@ describe('message trace page', () => {
 
 		expect(screen.queryByText('stale export failed')).toBeNull();
 		expect(api.download).not.toHaveBeenCalled();
-		expect(within(screen.getByRole('table')).getByText('delivered')).toBeVisible();
+		expect(within(screen.getByRole('table')).getByText(/^delivered$/i)).toBeVisible();
 		expect(exportButton).toBeDisabled();
 	});
 });

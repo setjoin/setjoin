@@ -13,7 +13,7 @@
 	import IPRulesDialog from '$lib/components/admin/IPRulesDialog.svelte';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 	import { parseError } from '$lib/errors';
-	import { t, formatNumber } from '$lib/i18n';
+	import { locale, t, formatNumber } from '$lib/i18n';
 	import { authenticated, authInitializing, user, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { sessionResolved } from '$lib/stores/session';
 	import {
@@ -42,12 +42,12 @@
 		type ThreatViewSlug,
 	} from '$lib/admin/threatView';
 
-	const VIEW_TABS: TabItem[] = [
+	const VIEW_TABS = $derived<TabItem[]>([
 		{ id: 'attempts', label: t('admin.threats.view.attempts') },
 		{ id: 'lockouts', label: t('admin.threats.view.lockouts') },
 		{ id: 'feed-blocks', label: t('admin.threats.view.feed_blocks') },
 		{ id: 'rate-counters', label: t('admin.threats.view.rate_counters') },
-	];
+	]);
 
 	const RISK_OPTIONS = ['All', 'Low', 'Medium', 'High'] as const;
 	type RiskFilter = (typeof RISK_OPTIONS)[number];
@@ -334,6 +334,7 @@
 	}
 
 	function timeOrMissing(value: string | null): string {
+		void $locale;
 		return formatThreatTime(value) ?? t('admin.threat_review.not_recorded');
 	}
 
@@ -343,7 +344,10 @@
 
 	function outcomeMeaning(outcome: string | null): string {
 		const key = outcomeInterpretationKey(outcome);
-		return key ? t(key) : '';
+		if (!key || key === 'admin.threat_review.outcome.unrecognized') {
+			return outcome ?? t('admin.threat_review.not_recorded');
+		}
+		return t(key);
 	}
 
 	function clearPendingDebounce(): void {
@@ -414,6 +418,9 @@
 		error = '';
 		authRefused = false;
 		failedRequest = null;
+		rows = [];
+		total = 0;
+		expandedRows.clear();
 		try {
 			const input: ThreatListInput = {
 				page: snapshot.page,
@@ -808,8 +815,7 @@
 								<span class="mono" class:cell-missing={threat.sourceIp === null}>{textOrMissing(threat.sourceIp)}</span>
 							{:else if col.key === 'outcome'}
 								{#if threat.outcome}
-									<Badge variant={outcomeBadgeVariant(threat.outcome)} dot={true} label={String(threat.outcome)} />
-									<span class="outcome-meaning">{outcomeMeaning(threat.outcome)}</span>
+									<Badge variant={outcomeBadgeVariant(threat.outcome)} dot={true} label={outcomeMeaning(threat.outcome)} />
 								{:else}
 									<span class="cell-missing">{t('admin.threat_review.not_recorded')}</span>
 								{/if}
@@ -1011,7 +1017,7 @@
 		flex-basis: 100%;
 		margin: 0;
 		font-family: var(--font-sans);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		color: var(--text-secondary);
 		line-height: var(--leading-normal);
 	}
@@ -1088,13 +1094,8 @@
 	}
 
 	.cell-missing {
-		color: var(--text-tertiary);
-		font-style: italic;
-	}
-
-	.outcome-meaning {
-		font-size: var(--text-2xs);
 		color: var(--text-caption);
+		font-style: italic;
 	}
 
 	.row-details {
@@ -1103,7 +1104,7 @@
 
 	.row-details summary {
 		cursor: pointer;
-		min-height: var(--space-8);
+		min-height: var(--control-height-sm);
 		display: inline-flex;
 		align-items: center;
 		padding: 0 var(--space-2);
@@ -1122,8 +1123,8 @@
 		display: block;
 		margin-top: var(--space-1);
 		font-family: var(--font-sans);
-		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		font-size: var(--text-sm);
+		color: var(--text-caption);
 	}
 
 	.threat-inline-error {
@@ -1179,7 +1180,12 @@
 			display: none;
 		}
 
-		.threat-table.threat-has-open-row :global(th:nth-child(n+3):not(:last-child)) {
+		.threat-table :global(td:nth-child(n+3):not(:last-child)) {
+			display: none;
+		}
+
+		.threat-table.threat-has-open-row :global(th:nth-child(n+3):not(:last-child)),
+		.threat-table.threat-has-open-row :global(td:nth-child(n+3):not(:last-child)) {
 			display: table-cell;
 		}
 
