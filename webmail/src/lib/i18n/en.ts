@@ -4180,6 +4180,35 @@ const en: Record<string, string> = {
   "admin.offline.base_layer": "Base layer",
   "admin.offline.policy.off": "Off",
   "admin.offline.field.name": "Name",
+  "admin.offline.lookup.label": "Find a user",
+  "admin.offline.lookup.search": "Search users",
+  "admin.offline.lookup.empty": "No matching users",
+  "admin.offline.lookup.loading": "Finding users…",
+  "admin.offline.lookup.unavailable": "User list unavailable",
+  "admin.offline.lookup.invalid": "Unable to verify the user list",
+  "admin.offline.lookup.results": "Choose a user",
+  "admin.offline.target.user": "User ID",
+  "admin.offline.target.group": "Group ID",
+  "admin.offline.target.hint":
+    "Enter a positive ID. Names may be unavailable.",
+  "admin.offline.invalid.name": "Enter a name.",
+  "admin.offline.invalid.id": "Enter a positive whole number.",
+  "admin.offline.invalid.days":
+    "Enter 0 to 365 whole days. Zero disables offline storage.",
+  "admin.offline.invalid.priority": "Enter a whole number from 0 to 9999.",
+  "admin.offline.receipt.saved": "Saved {name} (ID {id}).",
+  "admin.offline.receipt.deleted": "Deleted {name} (ID {id}).",
+  "admin.offline.receipt.unknown":
+    "The change could not be confirmed. Check policies before continuing.",
+  "admin.offline.receipt.missing":
+    "This policy is no longer available. Reload the list before continuing.",
+  "admin.offline.receipt.refused":
+    "The change was rejected. Check the values and try again.",
+  "admin.offline.remove.review": "Delete {name} (ID {id})?",
+  "admin.offline.remove.impact":
+    "The effective policy may change. User policies take precedence over group policies, then global policies. Within a scope, higher priority wins, then the lowest ID. Check the device to confirm.",
+  "admin.offline.finalGlobal": "Keep at least one global policy.",
+  "admin.offline.emptyList": "No policies yet.",
   "admin.offline.field.scope": "Scope",
   "admin.offline.scope.global": "Global",
   "admin.offline.scope.group": "Group",

@@ -4260,6 +4260,37 @@ const de: Record<string, string> = {
   "admin.offline.base_layer": "Basisschicht",
   "admin.offline.policy.off": "Aus",
   "admin.offline.field.name": "Name",
+  "admin.offline.lookup.label": "Benutzer finden",
+  "admin.offline.lookup.search": "Benutzer suchen",
+  "admin.offline.lookup.empty": "Keine passenden Benutzer",
+  "admin.offline.lookup.loading": "Benutzer werden gesucht…",
+  "admin.offline.lookup.unavailable": "Benutzerliste nicht verfügbar",
+  "admin.offline.lookup.invalid": "Benutzerliste konnte nicht überprüft werden",
+  "admin.offline.lookup.results": "Benutzer auswählen",
+  "admin.offline.target.user": "Benutzer-ID",
+  "admin.offline.target.group": "Gruppen-ID",
+  "admin.offline.target.hint":
+    "Geben Sie eine positive ID ein. Namen sind möglicherweise nicht verfügbar.",
+  "admin.offline.invalid.name": "Geben Sie einen Namen ein.",
+  "admin.offline.invalid.id": "Geben Sie eine positive ganze Zahl ein.",
+  "admin.offline.invalid.days":
+    "Geben Sie 0 bis 365 ganze Tage ein. Null deaktiviert die Offline-Speicherung.",
+  "admin.offline.invalid.priority":
+    "Geben Sie eine ganze Zahl von 0 bis 9999 ein.",
+  "admin.offline.receipt.saved": "{name} (ID {id}) gespeichert.",
+  "admin.offline.receipt.deleted": "{name} (ID {id}) gelöscht.",
+  "admin.offline.receipt.unknown":
+    "Die Änderung konnte nicht bestätigt werden. Prüfen Sie die Richtlinien, bevor Sie fortfahren.",
+  "admin.offline.receipt.missing":
+    "Diese Richtlinie ist nicht mehr verfügbar. Laden Sie die Liste neu, bevor Sie fortfahren.",
+  "admin.offline.receipt.refused":
+    "Die Änderung wurde abgelehnt. Prüfen Sie die Werte und versuchen Sie es erneut.",
+  "admin.offline.remove.review": "{name} (ID {id}) löschen?",
+  "admin.offline.remove.impact":
+    "Die wirksame Richtlinie kann sich ändern. Benutzerrichtlinien haben Vorrang vor Gruppenrichtlinien und diese vor globalen Richtlinien. Innerhalb eines Geltungsbereichs gewinnt die höhere Priorität, danach die niedrigste ID. Prüfen Sie das Gerät, um dies zu bestätigen.",
+  "admin.offline.finalGlobal":
+    "Behalten Sie mindestens eine globale Richtlinie.",
+  "admin.offline.emptyList": "Noch keine Richtlinien.",
   "admin.offline.field.scope": "Geltungsbereich",
   "admin.offline.scope.global": "Global",
   "admin.offline.scope.group": "Gruppe",
