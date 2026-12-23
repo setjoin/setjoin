@@ -1,8 +1,9 @@
 import { tick } from 'svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { jmapSession } from '$lib/stores/session';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ registry: vi.fn(), projects: vi.fn(), runs: vi.fn(), createProject: vi.fn(), createRun: vi.fn(), transitionRun: vi.fn(), decision: vi.fn(), attest: vi.fn(), resolve: vi.fn(), audit: vi.fn(), publish: vi.fn(), delete: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({
@@ -30,7 +31,35 @@ function grant(perms = ['exchange.assessment.read','exchange.assessment.audit'])
 }
 
 describe('Exchange replacement unified admin page', () => {
-  beforeEach(() => { resetStores(); vi.clearAllMocks(); api.registry.mockResolvedValue(registry); api.projects.mockResolvedValue([project]); api.runs.mockResolvedValue([run]); });
+  beforeEach(() => { resetStores(); sessionResolved.set(true); setLocale('zh'); vi.clearAllMocks(); api.registry.mockResolvedValue(registry); api.projects.mockResolvedValue([project]); api.runs.mockResolvedValue([run]); });
+
+  afterEach(() => { resetStores(); sessionResolved.set(false); setLocale('en'); });
+
+  it('bounds the project name by UTF-8 bytes, including the valid 128-byte limit', async () => {
+    const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+    grant(['exchange.assessment.read', 'exchange.assessment.run']);
+    await fireEvent.click(await screen.findByRole('button', { name: '评估运行' }));
+    await fireEvent.input(await screen.findByLabelText('域 ID'), { target: { value: '7' } });
+    const name = screen.getByLabelText('新项目名称');
+    const save = screen.getByRole('button', { name: '创建项目' });
+    await fireEvent.input(name, { target: { value: '界'.repeat(43) } });
+    expect(save).toBeDisabled();
+    expect(name).toHaveAttribute('aria-invalid', 'true');
+    await fireEvent.input(name, { target: { value: '界'.repeat(42) + 'ab' } });
+    expect(save).toBeEnabled();
+    expect(api.createProject).not.toHaveBeenCalled();
+    rendered.unmount();
+  });
+
+  it('makes no assessment reads without the exact read grant', async () => {
+    const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+    grant(['exchange.assessment.decide']);
+    await tick();
+    expect(api.registry).not.toHaveBeenCalled();
+    expect(api.projects).not.toHaveBeenCalled();
+    expect(api.runs).not.toHaveBeenCalled();
+    rendered.unmount();
+  });
 
   it('keeps the V1A warning, three axes, six views and registry-driven outcomes visible', async () => {
     const rendered = await renderAsUser(Page, {}, { isAdmin: true }); grant();

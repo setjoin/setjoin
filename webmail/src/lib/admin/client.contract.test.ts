@@ -159,9 +159,10 @@ describe('admin REST helper endpoint contracts', () => {
 		const invoke = admin[name] as unknown as (...values: unknown[]) => Promise<unknown>;
 		// The retention adapter acknowledges creation by id. Its other writes
 		// (apart from prune) return no content rather than a JSON array.
-		if (name === 'adminRetentionCreate') {
+		if (name === 'adminRetentionCreate' || name === 'adminMailboxCreate' || name === 'adminMailboxCreateFolder') {
 			fetchMock.mockResolvedValueOnce(Response.json({ id: 4 }, { status: 201 }));
-		} else if (name === 'adminRetentionUpdate' || name === 'adminRetentionDelete' || name === 'adminLogRetentionSet') {
+		} else if (name === 'adminRetentionUpdate' || name === 'adminRetentionDelete' || name === 'adminLogRetentionSet' ||
+			name === 'adminMailboxUpdate' || name === 'adminMailboxDelete' || name === 'adminMailboxDeleteFolder') {
 			fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
 		}
 		const result = await invoke(...args);

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { jmapSession } from '$lib/stores/session';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { authGeneration } from '$lib/stores/auth';
+import { tick } from 'svelte';
 
 const api = vi.hoisted(() => ({
 	list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(),
@@ -34,10 +36,10 @@ const mailbox = {
 	deletedPurgeDays: 30, spamPurgeDays: 14, litigationHold: false
 };
 
-function grantPermissions() {
+function grantPermissions(permissions = ['domains.read', 'users.create', 'users.read', 'mail.export']) {
 	jmapSession.set({
 		accounts: {}, primaryAccounts: {}, capabilities: {
-			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['users.create'] } }
+			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions } }
 		}
 	} as never);
 }
@@ -53,6 +55,7 @@ async function renderPage() {
 describe('admin mailboxes workflows', () => {
 	beforeEach(() => {
 		resetStores();
+		sessionResolved.set(true);
 		vi.clearAllMocks();
 		api.list.mockResolvedValue([mailbox]);
 		api.users.mockResolvedValue([{ id: 3, email: 'alice@example.test', displayName: 'Alice' }]);
@@ -66,7 +69,85 @@ describe('admin mailboxes workflows', () => {
 		api.exportMailbox.mockResolvedValue(new Blob(['mail']));
 	});
 
-	afterEach(() => resetStores());
+	afterEach(() => { resetStores(); sessionResolved.set(false); });
+
+	// AUTH_CONSOLE on GET /admin/users differs from the mailbox read and export grants.
+	it('keeps the owner directory private for a viewer who only exports mail', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions(['domains.read', 'mail.export']);
+		expect(await screen.findByRole('button', { name: 'Export' })).toBeEnabled();
+		expect(api.users).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Import' })).toBeDisabled();
+	});
+
+	it('does not read mailboxes from console visibility alone', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions(['exchange.assessment.read']);
+		await tick();
+		expect(api.list).not.toHaveBeenCalled();
+		expect(api.users).not.toHaveBeenCalled();
+		expect(screen.queryByText(mailbox.email)).not.toBeInTheDocument();
+	});
+
+	it('keeps an owner lookup denial local to the creation picker', async () => {
+		api.users.mockRejectedValueOnce(Object.assign(new Error('hidden failure'), { status: 403 }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions();
+		expect(await screen.findByRole('button', { name: 'Export' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Import' })).toBeEnabled();
+		expect(screen.queryByText('hidden failure')).toBeNull();
+	});
+
+	it('retires delayed folder reads even when the same mailbox is reopened after an actor change', async () => {
+		const pending = Promise.withResolvers<unknown[]>();
+		api.folders.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([]);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Folders' }));
+		await waitFor(() => expect(api.folders).toHaveBeenCalledTimes(1));
+		authGeneration.update((value) => value + 1);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await fireEvent.click(await screen.findByRole('button', { name: 'Folders' }));
+		await waitFor(() => expect(api.folders).toHaveBeenCalledTimes(2));
+		pending.resolve([{ id: 44, mailboxId: 7, role: '', name: 'Old', path: 'Old path', totalCount: 1, unreadCount: 0 }]);
+		await pending.promise;
+		await tick();
+		expect(screen.queryByText('Old path')).toBeNull();
+	});
+
+	it('retries only the second mailbox after a late folder list and a failed replacement read', async () => {
+		const stale = Promise.withResolvers<unknown[]>();
+		const second = { ...mailbox, id: 8, email: 'shared@example.test' };
+		const folder = { id: 14, mailboxId: 8, role: 'sent', name: 'Nested', path: 'Projects/Work/Nested', totalCount: 2, unreadCount: 1 };
+		api.list.mockResolvedValue([mailbox, second]);
+		api.folders.mockReturnValueOnce(stale.promise)
+			.mockRejectedValueOnce(new Error('upstream error')).mockResolvedValueOnce([folder]);
+		await renderPage();
+		const actions = screen.getAllByRole('button', { name: 'Folders' });
+		await fireEvent.click(actions[0]);
+		await waitFor(() => expect(api.folders).toHaveBeenCalledTimes(1));
+		await fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: 'Close' }).at(-1)!);
+		await fireEvent.click(actions[1]);
+		const dialog = within(await screen.findByRole('dialog'));
+		expect(await dialog.findByRole('alert')).not.toHaveTextContent('upstream error');
+		stale.resolve([{ ...folder, mailboxId: 7, path: 'Other folder' }]);
+		await stale.promise;
+		await tick();
+		expect(dialog.queryByText('Other folder')).toBeNull();
+		await fireEvent.click(dialog.getByRole('button', { name: 'Retry' }));
+		expect(await dialog.findByText(folder.path)).toBeVisible();
+		expect(api.folders.mock.calls.map(([id]) => id)).toEqual([7, 8, 8]);
+		await fireEvent.click(dialog.getByRole('button', { name: /Delete.*Nested/ }));
+		const confirm = screen.getAllByRole('dialog').at(-1)!;
+		expect(confirm).toHaveTextContent(folder.path);
+		expect(confirm).toHaveTextContent(second.email);
+		expect(confirm).toHaveTextContent(/subfolders/i);
+		expect(confirm).toHaveTextContent(/messages/i);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+		expect(api.deleteFolder).not.toHaveBeenCalled();
+		expect(dialog.getByText(folder.path)).toBeVisible();
+	});
 
 	it('searches, creates, and edits a mailbox with bounded values', async () => {
 		await renderPage();

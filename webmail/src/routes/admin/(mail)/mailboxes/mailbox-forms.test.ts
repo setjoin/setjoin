@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, stubFetchRoutes } from '$lib/test-utils';
-import { jmapSession } from '$lib/stores/session';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 import Page from './+page.svelte';
 
 const mailbox = {
@@ -13,6 +13,7 @@ const mailbox = {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	sessionResolved.set(false);
 	resetStores();
 });
 
@@ -28,10 +29,11 @@ async function openMailboxes(overrides: Record<string, unknown> = {}, response?:
 		['/api/admin/mailboxes?', [{ ...mailbox, ...overrides }]],
 		['/api/admin/mailboxes', save]
 	]);
+	sessionResolved.set(true);
 	await renderAsUser(Page, {}, { isAdmin: true });
 	jmapSession.set({
 		accounts: {}, primaryAccounts: {}, capabilities: {
-			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['users.create'] } }
+			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['domains.read', 'users.read', 'users.create'] } }
 		}
 	} as never);
 	await screen.findByRole('button', { name: 'Edit' });
