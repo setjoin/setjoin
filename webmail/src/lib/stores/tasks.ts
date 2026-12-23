@@ -56,18 +56,20 @@ export async function fetchTasks(
 export async function loadTasks(
 	filter?: Record<string, unknown>,
 	opts?: LoadTasksOptions
-): Promise<void> {
+): Promise<boolean> {
 	const seq = ++tasksLoadSeq;
 	const stillCurrent = () =>
 		seq === tasksLoadSeq &&
 		!opts?.signal?.aborted &&
 		(opts?.isCurrent ? opts.isCurrent() : true);
-	if (!stillCurrent()) return;
+	if (!stillCurrent()) return false;
 	try {
 		const list = await fetchTasks(filter, stillCurrent);
-		if (stillCurrent()) tasks.set(list);
+		if (!stillCurrent()) return false;
+		tasks.set(list);
+		return true;
 	} catch (error) {
-		if (!stillCurrent()) return;
+		if (!stillCurrent()) return false;
 		if (isTaskAccessLoss(error)) tasks.set([]);
 		throw error;
 	}

@@ -624,8 +624,8 @@
 		...(recurrencePreset === 'CUSTOM' ? [{ value: 'CUSTOM', label: t('tasks.recurrence_custom') }] : [])
 	]);
 
-	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false, ownsRead?: () => boolean): Promise<void> {
-		if (!alive || signal?.aborted) return;
+	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false, ownsRead?: () => boolean): Promise<boolean> {
+		if (!alive || signal?.aborted) return false;
 		const seq = ++tasksRefreshSeq;
 		const isCurrent = () => alive && seq === tasksRefreshSeq && !signal?.aborted && (ownsRead?.() ?? true);
 		personalRefreshError = '';
@@ -634,12 +634,12 @@
 			const filter: Record<string, unknown> = {};
 			if ($searchText) filter.text = $searchText;
 			if ($statusFilter) filter.status = $statusFilter;
-			await loadTasks(filter, { isCurrent, signal });
-			if (isCurrent()) {
-				personalRefreshError = '';
-			}
+			const published = await loadTasks(filter, { isCurrent, signal });
+			if (!published || !isCurrent()) return false;
+			personalRefreshError = '';
+			return true;
 		} catch (e) {
-			if (!isCurrent() || (e as Error)?.name === 'AbortError') return;
+			if (!isCurrent() || (e as Error)?.name === 'AbortError') return false;
 			if (isTaskAccessLoss(e)) {
 				personalAccess++;
 				if (modalActionTarget?.kind === 'personal') retireTaskModal();
@@ -647,6 +647,7 @@
 			}
 			if (rethrowIfCurrent) throw e;
 			personalRefreshError = parseError(e).message;
+			return false;
 		} finally {
 			if (alive && seq === tasksRefreshSeq) {
 				personalLoading = false;
@@ -654,8 +655,8 @@
 		}
 	}
 
-	function refreshTasks(signal?: AbortSignal): Promise<void> {
-		return runPersonalRefresh(signal, false);
+	async function refreshTasks(signal?: AbortSignal): Promise<void> {
+		await runPersonalRefresh(signal, false);
 	}
 
 	$effect(() => {
@@ -1136,18 +1137,16 @@
 		checkingTaskDelete = true;
 		taskDeleteReadFailed = false;
 		try {
-			if (pending.target.kind === 'list') {
-				const published = await refreshListTaskTarget(pending.target.listId, current);
-				if (!published) {
-					if (current()) taskDeleteReadFailed = true;
-					return;
-				}
-			} else {
-				await runPersonalRefresh(undefined, true, current);
+			const published = pending.target.kind === 'list'
+				? await refreshListTaskTarget(pending.target.listId, current)
+				: await runPersonalRefresh(undefined, true, current);
+			if (!published) {
+				if (current()) taskDeleteReadFailed = true;
+				return;
 			}
-			if (!alive || !isTargetAccessible(pending.target, pending.access)) return;
+			if (!current()) return;
 			uncertainDeletes.delete(deleteKey(pending));
-			if (pendingDeleteTask === pending) cancelTaskDelete();
+			cancelTaskDelete();
 		} catch {
 			if (current()) taskDeleteReadFailed = true;
 		} finally {
@@ -3093,7 +3092,9 @@
 	}
 
 	.comment-mention-toggle {
-		padding: 0;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
+		padding: var(--space-1) var(--space-2);
 		border: 0;
 		border-radius: var(--radius-sm);
 		background: transparent;
@@ -3105,11 +3106,19 @@
 	}
 
 	.comment-mention-toggle:hover {
-		color: var(--text-secondary);
+		background: var(--surface-hover);
+		color: var(--text-primary);
 	}
 
 	.comment-mention-toggle:focus-visible {
 		outline: var(--space-0-5) solid var(--text-accent);
 		outline-offset: var(--space-0-5);
+	}
+
+	@media (forced-colors: active) {
+		.comment-mention-toggle:focus-visible,
+		.comment-textarea:focus-visible {
+			outline-color: Highlight;
+		}
 	}
 </style>
