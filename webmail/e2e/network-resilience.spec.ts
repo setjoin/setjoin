@@ -301,15 +301,21 @@ test.describe('Network resilience @user-parallel', () => {
     expect(postCount).toBe(1);
 
     releaseMutation();
-    const ack = await ackPromise;
-    await page.unroute(isJmapUrl, slowHandler);
-    createdTaskIds.push(await extractCreatedTaskId(ack));
+    // Keep the route active through the board refresh. Removing the last
+    // route at receipt time can race the page's next discovery request.
+    try {
+      const ack = await ackPromise;
+      createdTaskIds.push(await extractCreatedTaskId(ack));
 
-    expect(postCount).toBe(1);
-    await expect(dialog).toBeHidden({ timeout: 10000 });
-    await expect(page.locator('.task-card', { hasText: title })).toHaveCount(1, {
-      timeout: 10000,
-    });
+      expect(postCount).toBe(1);
+      await expect(dialog).toBeHidden({ timeout: 10000 });
+      await expect(page.locator('.task-card', { hasText: title })).toHaveCount(1, {
+        timeout: 10000,
+      });
+      expect(postCount).toBe(1);
+    } finally {
+      await page.unroute(isJmapUrl, slowHandler);
+    }
   });
 
   test.describe(() => {

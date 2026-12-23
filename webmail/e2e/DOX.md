@@ -297,6 +297,16 @@ The two `@admin` cases in `admin-mail-forwarding.spec.ts` save a checked or unch
 
 The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted.
 
+## Single task submit (#945)
+
+The slow-network case in [network-resilience.spec.ts](network-resilience.spec.ts)
+holds the real create while Enter exercises the duplicate-submit guard. Keep
+the route installed through the receipt and board refresh. Verify one create
+both before and after the matching card appears. Record the created ID before
+checking the UI so teardown can remove the synthetic task on failure. When
+isolating this case, count the selected user scenario separately from setup
+and teardown and require all three project reports to pass on the first attempt.
+
 ## Inbox and draft checks (#902)
 
 The Webmail team owns these checks before release. Use isolated GitHub-hosted
