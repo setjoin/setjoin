@@ -179,33 +179,39 @@ export function setActiveView(v: TasksView): void {
 }
 
 export async function createTaskList(name: string, color?: string | null): Promise<string | undefined> {
+	const revision = accessRevision;
 	const result = await taskListSet({ k1: { name, color } }, null, null);
-	await loadLists();
+	if (revision === accessRevision) await loadLists();
 	return (result.created as Record<string, { id: string }> | undefined)?.k1?.id;
 }
 
 export async function renameTaskList(listId: string, name: string): Promise<void> {
+	const revision = accessRevision;
 	await taskListSet(null, { [listId]: { name } }, null);
-	await loadLists();
+	if (revision === accessRevision) await loadLists();
 }
 
 export async function deleteTaskList(listId: string): Promise<void> {
+	const revision = accessRevision;
 	await taskListSet(null, null, [listId]);
+	if (revision !== accessRevision) return;
 	const v = get(activeView);
 	if (v.kind === 'list' && v.listId === listId) {
 		setActiveView({ kind: 'personal' });
 	}
-	await loadLists();
+	if (revision === accessRevision) await loadLists();
 }
 
 export async function addTaskListMember(listId: string, email: string): Promise<void> {
+	const revision = accessRevision;
 	await taskListMemberSet(listId, [email], []);
-	await loadLists();
+	if (revision === accessRevision) await loadLists();
 }
 
 export async function removeTaskListMember(listId: string, userId: string): Promise<void> {
+	const revision = accessRevision;
 	await taskListMemberSet(listId, [], [userId]);
-	await loadLists();
+	if (revision === accessRevision) await loadLists();
 }
 
 export async function createListTask(listId: string, taskData: Partial<Task>, refresh = true): Promise<string | undefined> {

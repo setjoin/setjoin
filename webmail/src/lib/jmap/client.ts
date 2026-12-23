@@ -1558,9 +1558,7 @@ export async function taskSet(
 export async function taskActivityList(
   taskId: string,
 ): Promise<TaskActivity[]> {
-  const data = await jmapCall([
-    ["TaskComment/get", { accountId, taskId }, "0"],
-  ]);
+  const data = await callTaskMethod(["TaskComment/get", { accountId, taskId }, "0"]);
   const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
   return (resp.list as TaskActivity[]) ?? [];
 }
@@ -1571,9 +1569,7 @@ export async function taskCommentCreate(
   body: string,
   mentionedEmails: string[] = [],
 ): Promise<void> {
-  const data = await jmapCall([
-    ["TaskComment/set", { accountId, taskId, body, mentionedEmails }, "0"],
-  ]);
+  const data = await callTaskMethod(["TaskComment/set", { accountId, taskId, body, mentionedEmails }, "0"]);
   assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
@@ -1624,7 +1620,7 @@ export async function taskListSet(
   if (create) args.create = create;
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
-  const data = await jmapCall([["TaskList/set", args, "0"]]);
+  const data = await callTaskMethod(["TaskList/set", args, "0"]);
   return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
@@ -1633,9 +1629,7 @@ export async function taskListMemberSet(
   add: string[] = [],
   remove: string[] = [],
 ): Promise<JmapMethodResponse> {
-  const data = await jmapCall([
-    ["TaskListMember/set", { listId, add, remove }, "0"],
-  ]);
+  const data = await callTaskMethod(["TaskListMember/set", { listId, add, remove }, "0"]);
   return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
@@ -1689,9 +1683,7 @@ export async function taskAssignedSetStatus(
   taskId: string,
   status: string,
 ): Promise<void> {
-  const data = await jmapCall([
-    ["TaskAssigned/setStatus", { taskId, status }, "0"],
-  ]);
+  const data = await callTaskMethod(["TaskAssigned/setStatus", { taskId, status }, "0"]);
   assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
