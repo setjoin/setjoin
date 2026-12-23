@@ -499,7 +499,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/components/CalendarApp.svelte": {
 		"occurrences": [
 			"new Date($selectedDate)",
-			"new Date($selectedDate)",
 			"new Date(d.getFullYear(), d.getMonth(), 1)",
 			"new Date(start)",
 			"new Date(date)",
@@ -508,11 +507,8 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date(start)",
 			"new Date(date)",
 			"new Date(date)",
-			"new Date(date)",
-			"new Date(d)",
 			"new Date(ms)",
 			"new Date(d.evStart)",
-			"new Date(startBase)",
 			"new Map<string, any[]>()",
 			"new Map<string, Task[]>()"
 		],
@@ -909,18 +905,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/content-search/+page.svelte": {
-		"occurrences": [
-			"new Set(selected)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/ediscovery/+page.svelte": {
-		"occurrences": [
-			"new Set(selected)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/mam/devices/+page.svelte": {
 		"occurrences": [
 			"new Set(selectedIds)"
@@ -1210,13 +1194,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		"occurrences": [
 			"<Button title={isMac ? '⌘S' : 'Ctrl+S'}>",
 			"<Button title={t('admin.welcome_email.test_hint', { lang: langLabel(active), email: adminEmail })}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/routes/admin/+layout.svelte": {
-		"occurrences": [
-			"<button title={consoleLabel(c.id)}>",
-			"<button title={t('admin.assist.title')}>"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},

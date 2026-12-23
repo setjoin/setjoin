@@ -53,8 +53,8 @@ export default defineConfig({
 	projects: [
 		{
 			name: 'chromium',
-			testMatch: ['restart-continuity.spec.ts', 'guest-invite-accept-ui.spec.ts', 'a11y.spec.ts', 'agent-confirm.spec.ts', 'agent-oauth-authorize.spec.ts', 'connected-agents.spec.ts', 'offline-policy.spec.ts', 'migration-receipts.spec.ts'],
-			grep: /Restart continuity|Guest invitation|Accessibility basics \(login page\)|Agent Access confirmation|Agent OAuth 2\.1|Connected Agents Settings|Offline cache policy|Migration latest receipt/,
+			testMatch: ['restart-continuity.spec.ts', 'guest-invite-accept-ui.spec.ts', 'calendar-availability.spec.ts', 'a11y.spec.ts', 'agent-confirm.spec.ts', 'agent-oauth-authorize.spec.ts', 'connected-agents.spec.ts', 'offline-policy.spec.ts', 'migration-receipts.spec.ts'],
+			grep: /Restart continuity|Guest invitation|Calendar directory availability|Accessibility basics \(login page\)|Agent Access confirmation|Agent OAuth 2\.1|Connected Agents Settings|Offline cache policy|Migration latest receipt/,
 			use: { ...devices['Desktop Chrome'] },
 		},
 		{
@@ -64,6 +64,7 @@ export default defineConfig({
 				'server-version.spec.ts',
 				'design-system-patterns.spec.ts',
 				'admin-agent-access.spec.ts',
+				'admin-evidence.spec.ts',
 				'exchange-replacement.spec.ts',
 				'assessment-history.spec.ts',
 				'mailbox-scopes.spec.ts',

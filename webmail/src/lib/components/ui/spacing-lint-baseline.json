@@ -124,55 +124,6 @@
 		"max-width: 400px",
 		"min-height: 44px"
 	],
-	"lib/components/CalendarApp.svelte": [
-		"gap: 2px",
-		"gap: 3px",
-		"gap: 4px",
-		"gap: 4px",
-		"gap: 4px",
-		"gap: 4px",
-		"height: 10px",
-		"height: 24px",
-		"height: 32px",
-		"height: 40px",
-		"height: 40px",
-		"height: 40px",
-		"height: 6px",
-		"height: 6px",
-		"left: 2px",
-		"left: 2px",
-		"margin-bottom: 2px",
-		"margin-bottom: 4px",
-		"margin-bottom: 4px",
-		"margin-bottom: 6px",
-		"margin-top: 4px",
-		"margin-top: 4px",
-		"max-height: 350px",
-		"min-height: 80px",
-		"min-width: 100px",
-		"padding-right: 6px",
-		"padding-top: 40px",
-		"padding: 0 4px",
-		"padding: 0 8px",
-		"padding: 2px 4px",
-		"padding: 2px 6px",
-		"padding: 2px 6px",
-		"padding: 2px 6px",
-		"padding: 2px 6px",
-		"padding: 2px var(--space-2)",
-		"padding: 2px var(--space-4)",
-		"padding: 4px 0",
-		"padding: 6px",
-		"right: 2px",
-		"right: 2px",
-		"top: 42px",
-		"width: 10px",
-		"width: 24px",
-		"width: 40px",
-		"width: 4px",
-		"width: 50px",
-		"width: 6px"
-	],
 	"lib/components/CertStatusCard.svelte": [
 		"gap: 10px",
 		"gap: 10px",
@@ -907,12 +858,6 @@
 	"lib/components/calendar/RecurrenceEditor.svelte": [
 		"height: 2.25rem",
 		"min-width: 2.25rem"
-	],
-	"lib/components/calendar/RoomFinder.svelte": [
-		"min-width: 22rem"
-	],
-	"lib/components/calendar/ShareCalendarDialog.svelte": [
-		"min-width: 24rem"
 	],
 	"lib/components/chat/ChannelList.svelte": [
 		"gap: 2px",
@@ -2331,26 +2276,14 @@
 		"width: 6px"
 	],
 	"routes/admin/+layout.svelte": [
-		"bottom: 20px",
 		"gap: 16px",
-		"gap: 2px",
-		"gap: 8px",
-		"height: 38px",
-		"height: 44px",
-		"left: 12px",
 		"max-width: 980px",
 		"min-width: 200px",
 		"min-width: min(304px, 85vw)",
 		"padding: 10px 12px",
-		"padding: 10px 8px 4px",
-		"padding: 6px 8px",
 		"padding: 8px",
 		"padding: clamp(14px, 3vw, 28px)",
-		"right: 20px",
-		"top: 12px",
 		"width: 200px",
-		"width: 38px",
-		"width: 44px",
 		"width: min(304px, 85vw)"
 	],
 	"routes/admin/+page.svelte": [
@@ -2368,21 +2301,6 @@
 		"max-width: 980px",
 		"padding: 4px 0",
 		"padding: 8px",
-		"padding: 8px 12px"
-	],
-	"routes/admin/content-search/+page.svelte": [
-		"gap: 12px",
-		"gap: 4px",
-		"gap: 8px",
-		"margin-bottom: 12px",
-		"margin-bottom: 12px",
-		"margin-bottom: 16px",
-		"margin-bottom: 16px",
-		"max-width: 980px",
-		"min-width: 180px",
-		"padding: 0 10px",
-		"padding: 10px 12px",
-		"padding: 8px 12px",
 		"padding: 8px 12px"
 	],
 	"routes/admin/mam/devices/+page.svelte": [

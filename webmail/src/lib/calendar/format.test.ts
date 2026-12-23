@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { safeColor, localDayKey } from './format';
+import { safeColor, localDayKey, localMinute, readLocalMinute } from './format';
 
 describe('safeColor — CSS-injection guard', () => {
 	it('passes valid #hex colors through unchanged', () => {
@@ -34,4 +34,19 @@ describe('localDayKey — timezone-stable day key', () => {
 	it('zero-pads month and day', () => {
 		expect(localDayKey(new Date(2026, 0, 3))).toBe('2026-01-03');
 	});
+});
+
+describe('local calendar inputs (#899)', () => {
+	it('preserves an unchanged instant, including seconds, through minute-precision controls', () => {
+		const original = '2026-11-01T09:30:27.300Z';
+		const shown = localMinute(new Date(original));
+		expect(readLocalMinute(shown, original)?.toISOString()).toBe(original);
+		expect(readLocalMinute('2026-03-02T00:05', original)).toEqual(new Date(2026, 2, 2, 0, 5));
+	});
+
+	it.each(['', '2026-06-01', '2026-02-30T08:11', '2026-03-08T25:01', '2026-06-01T07:60'])(
+		'rejects an impossible or incomplete value %j', (input) => {
+			expect(readLocalMinute(input)).toBeNull();
+		}
+	);
 });

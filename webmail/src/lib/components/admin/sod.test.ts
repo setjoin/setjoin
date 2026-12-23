@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
-import { render } from '@testing-library/svelte/svelte5';
+import { render, waitFor } from '@testing-library/svelte/svelte5';
 import { sodClassBadge, isCrossClass } from './sodClass';
 import { jmapSession } from '$lib/stores/session';
 import type { JmapSession } from '$lib/types/jmap';
@@ -183,10 +183,23 @@ describe('SodEnablementPanel', () => {
 			expect((switchInput as HTMLInputElement).disabled).toBe(true);
 		}
 
+		const legacy = Array.from(container.querySelectorAll('li.sod-panel__row')).find(el => el.textContent?.includes('legacy admin'));
+		expect(legacy).toBeTruthy();
+		expect(legacy?.querySelector('a')).toBeNull();
 		vi.unstubAllGlobals();
 	});
 
-	it('violations state: legacy_admin_role row links to /admin/auth', async () => {
+	it('violations state: legacy_admin_role row links to /admin/users', async () => {
+		// /admin/users belongs to the auth console; grant it so the assertion
+		// never requires navigating to an ungranted area.
+		jmapSession.set({
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['access', 'auth'], permissions: ['security.write'] }
+				}
+			}
+		} as unknown as JmapSession);
+
 		const violations = [
 			{ violationType: 'legacy_admin_role', subject: 'bob', detail: 'legacy admin' }
 		];
@@ -199,18 +212,19 @@ describe('SodEnablementPanel', () => {
 
 		const { container } = render(SodEnablementPanel);
 
-		await new Promise((r) => setTimeout(r, 50));
+		await waitFor(() => expect(container.querySelector('.sod-panel__action-link')).toBeTruthy());
 
 		const links = container.querySelectorAll('.sod-panel__action-link');
-		let foundAuthLink = false;
+		let foundUsersLink = false;
 		for (const link of links) {
-			if ((link as HTMLAnchorElement).href?.includes('/admin/auth')) {
-				foundAuthLink = true;
+			const href = (link as HTMLAnchorElement).href;
+			if (href && new URL(href, window.location.origin).pathname === '/admin/users') {
+				foundUsersLink = true;
 			}
 		}
-		// legacy_admin_role MUST resolve to /admin/auth (not /admin/roles).
-		// This assertion will FAIL if resolveHref returns '/admin/roles' for this violation type.
-		expect(foundAuthLink).toBe(true);
+		// legacy_admin_role MUST resolve to the registered user management
+		// destination /admin/users for a legacy assignment.
+		expect(foundUsersLink).toBe(true);
 		vi.unstubAllGlobals();
 	});
 

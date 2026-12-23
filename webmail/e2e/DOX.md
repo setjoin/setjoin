@@ -178,6 +178,12 @@ from `webmail/` after installing dependencies, building the SPA and provisioning
 Chromium. The new namespace has its own loopback device. Use the normal
 supported runner for live stack checks and qualification.
 
+## Evidence review
+
+[Two admin cases](admin-evidence.spec.ts) run against the local SPA with empty storage and intercepted requests. Test selection, cancellation, a partial hold and the exact downloaded bytes at 390 pixels. At 320 pixels check the three purge outcomes and the refreshed held row. The cases use synthetic data, block live actions and leave server policy unchanged. The PR browser project runs both cases without a seeded login.
+
+Webmail owns the release check for these two routes. On an isolated GitHub-hosted Ubuntu 24.04 Chromium build with empty storage and local fixtures, repeat the actions on /admin/content-search and /admin/ediscovery at 320, 390, 768, 1024 and 1440 pixels and at 640 by 360. Check keyboard, touch, dark and forced colors. Include a long case name, no active cases, a failed read followed by retry, denied search, empty results and a partial action. Confirm the filter gets focus after Adjust search, no action button is obscured, and no result survives a lost grant. Compare the selected IDs and the entire synthetic download. Keep revision, test script, component and browser reports, screenshots and accessibility findings with the review. Missing evidence blocks release.
+
 ## Seeded fixtures (fixtures/seed.sql)
 
 The ordinary stack compares the switch map before and after seeding.
@@ -244,6 +250,17 @@ static PR build. Only reads of the latest receipt are expected. Cover calendar
 counts, recovery after a failed read, a paused job after reload, keyboard
 dismissal of cancellation and editing source settings on compact and wide
 screens. The fixture sends no credentials or files to another service.
+
+## Calendar availability
+
+[Calendar directory availability](calendar-availability.spec.ts) runs in the
+PR Chromium project and the serial member project. It opens a fresh context
+with a synthetic calendar, directory and JMAP responses. Pick a known alias,
+then let the next read withhold availability for the exact selected window.
+The picker must keep the draft unchanged and withdraw the recommendation.
+One dispatcher checks origin and method before serving any fixture. An unexpected
+method, update or request fails the test. No account setup,
+event creation or invitation is needed.
 
 ## Calendar import receipts
 
