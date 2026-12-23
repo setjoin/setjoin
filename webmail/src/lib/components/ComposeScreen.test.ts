@@ -398,30 +398,27 @@ describe('ComposeScreen', () => {
 		});
 
 		it.each([
-			{
-				label: 'unsupported markup',
-				setup: (body: HTMLElement) => { body.replaceChildren(document.createElement('hr')); },
-				verify: () => { expect(document.querySelector('.tiptap-editor hr')).toBeInTheDocument(); },
-			},
-			{
-				label: 'single inline image',
-				setup: (body: HTMLElement) => {
-					const image = document.createElement('img');
-					image.alt = 'Inline image';
-					image.src = 'cid:synthetic';
-					body.replaceChildren(image);
-				},
-				verify: () => { expect(document.querySelector('.tiptap-editor img')?.getAttribute('alt')).toBe('Inline image'); },
-			},
-		])('does not close a body-only draft with $label as saved and Keep editing restores the content', async ({ setup, verify }) => {
-			openCompose();
+			{ label: 'markup-only table', tool: 'Insert table', options: {} },
+			{ label: 'single inline image', tool: 'Insert image', options: {} },
+			{ label: 'inline image with a subject', tool: 'Insert image', options: { subject: 'Project chart' } },
+			{ label: 'inline image with a recipient', tool: 'Insert image', options: { to: 'recipient@example.test' } },
+		])('keeps $label recoverable when reopen cannot reconstruct the body', async ({ options, tool }) => {
+			openCompose(options);
 			unmount = render(ComposeScreen).unmount;
-			await screen.findByLabelText('Subject');
-			const body = document.querySelector<HTMLElement>('.tiptap-editor');
-			if (!body) throw new Error('Synthetic editor did not mount');
-			setup(body);
-			await fireEvent.input(body, { inputType: 'insertText', data: '' });
-			await tick();
+			const trigger = await screen.findByRole('button', { name: tool });
+			await waitFor(() => expect(trigger).toBeEnabled());
+			await fireEvent.click(trigger);
+			const picker = within(await screen.findByRole('dialog', { name: tool }));
+			if (tool === 'Insert image') {
+				await fireEvent.input(picker.getByLabelText('Image URL'), { target: { value: 'https://images.example.test/chart.png' } });
+				await fireEvent.input(picker.getByLabelText('Alt text'), { target: { value: 'Inline image' } });
+			}
+			await fireEvent.click(picker.getByRole('button', { name: 'Insert' }));
+			const content = () => {
+				if (tool === 'Insert image') expect(document.querySelector('.tiptap-editor img')).toHaveAttribute('alt', 'Inline image');
+				else expect(document.querySelector('.tiptap-editor table')).toBeInTheDocument();
+			};
+			await waitFor(content);
 			await fireEvent.click(screen.getByLabelText('Close'));
 			const prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
 			await fireEvent.click(within(prompt).getByRole('button', { name: 'Save and close' }));
@@ -430,7 +427,22 @@ describe('ComposeScreen', () => {
 			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
 			await fireEvent.click(within(prompt).getByRole('button', { name: 'Keep editing' }));
 			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull());
-			verify();
+			if ('subject' in options) expect(screen.getByLabelText('Subject')).toHaveValue(options.subject);
+			if ('to' in options) expect(screen.getByLabelText('To')).toHaveValue(options.to);
+			content();
+		});
+
+		it('lets plain Escape close from the live body before autosave', async () => {
+			await mountDraft();
+			await editDraft('Short-lived edit', 'Type and leave from the editor');
+			const body = document.querySelector<HTMLElement>('.tiptap-editor')!;
+			body.focus();
+			await fireEvent.keyDown(body, { key: 'Escape', code: 'Escape', keyCode: 27 });
+			const prompt = await screen.findByRole('dialog', { name: 'Unsaved draft' });
+			await fireEvent.click(within(prompt).getByRole('button', { name: 'Keep editing' }));
+			expect(body).toHaveTextContent('Type and leave from the editor');
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
 		});
 
 		it('retains an attachment-only draft after an unsupported save', async () => {
