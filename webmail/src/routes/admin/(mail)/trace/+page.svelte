@@ -452,12 +452,12 @@
 				<fieldset class='sj-time-group'>
 					<legend class='sj-field-label'>{t('admin.trace_review.time_range')}</legend>
 					<div class='sj-time-controls'>
-						<label class='sj-field'>
-							<span class='sj-field-label'>{t('admin.trace_review.date_from')}</span>
+						<label class='sj-field' for='trace-start-datetime'>
+							<span class='sj-field-label'>{t('admin.filter.start_datetime')}</span>
 							<input id='trace-start-datetime' class='sj-dt' type='datetime-local' value={filters.dateFrom} oninput={(e) => updateDraft('dateFrom', (e.currentTarget as HTMLInputElement).value)} />
 						</label>
-						<label class='sj-field'>
-							<span class='sj-field-label'>{t('admin.trace_review.date_to')}</span>
+						<label class='sj-field' for='trace-end-datetime'>
+							<span class='sj-field-label'>{t('admin.filter.end_datetime')}</span>
 							<input id='trace-end-datetime' class='sj-dt' type='datetime-local' value={filters.dateTo} oninput={(e) => updateDraft('dateTo', (e.currentTarget as HTMLInputElement).value)} />
 						</label>
 					</div>
