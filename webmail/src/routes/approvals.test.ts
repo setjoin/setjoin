@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderAsUser, resetStores } from '$lib/test-utils';
+import { resetStores } from '$lib/test-utils';
+import { impersonating, type AuthUser } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import ApprovalsPage from './approvals/+page.svelte';
@@ -95,6 +97,45 @@ function mockFetch(opts: {
 	}));
 }
 
+type ApprovalsRenderOptions = { grant?: boolean };
+
+function setApprovalsGrant(enabled: boolean) {
+	jmapSession.update((session) => {
+		if (!session?.effectiveCapabilities) return session;
+		return {
+			...session,
+			effectiveCapabilities: {
+				...session.effectiveCapabilities,
+				apps: { ...(session.effectiveCapabilities.apps ?? {}), approvals: enabled },
+			},
+		};
+	});
+}
+
+function setGuestSession(guest: boolean) {
+	user.update((current) => current ? { ...current, accountType: guest ? 'guest' : 'member' } : current);
+	jmapSession.update((session) => session ? { ...session, isGuest: guest } : session);
+}
+
+function establishApprovalsSession(grant: boolean, guest = false) {
+	jmapSession.set({
+		apiUrl: '/jmap', downloadUrl: '/blobs/{blobId}', uploadUrl: '/upload',
+		eventSourceUrl: '/events', state: 's1', accounts: {}, primaryAccounts: {},
+		username: SELF_EMAIL, capabilities: {}, isGuest: guest,
+		effectiveCapabilities: { apps: { mail: true, approvals: grant }, features: {} },
+	});
+	sessionResolved.set(true);
+}
+
+function renderApprovalsPage(overrides: Partial<AuthUser> = {}, { grant = true }: ApprovalsRenderOptions = {}) {
+	const member: AuthUser = { email: SELF_EMAIL, hasMailbox: true, isAdmin: false, ...overrides };
+	authenticated.set(true);
+	user.set(member);
+	authInitializing.set(false);
+	establishApprovalsSession(grant, member.accountType === 'guest');
+	return render(ApprovalsPage);
+}
+
 describe('Approvals App', () => {
 	beforeEach(() => {
 		resetStores();
@@ -103,6 +144,8 @@ describe('Approvals App', () => {
 
 	afterEach(() => {
 		touRemediation.set({ pending: false });
+		sessionResolved.set(false);
+		impersonating.set(false);
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		vi.useRealTimers();
@@ -110,7 +153,7 @@ describe('Approvals App', () => {
 
 	it('renders pending rows after load', async () => {
 		mockFetch();
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
 		expect(screen.getByText('Admin: Helpdesk role')).toBeInTheDocument();
 	});
@@ -130,7 +173,7 @@ describe('Approvals App', () => {
 		mockFetch({
 			pendingForMe: consumers.map((consumerType, id) => ({ ...PENDING_ROW, id: id + 1, consumerType, subject: consumerType })),
 		});
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		const options = await screen.findAllByRole('option');
 		expect(screen.queryByRole('button', { name: 'New request' })).not.toBeInTheDocument();
 		expect(options).toHaveLength(labels.length);
@@ -142,7 +185,7 @@ describe('Approvals App', () => {
 
 	it('SoD self-row never appears in Pending tab', async () => {
 		mockFetch({ pendingForMe: [PENDING_ROW, SELF_ROW] });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
 		// The self-row subject must not be visible
 		expect(screen.queryByText('Self-request should not appear')).toBeNull();
@@ -150,7 +193,7 @@ describe('Approvals App', () => {
 
 	it('renders empty state "caught up" when Pending is empty', async () => {
 		mockFetch({ pendingForMe: [] });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await waitFor(() => {
 			expect(screen.getByText(t('approvals.empty.pending_title'))).toBeInTheDocument();
 		});
@@ -158,7 +201,7 @@ describe('Approvals App', () => {
 
 	it('selecting a row shows the detail panel evidence', async () => {
 		mockFetch();
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
 		await fireEvent.click(screen.getByText('Bob Smith'));
 		await waitFor(() => {
@@ -181,7 +224,7 @@ describe('Approvals App', () => {
 			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
 		await fireEvent.click(screen.getByText('Bob Smith'));
 		await waitFor(() => expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument());
@@ -201,7 +244,7 @@ describe('Approvals App', () => {
 		const onDecision = vi.fn(async (_url: string, _init: RequestInit) => pending);
 		const next = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
 		mockFetch({ pendingForMe: [PENDING_ROW, next], onDecision });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await fireEvent.click(screen.getByRole('button', { name: /^Approve:/ }));
 		await waitFor(() => expect(onDecision).toHaveBeenCalledOnce());
@@ -238,7 +281,7 @@ describe('Approvals App', () => {
 			{ status, headers: { 'x-operation-id': reference } },
 		));
 		mockFetch({ pendingForMe: [{ ...PENDING_ROW, consumerType }], onDecision });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await fireEvent.click(screen.getByRole('button', { name: /^Approve:/ }));
 		const error = await screen.findByRole('alert');
@@ -260,7 +303,7 @@ describe('Approvals App', () => {
 		};
 		const onDecision = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ status: 'applied' }));
 		mockFetch({ pendingForMe: [{ ...PENDING_ROW, consumerType: 'drive.access', payload }], onDecision });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await fireEvent.click(screen.getByLabelText('Preview'));
 		await fireEvent.change(screen.getByLabelText('Scope'), { target: { value: 'self' } });
@@ -298,7 +341,7 @@ describe('Approvals App', () => {
 		};
 		const onDecision = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ status: 'denied' }));
 		mockFetch({ pendingForMe: [{ ...PENDING_ROW, consumerType: 'drive.access', payload }], onDecision });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeDisabled();
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'No access' } });
@@ -325,7 +368,7 @@ describe('Approvals App', () => {
 			}
 			return Response.json({});
 		}));
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(reads).toBe(2);
@@ -347,7 +390,7 @@ describe('Approvals App', () => {
 			myRequests: [{ ...SELF_ROW, expiresAt }],
 			onDecision,
 		});
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Too late' } });
 		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeEnabled();
@@ -366,7 +409,7 @@ describe('Approvals App', () => {
 
 	it('BZ108 race shows calm inline message and removes row', async () => {
 		mockFetch({ decideError: 'BZ108' });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
 		await fireEvent.click(screen.getByText('Bob Smith'));
 		await waitFor(() => expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument());
@@ -382,7 +425,7 @@ describe('Approvals App', () => {
 		const cancel = vi.fn(async (_url: string, _init: RequestInit) =>
 			Response.json({ status: 404, code: 'BZ125' }, { status: 404 }));
 		mockFetch({ myRequests: [SELF_ROW], onDecision: cancel });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
 		await fireEvent.click(await screen.findByText(SELF_ROW.subject));
 		await fireEvent.click(screen.getByRole('button', { name: 'Cancel request' }));
@@ -423,7 +466,7 @@ describe('Approvals App', () => {
 			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
 		await waitFor(() => expect(screen.getByText(myPendingRow.subject)).toBeInTheDocument());
 		await fireEvent.click(screen.getByText(myPendingRow.subject));
@@ -444,7 +487,7 @@ describe('Approvals App', () => {
 		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
 		const onDecision = vi.fn(async () => Response.json({ status: 'applied' }));
 		mockFetch({ pendingForMe: [first, second], onDecision });
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(first.subject));
 		const firstComment = screen.getByLabelText('Comment');
 		await fireEvent.input(firstComment, { target: { value: 'Confirm role duration before approval' } });
@@ -503,6 +546,7 @@ describe('Approvals App', () => {
 		user.set(signedInUser);
 		authInitializing.set(false);
 		authResolution.set({ state: 'authenticated', attempt: 1, user: signedInUser });
+		establishApprovalsSession(true);
 
 		render(ApprovalsPage);
 
@@ -544,7 +588,7 @@ describe('Approvals App', () => {
 			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Private draft before revocation' } });
 		await fireEvent.click(screen.getByRole('button', { name: /^Deny:/ }));
@@ -603,7 +647,7 @@ describe('Approvals App', () => {
 			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Keep this verified draft' } });
 		expect(approvalsCount.count).toBe(1);
@@ -650,7 +694,7 @@ describe('Approvals App', () => {
 			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'In flight draft' } });
 		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
@@ -707,7 +751,7 @@ describe('Approvals App', () => {
 			return Response.json({});
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(PENDING_ROW.subject) }));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Old request draft' } });
 		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
@@ -749,7 +793,7 @@ describe('Approvals App', () => {
 			return Response.json({});
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Keep draft across uncertainty' } });
 		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${first.subject}` }));
@@ -802,7 +846,7 @@ describe('Approvals App', () => {
 			return Response.json({});
 		}));
 
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
 		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${first.subject}` }));
 		await waitFor(() => expect(postCalls).toBe(1));
@@ -819,7 +863,7 @@ describe('Approvals App', () => {
 		try {
 			const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
 			mockFetch({ pendingForMe: [PENDING_ROW, second] });
-			await renderAsUser(ApprovalsPage);
+			renderApprovalsPage();
 			await fireEvent.click(await screen.findByRole('option', { name: new RegExp(PENDING_ROW.subject) }));
 			await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
 			expect(await screen.findByRole('status', { name: new RegExp(PENDING_ROW.subject) })).toHaveTextContent(en['approvals.decision.approved']);
@@ -853,7 +897,7 @@ describe('Approvals App', () => {
 			}
 			return Response.json({});
 		}));
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
 		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${first.subject}` }));
 		await waitFor(() => expect(postCalls).toBe(1));
@@ -894,7 +938,7 @@ describe('Approvals App', () => {
 			}
 			return Response.json({});
 		}));
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
 		await fireEvent.click(screen.getByLabelText('Preview'));
 		await fireEvent.change(screen.getByLabelText('Scope'), { target: { value: 'self' } });
@@ -933,7 +977,7 @@ describe('Approvals App', () => {
 			}
 			return Response.json({});
 		}));
-		await renderAsUser(ApprovalsPage);
+		renderApprovalsPage();
 		await waitFor(() => expect(reads).toHaveLength(1));
 		logout();
 		user.set({ email: SELF_EMAIL, isAdmin: false, hasMailbox: true });
@@ -943,4 +987,221 @@ describe('Approvals App', () => {
 		expect(screen.queryByText(PENDING_ROW.subject)).toBeNull();
 		expect(approvalsCount.count).toBe(0);
 	});
+
+	it.each([
+		[
+			'a revoked app authorization',
+			async () => {
+				await renderApprovalsPage(undefined, { grant: false });
+			},
+		],
+		[
+			'impersonation on the current actor',
+			async () => {
+				impersonating.set(true);
+				await renderApprovalsPage();
+			},
+		],
+		[
+			'a guest session',
+			async () => {
+				await renderApprovalsPage({ accountType: 'guest' });
+			},
+		],
+	] as const)('does not read or expose approvals under %s', async (_label, mount) => {
+		let reads = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			if (String(input).endsWith('/api/me/approvals')) reads++;
+			return Response.json({ pendingForMe: [PENDING_ROW], myRequests: [SELF_ROW] });
+		}));
+		await mount();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(reads).toBe(0);
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(0);
+	});
+
+	it.each([
+		['app authorization is revoked', () => setApprovalsGrant(false)],
+		['impersonation starts on the current actor', () => impersonating.set(true)],
+		['the session becomes a guest', () => setGuestSession(true)],
+	] as const)('clears old rows, badge and drafts when %s without another call', async (_label, block) => {
+		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		let reads = 0;
+		let posts = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({ pendingForMe: [PENDING_ROW, second], myRequests: [SELF_ROW] });
+			}
+			if (url.includes('/api/me/approvals/') && method === 'POST') {
+				posts++;
+				return Response.json({ status: 'applied' });
+			}
+			return Response.json({});
+		}));
+		await renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(PENDING_ROW.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Private draft' } });
+		expect(approvalsCount.count).toBe(2);
+		expect(reads).toBe(1);
+		block();
+		await waitFor(() => expect(screen.queryByRole('option')).not.toBeInTheDocument());
+		expect(screen.queryByLabelText('Comment')).not.toBeInTheDocument();
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(0);
+		expect(reads).toBe(1);
+		expect(posts).toBe(0);
+		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
+		expect(screen.queryByText(SELF_ROW.subject)).not.toBeInTheDocument();
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+	});
+
+	it.each([
+		['app authorization is revoked', () => setApprovalsGrant(false), () => setApprovalsGrant(true)],
+		['impersonation starts on the current actor', () => impersonating.set(true), () => impersonating.set(false)],
+		['the session becomes a guest', () => setGuestSession(true), () => setGuestSession(false)],
+	] as const)('clears the queue and ignores a decision when %s in the dispatch turn, without resending', async (_label, block, restore) => {
+		const second = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		let reads = 0;
+		let posts = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({ pendingForMe: [PENDING_ROW, second], myRequests: [SELF_ROW] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				posts++;
+				block();
+				return Response.json({ status: 'applied' });
+			}
+			return Response.json({});
+		}));
+		await renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(PENDING_ROW.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'In-flight draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
+		await waitFor(() => expect(posts).toBe(1));
+		await waitFor(() => expect(screen.queryByRole('option')).not.toBeInTheDocument());
+		expect(screen.queryByLabelText('Comment')).not.toBeInTheDocument();
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(0);
+		expect(reads).toBe(1);
+		restore();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(posts).toBe(1);
+	});
+	it('marks an HTTP 200 decision with an unexpected status as uncertain', async () => {
+		vi.useRealTimers();
+		const pending = { ...PENDING_ROW, requesterEmail: 'requester@example.test' };
+		mockFetch({ pendingForMe: [pending], decideStatus: 'approved' });
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(pending.subject) }));
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${pending.subject}` }));
+		const notice = await screen.findByRole('status', { name: new RegExp(pending.subject) });
+		expect(notice).toHaveTextContent(t('approvals.decision.unconfirmed'));
+		expect(within(notice).getByRole('button', { name: t('approvals.checkQueue') })).toBeInTheDocument();
+		expect(screen.getByRole('option', { name: new RegExp(pending.subject) })).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: `Approve: ${pending.subject}` })).toBeDisabled();
+		expect(screen.getByRole('button', { name: `Deny: ${pending.subject}` })).toBeDisabled();
+	});
+
+	it('announces selection_lost and restores focus when a later poll removes the selected request', async () => {
+		const first = { ...PENDING_ROW, requesterEmail: 'requester@example.test', subject: 'Release selected request' };
+		const second = { ...PENDING_ROW, id: 4, requesterEmail: 'requester@example.test', subject: 'Review remaining request' };
+		let reads = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({ pendingForMe: reads === 1 ? [first, second] : [second], myRequests: [] });
+			}
+			return Response.json({});
+		}));
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByLabelText('Comment')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(reads).toBe(2));
+		const notice = await screen.findByRole('status', { name: new RegExp(first.subject) });
+		expect(notice).toHaveTextContent(t('approvals.detail.selection_lost'));
+		expect(screen.queryByRole('option', { name: new RegExp(first.subject) })).not.toBeInTheDocument();
+		await waitFor(() => expect(screen.getByRole('option', { name: new RegExp(second.subject) })).toHaveFocus());
+	});
+
+	it('ignores a delayed success after same-user teardown and relogin', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		const { logout } = await import('$lib/stores/auth');
+		const request = { ...PENDING_ROW, requesterEmail: 'requester@example.test' };
+		let resolveDecision!: (response: Response) => void;
+		const decision = new Promise<Response>((resolve) => { resolveDecision = resolve; });
+		let postCalls = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				return Response.json({ pendingForMe: [request], myRequests: [] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				postCalls++;
+				return decision;
+			}
+			return Response.json({});
+		}));
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(request.subject) }));
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${request.subject}` }));
+		await waitFor(() => expect(postCalls).toBe(1));
+		await logout();
+		authenticated.set(true);
+		establishApprovalsSession(true);
+		user.set({ email: SELF_EMAIL, isAdmin: false, hasMailbox: true });
+		await waitFor(() => expect(screen.queryByRole('option')).not.toBeInTheDocument());
+		expect(approvalsCount.count).toBe(0);
+		resolveDecision(Response.json({ status: 'applied' }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(0);
+	});
+
+	it('purges the queue and badge after a plain 403 denial whose guarded reread is forbidden', async () => {
+		vi.useRealTimers();
+		let forbidden = false;
+		let reads = 0;
+		let postCalls = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				if (forbidden) return Response.json({ title: 'Forbidden', status: 403 }, { status: 403 });
+				return Response.json({ pendingForMe: [PENDING_ROW], myRequests: [] });
+			}
+			if (url.endsWith('/api/me/approvals/1/decide') && method === 'POST') {
+				postCalls++;
+				forbidden = true;
+				return Response.json({ title: 'Forbidden', status: 403 }, { status: 403 });
+			}
+			return Response.json({});
+		}));
+
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(PENDING_ROW.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Private draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: `Approve: ${PENDING_ROW.subject}` }));
+
+		await waitFor(() => expect(reads).toBe(2));
+		await waitFor(() => expect(screen.queryByRole('option')).not.toBeInTheDocument());
+		expect(postCalls).toBe(1);
+		expect(approvalsCount.count).toBe(0);
+		expect(screen.queryByLabelText('Comment')).not.toBeInTheDocument();
+		expect(await screen.findByRole('button', { name: t('approvals.retry') })).toBeInTheDocument();
+	});
+
 });

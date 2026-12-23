@@ -44,6 +44,12 @@ describe('countPendingApprovals', () => {
 		expect(countPendingApprovals(items, 'operator@example.test', 42)).toBe(3);
 	});
 
+	it('counts only approvals with positive safe integer IDs', () => {
+		const invalid = [0, -1, 0.2, Number.NaN, Number.MAX_SAFE_INTEGER + 1].map((id) => makeApproval({ id }));
+		expect(countPendingApprovals(invalid, '', 42)).toBe(0);
+		expect(countPendingApprovals([...invalid, makeApproval({ id: 18 })], '', 42)).toBe(1);
+	});
+
 	it('does not treat missing requester identity values as an identity match', () => {
 		const items = [
 			makeApproval({ id: 1, requesterUserId: undefined, requesterEmail: undefined }),

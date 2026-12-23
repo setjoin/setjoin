@@ -1,3 +1,5 @@
+import { get } from 'svelte/store';
+import { touRemediation } from '$lib/stores/touRemediation';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, waitFor } from '@testing-library/svelte/svelte5';
 import { page } from '$app/state';
@@ -50,6 +52,7 @@ describe('Layout lazy rail badge hydration (#700)', () => {
 	});
 
 	afterEach(() => {
+		touRemediation.set({ pending: false });
 		vi.unstubAllGlobals();
 		vi.useRealTimers();
 		clearToasts();
@@ -247,6 +250,45 @@ describe('Layout lazy rail badge hydration (#700)', () => {
 		});
 	});
 
+	it('counts only approvals with valid request IDs for the idle approvals badge', async () => {
+		const mockFetch = vi.fn(async (input: string) => {
+			if (input === '/api/me/approvals') {
+				return new Response(
+					JSON.stringify({
+						pendingForMe: [
+							{ id: 31, consumerType: 'mail.external_send', status: 'pending' },
+							{ id: 0, consumerType: 'mail.external_send', status: 'pending' },
+							{ id: -1, consumerType: 'mail.external_send', status: 'pending' },
+							{ id: 1.5, consumerType: 'mail.external_send', status: 'pending' },
+							{ id: 9007199254740992, consumerType: 'mail.external_send', status: 'pending' },
+							{ id: '32', consumerType: 'mail.external_send', status: 'pending' },
+						],
+						myRequests: [],
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		});
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'sample@example.test', isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: false }));
+		sessionResolved.set(true);
+
+		const { container } = render(Layout);
+		await vi.advanceTimersByTimeAsync(250);
+
+		await waitFor(() => {
+			expect(approvalsCount.count).toBe(1);
+			const badges = Array.from(container.querySelectorAll('.sj-rail-badge')).map((el) => el.textContent?.trim());
+			expect(badges).toContain('1');
+		});
+	});
 	it('keeps a newer queue publication over a delayed idle approvals read', async () => {
 		let resolveApprovals!: (value: Response) => void;
 		const delayed = new Promise<Response>((resolve) => {
@@ -283,6 +325,46 @@ describe('Layout lazy rail badge hydration (#700)', () => {
 		expect(approvalsCount.count).toBe(5);
 	});
 
+	it.each([200, 403])('retires late %i replies from idle badge hydration after generation loss', async (status) => {
+		let resolveApprovals!: (value: Response) => void;
+		const delayed = new Promise<Response>((resolve) => {
+			resolveApprovals = resolve;
+		});
+		const mockFetch = vi.fn((input: string) => {
+			if (input === '/api/me/approvals') return delayed;
+			return Promise.resolve(new Response('{}', { status: 200 }));
+		});
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'sample@example.test', userId: 42, isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: false }));
+		sessionResolved.set(true);
+
+		const { container } = render(Layout);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(mockFetch.mock.calls.filter(([u]) => u === '/api/me/approvals')).toHaveLength(1);
+
+		approvalsCount.reset();
+		expect(get(touRemediation).pending).toBe(false);
+		resolveApprovals(status === 403
+			? Response.json({ remediation: 'terms', remediation_tou_id: 37 }, { status: 403 })
+			: new Response(JSON.stringify({
+			pendingForMe: [
+				{ id: 41, consumerType: 'mail.external_send', status: 'pending' },
+				{ id: 42, consumerType: 'mail.external_send', status: 'pending' },
+			],
+			myRequests: [],
+		}), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(approvalsCount.count).toBe(0);
+		expect(container.querySelector('.sj-rail-badge')).toBeNull();
+		expect(get(touRemediation).pending).toBe(false);
+	});
 	it('keeps the guest no-approvals-probe control when approvals and chat are enabled', async () => {
 		const mockFetch = vi.fn(async (input: string) => {
 			if (input === '/api/chat/conversations') {
