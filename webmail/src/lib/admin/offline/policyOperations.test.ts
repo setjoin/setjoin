@@ -228,7 +228,6 @@ describe('createPolicyInstance', () => {
 	});
 
 	it('releases busy before completion and handles reentrant and duplicate writes', () => {
-		let first: PolicyOperation | undefined;
 		let successor: PolicyOperation | undefined;
 		const events: string[] = [];
 		const instance: PolicyInstance = createPolicyInstance(
@@ -238,13 +237,12 @@ describe('createPolicyInstance', () => {
 			},
 			(outcome) => {
 				events.push(`complete:${outcome.kind}`);
-				if (!first) throw new Error('Expected first operation before completion');
 				first.finish({ kind: 'missing' });
 				if (!successor) successor = instance.begin();
 			},
 		);
 
-		first = mustBegin(instance);
+		const first = mustBegin(instance);
 		first.finish({ kind: 'rejected' });
 		expect(events).toEqual(['busy:true', 'busy:false', 'complete:rejected', 'busy:true']);
 		expect(first.current()).toBe(false);

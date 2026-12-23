@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import { adminUserList, type AdminUser } from '$lib/admin/client';
+	import { validateUsers, type SelectableUser } from './policyUsers';
+	import { adminUserList } from '$lib/admin/client';
 	import { Button, Input } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 
@@ -12,7 +13,6 @@
 		disabled?: boolean;
 	} = $props();
 
-	type SelectableUser = Pick<AdminUser, 'id' | 'email' | 'displayName'>;
 	let query = $state('');
 	let suggestions = $state<SelectableUser[]>([]);
 	let status = $state<'loading' | 'empty' | 'invalid' | 'unavailable' | ''>('');
@@ -28,27 +28,6 @@
 			default: return '';
 		}
 	});
-
-	function validateUsers(raw: unknown): SelectableUser[] | null {
-		if (!Array.isArray(raw)) return null;
-		const seen = new Set<number>();
-		const verified: SelectableUser[] = [];
-		for (const entry of raw) {
-			if (typeof entry !== 'object' || entry === null) return null;
-			const record = entry as Record<string, unknown>;
-			const id = record.id;
-			if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) {
-				return null;
-			}
-			const email = record.email;
-			if (typeof email !== 'string' || email.trim() === '') return null;
-			const displayName = record.displayName;
-			if (typeof displayName !== 'string') return null;
-			seen.add(id);
-			verified.push({ id, email, displayName });
-		}
-		return verified.slice(0, 20);
-	}
 
 	function clear() {
 		pending?.abort();
@@ -136,7 +115,7 @@
 
 	.policy-user-search :global(.policy-lookup-button) {
 		height: auto;
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 		min-width: 0;
 		white-space: normal;
 		text-align: start;

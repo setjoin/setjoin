@@ -161,6 +161,8 @@ describe('admin REST helper endpoint contracts', () => {
 		// (apart from prune) return no content rather than a JSON array.
 		if (name === 'adminMAMListPolicies') {
 			fetchMock.mockResolvedValueOnce(Response.json({ global: null, groups: [] }));
+		} else if (name === 'adminOfflinePolicyDelete') {
+			fetchMock.mockResolvedValueOnce(Response.json({ status: 'deleted' }, { status: 200 }));
 		} else if (name === 'adminRetentionCreate') {
 			fetchMock.mockResolvedValueOnce(Response.json({ id: 4 }, { status: 201 }));
 		} else if (name === 'adminRetentionUpdate' || name === 'adminRetentionDelete' || name === 'adminLogRetentionSet') {
