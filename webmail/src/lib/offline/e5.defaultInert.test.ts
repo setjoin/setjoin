@@ -31,6 +31,7 @@ import OfflineStatus from '$lib/components/OfflineStatus.svelte';
 import MessageCard from '$lib/components/mail/MessageCard.svelte';
 import SettingsPage from '../../routes/settings/+page.svelte';
 import OfflinePolicyEditor from '$lib/admin/offline/OfflinePolicyEditor.svelte';
+import { createPolicyInstance } from '$lib/admin/offline/policyOperations';
 import { offline } from '$lib/offline/state.svelte';
 import { e5ui } from '$lib/offline/e5ui.svelte';
 import type { Email } from '$lib/types/jmap';
@@ -170,8 +171,14 @@ describe('Offline cache availability', () => {
 		expect(getByLabelText(/days of mail to keep offline/i)).toBeTruthy();
 	});
 
+	it('does not expose a policy preview without the console instance', () => {
+		const { queryByTestId } = render(OfflinePolicyEditor, { policies: [], loading: false, error: '' });
+		expect(queryByTestId('e5-admin-preview')).toBeNull();
+	});
+
 	it('admin preview is available on the web without an active native cache', () => {
-		const { getByTestId } = render(OfflinePolicyEditor, { policies: [], loading: false, error: '' });
+		const instance = createPolicyInstance(() => true, () => undefined, () => undefined);
+		const { getByTestId } = render(OfflinePolicyEditor, { policies: [], loading: false, error: '', instance });
 		expect(getByTestId('e5-admin-preview')).toBeTruthy();
 	});
 });

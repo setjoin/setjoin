@@ -52,6 +52,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
     - [Account security](DOX.md#account-security-settings) — independent reads, factor state, session receipts and confirmation
   - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
   - [Admin evidence review](e2e/DOX.md#evidence-review) covers selection and custody receipts
+  - [Device registry and command confirmations](e2e/DOX.md#device-selection) and [offline policy authority](DOX.md#offline-policies-and-pending-approvals)
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
     - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
