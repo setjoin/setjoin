@@ -59,10 +59,10 @@ describe('OfflinePolicyEditor', () => {
     const { instance } = authorizedInstance();
     const { getByLabelText, queryByLabelText, getByRole } = render(OfflinePolicyEditor, { policies: [base], loading: false, error: '', instance });
     await fireEvent.click(getByRole('button', { name: /new policy/i }));
-    expect(queryByLabelText('User ID')).toBeNull();        // global default
+    expect(queryByLabelText('Policy user ID')).toBeNull();        // global default
     const scope = getByLabelText(/scope/i) as HTMLSelectElement;
     await fireEvent.change(scope, { target: { value: 'user' } });
-    expect(getByLabelText('User ID')).toBeTruthy();
+    expect(getByLabelText('Policy user ID')).toBeTruthy();
   });
   it('the global base row has no delete control and its scope select is disabled', async () => {
     const { instance } = authorizedInstance();
@@ -118,7 +118,7 @@ describe('OfflinePolicyEditor', () => {
     await fireEvent.click(getByRole('button', { name: /new policy/i }));
     await fireEvent.input(getByLabelText('Name'), { target: { value: 'Team policy' } });
     await fireEvent.change(getByLabelText(/scope/i), { target: { value: 'user' } });
-    await fireEvent.input(getByLabelText('User ID'), { target: { value: '7' } });
+    await fireEvent.input(getByLabelText('Policy user ID'), { target: { value: '7' } });
     await fireEvent.click(getByRole('button', { name: /^save/i }));
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'Team policy', scope_type: 'user', scope_id: 7 }), expect.any(Function));
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith({ kind: 'saved', id: 9, name: 'Team policy' }));
@@ -159,7 +159,7 @@ describe('OfflinePolicyEditor', () => {
     const scope = view.getByRole('combobox', { name: /^scope/i });
     await fireEvent.input(view.getByLabelText(/^name$/i), { target: { value: 'Example' } });
     await fireEvent.change(scope, { target: { value: 'user' } });
-    await fireEvent.input(view.getByLabelText('User ID'), { target: { value: '303' } });
+    await fireEvent.input(view.getByLabelText('Policy user ID'), { target: { value: '303' } });
     await fireEvent.change(scope, { target: { value: 'group' } });
     const target = view.getByLabelText('Group ID');
     expect(target).toHaveValue('');

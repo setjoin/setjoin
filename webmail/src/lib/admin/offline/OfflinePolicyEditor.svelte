@@ -59,7 +59,7 @@
 	const lockScope = $derived(editPolicy?.scope_type === 'global' && globalCount <= 1);
 	const deleteLocked = $derived(deleteTarget?.scope_type === 'global' && globalCount <= 1);
 
-	let formElement: HTMLFormElement | undefined;
+	let formElement = $state<HTMLFormElement>();
 	let formTrigger: HTMLElement | undefined;
 
 	function focusForm(selector: string) {
@@ -320,7 +320,7 @@
 	</div>
 {:else if loading}
 	<div class="sj-ope__skeletons" aria-hidden="true">
-		{#each [1, 2, 3] as _}<div class="sj-ope__skeleton"></div>{/each}
+		{#each [1, 2, 3] as row (row)}<div class="sj-ope__skeleton"></div>{/each}
 	</div>
 {:else if instance?.isCurrent()}
 	<OfflinePolicyPreview load={loadSyncPolicyPreview} isCurrent={instance.isCurrent} />

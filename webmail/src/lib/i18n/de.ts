@@ -4267,7 +4267,7 @@ const de: Record<string, string> = {
   "admin.offline.lookup.unavailable": "Benutzerliste nicht verfügbar",
   "admin.offline.lookup.invalid": "Benutzerliste konnte nicht überprüft werden",
   "admin.offline.lookup.results": "Benutzer auswählen",
-  "admin.offline.target.user": "Benutzer-ID",
+  "admin.offline.target.user": "Benutzer-ID für die Richtlinie",
   "admin.offline.target.group": "Gruppen-ID",
   "admin.offline.target.hint":
     "Geben Sie eine positive ID ein. Namen sind möglicherweise nicht verfügbar.",

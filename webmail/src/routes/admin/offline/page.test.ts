@@ -473,7 +473,11 @@ describe('current policy receipts', () => {
 		setGrants(['mail.offline_policy']);
 		expect(current?.()).toBe(false);
 		response.resolve({ id: 44 });
-		expect(await page.findByRole('button', { name: /new policy/i })).toBeVisible();
+		await vi.waitFor(() => {
+			const create = page.getByRole('button', { name: /new policy/i });
+			expect(create).toBeVisible();
+			expect(create).toBeEnabled();
+		});
 		expect(page.queryByText('Example group')).toBeNull();
 		expect(page.queryByText(/access denied/i)).toBeNull();
 		expect(list).toHaveBeenCalledTimes(2);

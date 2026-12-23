@@ -3932,7 +3932,7 @@ const zh: Record<string, string> = {
   "admin.offline.lookup.unavailable": "用户列表不可用",
   "admin.offline.lookup.invalid": "无法验证用户列表",
   "admin.offline.lookup.results": "选择用户",
-  "admin.offline.target.user": "用户 ID",
+  "admin.offline.target.user": "策略目标用户 ID",
   "admin.offline.target.group": "群组 ID",
   "admin.offline.target.hint": "请输入正数 ID。名称可能不可用。",
   "admin.offline.invalid.name": "请输入名称。",

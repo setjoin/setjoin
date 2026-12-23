@@ -251,12 +251,6 @@ export function createRatchetedSvelteRule({
 
 // ── Frozen require-each-key baseline (37 files / 58 static or legacy loops) ──
 export const REQUIRE_EACH_KEY_BASELINE = {
-	"src/lib/admin/offline/OfflinePolicyEditor.svelte": {
-		"occurrences": [
-			"{#each [1, 2, 3] as _}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/lib/admin/offline/PrecedenceExplainer.svelte": {
 		"occurrences": [
 			"{#each tiers as tier, i}",
@@ -960,13 +954,6 @@ const HTML_ATTR_FORWARDING_COMPONENTS = new Set([
 ]);
 
 export const RAW_TITLE_ATTR_BASELINE = {
-	"src/lib/admin/offline/OfflinePolicyEditor.svelte": {
-		"occurrences": [
-			"<span title={basePol.name}>",
-			"<span title={pol.name}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/lib/components/AvailabilityGrid.svelte": {
 		"occurrences": [
 			"<td title={cellTitle(row.label, bucket)}>"

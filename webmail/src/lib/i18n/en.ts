@@ -4187,7 +4187,7 @@ const en: Record<string, string> = {
   "admin.offline.lookup.unavailable": "User list unavailable",
   "admin.offline.lookup.invalid": "Unable to verify the user list",
   "admin.offline.lookup.results": "Choose a user",
-  "admin.offline.target.user": "User ID",
+  "admin.offline.target.user": "Policy user ID",
   "admin.offline.target.group": "Group ID",
   "admin.offline.target.hint":
     "Enter a positive ID. Names may be unavailable.",

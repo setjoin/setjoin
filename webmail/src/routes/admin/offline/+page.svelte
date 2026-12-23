@@ -158,7 +158,6 @@
 		if (!access?.[tab] || locked || busy || reads[tab]) return;
 		const generation = epoch;
 		if (tab === 'policies') retirePolicy();
-		reads[tab]?.abort();
 		const controller = new AbortController();
 		reads[tab] = controller;
 		const { signal } = controller;
