@@ -1,3 +1,4 @@
+import { tick } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, stubFetchRoutes } from '$lib/test-utils';
@@ -45,6 +46,13 @@ function grant(perms = permissions) {
 		return { ...current, capabilities: { ...current.capabilities,
 			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } }
 		} };
+	});
+}
+
+function replaceJmapSession() {
+	jmapSession.update((current) => {
+		if (!current) throw new Error('Expected a mounted member session');
+		return { ...current, username: 'successor@example.test' };
 	});
 }
 
@@ -382,4 +390,30 @@ it('keeps the original import receipt separate from a replacement with the same 
 	expect(within(dialog).getByText('replacement@example.test')).toBeVisible();
 	expect(within(dialog).queryByText('Imported: 1')).toBeNull();
 	expect(within(dialog).queryByText('second@example.test')).toBeNull();
+});
+
+
+it('clears a pending mailbox import and ignores its stale response after an equal-grant JMAP actor replacement', async () => {
+	const calls: string[] = [];
+	const importPaths: string[] = [];
+	let release!: (response: Response) => void;
+	const pending = new Promise<Response>((resolve) => { release = resolve; });
+	stubFetchRoutes([...baseRoutes(calls), ['/api/admin/mailboxes/8/import', (path: string) => {
+		importPaths.push(path);
+		return pending;
+	}]]);
+	await mount();
+	const dialog = await openDialog('Import');
+	await chooseImportFile(dialog, 'race.eml');
+	expect(dialog).toHaveTextContent('race.eml');
+	await fireEvent.click(within(dialog).getByRole('button', { name: 'Import' }));
+	await waitFor(() => expect(importPaths).toHaveLength(1));
+	replaceJmapSession();
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	release(Response.json({ imported: 1, failed: null }));
+	await pending;
+	await tick();
+	expect(importPaths).toHaveLength(1);
+	expect(screen.queryByRole('dialog')).toBeNull();
+	expect(screen.queryByText('Imported: 1')).not.toBeInTheDocument();
 });

@@ -1,5 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { adminExchangeAudit, adminExchangeDecision, adminExchangeDelete, adminExchangeResolveClaims, adminMailboxDeleteFolder, adminMailboxExport, adminMailboxImport, adminMailboxFolders, adminMailboxCreateFolder } from "./client";
+import {
+  adminExchangeAudit,
+  adminExchangeDecision,
+  adminExchangeDelete,
+  adminExchangeResolveClaims,
+  adminMailboxDeleteFolder,
+  adminMailboxExport,
+  adminMailboxImport,
+  adminMailboxFolders,
+  adminMailboxCreateFolder,
+  adminMailboxList,
+  adminUserList,
+  type AdminMailbox,
+  type AdminUser,
+  adminCreateExchangeProject,
+  adminCreateExchangeRun,
+  adminExchangePublish,
+  adminExchangeTransitionRun,
+} from "./client";
 
 const file = new File(["From: sender@example.test\r\n\r\nhello"], "synthetic.mbox", { type: "application/mbox" });
 const runReceipt = { id: 31, run_id: 17, run_generation: 2, projection_digest: "b".repeat(64) };
@@ -183,5 +201,326 @@ describe("scoped mailbox reads and effects", () => {
   it("rejects an unrelated deletion acknowledgement", async () => {
     stubFetch(wire({ ...deleteReceipt, project_id: 10 }, 202));
     await expect(adminExchangeDelete(9, { scope: "run", runId: 17, reason: "Synthetic" })).rejects.toThrow();
+  });
+});
+
+const liveRequest = { stillCurrent: () => true };
+const requestModes: Array<[string, Parameters<typeof adminUserList>[3]]> = [
+  ["without request options", undefined],
+  ["with live request options", liveRequest],
+];
+const invalidIds = [0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1];
+const user: AdminUser = {
+  id: 1,
+  email: "sample@example.test",
+  displayName: "Sample User",
+  enabled: true,
+  isLocalAdmin: false,
+  departmentId: null,
+  createdAt: "2026-01-01T00:00:00Z",
+  mailboxId: 3,
+  manageable: true,
+  isSelf: false,
+};
+const mailbox: AdminMailbox = {
+  id: 11,
+  userId: 1,
+  userEmail: "sample@example.test",
+  email: "archive@example.test",
+  displayName: "Archive",
+  domainName: "example.test",
+  isPrimary: true,
+  type: "personal",
+  quotaBytes: 1024,
+  usedBytes: 512,
+  enabled: true,
+  deletedPurgeDays: null,
+  spamPurgeDays: 30,
+  litigationHold: false,
+  createdAt: "2026-01-01T00:00:00Z",
+};
+const badUserFields: Array<[string, Partial<Record<keyof AdminUser, unknown>>]> = [
+  ["non-numeric id", { id: "1" }],
+  ["non-string email", { email: 42 }],
+];
+const badMailboxFields: Array<[string, Partial<Record<keyof AdminMailbox, unknown>>]> = [
+  ["non-numeric id", { id: "11" }],
+  ["non-string email", { email: 42 }],
+  ["non-string displayName", { displayName: null }],
+  ["non-string userEmail", { userEmail: false }],
+  ["non-numeric userId", { userId: "1" }],
+  ["non-boolean enabled", { enabled: "true" }],
+  ["non-number usedBytes", { usedBytes: "512" }],
+  ["non-number quotaBytes", { quotaBytes: "1024" }],
+];
+const userRequiredFields = ["id", "email"] as const;
+const mailboxRequiredFields = ["id", "email", "displayName", "userEmail", "userId", "enabled", "usedBytes", "quotaBytes"] as const;
+const negativeMailboxCounts: Array<[string, Partial<Record<keyof AdminMailbox, number>>]> = [
+  ["quotaBytes", { quotaBytes: -1 }],
+  ["usedBytes", { usedBytes: -1 }],
+];
+
+describe.each(requestModes)("adminUserList %s", (_mode, request) => {
+  it("returns valid rows and preserves the GET request", async () => {
+    const rows = [user, { ...user, id: 2, email: "second@example.test" }];
+    const fetchMock = stubFetch(wire(rows));
+    await expect(adminUserList("sample", 10, 5, request)).resolves.toEqual(rows);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/admin/users?q=sample&limit=10&offset=5");
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
+  });
+
+  it("maps the legacy null user list to []", async () => {
+    stubFetch(wire(null));
+    await expect(adminUserList("sample", 10, 5, request)).resolves.toEqual([]);
+  });
+
+  it("rejects a non-array user list body", async () => {
+    stubFetch(wire({ id: user.id, email: user.email }));
+    await expect(adminUserList("sample", 10, 5, request)).rejects.toThrow();
+  });
+
+  it.each(badUserFields)("rejects a user row with %s", async (_name, patch) => {
+    stubFetch(wire([{ ...user, ...patch }]));
+    await expect(adminUserList("sample", 10, 5, request)).rejects.toThrow();
+  });
+
+  it.each(userRequiredFields)("rejects a user row missing %s", async (field) => {
+    const row: Record<string, unknown> = { ...user };
+    delete row[field];
+    stubFetch(wire([row]));
+    await expect(adminUserList("sample", 10, 5, request)).rejects.toThrow();
+  });
+
+  it.each(invalidIds)("rejects a user row with invalid id %s", async (id) => {
+    stubFetch(wire([{ ...user, id }]));
+    await expect(adminUserList("sample", 10, 5, request)).rejects.toThrow();
+  });
+
+  it("rejects duplicate user ids", async () => {
+    stubFetch(wire([user, { ...user, email: "other@example.test" }]));
+    await expect(adminUserList("sample", 10, 5, request)).rejects.toThrow();
+  });
+
+  it("rejects a wrong HTTP status for user rows", async () => {
+    stubFetch(wire([user], 201));
+    await expect(adminUserList("sample", 10, 5, request)).rejects.toThrow();
+  });
+});
+
+describe.each(requestModes)("adminMailboxList %s", (_mode, request) => {
+  it("returns valid rows and preserves the GET request", async () => {
+    const rows = [mailbox, { ...mailbox, id: 12, userId: null, email: "shared@example.test", isPrimary: false }];
+    const fetchMock = stubFetch(wire(rows));
+    await expect(adminMailboxList("sample", 7, request)).resolves.toEqual(rows);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/admin/mailboxes?q=sample&user_id=7");
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
+  });
+
+  it.each([
+    ["a null mailbox body", null],
+    ["an object mailbox body", { id: mailbox.id }],
+  ])("rejects %s", async (_name, payload) => {
+    stubFetch(wire(payload));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+
+  it.each(badMailboxFields)("rejects a mailbox row with %s", async (_name, patch) => {
+    stubFetch(wire([{ ...mailbox, ...patch }]));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+
+  it.each(mailboxRequiredFields)("rejects a mailbox row missing %s", async (field) => {
+    const row: Record<string, unknown> = { ...mailbox };
+    delete row[field];
+    stubFetch(wire([row]));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+
+  it.each(invalidIds)("rejects a mailbox row with invalid id %s", async (id) => {
+    stubFetch(wire([{ ...mailbox, id }]));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+
+  it.each(invalidIds)("rejects a mailbox row with invalid userId %s", async (userId) => {
+    stubFetch(wire([{ ...mailbox, userId }]));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+
+  it.each(negativeMailboxCounts)("rejects negative %s", async (_field, patch) => {
+    stubFetch(wire([{ ...mailbox, ...patch }]));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+
+  it("rejects duplicate mailbox ids", async () => {
+    stubFetch(wire([mailbox, { ...mailbox, email: "other@example.test" }]));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+
+  it("rejects a wrong HTTP status for mailbox rows", async () => {
+    stubFetch(wire([mailbox], 201));
+    await expect(adminMailboxList("sample", 7, request)).rejects.toThrow();
+  });
+});
+
+describe("exchange write receipts and EML export", () => {
+  const projectInput = { domainId: 5, name: "Synthetic project" };
+  const runInput = {
+    supportCellId: "cell-synthetic",
+    supportCellDigest: "a".repeat(64),
+    registryVersion: 1,
+    registryDigest: "b".repeat(64),
+    catalogVersion: 1,
+    collectorVersion: "collector-synthetic",
+  };
+  const projectionDigest = "c".repeat(64);
+
+  it("creates an exchange project with the exact POST target", async () => {
+    const fetchMock = stubFetch(wire({ id: 9, domain_id: 5 }, 201));
+    await expect(adminCreateExchangeProject(projectInput)).resolves.toEqual({ id: 9, domain_id: 5 });
+    const call = fetchMock.mock.calls[0];
+    expect(call?.[0]).toBe("/api/admin/exchange-replacement/projects");
+    expect(call?.[1]?.method).toBe("POST");
+    expect(jsonBody(call?.[1])).toEqual(projectInput);
+    expect(call?.[1]?.headers).toMatchObject({ "X-Audit-Reason": "Create Exchange replacement assessment project" });
+  });
+
+  it.each([
+    ["missing id", { domain_id: 5 }],
+    ["zero id", { id: 0, domain_id: 5 }],
+    ["string id", { id: "9", domain_id: 5 }],
+  ])("rejects malformed exchange project receipt (%s)", async (_name, payload) => {
+    stubFetch(wire(payload, 201));
+    await expect(adminCreateExchangeProject(projectInput)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("rejects an exchange project receipt for another target", async () => {
+    stubFetch(wire({ id: 9, domain_id: 6 }, 201));
+    await expect(adminCreateExchangeProject(projectInput)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("rejects a wrong HTTP status for exchange project creation", async () => {
+    stubFetch(wire({ id: 9, domain_id: 5 }, 200));
+    await expect(adminCreateExchangeProject(projectInput)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("creates an exchange run with the exact POST target", async () => {
+    const createdRun = { id: 31, project_id: 9, generation: 1 };
+    const fetchMock = stubFetch(wire(createdRun, 201));
+    await expect(adminCreateExchangeRun(9, runInput)).resolves.toEqual(createdRun);
+    const call = fetchMock.mock.calls[0];
+    expect(call?.[0]).toBe("/api/admin/exchange-replacement/projects/9/runs");
+    expect(call?.[1]?.method).toBe("POST");
+    expect(jsonBody(call?.[1])).toEqual(runInput);
+    expect(call?.[1]?.headers).toMatchObject({ "X-Audit-Reason": "Create Exchange replacement assessment run" });
+  });
+
+  it.each([
+    ["missing id", { project_id: 9, generation: 1 }],
+    ["zero generation", { id: 31, project_id: 9, generation: 0 }],
+    ["string generation", { id: 31, project_id: 9, generation: "1" }],
+  ])("rejects malformed exchange run receipt (%s)", async (_name, payload) => {
+    stubFetch(wire(payload, 201));
+    await expect(adminCreateExchangeRun(9, runInput)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("rejects an exchange run receipt for another project", async () => {
+    stubFetch(wire({ id: 31, project_id: 10, generation: 1 }, 201));
+    await expect(adminCreateExchangeRun(9, runInput)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("rejects a wrong HTTP status for exchange run creation", async () => {
+    stubFetch(wire({ id: 31, project_id: 9, generation: 1 }, 200));
+    await expect(adminCreateExchangeRun(9, runInput)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("transitions an exchange run with the exact POST target", async () => {
+    const transitionedRun = { id: 31, project_id: 9, generation: 3, state: "completed" };
+    const fetchMock = stubFetch(wire(transitionedRun, 200));
+    await expect(adminExchangeTransitionRun(31, 2, "completed"))
+      .resolves.toEqual({ id: 31, project_id: 9, generation: 3 });
+    const call = fetchMock.mock.calls[0];
+    expect(call?.[0]).toBe("/api/admin/exchange-replacement/runs/31/transition");
+    expect(call?.[1]?.method).toBe("POST");
+    expect(jsonBody(call?.[1])).toEqual({ expectedGeneration: 2, state: "completed" });
+    expect(call?.[1]?.headers).toMatchObject({ "X-Audit-Reason": "Transition Exchange assessment run to completed" });
+  });
+
+  it.each([
+    ["missing state", { id: 31, project_id: 9, generation: 3 }],
+    ["invalid project", { id: 31, project_id: 0, generation: 3, state: "completed" }],
+    ["invalid generation", { id: 31, project_id: 9, generation: 0, state: "completed" }],
+    ["state mismatch", { id: 31, project_id: 9, generation: 3, state: "failed" }],
+  ])("rejects malformed exchange transition receipt (%s)", async (_name, payload) => {
+    stubFetch(wire(payload, 200));
+    await expect(adminExchangeTransitionRun(31, 2, "completed")).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it.each([
+    ["run id", { id: 32, project_id: 9, generation: 3, state: "completed" }],
+    ["generation", { id: 31, project_id: 9, generation: 2, state: "completed" }],
+  ])("rejects exchange transition receipt with wrong %s", async (_name, payload) => {
+    stubFetch(wire(payload, 200));
+    await expect(adminExchangeTransitionRun(31, 2, "completed")).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("rejects a wrong HTTP status for exchange run transition", async () => {
+    stubFetch(wire({ id: 31, project_id: 9, generation: 3, state: "completed" }, 201));
+    await expect(adminExchangeTransitionRun(31, 2, "completed")).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("publishes an exchange comparison and accepts an exact 200 replay", async () => {
+    const publication = { id: 41, run_id: 17, projection_digest: projectionDigest };
+    const fetchMock = vi.fn();
+    fetchMock
+      .mockResolvedValueOnce(wire(publication, 201))
+      .mockResolvedValueOnce(wire(publication, 200));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(adminExchangePublish(17, projectionDigest)).resolves.toEqual(publication);
+    await expect(adminExchangePublish(17, projectionDigest)).resolves.toEqual(publication);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      expect(call[0]).toBe("/api/admin/exchange-replacement/runs/17/publications");
+      expect(call[1]?.method).toBe("POST");
+      expect(jsonBody(call[1])).toEqual({ projectionDigest });
+      expect(call[1]?.headers).toMatchObject({ "X-Audit-Reason": "Publish evidence-derived Exchange comparison" });
+    }
+  });
+
+  it.each([
+    ["missing digest", { id: 41, run_id: 17 }],
+    ["non-string digest", { id: 41, run_id: 17, projection_digest: 7 }],
+  ])("rejects malformed exchange publication receipt (%s)", async (_name, payload) => {
+    stubFetch(wire(payload, 201));
+    await expect(adminExchangePublish(17, projectionDigest)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it.each([
+    ["run id", { id: 41, run_id: 18, projection_digest: projectionDigest }],
+    ["projection digest", { id: 41, run_id: 17, projection_digest: "d".repeat(64) }],
+  ])("rejects exchange publication receipt with wrong %s", async (_name, payload) => {
+    stubFetch(wire(payload, 201));
+    await expect(adminExchangePublish(17, projectionDigest)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("rejects a wrong HTTP status for exchange publication", async () => {
+    stubFetch(wire({ id: 41, run_id: 17, projection_digest: projectionDigest }, 202));
+    await expect(adminExchangePublish(17, projectionDigest)).rejects.toThrow("Unconfirmed administration response");
+  });
+
+  it("returns an EML ZIP blob with the exact export query", async () => {
+    const body = "synthetic EML ZIP payload";
+    const fetchMock = stubFetch(new Response(body, { status: 200, headers: { "content-type": "application/zip" } }));
+    const blob = await adminMailboxExport(8, "eml", 12);
+    expect(blob.type).toBe("application/zip");
+    expect(await blob.text()).toBe(body);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/mailboxes/8/export?format=eml&folder_id=12");
+  });
+
+  it.each([
+    ["JSON", "application/json"],
+    ["MBOX", "application/mbox"],
+  ])("rejects %s content for an EML export", async (_name, contentType) => {
+    stubFetch(wire({ detail: "Synthetic content type refusal" }, 200, contentType));
+    await expect(adminMailboxExport(8, "eml")).rejects.toThrow("Unconfirmed administration response");
   });
 });

@@ -39,6 +39,13 @@ function grant(perms = permissions) {
     } };
   });
 }
+
+function replaceJmapSession() {
+  jmapSession.update((current) => {
+    if (!current) throw new Error('Expected a mounted member session');
+    return { ...current, username: 'successor@example.test' };
+  });
+}
 let mounted: { unmount: () => void } | null = null;
 async function mount() {
   mounted = await renderAsUser(Page, {}, { isAdmin: true, userId: 71 });
@@ -358,5 +365,22 @@ describe('Exchange T52 assessment selection', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Mappings' }));
     expect(screen.queryByRole('combobox', { name: 'Capability' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Record decision' })).not.toBeInTheDocument();
+  });
+
+  it('clears an assessment detail and ignores its stale audit after an equal-grant JMAP actor replacement', async () => {
+    const { promise, resolve } = Promise.withResolvers<ReturnType<typeof auditFor>>();
+    api.audit.mockResolvedValueOnce(auditFor(17)).mockReturnValueOnce(promise);
+    await mount();
+    await fireEvent.click(screen.getByRole('button', { name: 'View audit' }));
+    expect(await screen.findByText('1 claim snapshot(s) · 2 evidence row(s)')).toBeVisible();
+    await fireEvent.click(screen.getByRole('button', { name: 'View audit' }));
+    await waitFor(() => expect(api.audit).toHaveBeenCalledTimes(2));
+    replaceJmapSession();
+    await waitFor(() => expect(screen.queryByText('1 claim snapshot(s) · 2 evidence row(s)')).not.toBeInTheDocument());
+    resolve(auditFor(17));
+    await promise;
+    await tick();
+    expect(api.audit).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('1 claim snapshot(s) · 2 evidence row(s)')).not.toBeInTheDocument();
   });
 });
