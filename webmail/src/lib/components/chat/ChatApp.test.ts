@@ -144,7 +144,7 @@ async function emptyChat() {
 }
 
 async function newDm() {
-	await fireEvent.click(screen.getByText('Start a direct message'));
+	await fireEvent.click(await screen.findByRole('button', { name: 'Start a direct message' }));
 	return within(await screen.findByRole('dialog'));
 }
 

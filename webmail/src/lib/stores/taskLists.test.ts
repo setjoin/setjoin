@@ -464,3 +464,60 @@ describe('loadLists', () => {
 		expect(get(listState)).toBe('5');
 	});
 });
+
+describe('view switching while reads are pending (#901)', () => {
+	it('discards an old shared-list read after setActiveView switches lists', async () => {
+		const oldRead = Promise.withResolvers<{ state: string; list: Task[] }>();
+		const newRead = Promise.withResolvers<{ state: string; list: Task[] }>();
+		taskListTasks
+			.mockImplementationOnce(() => oldRead.promise)
+			.mockImplementationOnce(() => newRead.promise);
+
+		setActiveView({ kind: 'list', listId: 'old-list-901.test' });
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'old-list-901.test' });
+		expect(taskListTasks).toHaveBeenCalledWith('old-list-901.test', { verify: true });
+
+		// The last verified snapshot must disappear before the next list can accept writes.
+		listTasks.set([taskRow('old-visible')]);
+		listState.set('6');
+		setActiveView({ kind: 'list', listId: 'new-list-901.test' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'new-list-901.test' });
+		expect(taskListTasks).toHaveBeenCalledWith('new-list-901.test', { verify: true });
+
+		oldRead.resolve({ state: '1', list: [taskRow('old-row-901.test')] });
+		await oldRead.promise;
+		await Promise.resolve();
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'new-list-901.test' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(listLoadError)).toBeNull();
+
+		newRead.resolve({ state: '7', list: [taskRow('new-row-901.test')] });
+		await vi.waitFor(() => expect(get(listTasks).map((task) => task.id)).toEqual(['new-row-901.test']));
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'new-list-901.test' });
+		expect(get(listState)).toBe('7');
+	});
+
+	it('lets only a current assigned read clear rows after a stale denial', async () => {
+		const staleRead = Promise.withResolvers<AssignedTask[]>();
+		taskAssignedGet
+			.mockReturnValueOnce(staleRead.promise)
+			.mockResolvedValueOnce([assignedRow('fresh-assigned-901.test')]);
+
+		setActiveView({ kind: 'assigned' });
+		await loadActiveView();
+		expect(get(activeView)).toEqual({ kind: 'assigned' });
+		expect(get(assignedTasks).map((task) => task.id)).toEqual(['fresh-assigned-901.test']);
+
+		staleRead.reject(Object.assign(new Error('stale denial'), { status: 403 }));
+		await expect(staleRead.promise).rejects.toThrow('stale denial');
+		expect(get(assignedTasks).map((task) => task.id)).toEqual(['fresh-assigned-901.test']);
+
+		taskAssignedGet.mockRejectedValueOnce(Object.assign(new Error('current denial'), { status: 403 }));
+		await expect(loadActiveView()).rejects.toThrow('current denial');
+		expect(get(activeView)).toEqual({ kind: 'assigned' });
+		expect(get(assignedTasks)).toEqual([]);
+	});
+});

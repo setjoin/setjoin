@@ -17,7 +17,7 @@ const h = vi.hoisted(() => {
 	}
 	return {
 		tasks: store<unknown[]>([]), viewMode: store('list'), searchText: store(''), statusFilter: store<string | null>(null),
-		taskLists: store<unknown[]>([]), activeView: store<unknown>({ kind: 'personal' }), assignedTasks: store<unknown[]>([]), listTasks: store<unknown[]>([]), listLoadError: store<{ listId: string; cause: unknown } | null>(null),
+		taskLists: store<unknown[]>([]), activeView: store<unknown>({ kind: 'personal' }), assignedTasks: store<unknown[]>([]), listTasks: store<unknown[]>([]), listLoadError: store<{ listId: string | null; cause: unknown } | null>(null), listViewLoading: store(false),
 		loadSession: vi.fn(), loadTasks: vi.fn(), createTask: vi.fn(), updateTask: vi.fn(), deleteTask: vi.fn(),
 		galSearch: vi.fn(), taskActivityList: vi.fn(), taskCommentCreate: vi.fn(), goto: vi.fn(), showToast: vi.fn(),
 		loadLists: vi.fn(), setActiveView: vi.fn(), createTaskList: vi.fn(), renameTaskList: vi.fn(), deleteTaskList: vi.fn(),
@@ -45,7 +45,7 @@ vi.mock('$lib/stores/taskLists', () => ({
 		h.taskLists.set([]); h.assignedTasks.set([]); h.listTasks.set([]);
 		h.activeView.set({ kind: 'personal' }); h.listLoadError.set(null);
 	},
-	taskLists: h.taskLists, activeView: h.activeView, assignedTasks: h.assignedTasks, listTasks: h.listTasks, listLoadError: h.listLoadError,
+	taskLists: h.taskLists, activeView: h.activeView, assignedTasks: h.assignedTasks, listTasks: h.listTasks, listLoadError: h.listLoadError, listViewLoading: h.listViewLoading,
 	loadLists: h.loadLists, setActiveView: h.setActiveView, createTaskList: h.createTaskList, renameTaskList: h.renameTaskList,
 	deleteTaskList: h.deleteTaskList, createListTask: h.createListTask, updateListTask: h.updateListTask,
 	deleteListTask: h.deleteListTask, refreshListTaskTarget: h.refreshListTaskTarget,
@@ -69,7 +69,7 @@ const child = { id: '12', title: 'Notify support', status: 'completed', priority
 describe('TasksApp behavior', () => {
 	beforeEach(() => {
 		h.tasks.set([parent, child]); h.viewMode.set('list'); h.searchText.set(''); h.statusFilter.set(null);
-		h.taskLists.set([]); h.activeView.set({ kind: 'personal' }); h.assignedTasks.set([]); h.listTasks.set([]); h.listLoadError.set(null);
+		h.taskLists.set([]); h.activeView.set({ kind: 'personal' }); h.assignedTasks.set([]); h.listTasks.set([]); h.listLoadError.set(null); h.listViewLoading.set(false);
 		for (const mock of Object.values(h)) if (typeof mock === 'function' && 'mockReset' in mock) (mock as ReturnType<typeof vi.fn>).mockReset();
 		h.loadSession.mockResolvedValue({ capabilities: {} }); h.loadTasks.mockResolvedValue(undefined); h.createTask.mockResolvedValue('13');
 		h.updateTask.mockResolvedValue(undefined); h.deleteTask.mockResolvedValue(undefined); h.galSearch.mockResolvedValue([]);
@@ -1461,5 +1461,41 @@ describe('TasksApp behavior', () => {
 		expect(h.createListTask).not.toHaveBeenCalled();
 		expect(h.createTask).not.toHaveBeenCalled();
 		expect(h.deleteListTask).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(['assigned', 'list'] as const)('does not offer a false empty state while a %s view loads or fails', async (kind) => {
+		h.activeView.set(kind === 'assigned' ? { kind } : { kind, listId: '29' });
+		h.taskLists.set([{ id: '29', name: 'Studio', role: 'member', members: [] }]);
+		h.listViewLoading.set(true);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.queryByText(/first task|Nothing assigned/)).toBeNull();
+		h.listLoadError.set({ listId: kind === 'list' ? '29' : null, cause: new Error('unavailable') });
+		h.listViewLoading.set(false);
+		await settled();
+		expect(screen.getByRole('alert')).toBeVisible();
+		expect(screen.queryByText(/first task|Nothing assigned/)).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(h.setActiveView).toHaveBeenCalledWith(h.activeView.value);
+	});
+
+	it('ignores a completed mention search after the comment caret has moved', async () => {
+		const deferred = Promise.withResolvers<{ id: string; displayName: string; email: string }[]>();
+		h.galSearch.mockReturnValueOnce(deferred.promise);
+		render(TasksApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'View task — Prepare launch' }));
+		const editor = screen.getByRole('textbox', { name: 'Comment' }) as HTMLTextAreaElement;
+		await fireEvent.input(editor, { target: { value: 'Ping @Ka', selectionStart: 8 } });
+		await vi.waitFor(() => expect(h.galSearch).toHaveBeenCalledWith('Ka', 8));
+		editor.setSelectionRange(0, 0);
+		await fireEvent.keyUp(editor, { key: 'Home' });
+		deferred.resolve([{ id: '43', displayName: 'Kai', email: 'kai@example.test' }]);
+		await deferred.promise;
+		await settled();
+		expect(screen.queryByRole('option', { name: /Kai/ })).toBeNull();
+		await fireEvent.keyDown(editor, { key: 'Enter' });
+		expect(editor).toHaveValue('Ping @Ka');
+		expect(h.taskCommentCreate).not.toHaveBeenCalled();
 	});
 });
