@@ -127,4 +127,34 @@ describe('PreJoin', () => {
 		await fireEvent.click(joinBtn);
 		expect(onJoin).toHaveBeenCalledWith(expect.objectContaining({ blurEnabled: true }));
 	});
+
+	it('stops every track if a device prompt resolves after closing the preview', async () => {
+		const stream = fakeStream();
+		const pending = Promise.withResolvers<MediaStream>();
+		const acquire = vi.fn(() => pending.promise);
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: acquire } });
+		const { unmount } = render(PreJoin, { onJoin: vi.fn() });
+		await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce());
+		unmount();
+		pending.resolve(stream);
+		await pending.promise;
+		await vi.waitFor(() => {
+			for (const track of stream.getTracks()) expect(track.stop).toHaveBeenCalledOnce();
+		});
+	});
+
+	it('does not keep a late local preview running after choosing to join', async () => {
+		const stream = fakeStream();
+		const pending = Promise.withResolvers<MediaStream>();
+		vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getUserMedia: () => pending.promise } });
+		const onJoin = vi.fn();
+		render(PreJoin, { onJoin });
+		await fireEvent.click(screen.getByRole('button', { name: 'Join' }));
+		expect(onJoin).toHaveBeenCalledOnce();
+		pending.resolve(stream);
+		await pending.promise;
+		await vi.waitFor(() => {
+			for (const track of stream.getTracks()) expect(track.stop).toHaveBeenCalledOnce();
+		});
+	});
 });

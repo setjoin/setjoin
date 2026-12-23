@@ -853,6 +853,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - Identity/get (from aliases + delegation), Identity/set
 - QuickStep/get, QuickStep/set (create/update/destroy), QuickStep/apply (A2) — user-defined one-click triage macros (`internal/jmap/quicksteps.go` → `quick_step_*` reducers); mailbox id resolved from auth (R2), action allowlist + ownership enforced in the reducer
 - CalendarEvent/get, /query, /changes, /set (set carries `valarm` reminder alerts), /import (bulk `.ics` file import → `calendar_import_ics` reducer, calendar-ownership checked; parser reuses `migration.SplitAndParseICS`, never the raw-INSERT path)
+- [CalendarEvent/queryAvailability](crates/domains/jmap/DOX.md#personal-calendar-availability) checks an ordered roster of directory users for the organizer’s primary account. Only fully known, conflict-free windows can yield suggestions.
 - Calendar/get, /changes, /set
 - **A3 calendar parity** (`internal/jmap/calendar_a3.go`): Calendar/getShared, CalendarEvent/getShared (open another user's calendar; viewer = authenticated `user.UserID`, never a body field; `freebusy` grants redact title/location/description), Calendar/shareGet, Calendar/shareSet (calendar_acls grant/revoke; owner/admin-gated; levels freebusy/read/write/admin via V084), Calendar/delegateList, CalendarEvent/setOccurrence (this/following/series recurring edit), CalendarEvent/resourceList (bookable rooms), CalendarEvent/sendUpdate (SEQUENCE bump + iTIP REQUEST re-issue). CalendarEvent/rsvp gained `onBehalfOf` (delegate respond). CalendarEvent/set create books `role='resource'` attendees via `calendar_book_resource`.
 - **Self-service booking pages** (feature #6; `feature.booking_pages`, DEFAULT OFF; V113 `booking_pages`/`booking_requests`; `sql/reducers/booking_pages.sql`; BZ134-BZ137). An owner publishes `/book/<slug>`; a booker picks a slot computed from the owner's REAL free/busy through the existing `calendar_busy_intervals` seam (busy-only, never event detail), submits (mandatory double opt-in — no calendar event exists until the emailed verify link is clicked), and the confirm step creates the event via `jmap_calendar_event_set_create` + sends an iTIP invite via `jmap.EnqueueInvite` (the same egress `CalendarEvent/set create` uses). This is setjoin's **first deliberate unauthenticated public app surface** — see §4.6 and `docs/adr/DES-007-public-booking-surface.md` for the full security posture (enumeration parity, rate limits, honeypot, hashed single-use tokens, the BYPASSRLS worker-pool carve-out). Owner CRUD: `GET/PUT/DELETE /api/booking/pages` (authed, `internal/booking.Handler`). Webmail: `/settings/booking` (owner config) + `/book/[slug]` + `/book/confirm` (public, standalone — no app shell).
@@ -943,7 +944,7 @@ See the listener contract for Groups, Resources, TLS and paging.
 - **Per-sender remote-image trust (WAVE-5 #5, V091)**: `user_image_allow(user_id, sender)` — EXACT-ADDRESS grain (not domain: a domain grain would trust every local-part at a shared big provider off one opt-in), FORCE RLS self policy copying V078 `focus_sender_overrides`'s shape. `internal/user/image_allow.go` (`GET/POST /settings/trusted-senders`, `DELETE /settings/trusted-senders/{sender}`), every statement via `dbscope.RunUserScoped` + an explicit `user_id=$1` predicate (R1–R3). Ungates the webmail's remote-image FETCH only — HTML always still passes DOMPurify sanitize.
 - Soft-delete / Trash / permanent purge lifecycle (`jmap_email_set_destroy`, `jmap_email_purge`)
 - Deleted-items recovery (`jmap_email_query_deleted`, `jmap_email_recover`)
-- Auto-purge of soft-deleted messages >30 days (`purge_deleted_messages` cron)
+- [Session discovery](crates/domains/jmap/DOX.md#deleted-items-discovery) and the [scheduled sweep](crates/worker-adapters/DOX.md#deleted-items-sweep) share the effective deleted-items interval. Zero disables scheduled removal. Unknown values retain mail and leave the interval absent from discovery.
 
 **Outbound send**
 - `send` reducer (`sql/reducers/send.sql`): authorization, send-as delegation, DLP check, local delivery, SMTP outbound queue, identity rules (signature injection, auto-BCC)
@@ -1445,7 +1446,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
     (`recover(CommitObservation)`). No database driver is linked here.
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention, [deferred promotion](crates/domains/blobs/DOX.md#deferred-promotion) and supervised cleanup. See [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
-  - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
+  - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface, bundled API reader and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
     adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).
   - `crates/pg` (`setjoin-pg`) — capability pools, direct listeners and standalone
@@ -1460,7 +1461,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 
 ### Domain, binary, and foundation crate ownership index
 
-- `bins/mailctl` — operator CLI, backups, migration rehearsals and process checks: [contract](bins/mailctl/DOX.md) (#352–#355).
+- `bins/mailctl` — operator CLI, offline Exchange reports, backups, migration rehearsals and process checks: [contract](bins/mailctl/DOX.md) (#352–#355).
 - `crates/push` (`setjoin-push`) — shared push transports; [contract](crates/push/DOX.md) (#354).
 - `crates/schema` (`setjoin-schema`) — embedded canonical SQL catalog; [contract](crates/schema/DOX.md) (#354).
 - `crates/backup` (`setjoin-backup`) — backup formats and transports; [contract](crates/backup/DOX.md) (#355).
@@ -1489,7 +1490,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
-- `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
+- `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, [link notices](crates/domains/mail-security/DOX.md#link-notices), scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
 - [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
 - [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk and console operations.
@@ -1498,7 +1499,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared MIME parser and quoted-printable encoder. See [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
-- `bins/auth` (`setjoin-auth`, #112) — identity HTTP library for dedicated and combined hosts with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
+- `bins/auth` (`setjoin-auth`, #112) — identity HTTP library and [sign-in documents](bins/auth/DOX.md#sign-in-documents) for dedicated and combined hosts with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
 - `bins/setjoind` (#543, #685) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal, socket handoff, graceful drain and [rule rescue and preview integration tests](bins/setjoind/DOX.md#verification). See the [contract](bins/setjoind/DOX.md).
 - `crates/domains/identity` (`setjoin-identity`, #112) — F21 login/session/token, MFA and connector slices; [contract](crates/domains/identity/DOX.md).
 - Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentication-time-user-transactions-112).

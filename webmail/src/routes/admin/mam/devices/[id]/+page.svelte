@@ -195,7 +195,7 @@
 	<div class="card" style="margin-bottom:1.5rem">
 		<div class="card-header">Policy Overrides</div>
 		<div class="card-body">
-			<p style="color:var(--gray-500); font-size:var(--font-size-sm); margin-bottom:0.75rem">
+			<p style="color:var(--text-secondary); font-size:var(--text-sm); margin-bottom:0.75rem">
 				Per-device policy overrides take precedence over global and group policies.
 			</p>
 
@@ -220,7 +220,7 @@
 				</thead>
 				<tbody>
 					<tr>
-						<td colspan="3" style="color:var(--gray-500); font-size:var(--font-size-sm)">
+						<td colspan="3" style="color:var(--text-secondary); font-size:var(--text-sm)">
 							Policy overrides are managed server-side. Add keys above to set per-device overrides.
 						</td>
 					</tr>
@@ -254,10 +254,10 @@
 								<td>
 									<span class="badge {severityClass(evt.severity)}">{evt.severity}</span>
 								</td>
-								<td style="font-size:var(--font-size-xs); max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
+								<td style="font-size:var(--text-sm); max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
 									{evt.details ? JSON.stringify(evt.details) : '–'}
 								</td>
-								<td style="font-size:var(--font-size-xs); color:var(--gray-500)">
+								<td style="font-size:var(--text-sm); color:var(--text-secondary)">
 									{new Date(evt.occurred_at).toLocaleString()}
 								</td>
 							</tr>
@@ -271,8 +271,8 @@
 
 <style>
 	.subtitle {
-		font-size: var(--font-size-sm);
-		color: var(--gray-500);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 		margin-top: 0.15rem;
 	}
 	.header-actions { display: flex; align-items: center; gap: 1rem; }
@@ -284,23 +284,23 @@
 		padding: 0;
 	}
 	.detail-grid dt {
-		font-size: var(--font-size-xs);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		color: var(--gray-500);
+		color: var(--text-secondary);
 		text-transform: uppercase;
 		letter-spacing: 0.05em;
 		margin-bottom: 0.15rem;
 	}
 	.detail-grid dd {
 		margin: 0;
-		font-size: var(--font-size-base);
-		color: var(--gray-900);
+		font-size: var(--text-md);
+		color: var(--text-primary);
 	}
 	.alert {
 		padding: 0.65rem 1rem;
 		border-radius: var(--radius-md);
 		margin-bottom: 1rem;
-		font-size: var(--font-size-sm);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 	}
 	.alert-danger {

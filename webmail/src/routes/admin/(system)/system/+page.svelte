@@ -655,7 +655,7 @@
 	}
 	.sj-hc-detail {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-family: var(--font-mono);
 	}
 
@@ -702,7 +702,7 @@
 	}
 	.sj-input-row { display: flex; gap: 8px; align-items: center; }
 	.sj-input-row :global(.sj-field) { flex: 1; min-width: 0; }
-	.sj-hint { font-size: var(--text-xs); color: var(--text-tertiary); margin: 4px 0 0; }
+	.sj-hint { font-size: var(--text-xs); color: var(--text-caption); margin: 4px 0 0; }
 	.sj-file-input { font-size: var(--text-sm); }
 
 	.sj-ha-row {

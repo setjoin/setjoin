@@ -511,13 +511,53 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 - **`jmap_email_set_destroy()`** — two-step: move to Trash first; if already in Trash, soft-delete (`is_deleted = TRUE`).
 - **`jmap_email_query_deleted()`** — lists soft-deleted messages for recovery UI with pagination.
 - **`jmap_email_recover()`** — restores soft-deleted messages to Inbox with quota re-check.
-- **`jmap_email_purge()`** — hard-deletes soft-deleted messages; dedup-safe (orphans blob only if `ref_count` drops to zero via trigger).
-- **`purge_deleted_messages()`** — cron: auto-hard-deletes messages soft-deleted >30 days ago (per-row exception handling so one failure doesn't stop the batch).
+- **`jmap_email_purge()`** handles an explicit purge in the authorized mailbox. GC rechecks raw references globally before reclaiming objects.
+- **`purge_deleted_messages()`** handles [scheduled deleted-items retention](#deleted-items-retention-v007) under the worker role.
 - **`append_email_change(p_mailbox_id, p_state_seq, p_message_id, p_op)`** (`reducers/append_change.sql`) — appends one row to `jmap_changes_journal` in the same txn as the state bump. `NULL` message_id → stores `message_id=0, op='resync'` sentinel (forces `cannotCalculateChanges`/BZ011 on the next read path). Deps: `jmap_changes_journal` (V042). Thin 5-arg shim over the generic `append_change(p_mailbox_id, p_datatype, p_state_seq, p_entity_id, p_op, p_collection_id DEFAULT NULL, p_resource_uid DEFAULT NULL)` (V095 generalized to all datatypes; V098 added the two trailing collection columns). The 5-arg signature was DROP'd so the 5-arg callers resolve to the 7-param-all-defaulted function; only the CalendarEvent/ContactCard journal triggers pass `p_collection_id`/`p_resource_uid` (V098).
 - **`caldav_changes(p_mailbox_id, p_datatype, p_collection_id, p_since_token)`** (`reducers/caldav_changes.sql`, A4 wave 3) — the RFC 6578 per-collection sync-collection delta for the CalDAV/CardDAV bridges. Same future/pruned/resync-sentinel guards as `jmap_entity_changes` (returns `resync=true` instead of raising BZ011 — the handler renders `DAV:valid-sync-token` 403), but filtered to one `collection_id` and shaped for WebDAV: `{newToken, resync, changed:[{uid,etag}], removed:[uid]}`. created/updated → the LIVE row's uid+etag (`calendar_events`/`contacts` joined to `calendars`/`addressbooks` scoped by `p_mailbox_id`, R1); destroyed → uid from `jmap_changes_journal.resource_uid` (the live row is gone). Token = `entity_state(mailbox, datatype)` — mailbox-wide, so it may advance with no change to a given collection (RFC 6578-legal). Run under `CallScoped` (GUC == `$1`). Datatypes: `CalendarEvent` (collection = calendar_id) / `ContactCard` (collection = addressbook_id, resource_uid = vcard_uid). Deps: `jmap_changes_journal` (V098 collection_id/resource_uid), `entity_state`.
 - **`prune_changes_journal(p_max_window_days, p_high_water)`** (`reducers/prune_changes_journal.sql`) — daily cron: deletes `jmap_changes_journal` rows older than `GREATEST(p_max_window_days, 30)` days (F7 retention invariant + RFC 8620 §5.3 30-day floor), then caps per-mailbox row count at `p_high_water` (covers All-window/`offline_window_days IS NULL` accounts). SECURITY DEFINER (cross-tenant DELETE; mirrors `ca_signin_log_prune` pattern). **F7 contract:** journal retention is clamped to `>= MAX(configured offline window)` and the RFC 8620 30-day floor. If an operator ever sets a client offline window LARGER than journal retention, that client's `Email/changes` beyond retention returns `cannotCalculateChanges` (BZ011) → the client falls back to a full windowed resync — slower but never lossy. Never shrink retention below the largest window in use.
 - **Full-text search — plain GIN + tsquery (2026-07-04 queue-B #2).** The former pre-cut search ParadeDB/BM25 migration never ran against the live baseline (no `pg_search` extension anywhere); `jmap_email.sql`'s `text`/`body` filters and `jmap_thread.sql`'s `jmap_search_snippet_get()` were nonetheless rewritten to the ParadeDB-only `@@@`/`paradedb.score`/`paradedb.snippet` syntax with no fallback, so every full-text search threw `schema "paradedb" does not exist` on any real deployment. Reverted to the still-live `messages_{body,subject,from}_tsv_idx` GIN indexes (`V001__baseline.sql:9186/9242/9473`) + plain tsquery: `@@ websearch_to_tsquery('simple', …)`, ranked by summed `ts_rank(...)` (a plain-Postgres relevance signal, not BM25 — a documented product-quality tradeoff, not a defect); `jmap_search_snippet_get()` highlights via `ts_headline('simple', …)`. Test: `tests/fulltext_search.pg` (replaces the vacuous always-skip `pg_search_bm25.pg`). Same revert applied to `internal/kql/sql.go` (`plainto_tsquery`) and the admin `admin_ediscovery.go`/`admin_content_search.go` legacy keyword search (`websearch_to_tsquery`) — eDiscovery/content-search recall is lexeme/tokenized match (Exchange KQL parity), not BM25 relevance or CJK substring match (the `'simple'` config tokenizes a CJK run as one token, like an email address at '@' — an exact-token match works, a substring/partial match does not; `tests/fulltext_search.pg`'s CJK assertions pin this honestly).
 All functions in `reducers/jmap_email.sql`.
+
+### Deleted items retention (V007)
+
+[V007](dbschema/V007__deleted_message_retention.sql) delivers the
+[days resolver](reducers/effective_deleted_purge_days.sql), the
+[deadline predicate](reducers/deleted_message_purge_due.sql) and the
+[scheduled sweep](reducers/jmap_email.sql). Keep the canonical definitions
+and forward migration consistent. The migration changes no stored setting
+or mail. Preserve the worker-only exceptions for the sweep and deadline
+predicate when [provisioning roles](../scripts/provision-roles.sql).
+
+`mailboxes.deleted_purge_days` takes precedence. Only SQL NULL inherits
+`system_config.deleted_items_purge_days`. The initial seed is 30. Accept
+unencrypted whole JSON numbers and nonempty ASCII digit strings from 0
+through 2147483647. An explicit zero disables this sweep. A negative
+override or an unavailable, encrypted or malformed inherited value makes
+the interval unknown. Keep the messages and omit the deleted-days field
+from [session discovery](../server/crates/domains/jmap/DOX.md#deleted-items-discovery).
+Independent compliance expiry, approved mailbox lifecycle operations and
+authorized manual purges retain their own rules.
+
+Eligibility begins exactly after the configured number of elapsed 24-hour
+days from a finite `deleted_at`. Exclude protected rows before selecting up
+to 1,000 candidates by deletion time, mailbox, message ID and receipt time.
+An empty pass takes no mailbox write lock. Lock the setting, then mailboxes
+in ID order, and recheck the current message version and its protections.
+Recovery or a newer deletion timestamp invalidates the old candidate.
+Check the complete partition key and mailbox again on DELETE.
+
+Protect message and mailbox holds, the active detached-retained window,
+hold policies and infinite or unexpired tags. An outstanding external-send
+approval binds the mailbox, source ID and receipt instant. If the first
+two match but the receipt time is unreadable, retain the candidate.
+Skip a litigation refusal (`BZ015`). Other errors roll back the batch.
+Only actual removals contribute raw references for the final global check.
+Leave object reclamation to [blob GC](reducers/blob_gc.sql).
+
+Use the [value and clock cases](tests/deleted_items_window.pg) and
+[transactional sweep cases](tests/deleted_items_retention.pg) on disposable
+synthetic databases. Keep the original [hold regression](tests/purge_deleted_messages.pg).
 
 ### JMAP Mailbox (RFC 8621 §2)
 
@@ -566,9 +606,75 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 - `calendar_free_busy(p_mailbox_id, …)` returns recurring and single busy intervals for the requested target mailboxes. Sharing defaults gate the caller’s visibility. `calendar_find_free_slots` passes the authenticated mailbox positionally.
 - `calendar_free_busy_multi(p_mailbox_id, …)` serves `POST /api/calendar/free-busy` for personal and resource calendars. A missing caller mailbox raises `BZ001`. The batch test covers divergent mailbox and user IDs.
 - **`calendar_check_conflict()`** — returns event IDs that overlap a proposed slot (excludes cancelled + self). Conflicts are scoped solely to the target `p_calendar_id`. Auth is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`) plus the calendar's existence — **not** per-calendar ownership, because rooms are org-shared resources whose `mailbox_id` differs from the booker. (A prior `mailboxes.user_id = p_mailbox_id` ownership PERFORM was a type-confusion bug — `p_mailbox_id` is a mailbox id — that broke `decline-conflict` for every room; fixed.)
-- **`calendar_find_free_slots()`** — ranked free slots for a group of attendees (time-of-day + proximity + contiguous-block scoring).
+- [`calendar_find_free_slots()`](#scheduling-windows) ranks candidates by conflict count and score.
 - **`calendar_book_resource()`** — books a room/equipment calendar with conflict detection (returns `status` confirmed/tentative on success, `{type:'conflict', conflictingEventIds}` for a declined overlap, `{type:'forbidden'}` for a personal calendar). Rooms are **org-shared** — any authenticated caller may book one — so authorization is governed by `booking_policy`, not per-calendar ownership; the only auth gate is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`, BZ001 if absent). The Go `calendarEventSet` create path calls it per `role='resource'` attendee.
 - **`jmap_calendar_resource_list(p_mailbox_id)`** — A3: bookable room/equipment calendars for the RoomFinder (`{id,name,email,resourceType,capacity,bookingPolicy}`); excludes personal calendars. STABLE, read-only.
+
+#### Scheduling windows
+
+`CalendarEvent/queryFreeSlots` passes target mailbox IDs in `userIds`.
+With working hours exactly `00:00`–`24:00`, [the reducer](reducers/calendar_freebusy.sql)
+treats the requested instants as one continuous window. A meeting may cross
+database midnight and end exactly at the upper bound. A busy interval ending
+at the candidate start bounds the free block without creating a conflict.
+The block is measured in whole minutes, capped at the signed integer maximum.
+Other working hours, including the default `09:00`–`17:00`, apply per day in
+the database session time zone. The ranked array can include conflicts.
+[V008](dbschema/V008__continuous_calendar_windows.sql) replaces this invoker in
+place for an existing installation. Its signature, defaults and grants stay
+independent of the directory reader.
+
+[pgTAP](tests/calendar_find_free_slots.pg) covers working hours, time zones,
+daylight saving transitions and interval boundaries. The [JMAP cases](../server/bins/setjoind/tests/jmap_family_369.rs)
+check the same method over HTTP and WebSocket.
+
+#### Verified calendar availability
+
+[calendar_query_availability](reducers/calendar_query_availability.sql)
+is a stable, worker-owned `SECURITY DEFINER` read with a fixed search path
+and UTC clock calculations. Revoke public execution through the existing
+ownership helper. The [personal JMAP method](../server/crates/domains/jmap/DOX.md#personal-calendar-availability)
+uses the scoped app connection. Require both transaction-local identity
+settings to match the first two arguments, then check mailbox scope,
+primary ownership, member eligibility, lifecycle and Calendar entitlement.
+A caller refusal is `BZ002`. Invalid arguments are `BZ040`.
+
+Resolve self directly even when hidden from the directory. Resolve peers
+only for callers with Contacts. Use the visible organization directory
+across local domains, then the enabled primary personal mailbox, current
+lifecycle, Calendar entitlement and personal calendars. With
+`sharing.defaults` off, eligible peers follow existing organization-wide
+free/busy visibility. With it on, require at least `freebusy` through
+`calendar_effective_acl` on every read. Withheld, unmatched and unresolved
+positions all produce the same `unknown` row. Never emit peer identifiers,
+event details or an explanation specific to the target.
+
+Use half-open intervals. Clip and merge overlapping or touching busy spans.
+Tentative events block even when marked transparent. Cancelled events and
+transparent confirmed events leave time free. Expand supported date-level
+rules in UTC, selecting positions over complete frequency periods. Match
+exceptions by calendar, UID and exact original instant. Apply RDATE,
+EXDATE and moved occurrences at their actual instants. A legacy
+`recurrence_id` without a matching `recurrence_override`, an orphaned
+exception or uncertain timing leaves that person’s page unknown.
+
+Bound candidate rows and in-window occurrences to 4,096 each per person,
+expansion to 36,600 UTC dates and merged busy spans to 256 per person.
+Over-budget coverage is unknown. Never publish a partial busy list.
+Rank only fully verified common openings at a 15-minute stride. Finish
+the first window reaching 20 cumulative openings, then order checked
+suggestions by score descending and start ascending and return at most 20.
+The read books nothing and changes no calendar state.
+[Isolated pgTAP](tests/calendar_query_availability.pg) exercises the app role,
+scope settings, directory and sharing transitions, recurrence and limits.
+[V009](dbschema/V009__calendar_availability.sql) installs the same reader
+under the worker role. The direct owner grants schema creation only for
+the ownership transfer and revokes it in the same transaction. The
+[calendar upgrade tests](../server/bins/mailctl/tests/calendar_schedule_upgrade.py)
+compare the catalog, exact bodies, stable routine IDs, grants and settings
+at the V007 and V008 boundaries. They include a refused ledger write and
+repeated application. No release action is part of this fixture.
+
 
 ### Self-service booking pages (feature #6; `reducers/booking_pages.sql`, `dbschema/V113__booking_pages.sql`)
 

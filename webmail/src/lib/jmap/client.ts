@@ -3,6 +3,7 @@ import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
 import { hasCapability } from "$lib/native";
 import { deviceBlock } from "$lib/stores/deviceBlock";
+import { validateAvailabilityQuery, checkedAvailability, isPositiveBigIntId } from "./calendarAvailability";
 import type {
   JmapSession,
   JmapMethodCall,
@@ -15,8 +16,11 @@ import type {
   EmailSubmission,
   Calendar,
   CalendarEvent,
+  AvailabilityQuery,
+  AvailabilityResult,
   AddressBook,
   ContactCard,
+  DirectoryAddress,
   ContactGroup,
   ContactGroupMember,
   ExpandedRecipient,
@@ -74,6 +78,52 @@ function assertOk(resp: JmapMethodResponse): JmapMethodResponse {
   return resp;
 }
 
+function strictMethodResponse(
+  data: JmapResponse,
+  method: string,
+  accountId: string,
+  callId: string,
+): Record<string, unknown> {
+  const responses: unknown = data.methodResponses;
+  if (!Array.isArray(responses) || responses.length !== 1) {
+    throw new Error("JMAP error: unexpected method response count");
+  }
+  const tuple: unknown = responses[0];
+  if (!Array.isArray(tuple) || tuple.length !== 3) {
+    throw new Error("JMAP error: malformed method response");
+  }
+  const name = tuple[0];
+  const body = tuple[1];
+  const id = tuple[2];
+  if (typeof name !== "string" || typeof id !== "string") {
+    throw new Error("JMAP error: malformed method response");
+  }
+  if (id !== callId) {
+    throw new Error("JMAP error: mismatched call id");
+  }
+  if (name === "error") {
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      throw new Error("JMAP error: malformed error response");
+    }
+    const envelope = body as Record<string, unknown>;
+    const type = envelope.type;
+    if (typeof type !== "string" || type.length === 0) {
+      throw new Error("JMAP error: malformed error response");
+    }
+    throw new JmapMethodError(type);
+  }
+  if (name !== method) {
+    throw new Error("JMAP error: unexpected method response");
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new Error("JMAP error: malformed method response");
+  }
+  const record = body as Record<string, unknown>;
+  if (record.accountId !== accountId) {
+    throw new Error("JMAP error: mismatched account");
+  }
+  return record;
+}
 let session: JmapSession | null = null;
 let accountId: string | null = null;
 let accountIdCacheTime = 0;
@@ -255,13 +305,23 @@ function parseJmapResponse(body: unknown): JmapResponse {
 }
 
 export async function loadSession(
-  options?: { fresh?: boolean; stillCurrent?: () => boolean },
+  options?: {
+    fresh?: boolean;
+    stillCurrent?: () => boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<JmapSession> {
   const generation = authGeneration;
   let loaded: JmapSession;
   try {
     const res = await httpRequest("/.well-known/jmap", {
-      ...(options?.fresh ? { cache: "no-store", stillCurrent: options.stillCurrent } : {}),
+      ...(options?.fresh
+        ? {
+            cache: "no-store",
+            stillCurrent: options.stillCurrent,
+            ...(options.signal ? { signal: options.signal } : {}),
+          }
+        : {}),
       loginRedirect: null,
       unauthorizedMessage: "Session load failed",
       onError: () => "Session load failed",
@@ -471,7 +531,7 @@ function mailPageContext(options: MailReadContext, signal?: AbortSignal) {
 // errors such as cannotCalculateChanges remain typed for the re-anchor path.
 function mailPageResponse(
   data: JmapResponse,
-  method: "Email/query" | "Email/changes" | "Email/get",
+  method: "Email/query" | "Email/changes" | "Email/get" | "Email/deletedQuery" | "Email/recover" | "Email/purge",
   context: ReturnType<typeof mailPageContext>,
 ): JmapMethodResponse {
   const [entry] = data.methodResponses;
@@ -843,6 +903,27 @@ export async function calendarEventQueryFreeSlots(params: {
   return data.methodResponses[0][1] as JmapMethodResponse;
 }
 
+export async function calendarEventQueryAvailability(
+  accountId: string,
+  query: AvailabilityQuery,
+  signal?: AbortSignal,
+  stillCurrent?: () => boolean,
+): Promise<AvailabilityResult> {
+  validateAvailabilityQuery(accountId, query);
+  const data = await jmapCall(
+    [["CalendarEvent/queryAvailability", { ...query, accountId }, "0"]],
+    undefined,
+    signal,
+    stillCurrent,
+  );
+  const body = strictMethodResponse(
+    data,
+    "CalendarEvent/queryAvailability",
+    accountId,
+    "0",
+  );
+  return checkedAvailability(accountId, query, body);
+}
 // ── Calendar A3: sharing, shared reads, occurrence edit, delegate, rooms, send update ──
 
 export async function calendarGetShared(
@@ -986,7 +1067,7 @@ export async function contactQuery(
     undefined,
     signal,
   );
-  const resp = data.methodResponses[0][1] as JmapMethodResponse;
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
   return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
 }
 
@@ -1009,10 +1090,8 @@ export async function contactGet(
     undefined,
     signal,
   );
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
-      .list as ContactCard[]) ?? []
-  );
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  return (resp.list as ContactCard[]) ?? [];
 }
 
 export async function contactSet(
@@ -1030,6 +1109,13 @@ export async function contactSet(
   if (update) args.update = update;
   if (destroy) args.destroy = destroy;
   const data = await jmapCall([["ContactCard/set", args, "0"]]);
+  if (destroy?.length) {
+    const receipt = contactResult(data, "ContactCard/set");
+    if (receipt.accountId !== undefined && receipt.accountId !== args.accountId) {
+      throw new Error("Unconfirmed contact deletion");
+    }
+    return receipt;
+  }
   return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 }
 
@@ -1049,10 +1135,148 @@ export async function galSearch(
   );
 }
 
+const MAX_DIRECTORY_SEARCH_TEXT = 200;
+
+function checkedDirectoryAddresses(value: unknown): DirectoryAddress[] {
+  if (!Array.isArray(value)) {
+    throw new Error("JMAP error: malformed directory addresses");
+  }
+  const seen = new Set<string>();
+  return value.map((raw, position) => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    const record = raw as Record<string, unknown>;
+    const email = record.email;
+    if (
+      typeof email !== "string" ||
+      email.length === 0 ||
+      email.length > 254 ||
+      email !== email.trim() ||
+      email !== email.toLowerCase() ||
+      /\s/.test(email) ||
+      seen.has(email)
+    ) {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    const type = record.type;
+    if (type !== "primary" && type !== "alias" && type !== "upn") {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    const isPrimary = record.isPrimary;
+    if (typeof isPrimary !== "boolean") {
+      throw new Error("JMAP error: malformed directory address");
+    }
+    // directory_address_set retains each mailbox alias's own primary flag.
+    // Only the user's primary address has a reserved position in the list.
+    if (
+      (type === "primary" && (position !== 0 || !isPrimary)) ||
+      (type === "upn" && isPrimary)
+    ) {
+      throw new Error("JMAP error: malformed directory address set");
+    }
+    seen.add(email);
+    return { email, type, isPrimary };
+  });
+}
+
+function checkedDirectoryCard(raw: unknown): ContactCard {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("JMAP error: malformed directory card");
+  }
+  const record = raw as Record<string, unknown>;
+  const id = record.id;
+  if (!isPositiveBigIntId(id)) {
+    throw new Error("JMAP error: malformed directory card id");
+  }
+  const email = record.email;
+  if (
+    typeof email !== "string" ||
+    email.length === 0 ||
+    email.length > 254 ||
+    email !== email.trim() ||
+    /\s/.test(email)
+  ) {
+    throw new Error("JMAP error: malformed directory card email");
+  }
+  const displayName = record.displayName;
+  if (typeof displayName !== "string" || displayName.trim().length === 0) {
+    throw new Error("JMAP error: malformed directory card name");
+  }
+  const addresses = checkedDirectoryAddresses(record.addresses);
+  return { id, email, addresses, displayName };
+}
+
+export async function calendarDirectorySearch(
+  accountId: string,
+  text: string,
+  signal?: AbortSignal,
+  stillCurrent?: () => boolean,
+): Promise<ContactCard[]> {
+  if (!isPositiveBigIntId(accountId)) {
+    throw new Error("Invalid primary account id");
+  }
+  if (typeof text !== "string") {
+    throw new Error("Directory search text is required");
+  }
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Directory search text is required");
+  }
+  if (trimmed.length > MAX_DIRECTORY_SEARCH_TEXT) {
+    throw new Error("Directory search text is too long");
+  }
+  const data = await jmapCall(
+    [["ContactCard/galSearch", { accountId, text: trimmed, limit: 20 }, "0"]],
+    undefined,
+    signal,
+    stillCurrent,
+  );
+  const body = strictMethodResponse(
+    data,
+    "ContactCard/galSearch",
+    accountId,
+    "0",
+  );
+  const list = body.list;
+  if (!Array.isArray(list)) {
+    throw new Error("JMAP error: malformed directory result");
+  }
+  if (list.length > 20) {
+    throw new Error("JMAP error: directory result too large");
+  }
+  const seen = new Set<string>();
+  return list.map((raw) => {
+    const card = checkedDirectoryCard(raw);
+    if (seen.has(card.id)) {
+      throw new Error("JMAP error: duplicate directory card id");
+    }
+    seen.add(card.id);
+    return card;
+  });
+}
 /** One find-duplicates cluster: an email shared by ≥2 of the caller's contacts. */
 export interface DuplicateCluster {
   email: string;
   contactIds: string[];
+}
+
+function duplicateContactId(value: unknown): string {
+  const id = typeof value === "string" ? Number(value) : value;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || String(id) !== String(value)) {
+    throw new Error("Invalid duplicate contact ID");
+  }
+  return String(id);
+}
+
+function contactResult(data: JmapResponse, method: string): JmapMethodResponse {
+  const [reply] = data.methodResponses;
+  if (data.methodResponses.length !== 1 || !reply || reply[2] !== "0") {
+    throw new Error("Missing contact response");
+  }
+  const result = assertOk(reply[1] as JmapMethodResponse);
+  if (reply[0] !== method) throw new Error("Unexpected contact response");
+  return result;
 }
 
 /**
@@ -1065,15 +1289,20 @@ export async function contactFindDuplicates(): Promise<DuplicateCluster[]> {
   const data = await jmapCall([
     ["ContactCard/findDuplicates", { accountId }, "0"],
   ]);
-  const raw = data.methodResponses[0][1] as unknown as {
-    email: string;
-    contactIds: number[];
-  }[];
-  if (!Array.isArray(raw)) return [];
-  return raw.map((c) => ({
-    email: c.email,
-    contactIds: c.contactIds.map(String),
-  }));
+  const raw: unknown = contactResult(data, "ContactCard/findDuplicates");
+  if (!Array.isArray(raw)) throw new Error("Invalid duplicate search result");
+  return raw.map((cluster: unknown) => {
+    if (!cluster || typeof cluster !== "object" || !("email" in cluster) ||
+        typeof cluster.email !== "string" || !cluster.email.trim() ||
+        !("contactIds" in cluster) || !Array.isArray(cluster.contactIds)) {
+      throw new Error("Invalid duplicate cluster");
+    }
+    const contactIds = cluster.contactIds.map(duplicateContactId);
+    if (contactIds.length < 2 || new Set(contactIds).size !== contactIds.length) {
+      throw new Error("Invalid duplicate contact pair");
+    }
+    return { email: cluster.email, contactIds };
+  });
 }
 
 /** ContactCard/merge — union dropId into keepId (returns {merged}); throws on error. */
@@ -1081,10 +1310,17 @@ export async function contactMerge(
   keepId: string,
   dropId: string,
 ): Promise<void> {
+  if (duplicateContactId(keepId) === duplicateContactId(dropId)) {
+    throw new Error("Choose two different contacts");
+  }
   const data = await jmapCall([
     ["ContactCard/merge", { accountId, keepId, dropId }, "0"],
   ]);
-  assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  const result: unknown = contactResult(data, "ContactCard/merge");
+  if (!result || typeof result !== "object" || !("merged" in result) ||
+      duplicateContactId(result.merged) !== keepId) {
+    throw new Error("Contact merge was not confirmed");
+  }
 }
 
 // ── Personal contact groups (A4) ──
@@ -1093,10 +1329,8 @@ export async function contactGroupGet(ids?: string[]): Promise<ContactGroup[]> {
   const args: { accountId: string | null; ids?: string[] } = { accountId };
   if (ids) args.ids = ids;
   const data = await jmapCall([["ContactGroup/get", args, "0"]]);
-  return (
-    ((data.methodResponses[0][1] as JmapMethodResponse)
-      .list as ContactGroup[]) ?? []
-  );
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+  return (resp.list as ContactGroup[]) ?? [];
 }
 
 export async function contactGroupQuery(
@@ -1105,7 +1339,7 @@ export async function contactGroupQuery(
   const args: Record<string, unknown> = { accountId };
   if (filter) args.filter = filter;
   const data = await jmapCall([["ContactGroup/query", args, "0"]]);
-  const resp = data.methodResponses[0][1] as JmapMethodResponse;
+  const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
   return { ids: resp.ids ?? [], total: resp.total };
 }
 
@@ -1457,24 +1691,53 @@ export async function threadGet(
 
 export async function emailDeletedQuery(
   limit?: number,
-  offset?: number,
-): Promise<{ list: unknown[] }> {
-  const data = await jmapCall([
-    ["Email/deletedQuery", { accountId, limit, offset }, "0"],
-  ]);
-  return {
-    list: (data.methodResponses[0][1] as JmapMethodResponse).list ?? [],
-  };
+  position = 0,
+  signal?: AbortSignal,
+  options?: MailReadOptions,
+): Promise<{ list: unknown[]; total?: number; position?: number }> {
+  const context = mailPageContext(options, signal);
+  const data = await jmapCall(
+    [["Email/deletedQuery", { accountId: context.accountId, limit, position }, "0"]],
+    undefined, signal, context.stillCurrent,
+  );
+  const result = mailPageResponse(data, "Email/deletedQuery", context);
+  const { list, ids, total } = result;
+  if (context.stillCurrent) {
+    // Empty query pages have a null aggregate of ids. A missing list or a
+    // mismatched page is never evidence that the mailbox is empty.
+    if (!Array.isArray(list) || result.position !== position ||
+        typeof total !== "number" || !Number.isSafeInteger(total) || total < 0 ||
+        list.length !== Math.min(limit ?? 50, Math.max(0, total - position)) ||
+        !(ids === null && list.length === 0) && (
+          !Array.isArray(ids) || ids.length !== list.length || new Set(ids).size !== ids.length ||
+          ids.some((id, index) => typeof id !== "string" || !/^[1-9]\d{0,18}$/.test(id) ||
+            BigInt(id) > 9223372036854775807n || id !== (list[index] as { id?: unknown } | null)?.id)
+        )) {
+      throw new Error("Unconfirmed deleted mail page");
+    }
+  }
+  return { list: list ?? [], total, position: result.position };
 }
 
-export async function emailRecover(ids: string[]): Promise<JmapMethodResponse> {
-  const data = await jmapCall([["Email/recover", { accountId, ids }, "0"]]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+async function changeDeletedMail(
+  method: "Email/recover" | "Email/purge",
+  ids: string[],
+  options?: MailReadOptions,
+): Promise<JmapMethodResponse> {
+  const context = mailPageContext({ ...options, errorPolicy: "throw" });
+  const data = await jmapCall(
+    [[method, { accountId: context.accountId, ids }, "0"]],
+    undefined, undefined, context.stillCurrent,
+  );
+  return mailPageResponse(data, method, context);
 }
 
-export async function emailPurge(ids: string[]): Promise<JmapMethodResponse> {
-  const data = await jmapCall([["Email/purge", { accountId, ids }, "0"]]);
-  return assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+export async function emailRecover(ids: string[], options?: MailReadOptions): Promise<JmapMethodResponse> {
+  return changeDeletedMail("Email/recover", ids, options);
+}
+
+export async function emailPurge(ids: string[], options?: MailReadOptions): Promise<JmapMethodResponse> {
+  return changeDeletedMail("Email/purge", ids, options);
 }
 
 /**

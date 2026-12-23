@@ -171,6 +171,8 @@ test.describe("Booking public page @user", () => {
     await openPage(page, created.slug, created.title);
 
     const slot = page.locator("button.sj-book-slot").first();
+    const interval = await slot.getAttribute("aria-label");
+    expect(interval).toBeTruthy();
     await slot.click();
     await expect(
       page.getByRole("heading", { name: "Your details" }),
@@ -216,6 +218,7 @@ test.describe("Booking public page @user", () => {
     await expect(
       page.getByText(`We sent a confirmation link to ${email}.`),
     ).toBeVisible();
+    await expect(page.locator(".sj-book-selected")).toHaveText(interval!);
     await expect.poll(() => bookingRequestCount(created.slug, email)).toBe(1);
   });
 
@@ -317,9 +320,14 @@ test.describe("Booking public page @user", () => {
       await expect(racePage.locator(".sj-book-live")).toHaveText(
         "That time was just taken — please pick another.",
       );
+      await expect(racePage.locator(".sj-book-live")).toBeVisible();
+      await expect(racePage.locator(".sj-book-live")).toBeFocused();
       await expect(
         racePage.getByRole("heading", { name: "Pick a time" }),
       ).toBeVisible();
+      await racePage.locator("button.sj-book-slot").first().click();
+      await expect(racePage.getByLabel("Name")).toHaveValue("Second race booker");
+      await expect(racePage.getByLabel("Email")).toHaveValue(secondEmail);
       await expect
         .poll(() => bookingRequestCount(created.slug, secondEmail))
         .toBe(0);

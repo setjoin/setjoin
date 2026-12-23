@@ -182,6 +182,11 @@ The **app-agnostic offline store engine**: the one native substrate the whole su
 
 #### `setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`
 
+The local browser callback shows an English completion document on
+success. It names the outcome and explains that the tab can be closed.
+Keep failures distinct and preserve the existing status and CLI result.
+The completion document does not perform another login or redirect.
+
 Standalone, cross-platform thin end-user CLI binary (`publish = false`, zero DB drivers/credentials, separate from operator `mailctl`) implementing [ARCH-039](../docs/adr/ARCH-039-agent-access-door.md) (`#728`):
 
 - **`login` / `whoami` / `refresh` / `logout`:** Supports personal `sja_...` token verification (`/api/v1/agent/me`) and OAuth 2.1 + PKCE (`S256`) + RFC 8707 `resource` (`<base>/mcp`) loopback-redirect login with grant-bound `refresh_token` rotation, persisting session credentials (`0600` on Unix) via `ureq` + `rustls-platform-verifier`.

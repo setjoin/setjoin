@@ -1320,6 +1320,9 @@
 		/>
 
 		<section class="sj-inbox__list">
+			{#if !inSharedContext && store.view === 'trash' && !store.tagFilter && !store.rawSearch && $user?.hasMailbox && $user.accountType !== 'guest'}
+				<a class="sj-inbox__recover" href="/recover">{t('deletedMail.title')}</a>
+			{/if}
 			{#if inSharedContext}
 				<!-- #13 context-guard SIGNAL 2: persistent info strip naming the
 				     mailbox AND the permission level + the manual-refresh control
@@ -1631,6 +1634,20 @@
 	.sj-inbox__work-filters button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 	/* ── List pane ── */
+	.sj-inbox__recover {
+		display: flex;
+		align-items: center;
+		flex: none;
+		min-height: var(--row-height);
+		padding: var(--space-2) var(--space-4);
+		color: var(--text-accent);
+		font-size: var(--text-sm);
+		overflow-wrap: anywhere;
+		text-underline-offset: var(--space-1);
+	}
+	.sj-inbox__recover:hover { background: var(--surface-hover); }
+	.sj-inbox__recover:focus-visible { outline: var(--space-0-5) solid var(--text-accent); outline-offset: calc(-1 * var(--space-1)); }
+
 	.sj-inbox__list {
 		flex: 0 0 auto;
 		width: clamp(280px, 40vw, 390px);
