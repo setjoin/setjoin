@@ -21,7 +21,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function previewIdentifier(text: string): string | null {
+export function previewIdentifier(text: unknown): string | null {
   if (typeof text !== "string" || !/^[1-9][0-9]{0,18}$/.test(text)) {
     return null;
   }

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import OfflinePolicyPreview from './OfflinePolicyPreview.svelte';
 type E5Target = { targetUserId: string; deviceId: string };
 type Load = (target: E5Target, signal: AbortSignal, current: () => boolean) => Promise<unknown>;
-type View = ReturnType<typeof render>;
+type View = ReturnType<typeof render<typeof OfflinePolicyPreview>>;
 const envelope = (deviceId: string, policyId: string) => ({
   mailboxId: '42', deviceId,
   projection: {
@@ -161,6 +161,7 @@ describe('OfflinePolicyPreview inputs and lifetime', () => {
     expect(signal.aborted).toBe(true);
     pending.resolve(envelope('2002', 'pol-late'));
     await tick();
-    expect(document.body.contains(r.container)).toBe(false);
+    expect(document.body.contains(device)).toBe(false);
+    expect(r.container).toBeEmptyDOMElement();
   });
 });

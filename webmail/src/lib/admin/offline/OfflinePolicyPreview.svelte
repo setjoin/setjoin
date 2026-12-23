@@ -28,7 +28,9 @@
   let { load, isCurrent = () => false, __controller = undefined }: Props = $props();
   const controller = untrack(() => __controller ?? createAdminPreviewController());
 
-  let targetUserId = $state(''); let deviceId = $state('');
+  const initial = controller.status();
+  let targetUserId = $state(initial.kind === 'idle' ? '' : initial.target.targetUserId);
+  let deviceId = $state(initial.kind === 'idle' ? '' : initial.target.deviceId);
   let announcement = $state(''); let formNotice = $state('');
   let userError = $state(''); let deviceError = $state('');
   let status = $state.raw<E5PreviewStatus>(controller.status());
@@ -203,7 +205,7 @@
         inputmode="numeric" autocomplete="off" data-testid="e5-preview-device" />
     </div>
     <div class="e5-preview__actions">
-      <Button type="submit" variant="secondary" size="sm" disabled={busy || !isCurrent()} data-testid="e5-preview-run">
+      <Button type="submit" variant="secondary" size="sm" disabled={busy || !isCurrent() || !targetUserId || !deviceId} data-testid="e5-preview-run">
         {submitLabel}
       </Button>
     </div>
@@ -293,7 +295,7 @@
   .e5-preview__state--danger { color: var(--danger-fg); }
   .e5-preview__icon {
     display: inline-grid; place-items: center; flex: 0 0 auto;
-    width: 1.25em; height: 1.25em; border: 1px solid currentColor; border-radius: 50%;
+    width: 1.25em; height: 1.25em; border: 1px solid currentcolor; border-radius: 50%;
     font-size: var(--text-sm); font-weight: var(--font-weight-semibold); line-height: 1;
   }
   .e5-preview__stale { display: flex; align-items: center; gap: var(--space-1); font-size: var(--text-sm); color: var(--text-caption); font-style: italic; overflow-wrap: anywhere; }

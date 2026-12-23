@@ -74,7 +74,7 @@ export async function loadOfflinePreview(
 		if (status === 403 && targetDenied) throw { forbidden: true };
 		if (status === 401 || status === 403) {
 			deny();
-			throw new Error(DENIED_MESSAGE);
+			throw new Error(DENIED_MESSAGE, { cause: error });
 		}
 		throw error;
 	}
