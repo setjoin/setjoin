@@ -132,15 +132,21 @@ export function parsePreviewProjection(value: unknown): E5PreviewProjection | nu
 }
 
 export interface E5AdminPreviewController {
-	/** Select a target (or re-select). Any change bumps the generation so an
-	 * older response can never replace the newer selection. */
+	/** Select a target (or re-select). Any identity change bumps the generation
+	 * and discards retained facts; re-selecting the same target while a request
+	 * is in flight coalesces, otherwise it starts a fresh refresh. */
 	selectTarget(target: E5PreviewTarget): void;
 	/** Resolve a load. Applied ONLY at the current generation AND when the
-	 * payload's device identity matches the selected target. */
+	 * payload's device identity matches the selected target. Malformed or
+	 * mismatched current-generation payloads clear retained facts and settle
+	 * unavailable so the target can be retried. */
 	loaded(generation: number, payload: unknown): E5PreviewLoadResult;
-	/** Fail a load: 403/BZ002-class → unauthorized; anything else → unavailable.
-	 * Previously retained facts stay visible but labeled stale. */
+	/** Fail a load. Authorization failure drops retained facts and is never
+	 * stale; other failures keep same-target facts only when labeled stale. */
 	failed(generation: number, error: { forbidden?: boolean }): void;
+	/** Retire the current scope: invalidate in-flight reads, clear the selected
+	 * target and retained facts, and return to idle. */
+	clear(): void;
 	status(): E5PreviewStatus;
 	readonly generation: number;
 }
@@ -154,34 +160,53 @@ export function createAdminPreviewController(): E5AdminPreviewController {
 	return {
 		get generation(): number { return generation; },
 		selectTarget(next: E5PreviewTarget): void {
-			// Re-selecting the SAME target while a request is already in flight
-			// coalesces (no churn); selecting it from any settled state is a
-			// REFRESH — a new generation the old response can never satisfy.
-			if (
-				status.kind === 'loading'
-				&& target !== null
+			const sameTarget = target !== null
 				&& target.targetUserId === next.targetUserId
-				&& target.deviceId === next.deviceId
-			) return;
+				&& target.deviceId === next.deviceId;
+			// Re-selecting the SAME target while a request is already in flight
+			// coalesces (single-flight, no churn). Selecting the same settled
+			// target is a refresh; changing either identity discards retained
+			// facts so another selection's snapshot can never survive.
+			if (status.kind === 'loading' && sameTarget) return;
+			if (!sameTarget) retained = null;
 			target = { ...next };
 			generation += 1;
-			status = { kind: 'loading', generation, target: { ...next } };
+			status = { kind: 'loading', generation, target: { ...target } };
 		},
 		loaded(atGeneration: number, payload: unknown): E5PreviewLoadResult {
 			if (atGeneration !== generation || target === null) return { kind: 'stale-generation' };
+			if (status.kind !== 'loading') return { kind: 'stale-generation' };
 			const parsed = parsePreviewEnvelope(payload);
-			if (parsed === null) return { kind: 'malformed' };
+			if (parsed === null) {
+				retained = null;
+				status = { kind: 'unavailable', generation: atGeneration, target: { ...target }, stale: false, retained: null };
+				return { kind: 'malformed' };
+			}
 			// Identity binding: the response must belong to the selected target.
-			if (parsed.deviceId !== target.deviceId) return { kind: 'target-mismatch' };
+			if (parsed.deviceId !== target.deviceId) {
+				retained = null;
+				status = { kind: 'unavailable', generation: atGeneration, target: { ...target }, stale: false, retained: null };
+				return { kind: 'target-mismatch' };
+			}
 			retained = parsed;
 			status = { kind: 'current', generation: atGeneration, target: { ...target }, payload: parsed, stale: false };
 			return { kind: 'applied' };
 		},
 		failed(atGeneration: number, error: { forbidden?: boolean }): void {
 			if (atGeneration !== generation || target === null) return;
-			status = error.forbidden === true
-				? { kind: 'unauthorized', generation: atGeneration, target: { ...target }, stale: retained !== null, retained }
-				: { kind: 'unavailable', generation: atGeneration, target: { ...target }, stale: retained !== null, retained };
+			if (status.kind !== 'loading') return;
+			if (error.forbidden === true) {
+				retained = null;
+				status = { kind: 'unauthorized', generation: atGeneration, target: { ...target }, stale: false, retained: null };
+				return;
+			}
+			status = { kind: 'unavailable', generation: atGeneration, target: { ...target }, stale: retained !== null, retained };
+		},
+		clear(): void {
+			generation += 1;
+			target = null;
+			retained = null;
+			status = { kind: 'idle' };
 		},
 		status(): E5PreviewStatus { return status; },
 	};

@@ -82,6 +82,10 @@ route inventory complements the deeper per-feature option tests—it catches
 missing SPA aliases, phantom client endpoints, stale schema reads, and pages
 that render while their initial data requests fail.
 
+### Mobile device management
+
+[Device selection](DOX.md#device-selection) uses intercepted registry reads on the PR lane. Its fixtures never contact or control actual devices. The component suite checks exact command receipts with isolated mocks.
+
 ### Booking honesty ledger
 
 `booking-owner.spec.ts`, `booking-public.spec.ts`, and

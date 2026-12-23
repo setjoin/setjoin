@@ -14,6 +14,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [Migration receipts](DOX.md#migration-receipts) — synthetic setup, viewport names and recovery
 - [Calendar availability](DOX.md#calendar-availability) and [import receipts](DOX.md#calendar-import-receipts) with the four-event sample
 - [The rules that keep the suite deterministic, including personal and admin policy replay](DOX.md#the-rules-that-keep-the-suite-deterministic)
+- [Device selection](DOX.md#device-selection) covers registry actions, policy ownership, pending approvals, recovery and the separate device smoke test.
 - [Helpers (helpers.ts)](DOX.md#helpers-helpersts)
 - [Live-stack gated specs](DOX.md#live-stack-gated-specs)
 - [Local repeat-runs](DOX.md#local-repeat-runs)
