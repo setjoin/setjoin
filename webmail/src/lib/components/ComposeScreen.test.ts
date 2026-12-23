@@ -376,11 +376,12 @@ describe('ComposeScreen', () => {
 		});
 
 		it.each([
-			{ field: 'Cc', initial: { cc: 'sample@example.test' }, value: 'cc-only@example.test' },
-			{ field: 'Bcc', initial: { bcc: 'sample@example.test' }, value: 'bcc-only@example.test' },
-		])('does not close a $field-only draft as saved and Keep editing restores the $field value', async ({ field, initial, value }) => {
-			openCompose(initial);
+			{ field: 'Cc', value: 'cc-only@example.test' },
+			{ field: 'Bcc', value: 'bcc-only@example.test' },
+		])('does not close a $field-only draft as saved and Keep editing restores the $field value', async ({ field, value }) => {
+			openCompose();
 			unmount = render(ComposeScreen).unmount;
+			await fireEvent.click(await screen.findByRole('button', { name: field }));
 			const input = await screen.findByLabelText(field);
 			await fireEvent.input(input, { target: { value } });
 			await fireEvent.click(screen.getByLabelText('Close'));
@@ -431,7 +432,6 @@ describe('ComposeScreen', () => {
 			await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Unsaved draft' })).toBeNull());
 			verify();
 		});
-
 
 		it('retains an attachment-only draft after an unsupported save', async () => {
 			openCompose({ subject: 'Delete this', attachments: [

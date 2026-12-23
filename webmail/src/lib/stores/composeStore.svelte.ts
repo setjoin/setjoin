@@ -1062,7 +1062,9 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<DraftOutcome> {
-		if (!this.subject && !this.getBodyText(editor) && !this.to) return 'skipped';
+		// TipTap may return paragraph separators for a horizontal rule or image.
+		// Such a draft has no text that the current reopen path can recover.
+		if (!this.subject && !this.getBodyText(editor).trim() && !this.to) return 'skipped';
 		if (this.#closed || this.#activeWrite || this.pendingDelivery || this.draftSaving ||
 			this.sharedDraftReadOnly || !allowed()) return 'skipped';
 		const { current, account, ticket, draft, shared, setDraft } = this.#captureWrite(allowed);
