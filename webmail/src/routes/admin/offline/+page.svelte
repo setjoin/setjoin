@@ -7,18 +7,20 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { t } from '$lib/i18n';
+	import { locale, t } from '$lib/i18n';
 	import { ListSkeleton, Tabs, type TabItem } from '$lib/components/ui';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { adminOfflinePolicyList, adminOfflineListPendingDevices, type OfflinePolicy, type OfflinePendingDevice } from '$lib/admin/client';
 	import OfflinePolicyEditor from '$lib/admin/offline/OfflinePolicyEditor.svelte';
 	import DeviceApprovalQueue from '$lib/admin/offline/DeviceApprovalQueue.svelte';
 	import { decodePolicies, decodePending } from '$lib/admin/offline/queueState';
+	import { createPolicyInstance, type PolicyInstance, type PolicyResult } from '$lib/admin/offline/policyOperations';
 	import { offlineAccess } from './offlineAccess';
 
 	type Tab = 'policies' | 'devices';
-	type PanelState = 'idle' | 'loading' | 'ready' | 'error' | 'unavailable' | 'unconfirmed';
-	type Access = { key: string; loading: boolean; policies: boolean; devices: boolean; write: boolean };
+	type PanelState = 'idle' | 'loading' | 'ready' | 'error' | 'unavailable' | 'unconfirmed' | 'missing' | 'unknown';
+	type Access = { key: string; loading: boolean; policies: boolean; devices: boolean; write: boolean; search: boolean };
+	type PolicyReceipt = Extract<PolicyResult, { kind: 'saved' | 'deleted' }>;
 
 	let policyState = $state<PanelState>('idle');
 	let deviceState = $state<PanelState>('idle');
@@ -29,6 +31,8 @@
 	let busy = $state(false);
 	let locked = $state(false);
 	let deviceOutcome = $state('');
+	let policyInstance = $state.raw<PolicyInstance | null>(null);
+	let policyReceipt = $state<PolicyReceipt | null>(null);
 	let panel = $state<HTMLDivElement>();
 	let epoch = $state(0);
 	const reads: Partial<Record<Tab, AbortController>> = {};
@@ -44,13 +48,75 @@
 		return available;
 	});
 	const panelState = $derived(activeTab === 'policies' ? policyState : deviceState);
+	const policyReceiptText = $derived.by(() => {
+		$locale;
+		if (!policyReceipt) return '';
+		return t(
+			policyReceipt.kind === 'saved' ? 'admin.offline.receipt.saved' : 'admin.offline.receipt.deleted',
+			{ name: policyReceipt.name, id: String(policyReceipt.id) },
+		);
+	});
+
+	function retirePolicy() {
+		const instance = policyInstance;
+		if (!instance) return;
+		instance.retire();
+		policyInstance = null;
+	}
+
+	function armPolicy(generation: number) {
+		if (generation !== epoch || locked || activeTab !== 'policies' || policyState !== 'ready' || !access?.policies) return;
+		retirePolicy();
+		const created: PolicyInstance = createPolicyInstance(
+			() => generation === epoch && !locked && activeTab === 'policies' && policyState === 'ready' && !!access?.policies,
+			(value) => {
+				if (policyInstance !== created) return;
+				busy = value;
+				if (value) policyReceipt = null;
+			},
+			(outcome) => {
+				if (policyInstance !== created || generation !== epoch || locked) return;
+				handlePolicyOutcome(outcome);
+			},
+		);
+		policyInstance = created;
+	}
+
+	function handlePolicyOutcome(outcome: PolicyResult) {
+		if (outcome.kind === 'saved' || outcome.kind === 'deleted') {
+			policyReceipt = outcome;
+			retirePolicy();
+			void load('policies', true);
+			return;
+		}
+		policyReceipt = null;
+		if (outcome.kind === 'denied') {
+			deny();
+			return;
+		}
+		if (outcome.kind === 'missing' || outcome.kind === 'unknown') {
+			policies = [];
+			retirePolicy();
+			policyState = outcome.kind;
+			void focusResult(epoch, 'policies');
+		}
+	}
+
+	function searchFor(instance: PolicyInstance, generation: number): () => boolean {
+		return () => generation === epoch && !locked && activeTab === 'policies'
+			&& policyState === 'ready' && !!access?.search && instance.isCurrent();
+	}
 
 	function reset() {
 		epoch += 1;
+		retirePolicy();
 		reads.policies?.abort();
 		reads.devices?.abort();
+		delete reads.devices;
+		delete reads.policies;
 		policies = [];
 		devices = [];
+		policyReceipt = null;
 		deviceOutcome = '';
 		busy = false;
 		policyState = 'idle';
@@ -64,20 +130,34 @@
 	}
 
 	async function focusResult(generation: number, tab: Tab) {
+		const original = policyInstance;
 		await tick();
 		if (generation !== epoch || tab !== activeTab || !panel) return;
+		if (tab === 'policies' && original !== policyInstance) return;
 		const retry = panel.querySelector<HTMLButtonElement>('[role="alert"] button');
-		(retry ?? panel).focus();
+		if (retry) {
+			retry.focus();
+			return;
+		}
+		if (tab === 'policies' && policyState === 'ready') {
+			const outcome = panel.querySelector<HTMLElement>('[data-policy-outcome]');
+			if (outcome) {
+				outcome.focus();
+				return;
+			}
+		}
+		panel.focus();
 	}
 
 	function setState(tab: Tab, value: PanelState) {
 		if (tab === 'policies') policyState = value;
 		else deviceState = value;
-	}
+		}
 
 	async function load(tab: Tab, focus = false) {
-		if (!access?.[tab] || locked || busy) return;
+		if (!access?.[tab] || locked || busy || reads[tab]) return;
 		const generation = epoch;
+		if (tab === 'policies') retirePolicy();
 		reads[tab]?.abort();
 		const controller = new AbortController();
 		reads[tab] = controller;
@@ -96,6 +176,7 @@
 				if (tab === 'devices') devices = decodePending(data);
 				else policies = decodePolicies(data);
 				setState(tab, 'ready');
+				if (tab === 'policies') armPolicy(generation);
 			} catch {
 				setState(tab, 'unavailable');
 			}
@@ -115,8 +196,10 @@
 
 	function switchTab(id: string) {
 		if (busy || locked || (id !== 'policies' && id !== 'devices') || !access?.[id] || id === activeTab) return;
+		if (activeTab === 'policies') retirePolicy();
 		activeTab = id;
 		const next = id === 'policies' ? policyState : deviceState;
+		if (id === 'policies' && policyState === 'ready') armPolicy(epoch);
 		if (next === 'idle') void load(id);
 	}
 
@@ -124,8 +207,6 @@
 		const current = () => generation === epoch && !locked;
 		return {
 			isCurrent: () => current() && !!access?.write && deviceState === 'ready' && activeTab === 'devices',
-			policyCurrent: () => current() && !!access?.policies && policyState === 'ready' && activeTab === 'policies',
-			policies: () => { if (current() && policyState === 'ready') void load('policies', true); },
 			devices: () => {
 				if (!current() || busy || deviceState !== 'ready') return;
 				deviceOutcome = '';
@@ -186,7 +267,9 @@
 	{:else if !access[activeTab]}
 		<ErrorFallback title={t('admin.offline_review.parent_denied_title')} description={t('admin.offline_review.parent_denied_body')} surface="admin" />
 	{:else}
-		{#if activeTab === 'devices' && deviceOutcome}
+		{#if activeTab === 'policies' && policyReceipt}
+			<p class="sj-offline-page__status" role="status" tabindex="-1" data-policy-outcome>{policyReceiptText}</p>
+		{:else if activeTab === 'devices' && deviceOutcome}
 			<p class="sj-offline-page__status" role="status">{deviceOutcome}</p>
 		{/if}
 		{#if panelState === 'loading' || panelState === 'idle'}
@@ -197,10 +280,17 @@
 			<ErrorFallback title={t('admin.offline_review.parent_unavailable_title')} description={t('admin.offline_review.parent_unavailable_body')} onRetry={() => void load(activeTab, true)} surface="admin" />
 		{:else if panelState === 'error'}
 			<ErrorFallback title={t('admin.offline_review.parent_error_title')} description={t('admin.offline_review.parent_error_body')} onRetry={() => void load(activeTab, true)} surface="admin" />
+		{:else if panelState === 'missing'}
+			<ErrorFallback title={t('admin.offline_review.parent_error_title')} description={t('admin.offline.receipt.missing')} onRetry={() => void load('policies', true)} surface="admin" />
+		{:else if panelState === 'unknown'}
+			<ErrorFallback title={t('admin.offline_review.parent_error_title')} description={t('admin.offline.receipt.unknown')} onRetry={() => void load('policies', true)} surface="admin" />
 		{:else if activeTab === 'policies'}
-			{#key epoch}
-				<OfflinePolicyEditor {policies} loading={false} error="" onRetry={actions.policies} onSaved={actions.policies} isCurrent={actions.policyCurrent} onDenied={actions.onDenied} />
-			{/key}
+			{#if policyInstance}
+				{#key policyInstance}
+					<OfflinePolicyEditor {policies} loading={false} error="" onDenied={actions.onDenied}
+						instance={policyInstance} canSearch={searchFor(policyInstance, epoch)} />
+				{/key}
+			{/if}
 		{:else}
 			{#key epoch}
 				<DeviceApprovalQueue {devices} loading={false} error="" canWrite={access.write}

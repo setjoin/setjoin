@@ -17,11 +17,17 @@ export const offlineAccess = derived(
 		const policies = ready && permissions.includes('mail.offline_policy');
 		const devices = ready && permissions.includes('mam.read');
 		const write = devices && permissions.includes('mam.write');
+		const search = policies && (
+			permissions.includes('users.read') ||
+			permissions.includes('identity.write') ||
+			permissions.includes('access.policy_read') ||
+			permissions.includes('access.policy_write')
+		);
 		const key = JSON.stringify([
 			initializing, resolved, signedIn, actor?.userId, actor?.email, actor?.accountType, guestSession,
 			delegated, generation, consoles, permissions,
-			policies, devices, write,
+			policies, devices, write, search,
 		]);
-		return { key, loading, policies, devices, write };
+		return { key, loading, policies, devices, write, search };
 	}
 );
