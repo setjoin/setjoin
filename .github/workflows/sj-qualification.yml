@@ -1,0 +1,960 @@
+name: Setjoin branch checks
+run-name: Check All Mail query scope, pagination, recovery and browser navigation
+on:
+  push:
+    branches: ['codex/sj-check22-mail23-current-view']
+permissions:
+  contents: read
+  packages: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: '5'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  LANE_JOBS: '4'
+  LANE_SOURCE_SHA: '68dff09e4a4ad38cde672a8dbc312fd872a1b080'
+  GOFREE_AIRGAP_FIXTURE_ROOT: /dev/shm
+jobs:
+  ui-94-all-mail-touch-0:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: webmail
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '68dff09e4a4ad38cde672a8dbc312fd872a1b080'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify immutable input
+        run: test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: webmail/package-lock.json
+      - run: npm ci
+      - run: npx --no-install svelte-kit sync
+      - name: Exercise selected UI in UTC
+        env:
+          TZ: UTC
+        run: |
+          set -euo pipefail
+          rc=0
+          npx --no-install vitest run 'src/lib/jmap/client.test.ts' 'src/lib/jmap/client.fallbacks.test.ts' 'src/lib/offline/personalSession.test.ts' 'src/lib/stores/inboxModel.test.ts' 'src/routes/inbox-all-mail.test.ts' 'src/routes/recover/recover.test.ts' 'src/lib/stores/inboxStore.svelte.test.ts' 'src/lib/stores/inboxStore.reconnect.test.ts' 'src/lib/stores/searchQuery.test.ts' 'src/routes/inbox.test.ts' 'src/lib/components/mail/MailSidebar.test.ts' 'src/lib/components/mail/MessageList.test.ts' 'src/lib/components/mail/MailRow.test.ts' 'src/lib/components/PersonCard.test.ts' 'src/lib/components/mail/virtualList.test.ts' 'src/lib/offline/readpath.test.ts' 'src/lib/offline/personalSession.test.ts' 'src/lib/jmap/client.test.ts' 'src/lib/jmap/client.fallbacks.test.ts' 'src/lib/jmap/client.contract.test.ts' 'src/lib/i18n/' 'src/lib/components/ui/spacing-lint.test.ts' 'src/lib/theme/' --reporter=json --outputFile="$RUNNER_TEMP/selected.json" || rc=$?
+          node - "$RUNNER_TEMP/selected.json" "$rc" <<'CHECK'
+          const fs = require('node:fs');
+          const report=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
+          const tests=report.testResults.flatMap(f=>f.assertionResults);
+          const chosen=tests.filter(x=>!['skipped','pending','todo','disabled'].includes(x.status));
+          console.log('Verified selection',JSON.stringify({executed:chosen.length,files:report.numTotalTestSuites,passed:report.numPassedTests,failed:report.numFailedTests,excluded:tests.length-chosen.length}));
+          for(const f of report.testResults)if(f.message)console.log('Suite error',f.name.split('webmail/').at(-1),f.message.slice(0,650));
+          for(const t of chosen.filter(x=>x.status!=='passed'))console.log('Failure',t.fullName,(t.failureMessages||[]).map(x=>x.slice(0,430)).join(' '));
+          if(process.argv[3]!=='0'||!report.success||!chosen.length||chosen.length!==report.numPassedTests||chosen.some(t=>t.status!=='passed')||chosen.length!==tests.length)process.exitCode=1;
+          CHECK
+          exit "$rc"
+  check-94:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: webmail
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '68dff09e4a4ad38cde672a8dbc312fd872a1b080'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify immutable input
+        run: test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: webmail/package-lock.json
+      - run: npm ci
+      - run: npx --no-install svelte-kit sync
+      - name: TypeScript and Svelte check
+        run: npm run check
+      - name: ESLint
+        if: success() || failure()
+        run: npm run lint
+      - name: Stylelint
+        if: success() || failure()
+        run: npm run lint:css
+  docs-94:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '68dff09e4a4ad38cde672a8dbc312fd872a1b080'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Read changed UI and documentation
+        env:
+          BASE_SHA: 5f2985c2619fd70c26cac748e0665fd7bb2210f4
+          LANE_QC_BASE: 5f2985c2619fd70c26cac748e0665fd7bb2210f4
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+          git diff --check "$BASE_SHA" HEAD
+          bash scripts/guards/check-agent-context-budget.sh
+          bash scripts/guards/check-agent-docs.sh --base "$BASE_SHA"
+          bash scripts/guards/check-dox-deleted-crates.sh
+  web-observation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: '68dff09e4a4ad38cde672a8dbc312fd872a1b080'
+      - name: Verify the immutable product tree
+        run: test "$(git rev-parse HEAD)" = "68dff09e4a4ad38cde672a8dbc312fd872a1b080"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: webmail/package-lock.json
+
+      - name: Install webmail dependencies
+        working-directory: webmail
+        run: npm ci
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        working-directory: webmail
+        run: |
+          version="$(node -e "const lock = require('./package-lock.json'); console.log(lock.packages['node_modules/@playwright/test'].version)")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium
+        working-directory: webmail
+        run: npx playwright install --with-deps chromium
+
+      - name: Build the pinned production Webmail bundle
+        run: npm run build
+        working-directory: webmail
+      - name: Check ui924-browser2.mjs with a temporary SPA
+        if: success() || failure()
+        working-directory: webmail
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test ! -e ui924-browser2.mjs
+          export SJ_UI_RESULTS="$RUNNER_TEMP/sj-routes"
+          mkdir -p "$SJ_UI_RESULTS"
+          cat > ui924-browser2.mjs <<'CHECK0'
+          // Hosted acceptance for #924. Run from a built webmail/ checkout.
+          // Only disposable static assets are served on loopback. All application
+          // responses are synthetic. No mail command or real network service is allowed.
+          import assert from 'node:assert/strict';
+          import { mkdirSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { chromium } from 'playwright';
+          import { startStaticSpaServer } from './e2e/scripts/static-spa-server.mjs';
+
+          assert.equal(process.env.GITHUB_ACTIONS, 'true');
+          const output = process.env.SJ_UI_RESULTS;
+          assert.ok(output);
+          mkdirSync(output, { recursive: true });
+          const actor = 'reader@example.test';
+          const colleague = 'team@example.test';
+          const mail = 'urn:ietf:params:jmap:mail';
+          const personal = '200', shared = '3';
+          const fixtures = {
+            '320de': [320, 720, 'de', true, 'light'],
+            '390zh': [390, 844, 'zh', true, 'dark'],
+            '390en': [390, 760, 'en', true, 'light'],
+            '768zh': [768, 1024, 'zh', true, 'light'],
+            '1024en': [1024, 768, 'en', false, 'light', true],
+            '1279de': [1279, 800, 'de', false, 'dark'],
+            '1280zh': [1280, 820, 'zh', false, 'light'],
+            '1440en': [1440, 900, 'en', false, 'light'],
+          };
+          const copy = {
+            en: { locale:'en-US', all:'All Mail', archive:'Archive', choose:'Mail view', trash:'Trash',
+              range:(n,total) => '1–'+n+' of '+total, more:n => 'Load more ('+n+' remaining)', busy:'Loading...',
+              retry:'Retry', offline:/needs an internet connection/i, unavailable:/couldn.t be loaded/i,
+              empty:'No messages found', none:/^No matches\./, back:'Back to my mail', refresh:'Refresh',
+              revoked:'You no longer have access to this mailbox' },
+            zh: { locale:'zh-CN', all:'全部邮件', archive:'存档', choose:'邮件视图', trash:'已删除',
+              range:(n,total) => '第 1–'+n+' 封，共 '+total+' 封', more:n => '加载更多（还剩 '+n+' 封）', busy:'加载中...',
+              retry:'重试', offline:/需要联网/, unavailable:/加载失败/, empty:'未找到邮件', none:/^没有匹配项/,
+              back:'返回我的邮件', refresh:'刷新', revoked:'您已不再有权访问此邮箱' },
+            de: { locale:'de-DE', all:'Alle Nachrichten', archive:'Archiv', choose:'E-Mail-Ansicht', trash:'Papierkorb',
+              range:(n,total) => '1–'+n+' von '+total, more:n => 'Mehr laden (noch '+n+')', busy:'Lädt...',
+              retry:'Erneut versuchen', offline:/Internetverbindung/, unavailable:/nicht geladen werden/,
+              empty:'Keine Nachrichten gefunden', none:/^Keine Treffer\./, back:'Zurück zu meiner Mailbox',
+              refresh:'Aktualisieren', revoked:'Sie haben keinen Zugriff mehr auf dieses Postfach' },
+          };
+
+          const scenarios = [];
+          const add = (action, keys) => keys.forEach(key => scenarios.push({ action, key }));
+          add('views', Object.keys(fixtures));
+          add('search', ['320de','390zh','1440en']);
+          add('retry', ['390en','1440en']);
+          add('offline', ['390zh','1440en']);
+          add('switch', ['1440en']);
+          add('delegated', ['320de','1440en']);
+          add('stale', ['390en','1440en']);
+          add('unconfirmed', ['1440en']);
+          const result = { synthetic:true, expected:scenarios.length, cases:[] };
+          const persist = () => writeFileSync(join(output, 'ui924-accept.json'), JSON.stringify(result, null, 2));
+          const stop = condition => assert.ok(condition, 'Synthetic acceptance condition failed');
+          const byRole = (root, role, name) => root.getByRole(role, { name, exact:true });
+          const button = (root, name) => byRole(root, 'button', name);
+          const visible = loc => loc.waitFor({ state:'visible' });
+          const settle = page => page.evaluate(async () => {
+            await document.fonts.ready;
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          });
+          const message = (id, subject, tags, seen = false) => ({
+            id:String(id), threadId:String(id), mailboxIds:Object.fromEntries(tags.map(tag => [tag,true])),
+            subject, receivedAt:new Date(Date.UTC(2026, 0, 1, 0, id)).toISOString(),
+            preview:'Synthetic message preview', from:[{name:'Service desk', email:'desk@example.test'}],
+            to:[{name:'Reader', email:actor}], keywords: seen ? { '$seen':true } : {}, hasAttachment:false,
+          });
+          const archive = [message(104, 'Harbor archive', []), message(103, 'Harbor labels', ['13','16'])];
+          const own = [
+            ...archive, message(102, 'Inbox control', ['11'], true),
+            ...Array.from({ length:49 }, (_, i) => message(101-i, i===0
+              ? 'Harbor '+'LangerProjektname'.repeat(12)+' 日程备忘录'
+              : 'Harbor sent '+(i+1), ['14'], true)),
+          ];
+          // These populations are independent examples, not a substitute for the real SQL tests.
+          const trash = message(106, 'Harbor trash', ['12','13']);
+          const spam = message(105, 'Harbor spam', ['15','13']);
+          const held = message(107, 'Held marker', ['17']);
+          const unscoped = [held, trash, spam, ...own];
+          const team = [message(301, 'Team letter', ['31'], true)];
+          const folders = [
+            ['11','Inbox','inbox',1], ['12','Trash','trash',1], ['13','Finance',null,3],
+            ['14','Sent','sent',49], ['15','Spam','spam',1], ['16','Projects',null,1],
+            ['17','Quarantined',null,1],
+          ].map(([id,name,role,totalEmails]) => ({id,name,role,totalEmails,unreadEmails:0}));
+          const reads = new Set(['Reminder/get','Mailbox/get','Email/query','Email/get','SearchSnippet/get',
+            'Email/nudges','Email/bundles','QuickStep/get','SavedSearch/list','MailWork/get','Email/changes']);
+          const sessionFor = (base, action) => ({
+            apiUrl:base+'/jmap', downloadUrl:base+'/blobs', uploadUrl:base+'/blobs', eventSourceUrl:'',
+            state:'1', username:action==='unconfirmed' ? 'different@example.test' : actor,
+            capabilities:{ 'urn:ietf:params:jmap:core': {}, [mail]:{}, 'urn:setjoin:params:jmap:mail':{} },
+            accounts:{
+              [shared]:{ name:colleague, isPersonal:false, isReadOnly:true,
+                accountCapabilities:{ [mail]:{}, 'urn:setjoin:params:jmap:mail':{ delegateGrants:['read'] } } },
+              [personal]:{name:actor,isPersonal:true,accountCapabilities:{[mail]:{}}},
+            },
+            primaryAccounts:{ [mail]:personal },
+            effectiveCapabilities:{apps:{mail:true},features:{}},
+          });
+
+          let server, browser;
+          function fixture(row, base) {
+            let waiting = null;
+            const state = {
+              fault:null, revoked:false, disconnected:false,
+              hold(method, accountId=personal) {
+                stop(!waiting);
+                let release;
+                const until = new Promise(resolve => { release = resolve; });
+                const hold = { method, accountId, until, release, started:false };
+                waiting = hold;
+                return hold;
+              },
+              unblock() { waiting?.release(); waiting = null; },
+            };
+            const discovery = sessionFor(base, row.action);
+            const count = method => { row.calls[method] = (row.calls[method] || 0) + 1; };
+            const query = (account, args, call) => {
+              const {filter = {}, sort, position = 0, limit} = args;
+              stop(Number.isInteger(position) && position >= 0 && limit === 50);
+              assert.deepEqual(sort, [{property:'receivedAt',isAscending:false}]);
+              const keys = Object.keys(filter);
+              stop(keys.every(k => ['inAllMail','inArchive','inMailbox','text','from','before','after','hasKeyword','focus'].includes(k)));
+              if (filter.inAllMail !== undefined) stop(filter.inAllMail===true && account===personal && !filter.inArchive);
+              if (filter.inArchive !== undefined) stop(filter.inArchive===true && account===personal && !filter.inAllMail);
+              if(filter.inMailbox!==undefined)stop(['11','12','13','14','15','16','17','31'].includes(filter.inMailbox));
+              const event = {account:account===personal?'personal':'shared', position, limit,
+                all:filter.inAllMail===true, archive:filter.inArchive===true, tag:filter.inMailbox??null, keys:keys.sort()};
+              row.queries.push(event);
+              if (account===shared) {
+                stop(!event.all && !event.archive && filter.inMailbox==='31' && !filter.text);
+                if (state.revoked) return ['error',{type:'forbidden'},call];
+              } else {
+                stop(filter.inMailbox!=='31');
+                // No empty-filter fallback may stand in for All Mail, even briefly.
+                stop(event.all || event.archive || ['11','12','15'].includes(filter.inMailbox));
+              }
+              const selected = account===shared ? team : event.all ? own : event.archive ? archive : unscoped;
+              const selectedRows = selected.filter(m => (!filter.inMailbox || m.mailboxIds[filter.inMailbox]) &&
+                (!filter.text || m.subject.includes(filter.text)) &&
+                (!filter.from || m.from[0].email.includes(filter.from)) &&
+                (!filter.before || Date.parse(m.receivedAt)<Date.parse(filter.before)) &&
+                (!filter.after || Date.parse(m.receivedAt)>Date.parse(filter.after)) &&
+                (!filter.hasKeyword || (filter.hasKeyword==='$unseen' && !m.keywords.$seen)));
+              const ids = selectedRows.slice(position, position+limit).map(item=>item.id);
+              event.total=selectedRows.length;
+              event.count=ids.length;
+              event.first=ids[0]??null;
+              event.last=ids.at(-1)??null;
+              const fault=state.fault;
+              state.fault=null;
+              if(fault)row.faults.push(fault);
+              if(fault==='unavailable')return ['error',{type:'serverFail'},call];
+              const payload={accountId:fault==='wrong-account'?shared:account,state:'1',position,total:selectedRows.length,
+                canCalculateChanges:false,ids};
+              if(fault==='missing-ids')delete payload.ids;
+              return ['Email/query',payload,call];
+            };
+            async function response([method,args,call]) {
+              if(!reads.has(method)) { row.invalidRead=/^[A-Za-z]+\/(?:get|query|list)$/.test(method)?method:'other'; row.disallowed++; throw new Error('Unapproved method'); }
+              count(method);
+              const accountId=args.accountId;
+              if(!['Email/nudges'].includes(method))stop([personal,shared].includes(accountId));
+              if(['Email/query','Email/get','SearchSnippet/get'].includes(method) && state.disconnected)row.offlineReads++;
+              const held = waiting;
+              if(held && !held.started && held.method===method && held.accountId===accountId) {
+                held.started=true;
+                await held.until;
+                if(waiting===held)waiting=null;
+              }
+              const ok=fields=>[method,{accountId,...fields},call];
+              const rows=accountId===shared ? team : unscoped;
+              switch(method) {
+                case 'Reminder/get':{
+                  assert.deepEqual(args,{accountId:personal});
+                  return ok({list:[]});
+                }
+                case 'Mailbox/get': {
+                  const list=accountId===shared ? [{id:'31',name:'Inbox',role:'inbox',totalEmails:1,unreadEmails:0}] : folders;
+                  return ok({state:'1',list:args.properties?.length===1?list.map(({id})=>({id})):list,notFound:[]});
+                }
+                case 'Email/query':return query(accountId,args,call);
+                case 'Email/get': {
+                  stop(Array.isArray(args.ids) && args.ids.length && new Set(args.ids).size===args.ids.length);
+                  const list=rows.filter(r=>args.ids.includes(r.id)).reverse();
+                  stop(list.length===args.ids.length);
+                  row.gets.push({shared:accountId===shared,count:list.length,first:args.ids[0],last:args.ids.at(-1)});
+                  return ok({state:'1',list,notFound:[]});
+                }
+                case 'SearchSnippet/get': {
+                  stop(accountId===personal && args.filter.text && args.emailIds.length);
+                  const snippets=rows.filter(r=>args.emailIds.includes(r.id));
+                  stop(snippets.length===args.emailIds.length);
+                  row.snippets.push({all:args.filter.inAllMail===true,tag:args.filter.inMailbox??null,count:snippets.length});
+                  return ok({list:snippets.map(r=>({emailId:r.id,subject:r.subject.replace('Harbor','<mark>Harbor</mark>'),preview:r.preview})),notFound:[]});
+                }
+                case 'Email/changes':return ok({oldState:'1',newState:'1',created:[],updated:[],destroyed:[],hasMoreChanges:false});
+                case 'SavedSearch/list':return ok({list:[{id:'8',name:'Saved harbor',query:'label:Finance Harbor',position:0}]});
+                case 'Email/bundles':return ok({bundles:[],total:0});
+                case 'Email/nudges':return ok({nudges:[]});
+                case 'MailWork/get':stop(accountId===shared);return ok({list:[]});
+                case 'QuickStep/get':return ok({list:[]});
+                default:throw new Error('Missing fixture response');
+              }
+            }
+
+            state.install = async ctx => {
+              await ctx.routeWebSocket(/.*/, socket => {
+                const u = new URL(socket.url());
+                if (u.host!==new URL(base).host) row.outside++;
+                if (u.pathname!=='/jmap/ws') row.disallowed++;
+                row.sockets++;
+                // No connectToServer. The synthetic socket has no upstream.
+              });
+              await ctx.route('**/*', async route => {
+                const req=route.request(), u=new URL(req.url()), path=u.pathname, method=req.method();
+                const reply = json => route.fulfill({json,headers:{'Cache-Control':'no-store'}});
+                const deny = () => { row.disallowed++; return route.abort(); };
+                if (u.origin!==base) { row.outside++; return route.abort(); }
+                try {
+                  if (path==='/jmap' && method==='POST') {
+                    const {methodCalls,using} = req.postDataJSON();
+                    stop(Array.isArray(methodCalls) && methodCalls.length>0);
+                    stop(Array.isArray(using) && using.includes('urn:ietf:params:jmap:core'));
+                    if(methodCalls.some(([m])=>['Email/query','Email/get','Mailbox/get','SearchSnippet/get'].includes(m))) stop(using.includes(mail));
+                    const methodResponses = await Promise.all(methodCalls.map(response));
+                    return reply({methodResponses,sessionState:'1'}).catch(() => { row.cancelled++; });
+                  }
+                  if (!['GET','HEAD'].includes(method)) return deny();
+                  if (path==='/auth/me') {
+                    count('identity');
+                    return reply({email:actor,user_id:7,account_type:'member',display_name:'Reader',is_admin:false,
+                      has_mailbox:true,delegates:[],impersonating:false});
+                  }
+                  if (path==='/.well-known/jmap') { count('discovery'); return reply(discovery); }
+                  if (path==='/api/user/offline/caps') return reply({allowed:false});
+                  if (path==='/api/user/vip-senders') return reply({senders:[]});
+                  if (path==='/api/user/notification-preferences')return reply({preferences:[]});
+                  if (path==='/api/quarantine/count')return reply({count:1});
+                  if (['/terms/pending','/api/terms/pending'].includes(path))return reply([]);
+                  if (req.resourceType()==='eventsource')return route.fulfill({status:204});
+                  if (/^\/(?:api|auth|jmap|setup|events|\.well-known)\b/.test(path)) {
+                    // Unrelated shell chrome gets an inert response. Never proxy a read.
+                    count('auxiliaryReads'); return reply({});
+                  }
+                  if (req.resourceType()==='document' && path==='/inbox')return route.continue();
+                  if (path.startsWith('/_app/') || ['script','stylesheet','image','font','manifest'].includes(req.resourceType())) {
+                    return route.continue();
+                  }
+                  return deny();
+                } catch (error) {
+                  row.fixtureErrors++;
+                  row.fixtureLine ??= lineOf(error);
+                  return route.fulfill({status:400,json:{type:'syntheticFixtureMismatch'}}).catch(()=>{});
+                }
+              });
+            };
+            return state;
+          }
+
+          function lineOf(error) {
+            return Number(String(error?.stack || '').match(/ui924-browser[^/\\\s]*\.mjs:(\d+)/)?.[1] || 0);
+          }
+
+          async function inspect({action,key}) {
+            const [width,height,lang,touch,theme,forced=false] = fixtures[key];
+            const tr=copy[lang], name='all-mail-'+action+'-'+key;
+            const row={name,action,width,height,lang,touch,theme,forced,step:'setup',frames:[],controls:[],violations:[],
+              calls:{},queries:[],gets:[],snippets:[],faults:[],workers:0,sockets:0,outside:0,disallowed:0,cancelled:0,
+              fixtureErrors:0,pageErrors:0,offlineReads:0};
+            result.cases.push(row);
+            const base=server.baseUrl, f=fixture(row,base);
+            let page,ctx;
+            const mark=step=>{ row.step=step; };
+            const until=async(test,step,ms=6500)=>{
+              mark(step);
+              const end=Date.now()+ms;
+              while (!await test()) {
+                if (Date.now()>=end) throw new Error('Expected browser or wire state');
+                await new Promise(resolve => setTimeout(resolve,35));
+              }
+            };
+            const shot=async key=>{
+              if (key!=='failure')mark('frame-'+key);
+              await settle(page);
+              const filename=name+'-'+key+'.jpg';
+              assert.match(filename,/^[a-z0-9-]+\.jpg$/);
+              const metrics=await page.evaluate(()=>{
+                const visible=el=>!!el.getClientRects().length;
+                const clips=[...document.querySelectorAll('.sj-inbox,.sj-inbox__list,.sj-inbox__range,.sj-inbox__views,.sj-inbox__read-error,.sj-msglist__load-more-wrap')];
+                return { w:innerWidth,h:innerHeight,theme:document.documentElement.dataset.theme||'light',
+                  lang:document.documentElement.lang,forced:matchMedia('(forced-colors: active)').matches,
+                  coarse:matchMedia('(pointer: coarse)').matches,online:navigator.onLine,
+                  overflow:Math.max(0,document.documentElement.scrollWidth-innerWidth),
+                  clipped:clips.filter(el=>visible(el) && el.scrollWidth>el.clientWidth+2).map(el=>el.classList[0]),
+                  modal:[...document.querySelectorAll('[role=dialog]')].filter(visible).length };
+              });
+              const mask=[page.locator('.sj-avatar,.sj-user-email,.sj-inbox__shared-strip-text,.sj-mail-sidebar__shared-name'),
+                page.getByText(/@|127\.0\.0\.1/)];
+              await page.screenshot({path:join(output,filename),type:'jpeg',quality:84,animations:'disabled',caret:'hide',
+                mask,maskColor:'#9aa2b7',timeout:5500});
+              row.frames.push({filename,...metrics});
+              if (key==='failure') return;
+              stop(metrics.w===width && metrics.h===height && metrics.lang===lang && metrics.theme===theme);
+              stop(metrics.forced===forced && metrics.coarse===touch && metrics.modal===0);
+              if(metrics.overflow>1 || metrics.clipped.length)row.violations.push(key+'-overflow');
+            };
+            async function check(loc, step, focus=false) {
+              mark(step);
+              await visible(loc);
+              await loc.scrollIntoViewIfNeeded();
+              await settle(page);
+              const measure=await loc.evaluate(el=>{
+                const b=el.getBoundingClientRect(), s=getComputedStyle(el);
+                const hit=document.elementFromPoint(b.left+b.width/2,b.top+b.height/2);
+                return { w:Math.round(b.width*10)/10,h:Math.round(b.height*10)/10,
+                  hit:el.contains(hit),inside:b.left>=-1&&b.top>=-1&&b.right<=innerWidth+1&&b.bottom<=innerHeight+1,
+                  focus:el===document.activeElement,
+                  ring:el.matches(':focus-visible') && (s.boxShadow!=='none'||s.outlineStyle!=='none'&&parseFloat(s.outlineWidth)>0),
+                  outline:s.outlineStyle!=='none' && parseFloat(s.outlineWidth)>0,
+                  long:el.tagName!=='INPUT' && el.scrollWidth>el.clientWidth+2 };
+              });
+              row.controls.push({step,...measure});
+              stop(measure.hit && measure.inside && await loc.isEnabled());
+              if ((touch || width<=767) && (measure.w<44 || measure.h<44))row.violations.push(step+'-target');
+              if (measure.long)row.violations.push(step+'-clipped');
+              if(focus) {
+                stop(measure.focus);
+                if(!measure.ring || (forced&&!measure.outline))row.violations.push(step+'-focus');
+              }
+            }
+            async function keyboardFocus(loc,key) {
+              await visible(loc);
+              const measureTab = async stage => {
+                const value = await page.evaluate(() => {
+                  const current=document.activeElement;
+                  const grid=document.querySelector('[role="grid"]');
+                  const row=current?.closest('[data-vindex]');
+                  const box=grid?.getBoundingClientRect();
+                  const prev=grid?.querySelector('.sj-mailrow__subject[tabindex="0"], .sj-msglist__thread-header[tabindex="0"]');
+                  const entry=prev?.getBoundingClientRect();
+                  const target=current?.getBoundingClientRect();
+                  return {active:current?.tagName,subject:current?.matches('.sj-mailrow__subject'),inCluster:!!current?.closest('.sj-mailrow__cluster'),owner:row?.getAttribute('data-vindex'),gridY:box?.top,y:target?.top,scroll:grid?.scrollTop,entry:prev?.closest('[data-vindex]')?.getAttribute('data-vindex'),ey:entry?.top,tabIndex:current?.tabIndex,visibleStart:[...grid?.querySelectorAll('[data-vindex]')||[]].filter(r=>r.getBoundingClientRect().top >= (box?.top||0))[0]?.getAttribute('data-vindex')};
+                });
+                (row.tabTrace??=[]).push({key,stage,...value});
+              };
+              await loc.focus();
+              await measureTab('select');
+              await page.keyboard.press('Tab');
+              await measureTab('entered');
+              await page.keyboard.press('Shift+Tab');
+              await measureTab('returned');
+              if(key==='archive-focus'){
+                const [from,entry,back]=row.tabTrace.slice(-3);
+                stop(entry.active==='BUTTON' && entry.owner !== undefined && Math.abs(entry.scroll-from.scroll)<=1);
+                stop(back.active==='SELECT' && Math.abs(back.scroll-from.scroll)<=1);
+              }
+              await check(loc,key,true);
+            }
+            async function activate(loc,key,mode='pointer') {
+              if (mode==='key') {
+                await keyboardFocus(loc,key);
+                await page.keyboard.press('Enter');
+              } else {
+                await check(loc,key);
+                if (touch) await loc.tap();
+                else await loc.click();
+              }
+            }
+            try {
+              ctx=await browser.newContext({baseURL:base,viewport:{width,height},deviceScaleFactor:1,
+                locale:tr.locale,timezoneId:'UTC',colorScheme:theme,forcedColors:forced?'active':'none',reducedMotion:'reduce',
+                hasTouch:touch,isMobile:touch,serviceWorkers:'block',acceptDownloads:false});
+              ctx.setDefaultTimeout(6000);
+              ctx.on('serviceworker',()=>row.workers++);
+              await f.install(ctx);
+              await ctx.addInitScript(({base,lang,theme,actor})=>{
+                if (window.top!==window || location.origin!==base)return;
+                localStorage.setItem('locale',lang);
+                localStorage.setItem('sj-theme',theme);
+                localStorage.setItem('sj-welcome-tour:'+actor,'1');
+                const evidence={touch:0,keys:0,selectKeys:0};
+                Object.defineProperty(window,'__mailInputFacts',{value:evidence});
+                addEventListener('pointerdown',e=>{
+                  if (e.isTrusted && e.pointerType==='touch' && e.target.closest?.('.sj-inbox'))evidence.touch++;
+                },true);
+                addEventListener('keydown',e=>{
+                  if (!e.isTrusted || !e.target.closest?.('.sj-inbox'))return;
+                  evidence.keys++;
+                  if(e.target.tagName==='SELECT')evidence.selectKeys++;
+                },true);
+              },{base,lang,theme,actor});
+              page=await ctx.newPage();
+              page.on('pageerror',()=>row.pageErrors++);
+              page.on('download',d=>{row.disallowed++;void d.cancel();});
+              page.on('popup',p=>{row.disallowed++;void p.close();});
+              const route = action==='views' ? '/inbox'
+                : action==='delegated' ? '/inbox?mbx=3&folder=all' : '/inbox?folder=all';
+              mark('navigate');
+              await page.goto(route,{waitUntil:'domcontentloaded',timeout:15000});
+              const app=page.locator('.sj-inbox');
+              await visible(app);
+              const sidebar=app.locator('.sj-mail-sidebar');
+              const list=app.locator('.sj-inbox__list');
+              const grid=list.getByRole('grid');
+              const selector=byRole(list,'combobox',tr.choose);
+              const totals=list.locator('.sj-inbox__range');
+              const alert=list.getByRole('alert');
+              const errorRetry=button(alert,tr.retry);
+              const more=list.locator('.sj-msglist__load-more');
+              const input=app.locator('input[data-mail-search]');
+              const subject=n=>grid.locator('.sj-mailrow__subject').nth(n);
+              const latest=()=>row.queries.at(-1);
+              const sameCount=async n=>await grid.count()===1 && await grid.getAttribute('aria-rowcount')===String(n);
+              const matchCount=async n=>until(()=>sameCount(n),'row-count-'+n);
+              const range=async (n,total)=>{
+                await until(async()=>await sameCount(n) && await totals.count()===1 &&
+                  (await totals.innerText()).trim()===tr.range(n,total), 'range-'+n+'-'+total);
+                const q=latest();
+                stop(q.account==='personal' && q.total===total && q.position+q.count===n);
+              };
+              async function search(text,key) {
+                const q0=row.queries.length;
+                await activate(input,key+'-field');
+                await input.fill(text);
+                await input.press('Enter');
+                await until(()=>row.queries.length>q0,key+'-query');
+              }
+              async function noEmpty() {
+                stop(await app.getByText(tr.none).count()===0 && await list.getByText(tr.empty,{exact:true}).count()===0);
+                stop(await list.locator('.sj-msglist__empty').count()===0);
+              }
+              async function noPersonalChoice() {
+                stop(await button(sidebar,tr.all).count()===0 && await selector.count()===0);
+                stop(await list.getByRole('option',{name:tr.all,exact:true}).count()===0);
+              }
+              async function statusOfPersonalChoice() {
+                const wide = width>=1280;
+                if(wide)await visible(button(sidebar,tr.all));else await visible(selector);
+                const desktop=await button(sidebar,tr.all).count();
+                const compact=await selector.count();
+                assert.deepEqual([desktop,compact],wide?[1,0]:[0,1]);
+                if(compact) {
+                  const options=await selector.locator('option').evaluateAll(nodes=>nodes.map(n=>[n.value,n.textContent.trim()]));
+                  assert.deepEqual(options.filter(([id,name])=>id==='all'||name===tr.all),[['all',tr.all]]);
+                  assert.deepEqual(options.filter(([id])=>id==='archive'),[['archive',tr.archive]]);
+                }
+              }
+
+              async function exerciseViews() {
+                await visible(grid.getByText('Inbox control',{exact:true}));
+                stop(latest().tag==='11' && !latest().all);
+                await statusOfPersonalChoice();
+                await shot('inbox');
+                if(width>=1280) {
+                  await activate(button(sidebar,tr.all),'all-mail','key');
+                } else {
+                  // Real pointer on native select, then real keyboard changes. No DOM
+                  // assignment or synthetic change events.
+                  await activate(selector,'view-picker');
+                  await page.keyboard.press('Escape');
+                  await keyboardFocus(selector,'view-focus');
+                  await selector.press('End');
+                  await visible(grid.getByText('Harbor trash',{exact:true}));
+                  stop(await selector.inputValue()==='trash' && latest().tag==='12');
+                  await selector.press('ArrowUp');
+                }
+                await range(50,52);
+                stop(latest().all && !latest().tag && latest().first==='104' && latest().last==='55');
+                stop(await subject(0).innerText()==='Harbor archive' && await subject(1).innerText()==='Harbor labels');
+                stop(await grid.getByText('Harbor labels',{exact:true}).count()===1);
+                stop(!/Harbor (trash|spam)|Held marker/.test(await grid.innerText()));
+                if(width<1280)stop(await selector.inputValue()==='all');
+                else stop(await button(sidebar,tr.all).getAttribute('aria-current')==='true');
+                await check(button(list,tr.more(2)),'more-before');
+                await shot('all-first');
+                const hold=f.hold('Email/query');
+                try {
+                  await activate(more,'load-next',touch?'pointer':'key');
+                  await until(()=>hold.started,'page-awaiting-response');
+                  await visible(button(list,tr.busy));
+                  stop(await more.isDisabled());
+                  await shot('next-loading');
+                } finally { hold.release(); }
+                await range(52,52);
+                assert.deepEqual(row.queries.filter(q=>q.all).map(q=>q.position),[0,50]);
+                stop(latest().first==='54' && latest().last==='53' && await more.count()===0);
+                stop(row.gets.at(-1).count===2 && row.gets.at(-1).first==='54');
+                // Scroll the real grid. Roving row arrows intentionally open a message
+                // and can mark it read, which is outside this read-only exercise.
+                const box=await grid.boundingBox();
+                stop(box && box.height>0);
+                await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+                mark('reach-final-row');
+                const last = grid.getByText('Harbor sent 49',{exact:true});
+                let reached = false;
+                for(let screen=0;screen<22;screen++){
+                  await page.mouse.wheel(0,Math.round(box.height*0.85));
+                  await settle(page);
+                  if(!await last.count())continue;
+                  const cell=await last.boundingBox();
+                  if(cell && cell.y>=box.y-1 && cell.y+cell.height<=box.y+box.height+1){
+                    reached = true;
+                    break;
+                  }
+                }
+                stop(reached);
+                await visible(last);
+                await shot('all-end');
+                if(width>=1280)await activate(button(sidebar,tr.archive),'archive');
+                else {
+                  await keyboardFocus(selector,'archive-focus');
+                  await selector.press('ArrowUp');
+                }
+                await matchCount(2);
+                stop(latest().archive && !latest().all && latest().position===0 && latest().total===2);
+                stop(await subject(0).innerText()==='Harbor archive' && await totals.count()===0);
+                await shot('archive');
+              }
+
+              async function exerciseSearch() {
+                await range(50,52);
+                await statusOfPersonalChoice();
+                await search('Harbor','text');
+                await range(50,51);
+                stop(latest().all && latest().keys.includes('text') && latest().first==='104');
+                stop(await grid.locator('.sj-mailrow__subject mark').count()>0);
+                await shot('search-first');
+                await activate(button(list,tr.more(1)),'search-more',touch?'pointer':'key');
+                await range(51,51);
+                stop(latest().position===50 && latest().count===1 && latest().last==='53');
+                stop(row.gets.at(-1).first==='53' && row.snippets.at(-1).all && row.snippets.at(-1).count===1);
+                if(width>=1280) {
+                  await activate(sidebar.getByRole('button',{name:/^Finance\b/}),'sidebar-label');
+                  await range(1,1);
+                  stop(latest().tag==='13' && latest().all && latest().first==='103');
+                  await activate(button(sidebar,'Saved harbor'),'saved-search','key');
+                  await until(async()=>await input.inputValue()==='label:Finance Harbor','saved-filter-restored');
+                  await range(1,1);
+                  stop(latest().tag==='13' && latest().all && latest().first==='103');
+                }
+                await search('label:Finance is:unread from:desk after:2025-12-31 before:2026-01-02 Harbor','intersection');
+                await range(1,1);
+                assert.deepEqual(latest().keys,['after','before','from','hasKeyword','inAllMail','inMailbox','text']);
+                stop(latest().tag==='13' && latest().position===0 && latest().first==='103');
+                stop(await subject(0).innerText()==='Harbor labels' && row.snippets.at(-1).tag==='13');
+                await shot('narrowed');
+                await search('in:Trash Harbor','direct-trash');
+                await visible(grid.getByText('Harbor trash',{exact:true}));
+                stop(!latest().all && latest().tag==='12' && latest().first==='106');
+                await search('in:Spam Harbor','direct-spam');
+                await visible(grid.getByText('Harbor spam',{exact:true}));
+                stop(!latest().all && latest().tag==='15' && latest().first==='105');
+                await shot('explicit-spam');
+              }
+
+              async function exerciseRetry() {
+                await range(50,52);
+                f.fault='unavailable';
+                await activate(more,'failed-next');
+                await visible(errorRetry);
+                stop(tr.unavailable.test(await alert.innerText()));
+                await matchCount(50);
+                await noEmpty();
+                stop(await more.count()===0);
+                await shot('retry-page');
+                await activate(errorRetry,'retry-next',touch?'pointer':'key');
+                await range(52,52);
+                assert.deepEqual(row.queries.map(q=>q.position),[0,50,50]);
+                for(const fault of ['wrong-account','missing-ids']) {
+                  f.fault=fault;
+                  await search('Absent',fault);
+                  await visible(errorRetry);
+                  stop(tr.unavailable.test(await alert.innerText()));
+                  stop(await grid.count()===0 && await totals.count()===0);
+                  await noEmpty();
+                  await shot(fault);
+                  await activate(errorRetry,'retry-'+fault);
+                  await visible(list.getByText(tr.empty,{exact:true}));
+                  await visible(app.getByText(tr.none));
+                  stop(latest().all && latest().total===0 && latest().position===0 && await alert.count()===0);
+                }
+                await shot('confirmed-empty');
+              }
+
+              async function exerciseOffline() {
+                await range(50,52);
+                await search('Harbor','before-disconnect');
+                await range(50,51);
+                const callsBefore=[row.queries.length,row.gets.length,row.snippets.length];
+                const observed=row.calls.discovery;
+                mark('disconnect');
+                f.disconnected=true;
+                await ctx.setOffline(true);
+                await visible(errorRetry);
+                stop(!await page.evaluate(()=>navigator.onLine));
+                stop(tr.offline.test(await alert.innerText()) && await totals.count()===0 && await grid.count()===0);
+                await noEmpty();
+                await activate(input,'offline-search');
+                await input.fill('label:Finance Harbor');
+                await input.press('Enter');
+                await visible(errorRetry);
+                await activate(errorRetry,'retry-offline');
+                await shot('offline');
+                await noEmpty();
+                stop(tr.offline.test(await alert.innerText()));
+                assert.deepEqual([row.queries.length,row.gets.length,row.snippets.length],callsBefore);
+                f.disconnected=false;
+                await ctx.setOffline(false);
+                await until(()=>page.evaluate(()=>navigator.onLine),'reconnected');
+                if(await errorRetry.isVisible())await activate(errorRetry,'retry-online');
+                await range(1,1);
+                stop(row.calls.discovery>observed && row.offlineReads===0 && latest().tag==='13' && latest().all);
+                stop(await subject(0).innerText()==='Harbor labels');
+                await shot('reconnected');
+              }
+
+              async function exerciseSwitch() {
+                await range(50,52);
+                const hold=f.hold('Mailbox/get',shared);
+                try {
+                  await activate(button(sidebar,colleague),'switch-to-delegate','key');
+                  await until(()=>hold.started,'delegate-folders-pending');
+                  await noPersonalChoice();
+                  stop(await grid.count()===0 && await more.count()===0 && await totals.count()===0);
+                  stop(!/Harbor|Inbox control/.test(await list.innerText()));
+                  await shot('switching');
+                } finally { hold.release(); }
+                await visible(grid.getByText('Team letter',{exact:true}));
+                stop(latest().account==='shared' && latest().tag==='31' && !latest().all);
+                await noPersonalChoice();
+                await shot('delegated');
+                await activate(button(sidebar,tr.back),'back-to-personal','key');
+                await visible(grid.getByText('Inbox control',{exact:true}));
+                stop(latest().account==='personal' && latest().tag==='11');
+                await activate(button(sidebar,tr.all),'all-again');
+                await range(50,52);
+                await shot('personal-again');
+              }
+
+              async function exerciseDelegated() {
+                await visible(grid.getByText('Team letter',{exact:true}));
+                await noPersonalChoice();
+                stop(row.queries.length===1 && latest().account==='shared' && latest().tag==='31');
+                stop(!latest().all && !latest().archive && row.gets.length===1 && row.gets[0].shared);
+                await shot('shared-deep-link');
+                f.revoked=true;
+                await activate(button(list,tr.refresh),'refresh-shared');
+                await visible(app.getByText(tr.revoked,{exact:true}));
+                stop(await grid.count()===0 && await app.getByText('Team letter',{exact:true}).count()===0);
+                await noPersonalChoice();
+                stop(row.gets.length===1 && row.queries.every(q=>q.account==='shared' && !q.all));
+                await shot('access-removed');
+              }
+
+              async function exerciseStale() {
+                await range(50,52);
+                const hold=f.hold('SearchSnippet/get');
+                try {
+                  await search('Harbor','prior-search');
+                  await until(()=>hold.started,'prior-highlights-held');
+                  await search('Inbox','current-search');
+                  await range(1,1);
+                  stop(latest().all && latest().first==='102');
+                } finally { hold.release(); }
+                await until(()=>row.snippets.length===2,'both-snippet-responses');
+                await settle(page);
+                await range(1,1);
+                stop(await subject(0).innerText()==='Inbox control' && await alert.count()===0);
+                await shot('after-stale-snippet');
+              }
+
+              if(action==='unconfirmed') {
+                await visible(errorRetry);
+                await noEmpty();
+                stop(!row.queries.length && !row.gets.length && !row.snippets.length);
+                await activate(errorRetry,'retry-unconfirmed','key');
+                await visible(errorRetry);
+                await shot('unconfirmed');
+                stop(!row.queries.length && !row.gets.length && !row.snippets.length);
+              } else {
+                await ({views:exerciseViews, search:exerciseSearch, retry:exerciseRetry, offline:exerciseOffline,
+                  switch:exerciseSwitch, delegated:exerciseDelegated, stale:exerciseStale})[action]();
+              }
+              mark('isolation-and-controls');
+              row.input=await page.evaluate(()=>window.__mailInputFacts);
+              if(touch)stop(row.input.touch>0);
+              if(action==='views' && width<1280)stop(row.input.selectKeys>=3);
+              if(['views','search','retry','switch','offline','stale','unconfirmed'].includes(action))stop(row.input.keys>0);
+              const last=new URL(page.url());
+              stop(last.origin===base && last.pathname==='/inbox' && row.calls.identity>0 && row.calls.discovery>0);
+              stop(!row.workers && !row.outside && !row.disallowed && !row.fixtureErrors && !row.pageErrors && !row.offlineReads);
+              stop(!row.violations.length && !f.fault && row.frames.length>0);
+              mark('done');
+            } catch(error) {
+              row.failure={kind:error?.name||'Error',line:lineOf(error)};
+              if(page&&!page.isClosed())await shot('failure').catch(()=>{row.failureFrameMissing=true;});
+            } finally {
+              f.unblock();
+              await ctx?.close().catch(()=>{row.disallowed++;});
+              persist();
+              console.log(row.name,row.step,row.failure?.kind||'ok',row.violations.join(','),row.frames.length);
+            }
+          }
+
+          try {
+            server=await startStaticSpaServer({port:0});
+            const local=new URL(server.baseUrl);
+            stop(local.protocol==='http:' && local.hostname==='127.0.0.1' && local.origin===server.baseUrl);
+            browser=await chromium.launch({args:['--disable-background-networking','--disable-component-update','--no-first-run']});
+            for(const scenario of scenarios)await inspect(scenario);
+            const failed=result.cases.filter(r=>r.step!=='done' || r.failure || r.disallowed || r.outside || r.fixtureErrors ||
+              r.pageErrors || r.workers || r.offlineReads || r.violations.length || !r.frames.length);
+            result.complete=result.cases.length===result.expected &&
+              new Set(result.cases.map(r=>r.name)).size===result.expected;
+            result.failures=failed.map(r=>r.name);
+            result.passed=result.cases.length-failed.length;
+            if(!result.complete || failed.length)process.exitCode=1;
+            console.log('All Mail hosted browser verification',result.passed,result.expected,result.complete);
+          } catch(error) {
+            result.failure={kind:error?.name||'Error',line:lineOf(error)};
+            process.exitCode=1;
+          } finally {
+            persist();
+            try { await browser?.close(); } finally { await server?.close(); }
+          }
+          CHECK0
+          node ui924-browser2.mjs
+      - name: Keep only synthetic route findings and screenshots
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sj-ui94-viewport26
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 1
+          path: |
+            ${{ runner.temp }}/sj-routes/*.json
+            ${{ runner.temp }}/sj-routes/*.jpg
+  web-coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: '68dff09e4a4ad38cde672a8dbc312fd872a1b080'
+          fetch-depth: 0
+      - name: Verify the immutable product tree
+        run: test "$(git rev-parse HEAD)" = "68dff09e4a4ad38cde672a8dbc312fd872a1b080"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: webmail/package-lock.json
+
+      - name: Install webmail dependencies
+        working-directory: webmail
+        run: npm ci
+
+
+      - name: Run the Webmail coverage suite
+        working-directory: webmail
+        run: npm run test:coverage
+      - name: Enforce the changed source coverage
+        if: always()
+        env:
+          COVERAGE_BASE: '5f2985c2619fd70c26cac748e0665fd7bb2210f4'
+        run: node scripts/ci/report-changed-coverage.mjs --mode enforce
+      - name: Check selected Vitest report
+        if: always()
+        working-directory: webmail
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          import assert from 'node:assert/strict'
+          const v=JSON.parse(fs.readFileSync('test-results/vitest.json'))
+          assert(v.success && v.numTotalTests>0 && v.numTotalTests===v.numPassedTests)
+          assert(!v.numFailedTests&&!v.numPendingTests&&!v.numTodoTests)
+          console.log('All Webmail cases passed',v.numTotalTests)
+          JS
+      - name: Keep only the ordinary coverage reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sj-all-924-coverage
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            webmail/test-results/vitest.json
+            webmail/test-results/changed-coverage.json
+            webmail/coverage/coverage-summary.json
