@@ -1579,7 +1579,14 @@ describe('jmap client', () => {
 			return { started, release: () => releaseResponse() };
 		};
 
-		const verifiedWrites: Array<[string, () => Promise<unknown>]> = [
+		const guardedTaskOperations: Array<[string, () => Promise<unknown>]> = [
+			['Task/get', () => taskGet(['42'], { verify: true })],
+			['Task/query', () => taskQuery({}, 10, { verify: true })],
+			['TaskList/get', () => taskListGet({ verify: true })],
+			['TaskList/tasks', () => taskListTasks('list-1', { verify: true })],
+			['TaskAssigned/get', () => taskAssignedGet({ verify: true })],
+			['Task/set update', () => taskSet(null, { '42': { title: 'edit' } }, null)],
+			['TaskList/taskSet update', () => taskListTaskSet('list-1', null, { '42': { title: 'edit' } }, null)],
 			['Task/set', () => taskSet({ c1: { title: 'copy' } }, null, null, { verify: true })],
 			['TaskList/taskSet', () => taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true })]
 		];
@@ -1712,7 +1719,7 @@ describe('jmap client', () => {
 				.rejects.toThrow('Mismatched task scope');
 		});
 
-		it.each(verifiedWrites)('suppresses a 403 device block after auth retirement for %s', async (_method, start) => {
+		it.each(guardedTaskOperations)('suppresses a 403 device block after auth retirement for %s', async (_method, start) => {
 			deviceBlock.set({ blocked: false });
 			const body = { title: 'Forbidden', status: 403, code: 'BZ095' };
 			const { started, release } = deferredFetch({
@@ -1726,12 +1733,12 @@ describe('jmap client', () => {
 			await started;
 			resetJmapAuthContext();
 			release();
-			await expect(pending).rejects.toThrow('Operation expired');
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Request cancelled' });
 			expect(get(deviceBlock)).toEqual({ blocked: false });
 			deviceBlock.set({ blocked: false });
 		});
 
-		it.each(verifiedWrites)('suppresses a stale 401 redirect after auth retirement for %s', async (_method, start) => {
+		it.each(guardedTaskOperations)('suppresses a stale 401 redirect after auth retirement for %s', async (_method, start) => {
 			sessionStorage.clear();
 			window.location.href = '/tasks';
 			const { started, release } = deferredFetch({ ok: false, status: 401 });
@@ -1739,7 +1746,7 @@ describe('jmap client', () => {
 			await started;
 			resetJmapAuthContext();
 			release();
-			await expect(pending).rejects.toThrow('Operation expired');
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Request cancelled' });
 			expect(window.location.href).toBe('/tasks');
 			expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
 			sessionStorage.clear();
