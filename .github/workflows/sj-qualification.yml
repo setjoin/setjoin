@@ -1,0 +1,108 @@
+name: Setjoin branch checks
+run-name: Validate localized reports with daily record keys and mail policies
+on:
+  push:
+    branches: ['codex/sj-check22-reports23-unique-import']
+permissions:
+  contents: read
+  packages: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: '5'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  LANE_JOBS: '4'
+  LANE_SOURCE_SHA: '5eda502bd34dc3873438f0392889a8ce8cbc0e44'
+  GOFREE_AIRGAP_FIXTURE_ROOT: /dev/shm
+jobs:
+  ui-21-daily-record-keys-0:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: webmail
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '5eda502bd34dc3873438f0392889a8ce8cbc0e44'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify immutable input
+        run: test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: webmail/package-lock.json
+      - run: npm ci
+      - run: npx --no-install svelte-kit sync
+      - name: Exercise selected UI in UTC
+        env:
+          TZ: UTC
+        run: |
+          set -euo pipefail
+          rc=0
+          npx --no-install vitest run 'src/routes/admin/(mail)/dns/dns.test.ts' 'src/routes/admin/(mail)/dmarc/' 'src/routes/admin/(mail)/reports/' 'src/lib/i18n/' 'src/lib/components/ui/spacing-lint.test.ts' --reporter=json --outputFile="$RUNNER_TEMP/selected.json" || rc=$?
+          node - "$RUNNER_TEMP/selected.json" "$rc" <<'CHECK'
+          const fs = require('node:fs');
+          const report=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
+          const tests=report.testResults.flatMap(f=>f.assertionResults);
+          const chosen=tests.filter(x=>!['skipped','pending','todo','disabled'].includes(x.status));
+          console.log('Verified selection',JSON.stringify({executed:chosen.length,files:report.numTotalTestSuites,passed:report.numPassedTests,failed:report.numFailedTests,excluded:tests.length-chosen.length}));
+          for(const f of report.testResults)if(f.message)console.log('Suite error',f.name.split('webmail/').at(-1),f.message.slice(0,650));
+          for(const t of chosen.filter(x=>x.status!=='passed'))console.log('Failure',t.fullName,(t.failureMessages||[]).map(x=>x.slice(0,430)).join(' '));
+          if(process.argv[3]!=='0'||!report.success||!chosen.length||chosen.length!==report.numPassedTests||chosen.some(t=>t.status!=='passed')||chosen.length!==tests.length)process.exitCode=1;
+          CHECK
+          exit "$rc"
+  check-21:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: webmail
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '5eda502bd34dc3873438f0392889a8ce8cbc0e44'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify immutable input
+        run: test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: webmail/package-lock.json
+      - run: npm ci
+      - run: npx --no-install svelte-kit sync
+      - name: TypeScript and Svelte check
+        run: npm run check
+      - name: ESLint
+        if: success() || failure()
+        run: npm run lint
+      - name: Stylelint
+        if: success() || failure()
+        run: npm run lint:css
+  docs-21:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '5eda502bd34dc3873438f0392889a8ce8cbc0e44'
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Read changed UI and documentation
+        env:
+          BASE_SHA: 30783d647bd8b29a5862a4e64e1f603526666406
+          LANE_QC_BASE: 30783d647bd8b29a5862a4e64e1f603526666406
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LANE_SOURCE_SHA"
+          git diff --check "$BASE_SHA" HEAD
+          bash scripts/guards/check-agent-context-budget.sh
+          bash scripts/guards/check-agent-docs.sh --base "$BASE_SHA"
+          bash scripts/guards/check-dox-deleted-crates.sh
