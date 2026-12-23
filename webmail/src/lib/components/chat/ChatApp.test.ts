@@ -3,6 +3,8 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/sve
 import ChatApp from './ChatApp.svelte';
 import { chatStore } from '$lib/chat/store.svelte';
 import type { Conversation } from '$lib/chat/api';
+import { ChatError } from '$lib/chat/api';
+import * as jmap from '$lib/jmap/client';
 import { jmapSession } from '$lib/stores/session';
 import { user } from '$lib/stores/auth';
 import { goto } from '$app/navigation';
@@ -20,6 +22,7 @@ const createChannel = vi.fn();
 const browseChannels = vi.fn();
 const joinChannel = vi.fn();
 const openDM = vi.fn();
+const openFederatedDM = vi.fn();
 const listMessages = vi.fn();
 const sinceMessages = vi.fn();
 // A3 QoL Task 15: Composer's onMount now calls chatStore.loadScheduled() (the
@@ -43,6 +46,7 @@ vi.mock('$lib/chat/api', async () => {
 		browseChannels: (...a: unknown[]) => browseChannels(...a),
 		joinChannel: (...a: unknown[]) => joinChannel(...a),
 		openDM: (...a: unknown[]) => openDM(...a),
+		openFederatedDM: (...a: unknown[]) => openFederatedDM(...a),
 		listMessages: (...a: unknown[]) => listMessages(...a),
 		sinceMessages: (...a: unknown[]) => sinceMessages(...a),
 		listScheduled: (...a: unknown[]) => listScheduled(...a),
@@ -107,6 +111,56 @@ function conv(over: Partial<Conversation> = {}): Conversation {
 	};
 }
 
+type Dir = { id: string; displayName: string; email: string };
+const alex = { id: '43', displayName: 'Alex', email: 'alex.one@example.test' };
+const otherAlex = { id: '44', displayName: 'Alex', email: 'alex.two@example.test' };
+const members = [
+	{ userId: 42, displayName: 'Me', avatarSha256: null, role: 'member', external: false, removed: false },
+	{ userId: 43, displayName: 'Bob', avatarSha256: null, role: 'member', external: false, removed: false },
+];
+
+function verified(over: Record<string, unknown> = {}) {
+	user.set({ email: 'me@example.test', displayName: 'Me', userId: 42, isAdmin: false, hasMailbox: true, accountType: 'member' });
+	const mail = 'urn:ietf:params:jmap:mail';
+	jmapSession.set({
+		username: 'me@example.test', isGuest: false,
+		primaryAccounts: { [mail]: '71' }, accounts: { '71': { isPersonal: true } },
+		effectiveCapabilities: { apps: { chat: true, contacts: true }, features: {} }, ...over,
+	} as never);
+}
+
+function directory(source: Dir[] | (() => Promise<Dir[]>)) {
+	return vi.spyOn(jmap, 'jmapCall').mockImplementation(async () => {
+		const list = typeof source === 'function' ? await source() : source;
+		return { methodResponses: [['ContactCard/directorySearch', { accountId: '71', list }, 'people']] };
+	});
+}
+
+async function emptyChat() {
+	listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
+	render(ChatApp);
+	await screen.findByText('No channels yet');
+}
+
+async function newDm() {
+	await fireEvent.click(screen.getByText('Start a direct message'));
+	return within(await screen.findByRole('dialog'));
+}
+
+type DialogView = ReturnType<typeof within>;
+function localSubmit(dialog: DialogView) {
+	return dialog.getByRole('button', { name: 'Start conversation' });
+}
+
+async function search(dialog: DialogView, value: string) {
+	await fireEvent.input(dialog.getByRole('searchbox', { name: 'Search by name or email' }), { target: { value } });
+	await fireEvent.click(dialog.getByRole('button', { name: 'Search' }));
+}
+
+function refusal(status = 400) {
+	return new ChatError({ status, code: 'unavailable', detail: 'private details' });
+}
+
 beforeEach(() => {
 	capturedHandler = null;
 	capturedGuestHandler = null;
@@ -138,6 +192,7 @@ afterEach(() => {
 
 describe('ChatApp', () => {
 	it('renders the first-run empty state with Create / New-DM / Browse CTAs when there are no channels', async () => {
+		verified();
 		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
 		render(ChatApp);
 		await waitFor(() => expect(screen.getByText('No channels yet')).toBeTruthy());
@@ -285,6 +340,7 @@ describe('ChatApp', () => {
 	});
 
 	it('creates a channel defaulting to public visibility', async () => {
+		verified();
 		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
 		createChannel.mockResolvedValue({ channelId: 9 });
 		render(ChatApp);
@@ -297,7 +353,7 @@ describe('ChatApp', () => {
 	});
 
 	it('browse-channels dialog lists public channels and joins one', async () => {
-		user.set({ email: 'viewer@example.test', userId: 8, isAdmin: false, hasMailbox: true, accountType: 'member' });
+		verified();
 		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
 		browseChannels.mockResolvedValue([{ channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false }]);
 		joinChannel.mockResolvedValue(undefined);
@@ -310,7 +366,7 @@ describe('ChatApp', () => {
 	});
 
 	it('clears stale browse rows and offers local retry after reopening with a failed load', async () => {
-		user.set({ email: 'viewer@example.test', userId: 8, isAdmin: false, hasMailbox: true, accountType: 'member' });
+		verified();
 		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
 		browseChannels
 			.mockResolvedValueOnce([{ channelId: 5, name: 'random', topic: null, memberCount: 3, joined: false }])
@@ -337,16 +393,30 @@ describe('ChatApp', () => {
 		expect(screen.queryByText('random')).toBeNull();
 	});
 
-	it('opens a DM from numeric user ids', async () => {
-		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
-		openDM.mockResolvedValue({ channelId: 3 });
-		render(ChatApp);
-		await waitFor(() => expect(screen.getByText('No channels yet')).toBeTruthy());
-		await fireEvent.click(screen.getByText('Start a direct message'));
-		const idInput = await screen.findByLabelText('User ID(s)');
-		await fireEvent.input(idInput, { target: { value: '43' } });
-		await fireEvent.click(screen.getByText('Start conversation'));
-		await waitFor(() => expect(openDM).toHaveBeenCalledWith([43]));
+	// #901 T22. A visible directory person is a user, distinct from mailbox 71.
+	it('opens a verified DM once and keeps the selected same-name person after refusal', async () => {
+		verified();
+		const lookup = directory([alex, otherAlex]);
+		const attempt = Promise.withResolvers<{ channelId: number }>();
+		openDM.mockReturnValueOnce(attempt.promise).mockResolvedValueOnce({ channelId: 3 });
+		await emptyChat();
+		const dialog = await newDm();
+		await search(dialog, 'Alex');
+		expect(lookup).toHaveBeenCalledWith([
+			['ContactCard/directorySearch', { accountId: '71', query: 'Alex', limit: 20 }, 'people'],
+		], undefined, expect.any(AbortSignal), expect.any(Function));
+		expect(await dialog.findByRole('button', { name: /Add Alex.*alex.two@example.test/ })).toBeVisible();
+		await fireEvent.click(dialog.getByRole('button', { name: /Add Alex.*alex.one@example.test/ }));
+		const submit = localSubmit(dialog);
+		await Promise.all([fireEvent.click(submit), fireEvent.click(submit)]);
+		expect(openDM).toHaveBeenCalledTimes(1);
+		expect(openDM).toHaveBeenCalledWith([43]);
+		attempt.reject(refusal());
+		expect(await dialog.findByRole('alert')).not.toHaveTextContent('private details');
+		expect(dialog.getByRole('button', { name: /Remove Alex.*alex.one@example.test/ })).toBeVisible();
+		await fireEvent.click(localSubmit(dialog));
+		await waitFor(() => expect(openDM).toHaveBeenCalledTimes(2));
+		expect(openDM).toHaveBeenLastCalledWith([43]);
 	});
 
 	// Task 15: opening a conversation mounts MessageList + Composer in the
@@ -411,29 +481,37 @@ describe('ChatApp', () => {
 		expect(screen.queryByText('External')).toBeNull();
 	});
 
-	it('"Add people…" on a DM calls chat_dm_open with the enlarged member set and navigates there (original DM untouched)', async () => {
-		listConversations.mockResolvedValue({ conversations: [conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] })], attachmentsEnabled: true });
-		listMembers.mockResolvedValue([
-			{ userId: 42, displayName: 'Me', avatarSha256: null, role: 'member' },
-			{ userId: 43, displayName: 'Bob', avatarSha256: null, role: 'member' },
-		]);
+	it('offers the enlarged set only after all additions are verified and keeps the original DM', async () => {
+		verified();
+		const original = conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] });
+		const enlarged = conv({ channelId: 9, kind: 'group_dm', name: null, memberIds: [42, 43, 44] });
+		listConversations.mockResolvedValueOnce({ conversations: [original], attachmentsEnabled: true })
+			.mockResolvedValue({ conversations: [original, enlarged], attachmentsEnabled: true });
+		listMembers.mockResolvedValue(members);
+		directory([{ id: '43', displayName: 'Bob', email: 'bob@example.test' }, otherAlex]);
 		openDM.mockResolvedValue({ channelId: 9 });
 		render(ChatApp);
-		// ChatApp's selfUserId resolution is best-effort (no numeric-id route
-		// exists — see resolveSelfUserId's own comment) and stays unresolved
-		// here (no $lib/stores/auth mock), so the DM title includes every
-		// member, not just the counterpart; match on the substring instead.
-		await waitFor(() => expect(screen.getByText(/Bob/)).toBeTruthy());
-
-		await fireEvent.click(screen.getByText(/Bob/));
-		await waitFor(() => expect(screen.getByText('Add people…')).toBeTruthy());
-
-		await fireEvent.click(screen.getByText('Add people…'));
-		const idInput = await screen.findByLabelText('User ID(s)');
-		await fireEvent.input(idInput, { target: { value: '44' } });
-		await fireEvent.click(screen.getByText('Start conversation'));
-
+		await fireEvent.click(await screen.findByText('Bob'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Add people…' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		expect(dialog.getByText('Me')).toBeVisible();
+		expect(dialog.getByText('Bob')).toBeVisible();
+		await search(dialog, 'example.test');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex.two@example.test/ }));
+		const numeric = dialog.getByLabelText('User ID(s)');
+		for (const value of ['44,unknown', '43', '44', '999', '44,44']) {
+			await fireEvent.input(numeric, { target: { value } });
+			expect(dialog.getByRole('alert')).toBeVisible();
+			expect(localSubmit(dialog)).toBeDisabled();
+			await fireEvent.click(localSubmit(dialog));
+			expect(openDM).not.toHaveBeenCalled();
+		}
+		expect(dialog.getByRole('button', { name: /Remove Alex.*alex.two@example.test/ })).toBeVisible();
+		await fireEvent.input(numeric, { target: { value: '' } });
+		await fireEvent.click(localSubmit(dialog));
 		await waitFor(() => expect(openDM).toHaveBeenCalledWith([42, 43, 44]));
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(9));
+		expect(chatStore.conversations.find((item) => item.channelId === 2)?.memberIds).toEqual([42, 43]);
 	});
 
 	// [UX #17, whole-pipeline review] selfUserId used to be resolved by
