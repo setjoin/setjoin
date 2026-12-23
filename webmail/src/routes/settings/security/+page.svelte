@@ -1276,6 +1276,7 @@
 			<p class="sj-card-desc">{t('settings.smime.no_certs')}</p>
 			<p class="sj-smime-hint">{t('settings.smime.empty_hint')}</p>
 		{:else}
+			<!-- Keyboard users need focus here to scroll through the certificate columns. -->
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div class="sj-table-region" role="region" tabindex="0" aria-label={t('settings.smime.title')}>
 			<table class="sj-table sj-smime-table">
@@ -1472,6 +1473,7 @@
 		<p class="sj-contacts-cert-empty-title">{t('settings.contacts_certs.empty_title')}</p>
 		<p class="sj-card-desc">{t('settings.contacts_certs.empty_body')}</p>
 	{:else}
+		<!-- Keyboard users need focus here to scroll through the certificate columns. -->
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div class="sj-table-region" role="region" tabindex="0" aria-label={t('settings.contacts_certs.title')}>
 		<table class="sj-table sj-contacts-cert-table">
