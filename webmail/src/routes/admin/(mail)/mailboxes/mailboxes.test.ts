@@ -29,6 +29,7 @@ vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob }));
 
 import Page from './+page.svelte';
 
+const guarded = expect.objectContaining({ signal: expect.any(AbortSignal), stillCurrent: expect.any(Function) });
 const mailbox = {
 	id: 7, userId: 3, userEmail: 'alice@example.test', displayName: 'Primary', type: 'personal',
 	email: 'alice@example.test', domainName: 'example.test', createdAt: '2026-01-01T00:00:00Z',
@@ -37,11 +38,12 @@ const mailbox = {
 };
 
 function grantPermissions(permissions = ['domains.read', 'users.create', 'users.read', 'mail.export']) {
-	jmapSession.set({
-		accounts: {}, primaryAccounts: {}, capabilities: {
-			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions } }
-		}
-	} as never);
+	jmapSession.update((current) => {
+		if (!current) throw new Error('Expected a mounted member session');
+		return { ...current, capabilities: { ...current.capabilities,
+			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: permissions } }
+		} };
+	});
 }
 
 async function renderPage() {
@@ -59,14 +61,14 @@ describe('admin mailboxes workflows', () => {
 		vi.clearAllMocks();
 		api.list.mockResolvedValue([mailbox]);
 		api.users.mockResolvedValue([{ id: 3, email: 'alice@example.test', displayName: 'Alice' }]);
-		api.folders.mockResolvedValue([{ id: 'f1', path: 'Projects', role: null, totalCount: 4, unreadCount: 1 }]);
-		api.create.mockResolvedValue({});
+		api.folders.mockResolvedValue([{ id: 12, mailboxId: 7, name: 'Projects', path: 'Projects', role: '', totalCount: 4, unreadCount: 1 }]);
+		api.create.mockResolvedValue({ id: 77 });
 		api.update.mockResolvedValue({});
 		api.remove.mockResolvedValue({});
-		api.createFolder.mockResolvedValue({});
+		api.createFolder.mockResolvedValue({ id: 13 });
 		api.deleteFolder.mockResolvedValue({});
 		api.importMailbox.mockResolvedValue({ imported: 1, failed: [{ file: 'bad.eml', error: 'invalid' }] });
-		api.exportMailbox.mockResolvedValue(new Blob(['mail']));
+		api.exportMailbox.mockResolvedValue(new Blob(['mail'], { type: 'application/mbox' }));
 	});
 
 	afterEach(() => { resetStores(); sessionResolved.set(false); });
@@ -156,7 +158,7 @@ describe('admin mailboxes workflows', () => {
 		const search = screen.getByPlaceholderText('Search mailboxes…');
 		await fireEvent.input(search, { target: { value: 'alice' } });
 		await fireEvent.keyDown(search, { key: 'Enter' });
-		await waitFor(() => expect(api.list).toHaveBeenLastCalledWith('alice'));
+		await waitFor(() => expect(api.list).toHaveBeenLastCalledWith('alice', undefined, guarded));
 
 		await fireEvent.click(screen.getByRole('button', { name: 'New mailbox' }));
 		await fireEvent.change(screen.getByLabelText('User'), { target: { value: '3' } });
@@ -166,7 +168,7 @@ describe('admin mailboxes workflows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
 		await waitFor(() => expect(api.create).toHaveBeenCalledWith({
 			userId: 3, displayName: 'Project', email: 'project@example.test', type: 'personal', quotaBytes: 2048
-		}));
+		}, guarded));
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 		const names = screen.getAllByLabelText('Name');
@@ -174,7 +176,7 @@ describe('admin mailboxes workflows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 		await waitFor(() => expect(api.update).toHaveBeenCalledWith(7, {
 			displayName: 'Renamed', deletedPurgeDays: 30, spamPurgeDays: 14
-		}));
+		}, guarded));
 	});
 
 	it('manages folders and requires confirmation before deletion', async () => {
@@ -183,42 +185,56 @@ describe('admin mailboxes workflows', () => {
 		await waitFor(() => expect(screen.getByText('Projects')).toBeInTheDocument());
 		await fireEvent.input(screen.getByPlaceholderText('New folder name'), { target: { value: ' Finance ' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
-		await waitFor(() => expect(api.createFolder).toHaveBeenCalledWith(7, { name: 'Finance' }));
-		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete' }).at(-1)!);
-		await waitFor(() => expect(api.deleteFolder).toHaveBeenCalledWith(7, 'f1'));
+		await waitFor(() => expect(api.createFolder).toHaveBeenCalledWith(7, { name: 'Finance' }, guarded));
+		const remove = await screen.findByRole('button', { name: /Delete.*Projects/ });
+		await waitFor(() => expect(remove).toBeEnabled());
+		await fireEvent.click(remove);
+		const dialog = screen.getAllByRole('dialog').at(-1)!;
+		expect(dialog).toHaveTextContent('Projects');
+		expect(api.deleteFolder).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete folder' }));
+		await waitFor(() => expect(api.deleteFolder).toHaveBeenCalledWith(7, 12, guarded));
+		await waitFor(() => expect(screen.getAllByRole('dialog')).toHaveLength(1));
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Close' }).at(-1)!);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
 		expect(screen.getByText(/All messages will be lost/)).toBeInTheDocument();
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete' }).at(-1)!);
-		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(7));
+		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(7, guarded));
 	});
 
 	it('imports with per-file evidence and exports the selected format', async () => {
 		const { container } = await renderPage();
 		await fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+		await fireEvent.change(screen.getByLabelText('Mailbox'), { target: { value: '7' } });
 		const file = new File(['message'], 'mail.eml', { type: 'message/rfc822' });
 		const picker = container.querySelector('input[type="file"]') as HTMLInputElement;
 		Object.defineProperty(picker, 'files', { configurable: true, value: [file] });
 		await fireEvent.change(picker);
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Import' }).at(-1)!);
 		await waitFor(() => expect(screen.getByText('Imported: 1')).toBeInTheDocument());
-		expect(screen.getByText('bad.eml: invalid')).toBeInTheDocument();
+		expect(screen.getByRole('dialog')).toHaveTextContent('bad.eml');
+		expect(screen.getByRole('dialog')).not.toHaveTextContent('invalid');
+		expect(screen.getByRole('dialog')).toHaveTextContent('Failed: 1');
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Close' }).at(-1)!);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+		await fireEvent.change(screen.getByLabelText('Mailbox'), { target: { value: '7' } });
 		await fireEvent.change(screen.getByLabelText('Format'), { target: { value: 'mbox' } });
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Export' }).at(-1)!);
-		await waitFor(() => expect(api.exportMailbox).toHaveBeenCalledWith(7, 'mbox'));
-		expect(downloadBlob).toHaveBeenCalledWith(expect.any(Blob), 'export-Primary.mbox');
+		await waitFor(() => expect(api.exportMailbox).toHaveBeenCalledWith(7, 'mbox', undefined, guarded));
+		expect(downloadBlob).toHaveBeenCalledWith(expect.any(Blob), 'export-7.mbox');
 	});
 
 	it('surfaces mailbox and user-loading failures without opening unsafe flows', async () => {
 		api.list.mockRejectedValueOnce(new Error('mailbox unavailable'));
 		api.users.mockRejectedValueOnce(new Error('directory unavailable'));
-		await renderPage();
-		expect(screen.getByText('mailbox unavailable')).toBeInTheDocument();
-		expect(screen.getByText('directory unavailable')).toBeInTheDocument();
-		expect(screen.getByText('No mailboxes found.')).toBeInTheDocument();
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grantPermissions();
+		expect(await screen.findByText('Failed to load mailboxes.')).toBeVisible();
+		expect(await screen.findByText('Failed to load users.')).toBeVisible();
+		expect(screen.queryByText(/mailbox unavailable|directory unavailable/)).toBeNull();
+		expect(screen.queryByText(/No mailboxes found/)).toBeNull();
+		expect(screen.getByRole('button', { name: 'New mailbox' })).toBeDisabled();
 	});
 });

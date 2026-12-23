@@ -31,7 +31,14 @@ const secondRun = { ...run, id: 31, projectId: 10, generation: 1, state: 'failed
 const resolution = { run_id: 17, run_generation: 2, projection_digest: 'd'.repeat(64) };
 const auditFor = (runId: number) => ({ claims: [{ run_id: runId }], attestations: [], publications: [], evidence: [{ run_id: runId }, { run_id: runId }] });
 const permissions = ['exchange.assessment.read', 'exchange.assessment.audit', 'exchange.assessment.decide'];
-function grant(perms = permissions) { jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } } } } as never); }
+function grant(perms = permissions) {
+  jmapSession.update((current) => {
+    if (!current) throw new Error('Expected a mounted member session');
+    return { ...current, capabilities: { ...current.capabilities,
+      'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } }
+    } };
+  });
+}
 let mounted: { unmount: () => void } | null = null;
 async function mount() {
   mounted = await renderAsUser(Page, {}, { isAdmin: true, userId: 71 });

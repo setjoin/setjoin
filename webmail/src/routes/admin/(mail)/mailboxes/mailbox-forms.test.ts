@@ -31,11 +31,12 @@ async function openMailboxes(overrides: Record<string, unknown> = {}, response?:
 	]);
 	sessionResolved.set(true);
 	await renderAsUser(Page, {}, { isAdmin: true });
-	jmapSession.set({
-		accounts: {}, primaryAccounts: {}, capabilities: {
+	jmapSession.update((current) => {
+		if (!current) throw new Error('Expected a mounted member session');
+		return { ...current, capabilities: { ...current.capabilities,
 			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['domains.read', 'users.read', 'users.create'] } }
-		}
-	} as never);
+		} };
+	});
 	await screen.findByRole('button', { name: 'Edit' });
 	return writes;
 }
@@ -103,7 +104,8 @@ it.each(['New mailbox', 'Edit'])('keeps %s errors inside the dialog and prevents
 		type: 'about:blank', title: 'Bad Request', status: 400,
 		detail: 'invalid JSON', instance: action === 'Edit' ? '/admin/mailboxes/7' : '/admin/mailboxes'
 	}, { status: 400, headers: { 'Content-Type': 'application/problem+json' } }));
-	expect(await dialog.findByRole('alert')).toHaveTextContent('invalid JSON');
+	expect(await dialog.findByRole('alert')).toHaveTextContent('Could not confirm the mailbox change. Check the mailbox before trying again.');
+	expect(dialog.queryByText(/invalid JSON/)).not.toBeInTheDocument();
 	expect(dialog.getByLabelText('Name')).toHaveValue('Work');
 	expect(submit).toBeEnabled();
 	expect(writes).toHaveLength(1);

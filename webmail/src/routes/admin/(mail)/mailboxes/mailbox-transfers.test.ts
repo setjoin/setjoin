@@ -40,11 +40,12 @@ function baseRoutes(calls: string[]): Routes {
 }
 
 function grant(perms = permissions) {
-	jmapSession.set({
-		accounts: {}, primaryAccounts: {}, capabilities: {
+	jmapSession.update((current) => {
+		if (!current) throw new Error('Expected a mounted member session');
+		return { ...current, capabilities: { ...current.capabilities,
 			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } }
-		}
-	} as never);
+		} };
+	});
 }
 
 async function mount(perms = permissions) {

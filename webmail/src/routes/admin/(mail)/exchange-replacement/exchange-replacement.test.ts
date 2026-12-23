@@ -18,6 +18,7 @@ vi.mock('$lib/admin/client', () => ({
 }));
 import Page from './+page.svelte';
 
+const guarded = expect.objectContaining({ signal: expect.any(AbortSignal), stillCurrent: expect.any(Function) });
 const registry = {
   schemaVersion: 'setjoin.exchange.projection/v1', registryVersion: 1, catalogVersion: 1, sourceDigest: 'b'.repeat(64),
   capabilities: [{ id: 'EX-CALENDAR-VISIBILITY', category: 'calendar', outcome: { zh: '日历忙闲可见性', en: 'Calendar visibility' }, mappingMaximum: 'native', claimMaximum: 'experimental', phaseImpacts: [] }],
@@ -27,11 +28,32 @@ const project = { id: 9, domainId: 1, name: '华东 Exchange', state: 'active', 
 const run = { id: 17, projectId: 9, generation: 2, state: 'partial', supportCellId: 'EX2019-ONPREM-INITIAL', supportCellDigest: 'a'.repeat(64), registryVersion: 1, registryDigest: 'b'.repeat(64), catalogVersion: 1, collectorVersion: '1', errorCode: null, createdAt: '2026-08-23T00:00:00Z', updatedAt: '2026-08-23T00:00:00Z', completedAt: null };
 
 function grant(perms = ['exchange.assessment.read','exchange.assessment.audit']) {
-  jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } } } } as never);
+  jmapSession.update((current) => {
+    if (!current) throw new Error('Expected a mounted member session');
+    return { ...current, capabilities: { ...current.capabilities,
+      'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: perms } }
+    } };
+  });
 }
 
 describe('Exchange replacement unified admin page', () => {
-  beforeEach(() => { resetStores(); sessionResolved.set(true); setLocale('zh'); vi.clearAllMocks(); api.registry.mockResolvedValue(registry); api.projects.mockResolvedValue([project]); api.runs.mockResolvedValue([run]); });
+  beforeEach(() => {
+    resetStores();
+    sessionResolved.set(true);
+    setLocale('zh');
+    vi.clearAllMocks();
+    api.registry.mockResolvedValue(registry);
+    api.projects.mockResolvedValue([project]);
+    api.runs.mockResolvedValue([run]);
+    api.createProject.mockResolvedValue({ id: 10, domain_id: 7 });
+    api.createRun.mockResolvedValue({ id: 17, project_id: 9, generation: 2 });
+    api.transitionRun.mockResolvedValue({ id: 17, project_id: 9, generation: 3 });
+    api.decision.mockResolvedValue({ run_id: 17, capability_id: 'EX-CALENDAR-VISIBILITY', decision: 'waived', outcome_mapping: 'alternative' });
+    api.attest.mockResolvedValue({ run_id: 17, kind: 'completeness', subject_digest: 'c'.repeat(64) });
+    api.resolve.mockResolvedValue({ run_id: 17, run_generation: 2, projection_digest: 'd'.repeat(64) });
+    api.publish.mockResolvedValue({ run_id: 17, projection_digest: 'd'.repeat(64) });
+    api.delete.mockImplementation(async (project_id, input) => ({ project_id, scope: input.scope, run_id: input.runId ?? null, artifact_id: input.artifactId ?? null }));
+  });
 
   afterEach(() => { resetStores(); sessionResolved.set(false); setLocale('en'); });
 
@@ -71,7 +93,7 @@ describe('Exchange replacement unified admin page', () => {
     await fireEvent.click(screen.getByRole('button', { name: '功能结果' }));
     expect(screen.getByText('日历忙闲可见性')).toBeInTheDocument();
     expect(screen.getByText('EX-CALENDAR-VISIBILITY')).toBeInTheDocument();
-    await fireEvent.click(screen.getByRole('button', { name: 'EN' }));
+    await fireEvent.change(screen.getByLabelText('文档语言'), { target: { value: 'en' } });
     expect(screen.getByText('Calendar visibility')).toBeInTheDocument();
     rendered.unmount(); resetStores();
   });
@@ -105,7 +127,8 @@ describe('Exchange replacement unified admin page', () => {
   it('renders bounded error recovery', async () => {
     api.registry.mockRejectedValueOnce(new Error('registry unavailable'));
     const rendered = await renderAsUser(Page, {}, { isAdmin: true }); grant();
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('registry unavailable'));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('无法加载'));
+    expect(screen.queryByText(/registry unavailable/)).toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: '重试' }));
     await waitFor(() => expect(screen.getByText('评估状态')).toBeInTheDocument());
     rendered.unmount(); resetStores();
@@ -113,7 +136,7 @@ describe('Exchange replacement unified admin page', () => {
 
   it('executes every permitted assessment mutation with explicit inputs', async () => {
     const permissions = ['read','run','decide','attest','audit','publish','delete'].map((name) => `exchange.assessment.${name}`);
-    const audit = { claims: [{}], attestations: [{}], evidence: [{}, {}], publications: [] };
+    const audit = { claims: [{ run_id: 17 }], attestations: [{ run_id: 17 }], evidence: [{ run_id: 17 }, { run_id: 17 }], publications: [] };
     api.audit.mockResolvedValue(audit);
     const rendered = await renderAsUser(Page, {}, { isAdmin: true }); grant(permissions);
     await waitFor(() => expect(screen.getByRole('button', { name: '评估运行' })).toBeInTheDocument());
@@ -122,45 +145,59 @@ describe('Exchange replacement unified admin page', () => {
     await fireEvent.input(screen.getByLabelText('域 ID'), { target: { value: '7' } });
     await fireEvent.input(screen.getByLabelText('新项目名称'), { target: { value: '华南迁移' } });
     await fireEvent.click(screen.getByRole('button', { name: '创建项目' }));
-    await waitFor(() => expect(api.createProject).toHaveBeenCalledWith({ domainId: 7, name: '华南迁移' }));
+    await waitFor(() => expect(api.createProject).toHaveBeenCalledWith({ domainId: 7, name: '华南迁移' }, guarded));
 
     await fireEvent.click(screen.getByRole('button', { name: '新建运行' }));
-    await waitFor(() => expect(api.createRun).toHaveBeenCalledWith(9, expect.objectContaining({ supportCellId: 'EX2019-ONPREM-INITIAL' })));
-    await fireEvent.change(screen.getByLabelText('下一状态'), { target: { value: 'complete' } });
+    await waitFor(() => expect(api.createRun).toHaveBeenCalledWith(9, expect.objectContaining({ supportCellId: 'EX2019-ONPREM-INITIAL' }), guarded));
+    await fireEvent.change(await screen.findByLabelText('下一状态'), { target: { value: 'ready' } });
     await fireEvent.click(screen.getByRole('button', { name: '更新运行状态' }));
-    await waitFor(() => expect(api.transitionRun).toHaveBeenCalledWith(17, 2, 'complete'));
+    await waitFor(() => expect(api.transitionRun).toHaveBeenCalledWith(17, 2, 'ready', undefined, guarded));
 
-    await fireEvent.input(screen.getByLabelText('SHA-256'), { target: { value: 'c'.repeat(64) } });
+    const digestField = await screen.findByLabelText('SHA-256');
+    await fireEvent.input(digestField, { target: { value: 'C'.repeat(64) } });
+    expect(digestField).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('button', { name: '记录证明' })).toBeDisabled();
+    await fireEvent.input(digestField, { target: { value: 'c'.repeat(64) } });
     await fireEvent.click(screen.getByRole('button', { name: '记录证明' }));
-    await waitFor(() => expect(api.attest).toHaveBeenCalledWith(17, expect.objectContaining({ kind: 'completeness', subjectDigest: 'c'.repeat(64) })));
+    await waitFor(() => expect(api.attest).toHaveBeenCalledWith(17, expect.objectContaining({ kind: 'completeness', subjectDigest: 'c'.repeat(64) }), guarded));
 
     await fireEvent.click(screen.getByRole('button', { name: '映射' }));
     await fireEvent.change(screen.getByLabelText('功能'), { target: { value: 'EX-CALENDAR-VISIBILITY' } });
     await fireEvent.change(screen.getByLabelText('映射'), { target: { value: 'alternative' } });
     await fireEvent.change(screen.getByLabelText('决定'), { target: { value: 'waived' } });
     await fireEvent.input(screen.getByLabelText('原因'), { target: { value: '客户确认替代流程' } });
+    expect(screen.getByRole('button', { name: '记录决定' })).toBeDisabled();
+    await fireEvent.input(screen.getByLabelText(/豁免.*UTC/), { target: { value: '2099-02-21T13:46' } });
     await fireEvent.click(screen.getByRole('button', { name: '记录决定' }));
-    await waitFor(() => expect(api.decision).toHaveBeenCalledWith(17, expect.objectContaining({ capabilityId: 'EX-CALENDAR-VISIBILITY', outcomeMapping: 'alternative', decision: 'waived' })));
+    expect(screen.getByRole('dialog')).toHaveTextContent('华东 Exchange');
+    expect(screen.getByRole('dialog')).toHaveTextContent('#17');
+    expect(api.decision).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole('button', { name: '确认决定' }));
+    await waitFor(() => expect(api.decision).toHaveBeenCalledWith(17, expect.objectContaining({ capabilityId: 'EX-CALENDAR-VISIBILITY', outcomeMapping: 'alternative', decision: 'waived', reason: '客户确认替代流程', waiverExpiresAt: '2099-02-21T13:46:00.000Z' }), guarded));
 
     await fireEvent.click(screen.getByRole('button', { name: '文档' }));
     await fireEvent.click(screen.getByRole('button', { name: '解析声明快照' }));
-    await waitFor(() => expect(api.resolve).toHaveBeenCalledWith(17, 2));
-    expect(await screen.findByText('1 claim snapshot(s) · 2 evidence row(s)')).toBeInTheDocument();
+    await waitFor(() => expect(api.resolve).toHaveBeenCalledWith(17, 2, guarded));
+    expect(await screen.findByText('1 个声明快照 · 2 条证据')).toBeInTheDocument();
     await fireEvent.input(screen.getByLabelText('投影摘要'), { target: { value: 'd'.repeat(64) } });
     await fireEvent.click(screen.getByRole('button', { name: '发布' }));
-    await waitFor(() => expect(api.publish).toHaveBeenCalledWith(17, 'd'.repeat(64)));
+    await waitFor(() => expect(api.publish).toHaveBeenCalledWith(17, 'd'.repeat(64), guarded));
 
     await fireEvent.click(screen.getByRole('button', { name: '设置' }));
     await fireEvent.change(screen.getByLabelText('范围'), { target: { value: 'artifact' } });
     await fireEvent.input(screen.getByLabelText('制品 ID'), { target: { value: '23' } });
     await fireEvent.input(screen.getByLabelText('原因'), { target: { value: '数据主体删除请求' } });
     await fireEvent.click(screen.getByRole('button', { name: '提交删除请求' }));
-    await waitFor(() => expect(api.delete).toHaveBeenCalledWith(9, { scope: 'artifact', runId: 17, artifactId: 23, reason: '数据主体删除请求' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('华东 Exchange');
+    await fireEvent.click(screen.getByRole('button', { name: '确认删除请求' }));
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith(9, { scope: 'artifact', runId: 17, artifactId: 23, reason: '数据主体删除请求' }, guarded));
 
     await fireEvent.change(screen.getByLabelText('范围'), { target: { value: 'project' } });
     await fireEvent.input(screen.getByLabelText('原因'), { target: { value: '项目保留期结束' } });
     await fireEvent.click(screen.getByRole('button', { name: '提交删除请求' }));
-    await waitFor(() => expect(api.delete).toHaveBeenCalledWith(9, { scope: 'project', runId: undefined, artifactId: undefined, reason: '项目保留期结束' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('华东 Exchange');
+    await fireEvent.click(screen.getByRole('button', { name: '确认删除请求' }));
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith(9, { scope: 'project', runId: undefined, artifactId: undefined, reason: '项目保留期结束' }, guarded));
     rendered.unmount(); resetStores();
   });
 
@@ -182,7 +219,7 @@ describe('Exchange replacement unified admin page', () => {
   it('keeps the current project runs when an earlier lookup resolves last', async () => {
     const secondProject = { ...project, id: project.id + 1, name: '华南迁移' };
     api.projects.mockResolvedValue([project, secondProject]);
-    const currentRun = { ...run, id: 18, state: 'complete' };
+    const currentRun = { ...run, id: 18, state: 'ready' };
     const staleRun = { ...run, id: 31, projectId: secondProject.id, state: 'failed' };
     const { promise: pendingRuns, resolve } = Promise.withResolvers<Array<typeof run>>();
     api.runs.mockResolvedValueOnce([run]).mockReturnValueOnce(pendingRuns).mockResolvedValueOnce([currentRun]);
@@ -193,13 +230,13 @@ describe('Exchange replacement unified admin page', () => {
     const projectSelect = screen.getByRole('combobox', { name: '项目' });
     await fireEvent.change(projectSelect, { target: { value: String(secondProject.id) } });
     await fireEvent.change(projectSelect, { target: { value: String(project.id) } });
-    await waitFor(() => expect(screen.getByText('#18 · complete')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('#18 · ready')).toBeInTheDocument());
 
     try {
       resolve([staleRun]);
       await pendingRuns;
       await tick();
-      expect(screen.getByText('#18 · complete')).toBeInTheDocument();
+      expect(screen.getByText('#18 · ready')).toBeInTheDocument();
       expect(screen.queryByText('#31 · failed')).not.toBeInTheDocument();
     } finally {
       rendered.unmount();
