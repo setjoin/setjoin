@@ -109,6 +109,11 @@
           : ['chat'])
       : $effectiveCaps.enabledApps
   );
+  // Keep the exact in-app link while discovery runs. Never mount the Meet
+  // child (which immediately reads the list or slug) without an entitlement.
+  const guestMeetBlocked = $derived(
+    guestSession && page.url.pathname === '/meet' && !shellEnabledApps.includes('meet')
+  );
 
   // ToU remediation: pending ToU list fetched when http.ts signals remediation=="terms".
   interface PendingTou { id: number; name: string; version: number; body_md: string; require_scroll: boolean; }
@@ -266,7 +271,6 @@
   let publicRoute = $derived(
     page.url.pathname === '/' ||
     page.url.pathname === '/setup' ||
-    page.url.pathname === '/recover' ||
     page.url.pathname.startsWith('/security-event') ||
     page.url.pathname.startsWith('/guest-invite/') ||
     page.url.pathname.startsWith('/book') ||
@@ -353,7 +357,7 @@
   $effect(() => {
     if (!$authInitializing && !$authenticated && $authResolution.state === 'anonymous') {
       const p = page.url.pathname;
-      // '/' is the login page itself; /setup, /recover, /security-event, and
+      // '/' is the login page itself; /setup, /security-event, and
       // /guest-invite/* are the
       // other public landing pages — none should redirect. Redirecting '/' → '/'
       // re-fires this effect on every navigation, an infinite loop that pegs the
@@ -365,7 +369,7 @@
       // second: the guest lobby page — an authenticated visitor who lands
       // there is redirected into the app by the page itself (/meet?slug=…),
       // not by this guard.
-      if (p !== '/' && p !== '/setup' && p !== '/recover' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
+      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
     }
   });
 
@@ -422,6 +426,7 @@
     if (!$authenticated || $authInitializing) return;
     const p = page.url.pathname;
     if ($user?.accountType === 'guest') {
+      if (guestMeetBlocked && !$sessionResolved && !$jmapSession?.effectiveCapabilities) return;
       const app = appForPath(p);
       if (!app || !shellEnabledApps.includes(app)) {
         const fallback = shellEnabledApps.includes('chat') ? '/chat'
@@ -775,7 +780,11 @@
           {/if}
           <main class="sj-main-content" id="main-content" tabindex="-1">
             <svelte:boundary>
-              {@render children?.()}
+              {#if guestMeetBlocked}
+                <p role="status">{t('common.loading')}</p>
+              {:else}
+                {@render children?.()}
+              {/if}
               {#snippet failed(error, reset)}
                 <ErrorFallback
                   {error}
@@ -850,7 +859,7 @@
     <button type="button" onclick={() => void checkAuth()}>{t('common.retry')}</button>
   </main>
 {:else}
-  <!-- Unauthenticated: login, setup, recover pages render without shell -->
+  <!-- Public landing pages render without the mail shell. -->
   <svelte:element this={page.url.pathname === '/blocked' || page.url.pathname === '/security-event' ? 'div' : 'main'}
     class="sj-unauthenticated-content" tabindex="-1">
     <svelte:boundary>

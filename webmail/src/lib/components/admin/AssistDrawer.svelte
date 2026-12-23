@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { locale, t } from '$lib/i18n';
+	import { locale, localeCode, t } from '$lib/i18n';
 	import { assistComplete, asRich, type AssistMessage } from '$lib/admin/assist';
 	import { Button, IconButton, Input, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -110,6 +110,9 @@
 	async function send() {
 		const text = inputText.trim();
 		if (!text || busy) return;
+		// The selected preset disappears and the composer becomes disabled.
+		// Keep the key handler reachable while the reply is pending.
+		if (dialogEl?.contains(document.activeElement)) dialogEl.focus({ preventScroll: true });
 		const userMsg: ChatMessage = { id: nextId++, role: 'user', content: text };
 		messages = [...messages, userMsg];
 		inputText = '';
@@ -132,7 +135,13 @@
 			for (const m of messages) {
 				apiMessages.push({ role: m.role, content: m.content });
 			}
-			const resp = await assistComplete({ messages: apiMessages });
+			// The adapter includes the requested locale only with a context.
+			// Keep it static. No current page, operator or customer data belongs here.
+			const resp = await assistComplete({
+				messages: apiMessages,
+				context: 'Setjoin admin console',
+				locale: localeCode()
+			});
 			messages = [...messages, { id: nextId++, role: 'assistant', content: resp.content }];
 			statusMessage = t('admin.assist_review.confirmed') + ' ' + resp.content;
 		} catch (e: unknown) {

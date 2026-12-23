@@ -6,7 +6,7 @@
 	import { onMount } from 'svelte';
 	import { Button, Checkbox, Input, Spinner } from '$lib/components/ui';
 	import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
-	import { formatDateTime, t } from '$lib/i18n';
+	import { locale, localeCode, t } from '$lib/i18n';
 
 	interface GuestInviteDisclosure {
 		org_name: string;
@@ -26,7 +26,7 @@
 		requireSpecial: boolean;
 	}
 
-	type State = 'loading' | 'ready' | 'submitting' | 'success' | 'error';
+	type State = 'loading' | 'ready' | 'submitting' | 'success' | 'error' | 'unknown';
 
 	let viewState = $state<State>('loading');
 	let disclosure: GuestInviteDisclosure | null = $state(null);
@@ -41,17 +41,11 @@
 	const terminalInviteError = 'guest-invite-terminal';
 
 	let passwordsMatch = $derived(password === confirmPassword);
-	let passwordError = $derived(
-		password && passwordPolicy ? passwordPolicyViolation(password, passwordPolicy) : ''
-	);
-	let passwordHint = $derived(
-		passwordPolicy
-			? t('guest_accept.password_policy_hint', { min: String(passwordPolicy?.minLength ?? 8) })
-			: t('guest_accept.password_hint')
-	);
+	const requirements = $derived(passwordPolicy ? passwordRequirements(password, passwordPolicy) : []);
+	const passwordError = $derived(password ? requirements.find((rule) => !rule.met)?.error ?? '' : '');
 	let canActivate = $derived(
 		viewState === 'ready' &&
-		accepted &&
+		!!passwordPolicy && !!token && accepted &&
 		password.length > 0 &&
 		passwordError === '' &&
 		confirmPassword.length > 0 &&
@@ -76,27 +70,50 @@
 		return value as PasswordPolicy;
 	}
 
-	function passwordPolicyViolation(value: string, policy: PasswordPolicy): string {
-		if (new TextEncoder().encode(value).length > policy.maxBytes) {
-			return t('guest_accept.password_too_long', { max: String(policy.maxBytes) });
-		}
-		if ([...value].length < policy.minLength) {
-			return t('guest_accept.password_too_short', { min: String(policy.minLength) });
-		}
-		if (policy.requireUppercase && !/\p{Lu}/u.test(value)) {
-			return t('guest_accept.password_needs_uppercase');
-		}
-		if (policy.requireLowercase && !/\p{Ll}/u.test(value)) {
-			return t('guest_accept.password_needs_lowercase');
-		}
-		if (policy.requireDigit && !/\p{Nd}/u.test(value)) {
-			return t('guest_accept.password_needs_digit');
-		}
-		if (policy.requireSpecial && !/[\p{P}\p{S}]/u.test(value)) {
-			return t('guest_accept.password_needs_special');
-		}
-		return '';
+	// Keep the displayed requirements and the submission guard on one policy.
+	// validate_password checks ASCII letter, digit and punctuation ranges.
+	function passwordRequirements(value: string, policy: PasswordPolicy) {
+		const max = String(policy.maxBytes);
+		const min = String(policy.minLength);
+		const rules = [
+			{
+				label: t('guest_accept.maximum_bytes', { max }),
+				met: new TextEncoder().encode(value).length <= policy.maxBytes,
+				error: t('guest_accept.password_too_long', { max })
+			},
+			{
+				label: t('guest_accept.minimum_characters', { min }),
+				met: [...value].length >= policy.minLength,
+				error: t('guest_accept.password_too_short', { min })
+			}
+		];
+		if (policy.requireUppercase) rules.push({
+			label: t('guest_accept.uppercase'), met: /[A-Z]/.test(value), error: t('guest_accept.password_needs_uppercase')
+		});
+		if (policy.requireLowercase) rules.push({
+			label: t('guest_accept.lowercase'), met: /[a-z]/.test(value), error: t('guest_accept.password_needs_lowercase')
+		});
+		if (policy.requireDigit) rules.push({
+			label: t('guest_accept.digit'), met: /[0-9]/.test(value), error: t('guest_accept.password_needs_digit')
+		});
+		if (policy.requireSpecial) rules.push({
+			label: t('guest_accept.punctuation'),
+			met: /[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/.test(value),
+			error: t('guest_accept.password_needs_special')
+		});
+		return rules;
 	}
+
+	const expiry = $derived.by(() => {
+		void $locale;
+		const instant = Date.parse(disclosure?.expires_at ?? '');
+		if (!Number.isFinite(instant)) return t('guest_accept.expiry_unavailable');
+		const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+		const local = new Intl.DateTimeFormat(localeCode(), {
+			timeZone: zone, dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23'
+		}).format(instant);
+		return `${local} (${zone})`;
+	});
 
 	const guestAcceptEdge = createEdgeClient({
 		loginRedirect: null,
@@ -104,14 +121,13 @@
 		allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403]
 	});
 
-	function extractGuestError(error: unknown, fallback: string): string {
-		if (error && typeof error === 'object') {
-			const body = error as { error?: unknown; detail?: unknown; title?: unknown };
-			if (typeof body.error === 'string' && body.error.trim()) return body.error;
-			if (typeof body.detail === 'string' && body.detail.trim()) return body.detail;
-			if (typeof body.title === 'string' && body.title.trim()) return body.title;
-		}
-		return fallback;
+	function clearInvitation() {
+		token = '';
+		password = '';
+		confirmPassword = '';
+		accepted = false;
+		disclosure = null;
+		passwordPolicy = null;
 	}
 
 	onMount(() => {
@@ -139,10 +155,12 @@
 				await guestAcceptEdge.GET('/auth/guest-invite/accept', {
 					params: { query: { token } }
 				});
-			if (!disclosureRes.ok || disclosureError !== undefined || disclosureData === undefined) {
-				throw new Error(extractGuestError(disclosureError, t('guest_accept.load_failed')));
+			if (!disclosureRes.ok || disclosureError !== undefined || !disclosureData ||
+				typeof disclosureData.disclosure_text !== 'string' || !disclosureData.disclosure_text.trim() ||
+				typeof disclosureData.invited_email !== 'string' || !Array.isArray(disclosureData.channels)) {
+				throw new Error('Incomplete invitation disclosure');
 			}
-			disclosure = disclosureData as unknown as GuestInviteDisclosure;
+			disclosure = disclosureData;
 			const { data: policyData, error: policyError, response: policyRes } =
 				await guestAcceptEdge.GET('/auth/password-policy');
 			if (!policyRes.ok || policyError !== undefined || policyData === undefined) {
@@ -153,6 +171,7 @@
 		} catch (caught) {
 			viewState = 'error';
 			if (caught instanceof Error && caught.message === terminalInviteError) {
+				clearInvitation();
 				error = t('guest_accept.invalid');
 				errorRetryable = false;
 			} else {
@@ -164,42 +183,35 @@
 
 	async function activate(event: SubmitEvent) {
 		event.preventDefault();
-		if (!canActivate) return;
-		if (!passwordsMatch) {
-			error = t('guest_accept.password_mismatch');
-			return;
-		}
-
+		if (!canActivate || !disclosure) return;
 		viewState = 'submitting';
 		error = '';
 		try {
-			const { error: acceptError, response: acceptRes } = await guestAcceptEdge.POST(
+			const { data, error: acceptError, response } = await guestAcceptEdge.POST(
 				'/auth/guest-invite/accept',
-				{
-					body: {
-						token,
-						disclosure_accepted: true,
-						new_password: password
-					}
-				}
+				{ body: { token, disclosure_accepted: true, new_password: password } }
 			);
-			if (!acceptRes.ok || acceptError !== undefined) {
-				throw new Error(extractGuestError(acceptError, t('guest_accept.activate_failed')));
-			}
-			token = '';
-			password = '';
-			confirmPassword = '';
-			viewState = 'success';
-		} catch (caught) {
-			if (caught instanceof Error && caught.message === terminalInviteError) {
-				token = '';
-				viewState = 'error';
-				error = t('guest_accept.invalid');
-				errorRetryable = false;
+			if (response.status >= 400 && response.status < 500 && response.status !== 408) {
+				viewState = 'ready';
+				error = t('guest_accept.activate_failed');
 				return;
 			}
-			viewState = 'ready';
-			error = caught instanceof Error ? caught.message : t('guest_accept.activate_failed');
+			if (response.status !== 200 || acceptError !== undefined || !data || data.invited_email !== disclosure.invited_email ||
+				typeof data.message !== 'string' || !data.message.trim()) {
+				throw new Error('Unconfirmed activation');
+			}
+			clearInvitation();
+			viewState = 'success';
+		} catch (caught) {
+			clearInvitation();
+			errorRetryable = false;
+			if (caught instanceof Error && caught.message === terminalInviteError) {
+				viewState = 'error';
+				error = t('guest_accept.invalid');
+			} else {
+				viewState = 'unknown';
+				error = t('guest_accept.activation_unknown');
+			}
 		}
 	}
 </script>
@@ -218,13 +230,14 @@
 					<Spinner size={28} label={t('guest_accept.loading')} />
 					<p>{t('guest_accept.loading')}</p>
 				</div>
-			{:else if viewState === 'error'}
+			{:else if viewState === 'error' || viewState === 'unknown'}
 				<div class="terminal-state">
 					<div class="status-dot status-dot--danger" aria-hidden="true"></div>
 					<h1 id="guest-accept-title">
-						{t(errorRetryable ? 'guest_accept.load_error_title' : 'guest_accept.invalid_title')}
+						{t(viewState === 'unknown' ? 'guest_accept.activation_unknown_title'
+							: errorRetryable ? 'guest_accept.load_error_title' : 'guest_accept.invalid_title')}
 					</h1>
-					<p>{error}</p>
+					<p role="alert">{error}</p>
 					{#if errorRetryable}
 						<Button size="lg" onclick={loadInvite}>
 							{t('guest_accept.retry')}
@@ -260,7 +273,7 @@
 					</div>
 					<div>
 						<span>{t('guest_accept.expires')}</span>
-						<strong>{formatDateTime(disclosure.expires_at)}</strong>
+						<strong>{expiry}</strong>
 					</div>
 					{#if disclosure.channels.length > 0}
 						<div>
@@ -276,10 +289,23 @@
 				</div>
 
 				<form onsubmit={activate}>
+					<div class="password-rules">
+						<h2 id="guest-requirements-title">{t('guest_accept.requirements')}</h2>
+						<ul id="guest-requirements" aria-labelledby="guest-requirements-title">
+							{#each requirements as rule (rule.label)}
+								<li>
+									<span>{rule.label}</span>
+									{#if password}
+										<strong class:met={rule.met}>{t(rule.met ? 'guest_accept.met' : 'guest_accept.needed')}</strong>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					</div>
 					<Input
 						id="guest-password"
 						label={t('guest_accept.password')}
-						hint={passwordHint}
+						aria-details="guest-requirements"
 						error={passwordError || undefined}
 						type="password"
 						autocomplete="new-password"
@@ -337,7 +363,9 @@
 
 	.guest-accept-column {
 		width: 100%;
-		max-width: 560px;
+		min-width: 0;
+		max-width: var(--dialog-width-wide);
+		overflow-wrap: anywhere;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
@@ -448,7 +476,8 @@
 	.disclosure {
 		padding: var(--space-4);
 		margin-bottom: var(--space-5);
-		border-left: var(--space-1) solid var(--info-solid);
+		border: 1px solid var(--border-subtle);
+		border-radius: var(--radius-md);
 		background: var(--info-bg);
 	}
 
@@ -463,6 +492,48 @@
 		color: var(--info-fg);
 		font-size: var(--text-sm);
 		line-height: var(--leading-relaxed);
+		white-space: pre-wrap;
+	}
+
+	.password-rules h2 {
+		margin: 0 0 var(--space-2);
+		font-size: var(--text-md);
+		color: var(--text-primary);
+	}
+	.password-rules ul {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+		gap: var(--space-1) var(--space-4);
+	}
+	.password-rules li {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		gap: var(--space-1);
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+	}
+	.password-rules strong {
+		color: var(--danger-fg);
+		font-weight: var(--weight-medium);
+	}
+	.password-rules .met {
+		color: var(--success-fg);
+	}
+	.guest-accept-card :global(.sj-check) {
+		min-height: var(--touch-target-min);
+		width: 100%;
+	}
+	.guest-accept-card :global(.sj-check__box) {
+		flex-shrink: 0;
+	}
+	.guest-accept-card :global(.sj-field),
+	.guest-accept-card :global(.sj-input) {
+		min-width: 0;
+		max-width: 100%;
 	}
 
 	form {
@@ -482,7 +553,6 @@
 
 	.loading,
 	.terminal-state {
-		min-height: 280px;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
@@ -506,8 +576,12 @@
 		}
 
 		.invite-facts div {
-			grid-template-columns: 1fr;
+			grid-template-columns: minmax(0, 1fr);
 			gap: var(--space-1);
 		}
+	}
+
+	@media (forced-colors: active) {
+		.guest-accept-card, .disclosure, .invite-facts { border-color: ButtonBorder; }
 	}
 </style>

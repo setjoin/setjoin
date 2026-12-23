@@ -223,6 +223,8 @@ describe('authenticated my-roles entry', () => {
 		await fireEvent.click(trigger);
 		const drawer = await screen.findByRole('dialog');
 		expect(drawer).toHaveFocus();
+		const signOut = within(drawer).getByRole('button', { name: 'Sign out' });
+		expect(signOut).toHaveTextContent('Sign out');
 		await fireEvent.keyDown(drawer, { key: 'Escape' });
 		await tick();
 		expect(trigger).toHaveFocus();

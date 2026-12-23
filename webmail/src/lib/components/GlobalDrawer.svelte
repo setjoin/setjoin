@@ -138,7 +138,7 @@
 				<Icon name="Settings" size={17} strokeWidth={1.75} />
 				<span>{t('app.settings')}</span>
 				{#if settingsBadge > 0}
-					<span class="sj-drawer-badge" data-testid="settings-drawer-badge">
+					<span class="sj-drawer-badge" data-testid="settings-drawer-badge" aria-hidden="true">
 						{settingsBadge > 99 ? '99+' : settingsBadge}
 					</span>
 				{/if}

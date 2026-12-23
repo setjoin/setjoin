@@ -1,86 +1,131 @@
 <svelte:options runes={true} />
 
-<!--
-	/book/confirm — the PUBLIC email-verification + cancel landing (feature #6).
-	?token=<verify token> completes the double opt-in (creates the calendar
-	event + sends the iTIP invite server-side). ?cancel=<cancel token> cancels
-	an already-confirmed booking. Standalone: no app shell, no session/JMAP
-	fetch. The raw cancel token is only ever seen here (from the confirm
-	response) or via a link the booker saved — nothing else on this surface
-	exposes it (see internal/booking/public.go's handleConfirm).
--->
+<!-- A verification link completes the double opt-in. A cancellation link
+     opens review only. Neither landing has a booking-details read API. -->
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { page } from '$app/state';
-	import { Card, Button } from '$lib/components/ui';
+	import { Card, Button, Dialog } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { confirmBooking, cancelBooking, BookingTokenInvalidError } from '$lib/api/publicBooking';
+	import type { TransportError } from '$lib/errors';
+	import {
+		confirmBooking, cancelBooking, BookingSlotGoneError, BookingTokenInvalidError, BookingNotFoundError
+	} from '$lib/api/publicBooking';
 
-	type Status = 'confirming' | 'confirmed' | 'cancelling' | 'cancelled' | 'invalid';
+	const phases = {
+		confirming: ['booking.public.confirmTitle', 'booking.public.confirming'],
+		confirmed: ['booking.public.confirmedTitle', 'booking.public.confirmed'],
+		cancelReady: ['booking.public.reviewTitle', 'booking.public.notCancelled'],
+		cancelling: ['booking.public.cancellingTitle', 'booking.public.cancelling'],
+		cancelled: ['booking.public.cancelledTitle', 'booking.public.cancelled'],
+		invalid: ['booking.public.invalidTitle', 'booking.public.tokenInvalid'],
+		unusable: ['booking.public.invalidTitle', 'booking.public.invalidHelp'],
+		unavailable: ['booking.public.unavailableTitle', 'booking.public.unavailable'],
+		slotGone: ['booking.public.slotUnavailableTitle', 'booking.public.slotUnavailable'],
+		unknown: ['booking.public.unknownTitle', 'booking.public.linkUnknown']
+	} as const;
+	type Status = keyof typeof phases;
 	let status = $state<Status>('confirming');
 	let cancelToken = $state('');
+	let reviewing = $state(false);
+	const cancelButtonId = $props.id();
+	const title = $derived(t(reviewing ? 'booking.public.reviewTitle' : phases[status][0]));
+	let active = true;
 
-	onMount(async () => {
-		const verifyToken = page.url.searchParams.get('token');
-		const cancelParam = page.url.searchParams.get('cancel');
+	function failure(error: unknown): Status {
+		if (error instanceof BookingTokenInvalidError) return 'invalid';
+		if (error instanceof BookingSlotGoneError) return 'slotGone';
+		const code = (error as TransportError | null)?.status;
+		if (error instanceof BookingNotFoundError || code === 404 || code === 409) return 'unusable';
+		return code && code >= 400 && code < 500 && code !== 408 ? 'unavailable' : 'unknown';
+	}
 
-		if (cancelParam) {
-			status = 'cancelling';
-			try {
-				await cancelBooking(cancelParam);
-				status = 'cancelled';
-			} catch (e) {
-				status = e instanceof BookingTokenInvalidError ? 'invalid' : 'invalid';
-			}
-			return;
-		}
-
-		if (!verifyToken) {
+	onMount(() => {
+		const verify = page.url.searchParams.getAll('token');
+		const cancel = page.url.searchParams.getAll('cancel');
+		// Capture once before any action. A reload must not replay a write.
+		if (verify.length || cancel.length) history.replaceState(history.state, '', location.pathname);
+		if (verify.length + cancel.length !== 1 || !(verify[0] ?? cancel[0])?.trim()) {
 			status = 'invalid';
-			return;
-		}
-		try {
-			const result = await confirmBooking(verifyToken);
-			cancelToken = result.cancelToken ?? '';
-			status = 'confirmed';
-		} catch {
-			status = 'invalid';
+		} else if (cancel.length) {
+			cancelToken = cancel[0];
+			status = 'cancelReady';
+			reviewing = true;
+		} else {
+			void verifyBooking(verify[0]);
 		}
 	});
 
+	onDestroy(() => {
+		active = false;
+		cancelToken = '';
+	});
+
+	async function verifyBooking(token: string) {
+		try {
+			const result = await confirmBooking(token);
+			if (!active) return;
+			cancelToken = result.cancelToken ?? '';
+			status = 'confirmed';
+		} catch (error) {
+			if (active) status = failure(error);
+		}
+	}
+
+	async function dismissReview() {
+		reviewing = false;
+		// A direct email landing has no previously focused trigger to restore.
+		await tick();
+		document.getElementById(cancelButtonId)?.focus();
+	}
+
 	async function cancelNow() {
-		if (!cancelToken) return;
+		if (!reviewing || !cancelToken) return;
+		const target = cancelToken;
+		reviewing = false;
+		cancelToken = '';
 		status = 'cancelling';
 		try {
-			await cancelBooking(cancelToken);
-			status = 'cancelled';
-		} catch {
-			status = 'invalid';
+			await cancelBooking(target);
+			if (active) status = 'cancelled';
+		} catch (error) {
+			if (active) status = failure(error);
 		}
 	}
 </script>
 
+<svelte:head>
+	<meta name="referrer" content="no-referrer" />
+</svelte:head>
 
 <div class="sj-confirm-page">
 	<div class="sj-confirm-inner">
 		<Card>
-			<div role="status" aria-live="polite">
-				{#if status === 'confirming' || status === 'cancelling'}
-					<p>{t('booking.public.confirming')}</p>
-				{:else if status === 'confirmed'}
-					<p class="sj-confirm-ok">{t('booking.public.confirmed')}</p>
-					{#if cancelToken}
-						<Button variant="ghost" size="sm" onclick={cancelNow}>{t('booking.public.cancelBooking')}</Button>
-					{/if}
-				{:else if status === 'cancelled'}
-					<p>{t('booking.public.cancelled')}</p>
-				{:else}
-					<p class="sj-confirm-error">{t('booking.public.tokenInvalid')}</p>
+			<h1>{title}</h1>
+			<div role="status" aria-live="polite" aria-atomic="true">
+				<p>{t(phases[status][1])}</p>
+				{#if status === 'invalid'}
+					<p>{t('booking.public.invalidHelp')}</p>
+				{:else if status === 'confirmed' && !cancelToken}
+					<p>{t('booking.public.noCancel')}</p>
 				{/if}
 			</div>
+			{#if cancelToken}
+				<Button id={cancelButtonId} variant="secondary" aria-haspopup="dialog" onclick={() => (reviewing = true)}>
+					{t('booking.public.cancelBooking')}
+				</Button>
+			{/if}
 		</Card>
 	</div>
+	<Dialog open={reviewing} title={t('booking.public.reviewTitle')} onClose={dismissReview}>
+		<p>{t(status === 'confirmed' ? 'booking.public.reviewConfirmed' : 'booking.public.reviewEmail')}</p>
+		<p>{t('booking.public.cancelConsequence')}</p>
+		{#snippet footer()}
+			<Button variant="secondary" onclick={dismissReview}>{t('booking.public.goBack')}</Button>
+			<Button variant="danger" onclick={cancelNow}>{t('booking.public.confirmCancel')}</Button>
+		{/snippet}
+	</Dialog>
 </div>
 
 <style>
@@ -92,15 +137,34 @@
 		background: var(--surface-page);
 	}
 	.sj-confirm-inner {
-		max-width: 420px;
+		max-width: var(--dialog-width);
 		width: 100%;
-		padding: 16px;
+		padding: var(--space-4);
+		color: var(--text-secondary);
+		line-height: var(--leading-normal);
+		overflow-wrap: anywhere;
 	}
-	.sj-confirm-ok {
+	.sj-confirm-inner h1 {
+		margin: 0;
+		font-size: var(--text-xl);
+		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
-		font-weight: 500;
 	}
-	.sj-confirm-error {
-		color: var(--danger-fg);
+	.sj-confirm-page :global(.sj-dialog__footer) {
+		flex-wrap: wrap;
+	}
+	.sj-confirm-page :global(.sj-dialog__footer .sj-btn) {
+		white-space: normal;
+		overflow-wrap: anywhere;
+		height: auto;
+		min-height: var(--control-height);
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-confirm-page :global(.sj-dialog__footer .sj-btn),
+		.sj-confirm-page :global(.sj-dialog__close) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
 	}
 </style>
