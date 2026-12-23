@@ -4,15 +4,6 @@ import OfflinePolicyEditor from './OfflinePolicyEditor.svelte';
 import * as client from '$lib/admin/client';
 import type { OfflinePolicy } from '$lib/admin/client';
 import { e5ui } from '$lib/offline/e5ui.svelte';
-import { adminFetch } from '$lib/admin/transport';
-
-// The E5 preview loader posts through the admin transport; the mock is
-// configured per test below. $lib/admin/client re-exports the same module.
-vi.mock('$lib/admin/transport', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, adminFetch: vi.fn() };
-});
-
 const base: OfflinePolicy = { id: 1, name: 'Default (global)', scope_type: 'global',
   scope_id: null, enabled: false, max_offline_days: 30, require_approval: true,
   background_sync_allowed: true, automatic_network_max: 'unmetered', attachment_prefetch_max: 'never',
@@ -94,15 +85,16 @@ describe('OfflinePolicyEditor', () => {
   });
 });
 
-describe('OfflinePolicyEditor — E5 gated server-resolved preview loader (R4)', () => {
+describe('OfflinePolicyEditor — authorized server-resolved preview loader (R4)', () => {
   afterEach(() => {
     e5ui.__resetForTests();
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
   const previewEnvelope = (): unknown => ({
     mailboxId: '42',
-    deviceId: 'dev-1',
+    deviceId: '22',
     projection: {
       allowed: true,
       approvalState: 'approved',
@@ -125,14 +117,19 @@ describe('OfflinePolicyEditor — E5 gated server-resolved preview loader (R4)',
     policies: OfflinePolicy[],
     respond: { ok: boolean; status: number; json?: () => Promise<unknown> },
   ) {
-    vi.mocked(adminFetch).mockResolvedValue({
-      ok: respond.ok,
+    const refusal = {
+      status: 403, title: 'Forbidden', instance: '/admin/offline/policy-preview',
+      type: 'https://setjoin.com/problems/reducer/bz002', code: 'BZ002', detail: 'access denied',
+      retryable: false, remediation: 'Complete the required authorization, approval, or recovery step before retrying.'
+    };
+    const payload = respond.json ? await respond.json() : respond.status === 403 ? refusal : {};
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(payload, {
       status: respond.status,
-      json: respond.json ?? (async () => ({})),
-    } as unknown as Response);
-    const r = render(OfflinePolicyEditor, { policies, loading: false, error: '' });
-    await fireEvent.input(r.getByTestId('e5-preview-user'), { target: { value: 'u-1' } });
-    await fireEvent.input(r.getByTestId('e5-preview-device'), { target: { value: 'dev-1' } });
+      headers: { 'Content-Type': respond.ok ? 'application/json' : 'application/problem+json' }
+    })));
+    const r = render(OfflinePolicyEditor, { policies, loading: false, error: '', isCurrent: () => true });
+    await fireEvent.input(r.getByTestId('e5-preview-user'), { target: { value: '42' } });
+    await fireEvent.input(r.getByTestId('e5-preview-device'), { target: { value: '22' } });
     await fireEvent.click(r.getByTestId('e5-preview-run'));
     return r;
   }
@@ -141,12 +138,13 @@ describe('OfflinePolicyEditor — E5 gated server-resolved preview loader (R4)',
     const r = await runPreviewFor([base], { ok: true, status: 200, json: async () => previewEnvelope() });
     // The loader announces the honest outcome through the preview's live region.
     await vi.waitFor(() => expect(r.getByTestId('e5-preview-live').textContent).toBe('Preview loaded.'));
-    expect(adminFetch).toHaveBeenCalledTimes(1);
-    const [path, init] = vi.mocked(adminFetch).mock.calls[0];
-    expect(path).toBe('/admin/offline/policy-preview');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [path, init] = vi.mocked(fetch).mock.calls[0];
+    expect(path).toBe('/api/admin/offline/policy-preview');
     expect(init?.method).toBe('POST');
-    expect(JSON.parse(String(init?.body))).toEqual({ targetUserId: 'u-1', deviceId: 'dev-1' });
-    // The gated preview block renders above the policy list while the program is active.
+    expect(JSON.parse(String(init?.body))).toEqual({ targetUserId: '42', deviceId: '22' });
+    // The local native cache state does not decide preview access for another device.
+    expect(e5ui.active).toBe(false);
     expect(r.getByTestId('e5-admin-preview')).toBeTruthy();
   });
 

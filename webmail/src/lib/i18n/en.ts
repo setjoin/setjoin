@@ -3775,6 +3775,16 @@ const en: Record<string, string> = {
   "offline.e5.settings.crossed.attachment_metered_wait":
     "Automatic attachment download waits for an unmetered network.",
   "offline.e5.settings.crossed.link_metered": "You’re on a metered network right now.",
+  "offline.e5.admin.target_id_hint": "Positive numeric ID without leading zeros.",
+  "offline.e5.admin.target_user_required": "Enter a user ID.",
+  "offline.e5.admin.target_user_invalid": "User ID must be a positive whole number without leading zeros.",
+  "offline.e5.admin.target_device_required": "Enter a device ID.",
+  "offline.e5.admin.target_device_invalid": "Device ID must be a positive whole number without leading zeros.",
+  "offline.e5.admin.invalid_target": "Enter positive numeric user and device IDs without leading zeros.",
+  "offline.e5.admin.target_rejected": "This user and device pair was rejected. Check both IDs and try again.",
+  "offline.e5.admin.preview_retry": "Try preview again",
+  "offline.e5.admin.preview_status": "Preview status",
+  "offline.e5.admin.stale_notice_label": "Notice",
   "offline.e5.admin.preview_title": "Sync policy preview",
   "offline.e5.admin.preview_hint":
     "Server-resolved for one user and device. The client never recomputes policy.",

@@ -3833,6 +3833,16 @@ const de: Record<string, string> = {
   "offline.e5.settings.crossed.attachment_metered_wait":
     "Automatischer Anhang-Download wartet auf ein nicht getaktetes Netzwerk.",
   "offline.e5.settings.crossed.link_metered": "Sie sind derzeit in einem getakteten Netzwerk.",
+  "offline.e5.admin.target_id_hint": "Positive numerische ID ohne führende Nullen.",
+  "offline.e5.admin.target_user_required": "Geben Sie eine Benutzer-ID ein.",
+  "offline.e5.admin.target_user_invalid": "Die Benutzer-ID muss eine positive ganze Zahl ohne führende Nullen sein.",
+  "offline.e5.admin.target_device_required": "Geben Sie eine Geräte-ID ein.",
+  "offline.e5.admin.target_device_invalid": "Die Geräte-ID muss eine positive ganze Zahl ohne führende Nullen sein.",
+  "offline.e5.admin.invalid_target": "Geben Sie positive numerische Benutzer- und Geräte-IDs ohne führende Nullen ein.",
+  "offline.e5.admin.target_rejected": "Dieses Benutzer-Geräte-Paar wurde abgelehnt. Prüfen Sie beide IDs und versuchen Sie es erneut.",
+  "offline.e5.admin.preview_retry": "Vorschau erneut versuchen",
+  "offline.e5.admin.preview_status": "Vorschau-Status",
+  "offline.e5.admin.stale_notice_label": "Hinweis",
   "offline.e5.admin.preview_title": "Sync-Richtlinien-Vorschau",
   "offline.e5.admin.preview_hint":
     "Serverseitig aufgelöst für einen Benutzer und ein Gerät. Der Client berechnet keine Richtlinie nach.",

@@ -18,9 +18,6 @@
 		"padding: 8px 0",
 		"padding: 8px 10px"
 	],
-	"lib/admin/offline/OfflinePolicyPreview.svelte": [
-		"min-height: 44px"
-	],
 	"lib/admin/offline/PrecedenceExplainer.svelte": [
 		"gap: 12px",
 		"gap: 4px",

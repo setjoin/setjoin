@@ -124,6 +124,7 @@
 		const current = () => generation === epoch && !locked;
 		return {
 			isCurrent: () => current() && !!access?.write && deviceState === 'ready' && activeTab === 'devices',
+			policyCurrent: () => current() && !!access?.policies && policyState === 'ready' && activeTab === 'policies',
 			policies: () => { if (current() && policyState === 'ready') void load('policies', true); },
 			devices: () => {
 				if (!current() || busy || deviceState !== 'ready') return;
@@ -198,7 +199,7 @@
 			<ErrorFallback title={t('admin.offline_review.parent_error_title')} description={t('admin.offline_review.parent_error_body')} onRetry={() => void load(activeTab, true)} surface="admin" />
 		{:else if activeTab === 'policies'}
 			{#key epoch}
-				<OfflinePolicyEditor {policies} loading={false} error="" onRetry={actions.policies} onSaved={actions.policies} />
+				<OfflinePolicyEditor {policies} loading={false} error="" onRetry={actions.policies} onSaved={actions.policies} isCurrent={actions.policyCurrent} onDenied={actions.onDenied} />
 			{/key}
 		{:else}
 			{#key epoch}

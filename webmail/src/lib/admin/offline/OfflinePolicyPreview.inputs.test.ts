@@ -35,7 +35,8 @@ afterEach(() => {
 });
 describe('OfflinePolicyPreview inputs and lifetime', () => {
   it('accepts canonical positive int64 strings and rejects invalid text without a request', async () => {
-    const load = vi.fn<Load>(async () => envelope('2002', 'pol-max'));
+    const reply = deferred<unknown>();
+    const load = vi.fn<Load>(() => reply.promise);
     const r = setup(load);
     const user = r.getByTestId('e5-preview-user');
     const device = r.getByTestId('e5-preview-device');
@@ -52,6 +53,7 @@ describe('OfflinePolicyPreview inputs and lifetime', () => {
     expect(load.mock.calls[0][0]).toEqual({ targetUserId: '9223372036854775807', deviceId: '9223372036854775807' });
     expect(load.mock.calls[0][1].aborted).toBe(false);
     expect(load.mock.calls[0][2]()).toBe(true);
+    reply.resolve(envelope('9223372036854775807', 'pol-max'));
     await vi.waitFor(() => expect(r.queryByTestId('e5-preview-facts')).not.toBeNull());
   });
   it('clears a slow load on field clear, keeps an editable focused field, and drops late data', async () => {

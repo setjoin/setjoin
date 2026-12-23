@@ -28,14 +28,16 @@
 	import PrincipalPicker from '$lib/components/admin/PrincipalPicker.svelte';
 	import OfflinePolicyPreview from './OfflinePolicyPreview.svelte';
 	import { AUTOMATIC_NETWORK_VALUES, ATTACHMENT_PREFETCH_VALUES } from '$lib/offline/e5Settings';
-	import { adminFetch } from '$lib/admin/transport';
+	import { loadOfflinePreview } from './previewRequest';
 
-	let { policies, loading, error, onRetry, onSaved }: {
+	let { policies, loading, error, onRetry, onSaved, isCurrent, onDenied }: {
 		policies: OfflinePolicy[];
 		loading: boolean;
 		error: string;
 		onRetry?: () => void;
 		onSaved?: () => void;
+		isCurrent?: () => boolean;
+		onDenied?: () => void;
 	} = $props();
 
 	$locale; // reactive on locale switch
@@ -211,18 +213,12 @@
 		{ value: 'user',   label: t('admin.offline.scope.user') },
 	]);
 
-	async function loadSyncPolicyPreview(target: { targetUserId: string; deviceId: string }): Promise<unknown> {
-		const res = await adminFetch('/admin/offline/policy-preview', {
-			method: 'POST',
-			allowStatuses: [401, 403],
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ targetUserId: target.targetUserId, deviceId: target.deviceId }),
-		});
-		if (!res.ok) {
-			if (res.status === 403 || res.status === 401) throw { forbidden: true };
-			throw { forbidden: false };
-		}
-		return res.json();
+	function loadSyncPolicyPreview(
+		target: { targetUserId: string; deviceId: string },
+		signal: AbortSignal,
+		current: () => boolean
+	) {
+		return loadOfflinePreview(target, signal, current, () => onDenied?.());
 	}
 </script>
 
@@ -232,7 +228,9 @@
 <!-- Precedence explainer above the list -->
 <PrecedenceExplainer />
 
-<OfflinePolicyPreview load={loadSyncPolicyPreview} />
+{#if !loading && !error && isCurrent?.()}
+	<OfflinePolicyPreview load={loadSyncPolicyPreview} {isCurrent} />
+{/if}
 
 <!-- Error banner -->
 {#if error}
