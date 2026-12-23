@@ -14,16 +14,22 @@ const viewports = [{ width: 320, height: 568 }, { width: 390, height: 844 }, { w
 const mboxReply = ['From MAILER-DAEMON Mon Jan 01 00:00:00 2024', `From: ${displayName} <${mailboxB}>`, 'To: Synthetic Recipient <recipient@example.test>', `Subject: ${mboxSubject}`, 'Date: Mon, 01 Jan 2024 00:00:00 +0000', '', mboxBody, ''].join('\r\n');
 
 type Observed = { external: string[]; searches: string[]; exports: string[]; mutations: string[] };
+const compactViewport = { width: 390, height: 844 } as const;
+const compactProfiles = [
+  { name: 'German', locale: 'de', title: 'Postfachverwaltung', importName: 'Importieren', exportName: 'Exportieren', theme: 'system', leafName: 'german.eml' },
+  { name: 'Chinese', locale: 'zh', title: '邮箱管理', importName: '导入', exportName: '导出', theme: 'system', leafName: 'chinese.eml' },
+  { name: 'dark', locale: 'en', title: 'Mailboxes', importName: 'Import', exportName: 'Export', theme: 'dark', leafName: 'dark.eml' },
+] as const;
 
-async function installSyntheticAdmin(page: Page): Promise<Observed> {
+async function installSyntheticAdmin(page: Page, profile: { locale?: string; theme?: string } = {}): Promise<Observed> {
   const baseURL = test.info().project.use.baseURL;
   if (!baseURL) throw new Error('Missing project baseURL');
   const origin = new URL(baseURL).origin;
-  await page.addInitScript((locale) => {
-    localStorage.setItem('locale', locale);
-    localStorage.setItem('sj-theme', 'system');
+  await page.addInitScript((prefs) => {
+    localStorage.setItem('locale', prefs.locale);
+    localStorage.setItem('sj-theme', prefs.theme);
     localStorage.setItem('sj-welcome-tour:sample@example.test', '1');
-  }, 'en');
+  }, { locale: profile.locale ?? 'en', theme: profile.theme ?? 'system' });
   const observed: Observed = { external: [], searches: [], exports: [], mutations: [] };
   const member = { user_id: 71, email: 'sample@example.test', display_name: 'Synthetic Admin', totp_enabled: true, impersonating: false, account_type: 'member', has_mailbox: true, is_admin: true, delegates: [], permissions: ['domains.read', 'users.create', 'mail.export'] };
   const session = { isGuest: false, username: 'sample@example.test', state: 'stable', apiUrl: '/jmap', accounts: { '71': { name: 'sample@example.test', isPersonal: true, accountCapabilities: {} } }, primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: member.permissions } } }, effectiveCapabilities: { apps: { mail: true, settings: true }, features: {} } };
@@ -62,9 +68,9 @@ async function installSyntheticAdmin(page: Page): Promise<Observed> {
   return observed;
 }
 
-async function openMailboxes(page: Page) {
+async function openMailboxes(page: Page, expectedHeading = 'Mailboxes') {
   await page.goto('/admin/mailboxes');
-  await expect(page.getByRole('heading', { name: 'Mailboxes', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: expectedHeading, exact: true })).toBeVisible();
   await expect(page.getByRole('row')).toHaveCount(3);
 }
 
@@ -191,4 +197,57 @@ test.describe('Mailbox targeting @admin', () => {
     await expect(foldersDialog).toBeHidden();
     expect(observed.external).toEqual([]);
   });
+
+  for (const profile of compactProfiles) {
+    test(`mailbox UI in ${profile.name} at compact width`, async ({ page }) => {
+      await page.setViewportSize(compactViewport);
+      const observed = await installSyntheticAdmin(page, profile);
+      await openMailboxes(page, profile.title);
+      const row8 = page.getByRole('row').nth(2);
+      await expect(row8).toContainText(mailboxB);
+      const emailCell = row8.getByRole('cell').filter({ hasText: mailboxB });
+      await expect(emailCell).toContainText(mailboxB);
+      await expect(row8.getByRole('group')).toBeVisible();
+      await emailCell.scrollIntoViewIfNeeded();
+      await expect(emailCell).toBeInViewport({ ratio: 1 });
+      expect(await emailCell.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+      const headerActions = page.locator('header .actions').getByRole('button');
+      await expect(headerActions).toHaveCount(4);
+      await page.getByRole('button', { name: profile.importName, exact: true }).tap();
+      const importDialog = page.getByRole('dialog');
+      await expect(importDialog).toBeVisible();
+      const importTarget = importDialog.getByRole('combobox');
+      await expect(importTarget).toHaveAccessibleName(/\S/);
+      const importFile = importDialog.locator('input[type="file"]');
+      await expect(importFile).toHaveAccessibleName(/\S/);
+      const importActions = importDialog.locator('.transfer-actions').getByRole('button');
+      const importSubmit = importActions.first();
+      await expect(importSubmit).toBeDisabled();
+      await expect(importFile).toBeDisabled();
+      await importTarget.selectOption('8');
+      await expect(importFile).toBeEnabled();
+      await importFile.setInputFiles({ name: profile.leafName, mimeType: 'message/rfc822', buffer: Buffer.from(mboxReply) });
+      await expect(importDialog).toContainText(profile.leafName);
+      await expect(importSubmit).toBeEnabled();
+      await importActions.last().tap();
+      await expect(importDialog).toBeHidden();
+      await page.getByRole('button', { name: profile.exportName, exact: true }).tap();
+      const exportDialog = page.getByRole('dialog');
+      await expect(exportDialog).toBeVisible();
+      const exportTarget = exportDialog.getByRole('combobox').first();
+      const exportFormat = exportDialog.getByRole('combobox').nth(1);
+      await expect(exportTarget).toHaveAccessibleName(/\S/);
+      await expect(exportFormat).toHaveAccessibleName(/\S/);
+      const exportActions = exportDialog.locator('.transfer-actions').getByRole('button');
+      const exportSubmit = exportActions.first();
+      await expect(exportSubmit).toBeDisabled();
+      await exportTarget.selectOption('8');
+      await expect(exportSubmit).toBeEnabled();
+      await exportActions.last().tap();
+      await expect(exportDialog).toBeHidden();
+      expect(observed.external).toEqual([]);
+      expect(observed.mutations).toEqual([]);
+    });
+  }
 });

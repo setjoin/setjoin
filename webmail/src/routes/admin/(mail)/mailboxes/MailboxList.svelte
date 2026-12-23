@@ -13,6 +13,8 @@
 	import MailboxTransfer from './MailboxTransfer.svelte';
 	import MailboxFolders from './MailboxFolders.svelte';
 
+	type ReceiptKey = 'admin.transfer.created' | 'admin.transfer.updated' | 'admin.transfer.removed';
+
 	let { scope }: { scope: MailScope } = $props();
 
 	let mailboxes = $state<AdminMailbox[]>([]);
@@ -22,6 +24,7 @@
 	let readError = $state(false);
 	let error = $state('');
 	let usersLoadError = $state('');
+	let receipt = $state<{ key: ReceiptKey; email: string } | null>(null);
 	let search = $state('');
 	let transfer = $state<'import' | 'export' | null>(null);
 	let folderMb = $state<AdminMailbox | null>(null);
@@ -106,18 +109,19 @@
 
 	async function loadUsers() {
 		if (!canChooseOwner(scope) || ownersBusy) return;
+		const current = scope;
 		users = [];
 		usersLoadError = '';
 		ownersBusy = true;
 		try {
 			const rows = await adminUserList(undefined, 50, 0, request());
-			if (scope.stillCurrent()) users = rows;
+			if (current.stillCurrent()) users = rows;
 		} catch (e) {
-			if (!scope.stillCurrent()) return;
-			if (getUnavailableStatus(e) === 401) { scope.deny(); return; }
+			if (!current.stillCurrent()) return;
+			if (getUnavailableStatus(e) === 401) { current.deny(); return; }
 			usersLoadError = t('admin.transfer.owner_error');
 		} finally {
-			ownersBusy = false;
+			if (current.stillCurrent()) ownersBusy = false;
 		}
 	}
 
@@ -131,6 +135,7 @@
 
 	async function createMailbox() {
 		if (!createUserId || !canWrite || !canChooseOwner(scope) || !users.some(row => row.id === createUserId)) return;
+		const current = scope;
 		const displayName = normalize(createName);
 		const email = normalize(createEmail);
 		const result = validate({
@@ -140,17 +145,21 @@
 		}, { displayName, email, quota: createQuota });
 		if (!result.valid) { formErrors = result.errors; return; }
 		formErrors = {};
+		receipt = null;
 		saving = true;
 		try {
 			await adminMailboxCreate({
 				userId: createUserId, email, displayName, type: 'personal',
 				quotaBytes: Number(createQuota) || undefined
 			}, request());
-			if (!scope.stillCurrent()) return;
+			if (!current.stillCurrent()) return;
+			receipt = { key: 'admin.transfer.created', email };
 			showCreate = false; createUserId = null; createName = ''; createEmail = ''; createQuota = defaultQuota;
 			await refreshMailboxes();
-		} catch (e) { if (!denied(e)) formErrors.server = t('admin.transfer.save_error'); }
-		finally { saving = false; }
+		} catch (e) {
+			if (!current.stillCurrent()) return;
+			if (!denied(e)) formErrors.server = t('admin.transfer.save_error');
+		} finally { if (current.stillCurrent()) saving = false; }
 	}
 
 	function openEdit(mb: AdminMailbox) {
@@ -174,6 +183,8 @@
 
 	async function saveEdit() {
 		if (!editingMb || !canWrite || !currentTarget(editingMb)) return;
+		const current = scope;
+		const targetEmail = editingMb.email;
 		const displayName = editName === editingMb.displayName ? editName : normalize(editName);
 		const result = validate({
 			displayName: displayName === editingMb.displayName ? [] : [required(), maxLength(255)],
@@ -183,6 +194,7 @@
 		}, { displayName, quota: editQuota, deleted: editDeletedPurgeDays, spam: editSpamPurgeDays });
 		if (!result.valid) { formErrors = result.errors; return; }
 		formErrors = {};
+		receipt = null;
 		saving = true;
 		try {
 			await adminMailboxUpdate(editingMb.id, {
@@ -193,25 +205,33 @@
 				...(editEnabled !== editingMb.enabled && { enabled: editEnabled }),
 				...(editLitigationHold !== editingMb.litigationHold && { litigationHold: editLitigationHold })
 			}, request());
-			if (!scope.stillCurrent()) return;
+			if (!current.stillCurrent()) return;
+			receipt = { key: 'admin.transfer.updated', email: targetEmail };
 			showEdit = false; editingMb = null; await refreshMailboxes();
-		} catch (e) { if (!denied(e)) formErrors.server = t('admin.transfer.save_error'); }
-		finally { saving = false; }
+		} catch (e) {
+			if (!current.stillCurrent()) return;
+			if (!denied(e)) formErrors.server = t('admin.transfer.save_error');
+		} finally { if (current.stillCurrent()) saving = false; }
 	}
 
 	async function removeMailbox() {
 		if (!deleteTarget || !canWrite || !currentTarget(deleteTarget)) return;
+		const current = scope;
+		const targetEmail = deleteTarget.email;
 		saving = true;
 		error = '';
+		receipt = null;
 		try {
 			await adminMailboxDelete(deleteTarget.id, request());
-			if (!scope.stillCurrent()) return;
+			if (!current.stillCurrent()) return;
 			deleteTarget = null;
+			receipt = { key: 'admin.transfer.removed', email: targetEmail };
 			await refreshMailboxes();
 		} catch (e) {
+			if (!current.stillCurrent()) return;
 			if (!denied(e)) error = t('admin.transfer.save_error');
 		} finally {
-			saving = false;
+			if (current.stillCurrent()) saving = false;
 		}
 	}
 </script>
@@ -236,6 +256,9 @@
 		<div class="issue" role="alert"><span>{error}</span>
 			{#if readError}<Button variant="secondary" onclick={refreshMailboxes}>{t('admin.transfer.retry')}</Button>{/if}
 		</div>
+	{/if}
+	{#if receipt}
+		<p class="receipt" role="status">{t(receipt.key, { email: receipt.email })}</p>
 	{/if}
 	{#if usersLoadError}
 		<div class="issue" role="alert"><span>{usersLoadError}</span><Button variant="secondary" onclick={loadUsers}>{t('admin.transfer.reload_owners')}</Button></div>
@@ -362,6 +385,7 @@
 	h1 { margin: 0; font-size: var(--text-2xl); }
 	header span, .sj-sub, p { color: var(--text-secondary); font-size: var(--text-sm); margin: 0; }
 	.issue, .sj-field-error { color: var(--danger-fg); font-size: var(--text-sm); margin-bottom: var(--space-3); }
+	.receipt { color: var(--text-secondary); font-size: var(--text-sm); margin-bottom: var(--space-3); }
 	.sj-form { display: flex; flex-direction: column; gap: var(--space-3); }
 	.form-group { display: grid; gap: var(--space-1); }
 	.form-group select { min-width: 0; width: 100%; min-height: var(--control-height); padding: var(--space-1) var(--space-2); border: 1px solid var(--border-default); color: var(--text-primary); background: var(--surface-card); border-radius: var(--radius-sm); font: inherit; }

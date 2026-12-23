@@ -20,7 +20,7 @@
 	const uid = $props.id();
 	const MAX_IMPORT_BYTES = 50 * 1024 * 1024;
 	const failureKeys = [
-		['Import failed for this message. The file may be malformed.', 'admin.transfer.fail.generic'],
+		['Import failed for this message. The file may be malformed.', 'admin.transfer.fail.malformed'],
 		['Not imported: administrative authority was revoked during the import.', 'admin.transfer.fail.revoked'],
 		['Invalid ZIP file. The file may be corrupted.', 'admin.transfer.fail.zipInvalid'],
 		['ZIP file exceeds the safe import limits.', 'admin.transfer.fail.zipLimits'],
@@ -55,7 +55,11 @@
 	}
 	function clearSelection() { selected = null; resetSelectionState(); }
 	function hidePrivate() { clearSelection(); busy = false; }
-	function closeIfIdle() { if (!busy) onClose(); }
+	function closeIfIdle() {
+		if (busy) return;
+		if (revoked) scope.deny();
+		else onClose();
+	}
 
 	function onMailboxChange(e: Event) {
 		if (busy || loading || readError || revoked) return;
@@ -141,7 +145,7 @@
 	}
 </script>
 
-<Dialog open={true} title={mode === 'import' ? t('admin.transfer.import') : t('admin.transfer.export')} onClose={busy ? undefined : onClose}>
+<Dialog open={true} title={mode === 'import' ? t('admin.transfer.import') : t('admin.transfer.export')} onClose={busy ? undefined : closeIfIdle}>
 	{#snippet children()}
 		<div class='transfer-grid' aria-busy={busy || loading}>
 			{#if errorKey}
@@ -240,7 +244,7 @@
 		.transfer-field :focus-visible { outline-color: Highlight; }
 	}
 	.transfer-field { display: grid; min-width: 0; gap: var(--space-1); }
-	.transfer-field label { font-weight: 600; }
+	.transfer-field label { font-weight: var(--weight-semibold); }
 	.transfer-notice { display: grid; gap: var(--space-2); }
 	.transfer-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
 	.transfer-actions :global(button) { min-height: var(--touch-target-min); }

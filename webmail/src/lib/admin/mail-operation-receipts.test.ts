@@ -545,7 +545,7 @@ describe.each([
       if (!signal) throw new Error("Missing effective signal");
       started.resolve(signal);
       return new Promise<Response>((_resolve, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        signal.addEventListener("abort", () => reject(new DOMException("Fetch aborted", "AbortError")), { once: true });
       });
     });
     const controller = new AbortController();
