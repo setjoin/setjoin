@@ -1,7 +1,6 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { t } from '$lib/i18n';
 	import { onMount } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { adminReportsSummary, type MailFlowSummary } from '$lib/admin/client';
