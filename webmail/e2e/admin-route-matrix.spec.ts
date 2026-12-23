@@ -186,8 +186,8 @@ test.describe("Canonical admin route matrix @admin", () => {
       } else if (item.path === "/admin/terms-of-use") {
         await expect(page.getByRole("row", { name: /E2E Acceptable Use/ })).toBeVisible();
       } else if (item.path === "/admin/mam/policies") {
-        await expect(page.getByText("Global Policies", { exact: true })).toBeVisible();
-        await expect(page.getByText("Group Policies", { exact: true })).toBeVisible();
+        await expect(page.getByText("Global policies", { exact: true })).toBeVisible();
+        await expect(page.getByText("Group policies", { exact: true })).toBeVisible();
       } else if (item.path === "/admin/dmarc") {
         await expect(page.getByRole("columnheader", { name: "Domain", exact: true })).toBeVisible();
       }

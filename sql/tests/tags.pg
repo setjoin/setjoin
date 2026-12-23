@@ -1,6 +1,6 @@
 -- pgTAP tests for the tag system (Phase 17)
 BEGIN;
-SELECT plan(12);
+SELECT plan(30);
 
 -- ============================================================
 -- Shared fixtures
@@ -223,6 +223,84 @@ SELECT ok(
      WHERE mi.label = 'archive' AND am.id = mi.msg_id AND am.received_at = mi.recv),
     'Archive: message still in All Mail after archiving'
 );
+
+-- #924. Expected IDs are fixed by the fixture, independent of the legacy
+-- all_mail function. Reusing the legacy folder_id for every row is intentional.
+SELECT mk_account('all-mail-924') AS am_box \gset
+INSERT INTO tags(mailbox_id, name) VALUES (:am_box, 'Amber'), (:am_box, 'Blue');
+INSERT INTO messages(id, mailbox_id, folder_id, message_id, thread_id, subject, body_text,
+                     from_addr, raw_ref, received_at, is_deleted, deleted_at, is_read, is_flagged)
+SELECT 924000+n, :am_box, get_tag_id('Inbox', :am_box), 'all-mail-'||n, 'all-mail-'||n,
+       'Harbor compass', 'Harbor compass',
+       CASE WHEN n=1 THEN 'other@scope.invalid' ELSE 'needle@scope.invalid' END,
+       'all-mail-ref-'||n, timestamptz '2026-06-15 00:00:00+00' + n*interval '1 hour',
+       n=6, CASE WHEN n=6 THEN timestamptz '2026-06-16 00:00:00+00' END, n=1, n<>1
+FROM generate_series(1,7) AS seed(n);
+SELECT tag_message(id,received_at,'Inbox',mailbox_id,'deliver',true)
+FROM messages WHERE mailbox_id=:am_box AND id IN (924001,924002,924007);
+SELECT tag_message(id,received_at,'Amber',mailbox_id,'user',false)
+FROM messages WHERE mailbox_id=:am_box AND id BETWEEN 924003 AND 924007;
+SELECT tag_message(id,received_at,'Blue',mailbox_id,'user',false)
+FROM messages WHERE mailbox_id=:am_box AND id=924003;
+SELECT tag_message(id,received_at,'Trash',mailbox_id,'user',true)
+FROM messages WHERE mailbox_id=:am_box AND id=924004;
+SELECT tag_message(id,received_at,'Spam',mailbox_id,'user',true)
+FROM messages WHERE mailbox_id=:am_box AND id=924005;
+SELECT quarantine_message(924007,:am_box,'Isolated test verdict','virus',NULL,false);
+SELECT jmap_email_set_update(:am_box,'{"924002":{"mailboxIds":{}}}');
+SELECT ok(NOT EXISTS (
+    SELECT FROM messages m JOIN message_tags mt ON (mt.message_id,mt.received_at)=(m.id,m.received_at)
+    WHERE m.mailbox_id=:am_box AND m.id=924002
+), 'the archived control has no remaining label');
+SELECT is((SELECT count(*)::int FROM all_mail(:am_box) WHERE id=924002), 0,
+          'historical tag join misses the tagless archive');
+SELECT is(jmap_email_query(:am_box,'{}')->'ids',
+          '["924007","924005","924004","924003","924002","924001"]'::jsonb,
+          'ordinary empty-filter queries still see live mail in other locations');
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":false}',NULL,1,2),
+          jmap_email_query(:am_box,'{}',NULL,1,2),
+          'literal false preserves ordered IDs, position, total and state');
+
+CREATE TEMP TABLE _all_mail_read AS
+SELECT jmap_email_query(:am_box,'{"inAllMail":true}') AS result;
+SELECT is((SELECT result->'ids' FROM _all_mail_read), '["924003","924002","924001"]'::jsonb,
+          'All Mail includes unlocated and multi-label mail once and excludes protected destinations');
+SELECT is((SELECT (result->>'total')::int FROM _all_mail_read), 3,
+          'the total counts visible messages before slicing');
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true}',NULL,1,1)->'ids', '["924002"]'::jsonb,
+          'position is counted within All Mail');
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true}',NULL,1,1)->>'total','3',
+          'a one-item page retains the complete scoped total');
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true,"from":"NEEDLE"}')->'ids',
+          '["924003","924002"]'::jsonb, 'sender narrows within the visible population');
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true,"hasKeyword":"$flagged"}')->'ids',
+          '["924003","924002"]'::jsonb, 'a matching flag never admits excluded mail');
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true,"after":"2026-06-15T01:00:00Z","before":"2026-06-15T06:00:00Z"}')->'ids',
+          '["924003","924002"]'::jsonb, 'both received-date bounds intersect All Mail');
+SELECT is(jmap_email_query(:am_box,jsonb_build_object(
+              'inAllMail',true,'text','compass','inMailbox',get_tag_id('Amber',:am_box)::text))->'ids',
+          '["924003"]'::jsonb, 'ordinary label plus search excludes Trash, Spam, deleted and quarantine');
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true,"inMailbox":"__no_match__"}')->>'total',
+          '0', 'an unknown label never broadens the query');
+SELECT is(jmap_email_query(:am_box,jsonb_build_object('inMailbox',get_tag_id('Trash',:am_box)::text))->'ids',
+          '["924004"]'::jsonb, 'the explicit Trash view remains available');
+SELECT is(jmap_email_query(:am_box,jsonb_build_object('inMailbox',get_tag_id('Spam',:am_box)::text))->'ids',
+          '["924005"]'::jsonb, 'the explicit Spam view remains available');
+
+SELECT transition_message_location(id,received_at,'Trash',mailbox_id)
+FROM messages WHERE mailbox_id=:am_box AND id=924001;
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true}')->'ids', '["924003","924002"]'::jsonb,
+          'moving an ordinary result into Trash removes it immediately');
+SELECT transition_message_location(id,received_at,'Inbox',mailbox_id)
+FROM messages WHERE mailbox_id=:am_box AND id=924001;
+SELECT transition_message_location(id,received_at,'Spam',mailbox_id)
+FROM messages WHERE mailbox_id=:am_box AND id=924003;
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true}')->'ids', '["924002","924001"]'::jsonb,
+          'restoring an Inbox row and moving a labeled row to Spam changes the visible set');
+SELECT transition_message_location(id,received_at,'Inbox',mailbox_id)
+FROM messages WHERE mailbox_id=:am_box AND id=924003;
+SELECT is(jmap_email_query(:am_box,'{"inAllMail":true}')->>'total','3',
+          'returning from Spam restores a single result, regardless of label count');
 
 SELECT * FROM finish();
 ROLLBACK;

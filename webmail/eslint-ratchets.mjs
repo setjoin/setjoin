@@ -251,18 +251,6 @@ export function createRatchetedSvelteRule({
 
 // ── Frozen require-each-key baseline (37 files / 58 static or legacy loops) ──
 export const REQUIRE_EACH_KEY_BASELINE = {
-	"src/lib/admin/offline/DeviceApprovalQueue.svelte": {
-		"occurrences": [
-			"{#each [1, 2, 3, 4, 5] as _}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/lib/admin/offline/OfflinePolicyEditor.svelte": {
-		"occurrences": [
-			"{#each [1, 2, 3] as _}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/lib/admin/offline/PrecedenceExplainer.svelte": {
 		"occurrences": [
 			"{#each tiers as tier, i}",
@@ -422,18 +410,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		"occurrences": [
 			"{#each featureControls as f}",
 			"{#each wizardSteps as item}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/mam/devices/+page.svelte": {
-		"occurrences": [
-			"{#each platforms as p}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/mam/devices/[id]/+page.svelte": {
-		"occurrences": [
-			"{#each events as evt}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
@@ -767,7 +743,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Date(a.receivedAt ?? 0)",
 			"new Date(b.receivedAt ?? 0)",
 			"new Map()",
-			"new Map(snippets.map((s) => [s.emailId, s]))",
 			"new Map<string, InboxThread>()",
 			"new Map<string, InboxThread>()",
 			"new Map()",
@@ -878,12 +853,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/mam/devices/+page.svelte": {
-		"occurrences": [
-			"new Set(selectedIds)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/inbox/+page.svelte": {
 		"occurrences": [
 			"new Date()",
@@ -934,20 +903,6 @@ const HTML_ATTR_FORWARDING_COMPONENTS = new Set([
 ]);
 
 export const RAW_TITLE_ATTR_BASELINE = {
-	"src/lib/admin/offline/DeviceApprovalQueue.svelte": {
-		"occurrences": [
-			"<span title={device.device_name}>",
-			"<span title={device.user_email}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/lib/admin/offline/OfflinePolicyEditor.svelte": {
-		"occurrences": [
-			"<span title={basePol.name}>",
-			"<span title={pol.name}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
 	"src/lib/components/AvailabilityGrid.svelte": {
 		"occurrences": [
 			"<td title={cellTitle(row.label, bucket)}>"

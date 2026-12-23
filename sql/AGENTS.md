@@ -9,6 +9,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Local Contracts](DOX.md#local-contracts) — [Reducer conventions](DOX.md#reducer-conventions-non-negotiable), [Schema conventions](DOX.md#schema-conventions), [Queue failure contract (F1)](DOX.md#queue-failure-contract-f1--enforced-by-scriptsguardscheck-queue-contractsh), [ARCH-007 baseline rules](DOX.md#schema-truth-rule-post-collapse--arch-007), [Migration numbering](DOX.md#migration-numbering), [Test load recipe](DOX.md#schema-load-recipe-test-environment), [Key files](DOX.md#key-files).
 - [Features / Capabilities](DOX.md#features--capabilities) — domain schemas, reducers, RLS, blob GC, notify, and partitioning contracts in [DOX.md](DOX.md).
 - [App entitlements](DOX.md#app-entitlements-b8) — scoped mailbox capabilities, user authority and V003 upgrade checks.
+- [All Mail (V010)](DOX.md#all-mail-v010) covers mailbox-scoped query filters, upgrade admission and rollback.
 - [Scheduling windows (V008)](DOX.md#scheduling-windows) cover legacy slot ranking and midnight. [Verified calendar availability (V009)](DOX.md#verified-calendar-availability) covers personal scope, bounded recurrence and unknown participants.
 - [Compliance holds](DOX.md#rust-compliance-ediscovery-289) cover partition-aware references and V004 retirement.
 - [V006 identity entry points](DOX.md#v006-identity-entry-points) cover source-bound SCIM and historical address reports.

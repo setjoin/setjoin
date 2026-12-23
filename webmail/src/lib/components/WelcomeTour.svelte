@@ -36,6 +36,7 @@
 
 	const run = createTourRun();
 	let rect = $state<DOMRect | null>(null);
+	let rowRect = $state<DOMRect | undefined>();
 	let tipEl = $state<HTMLDivElement | undefined>(undefined);
 	let tipSize = $state({ width: 312, height: 190 });
 	let settled = $state(false);
@@ -162,46 +163,87 @@
 		}
 	});
 
-	// Measure the current target and attach its accessible description. All
-	// invalidations coalesce into one rAF and all listeners are step-scoped.
+	// Keep the highlighted anchor, accessible description, and scroll/ResizeObserver
+	// bindings in sync as responsive variants swap. All invalidations coalesce into
+	// one rAF and every listener/observer is rebound or removed on cleanup.
 	$effect(() => {
 		if (!isActive || !current) return;
-		const target = resolveTarget(current.target);
-		if (!target) {
-			targetLossTimer = setTimeout(skipUnavailableStep, 300);
-			return () => {
-				if (targetLossTimer) clearTimeout(targetLossTimer);
-			};
-		}
-
+		const selector = current.target;
 		const descriptionId = 'sj-tour-body';
-		const priorDescription = target.getAttribute('aria-describedby');
-		const descriptions = new Set((priorDescription ?? '').split(/\s+/).filter(Boolean));
-		descriptions.add(descriptionId);
-		target.setAttribute('aria-describedby', [...descriptions].join(' '));
-
+		let activeTarget: HTMLElement | null = null;
+		let priorDescription: string | null = null;
+		let ancestors: HTMLElement[] = [];
+		let resizeObserver: ResizeObserver | undefined;
 		let frame = 0;
 		let pending = false;
+		let disposed = false;
 		let previousRect = '';
 		let identicalRects = 0;
-		const schedule = () => {
-			if (pending) return;
+
+		const clearLossTimer = () => {
+			if (targetLossTimer) {
+				clearTimeout(targetLossTimer);
+				targetLossTimer = undefined;
+			}
+		};
+
+		const unbindTarget = () => {
+			if (!activeTarget) return;
+			for (const item of ancestors) item.removeEventListener('scroll', schedule);
+			ancestors = [];
+			resizeObserver?.disconnect();
+			resizeObserver = undefined;
+			if (priorDescription) activeTarget.setAttribute('aria-describedby', priorDescription);
+			else activeTarget.removeAttribute('aria-describedby');
+			activeTarget = null;
+			priorDescription = null;
+		};
+
+		const bindTarget = (next: HTMLElement) => {
+			if (activeTarget === next) return;
+			unbindTarget();
+			activeTarget = next;
+			priorDescription = next.getAttribute('aria-describedby');
+			const descriptions = new Set((priorDescription ?? '').split(/\s+/).filter(Boolean));
+			descriptions.add(descriptionId);
+			next.setAttribute('aria-describedby', [...descriptions].join(' '));
+			let ancestor = next.parentElement;
+			while (ancestor) {
+				const style = getComputedStyle(ancestor);
+				if (/(auto|scroll|overlay)/.test(`${style.overflow}${style.overflowX}${style.overflowY}`)) {
+					ancestors.push(ancestor);
+					ancestor.addEventListener('scroll', schedule, { passive: true });
+				}
+				ancestor = ancestor.parentElement;
+			}
+			if (typeof ResizeObserver !== 'undefined') {
+				resizeObserver = new ResizeObserver(schedule);
+				resizeObserver.observe(next);
+			}
+			previousRect = '';
+			identicalRects = 0;
+		};
+
+		function schedule() {
+			if (disposed || pending) return;
 			pending = true;
 			frame = requestAnimationFrame(() => {
 				pending = false;
+				if (disposed) return;
 				try {
-					const nextTarget = resolveTarget(current.target);
+					const nextTarget = resolveTarget(selector);
 					if (!nextTarget) {
+						unbindTarget();
 						rect = null;
 						settled = false;
 						if (!targetLossTimer) targetLossTimer = setTimeout(skipUnavailableStep, 300);
 						return;
 					}
-					if (targetLossTimer) {
-						clearTimeout(targetLossTimer);
-						targetLossTimer = undefined;
-					}
+					clearLossTimer();
+					bindTarget(nextTarget);
 					const next = nextTarget.getBoundingClientRect();
+					// Highlight the subject, but keep the message preview clear of the card too.
+					rowRect = nextTarget.closest('[data-tour="organize"]')?.getBoundingClientRect();
 					const signature = [next.top, next.right, next.bottom, next.left, next.width, next.height].join(':');
 					identicalRects = signature === previousRect ? identicalRects + 1 : 0;
 					previousRect = signature;
@@ -212,42 +254,21 @@
 					run.failSafe();
 				}
 			});
-		};
-
-		const ancestors: HTMLElement[] = [];
-		let ancestor = target.parentElement;
-		while (ancestor) {
-			const style = getComputedStyle(ancestor);
-			if (/(auto|scroll|overlay)/.test(`${style.overflow}${style.overflowX}${style.overflowY}`)) {
-				ancestors.push(ancestor);
-				ancestor.addEventListener('scroll', schedule, { passive: true });
-			}
-			ancestor = ancestor.parentElement;
 		}
 
 		window.addEventListener('resize', schedule, { passive: true });
 		window.visualViewport?.addEventListener('resize', schedule, { passive: true });
 		window.visualViewport?.addEventListener('scroll', schedule, { passive: true });
-		let resizeObserver: ResizeObserver | undefined;
-		if (typeof ResizeObserver !== 'undefined') {
-			resizeObserver = new ResizeObserver(schedule);
-			resizeObserver.observe(target);
-		}
 		schedule();
 
 		return () => {
+			disposed = true;
 			cancelAnimationFrame(frame);
-			if (targetLossTimer) {
-				clearTimeout(targetLossTimer);
-				targetLossTimer = undefined;
-			}
+			clearLossTimer();
 			window.removeEventListener('resize', schedule);
 			window.visualViewport?.removeEventListener('resize', schedule);
 			window.visualViewport?.removeEventListener('scroll', schedule);
-			for (const item of ancestors) item.removeEventListener('scroll', schedule);
-			resizeObserver?.disconnect();
-			if (priorDescription) target.setAttribute('aria-describedby', priorDescription);
-			else target.removeAttribute('aria-describedby');
+			unbindTarget();
 			rect = null;
 			settled = false;
 		};
@@ -279,7 +300,8 @@
 			height: window.innerHeight,
 		});
 		const narrow = viewport.width < 768;
-		return positionCoachmark(rect, tipSize, viewport, {
+		return positionCoachmark(rowRect ?? rect, tipSize, viewport, {
+			arrowTarget: rect,
 			preferred: current?.placement as CoachmarkPlacement | undefined,
 			allowed: narrow ? ['bottom', 'top'] : undefined,
 		});
@@ -290,7 +312,11 @@
 			? `top:${rect.top - 6}px;left:${rect.left - 6}px;width:${rect.width + 12}px;height:${rect.height + 12}px;`
 			: '',
 	);
-	const tipStyle = $derived(position ? `top:${position.top}px;left:${position.left}px;` : '');
+	const tipStyle = $derived(
+		position
+			? `top:${position.top}px;left:${position.left}px;`
+			: '',
+	);
 
 	function advance() {
 		if (isLast) {
@@ -364,6 +390,7 @@
 		class="sj-tour-tip sj-tour-tip--{position.placement}"
 		bind:this={tipEl}
 		style={tipStyle}
+		style:--sj-tour-arrow-offset={position.arrowOffset + 'px'}
 		role="region"
 		aria-labelledby="sj-tour-title"
 		aria-describedby="sj-tour-body"
@@ -371,8 +398,10 @@
 		data-tour-total={run.state.steps.length}
 		data-tour-state={settled ? 'settled' : 'measuring'}
 	>
-		<button class="sj-tour-skip" onclick={skip}>{t('onboarding.skip')}</button>
-		<h2 class="sj-tour-tip__title" id="sj-tour-title">{t(current.titleKey)}</h2>
+		<div class="sj-tour-tip__header">
+			<h2 class="sj-tour-tip__title" id="sj-tour-title">{t(current.titleKey)}</h2>
+			<button class="sj-tour-skip" onclick={skip}>{t('onboarding.skip')}</button>
+		</div>
 		<p class="sj-tour-tip__body" id="sj-tour-body">{t(current.bodyKey)}</p>
 		{#if current.hintKey}
 			<p class="sj-tour-tip__hint">{t(current.hintKey)}</p>
@@ -427,8 +456,8 @@
 		position: fixed;
 		z-index: 900;
 		width: 312px;
-		max-width: calc(100vw - 16px);
-		padding: 16px;
+		max-width: calc(100vw - var(--space-4));
+		padding: var(--space-4);
 		background: var(--surface-card);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-lg);
@@ -447,37 +476,49 @@
 	}
 
 	.sj-tour-tip--top::before {
-		left: calc(50% - 5px);
+		left: calc(var(--sj-tour-arrow-offset) - (var(--space-2) + var(--space-0-5)) / 2);
 		bottom: -6px;
 		border-width: 0 1px 1px 0;
 	}
 
 	.sj-tour-tip--bottom::before {
-		left: calc(50% - 5px);
+		left: calc(var(--sj-tour-arrow-offset) - (var(--space-2) + var(--space-0-5)) / 2);
 		top: -6px;
 		border-width: 1px 0 0 1px;
 	}
 
 	.sj-tour-tip--left::before {
 		right: -6px;
-		top: calc(50% - 5px);
+		top: calc(var(--sj-tour-arrow-offset) - (var(--space-2) + var(--space-0-5)) / 2);
 		border-width: 1px 1px 0 0;
 	}
 
 	.sj-tour-tip--right::before {
 		left: -6px;
-		top: calc(50% - 5px);
+		top: calc(var(--sj-tour-arrow-offset) - (var(--space-2) + var(--space-0-5)) / 2);
 		border-width: 0 0 1px 1px;
 	}
 
+	.sj-tour-tip__header {
+		display: flex;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: var(--space-3);
+		margin-bottom: var(--space-2);
+	}
+
 	.sj-tour-skip {
-		position: absolute;
-		top: 10px;
-		right: 12px;
+		flex: 0 0 auto;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
+		padding: 0 var(--space-2);
 		border: none;
 		background: none;
 		cursor: pointer;
-		color: var(--text-caption);
+		color: var(--text-secondary);
 		font-size: var(--text-sm);
 		border-radius: var(--radius-sm);
 	}
@@ -488,15 +529,18 @@
 	}
 
 	.sj-tour-tip__title {
-		margin: 0 52px 6px 0;
+		flex: 1;
+		min-width: 0;
+		margin: 0;
 		font-size: var(--text-lg);
 		font-weight: 600;
 		color: var(--text-primary);
+		overflow-wrap: anywhere;
 	}
 
 	.sj-tour-tip__body,
 	.sj-tour-tip__hint {
-		margin: 0 0 10px;
+		margin: 0 0 var(--space-3);
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
 		line-height: 1.5;
@@ -509,7 +553,7 @@
 	.sj-tour-tip__foot {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		gap: var(--space-3);
 	}
 
 	.sj-tour-progress {
@@ -535,8 +579,13 @@
 
 	.sj-tour-actions {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: flex-end;
-		gap: 8px;
+		gap: var(--space-2);
+	}
+
+	.sj-tour-actions :global(button) {
+		min-height: var(--touch-target-min);
 	}
 
 	@keyframes sj-tour-ring-in {
@@ -546,10 +595,8 @@
 
 	@media (max-width: 767px) {
 		.sj-tour-tip {
-			width: min(304px, calc(100vw - 16px));
-		}
-		.sj-tour-actions :global(button) {
-			min-height: 44px;
+			width: calc(100vw - var(--space-4));
+			max-width: 38ch;
 		}
 	}
 
