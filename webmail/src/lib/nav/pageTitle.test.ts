@@ -27,6 +27,7 @@ describe('safe browser titles and recovery labels', () => {
 		}
 		expect(pageTitle('/book/' + sample)).not.toBe(pageTitle('/book/confirm'));
 		expect(pageTitle('/settings')).not.toBe(pageTitle('/settings/security'));
+		expect(pageTitle('/settings/about').match(/Setjoin/g)).toHaveLength(1);
 		expect(pageTitle('/admin/users')).not.toBe(pageTitle('/admin/roles'));
 		expect(pageTitle('/admin/identity/sources/new')).not.toBe(pageTitle('/admin/identity/sources/' + sample));
 		expect(pageTitle('/not-a-route/' + sample)).toBe(t('shell.view_unknown'));

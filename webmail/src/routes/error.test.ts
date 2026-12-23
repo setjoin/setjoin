@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { page } from '$app/state';
 import { invalidateAll } from '$app/navigation';
+import { tick } from 'svelte';
 import { authenticated, user } from '$lib/stores/auth';
 import { setLocale } from '$lib/i18n';
 import ErrorPage from './+error.svelte';
@@ -191,6 +192,93 @@ describe('+error.svelte', () => {
 			expect(invalidateAll).toHaveBeenCalledTimes(1);
 		} finally {
 			jmapSession.set(null);
+		}
+	});
+
+	it('focuses the mounted main after Retry invalidation updates rendered content', async () => {
+		setEnabledApps({ mail: true });
+		mockPage.status = 503;
+		const main = document.createElement('main');
+		main.id = 'main-content';
+		main.tabIndex = -1;
+		document.body.append(main);
+
+		let finishInvalidation: () => void = () => {};
+		vi.mocked(invalidateAll).mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					finishInvalidation = () => {
+						authenticated.set(false);
+						user.set(null);
+						resolve();
+					};
+				})
+		);
+
+		const { unmount } = render(ErrorPage, { target: main });
+		try {
+			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			expect(invalidateAll).toHaveBeenCalledTimes(1);
+			expect(screen.getByRole('link', { name: 'Go to Inbox' })).toBeInTheDocument();
+			expect(main).not.toHaveFocus();
+
+			finishInvalidation();
+			expect(main).not.toHaveFocus();
+			await Promise.resolve();
+			await tick();
+
+			expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
+			expect(main).toHaveFocus();
+		} finally {
+			unmount();
+			main.remove();
+		}
+	});
+
+	it('focuses a replacement main after Retry invalidation as the route content changes', async () => {
+		setEnabledApps({ mail: true });
+		mockPage.status = 503;
+		const original = document.createElement('main');
+		original.id = 'main-content';
+		original.tabIndex = -1;
+		original.textContent = 'Original route content';
+		document.body.append(original);
+
+		const replacement = document.createElement('main');
+		replacement.id = 'main-content';
+		replacement.tabIndex = -1;
+		replacement.textContent = 'Updated route content';
+
+		let finishInvalidation: () => void = () => {};
+		vi.mocked(invalidateAll).mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					finishInvalidation = () => {
+						original.replaceWith(replacement);
+						resolve();
+					};
+				})
+		);
+
+		const { unmount } = render(ErrorPage, { target: original });
+		try {
+			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			expect(invalidateAll).toHaveBeenCalledTimes(1);
+			expect(document.getElementById('main-content')).toBe(original);
+			expect(original).not.toHaveFocus();
+
+			finishInvalidation();
+			expect(document.getElementById('main-content')).toBe(replacement);
+			expect(replacement).toHaveTextContent('Updated route content');
+			expect(replacement).not.toHaveFocus();
+
+			await Promise.resolve();
+			await tick();
+			expect(replacement).toHaveFocus();
+		} finally {
+			unmount();
+			original.remove();
+			replacement.remove();
 		}
 	});
 });

@@ -33,7 +33,11 @@ import Layout from './+layout.svelte';
 import ToastHostFixture from './ToastHostFixture.svelte';
 
 // Mutable page ref provided by the mock in vitest.setup.ts
-const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
+const mockPage = page as {
+	url: { pathname: string; searchParams: URLSearchParams; hash: string };
+	error: { message: string } | null;
+	status: number;
+};
 const mockGoto = goto as ReturnType<typeof vi.fn>;
 
 function setPathname(pathname: string) {
@@ -46,6 +50,10 @@ function setSearch(search = '') {
 
 function setHash(hash = '') {
 	mockPage.url.hash = hash;
+}
+function setPageError(error: { message: string } | null = null, status = 200) {
+	mockPage.error = error;
+	mockPage.status = status;
 }
 
 function resetStores() {
@@ -859,6 +867,98 @@ describe('appTitle / activeApp topbar label', () => {
 		expect(document.title).not.toContain('synthetic-mail-content-893');
 		expect(document.title).not.toContain('synthetic-member-fragment-893');
 	});
+});
+// ── Main landmark ownership (#893) ──────────────────────────────────────────
+describe('main landmark ownership (#893)', () => {
+	beforeEach(() => {
+		setPageError(null, 200);
+	});
+
+	afterEach(() => {
+		setPageError(null, 200);
+	});
+
+	const sessions = [
+		{ label: 'plain public', apply: setUnauthenticated },
+		{ label: 'signed-in', apply: () => setAuthenticated() },
+		{ label: 'guest', apply: setGuestAuthenticated },
+	];
+	const pageOwnedMainRoutes = ['/blocked', '/blocked/', '/security-event', '/security-event/'] as const;
+	const layoutOwnedMainRoutes = ['/blocked-help', '/blockedness', '/security-event-log', '/security-events'] as const;
+	const allMainRoutes = [...pageOwnedMainRoutes, ...layoutOwnedMainRoutes] as const;
+
+	function renderWithChild(markup: string) {
+		return render(Layout, {
+			props: {
+				children: createRawSnippet(() => ({ render: () => markup })),
+			},
+		});
+	}
+
+	it.each(pageOwnedMainRoutes)(
+		'leaves %s main ownership to the route page for public, signed-in and guest sessions',
+		(path) => {
+			for (const session of sessions) {
+				setPathname(path);
+				session.apply();
+				const view = renderWithChild('<main data-testid="route-main">Route page</main>');
+				try {
+					const mains = view.container.querySelectorAll('main');
+					expect(mains).toHaveLength(1);
+					expect(mains[0].getAttribute('data-testid')).toBe('route-main');
+					expect(view.container.querySelector('main.sj-main-content')).toBeNull();
+					expect(view.container.querySelector('main.sj-unauthenticated-content')).toBeNull();
+				} finally {
+					view.unmount();
+				}
+			}
+		}
+	);
+
+	it.each(layoutOwnedMainRoutes)(
+		'keeps a single layout-owned main on similarly-prefixed route %s',
+		(path) => {
+			for (const session of sessions) {
+				setPathname(path);
+				session.apply();
+				const view = renderWithChild('<div data-testid="route-content">Route page</div>');
+				try {
+					const mains = view.container.querySelectorAll('main');
+					expect(mains).toHaveLength(1);
+					const main = mains[0];
+					const ownerClass = session.label === 'plain public' ? 'sj-unauthenticated-content' : 'sj-main-content';
+					expect(main.classList.contains(ownerClass)).toBe(true);
+					expect(main.getAttribute('tabindex')).toBe('-1');
+					expect(main.querySelector('[data-testid="route-content"]')).not.toBeNull();
+				} finally {
+					view.unmount();
+				}
+			}
+		}
+	);
+
+	it.each(allMainRoutes)(
+		'keeps one focusable layout-owned main for a full page.error on %s',
+		(path) => {
+			setPageError({ message: 'Synthetic route error' }, 500);
+			for (const session of sessions) {
+				setPathname(path);
+				session.apply();
+				const view = renderWithChild('<div data-testid="full-page-error">Route error</div>');
+				try {
+					const mains = view.container.querySelectorAll('main');
+					expect(mains).toHaveLength(1);
+					const main = mains[0];
+					expect(main.getAttribute('tabindex')).toBe('-1');
+					expect(main.querySelector('[data-testid="full-page-error"]')).not.toBeNull();
+					main.focus();
+					expect(document.activeElement).toBe(main);
+				} finally {
+					view.unmount();
+				}
+			}
+		}
+	);
 });
 
 // ── Theme toggle persistence & sync (#693) ───────────────────────────────────
