@@ -67,6 +67,10 @@ tool errors keep the JSON-RPC request ID without offering a receipt lookup.
 
 ## Identity routes
 
+`identity_migration.rs` dispatches the exact opt-in GET for the
+[latest migration receipt](../domains/identity/SELF_SERVICE.md#latest-migration-receipt).
+The identity domain selects one owned job. Other status reads keep their existing response.
+
 The paths below are relative to the `/api` mount.
 
 | Slice | Routes | State |

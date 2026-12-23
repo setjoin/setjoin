@@ -1,0 +1,368 @@
+-- #922. The public sweep must use the same off switch and elapsed days as JMAP.
+-- Use only a disposable pgTAP database with the standard schema and mk_account.
+-- All boundaries are relative to the transaction's single, fixed now().
+BEGIN;
+SET LOCAL TIME ZONE 'UTC';
+SELECT plan(48);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM messages WHERE is_deleted) THEN
+        RAISE EXCEPTION 'The deleted-items test requires an empty disposable deleted-mail set';
+    END IF;
+END;
+$$;
+
+CREATE TEMP TABLE purge_boxes (
+    label text PRIMARY KEY,
+    mailbox_id bigint UNIQUE NOT NULL,
+    days integer
+);
+INSERT INTO purge_boxes
+SELECT label, mk_account('ret922-' || label), days
+FROM (VALUES
+    ('inherit', NULL::integer), ('off', 0), ('two', 2), ('invalid', -1),
+    ('maximum', 2147483647), ('protected', 1), ('held', 1), ('retained', 1),
+    ('approvals', 1), ('failure', 1), ('backlog', 1)
+) AS cases(label, days);
+UPDATE mailboxes m
+SET deleted_purge_days = b.days, litigation_hold = (b.label = 'held')
+FROM purge_boxes b WHERE m.id = b.mailbox_id;
+
+CREATE TEMP VIEW purge_inboxes AS
+SELECT b.label, b.mailbox_id, m.user_id, f.id AS folder_id
+FROM purge_boxes b
+JOIN mailboxes m ON m.id = b.mailbox_id
+JOIN folders f ON f.mailbox_id = b.mailbox_id AND f.role = 'inbox';
+
+CREATE TEMP VIEW purge_messages AS
+SELECT b.label, m.mailbox_id, m.id, m.received_at, m.message_id, m.raw_ref,
+       m.held, m.tableoid AS partition_id
+FROM messages m JOIN purge_boxes b ON b.mailbox_id = m.mailbox_id;
+
+CREATE FUNCTION pg_temp.queue_example(
+    p_box text, p_name text, p_deleted_at timestamptz,
+    p_ref text DEFAULT NULL, p_received_at timestamptz DEFAULT now() - interval '400 days',
+    p_id bigint DEFAULT NULL
+) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    v_id bigint;
+BEGIN
+    INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, thread_id,
+                          raw_ref, received_at, is_deleted, deleted_at, is_draft, size_bytes)
+    SELECT COALESCE(p_id, nextval('public.messages_id_seq')), mailbox_id, folder_id, p_name,
+           p_name, 'sender@retention.invalid', p_name, COALESCE(p_ref, 'ret922-' || p_name),
+           p_received_at, true, p_deleted_at, p_box = 'approvals', 64
+      FROM purge_inboxes WHERE label = p_box
+    RETURNING id INTO STRICT v_id;
+    RETURN v_id;
+END;
+$$;
+
+SELECT is((SELECT count(*)::int FROM purge_inboxes WHERE mailbox_id <> user_id), 11,
+          'test owners have distinct user and mailbox IDs');
+SELECT ok(has_function_privilege('setjoin_worker', 'public.purge_deleted_messages()', 'EXECUTE'),
+          'the supervised worker can run the sweep');
+SELECT ok(NOT has_function_privilege('setjoin_app', 'public.purge_deleted_messages()', 'EXECUTE'),
+          'an RLS-limited application cannot make a global orphan decision');
+
+INSERT INTO system_config(key, value, encrypted)
+VALUES ('deleted_items_purge_days', '0'::jsonb, false)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, encrypted = false;
+DO $$
+BEGIN
+    PERFORM pg_temp.queue_example('inherit', 'inherited', now() - interval '80 days');
+    PERFORM pg_temp.queue_example('off', 'off', now() - interval '80 days', 'ret922-shared');
+    PERFORM pg_temp.queue_example('two', 'early', now() - interval '48 hours' + interval '1 microsecond');
+    PERFORM pg_temp.queue_example('two', 'exact', now() - interval '48 hours');
+    PERFORM pg_temp.queue_example('two', 'late', now() - interval '48 hours' - interval '1 microsecond');
+    PERFORM pg_temp.queue_example('two', 'duplicate', now() - interval '80 days', 'ret922-shared');
+    PERFORM pg_temp.queue_example('two', 'undated', NULL);
+    PERFORM pg_temp.queue_example('two', 'future', now() + interval '1 day');
+    PERFORM pg_temp.queue_example('two', 'nonfinite', '-infinity');
+    PERFORM pg_temp.queue_example('invalid', 'negative', now() - interval '80 days');
+    PERFORM pg_temp.queue_example('maximum', 'maximum', now() - interval '80 days');
+END;
+$$;
+CREATE TEMP TABLE purge_before AS
+SELECT m.id, m.used_bytes, m.jmap_email_state, m.jmap_mailbox_state,
+       (SELECT count(*) FROM jmap_changes_journal j WHERE j.mailbox_id = m.id) AS journal_size
+FROM mailboxes m JOIN purge_boxes b ON b.mailbox_id = m.id;
+
+-- Exercise the actual ACL before the worker removes any eligible row.
+-- SET LOCAL ROLE is confined to this one disposable, rolled-back test session.
+SELECT mailbox_id AS scope_mailbox, user_id AS scope_actor
+FROM purge_inboxes WHERE label = 'two' \gset
+SELECT count(*) AS before_denial FROM purge_messages \gset
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok('SELECT public.purge_deleted_messages()', '42501', NULL,
+                 'a request without a mailbox cannot start the cleanup');
+SELECT set_config('app.current_mailbox_id', :'scope_mailbox', true);
+SELECT set_config('app.current_user_id', :'scope_actor', true);
+SELECT ok(current_user = 'setjoin_app' AND EXISTS (
+    SELECT FROM public.messages WHERE mailbox_id = :scope_mailbox AND is_deleted
+), 'the scoped request can read its own deleted rows');
+SELECT throws_ok('SELECT public.purge_deleted_messages()', '42501', NULL,
+                 'even a proven local reader cannot execute the global sweep');
+RESET ROLE;
+
+-- The restricted owner inherits EXECUTE from worker membership, never its
+-- BYPASSRLS attribute. No temporary grant should be needed for this check.
+SET LOCAL ROLE setjoin_owner;
+SELECT ok(current_user = 'setjoin_owner'
+          AND has_function_privilege(current_user, 'public.purge_deleted_messages()', 'EXECUTE')
+          AND (SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname = current_user),
+          'the maintenance owner can enter the function but lacks global visibility');
+SELECT throws_ok('SELECT public.purge_deleted_messages()', 'BZ003',
+                 'Global mailbox visibility required for deleted-items cleanup',
+                 'the invoker check rejects the restricted owner before any sweep');
+RESET ROLE;
+
+SELECT is((SELECT count(*) FROM purge_messages), :before_denial::bigint,
+          'none of the attempts removed mail');
+SELECT is((SELECT count(*) FROM public.orphaned_message_blobs WHERE raw_ref LIKE 'ret922-%'),
+          0::bigint, 'none of the attempts queued a blob');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(current_user = 'setjoin_worker' AND
+          (SELECT rolbypassrls AND NOT rolsuper FROM pg_roles WHERE rolname = current_user),
+          'the real worker has global visibility without superuser privileges');
+SELECT is(purge_deleted_messages(), 3, 'positive mailbox override wins over global numeric zero');
+RESET ROLE;
+SELECT is((SELECT array_agg(message_id ORDER BY message_id) FROM purge_messages WHERE label = 'two'),
+          ARRAY['early','future','nonfinite','undated']::text[],
+          'exact and overdue messages expire by deletion time alone, not receipt time');
+SELECT is((SELECT count(*)::int FROM purge_messages WHERE label IN ('inherit','off','invalid','maximum')),
+          4, 'inherited off, mailbox off, invalid and very large windows retain mail');
+SELECT is((SELECT array_agg(raw_ref ORDER BY raw_ref) FROM orphaned_message_blobs WHERE raw_ref LIKE 'ret922-%'),
+          ARRAY['ret922-exact','ret922-late']::text[],
+          'only removed last references are queued, never a raw reference live in another mailbox');
+SELECT is(purge_deleted_messages(), 0, 're-running at the same instant removes nothing');
+SELECT ok(NOT EXISTS (
+    SELECT FROM purge_before b JOIN mailboxes m ON m.id = b.id
+    WHERE m.used_bytes <> b.used_bytes OR m.jmap_email_state <> b.jmap_email_state
+       OR m.jmap_mailbox_state <> b.jmap_mailbox_state
+       OR b.journal_size <> (SELECT count(*) FROM jmap_changes_journal j WHERE j.mailbox_id = b.id)
+), 'a second physical removal must not debit quota or duplicate the soft-delete change');
+
+-- Exercise each stored form through the existing worker function. Never rely on a new
+-- parser entry point to obtain a failing result on the original implementation.
+CREATE TEMP TABLE purge_invalid (reason text PRIMARY KEY, retained boolean NOT NULL);
+DO $$
+DECLARE
+    v_case record;
+    v_count int;
+BEGIN
+    FOR v_case IN SELECT * FROM (VALUES
+        ('text zero', '"0"'::jsonb), ('JSON null', 'null'), ('blank', '""'),
+        ('boolean', 'true'), ('array', '[1]'), ('object', '{}'), ('negative', '-2'),
+        ('fraction', '1.0000000000000001'), ('overflow', '2147483648'),
+        ('numeric prefix', '"1day"'), ('signed text', '"+1"'), ('whitespace', '" 1 "'),
+        ('long digits', to_jsonb(repeat('9', 10000))), ('encrypted', '1')
+    ) AS cfg(reason, value)
+    LOOP
+        UPDATE system_config SET value = v_case.value, encrypted = (v_case.reason = 'encrypted')
+        WHERE key = 'deleted_items_purge_days';
+        v_count := purge_deleted_messages();
+        INSERT INTO purge_invalid VALUES (v_case.reason,
+            v_count = 0 AND EXISTS (SELECT FROM purge_messages WHERE message_id = 'inherited'));
+    END LOOP;
+END;
+$$;
+SELECT is((SELECT count(*)::int FROM purge_invalid), 14, 'every stored configuration variant was exercised');
+SELECT is((SELECT COALESCE(array_agg(reason ORDER BY reason), '{}'::text[]) FROM purge_invalid WHERE NOT retained),
+          '{}'::text[], 'disabled or invalid inherited values must not delete old mail');
+DELETE FROM system_config WHERE key = 'deleted_items_purge_days';
+SELECT is(purge_deleted_messages(), 0, 'a missing global key cannot authorize inherited removal');
+SELECT ok(EXISTS (SELECT FROM purge_messages WHERE message_id = 'inherited'), 'unknown is not a thirty-day default');
+INSERT INTO system_config(key, value) VALUES ('deleted_items_purge_days', '"14"');
+SELECT is(purge_deleted_messages(), 1, 're-enabling the inherited text interval removes the previously retained item');
+SELECT ok(NOT EXISTS (SELECT FROM purge_messages WHERE message_id = 'inherited')
+          AND EXISTS (SELECT FROM purge_messages WHERE message_id = 'off')
+          AND EXISTS (SELECT FROM purge_messages WHERE message_id = 'negative'),
+          'neither mailbox zero nor an invalid override falls back to a shorter global interval');
+
+-- The deletion trigger checks held only. Exercise the real audited hold/release
+-- and independently guard the mailbox, retention policy and lifecycle windows
+-- established by blob_is_held_or_retained and the associated GC pgTAP cases.
+DO $$
+DECLARE
+    v_owner bigint := (SELECT user_id FROM purge_inboxes WHERE label = 'protected');
+    v_id bigint;
+BEGIN
+    v_id := pg_temp.queue_example('protected', 'case-hold', now() - interval '60 days');
+    PERFORM rust_compliance_message_hold(v_owner, ARRAY[v_id], true, '127.0.0.1', true);
+    PERFORM pg_temp.queue_example('held', 'mailbox-hold', now() - interval '60 days');
+    PERFORM pg_temp.queue_example('retained', 'detached', now() - interval '60 days');
+    PERFORM pg_temp.queue_example('protected', 'policy-hold', now() - interval '60 days');
+    PERFORM pg_temp.queue_example('protected', 'infinite-tag', now() - interval '60 days');
+    PERFORM pg_temp.queue_example('protected', 'future-tag', now() - interval '60 days');
+    PERFORM pg_temp.queue_example('protected', 'expired-tag', now() - interval '60 days');
+END;
+$$;
+INSERT INTO mailbox_lifecycle (mailbox_id, access_state, delivery_state, binding_state,
+                               bound_user_id, retained_at, retention_until)
+SELECT mailbox_id, 'detached', 'rejecting', 'retained', NULL, now() - interval '1 day', now() + interval '10 days'
+FROM purge_boxes WHERE label = 'retained'
+ON CONFLICT (mailbox_id) DO UPDATE SET access_state = 'detached', delivery_state = 'rejecting',
+    binding_state = 'retained', bound_user_id = NULL, retained_at = EXCLUDED.retained_at,
+    retention_until = EXCLUDED.retention_until;
+INSERT INTO retention_policies(name, retain_days, action)
+VALUES ('ret922-hold', 1, 'hold'), ('ret922-delete', 1, 'delete');
+INSERT INTO message_retention_tags(message_id, received_at, policy_id, expires_at)
+SELECT m.id, m.received_at, p.id,
+       CASE m.message_id WHEN 'future-tag' THEN now() + interval '1 day'
+                         WHEN 'infinite-tag' THEN NULL
+                         ELSE now() - interval '1 day' END
+FROM purge_messages m
+JOIN retention_policies p ON p.name = CASE WHEN m.message_id = 'policy-hold'
+                                            THEN 'ret922-hold' ELSE 'ret922-delete' END
+WHERE m.message_id IN ('policy-hold', 'infinite-tag', 'future-tag', 'expired-tag');
+
+INSERT INTO blobs(sha256, minio_ref, size_bytes) VALUES (repeat('9a', 32), 'ret922-shared-attachment', 14);
+INSERT INTO message_attachments(message_id, received_at, blob_sha256, content_type, size_bytes)
+SELECT id, received_at, repeat('9a', 32), 'text/plain', 14 FROM purge_messages
+WHERE message_id IN ('mailbox-hold', 'expired-tag');
+
+SELECT is(purge_deleted_messages(), 1, 'only the expired unprotected tag can be removed');
+SELECT is((SELECT array_agg(message_id ORDER BY message_id) FROM purge_messages
+           WHERE label IN ('protected','held','retained')),
+          ARRAY['case-hold','detached','future-tag','infinite-tag','mailbox-hold','policy-hold']::text[],
+          'real hold, mailbox hold, lifecycle window and all protected tags survive');
+SELECT is((SELECT array_agg(m.message_id) FROM purge_messages m JOIN message_attachments a
+           ON a.message_id = m.id AND a.received_at = m.received_at WHERE a.blob_sha256 = repeat('9a', 32)),
+          ARRAY['mailbox-hold']::text[], 'only the removed message loses its attachment reference');
+SELECT ok(EXISTS (SELECT FROM blobs WHERE sha256 = repeat('9a', 32)),
+          'the sweep does not delete a shared attachment object');
+SELECT is((SELECT count(*)::int FROM orphaned_message_blobs WHERE raw_ref IN
+          ('ret922-case-hold','ret922-mailbox-hold','ret922-detached','ret922-infinite-tag',
+           'ret922-future-tag','ret922-policy-hold')), 0, 'protected rows never leave orphan hints');
+DO $$
+BEGIN
+    PERFORM rust_compliance_message_hold(
+        (SELECT user_id FROM purge_inboxes WHERE label = 'protected'),
+        ARRAY[(SELECT id FROM purge_messages WHERE message_id = 'case-hold')], false, '127.0.0.1', true);
+END;
+$$;
+SELECT is(purge_deleted_messages(), 1, 'release permits the overdue message to leave on a later pass');
+SELECT is((SELECT count(*)::int FROM admin_audit_log
+           WHERE user_id = (SELECT user_id FROM purge_inboxes WHERE label = 'protected')
+           AND action IN ('ediscovery_hold','ediscovery_release')), 2, 'hold and release retain both audit entries');
+
+-- The stored external-send payload in send.sql binds the numeric source ID
+-- to a mailbox and receipt time. One ID here intentionally spans two partitions.
+DO $$
+DECLARE
+    v_pair bigint;
+    v_label text;
+BEGIN
+    v_pair := pg_temp.queue_example('approvals', 'approval-exact', now() - interval '60 days',
+                                    NULL, '2026-06-15 12:00:00+00');
+    PERFORM pg_temp.queue_example('approvals', 'approval-other-partition', now() - interval '60 days',
+                                  NULL, '2026-07-15 12:00:00+00', v_pair);
+    FOREACH v_label IN ARRAY ARRAY['approval-bad-time','approval-missing-time','approval-approved',
+                                    'other-mailbox','other-consumer','other-id','already-applied']
+    LOOP
+        PERFORM pg_temp.queue_example('approvals', v_label, now() - interval '60 days');
+    END LOOP;
+END;
+$$;
+SELECT is((SELECT count(DISTINCT partition_id)::int FROM purge_messages
+           WHERE message_id IN ('approval-exact','approval-other-partition')), 2,
+          'the source ID collision really crosses partitions');
+INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, approver_kind,
+                              approver_ref, expires_at, status)
+SELECT CASE WHEN m.message_id = 'other-consumer' THEN 'rbac.jit_activation' ELSE 'mail.external_send' END,
+       b.user_id, m.message_id,
+       jsonb_build_object(
+           'p_mailbox_id', CASE WHEN m.message_id = 'other-mailbox' THEN other.mailbox_id ELSE m.mailbox_id END,
+           'p_source_message_id', CASE WHEN m.message_id = 'other-id' THEN m.id + 1000000000 ELSE m.id END,
+           'p_source_received_at', CASE WHEN m.message_id = 'approval-bad-time' THEN '"not a timestamp"'::jsonb
+                                        ELSE to_jsonb(m.received_at) END
+       ) - CASE WHEN m.message_id = 'approval-missing-time' THEN 'p_source_received_at' ELSE 'absent_key' END,
+       'user', other.user_id, now() + interval '1 day',
+       CASE m.message_id WHEN 'approval-approved' THEN 'approved'
+                         WHEN 'already-applied' THEN 'applied' ELSE 'pending' END
+FROM purge_messages m
+JOIN purge_inboxes b ON b.mailbox_id = m.mailbox_id
+JOIN purge_inboxes other ON other.label = 'off'
+WHERE m.label = 'approvals' AND m.message_id <> 'approval-other-partition';
+SELECT is(purge_deleted_messages(), 5, 'unrelated or terminal requests cannot block eligible work');
+SELECT is((SELECT array_agg(message_id ORDER BY message_id) FROM purge_messages WHERE label = 'approvals'),
+          ARRAY['approval-approved','approval-bad-time','approval-exact','approval-missing-time']::text[],
+          'matching or unreadable pending sources survive, including the approved replay');
+SELECT is((SELECT count(*)::int FROM approval_requests
+           WHERE requester_user_id = (SELECT user_id FROM purge_inboxes WHERE label = 'approvals')),
+          8, 'the mail sweep does not retire, apply or remove approval requests');
+SELECT ok(EXISTS (SELECT FROM orphaned_message_blobs WHERE raw_ref = 'ret922-approval-other-partition')
+          AND NOT EXISTS (SELECT FROM orphaned_message_blobs WHERE raw_ref = 'ret922-approval-exact'),
+          'an exact approval protects only the matching partitioned row');
+
+-- A non-BZ015 failure after an earlier successful removal must abort the
+-- complete batch. These triggers and the synthetic rows roll back with the test.
+DO $$
+BEGIN
+    PERFORM pg_temp.queue_example('failure', 'rollback-a', now() - interval '80 days');
+    PERFORM pg_temp.queue_example('failure', 'rollback-b', now() - interval '70 days');
+END;
+$$;
+CREATE FUNCTION ret922_fail_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.message_id = 'rollback-b' THEN
+        RAISE EXCEPTION 'ret922 deletion fault' USING ERRCODE = 'XX000';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+CREATE TRIGGER ret922_delete BEFORE DELETE ON messages FOR EACH ROW EXECUTE FUNCTION ret922_fail_delete();
+SELECT throws_ok('SELECT purge_deleted_messages()', 'XX000', 'ret922 deletion fault',
+                 'unexpected deletion faults propagate to the worker');
+SELECT is((SELECT count(*)::int FROM purge_messages WHERE label = 'failure'), 2,
+          'a later deletion fault rolls back the earlier removal');
+SELECT is((SELECT count(*)::int FROM orphaned_message_blobs WHERE raw_ref LIKE 'ret922-rollback-%'), 0,
+          'a later deletion fault also rolls back earlier orphan hints');
+DROP TRIGGER ret922_delete ON messages;
+DROP FUNCTION ret922_fail_delete();
+
+CREATE FUNCTION ret922_fail_hint() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.raw_ref = 'ret922-rollback-b' THEN
+        RAISE EXCEPTION 'ret922 orphan fault' USING ERRCODE = 'XX000';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER ret922_hint BEFORE INSERT ON orphaned_message_blobs FOR EACH ROW EXECUTE FUNCTION ret922_fail_hint();
+SELECT throws_ok('SELECT purge_deleted_messages()', 'XX000', 'ret922 orphan fault',
+                 'orphan queue failures cannot look like successful cleanup');
+SELECT is((SELECT count(*)::int FROM purge_messages WHERE label = 'failure'), 2,
+          'orphan queue failure leaves the complete batch recoverable');
+DROP TRIGGER ret922_hint ON orphaned_message_blobs;
+DROP FUNCTION ret922_fail_hint();
+SELECT is(purge_deleted_messages(), 2, 'retry after fault removal counts only real deletions');
+SELECT is(purge_deleted_messages(), 0, 'the successful retry is idempotent');
+
+-- More than one full batch of older held messages precedes the eligible rows.
+-- The first eligible ID is younger than its siblings, whose timestamps tie.
+INSERT INTO messages(mailbox_id, folder_id, message_id, subject, from_addr, thread_id, raw_ref,
+                     received_at, is_deleted, deleted_at, held)
+SELECT b.mailbox_id, b.folder_id, 'batch-' || n, 'Batch fixture', 'sender@retention.invalid',
+       'ret922-thread-' || n, 'ret922-batch-' || n, now() - interval '200 days', true,
+       CASE WHEN n <= 1001 THEN now() - interval '180 days'
+            WHEN n = 1002 THEN now() - interval '37 days' ELSE now() - interval '70 days' END,
+       n <= 1001
+FROM purge_inboxes b CROSS JOIN generate_series(1, 2003) AS series(n)
+WHERE b.label = 'backlog' ORDER BY n;
+SELECT is(purge_deleted_messages(), 1000, 'old protected mail cannot consume the bounded eligible batch');
+SELECT is((SELECT array_agg(message_id ORDER BY message_id) FROM purge_messages
+           WHERE label = 'backlog' AND NOT held),
+          ARRAY['batch-1002','batch-2003']::text[], 'oldest-first ordering and ID tie-break leave the exact remainder');
+SELECT is(purge_deleted_messages(), 2, 'the next run advances through the backlog');
+SELECT is(purge_deleted_messages(), 0, 'a protected-only backlog reports no work');
+SELECT is((SELECT count(*)::int FROM purge_messages WHERE label = 'backlog' AND held), 1001,
+          'all protected rows survived three passes');
+SELECT is((SELECT count(*)::int FROM orphaned_message_blobs WHERE raw_ref LIKE 'ret922-batch-%'), 1002,
+          'a single orphan hint was queued for every removed row and none for protected rows');
+
+SELECT * FROM finish();
+ROLLBACK;

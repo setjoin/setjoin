@@ -36,7 +36,7 @@ describe('mail-flow reports', () => {
 		api.summary.mockResolvedValueOnce(full).mockResolvedValueOnce({ ...full, totalSent: 30, daily: [], topSenders: [], topRecipients: [], ruleTriggers: [] });
 		render(Page);
 		await waitFor(() => expect(screen.getByText('1,234')).toBeInTheDocument());
-		await fireEvent.change(screen.getByRole('combobox'), { target: { value: '30' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Report period' }), { target: { value: '30' } });
 		await waitFor(() => expect(screen.getByText('30')).toBeInTheDocument());
 		expect(api.summary).toHaveBeenLastCalledWith(30);
 		expect(screen.queryByText('Daily Volume')).toBeNull();

@@ -171,7 +171,9 @@ def retiring_oids(before):
 
 def verify_step(dsn, before, applied):
     legacy = SCIM in before["routines"]
-    after = snapshot(dsn, legacy=legacy, applied=applied)
+    # Rolling back a later migration cannot restore routines retired in V006.
+    already_retired = any(row["version"] == 6 for row in before["ledger"])
+    after = snapshot(dsn, legacy=legacy, applied=already_retired or applied)
     assert after["data"] == before["data"], "V006 changed identity evidence"
     expected = before["routines"]
     if applied:

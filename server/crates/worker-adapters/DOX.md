@@ -6,6 +6,22 @@ Use only the verified worker pool for cross-tenant work. The schedule runner ren
 
 Complete a legacy trigger only after a committed read confirms the job is absent or terminal. A failed commit or an unreadable status leaves the trigger retryable.
 
+## Deleted items sweep
+
+The [catalog](src/cron_catalog.rs) runs `purge-deleted-messages` daily at
+02:30 in the configured schedule time zone with a 60-second timeout.
+Use the verified worker pool and the [existing schedule transaction](src/supervisor/schedule.rs).
+The [SQL sweep](../../../sql/DOX.md#deleted-items-retention-v007) considers
+at most 1,000 eligible candidates per call, oldest first. Later calls
+re-evaluate the remaining backlog. Unexpected failures and lease loss
+must roll back the batch. A zero interval disables only this task's
+removals. The separate compliance task retains its own policy.
+
+Soft deletion already released quota and recorded the change. Preserve
+the [one-tick checks](../../bins/setjoind/tests/cron_catalog_recorded.rs)
+for no duplicate audit or notification. Only GC removes objects after
+checking live roots, queues and storage protections.
+
 ## WORM lease loss
 
 The [arming consumer](src/supervisor/worm.rs) cancels a pending retention

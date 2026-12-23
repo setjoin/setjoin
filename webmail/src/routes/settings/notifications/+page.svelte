@@ -285,7 +285,7 @@
 		display: block;
 		font-size: var(--text-xs);
 		font-weight: 500;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 		margin-bottom: 4px;
@@ -323,7 +323,7 @@
 		gap: 10px;
 	}
 
-	.sj-loading { color: var(--text-tertiary); }
+	.sj-loading { color: var(--text-caption); }
 	.sj-error { color: var(--danger-fg); font-size: var(--text-sm); }
 
 	.sj-push-hint {

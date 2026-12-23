@@ -149,7 +149,18 @@ The `Email/set destroy` behavior depends on the message's current location:
 - **Not in Trash** → moves the message to the Trash tag.
 - **Already in Trash** → soft-deletes (`is_deleted = TRUE`), removes all tag associations, and decrements `mailboxes.used_bytes`.
 
-A pg_cron job (`purge-deleted-messages`, daily at 02:30) auto-purges emails older than the configured interval (`deleted_items_purge_days` in `system_config`, default 30 days).
+An authenticated member can read `purgeConfig.deletedPurgeDays` from
+`GET /.well-known/jmap` for their primary mailbox. A mailbox override takes
+precedence over the global setting, initially 30 days. A value of `0`
+disables the scheduled deleted-items sweep. If the field is absent, the
+interval is unknown. Do not infer a deadline or substitute 30 days.
+`spamPurgeDays` is independent.
+
+A positive value counts elapsed 24-hour periods from `deletedAt`. A
+message becomes eligible at the exact boundary. The daily worker removes
+eligible messages in batches, so holds and a backlog can delay removal.
+Independent compliance policies and an authorized `Email/purge` still apply.
+See the [retention contract](../../sql/DOX.md#deleted-items-retention-v007).
 
 ## Blob upload / download
 
