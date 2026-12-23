@@ -62,6 +62,42 @@ const AUTH = {
 };
 const READ_WRITE = ['mam.read', 'mam.write', 'reports.read'];
 const READ_ONLY = ['mam.read', 'reports.read'];
+const OFFLINE_PERMS = ['mail.offline_policy', 'mam.read', 'mam.write', 'reports.read'];
+type OfflinePolicyFixture = {
+	id: number;
+	name: string;
+	scope_type: 'global' | 'group' | 'user';
+	scope_id: number | null;
+	enabled: boolean;
+	max_offline_days: number;
+	require_approval: boolean;
+	background_sync_allowed: boolean;
+	automatic_network_max: 'never' | 'unmetered' | 'any';
+	attachment_prefetch_max: 'never' | 'unmetered' | 'always';
+	wipe_on_logout: 'always' | 'admin_default' | 'never';
+	priority: number;
+	updated_at: string;
+};
+const OFFLINE_POLICIES: OfflinePolicyFixture[] = [
+	{
+		id: 21, name: 'Field Global Policy', scope_type: 'global', scope_id: null, enabled: true,
+		max_offline_days: 14, require_approval: false, background_sync_allowed: true,
+		automatic_network_max: 'unmetered', attachment_prefetch_max: 'never',
+		wipe_on_logout: 'admin_default', priority: 10, updated_at: '2026-08-02T01:00:00Z',
+	},
+	{
+		id: 22, name: 'Warehouse Global Policy', scope_type: 'global', scope_id: null, enabled: true,
+		max_offline_days: 7, require_approval: true, background_sync_allowed: false,
+		automatic_network_max: 'never', attachment_prefetch_max: 'never',
+		wipe_on_logout: 'always', priority: 5, updated_at: '2026-08-02T02:00:00Z',
+	},
+	{
+		id: 23, name: 'Pilot User Policy', scope_type: 'user', scope_id: 82, enabled: true,
+		max_offline_days: 3, require_approval: false, background_sync_allowed: true,
+		automatic_network_max: 'unmetered', attachment_prefetch_max: 'always',
+		wipe_on_logout: 'never', priority: 1, updated_at: '2026-08-02T03:00:00Z',
+	},
+];
 function session(permissions: string[]) {
 	return {
 		apiUrl: '/jmap',
@@ -90,7 +126,12 @@ function isStatic(pathname: string): boolean {
 	);
 }
 
-async function mockAdmin(page: Page, permissions: string[], scenario: 'registry' | 'policy' | 'pending' = 'registry') {
+async function mockAdmin(
+	page: Page,
+	permissions: string[],
+	scenario: 'registry' | 'policy' | 'pending' | 'offline' = 'registry',
+	locale: 'en' | 'de' | 'zh' = 'en',
+) {
 	let policyValue = 'true';
 	let pending = true;
 	let listGets = 0;
@@ -102,10 +143,23 @@ async function mockAdmin(page: Page, permissions: string[], scenario: 'registry'
 	const origin = local.origin;
 	let registryGets = 0;
 	const mutations: string[] = [];
-	await page.addInitScript(() => {
+	const offline: {
+		policies: OfflinePolicyFixture[];
+		read: 'ok' | 'error' | 'denied';
+		write: 'ok' | 'error' | 'denied';
+		reads: number;
+		writes: { method: string; id: number; body: Partial<OfflinePolicyFixture> | null }[];
+	} = {
+		policies: OFFLINE_POLICIES.map((policy) => ({ ...policy })),
+		read: 'ok',
+		write: 'ok',
+		reads: 0,
+		writes: [],
+	};
+	await page.addInitScript((preferredLocale) => {
 		localStorage.setItem('sj-welcome-tour:registry-915@example.test', '1');
-		localStorage.setItem('locale', 'en');
-	});
+		localStorage.setItem('locale', preferredLocale);
+	}, locale);
 	await page.routeWebSocket(/.*/, () => {});
 	await page.route('**/*', async (route) => {
 		const request = route.request();
@@ -155,6 +209,37 @@ async function mockAdmin(page: Page, permissions: string[], scenario: 'registry'
 				return route.fulfill({ json: { status: 'ok' } });
 			}
 		}
+		if (scenario === 'offline' && url.pathname === '/api/admin/offline/policies' && request.method() === 'GET') {
+			offline.reads += 1;
+			if (offline.read === 'denied') return route.fulfill({ status: 403, json: { error: 'denied' } });
+			if (offline.read === 'error') return route.fulfill({ status: 500, json: { error: 'read failed' } });
+			return route.fulfill({ json: offline.policies });
+		}
+		const offlineItem = scenario === 'offline' && url.pathname.startsWith('/api/admin/offline/policies/')
+			? url.pathname.slice('/api/admin/offline/policies/'.length)
+			: '';
+		if (
+			offlineItem &&
+			/^(0|[1-9][0-9]*)$/.test(offlineItem) &&
+			(request.method() === 'PUT' || request.method() === 'DELETE')
+		) {
+			const id = Number(offlineItem);
+			const method = request.method();
+			const body = method === 'PUT'
+				? (request.postDataJSON() as Partial<OfflinePolicyFixture>)
+				: null;
+			offline.writes.push({ method, id, body });
+			if (offline.write === 'denied') return route.fulfill({ status: 403, json: { error: 'denied' } });
+			if (offline.write === 'error') return route.fulfill({ status: 500, json: { error: 'write failed' } });
+			if (method === 'PUT') {
+				offline.policies = offline.policies.map((policy) =>
+					policy.id === id ? { ...policy, ...body, id } : policy,
+				);
+				return route.fulfill({ status: 200, json: { id } });
+			}
+			offline.policies = offline.policies.filter((policy) => policy.id !== id);
+			return route.fulfill({ status: 200, json: { status: 'deleted' } });
+		}
 		if (scenario === 'pending') {
 			if (url.pathname === '/api/admin/offline/devices/pending' && request.method() === 'GET') {
 				listGets++;
@@ -177,7 +262,7 @@ async function mockAdmin(page: Page, permissions: string[], scenario: 'registry'
 		if (url.pathname === '/jmap/session' || url.pathname === '/.well-known/jmap')
 			{
 				const resolved = session(permissions);
-				if (scenario === 'pending') resolved.capabilities['urn:setjoin:params:jmap:mail'].admin.consoles = ['system'];
+				if (scenario === 'pending' || scenario === 'offline') resolved.capabilities['urn:setjoin:params:jmap:mail'].admin.consoles = ['system'];
 				return route.fulfill({ json: resolved });
 			}
 		if (url.pathname === '/api/admin/mam/devices') {
@@ -199,14 +284,14 @@ async function mockAdmin(page: Page, permissions: string[], scenario: 'registry'
 		if (/^\/(?:api|auth|jmap|events|setup)\b/.test(url.pathname)) return route.fulfill({ json: {} });
 		if (
 			isStatic(url.pathname) ||
-			(scenario === 'pending' && url.pathname === '/admin/offline') ||
+			((scenario === 'pending' || scenario === 'offline') && url.pathname === '/admin/offline') ||
 			(scenario === 'policy' && url.pathname === '/admin/mam/policies') ||
 			['script', 'image', 'font', 'stylesheet', 'manifest'].includes(request.resourceType())
 		)
 			return route.continue();
 		throw new Error('Unexpected resource in the registry fixture');
 	});
-	return { registryGets: () => registryGets, listGets: () => listGets, mutations };
+	return { registryGets: () => registryGets, listGets: () => listGets, mutations, offline };
 }
 
 const row = (page: Page, id: number) =>
@@ -340,5 +425,193 @@ test.describe('@admin MAM device selection', () => {
 			}
 			expect(guarded.mutations).toEqual([]);
 		});
+	});
+});
+
+const overlap = (
+	a: { x: number; y: number; width: number; height: number },
+	b: { x: number; y: number; width: number; height: number },
+) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+test.describe('@admin offline policy synthetic browser', () => {
+	test.describe.configure({ retries: 0 });
+	test.use({
+		locale: 'en-US',
+		serviceWorkers: 'block',
+		storageState: { cookies: [], origins: [] },
+		hasTouch: true,
+	});
+	const policyRow = (page: Page, name: string) =>
+		page.locator('.sj-ope__row').filter({ has: page.getByText(name, { exact: true }) });
+	const layouts = [
+		{ width: 320, height: 720, locale: 'en' },
+		{ width: 390, height: 844, locale: 'de' },
+		{ width: 768, height: 1024, locale: 'zh' },
+		{ width: 640, height: 360, locale: 'en' },
+	] as const;
+
+	for (const layout of layouts) {
+		test(`keeps policy targets visible, disjoint and 44px at ${layout.width}x${layout.height} (${layout.locale})`, async ({ page }) => {
+			await page.setViewportSize({ width: layout.width, height: layout.height });
+			const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline', layout.locale);
+			await page.goto('/admin/offline');
+			await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+			const tabs = page.getByRole('tab');
+			await expect(tabs).toHaveCount(2);
+			const tabBoxes = await tabs.evaluateAll((nodes) => nodes.map((node) => {
+				const rect = node.getBoundingClientRect();
+				return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+			}));
+			for (const box of tabBoxes) {
+				expect(box.height).toBeGreaterThanOrEqual(44);
+				expect(box.x).toBeGreaterThanOrEqual(-0.5);
+				expect(box.x + box.width).toBeLessThanOrEqual(layout.width + 0.5);
+			}
+			await expect(page.locator('.sj-ope__row')).toHaveCount(OFFLINE_POLICIES.length);
+			expect(fixture.offline.reads).toBe(1);
+			for (const policy of OFFLINE_POLICIES) {
+				const target = policyRow(page, policy.name);
+				await target.scrollIntoViewIfNeeded();
+				await expect(target).toBeVisible();
+				const actions = target.getByRole('button');
+				await expect(actions).toHaveCount(2);
+				const nameBox = await target.getByText(policy.name, { exact: true }).boundingBox();
+				if (!nameBox) throw new Error(`Missing policy label: ${policy.name}`);
+				expect(nameBox.x).toBeGreaterThanOrEqual(-0.5);
+				expect(nameBox.x + nameBox.width).toBeLessThanOrEqual(layout.width + 0.5);
+				expect(nameBox.y).toBeGreaterThanOrEqual(-0.5);
+				expect(nameBox.y + nameBox.height).toBeLessThanOrEqual(layout.height + 0.5);
+				const boxes = await actions.evaluateAll((buttons) => buttons.map((button) => {
+					const rect = button.getBoundingClientRect();
+					return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+				}));
+				const [first, second] = boxes;
+				if (!first || !second) throw new Error('Missing policy actions');
+				for (const box of [first, second]) {
+					expect(box.width).toBeGreaterThanOrEqual(44);
+					expect(box.height).toBeGreaterThanOrEqual(44);
+					expect(box.x).toBeGreaterThanOrEqual(-0.5);
+					expect(box.x + box.width).toBeLessThanOrEqual(layout.width + 0.5);
+					expect(box.y).toBeGreaterThanOrEqual(-0.5);
+					expect(box.y + box.height).toBeLessThanOrEqual(layout.height + 0.5);
+					expect(overlap(nameBox, box)).toBe(false);
+				}
+				expect(overlap(first, second)).toBe(false);
+			}
+			expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+		});
+	}
+
+	test('submits the selected ID by keyboard under forced colors and separates Policy user ID from preview User ID', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		await page.emulateMedia({ forcedColors: 'active' });
+		const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline');
+		await page.goto('/admin/offline');
+		expect(await page.evaluate(() => matchMedia('(forced-colors: active)').matches)).toBe(true);
+		await expect(page.locator('.sj-ope__row')).toHaveCount(OFFLINE_POLICIES.length);
+		const deleteTarget = policyRow(page, 'Field Global Policy').getByRole('button').nth(1);
+		await deleteTarget.focus();
+		await page.keyboard.press('Enter');
+		const dialog = page.getByRole('dialog');
+		await expect(dialog).toContainText('Field Global Policy');
+		await expect(dialog).toContainText('ID 21');
+		await page.keyboard.press('Escape');
+		await expect(dialog).toHaveCount(0);
+		expect(fixture.offline.writes).toEqual([]);
+		const userEdit = policyRow(page, 'Pilot User Policy').getByRole('button').first();
+		await userEdit.focus();
+		await page.keyboard.press('Enter');
+		const policyUserId = page.getByLabel('Policy user ID', { exact: true });
+		const previewUserId = page.getByLabel('User ID', { exact: true });
+		await expect(policyUserId).toBeVisible();
+		await expect(policyUserId).toHaveValue('82');
+		const policyUserIdBox = await policyUserId.boundingBox();
+		if (!policyUserIdBox) throw new Error('Missing Policy user ID');
+		expect(policyUserIdBox.height).toBeGreaterThanOrEqual(44);
+		await expect(previewUserId).toBeVisible();
+		await expect(previewUserId).not.toHaveValue('82');
+		await page.getByRole('button', { name: /^cancel$/i }).click();
+		await expect(policyUserId).toHaveCount(0);
+		await expect(userEdit).toBeFocused();
+		const editTarget = policyRow(page, 'Warehouse Global Policy').getByRole('button').first();
+		await editTarget.focus();
+		await page.keyboard.press('Enter');
+		const nameInput = page.locator('form.sj-ope__form input').first();
+		await expect(nameInput).toBeFocused();
+		await page.keyboard.press('Control+A');
+		await page.keyboard.type('Warehouse Global Policy Updated');
+		await page.keyboard.press('Enter');
+		await expect.poll(() => fixture.offline.writes.length).toBe(1);
+		expect(fixture.offline.writes).toEqual([
+			{ method: 'PUT', id: 22, body: expect.objectContaining({ name: 'Warehouse Global Policy Updated', scope_type: 'global' }) },
+		]);
+		await expect(page.getByText('Warehouse Global Policy Updated', { exact: true }).first()).toBeVisible();
+		await expect(page.getByRole('status').filter({ hasText: 'Warehouse Global Policy Updated' })).toBeFocused();
+		expect(fixture.offline.reads).toBe(2);
+		expect(fixture.offline.policies.find((policy) => policy.id === 21)?.name).toBe('Field Global Policy');
+	});
+
+	test('recovers after a policy read error and scopes the next save to its row ID', async ({ page }) => {
+		await page.setViewportSize({ width: 320, height: 720 });
+		const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline');
+		fixture.offline.read = 'error';
+		await page.goto('/admin/offline');
+		const alert = page.getByRole('alert');
+		await expect(alert).toBeVisible();
+		const retry = alert.getByRole('button');
+		await expect(retry).toBeVisible();
+		expect(fixture.offline.reads).toBe(1);
+		await expect(page.locator('.sj-ope__row')).toHaveCount(0);
+		fixture.offline.read = 'ok';
+		await retry.focus();
+		await page.keyboard.press('Enter');
+		await expect(page.locator('.sj-ope__row')).toHaveCount(OFFLINE_POLICIES.length);
+		expect(fixture.offline.reads).toBe(2);
+		await policyRow(page, 'Field Global Policy').getByRole('button').first().click();
+		const nameInput = page.locator('form.sj-ope__form input').first();
+		await expect(nameInput).toBeFocused();
+		await page.keyboard.press('Control+A');
+		await page.keyboard.type('Field Global Policy Updated');
+		await page.keyboard.press('Enter');
+		await expect.poll(() => fixture.offline.writes.length).toBe(1);
+		expect(fixture.offline.writes).toEqual([
+			{ method: 'PUT', id: 21, body: expect.objectContaining({ name: 'Field Global Policy Updated', scope_type: 'global' }) },
+		]);
+		await expect(page.getByRole('status').filter({ hasText: 'Field Global Policy Updated' })).toBeFocused();
+		expect(fixture.offline.reads).toBe(3);
+	});
+
+	test('locks the policy console on a denied read without exposing rows or tabs', async ({ page }) => {
+		const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline');
+		fixture.offline.read = 'denied';
+		await page.goto('/admin/offline');
+		await expect(page.getByRole('alert')).toBeVisible();
+		await expect(page.locator('.sj-ope__row')).toHaveCount(0);
+		await expect(page.getByRole('tab')).toHaveCount(0);
+		expect(fixture.offline.reads).toBe(1);
+		expect(fixture.offline.writes).toEqual([]);
+	});
+
+	test('scopes a denied save to the selected row and locks further policy operations', async ({ page }) => {
+		await page.setViewportSize({ width: 390, height: 844 });
+		const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline');
+		await page.goto('/admin/offline');
+		await expect(page.locator('.sj-ope__row')).toHaveCount(OFFLINE_POLICIES.length);
+		fixture.offline.write = 'denied';
+		await policyRow(page, 'Warehouse Global Policy').getByRole('button').first().click();
+		const nameInput = page.locator('form.sj-ope__form input').first();
+		await expect(nameInput).toBeFocused();
+		await page.keyboard.press('Control+A');
+		await page.keyboard.type('Warehouse Global Policy Updated');
+		await page.keyboard.press('Enter');
+		await expect.poll(() => fixture.offline.writes.length).toBe(1);
+		await expect(page.getByRole('alert')).toBeVisible();
+		await expect(page.locator('.sj-ope__row')).toHaveCount(0);
+		await expect(page.getByRole('tab')).toHaveCount(0);
+		expect(fixture.offline.writes).toEqual([
+			{ method: 'PUT', id: 22, body: expect.objectContaining({ name: 'Warehouse Global Policy Updated', scope_type: 'global' }) },
+		]);
+		expect(fixture.offline.reads).toBe(1);
+		expect(fixture.offline.policies.find((policy) => policy.id === 22)?.name).toBe('Warehouse Global Policy');
 	});
 });
