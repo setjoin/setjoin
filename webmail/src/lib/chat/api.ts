@@ -357,7 +357,14 @@ export const removeFederationMember = (channelId: number, memberDomain: string) 
 export const getFederationRoomRoster = (channelId: number) =>
 	chatFetch<FederationRoomRoster>(`/channels/${channelId}/federation`);
 
-export const browseChannels = (opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>) => chatFetch<BrowseChannel[]>('/channels/browse', opts);
+export async function browseChannels(opts?: Pick<HttpOptions, 'signal' | 'stillCurrent'>): Promise<BrowseChannel[]> {
+	const rows = await chatFetch<BrowseChannel[]>('/channels/browse', opts);
+	// Body decoding can finish after a tab change, even after transport cancellation.
+	if (opts?.signal?.aborted || opts?.stillCurrent?.() === false) {
+		throw new DOMException('Channel list is no longer current', 'AbortError');
+	}
+	return rows;
+}
 
 export const joinChannel = async (channelId: number): Promise<void> => {
 	const res = await chatFetchResponse(`/channels/${channelId}/join`, { method: 'POST' });

@@ -174,6 +174,17 @@ describe('browseChannels read options', () => {
 		await expect(response).rejects.toMatchObject({ name: 'AbortError' });
 	});
 
+	it('discards a decoded response from the previous browser context', async () => {
+		const response = new Response('[]', { status: 200, headers: JSON_HEADERS });
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+		let current = true;
+		vi.spyOn(response, 'json').mockImplementation(async () => {
+			current = false;
+			return [];
+		});
+		await expect(browseChannels({ stillCurrent: () => current })).rejects.toMatchObject({ name: 'AbortError' });
+	});
+
 	it('keeps a current timeout visible', async () => {
 		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new DOMException('timed out', 'TimeoutError')));
 		await expect(browseChannels({ signal: new AbortController().signal })).rejects.toThrow();
