@@ -63,6 +63,7 @@
 	let queueEl: HTMLDivElement | null = $state(null);
 	let loadVersion = 0;
 	let accessEpoch = 0;
+	let reads = new AbortController();
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	let unregisterTeardown: (() => void) | null = null;
 
@@ -91,7 +92,7 @@
 	let selectedDraft = $derived(selectedKey === null ? '' : draftsByKey[selectedKey] ?? '');
 	let selectedDeciding = $derived(selectedKey === null ? null : pendingByKey[selectedKey] ?? null);
 	let selectedLocked = $derived(selectedKey !== null && Object.hasOwn(uncertainByKey, selectedKey));
-let selectedDecideError = $derived(selectedKey === null ? null : decideErrorsByKey[selectedKey] ?? null);
+	let selectedDecideError = $derived(selectedKey === null ? null : decideErrorsByKey[selectedKey] ?? null);
 
 	function isCurrentOwner(owner: string): boolean {
 		return owner !== '' && session === approvalsCount.generation && localOwner === owner && activeOwner === owner;
@@ -108,17 +109,17 @@ let selectedDecideError = $derived(selectedKey === null ? null : decideErrorsByK
 		return next;
 	}
 
-function setDecisionError(key: string, message: TranslatableMessage) {
-	decideErrorsByKey = { ...decideErrorsByKey, [key]: message };
-}
+	function setDecisionError(key: string, message: TranslatableMessage) {
+		decideErrorsByKey = { ...decideErrorsByKey, [key]: message };
+	}
 
-function lockUncertain(key: string, action: ApprovalAction, message: TranslatableMessage, subject: string) {
-	loadVersion++;
-	loading = false;
-	setDecisionError(key, message);
-	uncertainByKey = { ...uncertainByKey, [key]: action };
-	showNotice(key, message, subject, true);
-}
+	function lockUncertain(key: string, action: ApprovalAction, message: TranslatableMessage, subject: string) {
+		loadVersion++;
+		loading = false;
+		setDecisionError(key, message);
+		uncertainByKey = { ...uncertainByKey, [key]: action };
+		showNotice(key, message, subject, true);
+	}
 
 	function clearDraftState(key: string) {
 		draftsByKey = omitKey(draftsByKey, key);
@@ -126,21 +127,21 @@ function lockUncertain(key: string, action: ApprovalAction, message: Translatabl
 		uncertainByKey = omitKey(uncertainByKey, key);
 	}
 
-function translateMessage(message: TranslatableMessage): string {
-	if (message.key === 'approvals.decision.delivery_unknown') {
-		return t(message.key, message.params);
+	function translateMessage(message: TranslatableMessage): string {
+		if (message.key === 'approvals.decision.delivery_unknown') {
+			return t(message.key, message.params);
+		}
+		return t(message.key);
 	}
-	return t(message.key);
-}
 
-function noticeText(notice: DecisionNotice): string {
-	const base = translateMessage(notice.message);
-	return notice.subject === null ? base : `${base}: ${notice.subject}`;
-}
+	function noticeText(notice: DecisionNotice): string {
+		const base = translateMessage(notice.message);
+		return notice.subject === null ? base : `${base}: ${notice.subject}`;
+	}
 
-function showNotice(key: string, message: TranslatableMessage, subject: string | null, checkQueue = false) {
-	notices = [...notices.filter((notice) => notice.key !== key), { key, message, subject, checkQueue }];
-}
+	function showNotice(key: string, message: TranslatableMessage, subject: string | null, checkQueue = false) {
+		notices = [...notices.filter((notice) => notice.key !== key), { key, message, subject, checkQueue }];
+	}
 
 	function updateCount() {
 		approvalsCount.setForGeneration(session, countPendingApprovals(pendingItems, $user?.email ?? '', $user?.userId));
@@ -149,6 +150,8 @@ function showNotice(key: string, message: TranslatableMessage, subject: string |
 	function clearLocalState(clearCount: boolean) {
 		accessEpoch++;
 		loadVersion++;
+		reads.abort();
+		reads = new AbortController();
 		pendingItems = [];
 		myRequests = [];
 		loading = false;
@@ -207,6 +210,7 @@ function showNotice(key: string, message: TranslatableMessage, subject: string |
 		error = '';
 		try {
 			const data = await typedFetch<ApprovalsResponse>('/api/me/approvals', {
+				signal: reads.signal,
 				stillCurrent: () => version === loadVersion && isOperationCurrent(localOwner, epoch),
 			});
 			if (version !== loadVersion || epoch !== accessEpoch || !isCurrentOwner(localOwner)) return;
@@ -224,6 +228,9 @@ function showNotice(key: string, message: TranslatableMessage, subject: string |
 				: Math.max(0, previousTabItems.findIndex((item) => requestKey(previousTab, item) === previousSelectedKey));
 			pendingItems = nextPending;
 			myRequests = nextMy;
+			// Only a later successful queue read reconciles an uncertain
+			// decision. Retain a surviving draft, never its stale reference.
+			for (const key of Object.keys(uncertainByKey)) decideErrorsByKey = omitKey(decideErrorsByKey, key);
 			uncertainByKey = {};
 			notices = notices.filter((notice) => !notice.checkQueue);
 			pruneMissingState(nextPending, nextMy);

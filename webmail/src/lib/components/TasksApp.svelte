@@ -1176,10 +1176,12 @@
 			if (!belongsToTarget()) return;
 			const recipe = completion.value;
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
+			let consumed = false;
 			showToast(t('tasks.receipt.deleted'), {
 				actionLabel: t('tasks.receipt.restore'),
 				onAction: async () => {
-					if (!belongsToTarget()) return;
+					if (consumed || !belongsToTarget()) return;
+					consumed = true;
 					try {
 						const restored = await taskActions.restoreCopy(recipe);
 						if (!belongsToTarget()) return;
@@ -2053,13 +2055,13 @@
 										{#if a.kind === 'comment'}
 											<div class="activity-head">
 												<span class="activity-author">{t('tasks.activity_commented', { name: a.authorName || a.authorEmail })}</span>
-											<span class="activity-time">{formatDateTime(a.createdAt)}</span>
+												<span class="activity-time">{formatDateTime(a.createdAt)}</span>
 											</div>
 											<p class="activity-body">{a.body}</p>
 										{:else}
 											<div class="activity-head">
 												<span class="activity-system">{activitySystemText(a)}</span>
-											<span class="activity-time">{formatDateTime(a.createdAt)}</span>
+												<span class="activity-time">{formatDateTime(a.createdAt)}</span>
 											</div>
 										{/if}
 									</li>

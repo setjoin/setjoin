@@ -1396,7 +1396,11 @@ test.describe('Team actions (#901) @admin', () => {
 	for (const { width, height, locale, touch, contrast } of profiles) {
 		const labels = copy[locale];
 		test.describe(width + 'x' + height + ' ' + locale, () => {
-			test.use({ viewport: { width, height }, hasTouch: touch, forcedColors: contrast ? 'active' : 'none' });
+			test.use({ viewport: { width, height }, hasTouch: touch });
+
+			test.beforeEach(async ({ page }) => {
+				await page.emulateMedia({ forcedColors: contrast ? 'active' : 'none' });
+			});
 
 			async function audit(page: Page, surface: string, control: Locator, label: string) {
 				await expect(control).toBeVisible();
@@ -1412,8 +1416,10 @@ test.describe('Team actions (#901) @admin', () => {
 					return {
 						width: rect.width, height: rect.height, hit: node === center || node.contains(center),
 						overflow: document.documentElement.scrollWidth - innerWidth, focus: style.outlineStyle,
+						forcedColors: window.matchMedia('(forced-colors: active)').matches,
 					};
 				});
+				expect(geometry.forcedColors).toBe(contrast);
 				expect(geometry.hit).toBe(true);
 				expect(geometry.overflow).toBeLessThanOrEqual(1);
 				if (touch) {

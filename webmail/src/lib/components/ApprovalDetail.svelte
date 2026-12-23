@@ -599,4 +599,11 @@
 		gap: var(--space-2);
 		justify-content: flex-end;
 	}
+
+	@media (forced-colors: active) {
+		.ad-back:focus-visible, .ad-textarea:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+	}
 </style>

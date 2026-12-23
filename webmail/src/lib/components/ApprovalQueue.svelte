@@ -236,4 +236,14 @@
 		font-family: var(--font-mono);
 		color: var(--text-caption);
 	}
+
+	@media (forced-colors: active) {
+		.aq-row:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
+		.aq-row--selected {
+			border: 1px solid Highlight;
+		}
+	}
 </style>
