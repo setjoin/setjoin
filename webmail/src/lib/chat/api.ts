@@ -281,23 +281,26 @@ async function readChannelReceipt(res: Response, status: number): Promise<{ chan
 	return { channelId: id };
 }
 
-export const createChannel = async (body: { name: string; topic?: string; visibility?: 'public' | 'private' }) =>
+export const createChannel = async (
+	body: { name: string; topic?: string; visibility?: 'public' | 'private' },
+	stillCurrent?: () => boolean,
+) =>
 	readChannelReceipt(await chatFetchResponse('/channels', {
-		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body),
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body), stillCurrent,
 	}), 201);
 
-export const openDM = async (userIds: number[]) =>
+export const openDM = async (userIds: number[], stillCurrent?: () => boolean) =>
 	readChannelReceipt(await chatFetchResponse('/dm', {
-		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ userIds }),
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ userIds }), stillCurrent,
 	}), 200);
 
 /** POST /chat/dm/federated {remoteAddr} -> {channelId}. Pillar C1 Task 3 —
  *  the ONLY user path that starts a federated DM. 404s (via ChatError) while
  *  `feature.federation` is off; a peer domain that isn't locally allow-
  *  listed/enabled surfaces as a 403 (BZ204). */
-export const openFederatedDM = async (remoteAddr: string) =>
+export const openFederatedDM = async (remoteAddr: string, stillCurrent?: () => boolean) =>
 	readChannelReceipt(await chatFetchResponse('/dm/federated', {
-		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ remoteAddr }),
+		method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ remoteAddr }), stillCurrent,
 	}), 200);
 
 // ── room federation (Pillar C2 Task 7) ───────────────────────────────────
@@ -366,8 +369,8 @@ export async function browseChannels(opts?: Pick<HttpOptions, 'signal' | 'stillC
 	return rows;
 }
 
-export const joinChannel = async (channelId: number): Promise<void> => {
-	const res = await chatFetchResponse(`/channels/${channelId}/join`, { method: 'POST' });
+export const joinChannel = async (channelId: number, stillCurrent?: () => boolean): Promise<void> => {
+	const res = await chatFetchResponse(`/channels/${channelId}/join`, { method: 'POST', stillCurrent });
 	if (res.status !== 204) throw new ChatReceiptError();
 };
 

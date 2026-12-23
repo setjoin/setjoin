@@ -499,7 +499,7 @@
 	function submitDm(intent: Intent, selected: Participant[] = []) {
 		if (intent.mode === 'external') {
 			const target = federatedAddr.trim();
-			if (validRemote && !selected.length) void send(intent, () => chatApi.openFederatedDM(target));
+			if (validRemote && !selected.length) void send(intent, (stillCurrent) => chatApi.openFederatedDM(target, stillCurrent));
 			return;
 		}
 		if (intent.mode !== 'add' && intent.mode !== 'local') return;
@@ -508,21 +508,21 @@
 		const original = intent.mode === 'add' ? known.map((person) => person.id) : [];
 		const fresh = selected.map((person) => person.id);
 		if (!fresh.length || fresh.some((id, i) => fresh.indexOf(id) !== i || id === intent.member.self || original.includes(id))) return;
-		void send(intent, () => chatApi.openDM([...original, ...fresh]));
+		void send(intent, (stillCurrent) => chatApi.openDM([...original, ...fresh], stillCurrent));
 	}
 
 	function submitCreate(intent: Intent) {
 		const name = createName.trim();
 		if (intent.mode !== 'create' || !name) return;
-		void send(intent, () => chatApi.createChannel({ name, topic: createTopic.trim(), visibility: createVisibility }));
+		void send(intent, (stillCurrent) => chatApi.createChannel({ name, topic: createTopic.trim(), visibility: createVisibility }, stillCurrent));
 	}
 
-	async function send(intent: Intent, operation: () => Promise<{ channelId: number }>) {
+	async function send(intent: Intent, operation: (stillCurrent: () => boolean) => Promise<{ channelId: number }>) {
 		if (!currentDialog(intent) || busy || recheck) return;
 		busy = true;
 		problem = null;
 		try {
-			const { channelId } = await operation();
+			const { channelId } = await operation(() => member === intent.member && busy);
 			if (intent.member !== member) return;
 			recheck = { intent, channelId };
 			await refreshReceipt(intent);
@@ -677,7 +677,7 @@
 		joins[id] = { phase: 'pending', revision: request };
 		const current = () => owner === member && joins[id]?.revision === request;
 		try {
-			await chatApi.joinChannel(id);
+			await chatApi.joinChannel(id, current);
 		} catch (error) {
 			if (!current()) return;
 			const status = statusOf(error);
