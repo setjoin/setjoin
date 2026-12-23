@@ -18,6 +18,7 @@ CalendarEvent/get	urn:ietf:params:jmap:calendars	calendar	personal
 CalendarEvent/getShared	urn:ietf:params:jmap:calendars	calendar	personal
 CalendarEvent/import	urn:ietf:params:jmap:calendars	calendar	personal
 CalendarEvent/query	urn:ietf:params:jmap:calendars	calendar	personal
+CalendarEvent/queryAvailability	urn:ietf:params:jmap:calendars	calendar	personal
 CalendarEvent/queryFreeSlots	urn:ietf:params:jmap:calendars	calendar	personal
 CalendarEvent/resourceList	urn:ietf:params:jmap:calendars	calendar	personal
 CalendarEvent/rsvp	urn:ietf:params:jmap:calendars	calendar	personal

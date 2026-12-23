@@ -96,8 +96,11 @@
 	}
 
 	async function poll(): Promise<void> {
+		if (stopped) return;
 		try {
 			const res = await meetApi.guestPoll(slug, requestId, secret);
+			// Clearing the timer cannot cancel an already dispatched poll.
+			if (stopped) return;
 			if (res.state === 'admitted') {
 				phase = 'admitted';
 				onAdmitted(
@@ -160,6 +163,8 @@
 	.lobby-waiting {
 		display: flex;
 		flex-direction: column;
+		min-width: 0;
+		overflow-wrap: anywhere;
 		align-items: center;
 		justify-content: center;
 		gap: var(--space-3);
@@ -168,6 +173,7 @@
 	}
 	.lobby-waiting__pending {
 		display: flex;
+		max-width: 100%;
 		flex-direction: column;
 		align-items: center;
 		gap: var(--space-2);

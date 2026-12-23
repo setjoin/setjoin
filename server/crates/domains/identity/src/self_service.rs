@@ -1,5 +1,7 @@
 //! Mailserver-local F21 self-service queries. The verified principal is the owner;
 //! HTTP input can never construct it. Contract: ../SELF_SERVICE.md.
+pub mod migration_receipt;
+
 use crate::issuance::object;
 use crate::sql;
 use serde_json::json;

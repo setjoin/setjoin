@@ -77,6 +77,20 @@ impl Step<'_> {
             doc["dengbao"] = json!({"sodMode":true,"sodClass":""});
             doc["purgeConfig"] = json!({"deletedPurgeDays":7,"spamPurgeDays":11});
         }
+        // #922. Zero disables the deleted-items job. A missing or invalid value
+        // conveys no promised interval and must not erase the independent spam setting.
+        if let Seed::SessionPurge { .. } = self.spec.seed {
+            doc["purgeConfig"] = match self.spec.case {
+                "purge-zero" | "purge-text-zero" | "purge-mailbox-off" => {
+                    json!({"deletedPurgeDays":0, "spamPurgeDays":11})
+                }
+                "purge-text-days" => json!({"deletedPurgeDays":14, "spamPurgeDays":11}),
+                "purge-mailbox-days" => json!({"deletedPurgeDays":7, "spamPurgeDays":11}),
+                "purge-missing" | "purge-invalid" | "purge-negative" => json!({"spamPurgeDays":11}),
+                "purge-spam-invalid" => json!({"deletedPurgeDays":14, "spamPurgeDays":30}),
+                _ => return Err("missing deleted-items discovery expectation".into()),
+            };
+        }
         reply.framed(200, "application/json", &[("x-setjoin-sync-wakeup", "1")])?;
         check::same("discovery", &doc, &serde_json::from_slice(reply.bytes)?)?;
         Ok(())

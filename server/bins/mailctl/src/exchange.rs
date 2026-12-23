@@ -472,11 +472,27 @@ fn reports(dir: &str, b: &Bundle, r: &Value) -> Result<(), Failure> {
             format!("{}\n", json_text(&v, true)).as_bytes(),
         )?;
     }
-    let mut html=String::from("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>Exchange replacement assessment</title><style>body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 20px;color:#172033}table{width:100%;border-collapse:collapse}th,td{padding:10px;border-bottom:1px solid #ccd3dd;text-align:left}.warning{padding:16px;background:#fff4d6;border-left:4px solid #ad6b00}</style><h1>Exchange 替代评估 / Exchange replacement assessment</h1><p class=\"warning\">");
+    let mut html = String::from(concat!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">"#,
+        r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#,
+        "<title>Exchange replacement assessment</title><style>",
+        "body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 20px;color:#172033}",
+        "table{width:100%;border-collapse:collapse}",
+        "th,td{padding:10px;border-bottom:1px solid #ccd3dd;text-align:left}",
+        ".warning{padding:16px;background:#fff4d6;border-left:4px solid #ad6b00}",
+        "@media screen{body{margin-block:clamp(16px,4vw,40px);overflow-wrap:anywhere}",
+        ".results{overflow-x:auto}.results:focus-visible{outline:3px solid #4a50d0}",
+        "table{min-width:42rem}}",
+        "</style></head><body><main>",
+        r#"<h1>Exchange 替代评估 / Exchange replacement assessment</h1><p class="warning">"#,
+    ));
     html.push_str(&escape(&b.phase));
     html.push_str("。未知不是零；本报告不构成替代就绪声明。</p><p>Origin digest: <code>");
     html.push_str(&escape(&b.origin_digest));
-    html.push_str("</code></p><table><thead><tr><th>ID</th><th>Outcome</th><th>State</th></tr></thead><tbody>");
+    html.push_str(concat!(
+        r#"</code></p><div class="results" role="region" tabindex="0" aria-label="Exchange 替代评估结果">"#,
+        "<table><thead><tr><th>ID</th><th>Outcome</th><th>State</th></tr></thead><tbody>",
+    ));
     for row in rows {
         html.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -485,7 +501,7 @@ fn reports(dir: &str, b: &Bundle, r: &Value) -> Result<(), Failure> {
             escape(row["state"].as_str().unwrap_or(""))
         ));
     }
-    html.push_str("</tbody></table></html>");
+    html.push_str("</tbody></table></div></main></body></html>");
     crate::offline::private_new(&format!("{dir}/report.html"), html.as_bytes())
 }
 fn escape(s: &str) -> String {

@@ -135,13 +135,13 @@
 	.sj-stat-grid { display: flex; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
 	.sj-stat-card { flex: 1; min-width: 120px; padding: 16px; border-radius: var(--radius-md); text-align: center; border: 1px solid var(--border-default); }
 	.sj-stat-count { display: block; font-size: var(--text-2xl); font-weight: 700; }
-	.sj-stat-label { font-size: var(--text-xs); text-transform: uppercase; letter-spacing: var(--tracking-caps); opacity: 0.8; }
+	.sj-stat-label { font-size: var(--text-xs); text-transform: uppercase; letter-spacing: var(--tracking-caps); color: var(--text-secondary); }
 	.sj-stat--pass { background: var(--success-bg); color: var(--success-fg); border-color: var(--success-fg); }
 	.sj-stat--fail { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-fg); }
 	.sj-stat--none { background: var(--surface-sunken); color: var(--text-secondary); }
 	.sj-stat--temperror { background: var(--warning-bg); color: var(--warning-fg); border-color: var(--warning-fg); }
 	.sj-table { width: 100%; border-collapse: collapse; }
-	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; border-bottom: 1px solid var(--border-default); }
+	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); }
 	.sj-hint { font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-trend-chart { display: flex; align-items: flex-end; gap: 2px; height: 100px; padding: 8px; background: var(--surface-sunken); border-radius: var(--radius-sm); }

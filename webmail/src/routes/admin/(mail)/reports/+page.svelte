@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { t } from '$lib/i18n';
 	import { onMount } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { adminReportsSummary, type MailFlowSummary } from '$lib/admin/client';
@@ -38,11 +39,14 @@
 
 <header class="page-header">
 	<h1>Mail Flow Reports</h1>
-	<select class="input" style="width:auto" bind:value={days} onchange={() => load()}>
-		<option value={7}>Last 7 days</option>
-		<option value={14}>Last 14 days</option>
-		<option value={30}>Last 30 days</option>
-	</select>
+	<label class="sj-filter-field" for="reports-report-period">
+		<span>{t('admin.filter.report_period')}</span>
+		<select id="reports-report-period" class="input" style="width:auto" bind:value={days} onchange={() => load()}>
+			<option value={7}>Last 7 days</option>
+			<option value={14}>Last 14 days</option>
+			<option value={30}>Last 30 days</option>
+		</select>
+	</label>
 </header>
 
 {#if error}

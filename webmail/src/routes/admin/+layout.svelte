@@ -3,12 +3,13 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { authenticated, user, logout, authInitializing, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { sessionResolved } from '$lib/stores/session';
+	import { authenticated, authIdentity, user, logout, authInitializing, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { isGuestSession, jmapSession, loadSessionStore, sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
 	import { CONSOLES, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
 	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
-	import { SidebarItem, IconButton, Spinner } from '$lib/components/ui';
+	import { SidebarItem, Button, ListSkeleton, Spinner } from '$lib/components/ui';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import AssistDrawer from '$lib/components/admin/AssistDrawer.svelte';
 
@@ -17,6 +18,7 @@
 	let mobileOpen = $state(false);
 	let activeConsole = $state<ConsoleId | null>(null);
 	let assistOpen = $state(false);
+	let retryingSession = $state(false);
 	let sidebarEl = $state<HTMLElement | null>(null);
 	let hamburgerEl = $state<HTMLButtonElement | null>(null);
 
@@ -55,27 +57,34 @@
 	// Focus the drawer when it opens on mobile; return focus to the hamburger on close.
 	$effect(() => {
 		if (!mobileOpen) return;
-		const previouslyFocused = document.activeElement as HTMLElement | null;
+		const trigger = hamburgerEl;
 		sidebarEl?.focus();
 		return () => {
-			(previouslyFocused ?? hamburgerEl)?.focus();
+			if (trigger?.isConnected) trigger.focus();
 		};
 	});
 
 	// Keep active console in sync with the current URL.
 	$effect(() => {
 		const resolved = consoleForPath(page.url.pathname);
-		if (resolved) {
-			activeConsole = resolved;
-		} else if ($adminConsoles.length > 0) {
-			activeConsole = $adminConsoles[0];
-		}
+		activeConsole = resolved && $adminConsoles.includes(resolved) ? resolved : $adminConsoles[0] ?? null;
 	});
 
 	// Route guard — redirect unauthenticated users, users with zero consoles,
 	// and users navigating to a console they cannot see (S6 layer 1 UX).
 	const selfService = $derived(page.url.pathname === '/admin/my-roles');
-	const canRenderRoute = $derived(selfService || allowedPath(page.url.pathname, $adminConsoles));
+	const member = $derived($authenticated && $user !== null && $user.accountType !== 'guest' && !$isGuestSession);
+	const canRenderRoute = $derived(allowedPath(page.url.pathname, $adminConsoles));
+
+	async function retrySession() {
+		if (retryingSession) return;
+		retryingSession = true;
+		try {
+			await loadSessionStore();
+		} finally {
+			retryingSession = false;
+		}
+	}
 	$effect(() => {
 		if ($authInitializing) return;
 		if (!$authenticated) { goto('/'); return; }
@@ -108,6 +117,7 @@
 	}
 
 	function switchConsole(id: ConsoleId) {
+		mobileOpen = false;
 		activeConsole = id;
 		const def = CONSOLES.find((c) => c.id === id);
 		if (def && def.items.length > 0) {
@@ -115,9 +125,9 @@
 		}
 	}
 
-	function isActive(path: string): boolean {
-		if (path === '/admin') return page.url.pathname === '/admin';
-		return page.url.pathname.startsWith(path);
+	function matchesPath(pathname: string, path: string): boolean {
+		if (path === '/admin') return pathname === '/admin';
+		return pathname === path || pathname.startsWith(`${path}/`);
 	}
 
 	function consoleLabel(id: ConsoleId): string {
@@ -139,25 +149,44 @@
 	let sidebarItems = $derived(
 		(activeConsoleDef?.items ?? []).filter((i) => hasItemPermission(i.perm))
 	);
+
+	// Exactly one current item: the longest visible path matching on a segment boundary.
+	let activePath = $derived.by(() => {
+		const pathname = page.url.pathname;
+		let match: string | null = null;
+		for (const item of sidebarItems) {
+			if (!matchesPath(pathname, item.path)) continue;
+			if (match === null || item.path.length > match.length) match = item.path;
+		}
+		return match;
+	});
 </script>
+
+{#snippet personalRoles()}
+	<a class="roles-back" href="/apps">{t('admin.jit.back_to_apps')}</a>
+	{#if !$jmapSession}
+		<ErrorFallback title={t('admin.jit.session_failed')} onRetry={() => void retrySession()} />
+	{:else if $user}
+		{#key authIdentity($user)}
+			{@render children()}
+		{/key}
+	{/if}
+{/snippet}
 
 {#if $authInitializing}
 	<div class="loading-screen">
 		<Spinner size={28} />
 		<p>{t('common.loading')}</p>
 	</div>
-{:else if $authenticated && $adminConsoles.length > 0 && canRenderRoute}
+{:else if selfService && member && (!$sessionResolved || retryingSession)}
+	<ListSkeleton label={t('common.loading')} rows={3} />
+{:else if selfService && member && (!$jmapSession || !canRenderRoute)}
+	<!-- A personal role assignment never confers the Access console. -->
+	<div class="sj-admin-main">
+		{@render personalRoles()}
+	</div>
+{:else if $authenticated && (!selfService || member) && $adminConsoles.length > 0 && canRenderRoute}
 	<div class="admin-layout">
-		<!-- ── Mobile hamburger ── -->
-		<button
-			class="hamburger"
-			bind:this={hamburgerEl}
-			onclick={() => (mobileOpen = !mobileOpen)}
-			aria-label={mobileOpen ? t('admin.sidebar.close_menu') : t('admin.sidebar.open_menu')}
-		>
-			<Icon name={mobileOpen ? 'X' : 'Menu'} size={20} strokeWidth={1.75} />
-		</button>
-
 		{#if mobileOpen}
 			<div
 				class="overlay"
@@ -185,24 +214,22 @@
 					<button
 						class="console-tab"
 						class:console-tab--active={isActiveC}
+						aria-current={isActiveC ? 'true' : undefined}
 						aria-label={consoleLabel(c.id)}
-						title={consoleLabel(c.id)}
 						onclick={() => switchConsole(c.id)}
 					>
 						<Icon name={c.icon} size={16} strokeWidth={1.75} />
-						{#if isActiveC}
-							<span class="console-tab-label">{consoleLabel(c.id)}</span>
-						{/if}
+						<span class="console-tab-label">{consoleLabel(c.id)}</span>
 					</button>
 				{/each}
 			</div>
 
-			<nav class="console-nav">
+			<nav class="console-nav" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')}>
 				{#each sidebarItems as item (item.path)}
 					{#snippet sideIcon()}<Icon name={item.icon} size={16} strokeWidth={1.75} />{/snippet}
 					<SidebarItem
 						label={t(item.label)}
-						active={isActive(item.path)}
+						active={item.path === activePath}
 						onclick={() => {
 							goto(item.path);
 							mobileOpen = false;
@@ -215,33 +242,53 @@
 
 			<div class="console-sidebar-footer">
 				<span class="sidebar-user">{$user?.email}</span>
-				<IconButton
-					label={t('layout.nav.logout')}
-					variant="ghost"
-					size="sm"
-					onclick={doLogout}
-				>
+				<Button variant="ghost" size="sm" onclick={doLogout}>
 					<Icon name="LogOut" size={16} strokeWidth={1.75} />
-				</IconButton>
+					{t('shell.sign_out')}
+				</Button>
 			</div>
 		</aside>
 
-		<!-- ── Main content ── -->
-		<main class="admin-content">
-			<div class="sj-admin-main">
-				{@render children()}
-			</div>
-		</main>
+		<!-- Keep both controls outside the scroll region. -->
+		<div class="admin-main">
+			<div class="admin-controls">
+				<button
+					class="hamburger"
+					bind:this={hamburgerEl}
+					onclick={() => (mobileOpen = !mobileOpen)}
+					aria-label={mobileOpen ? t('admin.sidebar.close_menu') : t('admin.sidebar.open_menu')}
+					aria-haspopup="dialog"
+					aria-expanded={mobileOpen}
+				>
+					<Icon name={mobileOpen ? 'X' : 'PanelLeftOpen'} size={20} strokeWidth={1.75} />
+				</button>
 
-		<!-- Assist toggle + drawer (admin-kit §2.4, §6) -->
-		<button
-			class="assist-toggle-btn"
-			onclick={() => (assistOpen = !assistOpen)}
-			aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
-			title={t('admin.assist.title')}
-		>
-			<Icon name="Sparkles" size={16} strokeWidth={1.75} />
-		</button>
+				<span class="console-current-label" aria-live="polite">
+					{activeConsole ? consoleLabel(activeConsole) : ''}
+				</span>
+
+				<button
+					class="assist-toggle-btn"
+					onclick={() => (assistOpen = !assistOpen)}
+					aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
+					aria-haspopup="dialog"
+					aria-expanded={assistOpen}
+				>
+					<Icon name="Sparkles" size={16} strokeWidth={1.75} />
+					<span>{t('admin.assist.title')}</span>
+				</button>
+			</div>
+
+			<section class="admin-content" aria-label={activeConsole ? consoleLabel(activeConsole) : t('app.admin')} tabindex="-1">
+				<div class="sj-admin-main">
+					{#if selfService}
+						{@render personalRoles()}
+					{:else}
+						{@render children()}
+					{/if}
+				</div>
+			</section>
+		</div>
 
 		<AssistDrawer
 			open={assistOpen}
@@ -251,6 +298,19 @@
 {/if}
 
 <style>
+	.roles-back {
+		display: inline-flex;
+		align-items: center;
+		min-height: var(--touch-target-min);
+		margin-inline: var(--space-4);
+		color: var(--link);
+		font-size: var(--text-sm);
+	}
+	.roles-back:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
 	.admin-layout {
 		display: flex;
 		height: 100%;
@@ -258,21 +318,49 @@
 		background: var(--surface-page);
 	}
 
+	.admin-main {
+		display: flex;
+		flex-direction: column;
+		flex: 1;
+		min-width: 0;
+		min-height: 0;
+		overflow: hidden;
+	}
+
+	.admin-controls {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		flex: none;
+		padding: var(--space-1) var(--space-2);
+		background: var(--surface-card);
+		border-bottom: 1px solid var(--border-default);
+	}
+
+	.console-current-label {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--text-secondary);
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		font-weight: var(--weight-medium);
+	}
+
 	/* ── Hamburger ── */
 	.hamburger {
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		position: fixed;
-		top: 12px;
-		left: 12px;
-		z-index: 901;
-		width: 44px;
-		height: 44px;
+		flex: none;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
 		background: var(--surface-card);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
-		box-shadow: var(--shadow-md);
+		box-shadow: none;
 		cursor: pointer;
 		color: var(--text-secondary);
 		padding: 0;
@@ -308,7 +396,7 @@
 		flex: none;
 		background: var(--surface-sidebar);
 		border-right: 1px solid var(--border-default);
-		overflow: hidden;
+		overflow: hidden auto;
 		outline: none;
 	}
 
@@ -341,16 +429,19 @@
 	/* ── Console switcher tabs ── */
 	.console-switcher {
 		display: flex;
-		gap: 2px;
-		padding: 10px 8px 4px;
+		flex: none;
+		flex-direction: column;
+		gap: var(--space-1);
+		padding: var(--space-2);
 		border-bottom: 1px solid var(--border-default);
 	}
 
 	.console-tab {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 6px 8px;
+		gap: var(--space-2);
+		width: 100%;
+		padding: var(--space-1) var(--space-2);
 		border: none;
 		border-radius: var(--radius-sm);
 		background: transparent;
@@ -359,7 +450,8 @@
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
-		white-space: nowrap;
+		text-align: left;
+		white-space: normal;
 		transition: background var(--duration-fast) var(--ease-out),
 		            color var(--duration-fast) var(--ease-out);
 	}
@@ -380,22 +472,35 @@
 	}
 
 	.console-tab-label {
-		overflow: hidden;
-		text-overflow: ellipsis;
+		flex: 1;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 
+	@media (max-width: 767px), (pointer: coarse) {
+		.console-tab,
+		.console-nav :global(button) {
+			min-height: var(--touch-target-min);
+		}
+
+		.console-sidebar-footer :global(button) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
 	/* ── Nav ── */
 	.console-nav {
-		flex: 1;
+		flex: 1 0 auto;
 		display: flex;
 		flex-direction: column;
 		gap: 1px;
 		padding: 8px;
-		overflow-y: auto;
 	}
 
 	.console-sidebar-footer {
 		display: flex;
+		gap: var(--space-1);
+		flex: none;
 		align-items: center;
 		justify-content: space-between;
 		padding: 10px 12px;
@@ -416,6 +521,7 @@
 	.admin-content {
 		flex: 1;
 		min-width: 0;
+		min-height: 0;
 		overflow-y: auto;
 		padding: clamp(14px, 3vw, 28px);
 		background: var(--surface-page);
@@ -441,22 +547,22 @@
 
 	/* ── Assist toggle button ── */
 	.assist-toggle-btn {
-		position: fixed;
-		bottom: 20px;
-		right: 20px;
-		z-index: 700;
-		width: 38px;
-		height: 38px;
 		display: flex;
 		align-items: center;
 		justify-content: center;
+		flex: none;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
 		background: var(--surface-card);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
-		box-shadow: var(--shadow-md);
+		box-shadow: none;
 		cursor: pointer;
-		color: var(--accent);
-		padding: 0;
+		color: var(--text-primary);
+		padding: 0 var(--space-2);
+		gap: var(--space-1);
+		font: inherit;
+		font-size: var(--text-sm);
 		transition: background var(--duration-fast) var(--ease-out),
 		            box-shadow var(--duration-fast) var(--ease-out);
 	}
@@ -476,6 +582,12 @@
 	}
 
 	@media (forced-colors: active) {
+		.console-tab--active {
+			border-inline-start: 2px solid Highlight;
+			text-decoration: underline;
+		}
+
+		.roles-back:focus-visible,
 		.hamburger:focus-visible,
 		.console-tab:focus-visible,
 		.assist-toggle-btn:focus-visible {

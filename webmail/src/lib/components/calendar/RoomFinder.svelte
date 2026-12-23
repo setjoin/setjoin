@@ -93,7 +93,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
-		min-width: 22rem;
+		min-width: 0;
 	}
 	.rf-loading {
 		display: flex;
@@ -112,6 +112,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
+		gap: var(--space-2);
 		padding: var(--space-2) var(--space-3);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-sm);
@@ -119,6 +120,8 @@
 	.rf-meta {
 		display: flex;
 		flex-direction: column;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.rf-name {
 		font-weight: var(--font-weight-medium);
