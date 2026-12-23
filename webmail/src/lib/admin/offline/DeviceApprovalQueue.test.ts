@@ -138,7 +138,7 @@ describe('DeviceApprovalQueue', () => {
   });
 
   it('ARIA-LIVE: a successful approve announces the outcome in a polite status region', async () => {
-    vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValue(undefined);
+    const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockResolvedValue(undefined);
     const onChanged = vi.fn();
     const page = render(DeviceApprovalQueue, {
       devices: [dev()], loading: false, error: '', canWrite: true, onChanged,
@@ -150,10 +150,11 @@ describe('DeviceApprovalQueue', () => {
     });
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(onChanged).toHaveBeenCalledWith(expect.any(String));
+    expect(approve).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function));
   });
 
   it('ARIA-LIVE: a typed 409 revoke rejection announces assertively AND shows an in-dialog alert', async () => {
-    vi.spyOn(client, 'adminOfflineRevokeDevice').mockRejectedValue(typedConflict());
+    const revoke = vi.spyOn(client, 'adminOfflineRevokeDevice').mockRejectedValue(typedConflict());
     const onChanged = vi.fn();
     const onUnconfirmed = vi.fn();
     const onDenied = vi.fn();
@@ -172,6 +173,7 @@ describe('DeviceApprovalQueue', () => {
     expect(onChanged).not.toHaveBeenCalled();
     expect(onUnconfirmed).not.toHaveBeenCalled();
     expect(onDenied).not.toHaveBeenCalled();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function));
   });
 
   it('UNCONFIRMED: an untyped approve error requires an explicit unknown result', async () => {
@@ -192,7 +194,7 @@ describe('DeviceApprovalQueue', () => {
     expect(onDenied).not.toHaveBeenCalled();
     const alerts = page.getAllByRole('alert').map((el) => el.textContent ?? '').join(' ');
     expect(alerts).not.toMatch(/socket closed|raw detail/i);
-    const statuses = page.getAllByRole('status').map((el) => el.textContent ?? '').join(' ');
+    const statuses = page.queryAllByRole('status').map((el) => el.textContent ?? '').join(' ');
     expect(statuses).not.toMatch(/approved offline mail/i);
   });
 
@@ -211,7 +213,7 @@ describe('DeviceApprovalQueue', () => {
     expect(onDenied).not.toHaveBeenCalled();
     const alerts = page.getAllByRole('alert').map((el) => el.textContent ?? '').join(' ');
     expect(alerts).not.toMatch(/failed to fetch/i);
-    const statuses = page.getAllByRole('status').map((el) => el.textContent ?? '').join(' ');
+    const statuses = page.queryAllByRole('status').map((el) => el.textContent ?? '').join(' ');
     expect(statuses).not.toMatch(/denied offline mail/i);
   });
 
@@ -257,7 +259,7 @@ describe('DeviceApprovalQueue', () => {
 
     await fireEvent.click(aliceApprove!);
     await vi.waitFor(() => {
-      const statuses = page.getAllByRole('status').map((el) => el.textContent ?? '').join(' ');
+      const statuses = page.queryAllByRole('status').map((el) => el.textContent ?? '').join(' ');
       expect(statuses).toMatch(/approved offline mail for user #7/i);
     });
     expect(onChanged).toHaveBeenCalledTimes(1);
@@ -357,7 +359,7 @@ describe('DeviceApprovalQueue', () => {
     await fireEvent.input(page.getByLabelText(/confirm device name to wipe/i), { target: { value: 'Alice MacBook' } });
     await fireEvent.click(page.getByRole('button', { name: /wipe this device/i }));
     await vi.waitFor(() => {
-      expect(wipe).toHaveBeenCalledWith(5);
+      expect(wipe).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function));
       expect(onChanged).toHaveBeenCalledTimes(1);
     });
   });
@@ -475,10 +477,45 @@ describe('DeviceApprovalQueue', () => {
     if (!backdrop) throw new Error('missing backdrop');
     await fireEvent.mouseDown(backdrop);
     submit.click();
-    expect(deny).toHaveBeenCalledExactlyOnceWith(5);
+    expect(deny).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function));
     expect(view.getByRole('dialog')).toBeVisible();
     reject(typedConflict());
     expect(await within(dialog).findByRole('alert')).toBeVisible();
     await vi.waitFor(() => expect(cancel).toHaveFocus());
+  });
+  it('late caller change before resolution invalidates the trailing guard and suppresses the outcome', async () => {
+    let resolveAction: () => void = () => {};
+    const action = new Promise<void>((resolve) => { resolveAction = resolve; });
+    let guard: (() => boolean) | undefined;
+    const approve = vi.spyOn(client, 'adminOfflineApproveDevice').mockImplementation(
+      (_id: number, stillCurrent?: () => boolean) => {
+        guard = stillCurrent;
+        return action;
+      },
+    );
+    const onChanged = vi.fn();
+    const onUnconfirmed = vi.fn();
+    const onDenied = vi.fn();
+    const onBusyChange = vi.fn();
+    const props = {
+      devices: [dev()], loading: false, error: '', canWrite: true,
+      isCurrent: () => true, onChanged, onUnconfirmed, onDenied, onBusyChange,
+    };
+    const page = render(DeviceApprovalQueue, props);
+    await fireEvent.click(page.getByLabelText(/approve offline.*alice/i));
+    expect(approve).toHaveBeenCalledExactlyOnceWith(5, expect.any(Function));
+    expect(typeof guard).toBe('function');
+    expect(guard?.()).toBe(true);
+
+    await page.rerender({ ...props, isCurrent: () => false });
+    expect(guard?.()).toBe(false);
+
+    resolveAction();
+    await vi.waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(onUnconfirmed).not.toHaveBeenCalled();
+    expect(onDenied).not.toHaveBeenCalled();
+    const statuses = page.queryAllByRole('status').map((el) => el.textContent ?? '').join(' ');
+    expect(statuses).not.toMatch(/approved offline mail/i);
   });
 });

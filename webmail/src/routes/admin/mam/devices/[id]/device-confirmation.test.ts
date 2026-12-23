@@ -112,7 +112,7 @@ describe('device confirmation', () => {
     const second = await findConfirmation();
     await confirm(second, /confirm|^lock|proceed|continue/i);
     await waitFor(() => expect(api.lock).toHaveBeenCalledTimes(1));
-    expect(api.lock).toHaveBeenCalledWith(101);
+    expect(api.lock).toHaveBeenCalledWith(101, expect.any(Function));
     expect(confirmation()).toBeNull();
   });
   it('keeps only one pending confirmation and never runs the competing action', async () => {
@@ -166,7 +166,7 @@ describe('device confirmation', () => {
     expect(dialog.textContent ?? '').toContain('require_pin_915');
     await confirm(dialog, /confirm|apply|save|proceed|continue/i);
     await waitFor(() => expect(api.setPolicy).toHaveBeenCalledTimes(1));
-    expect(api.setPolicy).toHaveBeenCalledWith(101, { require_pin_915: 'true' });
+    expect(api.setPolicy).toHaveBeenCalledWith(101, { require_pin_915: 'true' }, expect.any(Function));
     await waitFor(() => expect(screen.queryAllByText(/rejected/i).length).toBeGreaterThan(0));
     expect(overrideInputs().key.value).toBe('require_pin_915');
     expect(overrideInputs().value.value).toBe('true');

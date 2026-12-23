@@ -116,9 +116,9 @@ describe('device detail independent reads', () => {
 		api.list.mockReturnValueOnce(oldList.promise).mockReturnValueOnce(newList.promise);
 		api.events.mockReturnValueOnce(oldEvents.promise).mockReturnValueOnce(newEvents.promise);
 		await mountPage();
-		await waitFor(() => expect(api.events).toHaveBeenCalledWith(101));
+		await waitFor(() => expect(api.events).toHaveBeenCalledWith(101, 50, expect.any(Function)));
 		pageState.set?.({ params: { id: '102' } });
-		await waitFor(() => expect(api.events).toHaveBeenCalledWith(102));
+		await waitFor(() => expect(api.events).toHaveBeenCalledWith(102, 50, expect.any(Function)));
 		const newer: DeviceFixture = { ...device, id: 102, user_id: 9302, device_name: 'Cinder Route Fixture', platform: 'android' };
 		newList.resolve({ devices: [newer], total: 1 });
 		newEvents.resolve({ events: [{ device_id: 102, event_type: 'fixture_new_route_event', severity: 'info', occurred_at: occurred }], total: 1 });

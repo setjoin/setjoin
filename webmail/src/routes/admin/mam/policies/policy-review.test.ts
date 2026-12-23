@@ -98,7 +98,7 @@ describe('admin MAM policy review states', () => {
 		expect(dialog).toHaveTextContent(/retained|will remain/i);
 		expect(api.setGlobal).not.toHaveBeenCalled();
 		await fireEvent.click(within(dialog).getByRole('button', { name: /clear value/i }));
-		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledWith({ require_pin: '' }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledWith({ require_pin: '' }, expect.any(Function)));
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
 		expect(await screen.findByRole('row', { name: /require_pin/i })).toBeInTheDocument();
 		expect(await screen.findByRole('status')).toHaveTextContent(/value cleared.*key is retained.*empty value/i);
@@ -166,7 +166,7 @@ describe('admin MAM policy review states', () => {
 		await fireEvent.click(remove);
 		expect(remove).toBeDisabled();
 		expect(api.unsetGroup).toHaveBeenCalledTimes(1);
-		expect(api.unsetGroup).toHaveBeenCalledWith('department', 42, 'require_pin');
+		expect(api.unsetGroup).toHaveBeenCalledWith('department', 42, 'require_pin', expect.any(Function));
 		deliver({ status: 'removed' });
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 		expect(await screen.findByRole('row', { name: /43/ })).toBeVisible();
@@ -186,7 +186,7 @@ describe('admin MAM policy review states', () => {
 		}
 		await fireEvent.click(save);
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
-		expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' });
+		expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' }, expect.any(Function));
 		expect(await screen.findByRole('button', { name: /check status|verify|check again|recheck/i })).toBeEnabled();
 		expect(screen.queryByRole('button', { name: 'Save group policy' })?.matches(':enabled')).not.toBe(true);
 	});
@@ -207,7 +207,7 @@ describe('admin MAM policy review states', () => {
 		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: 'require_pin' } });
 		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value: 'true' } });
 		await fireEvent.click(save);
-		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: 'true' }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: 'true' }, expect.any(Function)));
 		await screen.findByRole('button', { name: 'Check status' });
 		expect(api.list).toHaveBeenCalledTimes(1);
 		expect(screen.getByRole('status')).toHaveTextContent(/check/i);
@@ -229,7 +229,7 @@ describe('admin MAM policy review states', () => {
 		await fireEvent.click(within(row).getByRole('button', { name: /clear value/i }));
 		const dialog = await screen.findByRole('dialog');
 		await fireEvent.click(within(dialog).getByRole('button', { name: /clear value/i }));
-		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: '' }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: '' }, expect.any(Function)));
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		await screen.findByRole('button', { name: 'Check status' });
 		expect(api.list).toHaveBeenCalledTimes(1);
@@ -270,7 +270,7 @@ describe('admin MAM policy review states', () => {
 		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: 'require_pin' } });
 		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value: 'true' } });
 		await fireEvent.click(save);
-		await waitFor(() => expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' }));
+		await waitFor(() => expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' }, expect.any(Function)));
 		await screen.findByRole('button', { name: 'Check status' });
 		expect(api.list).toHaveBeenCalledTimes(1);
 		expect(screen.getByRole('status')).toHaveTextContent(/unavailable|not found|missing/i);
@@ -282,6 +282,33 @@ describe('admin MAM policy review states', () => {
 		expect(screen.getByRole('status')).toHaveTextContent(/unavailable|not found|missing/i);
 	});
 
+	it('keeps the scope guard current at dispatch and obsolete after a scope transition', async () => {
+		api.list.mockResolvedValue({ global: [], groups: [] });
+		let deliver: (value: { status: string }) => void = () => {};
+		api.setGlobal.mockImplementationOnce(() => new Promise((resolve) => { deliver = resolve; }));
+		await mountPolicies();
+		const save = await screen.findByRole('button', { name: 'Save global policy' });
+		const form = save.closest('form');
+		if (!form) throw new Error('missing global form');
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy key' }), { target: { value: 'require_pin' } });
+		await fireEvent.input(within(form).getByRole('textbox', { name: 'Policy value' }), { target: { value: 'true' } });
+		await fireEvent.click(save);
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledTimes(1));
+		const call = api.setGlobal.mock.calls[0];
+		if (!call) throw new Error('missing global write');
+		const [payload, stillCurrent] = call;
+		expect(payload).toEqual({ require_pin: 'true' });
+		if (typeof stillCurrent !== 'function') throw new Error('missing scope guard');
+		expect(stillCurrent()).toBe(true);
+
+		setDeviceAccess(['mam.read']);
+		await waitFor(() => expect(stillCurrent()).toBe(false));
+
+		deliver({ status: 'ok' });
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledTimes(1));
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+	});
+
 	it.each([401, 403])('clears the policy view when submit fails with HTTP %i', async (status) => {
 		api.list.mockResolvedValueOnce({ global: [globalPolicy], groups: [] });
 		api.setGlobal.mockRejectedValueOnce(httpFailure(status));
@@ -290,7 +317,7 @@ describe('admin MAM policy review states', () => {
 		await fireEvent.click(within(row).getByRole('button', { name: /clear value/i }));
 		const dialog = await screen.findByRole('dialog');
 		await fireEvent.click(within(dialog).getByRole('button', { name: /clear value/i }));
-		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: '' }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: '' }, expect.any(Function)));
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(screen.queryByRole('row', { name: /require_pin/i })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Save global policy' })).not.toBeInTheDocument();
@@ -310,7 +337,7 @@ describe('admin MAM policy review states', () => {
 		await fireEvent.input(key, { target: { value: 'require_pin' } });
 		await fireEvent.input(value, { target: { value: 'true' } });
 		await fireEvent.click(save);
-		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: 'true' }));
+		await waitFor(() => expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: 'true' }, expect.any(Function)));
 		expect(await screen.findByRole('status')).toHaveTextContent(/rejected/i);
 		expect(api.list).toHaveBeenCalledTimes(1);
 		expect(save).toBeEnabled();

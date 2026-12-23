@@ -412,4 +412,35 @@ describe('admin MAM device list selection and disclosure', () => {
 		expect(api.lock).not.toHaveBeenCalled();
 		expect(api.unlock).not.toHaveBeenCalled();
 	});
+
+	it('invalidates a captured mutation callback after write access is lost', async () => {
+		await renderDevices();
+		await fireEvent.click(getDeviceCheckbox('Field Phone', 101));
+
+		let settle: ((value: { status: string; device_id: string }) => void) | undefined;
+		let guard: (() => boolean) | undefined;
+		const pending = new Promise<{ status: string; device_id: string }>((resolve) => {
+			settle = resolve;
+		});
+		api.lock.mockImplementationOnce((_id: number, stillCurrent?: () => boolean) => {
+			guard = stillCurrent;
+			return pending;
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Lock all' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm lock' }));
+		await waitFor(() => expect(guard).toEqual(expect.any(Function)));
+		if (!guard) throw new Error('lock request did not receive a callback');
+		const currentGuard = guard;
+		expect(currentGuard()).toBe(true);
+
+		setDeviceAccess(['mam.read']);
+		await waitFor(() => expect(currentGuard()).toBe(false));
+
+		settle?.({ status: 'locked', device_id: '101' });
+		await pending;
+		await tick();
+		expect(api.lock).toHaveBeenCalledTimes(1);
+	});
 });

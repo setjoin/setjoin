@@ -154,6 +154,18 @@ describe('applyChange', () => {
 		expect(api.setGlobal).not.toHaveBeenCalled();
 		expect(api.setGroup).toHaveBeenCalledTimes(1);
 	});
+	it('forwards the active screen to each policy mutation', async () => {
+		const current = () => true;
+		api.setGlobal.mockResolvedValue({ status: 'ok' });
+		api.setGroup.mockResolvedValue({ status: 'ok' });
+		api.unsetGroup.mockResolvedValue({ status: 'removed' });
+		await expect(applyChange(globalSave, current)).resolves.toBe(true);
+		await expect(applyChange(groupSave, current)).resolves.toBe(true);
+		await expect(applyChange(groupRemove, current)).resolves.toBe(true);
+		expect(api.setGlobal).toHaveBeenCalledExactlyOnceWith({ require_pin: 'false' }, current);
+		expect(api.setGroup).toHaveBeenCalledExactlyOnceWith('department', 42, { require_pin: 'true' }, current);
+		expect(api.unsetGroup).toHaveBeenCalledExactlyOnceWith('department', 42, 'require_pin', current);
+	});
 	it('treats malformed or mismatched acknowledgments as failure', async () => {
 		api.setGlobal.mockResolvedValueOnce({}).mockResolvedValueOnce({ status: '' }).mockResolvedValueOnce({ status: 'removed' });
 		await expect(applyChange(globalSave)).resolves.toBe(false);
