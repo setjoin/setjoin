@@ -32,7 +32,7 @@
 	let revision = $state(0);
 	let session = $state(0);
 	let testRequest: AbortController | null = null;
-	let defaultsRevision = 0;
+	let defaultsRequest: AbortController | undefined;
 	let touched = false;
 
 	const tracker = createReceiptTracker({ onDenied: closeAccess, onClearInputs: clearInputs });
@@ -47,7 +47,8 @@
 	function edited() {
 		revision++;
 		touched = true;
-		defaultsRevision++;
+		defaultsRequest?.abort();
+		defaultsRequest = undefined;
 		testRequest?.abort();
 		testRequest = null;
 		testing = false;
@@ -109,17 +110,17 @@
 			if (source === 'm365') m365Configured = 'unavailable';
 			return;
 		}
-		let current = true;
-		const request = ++defaultsRevision;
-		const mayPublish = () => current && generation === session && request === defaultsRevision
+		const request = new AbortController();
+		defaultsRequest = request;
+		const mayPublish = () => !request.signal.aborted && generation === session && request === defaultsRequest
 			&& tracker.step === 'setup' && !fileStep && sourceType === source && !denied;
-		void loadDefaults(source, mayPublish);
-		return () => { current = false; };
+		void loadDefaults(source, request.signal, mayPublish);
+		return () => request.abort();
 	});
 
-	async function loadDefaults(source: Source, current: () => boolean) {
+	async function loadDefaults(source: Source, signal: AbortSignal, current: () => boolean) {
 		try {
-			const config = await getGlobalSourceConfig(source);
+			const config = await getGlobalSourceConfig(source, { signal, stillCurrent: current });
 			if (!current()) return;
 			if (source === 'm365') { m365Configured = Boolean(config); return; }
 			if (!config || typeof config !== 'object') return;
@@ -172,7 +173,8 @@
 
 	function nextStep() {
 		if (!canContinue || testing || tracker.busy || denied || tracker.step !== 'setup') return;
-		defaultsRevision++;
+		defaultsRequest?.abort();
+		defaultsRequest = undefined;
 		fileStep = true;
 	}
 

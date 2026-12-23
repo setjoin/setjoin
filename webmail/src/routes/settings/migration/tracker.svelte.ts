@@ -145,7 +145,12 @@ export function createReceiptTracker(callbacks: ReceiptTrackerCallbacks): Receip
 				return;
 			}
 			if (fresh.id === priorTerminalId && !createdId) {
-				block(N.previous);
+				// Only explicit reconciliation may open the prior result. Starting
+				// another job still requires its own fresh terminal check.
+				if (deliberate && isTerminal(fresh.status)) {
+					display(fresh);
+					notice = N.previous;
+				} else block(N.previous);
 				return;
 			}
 			display(fresh);

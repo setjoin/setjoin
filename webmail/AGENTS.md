@@ -48,6 +48,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Apps launcher](DOX.md#apps-launcher-srcroutesappspagesvelte) — current capabilities, retry and guest limits
   - [Installation and restricted devices](DOX.md#installation-and-restricted-devices) — platform choices, contact and reference feedback
   - [User settings and live personal rule previews](DOX.md#user-settings)
+    - [Personal migration](DOX.md#personal-migration) covers setup, status and file receipts.
     - [Account security](DOX.md#account-security-settings) — independent reads, factor state, session receipts and confirmation
   - [Personal role activation](DOX.md#admin-console-srcroutesadmin) covers eligibility, pending requests and expiry.
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)

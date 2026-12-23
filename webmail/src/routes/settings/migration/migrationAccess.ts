@@ -40,7 +40,7 @@ export const migrationAccess = derived(
 		const member = $authenticated && $user !== null && $user.accountType !== 'guest' && !$isGuestSession;
 		const ready = !$authInitializing && (!member || $sessionResolved);
 		const denied = !$authInitializing && !member;
-		const adminDefaults = ready && !denied && $adminConsoles.includes('mail');
+		const adminDefaults = ready && !denied && $user?.isAdmin === true && $adminConsoles.includes('mail');
 		const key = JSON.stringify([
 			$authGeneration, $authenticated, $authInitializing, $user?.userId, $user?.email,
 			$user?.accountType, $isGuestSession, $sessionResolved, $impersonating, adminDefaults
