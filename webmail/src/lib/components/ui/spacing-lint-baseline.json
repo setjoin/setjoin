@@ -989,12 +989,6 @@
 		"width: clamp(240px, 30vw, 320px)"
 	],
 	"lib/components/chat/ChatApp.svelte": [
-		"gap: 2px",
-		"gap: 2px",
-		"gap: 4px",
-		"max-height: 320px",
-		"min-height: 44px",
-		"padding: 2px 8px",
 		"width: clamp(280px, 32vw, 400px)"
 	],
 	"lib/components/chat/Composer.svelte": [

@@ -11,6 +11,7 @@
 	import * as chatApi from '$lib/chat/api';
 	import type { BrowseChannel, ChatWireEvent, RosterMember } from '$lib/chat/api';
 	import * as meetApi from '$lib/meet/api';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { onMount } from 'svelte';
 	import { derived } from 'svelte/store';
 	import { authGeneration, impersonating, registerAuthSessionTeardown, user } from '$lib/stores/auth';
@@ -24,7 +25,7 @@
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { Button, Dialog, Input, Select, EmptyState, Spinner, IconButton, Badge, Tooltip, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
-	import { t } from '$lib/i18n';
+	import { formatNumber, t } from '$lib/i18n';
 	import ChannelList from './ChannelList.svelte';
 	import MessageList from './MessageList.svelte';
 	import Composer from './Composer.svelte';
@@ -331,6 +332,10 @@
 		composerRef?.acceptDroppedFiles(Array.from(e.dataTransfer?.files ?? []));
 	}
 
+	let activeConversation = $derived(
+		chatStore.conversations.find((c) => c.channelId === chatStore.activeChannelId) ?? null,
+	);
+
 	// A session includes the login lifetime and the current grants. Subscribe
 	// synchronously so a lost grant followed immediately by its return still
 	// retires old dialogs and callbacks before the next paint.
@@ -349,13 +354,16 @@
 
 	function retireActions() {
 		member = null;
-		closeDm();
-		dmBusy = false;
-		dmCheck = null;
-		showCreate = false;
-		createName = '';
-		createTopic = '';
+		closeDialog();
+		busy = false;
+		recheck = null;
+		receiptRead?.abort();
+		receiptRead = null;
 		closeBrowse();
+		joins = {};
+		conversationsRead?.abort();
+		conversationsRead = null;
+		refreshFailed = false;
 		activeRoster = [];
 		rosterOwner = '';
 	}
@@ -439,207 +447,248 @@
 		return names.length > 0 ? names.join(', ') : t('chat.list.unknownDm');
 	});
 
-	// Add people starts a new DM with the original members. Only an already
-	// visible, verified local group can supply the original set.
-	type DmIntent = { member: Member; roster: string; mode: 'local' | 'add' | 'external' };
-	type Outcome = 'failed' | 'denied' | 'unavailable' | 'unknown' | 'confirmed';
-	let dm = $state.raw<DmIntent | null>(null);
-	let dmBusy = $state(false);
-	let dmError = $state<Outcome | null>(null);
-	let dmCheck = $state<'unknown' | 'confirmed' | null>(null);
+	// A dismissed dialog retires its local state, while its request retains
+	// the single-flight lock until the receipt and associated read settle.
+	type Intent = { member: Member; roster: string; mode: 'local' | 'add' | 'external' | 'create' };
+	type Outcome = 'failed' | 'denied' | 'unavailable' | 'unknown';
+	let dialog = $state.raw<Intent | null>(null);
+	let busy = $state(false);
+	let problem = $state<Outcome | null>(null);
+	let recheck = $state.raw<{ intent: Intent; channelId?: number } | null>(null);
+	let receiptRead: AbortController | null = null;
 	let federatedAddr = $state('');
-	const validRemote = $derived(/^[^\s@,;<>]+@[^\s@,;<>]+$/.test(federatedAddr.trim()));
-
-	function closeDm() {
-		dm = null;
-		federatedAddr = '';
-		dmError = null;
-	}
-	function setMode(mode: DmIntent['mode']) {
-		if (!member || dmBusy || (mode === 'add' && !canEnlarge)) return;
-		closeDm();
-		dm = { member, roster: rosterKey, mode };
-	}
-	function openAddPeopleDialog() { setMode('add'); }
-	function openDmDialog() { setMode('local'); }
-
-	function currentDm(intent: DmIntent) {
-		return dm === intent && member === intent.member && intent.roster === rosterKey &&
-			(intent.mode !== 'add' || canEnlarge);
-	}
-	$effect(() => {
-		if (dm && !currentDm(dm)) closeDm();
-	});
-
-	function outcome(error: unknown, external = false): Outcome {
-		const status = error instanceof chatApi.ChatError ? error.status : 0;
-		if (external && (status === 404 || status === 403)) return 'unavailable';
-		if (status === 401 || status === 403) return 'denied';
-		return status >= 400 && status < 500 && status !== 408 ? 'failed' : 'unknown';
-	}
-
-	async function submitDm(intent: DmIntent, selected: Participant[] = []) {
-		if (!currentDm(intent) || dmBusy || dmCheck) return;
-		const remote = intent.mode === 'external';
-		const original = intent.mode === 'add' ? known.map((person) => person.id) : [];
-		const fresh = selected.map((person) => person.id);
-		if (remote ? !validRemote || fresh.length > 0 :
-			!fresh.length || fresh.some((id, i) => fresh.indexOf(id) !== i || id === intent.member.self || original.includes(id))) return;
-		dmBusy = true;
-		dmError = null;
-		try {
-			const { channelId } = remote
-				? await chatApi.openFederatedDM(federatedAddr.trim())
-				: await chatApi.openDM([...original, ...fresh]);
-			if (intent.member !== member) return;
-			dmCheck = 'confirmed';
-			await refreshDm(intent, channelId);
-		} catch (error) {
-			if (intent.member !== member) return;
-			const result = outcome(error, remote);
-			if (result === 'unknown') dmCheck = result;
-			else if (currentDm(intent)) dmError = result;
-		} finally {
-			if (intent.member === member) dmBusy = false;
-		}
-	}
-
-	async function refreshDm(intent: DmIntent, channelId?: number) {
-		if (intent.member !== member || !dmCheck) return;
-		dmBusy = true;
-		try {
-			await chatStore.loadConversations({ stillCurrent: () => member === intent.member });
-			if (member !== intent.member) return;
-			dmCheck = null;
-			if (!currentDm(intent)) return;
-			closeDm();
-			if (channelId && chatStore.conversations.some((c) => c.channelId === channelId)) selectChannel(channelId);
-		} catch {
-			if (currentDm(intent)) dmError = 'failed';
-		} finally {
-			if (member === intent.member) dmBusy = false;
-		}
-	}
-
-	// ── Create channel dialog ────────────────────────────────────────────────
-	let showCreate = $state(false);
 	let createName = $state('');
 	let createTopic = $state('');
 	let createVisibility = $state<'public' | 'private'>('public');
-	let creating = $state(false);
+	const validRemote = $derived(/^[^\s@,;<>]+@[^\s@,;<>]+$/.test(federatedAddr.trim()));
 
-	function openCreate() {
-		if (guestSession) return;
+	function closeDialog() {
+		dialog = null;
+		federatedAddr = '';
 		createName = '';
 		createTopic = '';
 		createVisibility = 'public';
-		showCreate = true;
+		problem = null;
 	}
 
-	async function submitCreate() {
+	function setMode(mode: Intent['mode']) {
+		if (!member || busy || recheck || (mode === 'add' && !canEnlarge)) return;
+		closeDialog();
+		dialog = { member, roster: rosterKey, mode };
+	}
+	function openAddPeopleDialog() { setMode('add'); }
+	function openDmDialog() { setMode('local'); }
+	function openCreate() { setMode('create'); }
+	function currentDialog(intent: Intent) {
+		return dialog === intent && member === intent.member && intent.roster === rosterKey &&
+			(intent.mode !== 'add' || canEnlarge);
+	}
+	$effect(() => {
+		if (dialog && !currentDialog(dialog)) closeDialog();
+	});
+
+	function statusOf(error: unknown) {
+		return error && typeof error === 'object' && 'status' in error && typeof error.status === 'number' ? error.status : 0;
+	}
+	function outcome(status: number, external = false): Outcome {
+		if (external && (status === 404 || status === 403)) return 'unavailable';
+		if (status === 403) return 'denied';
+		return status >= 400 && status < 500 && status !== 408 ? 'failed' : 'unknown';
+	}
+
+	function submitDm(intent: Intent, selected: Participant[] = []) {
+		if (intent.mode === 'external') {
+			const target = federatedAddr.trim();
+			if (validRemote && !selected.length) void send(intent, () => chatApi.openFederatedDM(target));
+			return;
+		}
+		if (intent.mode !== 'add' && intent.mode !== 'local') return;
+		// Enlargement opens a new DM. The original members are visible but
+		// immutable, and channel or federated members never become DM targets.
+		const original = intent.mode === 'add' ? known.map((person) => person.id) : [];
+		const fresh = selected.map((person) => person.id);
+		if (!fresh.length || fresh.some((id, i) => fresh.indexOf(id) !== i || id === intent.member.self || original.includes(id))) return;
+		void send(intent, () => chatApi.openDM([...original, ...fresh]));
+	}
+
+	function submitCreate(intent: Intent) {
 		const name = createName.trim();
-		if (!name) return;
-		creating = true;
+		if (intent.mode !== 'create' || !name) return;
+		void send(intent, () => chatApi.createChannel({ name, topic: createTopic.trim(), visibility: createVisibility }));
+	}
+
+	async function send(intent: Intent, operation: () => Promise<{ channelId: number }>) {
+		if (!currentDialog(intent) || busy || recheck) return;
+		busy = true;
+		problem = null;
 		try {
-			const { channelId } = await chatApi.createChannel({
-				name,
-				topic: createTopic.trim(),
-				visibility: createVisibility,
-			});
-			showCreate = false;
-			await loadConversations();
-			selectChannel(channelId);
-		} catch (e) {
-			bannerError = errorMessage(e);
+			const { channelId } = await operation();
+			if (intent.member !== member) return;
+			recheck = { intent, channelId };
+			await refreshReceipt(intent);
+		} catch (error) {
+			if (intent.member !== member) return;
+			const status = statusOf(error);
+			if (status === 401) return retireActions();
+			const result = outcome(status, intent.mode === 'external');
+			if (result === 'unknown') recheck = { intent };
+			else if (currentDialog(intent)) problem = result;
 		} finally {
-			creating = false;
+			if (intent.member === member) busy = false;
 		}
 	}
 
+	async function refreshReceipt(intent: Intent) {
+		if (intent.member !== member || !recheck || receiptRead) return;
+		const { channelId } = recheck;
+		const read = new AbortController();
+		receiptRead = read;
+		const live = () => !read.signal.aborted && member === intent.member;
+		busy = true;
+		try {
+			await chatStore.loadConversations({ signal: read.signal, stillCurrent: live });
+			if (!live()) return;
+			// Never guess a channel from its display name after an uncertain POST.
+			if (channelId && !chatStore.conversations.some((c) => c.channelId === channelId)) return;
+			recheck = null;
+			if (!currentDialog(intent)) return;
+			closeDialog();
+			if (channelId) selectChannel(channelId);
+		} catch (error) {
+			if (!live()) return;
+			if (withdrawDeniedRead(error)) return;
+			if (currentDialog(intent)) problem = 'failed';
+		} finally {
+			if (receiptRead === read) receiptRead = null;
+			if (live()) busy = false;
+		}
+	}
 
-	// ── Browse channels dialog ───────────────────────────────────────────────
+	// Keep joins outside the read lifetime. A retry or reopen clears the
+	// rows immediately without admitting another command for a pending ID.
+	type JoinState = { phase: 'pending' | 'confirmed' | 'failed' | 'unknown'; revision: number };
 	let showBrowse = $state(false);
 	let browseList = $state<BrowseChannel[]>([]);
 	let browseLoading = $state(false);
-	let browseError = $state('');
-	let browseRequestId = 0;
-	let browseDialogAccountKey: string | null = null;
+	let browseError = $state(false);
+	let browseRead: AbortController | null = null;
+	let joins = $state<Record<number, JoinState>>({});
+	let revision = 0;
+	let conversationsRead: AbortController | null = null;
+	let refreshFailed = $state(false);
 
-	function browseAccountKey(): string | null {
-		if (guestSession) return null;
-		if ($user?.userId != null) return `id:${$user.userId}`;
-		if ($user?.email) return `email:${$user.email}`;
-		return null;
+	function withdrawDeniedRead(error: unknown) {
+		const status = statusOf(error);
+		if (status !== 401 && status !== 403) return false;
+		retireActions();
+		chatStore.reset();
+		return true;
 	}
 
-	function closeBrowse(): void {
-		browseRequestId += 1;
+	function closeBrowse() {
+		browseRead?.abort();
+		browseRead = null;
 		showBrowse = false;
 		browseList = [];
 		browseLoading = false;
-		browseError = '';
-		browseDialogAccountKey = null;
+		browseError = false;
 	}
 
-	function isCurrentBrowseRequest(requestId: number, accountKey: string): boolean {
-		return showBrowse && browseRequestId === requestId && browseAccountKey() === accountKey;
-	}
-
-	async function loadBrowse(): Promise<void> {
-		const accountKey = browseAccountKey();
-		if (accountKey === null) return;
-		browseDialogAccountKey = accountKey;
-		const requestId = ++browseRequestId;
-		browseList = [];
-		browseError = '';
-		browseLoading = true;
-		try {
-			const channels = await chatApi.browseChannels();
-			if (!isCurrentBrowseRequest(requestId, accountKey)) return;
-			browseList = channels;
-		} catch (e) {
-			if (!isCurrentBrowseRequest(requestId, accountKey)) return;
-			browseList = [];
-			browseError = errorMessage(e);
-		} finally {
-			if (isCurrentBrowseRequest(requestId, accountKey)) browseLoading = false;
+	function validChannels(rows: BrowseChannel[]) {
+		if (!Array.isArray(rows)) return false;
+		const seen = new SvelteSet<number>();
+		for (const row of rows) {
+			if (!row || !Number.isSafeInteger(row.channelId) || row.channelId <= 0 || seen.has(row.channelId) ||
+				typeof row.name !== 'string' || !row.name.trim() || typeof row.joined !== 'boolean' ||
+				!(row.topic === null || typeof row.topic === 'string') || !Number.isSafeInteger(row.memberCount) ||
+				row.memberCount < 0 || ('archived' in row && row.archived) || ('removed' in row && row.removed)) return false;
+			seen.add(row.channelId);
 		}
+		return true;
 	}
 
-	function openBrowse(): void {
-		if (guestSession) return;
+	function openBrowse() {
+		if (!member) return;
 		showBrowse = true;
 		void loadBrowse();
 	}
 
-	function retryBrowse(): void {
-		if (browseLoading) return;
-		void loadBrowse();
-	}
-
-	$effect(() => {
-		if (!showBrowse) return;
-		if (browseAccountKey() !== browseDialogAccountKey) closeBrowse();
-	});
-
-	async function joinBrowsed(channel: BrowseChannel) {
-		const accountKey = browseAccountKey();
-		if (accountKey === null) return;
-		const requestId = browseRequestId;
+	async function loadBrowse() {
+		const owner = member;
+		if (!owner || !showBrowse || browseLoading) return;
+		const started = revision;
+		const read = new AbortController();
+		browseRead = read;
+		const current = () => showBrowse && !read.signal.aborted && browseRead === read && owner === member;
+		browseList = [];
+		browseLoading = true;
+		browseError = false;
 		try {
-			await chatApi.joinChannel(channel.channelId);
-			if (isCurrentBrowseRequest(requestId, accountKey)) {
-				browseList = browseList.map((c) => (c.channelId === channel.channelId ? { ...c, joined: true } : c));
+			const rows = await chatApi.browseChannels({ signal: read.signal, stillCurrent: current });
+			if (!current()) return;
+			if (!validChannels(rows)) {
+				browseError = true;
+				return;
 			}
-			if (browseAccountKey() === accountKey) await loadConversations();
-		} catch (e) {
-			if (browseAccountKey() === accountKey) bannerError = errorMessage(e);
+			for (const [id, join] of Object.entries(joins)) {
+				if (join.phase !== 'pending' && join.revision <= started &&
+					!(join.phase === 'confirmed' && refreshFailed)) delete joins[Number(id)];
+			}
+			browseList = rows;
+		} catch (error) {
+			if (!current()) return;
+			if (statusOf(error) === 401) return retireActions();
+			if (statusOf(error) === 403) joins = {};
+			browseError = true;
+		} finally {
+			if (current()) browseLoading = false;
+			if (browseRead === read) browseRead = null;
 		}
 	}
 
-	let activeConversation = $derived(
-		chatStore.conversations.find((c) => c.channelId === chatStore.activeChannelId) ?? null,
-	);
+	function joined(channel: BrowseChannel) {
+		return channel.joined || joins[channel.channelId]?.phase === 'confirmed' ||
+			chatStore.conversations.some((c) => c.channelId === channel.channelId);
+	}
+
+	async function refreshJoined() {
+		const owner = member;
+		if (!owner) return;
+		conversationsRead?.abort();
+		const read = new AbortController();
+		conversationsRead = read;
+		const current = () => !read.signal.aborted && member === owner;
+		refreshFailed = false;
+		try {
+			await chatStore.loadConversations({ signal: read.signal, stillCurrent: current });
+		} catch (error) {
+			if (current() && !withdrawDeniedRead(error)) refreshFailed = true;
+		} finally {
+			if (conversationsRead === read) conversationsRead = null;
+		}
+	}
+
+	async function joinBrowsed(channel: BrowseChannel) {
+		const owner = member;
+		const id = channel.channelId;
+		if (!owner || !showBrowse || !browseList.includes(channel) || joined(channel) ||
+			(joins[id] && joins[id].phase !== 'failed')) return;
+		const request = ++revision;
+		joins[id] = { phase: 'pending', revision: request };
+		const current = () => owner === member && joins[id]?.revision === request;
+		try {
+			await chatApi.joinChannel(id);
+		} catch (error) {
+			if (!current()) return;
+			const status = statusOf(error);
+			if (status === 401) return retireActions();
+			joins[id] = { phase: outcome(status) === 'unknown' ? 'unknown' : 'failed', revision: ++revision };
+			return;
+		}
+		if (!current()) return;
+		joins[id] = { phase: 'confirmed', revision: ++revision };
+		await refreshJoined();
+	}
 
 	// Task 16: the mobile "push a full-screen main pane over the list" rule
 	// (Global Constraints: "mobile = the existing push-view stack") now covers
@@ -648,6 +697,15 @@
 </script>
 
 <div class="chat-app">
+	{#if !dialog && busy}
+		<div class="chat-app__banner" role="status">{t('common.loading')}</div>
+	{:else if !dialog && recheck}
+		{@const receipt = recheck}
+		<div class="chat-app__banner" role="alert">
+			<span>{receipt.channelId ? t('chat.action.confirmed') : t('chat.action.unknown')}</span>
+			<Button variant="secondary" onclick={() => refreshReceipt(receipt.intent)}>{t('chat.action.recheck')}</Button>
+		</div>
+	{/if}
 	{#if bannerError}
 		<div class="chat-app__banner" role="alert">
 			<Icon name="AlertTriangle" size={14} />
@@ -666,7 +724,7 @@
 				<EmptyState title={t('chat.empty.title')}>
 					{#snippet action()}
 						{#if member}
-						<div class="chat-app__empty-actions">
+							<div class="chat-app__empty-actions">
 							<Button variant="primary" onclick={openCreate}>{t('chat.empty.createChannel')}</Button>
 							<Button variant="secondary" onclick={openDmDialog}>{t('chat.empty.newDm')}</Button>
 							<Button variant="secondary" onclick={openBrowse}>{t('chat.empty.browse')}</Button>
@@ -911,96 +969,109 @@
 	/>
 {/if}
 
-<Dialog open={showCreate && !guestSession} title={t('chat.create.title')} onClose={() => (showCreate = false)}>
-	<div class="chat-app__form">
-		<Input label={t('chat.create.name')} bind:value={createName} />
-		<Input label={t('chat.create.topic')} bind:value={createTopic} />
-		<Select
-			label={t('chat.create.visibility')}
-			bind:value={createVisibility}
-			options={[
-				{ value: 'public', label: t('chat.create.visibility.public') },
-				{ value: 'private', label: t('chat.create.visibility.private') },
-			]}
-		/>
-	</div>
-	{#snippet footer()}
-		<Button variant="primary" disabled={creating || !createName.trim()} onclick={submitCreate}>
-			{creating ? t('common.loading') : t('chat.create.submit')}
-		</Button>
-		<Button variant="secondary" onclick={() => (showCreate = false)}>{t('common.cancel')}</Button>
-	{/snippet}
-</Dialog>
-
-{#if dm}
-	{@const intent = dm}
-	<Dialog open title={intent.mode === 'add' ? t('chat.thread.addPeople') : t('chat.dm.title')} onClose={closeDm}>
+{#if dialog}
+	{@const intent = dialog}
+	<Dialog open title={intent.mode === 'create' ? t('chat.create.title') : intent.mode === 'add' ? t('chat.thread.addPeople') : t('chat.dm.title')} onClose={closeDialog}>
 		<div class="chat-app__form">
-			{#if intent.mode !== 'add'}
+			{#if intent.mode === 'create'}
+				<Input label={t('chat.create.name')} bind:value={createName} disabled={busy || !!recheck} />
+				<Input label={t('chat.create.topic')} bind:value={createTopic} disabled={busy || !!recheck} />
+				<Select
+					label={t('chat.create.visibility')} bind:value={createVisibility} disabled={busy || !!recheck}
+					options={[
+						{ value: 'public', label: t('chat.create.visibility.public') },
+						{ value: 'private', label: t('chat.create.visibility.private') },
+					]}
+				/>
+				<Button disabled={busy || !!recheck || !createName.trim()} onclick={() => submitCreate(intent)}>
+					{t('chat.create.submit')}
+				</Button>
+			{:else if intent.mode !== 'add'}
 				<div class="chat-app__modes">
-					<Button variant="secondary" aria-pressed={intent.mode === 'local'} disabled={dmBusy || !!dmCheck}
+					<Button variant="secondary" aria-pressed={intent.mode === 'local'} disabled={busy || !!recheck}
 						onclick={() => { if (intent.mode !== 'local') setMode('local'); }}>{t('chat.dm.local')}</Button>
-					<Button variant="secondary" aria-pressed={intent.mode === 'external'} disabled={dmBusy || !!dmCheck}
+					<Button variant="secondary" aria-pressed={intent.mode === 'external'} disabled={busy || !!recheck}
 						onclick={() => { if (intent.mode !== 'external') setMode('external'); }}>{t('chat.dm.external')}</Button>
 				</div>
 			{/if}
 			{#if intent.mode === 'external'}
 				<p>{t('chat.dm.federatedDivider')}</p>
 				<Input label={t('chat.dm.federatedAddr')} hint={t('chat.dm.federatedAddrHint')}
-					disabled={dmBusy || !!dmCheck} bind:value={federatedAddr} />
+					disabled={busy || !!recheck} bind:value={federatedAddr} />
 				{#if federatedAddr.trim() && !validRemote}<p role="alert">{t('chat.dm.oneAddress')}</p>{/if}
-				<Button disabled={dmBusy || !!dmCheck || !validRemote} onclick={() => submitDm(intent)}>
+				<Button disabled={busy || !!recheck || !validRemote} onclick={() => submitDm(intent)}>
 					{t('chat.dm.federatedSubmit')}
 				</Button>
-			{:else}
+			{:else if intent.mode !== 'create'}
 				<ChatParticipants self={intent.member.self} accountId={intent.member.directory}
 					{known} existing={intent.mode === 'add' ? known.map((p) => p.id) : []}
-					disabled={dmBusy || !!dmCheck} current={() => currentDm(intent)}
+					disabled={busy || !!recheck} current={() => currentDialog(intent)}
 					onReview={(people) => void submitDm(intent, people)} />
 			{/if}
-			{#if dmBusy}
+			{#if busy}
 				<p role="status">{t('common.loading')}</p>
-			{:else if dmCheck}
+			{:else if recheck}
 				<p role="alert">
-					{dmCheck === 'confirmed' ? t('chat.action.confirmed') : t('chat.action.unknown')}
-					{#if dmError}{t('chat.action.refreshFailed')}{/if}
+					{recheck.channelId ? t('chat.action.confirmed') : t('chat.action.unknown')}
+					{#if problem}{t('chat.action.refreshFailed')}{/if}
 				</p>
-				<Button variant="secondary" onclick={() => refreshDm(intent)}>{t('chat.action.recheck')}</Button>
-			{:else if dmError}
-				<p role="alert">{dmError === 'unavailable' ? t('chat.action.unavailable')
-					: dmError === 'denied' ? t('chat.action.denied') : t('chat.action.failed')}</p>
+				<Button variant="secondary" onclick={() => refreshReceipt(intent)}>{t('chat.action.recheck')}</Button>
+			{:else if problem}
+				<p role="alert">{problem === 'unavailable' ? t('chat.action.unavailable')
+					: problem === 'denied' ? t('chat.action.denied') : intent.mode === 'create' ? t('chat.action.createFailed') : t('chat.action.failed')}</p>
 			{/if}
 		</div>
 		{#snippet footer()}
-			<Button variant="secondary" onclick={closeDm}>{t('common.cancel')}</Button>
+			<Button variant="secondary" onclick={closeDialog}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}
 
-<Dialog open={showBrowse && !guestSession} title={t('chat.browse.title')} onClose={closeBrowse} wide>
+<Dialog open={showBrowse && !!member} title={t('chat.browse.title')} onClose={closeBrowse} wide>
+	{#if refreshFailed}
+		<div class="chat-app__browse-error" role="alert">
+			<span>{t('chat.action.refreshFailed')}</span>
+			<Button variant="secondary" onclick={refreshJoined}>{t('chat.action.recheck')}</Button>
+		</div>
+	{/if}
 	{#if browseLoading}
-		<div class="chat-app__loading"><Spinner /></div>
+		<div role="status">{t('common.loading')}</div>
 	{:else if browseError}
 		<div class="chat-app__browse-error" role="alert">
 			<Icon name="AlertTriangle" size={14} />
-			<span>{browseError}</span>
-			<Button variant="secondary" size="sm" onclick={retryBrowse}>{t('common.retry')}</Button>
+			<span>{t('chat.browse.failed')}</span>
+			<Button variant="secondary" onclick={loadBrowse}>{t('common.retry')}</Button>
 		</div>
 	{:else if browseList.length === 0}
-		<p class="chat-app__browse-empty">{t('chat.browse.empty')}</p>
+		<p role="status" class="chat-app__browse-empty">{t('chat.browse.empty')}</p>
 	{:else}
 		<ul class="chat-app__browse-list">
 			{#each browseList as channel (channel.channelId)}
-				<li class="chat-app__browse-row">
+				{@const phase = joins[channel.channelId]?.phase}
+				<li class="chat-app__browse-row" aria-busy={phase === 'pending'}>
 					<div class="chat-app__browse-info">
 						<span class="chat-app__browse-name">{channel.name}</span>
 						{#if channel.topic}<span class="chat-app__browse-topic">{channel.topic}</span>{/if}
-						<span class="chat-app__browse-count">{t('chat.browse.members', { n: String(channel.memberCount) })}</span>
+						<span class="chat-app__browse-count">{t('chat.browse.members', { n: formatNumber(channel.memberCount) })}</span>
+						{#if phase === 'failed' && !joined(channel)}
+							<span role="alert">{t('chat.browse.joinFailed')}</span>
+						{:else if phase === 'unknown' && !joined(channel)}
+							<span role="alert">{t('chat.browse.unknown')}</span>
+						{/if}
 					</div>
-					{#if channel.joined}
-						<Button variant="ghost" size="sm" disabled>{t('chat.browse.joined')}</Button>
+					{#if phase === 'pending'}
+						<Button variant="secondary" disabled aria-label={t('chat.browse.joining') + ' ' + channel.name}>
+							{t('chat.browse.joining')}
+						</Button>
+					{:else if joined(channel)}
+						<span role="status">{t('chat.browse.joined')}</span>
+					{:else if phase === 'unknown'}
+						<Button variant="secondary" aria-label={t('chat.browse.check') + ' ' + channel.name} onclick={loadBrowse}>
+							{t('chat.browse.check')}
+						</Button>
 					{:else}
-						<Button variant="secondary" size="sm" onclick={() => joinBrowsed(channel)}>{t('chat.browse.join')}</Button>
+						<Button variant="secondary" aria-label={t('chat.browse.join') + ' ' + channel.name}
+							onclick={() => joinBrowsed(channel)}>{t('chat.browse.join')}</Button>
 					{/if}
 				</li>
 			{/each}
@@ -1082,7 +1153,7 @@
 		justify-content: space-between;
 		gap: var(--space-2);
 		padding: var(--space-2) var(--space-3);
-		min-height: 44px;
+		min-height: var(--touch-target-min);
 		border-bottom: 1px solid var(--border-subtle);
 	}
 	.chat-app__conv-title {
@@ -1096,7 +1167,7 @@
 	.chat-app__conv-actions {
 		display: flex;
 		align-items: center;
-		gap: 2px;
+		gap: var(--space-0-5);
 		flex: none;
 	}
 	.chat-app__worm-badge,
@@ -1112,9 +1183,9 @@
 	.chat-app__external-badge {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: var(--space-1);
 		flex: none;
-		padding: 2px 8px;
+		padding: var(--space-0-5) var(--space-2);
 		border-radius: var(--radius-full);
 		background: var(--warning-bg);
 		color: var(--warning-fg);
@@ -1164,9 +1235,11 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
+
 	@media (forced-colors: active) {
 		.chat-app__modes :global([aria-pressed='true']) { border: 2px solid Highlight; }
 	}
+
 	@media (max-width: 767px), (pointer: coarse) {
 		.chat-app__form :global(.sj-btn),
 		.chat-app__form :global(.sj-input),
@@ -1185,6 +1258,7 @@
 	}
 	.chat-app__browse-error {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-2);
 		padding: var(--space-3);
@@ -1199,21 +1273,28 @@
 		list-style: none;
 		margin: 0;
 		padding: 0;
-		max-height: 320px;
-		overflow-y: auto;
+		overflow-wrap: anywhere;
 	}
 	.chat-app__browse-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-3);
 		padding: var(--space-2) var(--space-1);
 		border-bottom: 1px solid var(--border-subtle);
 	}
+	.chat-app__browse-row [role='alert'] { color: var(--danger-fg); }
+	.chat-app__browse-row :global(.sj-btn), .chat-app__browse-error :global(.sj-btn) {
+		height: auto;
+		min-height: var(--touch-target-min);
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
 	.chat-app__browse-info {
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
+		gap: var(--space-0-5);
 		min-width: 0;
 	}
 	.chat-app__browse-name {
@@ -1221,14 +1302,14 @@
 		font-size: var(--text-sm);
 	}
 	.chat-app__browse-topic {
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		color: var(--text-caption);
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
 	.chat-app__browse-count {
-		font-size: var(--text-2xs);
+		font-size: var(--text-sm);
 		color: var(--text-caption);
 	}
 

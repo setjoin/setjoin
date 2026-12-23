@@ -206,6 +206,7 @@
 	.picker :global(.sj-field) { min-width: 0; flex: 1 1 55%; }
 	.picker :global(.sj-btn) { height: auto; min-height: var(--control-height); white-space: normal; overflow-wrap: anywhere; }
 	li :global(.sj-btn--secondary) { padding-block: var(--space-2); width: 100%; justify-content: flex-start; text-align: start; }
+
 	@media (max-width: 767px), (pointer: coarse) {
 		.picker :global(.sj-btn), .picker :global(.sj-input) { min-height: var(--touch-target-min); }
 	}
