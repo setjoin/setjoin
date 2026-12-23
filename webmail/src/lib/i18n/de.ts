@@ -1688,6 +1688,7 @@ const de: Record<string, string> = {
   "admin.trace_review.event_expired": "Abgelaufen",
   "admin.trace_review.event_queued": "In Warteschlange",
   "admin.trace_review.event_pending": "Ausstehend",
+  "admin.trace_review.event_sending": "In Zustellung",
   "admin.trace_review.event_failed": "Fehlgeschlagen",
   "admin.trace_review.col_time": "Zeit",
   "admin.trace_review.col_details": "Details",
@@ -8282,6 +8283,35 @@ const de: Record<string, string> = {
   "agent.settings.audit_action": "Werkzeug / Aktion",
   "agent.settings.audit_outcome": "Ergebnis",
   "agent.settings.audit_targets": "Ziel-IDs",
+
+  // Delivery timeline (shared OutboundTimeline + trace recipient detail)
+  "delivery.outbound.status.delivered": "Zugestellt",
+  "delivery.outbound.status.bounced": "Abgelehnt",
+  "delivery.outbound.status.deferred": "Wiederholung",
+  "delivery.outbound.status.queued": "Wartend",
+  "delivery.outbound.recently": "kürzlich",
+  "delivery.outbound.time_unknown": "Zeit unbekannt",
+  "delivery.outbound.delivered": "zugestellt {when}",
+  "delivery.outbound.delivered_to": "an {mx} · zugestellt {when}",
+  "delivery.outbound.rejected": "abgelehnt",
+  "delivery.outbound.rejected_by": "abgelehnt von {mx}",
+  "delivery.outbound.next_attempt": "Nächster Versuch {rel} (Versuch {n})",
+  "delivery.outbound.retrying_now": "Wird jetzt erneut versucht (Versuch {n})",
+  "delivery.outbound.retrying_attempt": "Erneuter Versuch (Versuch {n})",
+  "delivery.outbound.waiting_to_send": "Wartet auf Versand — noch nicht versucht",
+  "delivery.outbound.no_attempts": "Es wurden noch keine Zustellversuche unternommen.",
+  "delivery.outbound.attempt": "Versuch {n}",
+  "delivery.outbound.recipient_of": "Empfänger {index} von {count}",
+  "delivery.outbound.smtp_code": "SMTP {code}",
+  "delivery.outbound.to_host": "an {mx}",
+  "delivery.outbound.not_yet_attempted": "noch nicht versucht",
+
+  // Pagination (shared UI primitive)
+  "pagination.rows_per_page": "Zeilen pro Seite",
+  "pagination.previous_page": "Vorherige Seite",
+  "pagination.next_page": "Nächste Seite",
+  "pagination.range": "{start}–{end} von {total}",
+  "pagination.empty_range": "0 von 0",
 
   // Calendar print preview
   "calendar.print_empty": "Keine Termine in diesem Zeitraum.",

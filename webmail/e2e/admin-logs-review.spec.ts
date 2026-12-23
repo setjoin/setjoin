@@ -712,6 +712,114 @@ test.describe('Background jobs and trace review with touch and keyboard @admin',
 			await expectNoAxeViolations(page, `trace ${width}`);
 		}
 	});
+
+	test('trace localizes pagination, sending status and the nested recipient timeline in Chinese', async ({
+		page,
+		allowExpectedErrors,
+	}) => {
+		allowExpectedErrors({
+			reason: 'Mocked shell returns 503 for background /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
+		const { traceMessageId } = await installReviewMocks(page);
+		await page.addInitScript(() => localStorage.setItem('locale', 'zh'));
+		await page.route(/\/api\/admin\/trace\/[^/?]+(?:\?|$)/, (route) => {
+			const path = decodeURIComponent(new URL(route.request().url()).pathname);
+			const messageId = path.slice(path.lastIndexOf('/') + 1);
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					messageId,
+					events: [
+						{
+							event: 'received',
+							rcptAddr: 'bob@bigcorp.com',
+							fromAddr: 'sender@example.test',
+							remoteHost: 'mx.remote.test',
+							details: null,
+							occurredAt: '2026-07-22T10:00:00Z',
+						},
+					],
+					queue: {
+						status: 'sending',
+						attemptCount: 2,
+						nextAttemptAt: null,
+						lastError: null,
+						rcptAddrs: ['bob@bigcorp.com'],
+						queuedAt: '2026-07-22T10:00:00Z',
+					},
+					multiRecipient: true,
+					overallStatus: 'sending',
+					recipients: [
+						{
+							email: 'bob@bigcorp.com',
+							status: 'bounced',
+							mxHost: 'mx.bigcorp.com',
+							deliveredAt: null,
+							nextAttemptAt: null,
+							lastSmtpCode: 550,
+							lastSmtpText: '5.1.1 User unknown',
+							attempts: [
+								{
+									n: 1,
+									at: '2026-07-22T10:00:00Z',
+									mxHost: 'mx.bigcorp.com',
+									smtpCode: 550,
+									smtpText: '5.1.1 User unknown',
+									outcome: 'rejected',
+									tls: true,
+								},
+							],
+						},
+						{
+							email: 'alice@example.test',
+							status: 'delivered',
+							mxHost: 'mx.example.test',
+							deliveredAt: '2026-07-22T10:00:01Z',
+							nextAttemptAt: null,
+							lastSmtpCode: 250,
+							lastSmtpText: '2.0.0 OK',
+							attempts: [
+								{
+									n: 1,
+									at: '2026-07-22T10:00:01Z',
+									mxHost: 'mx.example.test',
+									smtpCode: 250,
+									smtpText: '2.0.0 OK',
+									outcome: 'accepted',
+									tls: true,
+								},
+							],
+						},
+					],
+				}),
+			});
+		});
+		await page.setViewportSize({ width: 390, height: 900 });
+		await page.goto('/admin/trace');
+		await expect(page.getByRole('heading', { name: '邮件跟踪' })).toBeVisible();
+		await expect(page.getByText('第 1–2 条，共 2 条')).toBeVisible();
+		await expect(page.getByLabel('每页行数')).toBeVisible();
+		await expect(page.getByLabel('上一页')).toBeVisible();
+		await expect(page.getByLabel('下一页')).toBeVisible();
+		await expect(page.getByLabel('Previous page')).toHaveCount(0);
+		await expect(page.getByLabel('Next page')).toHaveCount(0);
+		await page.getByRole('button', { name: new RegExp(escapeRe(traceMessageId)) }).first().tap();
+		await expect(page.getByText('按收件人投递')).toBeVisible();
+		await expect(page.getByText('被 mx.bigcorp.com 拒收').first()).toBeVisible();
+		const recipients = page.locator('.dtd-recipients');
+		await expect(recipients.getByText('已退信', { exact: true }).first()).toBeVisible();
+		await expect(recipients.getByText('已投递', { exact: true }).first()).toBeVisible();
+		await expect(page.locator('.dtd-message').getByText('投递中').first()).toBeVisible();
+		await expect(page.getByText('Per-recipient delivery')).toHaveCount(0);
+		await expect(page.getByText('Bounced', { exact: true })).toHaveCount(0);
+		await expect(page.getByText('Delivered', { exact: true })).toHaveCount(0);
+		await expect(page.getByText('Retrying', { exact: true })).toHaveCount(0);
+		await expect(page.getByText('Queued', { exact: true })).toHaveCount(0);
+		await expectNoPageOverflow(page, 'trace zh 390');
+		await expectNoAxeViolations(page, 'trace zh 390');
+	});
 });
 
 test.describe('Threats and alerts interaction @admin', () => {

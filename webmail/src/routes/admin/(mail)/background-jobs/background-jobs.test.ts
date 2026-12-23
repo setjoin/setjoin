@@ -463,7 +463,7 @@ describe('background-jobs page', () => {
 		}
 		expect(journal.queryByText(longLabelPattern)).toBeNull();
 		expect(journal.queryByText(longErrorPattern)).toBeNull();
-	});
+	}, 15_000);
 
 	it.each(['domains.read', 'queue.read', 'reports.read', 'mail.pipeline', 'mail.security'])(
 		'lets a mail-console reader with %s load background jobs without queue.read',

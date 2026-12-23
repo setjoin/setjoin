@@ -216,6 +216,29 @@ describe('DeliveryTimelineDetail', () => {
 		expect(screen.queryByText(/first recipient/i)).toBeNull();
 	});
 
+	it('localizes the nested OutboundTimeline inside the trace detail in Chinese', () => {
+		setLocale('zh');
+		render(DeliveryTimelineDetail, {
+			timeline: makeTimeline({ multiRecipient: true, recipients, overallStatus: 'bounced' }),
+		});
+		expect(screen.getByText('按收件人投递')).toBeTruthy();
+		expect(screen.getAllByText('已退信').length).toBeGreaterThan(0);
+		expect(screen.getAllByText('已投递').length).toBeGreaterThan(0);
+		expect(screen.queryByText('Per-recipient delivery')).toBeNull();
+		expect(screen.queryByText('Bounced')).toBeNull();
+		expect(screen.queryByText('Delivered')).toBeNull();
+		expect(screen.queryByText(/rejected by/i)).toBeNull();
+	});
+
+	it('localizes the sending overall status in Chinese', () => {
+		setLocale('zh');
+		render(DeliveryTimelineDetail, {
+			timeline: makeTimeline({ events: [], overallStatus: 'sending' }),
+		});
+		expect(screen.getAllByText('投递中').length).toBeGreaterThan(0);
+		expect(screen.queryByText('sending')).toBeNull();
+	});
+
 	it('renders the detail-expired retention note when recipients are empty but detailExpired is true', () => {
 		render(DeliveryTimelineDetail, {
 			timeline: makeTimeline({ multiRecipient: true, recipients: [], detailExpired: true }),

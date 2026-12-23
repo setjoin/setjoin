@@ -4,11 +4,10 @@
 	import { tick } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import {
-		Table, Card, Badge, Button, Input, Select, Tabs, Pagination,
+		Table, Card, Badge, Button, Input, Select, Tabs, Pagination, Dialog,
 		EmptyState, ListSkeleton, FilterBar, FilterDrawer,
 		type TableColumn, type SortDir, type TabItem, type FilterChip,
 	} from '$lib/components/ui';
-	import Dialog from '$lib/components/ui/Dialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import IPRulesDialog from '$lib/components/admin/IPRulesDialog.svelte';
 	import { downloadBlob } from '$lib/utils/downloadBlob';

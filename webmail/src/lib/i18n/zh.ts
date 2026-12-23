@@ -1588,6 +1588,7 @@ const zh: Record<string, string> = {
   "admin.trace_review.event_expired": "已过期",
   "admin.trace_review.event_queued": "排队中",
   "admin.trace_review.event_pending": "等待中",
+  "admin.trace_review.event_sending": "投递中",
   "admin.trace_review.event_failed": "失败",
   "admin.trace_review.col_time": "时间",
   "admin.trace_review.col_details": "详情",
@@ -7695,6 +7696,35 @@ const zh: Record<string, string> = {
   "agent.settings.audit_action": "工具 / 操作",
   "agent.settings.audit_outcome": "结果",
   "agent.settings.audit_targets": "目标 ID",
+
+  // Delivery timeline (shared OutboundTimeline + trace recipient detail)
+  "delivery.outbound.status.delivered": "已投递",
+  "delivery.outbound.status.bounced": "已退信",
+  "delivery.outbound.status.deferred": "重试中",
+  "delivery.outbound.status.queued": "排队中",
+  "delivery.outbound.recently": "最近",
+  "delivery.outbound.time_unknown": "时间未知",
+  "delivery.outbound.delivered": "{when}已投递",
+  "delivery.outbound.delivered_to": "发送至 {mx} · {when}已投递",
+  "delivery.outbound.rejected": "已拒收",
+  "delivery.outbound.rejected_by": "被 {mx} 拒收",
+  "delivery.outbound.next_attempt": "下次尝试 {rel}（第 {n} 次尝试）",
+  "delivery.outbound.retrying_now": "正在重试（第 {n} 次尝试）",
+  "delivery.outbound.retrying_attempt": "重试中（第 {n} 次尝试）",
+  "delivery.outbound.waiting_to_send": "等待发送 — 尚未尝试",
+  "delivery.outbound.no_attempts": "尚未进行任何投递尝试。",
+  "delivery.outbound.attempt": "第 {n} 次尝试",
+  "delivery.outbound.recipient_of": "收件人 {index}/{count}",
+  "delivery.outbound.smtp_code": "SMTP {code}",
+  "delivery.outbound.to_host": "发送至 {mx}",
+  "delivery.outbound.not_yet_attempted": "尚未尝试",
+
+  // Pagination (shared UI primitive)
+  "pagination.rows_per_page": "每页行数",
+  "pagination.previous_page": "上一页",
+  "pagination.next_page": "下一页",
+  "pagination.range": "第 {start}–{end} 条，共 {total} 条",
+  "pagination.empty_range": "共 0 条",
 
   // Calendar print preview
   "calendar.print_empty": "此日期范围内没有日程。",

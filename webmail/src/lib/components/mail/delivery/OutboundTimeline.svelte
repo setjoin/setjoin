@@ -3,7 +3,7 @@
 	import type { ComponentProps } from 'svelte';
 	import type { Recipient, Attempt } from '$lib/types/delivery';
 	import Icon from '$lib/components/Icon.svelte';
-	import { formatRelativeTime } from '$lib/i18n';
+	import { formatRelativeTime, locale, t } from '$lib/i18n';
 
 	type IconName = ComponentProps<typeof Icon>['name'];
 
@@ -25,16 +25,26 @@
 
 	// ── D-D3 chip taxonomy: icon + WORD + colour. The WORD is the colour-blind guarantee. ──
 	type ChipMeta = { cls: string; icon: IconName; label: string };
-	const CHIP: Record<Recipient['status'], ChipMeta> = {
-		delivered: { cls: 'chip--ok', icon: 'CheckCheck', label: 'Delivered' },
-		bounced: { cls: 'chip--bad', icon: 'XCircle', label: 'Bounced' },
-		deferred: { cls: 'chip--warn', icon: 'Clock', label: 'Retrying' },
-		queued: { cls: 'chip--info', icon: 'Clock', label: 'Queued' },
-	};
+	function chipMeta(status: string): ChipMeta {
+		switch (status) {
+			case 'delivered':
+				return { cls: 'chip--ok', icon: 'CheckCheck', label: t('delivery.outbound.status.delivered') };
+			case 'bounced':
+				return { cls: 'chip--bad', icon: 'XCircle', label: t('delivery.outbound.status.bounced') };
+			case 'deferred':
+				return { cls: 'chip--warn', icon: 'Clock', label: t('delivery.outbound.status.deferred') };
+			case 'queued':
+				return { cls: 'chip--info', icon: 'Clock', label: t('delivery.outbound.status.queued') };
+			default:
+				// Unknown queue states stay visible verbatim instead of crashing or inventing a label.
+				return { cls: 'chip--info', icon: 'Clock', label: status };
+		}
+	}
 
 	// ── Relative time via the app's i18n util (never a raw timestamp). ──
 	// Returns a human "{rel}" fragment for an ISO string relative to now (past or future).
 	function relParts(iso: string | null): { rel: string; future: boolean } | null {
+		void $locale;
 		if (!iso) return null;
 		const t = Date.parse(iso);
 		if (Number.isNaN(t)) return null;
@@ -64,7 +74,7 @@
 	// "delivered {rel} ago" — strip the locale's directional wrapper to a bare "{rel} ago".
 	function agoFragment(iso: string | null): string {
 		const p = relParts(iso);
-		return p ? p.rel : 'recently';
+		return p ? p.rel : t('delivery.outbound.recently');
 	}
 
 	function codeText(code: number | null, text: string | null): string {
@@ -83,46 +93,55 @@
 	function deferredWhen(r: Recipient): string {
 		const p = relParts(r.nextAttemptAt);
 		const attemptNo = attemptNumber(r);
-		if (p && p.future) return `next attempt in ~${p.rel.replace(/^in\s+/i, '')} (attempt ${attemptNo})`;
-		if (p && !p.future) return `retrying now (attempt ${attemptNo})`;
-		return `retrying (attempt ${attemptNo})`;
+		if (p && p.future) return t('delivery.outbound.next_attempt', { rel: p.rel, n: String(attemptNo) });
+		if (p && !p.future) return t('delivery.outbound.retrying_now', { n: String(attemptNo) });
+		return t('delivery.outbound.retrying_attempt', { n: String(attemptNo) });
 	}
 
 	// Inline sub-line for the statuses with no mx/code (queued) — D-D3 templates.
 	function subText(r: Recipient): string {
 		switch (r.status) {
 			case 'queued':
-				return 'waiting to send — not yet attempted';
+				return t('delivery.outbound.waiting_to_send');
 			default:
-				return '';
+				return r.status;
 		}
 	}
 
 	// ── Truthful aria-label, built by OMITTING null clauses (D-D8). ──
 	function ariaLabel(r: Recipient, i: number, n: number): string {
-		const parts: string[] = [`Recipient ${i + 1} of ${n}`, r.email];
+		const parts: string[] = [
+			t('delivery.outbound.recipient_of', { index: String(i + 1), count: String(n) }),
+			r.email,
+		];
+		const status: string = r.status;
 		switch (r.status) {
 			case 'delivered':
-				parts.push('delivered');
-				if (r.mxHost) parts.push(`to ${r.mxHost}`);
-				if (r.lastSmtpCode != null) parts.push(`SMTP ${r.lastSmtpCode}`);
+				parts.push(t('delivery.outbound.status.delivered'));
+				if (r.mxHost) parts.push(t('delivery.outbound.to_host', { mx: r.mxHost }));
+				if (r.lastSmtpCode != null) parts.push(t('delivery.outbound.smtp_code', { code: String(r.lastSmtpCode) }));
 				break;
 			case 'bounced':
-				parts.push('bounced');
-				if (r.mxHost) parts.push(`rejected by ${r.mxHost}`);
-				if (r.lastSmtpCode != null) parts.push(`SMTP ${r.lastSmtpCode}`);
+				parts.push(t('delivery.outbound.status.bounced'));
+				if (r.mxHost) parts.push(t('delivery.outbound.rejected_by', { mx: r.mxHost }));
+				if (r.lastSmtpCode != null) parts.push(t('delivery.outbound.smtp_code', { code: String(r.lastSmtpCode) }));
 				if (r.lastSmtpText) parts.push(r.lastSmtpText);
 				break;
 			case 'deferred': {
-				parts.push('deferred', 'retrying');
+				const attemptNo = attemptNumber(r);
+				parts.push(t('delivery.outbound.status.deferred'));
 				const p = relParts(r.nextAttemptAt);
-				if (p && p.future) parts.push(`next attempt ${p.rel}`);
-				parts.push(`attempt ${attemptNumber(r)}`);
-				if (r.lastSmtpCode != null) parts.push(`SMTP ${r.lastSmtpCode}`);
+				if (p && p.future) parts.push(t('delivery.outbound.next_attempt', { rel: p.rel, n: String(attemptNo) }));
+				else if (p && !p.future) parts.push(t('delivery.outbound.retrying_now', { n: String(attemptNo) }));
+				else parts.push(t('delivery.outbound.retrying_attempt', { n: String(attemptNo) }));
+				if (r.lastSmtpCode != null) parts.push(t('delivery.outbound.smtp_code', { code: String(r.lastSmtpCode) }));
 				break;
 			}
 			case 'queued':
-				parts.push('queued', 'not yet attempted');
+				parts.push(t('delivery.outbound.status.queued'), t('delivery.outbound.not_yet_attempted'));
+				break;
+			default:
+				parts.push(status);
 				break;
 		}
 		return parts.join(', ');
@@ -131,7 +150,7 @@
 	// ── Per-attempt expanded value: "{rel} · {mx} · {TLS?} · {code} {text}" (D-D6). ──
 	function attemptValue(a: Attempt): { when: string; mx: string | null; tls: boolean; codeText: string } {
 		return {
-			when: a.at ? agoFragment(a.at) : 'time unknown',
+			when: a.at ? agoFragment(a.at) : t('delivery.outbound.time_unknown'),
 			mx: a.mxHost,
 			tls: a.tls,
 			codeText: codeText(a.smtpCode, a.smtpText),
@@ -147,7 +166,7 @@
 
 <ol class="rcpts" role="list">
 	{#each recipients as r, i (r.email)}
-		{@const chip = CHIP[r.status]}
+		{@const chip = chipMeta(r.status)}
 		<li class="rcpt" class:rcpt--open={openIdx === i}>
 			<button
 				type="button"
@@ -165,9 +184,17 @@
 					<span class="rcpt__sub">
 						{#if r.status === 'delivered'}
 							<!-- D-D11: no {code} inline on the happy path -->
-							{#if r.mxHost}to <span class="mx">{r.mxHost}</span> · delivered {agoFragment(r.deliveredAt)}{:else}delivered {agoFragment(r.deliveredAt)}{/if}
+							{#if r.mxHost}
+								{t('delivery.outbound.delivered_to', { mx: r.mxHost, when: agoFragment(r.deliveredAt) })}
+							{:else}
+								{t('delivery.outbound.delivered', { when: agoFragment(r.deliveredAt) })}
+							{/if}
 						{:else if r.status === 'bounced'}
-							{#if r.mxHost}rejected by <span class="mx">{r.mxHost}</span>{:else}rejected{/if}
+							{#if r.mxHost}
+								{t('delivery.outbound.rejected_by', { mx: r.mxHost })}
+							{:else}
+								{t('delivery.outbound.rejected')}
+							{/if}
 							{#if codeText(r.lastSmtpCode, r.lastSmtpText)} · <span class="rcpt__code">{codeText(r.lastSmtpCode, r.lastSmtpText)}</span>{/if}
 						{:else if r.status === 'deferred'}
 							{deferredWhen(r)}
@@ -182,13 +209,13 @@
 			{#if openIdx === i}
 				<div class="rcpt__detail">
 					{#if r.attempts.length === 0}
-						<p class="att__empty">No delivery attempts have been made yet.</p>
+						<p class="att__empty">{t('delivery.outbound.no_attempts')}</p>
 					{:else}
 						<div class="att">
 							{#each r.attempts as a, ai (a.n)}
 								{@const v = attemptValue(a)}
 								{#if ai > 0}<span class="att__sep" aria-hidden="true"></span>{/if}
-								<span class="att__n">attempt {a.n}</span>
+								<span class="att__n">{t('delivery.outbound.attempt', { n: String(a.n) })}</span>
 								<span class="att__v">
 									{v.when}{#if v.mx} · <span class="mono">{v.mx}</span>{/if}{#if v.tls} · TLS{/if}{#if v.codeText} · <span class="mono">{v.codeText}</span>{/if}
 								</span>
@@ -286,11 +313,6 @@
 	.rcpt__sub {
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
-	}
-
-	.rcpt__sub .mx {
-		font-family: var(--font-mono);
-		color: var(--text-primary);
 	}
 
 	.rcpt__code {

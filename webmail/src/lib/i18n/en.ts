@@ -1685,6 +1685,7 @@ const en: Record<string, string> = {
   "admin.trace_review.event_expired": "Expired",
   "admin.trace_review.event_queued": "Queued",
   "admin.trace_review.event_pending": "Pending",
+  "admin.trace_review.event_sending": "Sending",
   "admin.trace_review.event_failed": "Failed",
   "admin.trace_review.col_time": "Time",
   "admin.trace_review.col_details": "Details",
@@ -8080,6 +8081,35 @@ const en: Record<string, string> = {
   "agent.settings.audit_action": "Tool / Action",
   "agent.settings.audit_outcome": "Outcome",
   "agent.settings.audit_targets": "Target IDs",
+
+  // Delivery timeline (shared OutboundTimeline + trace recipient detail)
+  "delivery.outbound.status.delivered": "Delivered",
+  "delivery.outbound.status.bounced": "Bounced",
+  "delivery.outbound.status.deferred": "Retrying",
+  "delivery.outbound.status.queued": "Queued",
+  "delivery.outbound.recently": "recently",
+  "delivery.outbound.time_unknown": "time unknown",
+  "delivery.outbound.delivered": "delivered {when}",
+  "delivery.outbound.delivered_to": "to {mx} · delivered {when}",
+  "delivery.outbound.rejected": "rejected",
+  "delivery.outbound.rejected_by": "rejected by {mx}",
+  "delivery.outbound.next_attempt": "next attempt {rel} (attempt {n})",
+  "delivery.outbound.retrying_now": "retrying now (attempt {n})",
+  "delivery.outbound.retrying_attempt": "retrying (attempt {n})",
+  "delivery.outbound.waiting_to_send": "waiting to send — not yet attempted",
+  "delivery.outbound.no_attempts": "No delivery attempts have been made yet.",
+  "delivery.outbound.attempt": "attempt {n}",
+  "delivery.outbound.recipient_of": "Recipient {index} of {count}",
+  "delivery.outbound.smtp_code": "SMTP {code}",
+  "delivery.outbound.to_host": "to {mx}",
+  "delivery.outbound.not_yet_attempted": "not yet attempted",
+
+  // Pagination (shared UI primitive)
+  "pagination.rows_per_page": "Rows per page",
+  "pagination.previous_page": "Previous page",
+  "pagination.next_page": "Next page",
+  "pagination.range": "{start}–{end} of {total}",
+  "pagination.empty_range": "0 of 0",
 
   // Calendar print preview
   "calendar.print_empty": "No events in this range.",

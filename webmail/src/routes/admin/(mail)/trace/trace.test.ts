@@ -184,6 +184,10 @@ describe('message trace page', () => {
 		expect(screen.getByRole('combobox', { name: '事件' })).toBeInTheDocument();
 		expect(within(table).getAllByRole('button', { name: /打开投递时间线/ }).length).toBeGreaterThan(0);
 		expect(screen.getByPlaceholderText('发件人')).toBeInTheDocument();
+		expect(screen.getByText('第 1–50 条，共 125 条')).toBeInTheDocument();
+		expect(screen.getByLabelText('每页行数')).toBeInTheDocument();
+		expect(screen.getByLabelText('上一页')).toBeInTheDocument();
+		expect(screen.getByLabelText('下一页')).toBeInTheDocument();
 		expect(screen.queryByText('Message trace')).toBeNull();
 		expect(screen.queryByRole('button', { name: /Show delivery timeline/ })).toBeNull();
 	});
