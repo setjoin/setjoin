@@ -551,7 +551,21 @@ test.describe('@admin offline policy synthetic browser', () => {
 		expect(fixture.offline.policies.find((policy) => policy.id === 21)?.name).toBe('Field Global Policy');
 	});
 
-	test('recovers after a policy read error and scopes the next save to its row ID', async ({ page }) => {
+	test('recovers after a policy read error and scopes the next save to its row ID', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'The synthetic policy GET fixture returns 500 for /api/admin/offline/policies',
+			consoleError: /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/,
+		});
+		allowExpectedErrors({
+			reason: 'One synthetic policy list failure enables deliberate recovery',
+			http: { url: /\/api\/admin\/offline\/policies$/, status: 500, method: 'GET' },
+		});
+		const errors: string[] = [];
+		page.on('console', (message) => {
+			if (message.type() === 'error' && /^Failed to load resource: the server responded with a status of 500 \(Internal Server Error\)$/.test(message.text())) {
+				errors.push(new URL(message.location().url).pathname);
+			}
+		});
 		await page.setViewportSize({ width: 320, height: 720 });
 		const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline');
 		fixture.offline.read = 'error';
@@ -579,9 +593,20 @@ test.describe('@admin offline policy synthetic browser', () => {
 		]);
 		await expect(page.getByRole('status').filter({ hasText: 'Field Global Policy Updated' })).toBeFocused();
 		expect(fixture.offline.reads).toBe(3);
+		await expect.poll(() => errors).toEqual(['/api/admin/offline/policies']);
 	});
 
-	test('locks the policy console on a denied read without exposing rows or tabs', async ({ page }) => {
+	test('locks the policy console on a denied read without exposing rows or tabs', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'The synthetic policy GET fixture returns 403 for /api/admin/offline/policies',
+			consoleError: /^Failed to load resource: the server responded with a status of 403 \(Forbidden\)$/,
+		});
+		const errors: string[] = [];
+		page.on('console', (message) => {
+			if (message.type() === 'error' && /^Failed to load resource: the server responded with a status of 403 \(Forbidden\)$/.test(message.text())) {
+				errors.push(new URL(message.location().url).pathname);
+			}
+		});
 		const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline');
 		fixture.offline.read = 'denied';
 		await page.goto('/admin/offline');
@@ -590,9 +615,20 @@ test.describe('@admin offline policy synthetic browser', () => {
 		await expect(page.getByRole('tab')).toHaveCount(0);
 		expect(fixture.offline.reads).toBe(1);
 		expect(fixture.offline.writes).toEqual([]);
+		await expect.poll(() => errors).toEqual(['/api/admin/offline/policies']);
 	});
 
-	test('scopes a denied save to the selected row and locks further policy operations', async ({ page }) => {
+	test('scopes a denied save to the selected row and locks further policy operations', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'The synthetic policy PUT fixture returns 403 for /api/admin/offline/policies/22',
+			consoleError: /^Failed to load resource: the server responded with a status of 403 \(Forbidden\)$/,
+		});
+		const errors: string[] = [];
+		page.on('console', (message) => {
+			if (message.type() === 'error' && /^Failed to load resource: the server responded with a status of 403 \(Forbidden\)$/.test(message.text())) {
+				errors.push(new URL(message.location().url).pathname);
+			}
+		});
 		await page.setViewportSize({ width: 390, height: 844 });
 		const fixture = await mockAdmin(page, OFFLINE_PERMS, 'offline');
 		await page.goto('/admin/offline');
@@ -613,5 +649,6 @@ test.describe('@admin offline policy synthetic browser', () => {
 		]);
 		expect(fixture.offline.reads).toBe(1);
 		expect(fixture.offline.policies.find((policy) => policy.id === 22)?.name).toBe('Warehouse Global Policy');
+		await expect.poll(() => errors).toEqual(['/api/admin/offline/policies/22']);
 	});
 });
