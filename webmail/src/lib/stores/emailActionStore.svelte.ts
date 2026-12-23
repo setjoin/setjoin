@@ -321,11 +321,17 @@ export class EmailActionStore {
 		}
 		await loadSession();
 		requireCurrent(scope.current);
-		const currentTrash = this.host.mailboxes.filter((m) => m.role === 'trash');
+		const currentMailboxes = this.host.mailboxes;
+		const currentMailboxIds = currentMailboxes.map((m) => m.id);
+		if (new Set(currentMailboxIds).size !== currentMailboxIds.length) {
+			throw new TrashReviewError('invalid_target');
+		}
+		const currentTrash = currentMailboxes.filter((m) => m.role === 'trash');
+		if (currentTrash.length === 0) throw new TrashReviewError('destination_missing');
 		if (currentTrash.length !== 1 || currentTrash[0].id !== trashMb.id) {
 			throw new TrashReviewError('destination_ambiguous');
 		}
-		const mailboxIds = { ...stripLocationTags(prevMailboxIds, this.host.mailboxes), [trashMb.id]: true };
+		const mailboxIds = { ...stripLocationTags(prevMailboxIds, currentMailboxes), [trashMb.id]: true };
 		if (await edit(scope, { [email.id]: { mailboxIds } })) return pendingEdit;
 		requireCurrent(scope.current);
 		this.clearIfSelected(email.id);

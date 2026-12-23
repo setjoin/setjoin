@@ -149,6 +149,7 @@
 	const searchId = $props.id();
 
 	function clearSearchFilter() {
+		selectedSearch = null;
 		store.rawSearch = '';
 		handleSearch();
 		searchInputWrap.querySelector('input')?.focus();
