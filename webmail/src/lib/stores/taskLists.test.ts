@@ -32,6 +32,11 @@ import {
 	loadActiveView,
 	setActiveView,
 	createListTask,
+	createTaskList,
+	renameTaskList,
+	deleteTaskList,
+	addTaskListMember,
+	removeTaskListMember,
 	updateListTask,
 	deleteListTask,
 	refreshListTaskTarget,
@@ -571,6 +576,26 @@ describe('access recovery and reset ownership (#901)', () => {
 });
 
 describe('reset ownership of outstanding task writes (#901)', () => {
+	it.each([
+		['create', () => createTaskList('Schedule'), taskListSet],
+		['rename', () => renameTaskList('20', 'Schedule'), taskListSet],
+		['remove', () => deleteTaskList('20'), taskListSet],
+		['invite', () => addTaskListMember('20', 'guest@example.test'), taskListMemberSet],
+		['uninvite', () => removeTaskListMember('20', '7'), taskListMemberSet],
+	] as const)('does not refresh a replacement list after %s', async (_label, send, method) => {
+		const pending = Promise.withResolvers<Record<string, unknown>>();
+		method.mockReturnValueOnce(pending.promise);
+		const write = send();
+		expect(method).toHaveBeenCalledTimes(1);
+		reset();
+		activeView.set({ kind: 'list', listId: '20' });
+		pending.resolve({ created: { k1: { id: '20' } } });
+		await write;
+		expect(get(activeView)).toEqual({ kind: 'list', listId: '20' });
+		expect(taskListGet).not.toHaveBeenCalled();
+		expect(taskListTasks).not.toHaveBeenCalled();
+	});
+
 	it('does not run a late default refresh after reset when an outstanding create settles', async () => {
 		const pendingWrite = Promise.withResolvers<{ created: { k1: { id: string } } }>();
 		taskListTaskSet.mockReturnValueOnce(pendingWrite.promise);
