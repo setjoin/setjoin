@@ -373,7 +373,11 @@ JMAP `Email/set`/`Mailbox/set` endpoints, then drives the browser: All Mail
 contains a tagless archive and a two-label archive once, text and ordinary
 label searches stay in All Mail with the filtered total and page two, Trash and
 Spam stay excluded, archiving from the reading pane keeps the row and count,
-and choosing Trash replaces the cleared query and restores `/recover`.
+and choosing Trash replaces the cleared query and restores `/recover`. Two
+non-marker Inbox controls keep unfiltered All Mail at 53 against 51 for the
+marker search and label-only at 3 against 2 for label plus text, so each
+narrowing must remove rows. Teardown destroys only IDs still live before each
+pass, so the initially-Trash row is tombstoned once.
 
 ## Browser coverage details
 
