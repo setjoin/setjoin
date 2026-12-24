@@ -22,7 +22,14 @@
 //! rebind, and blank frames to newly selected destinations before any slide
 //! content. Ambiguous or incomplete topologies ([`OutputLayout::Shielded`])
 //! emit blank audience frames only and no presenter frame until a later valid
-//! topology event resolves them.
+//! topology event or explicit confirmation resolves them. A conflicting-primary attach/reconnect is
+//! always retained in the topology, shields every retained display and keeps
+//! the ambiguity sticky until the conflicting display is detached or an
+//! explicit reassignment resolves it. Any [`DisplayEvent::PrimaryDisplaySwapped`]
+//! shields every display and suppresses all presenter frames until an explicit
+//! [`SlideshowController::confirm_presenter_display`] confirms the private
+//! display; a former audience display never becomes a presenter surface
+//! automatically.
 //!
 //! A single attached primary display falls back to audience-only rendering
 //! ([`OutputLayout::SingleScreenAudienceOnly`]): the controller never emits a
@@ -202,6 +209,7 @@ pub enum SlideshowError {
     NoVisibleSlides,
     SlideIndexOutOfRange { index: usize, slides: usize },
     SlideHidden { index: usize },
+    DisplayNotAttached { display: DisplayId },
 }
 
 impl fmt::Display for SlideshowError {
@@ -223,6 +231,9 @@ impl fmt::Display for SlideshowError {
                     formatter,
                     "slide index {index} is hidden and cannot be shown"
                 )
+            }
+            Self::DisplayNotAttached { display } => {
+                write!(formatter, "display {display} is not attached")
             }
         }
     }
@@ -339,6 +350,8 @@ pub struct DisplayTopology {
     displays: BTreeSet<DisplayId>,
     primary: Option<DisplayId>,
     ambiguous_event: bool,
+    conflicting_primaries: BTreeSet<DisplayId>,
+    presenter_confirmation_required: bool,
 }
 
 impl DisplayTopology {
@@ -359,21 +372,35 @@ impl DisplayTopology {
     }
 
     pub fn is_ambiguous_event(&self) -> bool {
-        self.ambiguous_event
+        self.ambiguous_event || !self.conflicting_primaries.is_empty()
+    }
+
+    pub fn is_presenter_confirmation_required(&self) -> bool {
+        self.presenter_confirmation_required
     }
 
     fn apply(&mut self, event: DisplayEvent) -> bool {
         let valid = match event {
             DisplayEvent::DisplayAttached { display, primary }
             | DisplayEvent::DisplayReconnected { display, primary } => {
-                if self.displays.contains(&display) || (primary && self.primary.is_some()) {
+                if self.displays.contains(&display) {
                     false
                 } else {
                     self.displays.insert(display);
                     if primary {
-                        self.primary = Some(display);
+                        if self.primary.is_some() {
+                            // Retain the conflicting display in the topology so
+                            // it is always shielded and the ambiguity cannot be
+                            // cleared by an unrelated valid event.
+                            self.conflicting_primaries.insert(display);
+                            false
+                        } else {
+                            self.primary = Some(display);
+                            true
+                        }
+                    } else {
+                        true
                     }
-                    true
                 }
             }
             DisplayEvent::DisplayDetached { display } => {
@@ -381,14 +408,20 @@ impl DisplayTopology {
                     if self.primary == Some(display) {
                         self.primary = None;
                     }
+                    self.conflicting_primaries.remove(&display);
                     true
                 } else {
                     false
                 }
             }
             DisplayEvent::PrimaryDisplaySwapped { new_primary } => {
+                // A primary swap can move the presenter role onto a former
+                // audience projector. Always require explicit confirmation of
+                // the private display before any presenter frame is emitted.
+                self.presenter_confirmation_required = true;
                 if self.displays.contains(&new_primary) {
                     self.primary = Some(new_primary);
+                    self.conflicting_primaries.clear();
                     true
                 } else {
                     false
@@ -399,10 +432,26 @@ impl DisplayTopology {
         valid
     }
 
+    fn confirm_presenter(&mut self, display: DisplayId) -> bool {
+        if !self.displays.contains(&display) {
+            return false;
+        }
+        self.primary = Some(display);
+        self.ambiguous_event = false;
+        self.conflicting_primaries.clear();
+        self.presenter_confirmation_required = false;
+        true
+    }
+
     fn layout(&self) -> OutputLayout {
-        if self.ambiguous_event {
+        if self.is_ambiguous_event() {
             return OutputLayout::Shielded {
                 reason: ShieldReason::DisplayAmbiguity,
+            };
+        }
+        if self.presenter_confirmation_required {
+            return OutputLayout::Shielded {
+                reason: ShieldReason::PrimaryDisplaySwapped,
             };
         }
         match self.displays.len() {
@@ -1040,64 +1089,93 @@ impl SlideshowController {
         let presenting = self.phase == SlideshowPhase::Fullscreen;
         let old_bound = self.bound_audience;
         let valid = self.topology.apply(event);
+        let (audience_frames, presenter_frames) = if presenting {
+            let reason = if valid {
+                event.shield_reason()
+            } else {
+                ShieldReason::DisplayAmbiguity
+            };
+            self.render_topology_transition(old_bound, reason)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.make_transition(audience_frames, presenter_frames, None, None)
+    }
+
+    /// Explicitly confirm or reassign the private presenter display.
+    ///
+    /// A [`DisplayEvent::PrimaryDisplaySwapped`] leaves every display shielded
+    /// and emits no presenter frame until this command confirms which attached
+    /// display is private. The confirmed display becomes the presenter
+    /// candidate and any primary conflict is resolved explicitly. Refused
+    /// commands mutate nothing and emit no frames.
+    pub fn confirm_presenter_display(
+        &mut self,
+        display: DisplayId,
+    ) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        if !self.topology.confirm_presenter(display) {
+            return Err(SlideshowError::DisplayNotAttached { display });
+        }
+        let old_bound = self.bound_audience;
+        let (audience_frames, presenter_frames) =
+            self.render_topology_transition(old_bound, ShieldReason::DisplayRebind);
+        Ok(self.make_transition(audience_frames, presenter_frames, None, None))
+    }
+
+    fn render_topology_transition(
+        &mut self,
+        old_bound: Option<AudienceDisplay>,
+        old_reason: ShieldReason,
+    ) -> (Vec<AudienceFrame>, Vec<PresenterFrame>) {
         let mut audience_frames = Vec::new();
         let mut presenter_frames = Vec::new();
-        if presenting {
-            let mut blanked: BTreeSet<DisplayId> = BTreeSet::new();
-            if let Some(old) = old_bound {
-                let reason = if valid {
-                    event.shield_reason()
-                } else {
-                    ShieldReason::DisplayAmbiguity
-                };
-                audience_frames.push(self.blank_frame(old, reason));
-                blanked.insert(old.id());
-                self.bound_audience = None;
-            }
-            let layout = self.topology.layout();
-            match layout {
-                OutputLayout::DualScreen {
-                    presenter,
-                    audience,
-                } => {
-                    if !blanked.contains(&audience.id()) {
-                        audience_frames
-                            .push(self.blank_frame(audience, ShieldReason::DisplayRebind));
-                        blanked.insert(audience.id());
-                    }
-                    self.bound_audience = Some(audience);
-                    if let Some(slide) = self.audience_slide() {
-                        audience_frames.push(self.audience_slide_frame(audience, slide));
-                    }
-                    if let Some(frame) = self.presenter_frame(presenter) {
-                        presenter_frames.push(frame);
-                    }
-                }
-                OutputLayout::SingleScreenAudienceOnly { audience } => {
-                    if !blanked.contains(&audience.id()) {
-                        audience_frames
-                            .push(self.blank_frame(audience, ShieldReason::DisplayRebind));
-                        blanked.insert(audience.id());
-                    }
-                    self.bound_audience = Some(audience);
-                    if let Some(slide) = self.audience_slide() {
-                        audience_frames.push(self.audience_slide_frame(audience, slide));
-                    }
-                }
-                OutputLayout::Shielded { reason } => {
-                    self.bound_audience = None;
-                    for display in self.topology.attached_displays() {
-                        if !blanked.contains(&display) {
-                            audience_frames
-                                .push(self.blank_frame(AudienceDisplay::new(display), reason));
-                            blanked.insert(display);
-                        }
-                    }
-                }
-                OutputLayout::Inactive => {}
-            }
+        let mut blanked: BTreeSet<DisplayId> = BTreeSet::new();
+        if let Some(old) = old_bound {
+            audience_frames.push(self.blank_frame(old, old_reason));
+            blanked.insert(old.id());
         }
-        self.make_transition(audience_frames, presenter_frames, None, None)
+        self.bound_audience = None;
+        match self.topology.layout() {
+            OutputLayout::DualScreen {
+                presenter,
+                audience,
+            } => {
+                if !blanked.contains(&audience.id()) {
+                    audience_frames.push(self.blank_frame(audience, ShieldReason::DisplayRebind));
+                    blanked.insert(audience.id());
+                }
+                self.bound_audience = Some(audience);
+                if let Some(slide) = self.audience_slide() {
+                    audience_frames.push(self.audience_slide_frame(audience, slide));
+                }
+                if let Some(frame) = self.presenter_frame(presenter) {
+                    presenter_frames.push(frame);
+                }
+            }
+            OutputLayout::SingleScreenAudienceOnly { audience } => {
+                if !blanked.contains(&audience.id()) {
+                    audience_frames.push(self.blank_frame(audience, ShieldReason::DisplayRebind));
+                    blanked.insert(audience.id());
+                }
+                self.bound_audience = Some(audience);
+                if let Some(slide) = self.audience_slide() {
+                    audience_frames.push(self.audience_slide_frame(audience, slide));
+                }
+            }
+            OutputLayout::Shielded { reason } => {
+                self.bound_audience = None;
+                for display in self.topology.attached_displays() {
+                    if !blanked.contains(&display) {
+                        audience_frames
+                            .push(self.blank_frame(AudienceDisplay::new(display), reason));
+                        blanked.insert(display);
+                    }
+                }
+            }
+            OutputLayout::Inactive => {}
+        }
+        (audience_frames, presenter_frames)
     }
 
     fn exit_with_reason(

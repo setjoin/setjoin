@@ -694,8 +694,32 @@ fn detaching_primary_shields_until_primary_swap_resolves() {
     assert_eq!(hidden_next.current_slide, Some(3));
     assert!(hidden_next.is_empty());
 
-    let resolved =
+    let swapped =
         controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: A });
+    assert_eq!(
+        swapped.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(swapped.presenter_frames.is_empty());
+    assert_eq!(swapped.audience_frames.len(), 1);
+    assert_eq!(
+        swapped.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::PrimaryDisplaySwapped)
+    );
+    assert_eq!(
+        swapped.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&swapped.audience_frames);
+
+    let resolved = controller
+        .confirm_presenter_display(A)
+        .expect("confirm sole display");
     assert_eq!(
         resolved.layout,
         OutputLayout::SingleScreenAudienceOnly {
@@ -716,19 +740,28 @@ fn detaching_primary_shields_until_primary_swap_resolves() {
 }
 
 #[test]
-fn primary_swap_shields_old_audience_and_old_presenter_before_rebinding() {
+fn p1_primary_swap_to_former_audience_never_emits_presenter_frame_without_confirmation() {
     let mut controller = new_controller();
-    let _ = enter_dual(&mut controller);
+    let enter = enter_dual(&mut controller);
+    assert_eq!(enter.presenter_frames.len(), 1);
+    assert_eq!(
+        enter.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+
+    // The former audience projector becomes primary. That must never promote it
+    // to the presenter surface: every display is blanked and no presenter
+    // frame is emitted.
     let swapped =
         controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: A });
     assert_eq!(
         swapped.layout,
-        OutputLayout::DualScreen {
-            presenter: PresenterDisplay::new(A),
-            audience: AudienceDisplay::new(P),
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
         }
     );
-    assert_eq!(swapped.audience_frames.len(), 3);
+    assert!(swapped.presenter_frames.is_empty());
+    assert_eq!(swapped.audience_frames.len(), 2);
     assert_eq!(
         swapped.audience_frames[0].content(),
         &AudienceContent::Blank(ShieldReason::PrimaryDisplaySwapped)
@@ -739,40 +772,303 @@ fn primary_swap_shields_old_audience_and_old_presenter_before_rebinding() {
     );
     assert_eq!(
         swapped.audience_frames[1].content(),
-        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+        &AudienceContent::Blank(ShieldReason::PrimaryDisplaySwapped)
     );
     assert_eq!(
         swapped.audience_frames[1].destination(),
         AudienceDisplay::new(P)
     );
-    assert_eq!(
-        swapped.audience_frames[2].destination(),
-        AudienceDisplay::new(P)
-    );
-    assert_eq!(swapped.audience_frames[2].slide().expect("slide").index, 0);
-    assert_eq!(swapped.presenter_frames.len(), 1);
-    assert_eq!(
-        swapped.presenter_frames[0].destination(),
-        PresenterDisplay::new(A)
-    );
-    assert!(swapped.presenter_frames[0].sequence() > swapped.audience_frames[2].sequence());
-    // Old presenter display P receives a blank before its audience slide; notes
-    // remain only on the new presenter display A.
-    assert!(format!("{:?}", swapped.audience_frames[1]).contains("Blank"));
+    assert!(swapped.audience_frames.iter().all(AudienceFrame::is_blank));
     assert_no_canary(&swapped.audience_frames);
-    assert!(format!("{:?}", swapped.presenter_frames[0]).contains(CANARY));
+    assert!(!format!("{swapped:?}").contains(CANARY));
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
 
-    let next = controller.next_slide().expect("next after swap");
+    // Even later navigation, timer ticks and unrelated valid topology events
+    // keep suppressing presenter output until explicit confirmation.
+    let next = controller.next_slide().expect("next while unconfirmed");
+    assert_eq!(next.current_slide, Some(3));
+    assert!(next.is_empty());
+    let tick = controller.tick(Duration::from_secs(2));
+    assert!(tick.presenter_frames.is_empty());
+    assert!(tick.audience_frames.is_empty());
+
+    let attached = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: B,
+        primary: false,
+    });
     assert_eq!(
-        next.audience_frames[0].destination(),
+        attached.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(attached.presenter_frames.is_empty());
+    assert!(attached.audience_frames.iter().all(AudienceFrame::is_blank));
+    let destinations: Vec<DisplayId> = attached
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&P));
+    assert!(destinations.contains(&A));
+    assert!(destinations.contains(&B));
+    assert_no_canary(&attached.audience_frames);
+
+    let detached_b = controller.handle_display_event(DisplayEvent::DisplayDetached { display: B });
+    assert_eq!(
+        detached_b.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(detached_b.presenter_frames.is_empty());
+    assert!(detached_b
+        .audience_frames
+        .iter()
+        .all(AudienceFrame::is_blank));
+    assert_no_canary(&detached_b.audience_frames);
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+
+    assert_eq!(
+        controller.confirm_presenter_display(B),
+        Err(SlideshowError::DisplayNotAttached { display: B })
+    );
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+
+    // Only explicit confirmation of the private display resumes presenter
+    // output, rebinding P as the audience display first.
+    let confirmed = controller
+        .confirm_presenter_display(A)
+        .expect("confirm A as presenter");
+    assert_eq!(
+        confirmed.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(A),
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert_eq!(confirmed.audience_frames.len(), 2);
+    assert_eq!(
+        confirmed.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        confirmed.audience_frames[0].destination(),
         AudienceDisplay::new(P)
     );
-    assert_eq!(next.audience_frames[0].slide().expect("slide").index, 3);
     assert_eq!(
-        next.presenter_frames[0].destination(),
+        confirmed.audience_frames[1].slide().expect("slide").index,
+        3
+    );
+    assert_eq!(
+        confirmed.audience_frames[1].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(confirmed.presenter_frames.len(), 1);
+    assert_eq!(
+        confirmed.presenter_frames[0].destination(),
         PresenterDisplay::new(A)
     );
-    assert_no_canary(&next.audience_frames);
+    assert!(format!("{:?}", confirmed.presenter_frames[0]).contains(CANARY));
+    assert_no_canary(&confirmed.audience_frames);
+    assert!(!controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+
+    let after = controller
+        .confirm_presenter_display(P)
+        .expect("explicit reassignment to P");
+    assert_eq!(
+        after.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(after.audience_frames.len(), 3);
+    assert_eq!(
+        after.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        after.audience_frames[0].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(
+        after.audience_frames[1].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        after.audience_frames[1].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(after.audience_frames[2].slide().expect("slide").index, 3);
+    assert_eq!(
+        after.audience_frames[2].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(after.presenter_frames.len(), 1);
+    assert_eq!(
+        after.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+    assert_no_canary(&after.audience_frames);
+
+    controller.exit_fullscreen().expect("exit");
+    assert_eq!(
+        controller.confirm_presenter_display(P),
+        Err(SlideshowError::NotPresenting)
+    );
+}
+
+#[test]
+fn p1_conflicting_primary_attach_retains_third_display_and_stays_shielded_until_detached() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    assert_eq!(
+        controller.display_topology().attached_displays(),
+        vec![P, A]
+    );
+
+    let conflict = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: B,
+        primary: true,
+    });
+    assert_eq!(
+        conflict.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(conflict.presenter_frames.is_empty());
+    assert_eq!(
+        controller.display_topology().attached_displays(),
+        vec![P, A, B]
+    );
+    assert!(controller.display_topology().is_attached(B));
+    assert_eq!(controller.display_topology().primary_display(), Some(P));
+    assert!(controller.display_topology().is_ambiguous_event());
+    assert_eq!(conflict.audience_frames.len(), 3);
+    assert!(conflict.audience_frames.iter().all(AudienceFrame::is_blank));
+    let destinations: Vec<DisplayId> = conflict
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&P));
+    assert!(destinations.contains(&A));
+    assert!(destinations.contains(&B));
+    assert_no_canary(&conflict.audience_frames);
+
+    // Unrelated navigation and valid detaches must not clear the sticky
+    // conflict or resume presenter output while the conflicting display B is
+    // still physically attached.
+    let next = controller.next_slide().expect("next while shielded");
+    assert_eq!(next.current_slide, Some(3));
+    assert!(next.is_empty());
+    assert!(controller.display_topology().is_ambiguous_event());
+
+    let unrelated_detach =
+        controller.handle_display_event(DisplayEvent::DisplayDetached { display: A });
+    assert_eq!(
+        unrelated_detach.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(unrelated_detach.presenter_frames.is_empty());
+    assert!(unrelated_detach
+        .audience_frames
+        .iter()
+        .all(AudienceFrame::is_blank));
+    let destinations: Vec<DisplayId> = unrelated_detach
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&P));
+    assert!(destinations.contains(&B));
+    assert!(controller.display_topology().is_attached(B));
+    assert!(controller.display_topology().is_ambiguous_event());
+    assert_no_canary(&unrelated_detach.audience_frames);
+
+    // Detaching the conflicting display genuinely resolves the ambiguity.
+    let detached_b = controller.handle_display_event(DisplayEvent::DisplayDetached { display: B });
+    assert_eq!(
+        detached_b.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert!(detached_b.presenter_frames.is_empty());
+    assert_eq!(
+        detached_b.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        detached_b.audience_frames[0].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(
+        detached_b.audience_frames[1].slide().expect("slide").index,
+        3
+    );
+    assert!(!controller.display_topology().is_ambiguous_event());
+    assert!(!controller.display_topology().is_attached(B));
+    assert_no_canary(&detached_b.audience_frames);
+
+    let reattached = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: false,
+    });
+    assert_eq!(
+        reattached.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(reattached.presenter_frames.len(), 1);
+    assert_eq!(
+        reattached.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+    assert_no_canary(&reattached.audience_frames);
+
+    // A conflicting-primary reconnect is likewise retained and shielded.
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    let reconnect_conflict = controller.handle_display_event(DisplayEvent::DisplayReconnected {
+        display: B,
+        primary: true,
+    });
+    assert_eq!(
+        reconnect_conflict.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(reconnect_conflict.presenter_frames.is_empty());
+    assert!(controller.display_topology().is_attached(B));
+    assert_eq!(
+        controller.display_topology().attached_displays(),
+        vec![P, A, B]
+    );
+    let destinations: Vec<DisplayId> = reconnect_conflict
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&P));
+    assert!(destinations.contains(&A));
+    assert!(destinations.contains(&B));
+    assert_no_canary(&reconnect_conflict.audience_frames);
 }
 
 #[test]
@@ -839,8 +1135,22 @@ fn reconnect_after_detach_shields_then_rebind_and_ambiguity_shields_all() {
     assert!(controller.display_topology().is_ambiguous_event());
     assert_no_canary(&ambiguous.audience_frames);
 
-    let resolved =
+    let swapped =
         controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: P });
+    assert_eq!(
+        swapped.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(swapped.presenter_frames.is_empty());
+    assert!(!controller.display_topology().is_ambiguous_event());
+    assert!(swapped.audience_frames.iter().all(AudienceFrame::is_blank));
+    assert_no_canary(&swapped.audience_frames);
+
+    let resolved = controller
+        .confirm_presenter_display(P)
+        .expect("confirm P as presenter");
     assert_eq!(
         resolved.layout,
         OutputLayout::DualScreen {
@@ -852,38 +1162,51 @@ fn reconnect_after_detach_shields_then_rebind_and_ambiguity_shields_all() {
         resolved.audience_frames[0].content(),
         &AudienceContent::Blank(ShieldReason::DisplayRebind)
     );
+    assert_eq!(
+        resolved.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(resolved.audience_frames[1].slide().expect("slide").index, 0);
+    assert_eq!(resolved.presenter_frames.len(), 1);
+    assert_eq!(
+        resolved.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
     assert!(!controller.display_topology().is_ambiguous_event());
     assert_no_canary(&resolved.audience_frames);
 }
 
 #[test]
 fn ambiguous_events_and_multiple_audience_displays_shield_only() {
+    // Duplicate attach/reconnect is ambiguous: every attached display is
+    // blanked and no presenter frame is emitted until a valid event resolves.
     let mut controller = new_controller();
     let _ = enter_dual(&mut controller);
-
-    let conflict = controller.handle_display_event(DisplayEvent::DisplayAttached {
-        display: B,
-        primary: true,
+    let duplicate = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: false,
     });
     assert_eq!(
-        conflict.layout,
+        duplicate.layout,
         OutputLayout::Shielded {
             reason: ShieldReason::DisplayAmbiguity,
         }
     );
-    assert!(conflict.presenter_frames.is_empty());
-    assert!(conflict
+    assert!(duplicate.presenter_frames.is_empty());
+    assert!(duplicate
         .audience_frames
         .iter()
         .all(|frame| frame.is_blank()));
-    assert_eq!(
-        conflict.audience_frames[0].content(),
-        &AudienceContent::Blank(ShieldReason::DisplayAmbiguity)
-    );
-    assert!(!controller.display_topology().is_attached(B));
-    assert_no_canary(&conflict.audience_frames);
+    let destinations: Vec<DisplayId> = duplicate
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&P));
+    assert!(destinations.contains(&A));
+    assert!(controller.display_topology().is_ambiguous_event());
+    assert_no_canary(&duplicate.audience_frames);
 
-    // A valid event clears the ambiguous decoration and re-renders safely.
     let resolved = controller.handle_display_event(DisplayEvent::DisplayDetached { display: A });
     assert_eq!(
         resolved.layout,
@@ -891,53 +1214,81 @@ fn ambiguous_events_and_multiple_audience_displays_shield_only() {
             audience: AudienceDisplay::new(P),
         }
     );
+    assert!(resolved.presenter_frames.is_empty());
     assert_no_canary(&resolved.audience_frames);
 
-    // Rebuild dual-screen and try unknown detach / swap / duplicate attach.
-    controller.handle_display_event(DisplayEvent::DisplayAttached {
-        display: A,
-        primary: false,
+    // Unknown detach and unknown swap are ambiguous too.
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    let unknown_detach = controller.handle_display_event(DisplayEvent::DisplayDetached {
+        display: DisplayId(99),
     });
-    for event in [
-        DisplayEvent::DisplayDetached {
-            display: DisplayId(99),
-        },
-        DisplayEvent::PrimaryDisplaySwapped {
-            new_primary: DisplayId(99),
-        },
-        DisplayEvent::DisplayAttached {
-            display: A,
-            primary: false,
-        },
-        DisplayEvent::DisplayAttached {
-            display: B,
-            primary: true,
-        },
-        DisplayEvent::DisplayReconnected {
-            display: B,
-            primary: true,
-        },
-    ] {
-        let shielded = controller.handle_display_event(event);
-        assert_eq!(
-            shielded.layout,
-            OutputLayout::Shielded {
-                reason: ShieldReason::DisplayAmbiguity,
-            }
-        );
-        assert!(shielded.presenter_frames.is_empty());
-        assert!(shielded
-            .audience_frames
-            .iter()
-            .all(|frame| frame.is_blank()));
-        assert_no_canary(&shielded.audience_frames);
-        // Resolve with a valid event before the next ambiguity probe.
-        let _ =
-            controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: P });
-    }
+    assert_eq!(
+        unknown_detach.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(unknown_detach.presenter_frames.is_empty());
+    assert!(unknown_detach
+        .audience_frames
+        .iter()
+        .all(|frame| frame.is_blank()));
+    let destinations: Vec<DisplayId> = unknown_detach
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&P));
+    assert!(destinations.contains(&A));
+    assert_no_canary(&unknown_detach.audience_frames);
+    let resolved = controller.handle_display_event(DisplayEvent::DisplayDetached { display: A });
+    assert_eq!(
+        resolved.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert!(!controller.display_topology().is_ambiguous_event());
+    assert_no_canary(&resolved.audience_frames);
+
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    let unknown_swap = controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped {
+        new_primary: DisplayId(99),
+    });
+    assert_eq!(
+        unknown_swap.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(unknown_swap.presenter_frames.is_empty());
+    assert!(unknown_swap
+        .audience_frames
+        .iter()
+        .all(AudienceFrame::is_blank));
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&unknown_swap.audience_frames);
+    let confirmed = controller
+        .confirm_presenter_display(P)
+        .expect("explicit confirmation resolves the unknown swap");
+    assert_eq!(
+        confirmed.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(confirmed.presenter_frames.len(), 1);
+    assert_no_canary(&confirmed.audience_frames);
 
     // A third display makes audience selection ambiguous; every attached
     // surface is blanked, including the newly attached one.
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
     let multiple = controller.handle_display_event(DisplayEvent::DisplayAttached {
         display: B,
         primary: false,

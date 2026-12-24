@@ -174,14 +174,24 @@ read-only in the PPTX slice and are supplied by the caller.
   emitted while shielded or on the single-screen fallback.
 - **Fail-closed topology.** `DisplayAttached`, `DisplayDetached`,
   `PrimaryDisplaySwapped` and `DisplayReconnected` are all boundary events.
-  For every such event while presenting, the emitted audience frame stream
-  starts with a blank/shield frame to the previously bound audience display;
-  a newly selected audience display is likewise blanked before it receives a
-  slide. Ambiguous events (duplicate attach/reconnect, conflicting primary,
-  unknown detach/swap) and incomplete topologies (no displays, missing
-  primary, multiple audience candidates) enter `OutputLayout::Shielded`:
-  every attached display receives a blank audience frame and no presenter
-  frame is emitted until a later valid event resolves the topology. A single
+  Every attached/reconnected display is always retained in topologies,
+  including a conflicting-primary attach/reconnect. For every such event while
+  presenting, the emitted audience frame stream starts with a blank/shield
+  frame to the previously bound audience display; a newly selected audience
+  display is likewise blanked before it receives a slide. Ambiguous events
+  (duplicate attach/reconnect, conflicting primary, unknown detach/swap) and
+  incomplete topologies (no displays, missing primary, multiple audience
+  candidates) enter `OutputLayout::Shielded`: every retained attached display,
+  including the conflicting display, receives a blank audience frame and no
+  presenter frame is emitted. Conflicting-primary ambiguity is sticky across
+  unrelated valid events until the conflicting display is detached or the
+  primary is explicitly reassigned. Any `PrimaryDisplaySwapped` shields every
+  display and suppresses all presenter frames — a former audience display is
+  never automatically promoted to the presenter surface; only an explicit
+  `SlideshowController::confirm_presenter_display(display)` call (while
+  presenting, with an attached display) confirms/reassigns the private
+  presenter display, rebinds it and resumes presenter output, refusing an
+  unattached display with `SlideshowError::DisplayNotAttached`. A single
   attached primary display uses `SingleScreenAudienceOnly` (audience output
   only, never presenter view on that display); attaching or detaching the
   second display blanks the old and new destinations in order before
@@ -211,15 +221,21 @@ the original when read-only; random single-text edits round-trip or change
 nothing; random mixed-run edits round-trip or change nothing; random edit
 sequences save/reopen and undo/redo every revision; and arbitrary slideshow
 command/display-event sequences assert that the synthetic canary speaker notes
-`SECRET-CANARY-NOTES-XYZ` are absent from every `AudienceFrame`, that display
-events blank audience output first, that slide frames never target the
-presenter display, and that single-screen/shielded output never carries a
-presenter frame. `src/tests/slideshow.rs` covers fullscreen enter/exit,
-hidden-skip next/previous, bounds-checked jump, keyboard mapping, focus
-restoration on exit/escape/cancel, timer elapsed/paused/reset, preview
-resolution, single-screen fallback and display attach/detach/primary-swap/
-reconnect/ambiguity transitions, scanning every emitted audience frame for the
-canary. Setting
+  `SECRET-CANARY-NOTES-XYZ` are absent from every `AudienceFrame`, that display
+  events blank audience output first and shield every retained display, that
+  every attach/reconnect retains its display with conflicting primaries kept
+  sticky, that any `PrimaryDisplaySwapped` emits no presenter frame to any
+  display until explicit confirmation, that slide frames never target the
+  presenter display, and that single-screen/shielded output never carries a
+  presenter frame. `src/tests/slideshow.rs` covers fullscreen enter/exit,
+  hidden-skip next/previous, bounds-checked jump, keyboard mapping, focus
+  restoration on exit/escape/cancel, timer elapsed/paused/reset, preview
+  resolution, single-screen fallback and display attach/detach/primary-swap/
+  reconnect/ambiguity/confirmation transitions, including dedicated P1
+  regressions proving that a projector swapped to primary receives zero
+  presenter frames or canary until confirmed and that a conflicting primary
+  third display stays recorded and shielded until detached, scanning every
+  emitted audience frame for the canary. Setting
 `SETJOIN_PPTX_EVIDENCE_DIR` makes the test suite write `fixture-original.pptx`,
 `edited-slice.pptx`, `placeholder-original.pptx` and `placeholder-edited.pptx`
 for external inspection.

@@ -1,5 +1,6 @@
 //! Deterministic property suites for untrusted PPTX input and edit history.
 //! Fixed seed, 256 cases, no failure-persistence files.
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use proptest::prelude::*;
@@ -8,9 +9,9 @@ use proptest::test_runner::RngSeed;
 use crate::tests::fixture::Fixture;
 use crate::tests::{entries_of, sha256, stable};
 use crate::{
-    open, AudienceContent, DisplayEvent, DisplayId, EditError, FocusTarget, ObjectId, OpenOutcome,
-    OutputLayout, PlaceholderKind, PlaceholderRef, PresentationDocument, SlideId,
-    SlideshowController, SlideshowDeck, SlideshowSlide, SlideshowTransition,
+    open, AudienceContent, AudienceFrame, DisplayEvent, DisplayId, EditError, FocusTarget,
+    ObjectId, OpenOutcome, OutputLayout, PlaceholderKind, PlaceholderRef, PresentationDocument,
+    ShieldReason, SlideId, SlideshowController, SlideshowDeck, SlideshowSlide, SlideshowTransition,
 };
 
 const SLIDESHOW_CANARY: &str = "SECRET-CANARY-NOTES-XYZ";
@@ -101,6 +102,7 @@ enum SlideshowOp {
     Detach { display: u8 },
     Swap { display: u8 },
     Reconnect { display: u8, primary: bool },
+    Confirm { display: u8 },
 }
 
 fn slideshow_op() -> impl Strategy<Value = SlideshowOp> {
@@ -125,6 +127,7 @@ fn slideshow_op() -> impl Strategy<Value = SlideshowOp> {
         (0u8..4).prop_map(|display| SlideshowOp::Swap { display }),
         (0u8..4, any::<bool>())
             .prop_map(|(display, primary)| SlideshowOp::Reconnect { display, primary }),
+        (0u8..4).prop_map(|display| SlideshowOp::Confirm { display }),
     ]
 }
 
@@ -350,6 +353,7 @@ proptest! {
             slideshow_deck(),
             FocusTarget::new("proptest-launcher"),
         );
+        let mut sticky_conflicts: BTreeSet<DisplayId> = BTreeSet::new();
         for operation in ops {
             let was_presenting = controller.is_presenting();
             let is_display_event = matches!(
@@ -359,6 +363,30 @@ proptest! {
                     | SlideshowOp::Swap { .. }
                     | SlideshowOp::Reconnect { .. }
             );
+            let is_confirm = matches!(operation, SlideshowOp::Confirm { .. });
+            let attached_before = controller.display_topology().attached_displays();
+            let primary_before = controller.display_topology().primary_display();
+            let mut attach_display = None;
+            let mut conflicting_attach = false;
+            let mut detach_target = None;
+            let mut swap_target = None;
+            match &operation {
+                SlideshowOp::Attach { display, primary }
+                | SlideshowOp::Reconnect { display, primary } => {
+                    let id = DisplayId(u64::from(*display));
+                    attach_display = Some(id);
+                    if *primary && !attached_before.contains(&id) && primary_before.is_some() {
+                        conflicting_attach = true;
+                    }
+                }
+                SlideshowOp::Detach { display } => {
+                    detach_target = Some(DisplayId(u64::from(*display)));
+                }
+                SlideshowOp::Swap { display } => {
+                    swap_target = Some(DisplayId(u64::from(*display)));
+                }
+                _ => {}
+            }
             let transition: Option<SlideshowTransition> = match operation {
                 SlideshowOp::Enter => controller.enter_fullscreen().ok(),
                 SlideshowOp::Exit => controller.exit_fullscreen().ok(),
@@ -400,11 +428,30 @@ proptest! {
                         primary,
                     }),
                 ),
+                SlideshowOp::Confirm { display } => controller
+                    .confirm_presenter_display(DisplayId(u64::from(display)))
+                    .ok(),
             };
             let Some(transition) = transition else {
                 prop_assert!(!is_display_event);
                 continue;
             };
+            if conflicting_attach {
+                if let Some(id) = attach_display {
+                    sticky_conflicts.insert(id);
+                }
+            }
+            if let Some(id) = detach_target {
+                sticky_conflicts.remove(&id);
+            }
+            if let Some(id) = swap_target {
+                if attached_before.contains(&id) {
+                    sticky_conflicts.clear();
+                }
+            }
+            if is_confirm {
+                sticky_conflicts.clear();
+            }
 
             for frame in &transition.audience_frames {
                 let debug = format!("{frame:?}");
@@ -468,6 +515,76 @@ proptest! {
                         first.is_blank(),
                         "display topology event must blank audience output first"
                     );
+                }
+                if matches!(&transition.layout, OutputLayout::Shielded { .. }) {
+                    for display in controller.display_topology().attached_displays() {
+                        prop_assert!(
+                            transition.audience_frames.iter().any(|frame| {
+                                frame.destination().id() == display && frame.is_blank()
+                            }),
+                            "shielded display event must blank every retained display"
+                        );
+                    }
+                }
+            }
+
+            if let Some(display) = attach_display {
+                prop_assert!(
+                    controller.display_topology().is_attached(display),
+                    "every attached/reconnected display must be retained"
+                );
+            }
+            if conflicting_attach {
+                prop_assert!(
+                    controller.display_topology().is_ambiguous_event(),
+                    "conflicting-primary attach/reconnect must stay ambiguous"
+                );
+            }
+            if !sticky_conflicts.is_empty() {
+                prop_assert!(
+                    controller.display_topology().is_ambiguous_event(),
+                    "primary conflict must remain sticky while conflicting display is attached"
+                );
+                prop_assert!(transition.presenter_frames.is_empty());
+                if was_presenting && controller.is_presenting() {
+                    let ambiguity_shielded = matches!(
+                        &transition.layout,
+                        OutputLayout::Shielded {
+                            reason: ShieldReason::DisplayAmbiguity
+                        }
+                    );
+                    prop_assert!(
+                        ambiguity_shielded,
+                        "sticky primary conflict must keep the layout shielded"
+                    );
+                }
+            }
+            if controller
+                .display_topology()
+                .is_presenter_confirmation_required()
+            {
+                prop_assert!(
+                    transition.presenter_frames.is_empty(),
+                    "unconfirmed presenter display must never receive a presenter frame"
+                );
+                if was_presenting
+                    && controller.is_presenting()
+                    && !controller.display_topology().is_ambiguous_event()
+                {
+                    let confirmation_shielded = matches!(
+                        &transition.layout,
+                        OutputLayout::Shielded {
+                            reason: ShieldReason::PrimaryDisplaySwapped
+                        }
+                    );
+                    prop_assert!(
+                        confirmation_shielded,
+                        "unconfirmed presenter display must keep the layout shielded"
+                    );
+                    prop_assert!(transition
+                        .audience_frames
+                        .iter()
+                        .all(AudienceFrame::is_blank));
                 }
             }
 
