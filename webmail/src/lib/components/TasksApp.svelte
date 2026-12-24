@@ -71,8 +71,9 @@
 					: ''
 	);
 	const assignedErrorText = $derived(
-		Object.values(assignedErrors)
-			.map((entry) => `${entry.taskTitle}: ${entry.message}`)
+		Object.entries(assignedErrors)
+			.filter(([id]) => $assignedTasks.some((task) => task.id === id))
+			.map(([, entry]) => `${entry.taskTitle}: ${entry.message}`)
 			.join(' · ')
 	);
 	const viewError = $derived(
@@ -126,9 +127,6 @@
 	let unsavedReturnFocus = $state.raw<HTMLElement | null>(null);
 	let modalBaseline = $state('');
 	const formSnapshot = $derived(JSON.stringify(form));
-	const modalDirty = $derived(
-		showModal && modalMode !== 'detail' && formSnapshot !== modalBaseline
-	);
 
 	// Shared task lists (always enabled).
 	const sharedListsEnabled = true;
@@ -719,6 +717,9 @@
 	const currentListMembers = $derived($taskLists.find((l) => l.id === currentListId)?.members);
 	const modalTaskId = $derived(modalMode === 'create' ? 'new' : editingTask?.id ?? 'new');
 	const modalSaving = $derived(modalActionTarget ? taskActions.isTaskBusy(modalActionTarget, modalTaskId) : false);
+	const modalDirty = $derived(
+		showModal && modalMode !== 'detail' && (formSnapshot !== modalBaseline || modalSaving)
+	);
 
 	function currentActionTarget(): ActionTarget | null {
 		return captureActionTarget($activeView);

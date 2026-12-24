@@ -703,4 +703,38 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		await fireEvent.click(within(detail).getByRole('button', { name: 'Comment' }));
 		await vi.waitFor(() => expect(h.taskCommentCreate).toHaveBeenNthCalledWith(2, '11', 'Follow-up note', []));
 	});
+
+	it('keeps modalDirty when reverting a task edit back to baseline while save is in flight', async () => {
+		const commit = Promise.withResolvers<void>();
+		h.tasks.set([alpha]);
+		h.updateTask.mockReturnValueOnce(commit.promise);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const detail = await openDetailFromTrigger('Prepare launch');
+		await fireEvent.click(within(detail).getByRole('button', { name: 'Edit' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Edit task' });
+		const titleInput = within(dialog).getByLabelText(/Title/);
+		await fireEvent.input(titleInput, { target: { value: 'Updated launch' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledTimes(1));
+		await fireEvent.input(titleInput, { target: { value: 'Prepare launch' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(await screen.findByText('Unsaved changes')).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+		commit.resolve();
+		await settled();
+	});
+
+	it('prunes an assigned status error once the affected task disappears from assignedTasks', async () => {
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([
+			{ id: '41', title: 'Vanishing task', status: 'needs-action', ownerEmail: 'o@example.test', ownerName: 'O', listName: 'Ops' },
+		]);
+		h.setAssignedStatus.mockRejectedValueOnce(new Error('temporary error'));
+		render(TasksApp);
+		await fireEvent.change(await screen.findByLabelText('Assigned to me: Vanishing task'), { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Vanishing task: temporary error'));
+		h.assignedTasks.set([]);
+		await vi.waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+	});
 });
