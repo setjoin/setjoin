@@ -1065,10 +1065,6 @@
 									ondragend={() => { draggingId = null; }}
 									ondragover={(e) => e.preventDefault()}
 									ondrop={(e) => { e.preventDefault(); reorderBefore(task, listVisible); }}
-									onclick={(e) => { if ((e.target as HTMLElement)?.closest?.('.check-target, input, button, a')) return; openDetailModal(task); }}
-									onkeydown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
-									role="button"
-									tabindex="0"
 									class="list-row"
 									class:dragging={draggingId === task.id}
 									class:sub-row={isChild}
@@ -1089,22 +1085,28 @@
 										</label>
 									</td>
 									<td>
-										<div class="list-title" class:done={task.status === 'completed'} class:sub-title={isChild}>
-											{task.title}
-											{#if !isChild}
-												{@const prog = childProgress(task.id)}
-												{#if prog.total > 0}
-													<span class="subtask-count">{t('tasks.subtasks_progress', { done: String(prog.done), total: String(prog.total) })}</span>
+										<button
+											type="button"
+											class="list-title-btn"
+											onclick={() => openDetailModal(task)}
+										>
+											<span class="list-title" class:done={task.status === 'completed'} class:sub-title={isChild}>
+												{task.title}
+												{#if !isChild}
+													{@const prog = childProgress(task.id)}
+													{#if prog.total > 0}
+														<span class="subtask-count">{t('tasks.subtasks_progress', { done: String(prog.done), total: String(prog.total) })}</span>
+													{/if}
 												{/if}
-											{/if}
-											{#if checklistProgress(task).total > 0}
-												{@const clp = checklistProgress(task)}
-												<span class="checklist-badge">
-													<Icon name="SquareCheck" size={12} />
-													{t('tasks.checklist_progress', { done: String(clp.done), total: String(clp.total) })}
-												</span>
-											{/if}
-										</div>
+												{#if checklistProgress(task).total > 0}
+													{@const clp = checklistProgress(task)}
+													<span class="checklist-badge">
+														<Icon name="SquareCheck" size={12} />
+														{t('tasks.checklist_progress', { done: String(clp.done), total: String(clp.total) })}
+													</span>
+												{/if}
+											</span>
+										</button>
 										{#if task.description}
 											<div class="list-desc">{task.description.slice(0, 60)}{task.description.length > 60 ? '...' : ''}</div>
 										{/if}
@@ -1817,7 +1819,7 @@
 	}
 
 	.list-view:focus-visible,
-	.list-row:focus-visible,
+	.list-title-btn:focus-visible,
 	.task-card:focus-visible,
 	.action-btn:focus-visible,
 	.task-view-row:focus-visible,
@@ -1830,7 +1832,12 @@
 	@media (pointer: coarse), (max-width: 767px) {
 		.action-btn,
 		.task-view-row,
-		.task-view-row-btn {
+		.task-view-row-btn,
+		.list-title-btn {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+		.check-target {
 			min-width: var(--touch-target-min);
 			min-height: var(--touch-target-min);
 		}
@@ -1838,7 +1845,7 @@
 
 	@media (forced-colors: active) {
 		.list-view:focus-visible,
-		.list-row:focus-visible,
+		.list-title-btn:focus-visible,
 		.task-card:focus-visible,
 		.action-btn:focus-visible,
 		.task-view-row:focus-visible,
@@ -1851,12 +1858,21 @@
 		}
 	}
 
-	.list-row {
-		cursor: pointer;
-	}
-
 	.list-row:hover {
 		background: var(--surface-hover);
+	}
+
+	.list-title-btn {
+		display: inline-flex;
+		align-items: center;
+		max-width: 100%;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
 	}
 
 	.list-title {

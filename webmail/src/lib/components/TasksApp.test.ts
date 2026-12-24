@@ -1,6 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render } from '@testing-library/svelte';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import TasksApp from './TasksApp.svelte';
+
+function cssMediaBlock(css: string, query: string): string {
+	const start = css.indexOf(query);
+	expect(start, `missing ${query}`).toBeGreaterThan(-1);
+	const open = css.indexOf('{', start);
+	let depth = 0;
+	for (let i = open; i < css.length; i++) {
+		if (css[i] === '{') depth++;
+		else if (css[i] === '}' && --depth === 0) return css.slice(open + 1, i);
+	}
+	return '';
+}
 
 function mockStore<T>(initial: T) {
 	let val = initial;
@@ -65,5 +80,12 @@ describe('TasksApp', () => {
 		const title = container.querySelector('.pim-topbar__title');
 		expect(title).toBeTruthy();
 		expect(title!.textContent).toBe('Tasks');
+	});
+
+	it('guarantees 44px touch targets for check-target and title buttons at coarse/narrow breakpoints', () => {
+		const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'TasksApp.svelte'), 'utf8');
+		const block = cssMediaBlock(source, '@media (pointer: coarse), (max-width: 767px)');
+		expect(block).toMatch(/\.check-target\s*\{[^}]*min-width:\s*var\(--touch-target-min\);[^}]*min-height:\s*var\(--touch-target-min\);/);
+		expect(block).toMatch(/\.list-title-btn[\s\S]*?min-width:\s*var\(--touch-target-min\);[^}]*min-height:\s*var\(--touch-target-min\);/);
 	});
 });

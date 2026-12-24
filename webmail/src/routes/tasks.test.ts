@@ -233,7 +233,7 @@ describe('Tasks Page - Loading States', () => {
 		});
 	});
 
-	it('list rows are keyboard-accessible (role=button, tabindex, key handler)', async () => {
+	it('list rows keep plain row semantics and open details from a semantic title button', async () => {
 		const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
 		tasks.set([mockTask as any]);
 		setupFetch([mockTask]);
@@ -247,11 +247,15 @@ describe('Tasks Page - Loading States', () => {
 
 		const row = document.querySelector('tr.list-row') as HTMLElement;
 		expect(row).toBeTruthy();
-		expect(row.getAttribute('role')).toBe('button');
-		expect(row.getAttribute('tabindex')).toBe('0');
+		expect(row.getAttribute('role')).toBeNull();
+		expect(row.hasAttribute('tabindex')).toBe(false);
 
-		// Space opens the detail modal (Enter-only is insufficient per WCAG 4.1.2).
-		await fireEvent.keyDown(row, { key: ' ' });
+		const openButton = within(row).getByRole('button', { name: 'Keyboard Task' });
+		expect(openButton.tagName).toBe('BUTTON');
+		expect(openButton.getAttribute('type')).toBe('button');
+		expect(openButton.closest('[role="button"]')).toBeNull();
+
+		await fireEvent.click(openButton);
 		await waitFor(() => {
 			// Detail dialog renders the Edit action button.
 			expect(screen.getByText('Edit')).toBeTruthy();
@@ -366,7 +370,7 @@ describe('Tasks Page - Loading States', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
-	it('ignores row keydown events from the row checkbox and action buttons', async () => {
+	it('keeps row checkbox and action buttons independent of the title button activation', async () => {
 		const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
 		tasks.set([mockTask as any]);
 		setupFetch([mockTask], false, false);
@@ -393,8 +397,7 @@ describe('Tasks Page - Loading States', () => {
 			expect(screen.queryByRole('dialog')).toBeNull();
 		}
 
-		row.focus();
-		await fireEvent.keyDown(row, { key: ' ' });
+		await fireEvent.click(within(row).getByRole('button', { name: 'Keyboard Task' }));
 		await waitFor(() => expect(screen.getByRole('dialog')).toBeInTheDocument());
 	});
 

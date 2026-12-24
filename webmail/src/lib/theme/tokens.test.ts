@@ -191,6 +191,9 @@ describe('setjoin theme tokens', () => {
 					expect(block, `${query} must include ${selector}`).toContain(selector);
 				}
 			}
+			expect(block, `${query} .btn must have a 44px minimum width and height`).toMatch(
+				/\.btn\s*\{[^}]*min-width:\s*var\(--touch-target-min\);\s*min-height:\s*var\(--touch-target-min\);/,
+			);
 		}
 	});
 
