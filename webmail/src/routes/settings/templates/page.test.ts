@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import * as i18n from '$lib/i18n';
+import { clearToasts, toasts } from '$lib/components/ui';
 import type { EmailTemplate } from '$lib/types/jmap';
 
 const emailTemplateList = vi.fn();
@@ -75,13 +76,15 @@ function deleteConfirmButton(dialog: HTMLElement): HTMLElement {
 describe('Templates settings page', () => {
 	beforeEach(() => {
 		useLocale('en');
+		clearToasts();
 		emailTemplateList.mockResolvedValue(cloneTemplates(TEMPLATES));
 		emailTemplateSet.mockResolvedValue({ ...TEMPLATES[0] });
-		emailTemplateDelete.mockResolvedValue(undefined);
+		emailTemplateDelete.mockResolvedValue({ deleted: true, id: 'tpl-102' });
 	});
 
 	afterEach(() => {
 		useLocale('en');
+		clearToasts();
 		vi.resetAllMocks();
 	});
 
@@ -179,6 +182,71 @@ describe('Templates settings page', () => {
 		expect(emailTemplateSet).not.toHaveBeenCalled();
 		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument();
 		expect(screen.getByTestId('tpl-delete-tpl-102')).toBeInTheDocument();
+		expect(emailTemplateList).toHaveBeenCalledTimes(1);
+		expect(toasts.find((item) => item.message === i18n.t('templates.deleted', { name: TEMPLATES[1].name }))).toBeUndefined();
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent(TEMPLATES[1].name);
+		expect(screen.getByRole('dialog')).toContainElement(alert);
+
+		// A failed attempt keeps the dialog and the row, so retrying the confirmed action works.
+		emailTemplateDelete.mockResolvedValueOnce({ deleted: true, id: 'tpl-102' });
+		emailTemplateList.mockResolvedValueOnce(cloneTemplates([TEMPLATES[0]]));
+		await fireEvent.click(deleteConfirmButton(screen.getByRole('dialog')));
+		await waitFor(() => expect(screen.queryByTestId('tpl-delete-tpl-102')).not.toBeInTheDocument());
+		expect(emailTemplateDelete).toHaveBeenCalledTimes(2);
+		expect(emailTemplateList).toHaveBeenCalledTimes(2);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('removes the row and reports the deleted template only after the gateway confirms it', async () => {
+		emailTemplateDelete.mockResolvedValueOnce({ deleted: true, id: 'tpl-102' });
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockResolvedValueOnce(cloneTemplates([TEMPLATES[0]]));
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-102')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByTestId('tpl-delete-tpl-102'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(deleteConfirmButton(dialog));
+
+		await waitFor(() => expect(emailTemplateDelete).toHaveBeenCalledExactlyOnceWith('tpl-102'));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(screen.queryByTestId('tpl-delete-tpl-102')).not.toBeInTheDocument();
+		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument();
+		expect(emailTemplateList).toHaveBeenCalledTimes(2);
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(
+			toasts.find((item) => item.message === i18n.t('templates.deleted', { name: TEMPLATES[1].name }))
+		).toBeDefined();
+	});
+
+	it.each([
+		{ deleted: false, id: 'tpl-102' },
+		{ deleted: true, id: 'tpl-101' },
+	])('keeps the row and reports the named failure for an unconfirmed receipt (%j)', async (receipt) => {
+		emailTemplateDelete.mockResolvedValueOnce(receipt);
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-102')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByTestId('tpl-delete-tpl-102'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(deleteConfirmButton(dialog));
+
+		await waitFor(() => expect(emailTemplateDelete).toHaveBeenCalledWith('tpl-102'));
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent(TEMPLATES[1].name);
+		expect(screen.getByRole('dialog')).toContainElement(alert);
+		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument();
+		expect(screen.getByTestId('tpl-delete-tpl-102')).toBeInTheDocument();
+		expect(emailTemplateList).toHaveBeenCalledTimes(1);
+		expect(
+			toasts.find((item) => item.message === i18n.t('templates.delete_failed', { name: TEMPLATES[1].name }))
+		).toBeDefined();
+		expect(
+			toasts.find((item) => item.message === i18n.t('templates.deleted', { name: TEMPLATES[1].name }))
+		).toBeUndefined();
 	});
 
 	it('asks before replacing a dirty draft with another template', async () => {

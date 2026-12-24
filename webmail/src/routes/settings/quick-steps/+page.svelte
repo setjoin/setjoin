@@ -28,6 +28,7 @@
 
 	let steps = $state<QuickStep[]>([]);
 	let loading = $state(true);
+	let loaded = $state(false);
 	let loadError = $state('');
 	let reconcileError = $state('');
 	let editing = $state<QuickStep | null>(null);
@@ -62,8 +63,8 @@
 		verifyTarget = null;
 		try {
 			applySteps(await listQuickSteps());
+			loaded = true;
 		} catch {
-			steps = [];
 			loadError = t('quickSteps.load_failed');
 		} finally {
 			loading = false;
@@ -78,6 +79,7 @@
 		try {
 			const next = await listQuickSteps();
 			applySteps(next);
+			loaded = true;
 			if (target && next.some((s) => s.id === target.id)) {
 				verifyTarget = target;
 				reconcileError = `${t('quickSteps.delete_unconfirmed')} ${target.name} (ID ${target.id})`;
@@ -86,7 +88,6 @@
 			}
 			return true;
 		} catch {
-			steps = [];
 			if (target) {
 				verifyTarget = target;
 				loadError = t('quickSteps.reconcile_failed');
@@ -332,14 +333,22 @@
 		{#snippet children()}
 			<p class="sj-qs-subtitle">{t('quickSteps.subtitle')}</p>
 
-			{#if loading}
+			{#if loading && !loaded}
 				<p class="sj-qs-status" role="status">{t('common.loading')}</p>
-			{:else if loadError}
-				<div class="sj-qs-status sj-qs-status--error" role="alert">
-					<p>{loadError}</p>
-					<Button size="sm" variant="secondary" onclick={retryLoad}>{t('quickSteps.retry')}</Button>
-				</div>
+			{:else if !loaded}
+				{#if loadError}
+					<div class="sj-qs-status sj-qs-status--error" role="alert">
+						<p>{loadError}</p>
+						<Button size="sm" variant="secondary" onclick={retryLoad}>{t('quickSteps.retry')}</Button>
+					</div>
+				{/if}
 			{:else}
+				{#if loadError}
+					<div class="sj-qs-status sj-qs-status--error" role="alert">
+						<p>{loadError}</p>
+						<Button size="sm" variant="secondary" onclick={retryLoad}>{t('quickSteps.retry')}</Button>
+					</div>
+				{/if}
 				{#if reconcileError}
 					<div class="sj-qs-status sj-qs-status--error" role="alert">
 						<p>{reconcileError}</p>
@@ -347,7 +356,9 @@
 					</div>
 				{/if}
 				{#if steps.length === 0}
-					<p class="sj-qs-empty">{t('quickSteps.empty')}</p>
+					{#if !loadError && !reconcileError}
+						<p class="sj-qs-empty">{t('quickSteps.empty')}</p>
+					{/if}
 				{:else}
 					<ul class="sj-qs-list">
 						{#each steps as s (s.id)}

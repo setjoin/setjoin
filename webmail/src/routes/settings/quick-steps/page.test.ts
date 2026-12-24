@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { t } from '$lib/i18n';
+import { clearToasts, toasts } from '$lib/components/ui';
 import type { QuickStep } from '$lib/types/jmap';
 
 const listQuickSteps = vi.fn();
@@ -24,11 +25,15 @@ const STEPS: QuickStep[] = [
 
 describe('Quick Steps settings page (A2)', () => {
 	beforeEach(() => {
+		clearToasts();
 		listQuickSteps.mockResolvedValue(STEPS.map((s) => ({ ...s })));
 		saveQuickStep.mockResolvedValue('99');
 		deleteQuickStep.mockResolvedValue(undefined);
 	});
-	afterEach(() => vi.clearAllMocks());
+	afterEach(() => {
+		clearToasts();
+		vi.clearAllMocks();
+	});
 
 	it('lists existing quick steps by name', async () => {
 		render(QuickStepsPage);
@@ -95,6 +100,87 @@ describe('Quick Steps settings page (A2)', () => {
 		await fireEvent.click(retry);
 		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
 		expect(screen.queryByRole('button', { name: /retry|try again|reload|refresh/i })).not.toBeInTheDocument();
+	});
+
+	it('keeps the existing quick steps visible when the post-save refresh fails and retries', async () => {
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockRejectedValueOnce(new Error('refresh offline'));
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Archive it' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(t('quickSteps.refresh_failed'));
+		expect(screen.getByText('File receipt')).toBeInTheDocument();
+		expect(screen.getByText('To team')).toBeInTheDocument();
+		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
+		expect(toasts.find((item) => item.message === t('quickSteps.title'))).toBeUndefined();
+
+		listQuickSteps.mockResolvedValueOnce([
+			...STEPS.map((s) => ({ ...s })),
+			{ id: '99', name: 'Archive it', icon: 'Zap', position: 2, actions: [{ type: 'mark_read' }] },
+		]);
+		await fireEvent.click(within(alert).getByRole('button', { name: /retry|try again|reload|refresh/i }));
+		await waitFor(() => expect(screen.getByText('Archive it')).toBeInTheDocument());
+		expect(screen.getByText('File receipt')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(listQuickSteps).toHaveBeenCalledTimes(3);
+	});
+
+	it('keeps the list visible when deletion reconciliation fails and removes the row after retry', async () => {
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockRejectedValueOnce(new Error('refresh offline'));
+		render(QuickStepsPage);
+		const trigger = await screen.findByTestId('qs-delete-2');
+		await fireEvent.click(trigger);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+
+		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(t('quickSteps.reconcile_failed'));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByText('File receipt')).toBeInTheDocument();
+		expect(screen.getByText('To team')).toBeInTheDocument();
+		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
+
+		listQuickSteps.mockResolvedValueOnce([{ ...STEPS[0] }]);
+		await fireEvent.click(within(alert).getByRole('button', { name: /retry|try again|reload|refresh/i }));
+		await waitFor(() => expect(screen.queryByText('To team')).not.toBeInTheDocument());
+		expect(screen.getByText('File receipt')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(listQuickSteps).toHaveBeenCalledTimes(3);
+	});
+
+	it('hides the first-use empty state when a refresh fails after an empty list loaded', async () => {
+		listQuickSteps
+			.mockResolvedValueOnce([])
+			.mockRejectedValueOnce(new Error('refresh offline'));
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText(t('quickSteps.empty'))).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'First step' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(t('quickSteps.refresh_failed'));
+		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
+
+		listQuickSteps.mockResolvedValueOnce([
+			{ id: '99', name: 'First step', icon: 'Zap', position: 0, actions: [{ type: 'mark_read' }] },
+		]);
+		await fireEvent.click(within(alert).getByRole('button', { name: /retry|try again|reload|refresh/i }));
+		await waitFor(() => expect(screen.getByText('First step')).toBeInTheDocument());
+		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 
 	it('keeps an unsaved draft when opening another quick step and returning', async () => {

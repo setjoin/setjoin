@@ -22,6 +22,7 @@
 	let saving = $state(false);
 	let formError = $state('');
 	let deleting = $state(false);
+	let deleteError = $state('');
 	let switchPrompt = $state<SwitchPrompt | null>(null);
 	let replacePrompt = $state<ReplacePrompt | null>(null);
 	let deletePrompt = $state<DeletePrompt | null>(null);
@@ -244,6 +245,7 @@
 
 	function startDelete(tpl: EmailTemplate, trigger: HTMLElement | null) {
 		if (deletePrompt || deleting || switchPrompt || replacePrompt) return;
+		deleteError = '';
 		deletePrompt = { template: { ...tpl }, trigger };
 	}
 
@@ -251,6 +253,7 @@
 		const pending = deletePrompt;
 		if (!pending || deleting) return;
 		deletePrompt = null;
+		deleteError = '';
 		void restoreFocus(pending.trigger);
 	}
 
@@ -258,15 +261,15 @@
 		const pending = deletePrompt;
 		if (!pending || deleting) return;
 		deleting = true;
+		deleteError = '';
 		const target = pending.template;
 		const trigger = pending.trigger;
 		try {
 			const receipt: unknown = await emailTemplateDelete(target.id);
 			if (disposed) return;
 			if (!isDeleteConfirmed(receipt, target.id)) {
-				deletePrompt = null;
-				showToast(t('templates.delete_failed'));
-				void focusAfterDelete(trigger);
+				deleteError = t('templates.delete_failed', { name: target.name });
+				showToast(deleteError);
 				return;
 			}
 			deletePrompt = null;
@@ -274,11 +277,12 @@
 			templates = templates.filter((tpl) => tpl.id !== target.id);
 			void focusAfterDelete(trigger);
 			await load();
+			if (disposed) return;
+			showToast(t('templates.deleted', { name: target.name }));
 		} catch {
 			if (disposed) return;
-			deletePrompt = null;
-			showToast(t('templates.delete_failed'));
-			void focusAfterDelete(trigger);
+			deleteError = t('templates.delete_failed', { name: target.name });
+			showToast(deleteError);
 		} finally {
 			deleting = false;
 		}
@@ -399,6 +403,9 @@
 					<span class="sj-tpl-confirm-name">{target.name}</span>
 					<span class="sj-tpl-confirm-id">{target.id}</span>
 				</div>
+				{#if deleteError}
+					<p class="sj-tpl-error" role="alert">{deleteError}</p>
+				{/if}
 			{/snippet}
 			{#snippet footer()}
 				<Button size="sm" variant="ghost" disabled={deleting} onclick={cancelDelete}>{t('templates.cancel')}</Button>

@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { authIdentity, impersonating, user } from '$lib/stores/auth';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
@@ -17,6 +17,7 @@
 		Card, Button, IconButton, Input, Select, Switch, Checkbox,
 		EmptyState, Spinner, showToast
 	} from '$lib/components/ui';
+	import Dialog from '$lib/components/ui/Dialog.svelte';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
@@ -100,6 +101,8 @@
 	let saving = $state(false);
 	let previewReady = $state(false);
 	let applyDraft = $state<RuleConditionProgram | null>(null);
+	let deletePrompt = $state<{ rule: UserRule; trigger: HTMLElement | null } | null>(null);
+	let deleteError = $state('');
 
 	const isDirty = $derived(
 		applyDraft !== null || (form !== null && formSnapshot !== null && JSON.stringify(form) !== formSnapshot)
@@ -118,6 +121,8 @@
 		initial = false;
 		untrack(() => {
 			cancel();
+			deletePrompt = null;
+			deleteError = '';
 			rules = [];
 			saving = false;
 			uncertain = false;
@@ -327,21 +332,23 @@
 
 	// Serialize writes through the confirming read. A late response (or an old
 	// Undo toast) must never change the next account's editor or rule list.
-	async function persist(write: () => Promise<unknown>, confirmed?: () => void) {
+	async function persist(write: () => Promise<unknown>, confirmed?: () => void): Promise<boolean> {
 		const { signal } = active;
-		if (signal.aborted || saving || applyBusy || loading || loadFailed || uncertain) return;
+		if (signal.aborted || saving || applyBusy || loading || loadFailed || uncertain) return false;
 		saving = true;
 		error = '';
 		try {
 			await write();
-			if (signal.aborted) return;
+			if (signal.aborted) return false;
 			cancel();
 			applyRuleId = null;
 			applyDraft = null;
 			await load();
-			if (!signal.aborted) confirmed?.();
+			if (signal.aborted) return false;
+			confirmed?.();
+			return true;
 		} catch (e) {
-			if (signal.aborted) return;
+			if (signal.aborted) return false;
 			if (e instanceof EdgeProblemError && e.status >= 400 && e.status < 500) {
 				error = parseError(e).message;
 			} else if (form || applyDraft) {
@@ -353,6 +360,7 @@
 				loadFailed = true;
 				error = t('rules.readFailed');
 			}
+			return false;
 		} finally {
 			if (!signal.aborted) saving = false;
 		}
@@ -375,14 +383,42 @@
 		await persist(() => updateRule(r.id, { enabled: !r.enabled }));
 	}
 
-	async function remove(r: UserRule) {
+	function deleteReason(r: UserRule): string {
+		if (!Array.isArray(r.conditions) || !Array.isArray(r.actions) || !r.name.trim()) {
+			return t('rules.deleteReasonStored');
+		}
+		if (!canAuthorActions(r)) return t('rules.deleteReasonDelivery');
+		return t('rules.deleteReasonLimits');
+	}
+
+	async function focusAfterDelete(trigger: HTMLElement | null) {
+		await tick();
+		if (trigger?.isConnected) {
+			trigger.focus();
+			return;
+		}
+		const fallback =
+			document.querySelector<HTMLElement>('.sj-rules-entry [data-testid^="rule-delete-"]') ??
+			document.querySelector<HTMLElement>('[data-testid="rules-new-btn"]');
+		fallback?.focus();
+	}
+
+	function requestDelete(r: UserRule, event: MouseEvent) {
+		const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+		if (saving || applyBusy || applyDraft || deletePrompt) return;
 		const snapshot = restoreInput(r);
+		if (!snapshot) {
+			error = '';
+			deleteError = '';
+			deletePrompt = { rule: r, trigger };
+			return;
+		}
+		void removeWithUndo(r, snapshot);
+	}
+
+	async function removeWithUndo(r: UserRule, snapshot: RuleInput) {
 		const { signal } = active;
 		await persist(() => deleteRule(r.id), () => {
-			if (!snapshot) {
-				showToast(t('rules.deleted'));
-				return;
-			}
 			const restore = async () => {
 				if (signal.aborted) return;
 				if (form || applyDraft || saving || applyBusy || loading || loadFailed || uncertain) {
@@ -397,6 +433,33 @@
 			};
 			undo = showToast(t('rules.deleted'), { actionLabel: t('common.undo'), onAction: restore });
 		});
+	}
+
+	async function cancelDelete() {
+		if (!deletePrompt || saving) return;
+		const trigger = deletePrompt.trigger;
+		deletePrompt = null;
+		deleteError = '';
+		error = '';
+		await tick();
+		if (trigger?.isConnected) trigger.focus();
+	}
+
+	async function confirmDelete() {
+		const pending = deletePrompt;
+		if (!pending || saving) return;
+		deleteError = '';
+		const ok = await persist(
+			() => deleteRule(pending.rule.id),
+			() => showToast(t('rules.deleted'))
+		);
+		if (active.signal.aborted) return;
+		if (ok) {
+			deletePrompt = null;
+			await focusAfterDelete(pending.trigger);
+			return;
+		}
+		deleteError = error;
 	}
 
 	// ── Apply-to-existing-mail (retro sweep) ──
@@ -519,14 +582,14 @@
 			<p class="sj-rules-subtitle">{t('rules.subtitle')}</p>
 		</div>
 		{#if !form}
-			<Button variant="primary" size="sm" onclick={startNew} disabled={saving || loading || loadFailed || applyBusy || !!applyDraft}>
+			<Button variant="primary" size="sm" data-testid="rules-new-btn" onclick={startNew} disabled={saving || loading || loadFailed || applyBusy || !!applyDraft}>
 				<Icon name="Plus" size={14} strokeWidth={1.75} />
 				{t('rules.new')}
 			</Button>
 		{/if}
 	</div>
 
-	{#if error}
+	{#if error && !deletePrompt}
 		<p class="sj-rules-error" role="alert">{error}</p>
 	{/if}
 
@@ -623,7 +686,7 @@
 						{:else}
 							<details><summary>{t('rules.actions')}</summary><pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre></details>
 						{/if}
-						<IconButton label={t('rules.delete')} variant="ghost" size="sm" onclick={() => remove(r)} disabled={saving || applyBusy || !!applyDraft}>
+						<IconButton label={t('rules.delete')} data-testid={`rule-delete-${r.id}`} variant="ghost" size="sm" onclick={(event) => requestDelete(r, event)} disabled={saving || applyBusy || !!applyDraft || !!deletePrompt}>
 							<Icon name="Trash2" size={14} strokeWidth={1.75} />
 						</IconButton>
 					</div>
@@ -674,6 +737,32 @@
 </div>
 
 <UnsavedGuardDialog guard={unsavedGuard} />
+
+<Dialog
+	open={deletePrompt !== null}
+	title={t('rules.deleteConfirm', { name: deletePrompt?.rule.name ?? '' })}
+	onClose={cancelDelete}
+>
+	{#snippet children()}
+		{#if deletePrompt}
+			{@const target = deletePrompt.rule}
+			<p class="sj-rules-delete-summary">{summarize(target)}</p>
+			<p class="sj-rules-delete-impact">{t('rules.deleteImpact')}</p>
+			<p class="sj-rules-delete-impact">{deleteReason(target)}</p>
+			{#if deleteError}
+				<p class="sj-rules-error" role="alert">{deleteError}</p>
+			{/if}
+		{/if}
+	{/snippet}
+	{#snippet footer()}
+		<Button size="sm" variant="ghost" data-testid="rule-delete-cancel-btn" disabled={saving} onclick={cancelDelete}>
+			{t('rules.cancel')}
+		</Button>
+		<Button size="sm" variant="danger" data-testid="rule-delete-confirm-btn" disabled={saving} onclick={confirmDelete}>
+			{saving ? t('rules.saving') : t('rules.delete')}
+		</Button>
+	{/snippet}
+</Dialog>
 
 <style>
 	.sj-rules-page {
@@ -856,5 +945,19 @@
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
 		margin: 0;
+	}
+
+	.sj-rules-delete-summary {
+		margin: 0 0 var(--space-3);
+		font-size: var(--text-sm);
+		font-weight: var(--weight-medium);
+		color: var(--text-primary);
+		overflow-wrap: anywhere;
+	}
+
+	.sj-rules-delete-impact {
+		margin: 0 0 var(--space-2);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 	}
 </style>
