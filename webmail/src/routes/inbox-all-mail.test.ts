@@ -54,6 +54,7 @@ const folders: Mailbox[] = [
 	// A normal user label whose name matches a server-derived role. The server
 	// maps tags.tag_type='user' to mayRename/mayDelete; role alone is name-based.
 	{ id: '17', name: 'Archive', role: 'archive', myRights: { mayRename: true, mayDelete: true } },
+	{ id: '18', name: 'Quarantined' },
 ];
 
 function message(id: number, subject: string, ...tags: string[]): Email {
@@ -66,16 +67,20 @@ function message(id: number, subject: string, ...tags: string[]): Email {
 }
 
 // Independent wire fixtures. The server owns membership, ordering and the total.
-const archived = [
+const archivedVisible = [
 	message(104, 'Harbor archive', '17'), message(103, 'Harbor labels', '13', '16', '17'),
 ];
+// Quarantine clears the location tag and adds the Quarantined system tag, so a
+// bare `inArchive` (no location-group tag) matches it; All Mail excludes it.
+const quarantine = message(107, 'Harbor quarantine', '18');
+const archived = [...archivedVisible, quarantine];
 const allMail = [
-	...archived, message(102, 'Inbox control', '11'),
+	...archivedVisible, message(102, 'Inbox control', '11'),
 	...Array.from({ length: 49 }, (_, i) => message(101 - i, 'Harbor sent ' + i, '14')),
 ];
 const unfiltered = [
 	message(106, 'Harbor trash', '12', '13', '17'),
-	message(105, 'Harbor spam', '15', '13', '17'), ...allMail,
+	message(105, 'Harbor spam', '15', '13', '17'), ...allMail, quarantine,
 ];
 const delegated = [message(301, 'Team letter', '31')];
 
@@ -124,8 +129,8 @@ function gateway() {
 				if (failure === 'unavailable') return ['error', { type: 'serverFail' }, call];
 				if (failure === 'missing') return [method, { accountId, total: 0, position }, call];
 				let scope = rows;
-				if (accountId === '200' && filter.inAllMail) scope = allMail;
-				if (accountId === '200' && filter.inArchive) scope = archived;
+				if (accountId === '200' && filter.inAllMail) scope = scope.filter(row => allMail.includes(row));
+				if (accountId === '200' && filter.inArchive) scope = scope.filter(row => archived.includes(row));
 				const matches = scope.filter(row =>
 					(!filter.inMailbox || row.mailboxIds[filter.inMailbox]) &&
 					(!filter.text || row.subject?.includes(filter.text)));
@@ -213,7 +218,8 @@ describe('All Mail in the inbox', () => {
 		const sidebar = within(screen.getByRole('navigation'));
 		await fireEvent.click(sidebar.getByRole('button', { name: 'Archive' }));
 		await screen.findByText('Harbor archive');
-		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inArchive: true });
+		// Archive keeps the All Mail scope so quarantined mail (no location tag) stays hidden.
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inArchive: true, inAllMail: true });
 		expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '2');
 
 		const all = sidebar.getByRole('button', { name: 'All Mail' });
@@ -243,8 +249,7 @@ describe('All Mail in the inbox', () => {
 
 		await fireEvent.click(sidebar.getByRole('button', { name: 'Archive' }));
 		await waitFor(() => expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '2'));
-		expect(lastFilter()).toEqual({ inArchive: true });
-		expect(lastFilter()).not.toHaveProperty('inAllMail');
+		expect(lastFilter()).toEqual({ inArchive: true, inAllMail: true });
 
 		await fireEvent.click(sidebar.getByRole('button', { name: 'All Mail' }));
 		await waitFor(() => expect(lastFilter()).toEqual({ inAllMail: true }));
@@ -283,8 +288,7 @@ describe('All Mail in the inbox', () => {
 		const beforeArchiveWithSearch = api.requests('Email/query').length;
 		await fireEvent.click(sidebar.getByRole('button', { name: 'Archive' }));
 		await waitFor(() => expect(api.requests('Email/query').length).toBeGreaterThan(beforeArchiveWithSearch));
-		expect(lastFilter()).toEqual({ inArchive: true });
-		expect(lastFilter()).not.toHaveProperty('inAllMail');
+		expect(lastFilter()).toEqual({ inArchive: true, inAllMail: true });
 		const beforeAllMailWithSearch = api.requests('Email/query').length;
 		await fireEvent.click(sidebar.getByRole('button', { name: 'All Mail' }));
 		await waitFor(() => expect(api.requests('Email/query').length).toBeGreaterThan(beforeAllMailWithSearch));
@@ -292,6 +296,24 @@ describe('All Mail in the inbox', () => {
 
 		expect(api.requests('Email/set')).toHaveLength(0);
 		expect(api.requests('Mailbox/set')).toHaveLength(0);
+	});
+
+	it('hides a quarantined row from Archive and All Mail while keeping the tagless archive', async () => {
+		const api = gateway();
+		render(InboxPage);
+		await screen.findByText('Inbox control');
+		const sidebar = within(screen.getByRole('navigation'));
+		await fireEvent.click(sidebar.getByRole('button', { name: 'Archive' }));
+		await screen.findByText('Harbor archive');
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inArchive: true, inAllMail: true });
+		expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '2');
+		expect(screen.queryByText('Harbor quarantine')).not.toBeInTheDocument();
+
+		await fireEvent.click(sidebar.getByRole('button', { name: 'All Mail' }));
+		await screen.findByText('Inbox control');
+		expect(api.requests('Email/query').at(-1)?.filter).toEqual({ inAllMail: true });
+		expect(screen.getByRole('grid')).toHaveAttribute('aria-rowcount', '50');
+		expect(screen.queryByText('Harbor quarantine')).not.toBeInTheDocument();
 	});
 
 	it('keeps a user label named Archive inside All Mail instead of escaping to Trash and Spam', async () => {
