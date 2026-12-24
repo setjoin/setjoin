@@ -1770,6 +1770,7 @@ const zh: Record<string, string> = {
   "admin.webhooks_review.create_review_title": "创建前核对",
   "admin.webhooks_review.create_review_destination": "接收目标：{url}",
   "admin.webhooks_review.create_review_events": "事件范围：{events}",
+  "admin.webhooks_review.create_invalid": "服务器返回了无效的 Webhook 回执。您的草稿已保留；请先检查订阅列表再重试。",
   "admin.webhooks_review.receipt_destination": "接收目标",
   "admin.webhooks_review.receipt_scope": "范围",
   "admin.webhooks_review.receipt_status": "状态",

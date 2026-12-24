@@ -479,6 +479,52 @@ describe('admin webhooks workflows', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 
+	it('shows the loading state instead of the empty state while retrying a failed subscription refresh', async () => {
+		let listReads = 0;
+		let resolveRetry: (value: ReturnType<typeof response>) => void = () => {};
+		const retryPending = new Promise<ReturnType<typeof response>>((resolve) => {
+			resolveRetry = resolve;
+		});
+		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/webhooks' && !init) {
+				listReads += 1;
+				if (listReads === 1) return response([]);
+				if (listReads === 2) return response({ error: 'forbidden' }, false);
+				return retryPending;
+			}
+			if (path === '/admin/webhooks/events') return response(eventCatalog);
+			if (path === '/admin/webhooks' && init?.method === 'POST') {
+				return response({ id: 9, scope: 'self', secret: 'created-secret', url: 'https://new.example.test/hook' });
+			}
+			return response({});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		expect(await screen.findByText('No webhook subscriptions configured.')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New webhook' }));
+		const dialog = screen.getByRole('dialog', { name: 'New webhook' });
+		await fireEvent.input(within(dialog).getByLabelText('Destination URL'), { target: { value: 'https://new.example.test/hook' } });
+		await fireEvent.click(await within(dialog).findByRole('button', { name: 'user.created' }));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('Webhook subscriptions could not be loaded.');
+		expect(screen.queryByText('No webhook subscriptions configured.')).not.toBeInTheDocument();
+		expect(listReads).toBe(2);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('Loading subscriptions…')).toBeInTheDocument();
+		expect(screen.queryByText('No webhook subscriptions configured.')).not.toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+		resolveRetry(response([]));
+		expect(await screen.findByText('No webhook subscriptions configured.')).toBeInTheDocument();
+		expect(screen.queryByText('Loading subscriptions…')).not.toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(listReads).toBe(3);
+	});
+
 	it('exposes event chip pressed state, a selected count, and a pre-create review', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
 		grant();
@@ -622,6 +668,84 @@ describe('admin webhooks workflows', () => {
 		if (!receipt) throw new Error('creation receipt missing');
 		expect(await within(receipt).findByText('Active')).toBeInTheDocument();
 		expect(postCalls).toBe(2);
+	});
+
+	it.each([
+		{ label: 'an empty object', body: {} },
+		{ label: 'a missing id', body: { scope: 'self', secret: 'created-secret', url: 'https://bad-receipt.example.test/hook' } },
+		{ label: 'a missing secret', body: { id: 9, scope: 'self', url: 'https://bad-receipt.example.test/hook' } },
+		{ label: 'a zero id', body: { id: 0, scope: 'self', secret: 'created-secret', url: 'https://bad-receipt.example.test/hook' } },
+		{ label: 'an invalid scope', body: { id: 9, scope: 'domain', secret: 'created-secret', url: 'https://bad-receipt.example.test/hook' } },
+		{ label: 'an empty url', body: { id: 9, scope: 'self', secret: 'created-secret', url: '' } },
+		{ label: 'an array', body: [] }
+	])('rejects $label as a creation receipt without clearing the draft or issuing a receipt', async ({ body }) => {
+		const draftUrl = 'https://draft.example.test/hook';
+		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/webhooks' && !init) return response(currentSubscriptions);
+			if (path === '/admin/webhooks/events') return response(eventCatalog);
+			if (path === '/admin/webhooks' && init?.method === 'POST') return response(body);
+			return response({});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText('https://hooks.example.test/active');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New webhook' }));
+		const dialog = screen.getByRole('dialog', { name: 'New webhook' });
+		await fireEvent.input(within(dialog).getByLabelText('Destination URL'), { target: { value: draftUrl } });
+		await fireEvent.click(await within(dialog).findByRole('button', { name: 'user.created' }));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
+
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+			'The server returned an invalid webhook receipt. Your draft was kept; check the subscription list before retrying.'
+		);
+		expect(within(dialog).getByLabelText('Destination URL')).toHaveValue(draftUrl);
+		expect(within(dialog).getByRole('button', { name: 'user.created' })).toHaveAttribute('aria-pressed', 'true');
+		expect(within(dialog).getByText('Selected events: 1 of 4')).toBeInTheDocument();
+		expect(within(dialog).getByRole('group', { name: 'Review before creating' })).toHaveTextContent(draftUrl);
+		expect(within(dialog).queryByText('Webhook created.')).not.toBeInTheDocument();
+		expect(within(dialog).queryByText('created-secret')).not.toBeInTheDocument();
+		expect(within(dialog).getByRole('button', { name: 'Create' })).toBeEnabled();
+		expect(
+			api.fetch.mock.calls.filter(([path, init]) => path === '/admin/webhooks' && (init as RequestInit | undefined)?.method === 'POST')
+		).toHaveLength(1);
+	});
+
+	it('accepts a complete organization creation receipt and clears the reviewed draft', async () => {
+		const createdUrl = 'https://created.example.test/hook';
+		let postBody: unknown = null;
+		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/webhooks' && !init) return response(currentSubscriptions);
+			if (path === '/admin/webhooks/events') return response(eventCatalog);
+			if (path === '/admin/webhooks' && init?.method === 'POST') {
+				postBody = JSON.parse(String(init.body));
+				currentSubscriptions = [...currentSubscriptions, { id: 9, url: createdUrl, eventTypes: ['user.created'], isActive: true }];
+				return response({ id: 9, scope: 'organization', secret: 'valid-secret', url: createdUrl });
+			}
+			return response({});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await screen.findByText('https://hooks.example.test/active');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New webhook' }));
+		const dialog = screen.getByRole('dialog', { name: 'New webhook' });
+		await fireEvent.input(within(dialog).getByLabelText('Destination URL'), { target: { value: createdUrl } });
+		await fireEvent.click(await within(dialog).findByRole('button', { name: 'user.created' }));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
+
+		expect(await within(dialog).findByText('valid-secret')).toBeInTheDocument();
+		expect(within(dialog).getByText('Webhook created.')).toBeInTheDocument();
+		expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+		expect(within(dialog).getByLabelText('Destination URL')).toHaveValue('');
+		expect(within(dialog).getByRole('button', { name: 'user.created' })).toHaveAttribute('aria-pressed', 'false');
+		expect(within(dialog).queryByRole('group', { name: 'Review before creating' })).not.toBeInTheDocument();
+		const receipt = within(dialog).getByText('Status').closest('dl');
+		if (!receipt) throw new Error('creation receipt missing');
+		expect(within(receipt).getByText('Organization-wide')).toBeInTheDocument();
+		expect(within(receipt).getByText(createdUrl)).toBeInTheDocument();
+		expect(await within(receipt).findByText('Active')).toBeInTheDocument();
+		expect(postBody).toEqual({ url: createdUrl, eventTypes: ['user.created'] });
 	});
 
 	it('keeps the newer subscription list when an earlier read resolves late', async () => {

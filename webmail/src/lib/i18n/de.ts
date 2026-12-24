@@ -1870,6 +1870,7 @@ const de: Record<string, string> = {
   "admin.webhooks_review.create_review_title": "Vor dem Erstellen prüfen",
   "admin.webhooks_review.create_review_destination": "Ziel: {url}",
   "admin.webhooks_review.create_review_events": "Ereignisse: {events}",
+  "admin.webhooks_review.create_invalid": "Der Server hat eine ungültige Webhook-Bestätigung zurückgegeben. Ihr Entwurf wurde beibehalten; prüfen Sie die Abonnementliste, bevor Sie es erneut versuchen.",
   "admin.webhooks_review.receipt_destination": "Ziel",
   "admin.webhooks_review.receipt_scope": "Bereich",
   "admin.webhooks_review.receipt_status": "Status",

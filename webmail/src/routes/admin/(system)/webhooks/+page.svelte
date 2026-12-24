@@ -167,6 +167,22 @@
             (row.latencyMs == null || Number.isInteger(row.latencyMs));
     }
 
+    function isCreatedWebhookReceipt(value: unknown): value is {
+        id: number;
+        scope: 'self' | 'organization';
+        secret: string;
+        url: string;
+    } {
+        if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) return false;
+        const row = value as Record<string, unknown>;
+        return typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id >= 1 &&
+            (row.scope === 'self' || row.scope === 'organization') &&
+            typeof row.secret === 'string' && row.secret.length > 0 &&
+            typeof row.url === 'string' && row.url.length > 0;
+    }
+
     async function createWebhook() {
         if (createBusy || !createURL.trim() || createEvents.length === 0) return;
         createBusy = true;
@@ -182,19 +198,22 @@
                 createError = err.error || 'Failed to create';
                 return;
             }
-            const data: unknown = await res.json();
-            const payload = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
+            const data: unknown = await res.json().catch(() => null);
+            if (!isCreatedWebhookReceipt(data)) {
+                createError = t('admin.webhooks_review.create_invalid');
+                return;
+            }
             const receipt: CreatedReceipt = {
-                id: typeof payload.id === 'number' && Number.isSafeInteger(payload.id) ? payload.id : null,
-                url: typeof payload.url === 'string' && payload.url ? payload.url : createURL,
-                scope: typeof payload.scope === 'string' ? payload.scope : '',
+                id: data.id,
+                url: data.url,
+                scope: data.scope,
                 status: 'checking',
             };
-            createdSecret = typeof payload.secret === 'string' ? payload.secret : '';
+            createdSecret = data.secret;
             createdReceipt = receipt;
             createURL = ''; createEvents = [];
             const loaded = await loadSubscriptions();
-            const row = receipt.id === null ? undefined : loaded?.find((sub) => sub?.id === receipt.id);
+            const row = loaded?.find((sub) => sub?.id === receipt.id);
             createdReceipt = row
                 ? {
                     ...receipt,
@@ -388,15 +407,13 @@
                         <Button variant="ghost" size="sm" onclick={retrySubscriptions} disabled={loading}>{t('admin.webhooks_review.retry')}</Button>
                     </div>
                 {/if}
-                {#if !subscriptionsLoaded}
-                    {#if loading}
-                        <EmptyState title={t('admin.webhooks_review.list_loading')} />
-                    {/if}
-                {:else if subscriptions.length === 0}
+                {#if loading}
+                    <EmptyState title={t('admin.webhooks_review.list_loading')} />
+                {:else if subscriptionsLoaded && subscriptions.length === 0}
                     {#if !subscriptionError}
                         <EmptyState title="No webhook subscriptions configured." />
                     {/if}
-                {:else}
+                {:else if subscriptionsLoaded}
                     <div class="sj-table-wrap">
                     <table class="sj-table">
                         <thead><tr><th>URL</th><th>Events</th><th>Active</th><th></th></tr></thead>

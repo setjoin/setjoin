@@ -1073,7 +1073,12 @@ describe('admin feature registry UI', () => {
 		});
 		await fireEvent.click(frozenSubmit);
 
-		await waitFor(() => expect(api.set).toHaveBeenCalledWith('feature.imap', false, 'approved test change'));
+		await waitFor(() =>
+			expect(api.set.mock.calls).toEqual([
+				['feature.spf', true, 'reload registry while preview is open'],
+				['feature.imap', false, 'approved test change']
+			])
+		);
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 	});
 

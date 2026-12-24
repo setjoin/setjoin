@@ -1867,6 +1867,7 @@ const en: Record<string, string> = {
   "admin.webhooks_review.create_review_title": "Review before creating",
   "admin.webhooks_review.create_review_destination": "Destination: {url}",
   "admin.webhooks_review.create_review_events": "Events: {events}",
+  "admin.webhooks_review.create_invalid": "The server returned an invalid webhook receipt. Your draft was kept; check the subscription list before retrying.",
   "admin.webhooks_review.receipt_destination": "Destination",
   "admin.webhooks_review.receipt_scope": "Scope",
   "admin.webhooks_review.receipt_status": "Status",
