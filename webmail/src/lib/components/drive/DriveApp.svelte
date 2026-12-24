@@ -179,6 +179,7 @@
 			if (item.kind === 'folder') {
 				await navigateToFolder(item.id, item.name, [{ id: item.id, name: item.name }]);
 			} else {
+				listingLoading = true;
 				const targetSpaceId = item.spaceId;
 				const parentAccess = item.parentId === null ? null : await api.getNodeAccess(item.parentId);
 				const nextCaps = item.parentId === null
@@ -225,6 +226,8 @@
 				destroyTarget = null;
 			}
 			bannerError = driveErrorMessage(e);
+		} finally {
+			if (navListingGen === listingGen) listingLoading = false;
 		}
 	}
 
@@ -466,6 +469,8 @@
 			(spaceRevocationEpoch.get(targetSpaceId) ?? 0) !== revEpoch;
 		listingLoading = true;
 		folderNavError = '';
+		let resolvedName = name;
+		let resolvedTrail = targetTrail;
 		try {
 			let nextCaps: api.DriveCapability[];
 			if (id === null) {
@@ -474,7 +479,14 @@
 				nextCaps = knownCaps;
 			} else {
 				try {
-					nextCaps = (await api.getNodeAccess(id)).capabilities;
+					const nodeAccess = await api.getNodeAccess(id);
+					nextCaps = nodeAccess.capabilities;
+					if (nodeAccess.nodeName) {
+						resolvedName = nodeAccess.nodeName;
+						resolvedTrail = targetTrail.map((entry) =>
+							entry.id === id && entry.name === String(id) ? { ...entry, name: resolvedName } : entry
+						);
+					}
 				} catch (capErr) {
 					if (isStale()) return;
 					const capStatus = (capErr as { status?: unknown } | null)?.status;
@@ -500,7 +512,7 @@
 			fileVersionGen += 1;
 			currentFolderId = id;
 			currentFolderCapabilities = nextCaps;
-			confirmedFolderTrail = targetTrail;
+			confirmedFolderTrail = resolvedTrail;
 			pendingFolderTarget = null;
 			folderNavError = '';
 			listing = nextListing;
@@ -531,8 +543,8 @@
 				return;
 			}
 			// Keep the last confirmed location (D1) intact and show the D2 error + retry.
-			pendingFolderTarget = { id, name, trail: targetTrail };
-			folderNavError = t('drive.tree.folderLoadFailed', { name });
+			pendingFolderTarget = { id, name: resolvedName, trail: resolvedTrail };
+			folderNavError = t('drive.tree.folderLoadFailed', { name: resolvedName });
 		} finally {
 			if (gen === listingGen) listingLoading = false;
 		}
