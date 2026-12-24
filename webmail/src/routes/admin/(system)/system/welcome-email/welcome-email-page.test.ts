@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { authGeneration, bumpAuthGeneration, user } from '$lib/stores/auth';
+import { clearToasts, toasts } from '$lib/components/ui';
+import { endMailLogin, startFreshMailLogin } from '$lib/offline/personalSession';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), send: vi.fn() }));
 const nav = vi.hoisted(() => ({
@@ -46,12 +49,21 @@ describe('admin welcome email page', () => {
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
+		clearToasts();
+		authGeneration.set(0);
+		startFreshMailLogin();
 		nav.callbacks.length = 0;
 		api.get.mockResolvedValue(structuredClone(config));
 		api.put.mockResolvedValue(undefined);
 		api.send.mockResolvedValue(undefined);
 	});
-	afterEach(() => { vi.unstubAllGlobals(); resetStores(); });
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		clearToasts();
+		authGeneration.set(0);
+		endMailLogin();
+		resetStores();
+	});
 
 	it('edits locales, inserts placeholders, discards, and keyboard-navigates tabs', async () => {
 		await renderPage();
@@ -403,5 +415,136 @@ describe('admin welcome email page', () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 		expect(nav.goto).not.toHaveBeenCalled();
 		expect(window.location.href).toBe(hrefBefore);
+	});
+
+	// ── #905 P1: DPoP replay token rotation must not drop successful results ──
+	it('renders loaded config when only the access token rotates mid-load', async () => {
+		let resolveGet!: (value: unknown) => void;
+		api.get.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveGet = resolve;
+			})
+		);
+		await renderAsUser(Page, {}, { userId: 1, email: 'admin@example.test', isAdmin: true });
+		grant();
+		await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1));
+
+		bumpAuthGeneration();
+		resolveGet(structuredClone(config));
+
+		expect(await screen.findByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(config.locales.en.body_text);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText('Could not load welcome email settings. Try again.')).toBeNull();
+	});
+
+	it('shows the saved toast when only the access token rotates mid-save', async () => {
+		await renderPage();
+		await fireEvent.input(screen.getByLabelText('Subject'), {
+			target: { value: 'Rotation-safe welcome' }
+		});
+		await fireEvent.input(screen.getByLabelText('Body (plain text)'), {
+			target: { value: 'Rotation-safe body' }
+		});
+
+		let resolvePut!: () => void;
+		api.put.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolvePut = resolve;
+			})
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+
+		bumpAuthGeneration();
+		resolvePut();
+
+		await waitFor(() =>
+			expect(toasts.some((item) => item.message === 'Welcome email saved')).toBe(true)
+		);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled());
+	});
+
+	it('shows the test-accepted toast when only the access token rotates mid-send', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: /^German/ }));
+		await fireEvent.input(screen.getByLabelText('Subject'), {
+			target: { value: 'Willkommen Test' }
+		});
+		await fireEvent.input(screen.getByLabelText('Body (plain text)'), {
+			target: { value: 'Hallo Test' }
+		});
+
+		let resolveSend!: () => void;
+		api.send.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolveSend = resolve;
+			})
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+		await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
+
+		bumpAuthGeneration();
+		resolveSend();
+
+		await waitFor(() =>
+			expect(
+				toasts.some(
+					(item) =>
+						item.message === 'Test email in German accepted for admin@example.test.'
+				)
+			).toBe(true)
+		);
+	});
+
+	it('reports an explicit load error instead of an empty form when the login changes mid-load', async () => {
+		let resolveGet!: (value: unknown) => void;
+		api.get.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveGet = resolve;
+			})
+		);
+		await renderAsUser(Page, {}, { userId: 1, email: 'admin@example.test', isAdmin: true });
+		grant();
+		await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1));
+
+		endMailLogin();
+		user.set(null);
+		resolveGet(structuredClone(config));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Could not load welcome email settings. Try again.');
+		expect(screen.queryByLabelText('Subject')).toBeNull();
+	});
+
+	it('discards an in-flight save without a toast or saved snapshot after a real logout', async () => {
+		await renderPage();
+		await fireEvent.input(screen.getByLabelText('Subject'), {
+			target: { value: 'Logout draft subject' }
+		});
+		await fireEvent.input(screen.getByLabelText('Body (plain text)'), {
+			target: { value: 'Logout draft body' }
+		});
+
+		let resolvePut!: () => void;
+		api.put.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolvePut = resolve;
+			})
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+		expect(screen.getByRole('button', { name: 'Saving…' })).toHaveAttribute('aria-busy', 'true');
+
+		endMailLogin();
+		user.set(null);
+		resolvePut();
+
+		await waitFor(() =>
+			expect(screen.getByRole('button', { name: 'Save' })).toHaveAttribute('aria-busy', 'false')
+		);
+		expect(toasts.some((item) => item.message === 'Welcome email saved')).toBe(false);
+		expect(screen.getByLabelText('Subject')).toHaveValue('Logout draft subject');
+		expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
 	});
 });

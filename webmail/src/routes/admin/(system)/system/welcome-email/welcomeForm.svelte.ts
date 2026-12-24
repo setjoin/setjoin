@@ -15,11 +15,11 @@ import { get } from 'svelte/store';
 import { t } from '$lib/i18n';
 import {
 	adminPermissions,
-	authGeneration,
 	authIdentity,
 	hasPermission,
 	user
 } from '$lib/stores/auth';
+import { captureMailLogin } from '$lib/offline/personalSession';
 
 export const LOCALES = ['en', 'zh', 'de'] as const;
 export type LocaleId = (typeof LOCALES)[number];
@@ -240,7 +240,7 @@ export type WelcomeOperation = 'load' | 'save' | 'test';
 type WelcomeGuard = () => boolean;
 interface WelcomeAuthSnapshot {
 	owner: string;
-	generation: number;
+	sameLogin: () => boolean;
 	canConfigure: boolean;
 }
 
@@ -248,17 +248,18 @@ function captureAuth(): WelcomeAuthSnapshot {
 	const currentUser = get(user);
 	return {
 		owner: currentUser ? authIdentity(currentUser) : '',
-		generation: get(authGeneration),
+		sameLogin: captureMailLogin(),
 		canConfigure: hasPermission(get(adminPermissions), 'system.config')
 	};
 }
 
 function sameAuth(snapshot: WelcomeAuthSnapshot, includePermission: boolean): boolean {
-	const current = captureAuth();
+	const currentUser = get(user);
 	return (
-		current.owner === snapshot.owner &&
-		current.generation === snapshot.generation &&
-		(!includePermission || current.canConfigure === snapshot.canConfigure)
+		(currentUser ? authIdentity(currentUser) : '') === snapshot.owner &&
+		snapshot.sameLogin() &&
+		(!includePermission ||
+			hasPermission(get(adminPermissions), 'system.config') === snapshot.canConfigure)
 	);
 }
 
@@ -346,7 +347,11 @@ export class WelcomeForm {
 		try {
 			const got = normalizeConfig(await adminGetWelcomeEmail());
 			if (seq !== this.loadSeq) return;
-			if (!sameAuth(auth, false) || (guard && !guard())) return;
+			if (!sameAuth(auth, false) || (guard && !guard())) {
+				// Do not leave an empty form looking like a successful load.
+				this.loadError = t('admin.welcome_review.load_failed');
+				return;
+			}
 			if (revision !== this.revision) return;
 			const fresh = this.snapshot(got);
 			this.cfg = fresh;
@@ -359,7 +364,10 @@ export class WelcomeForm {
 			this.testErrorLocale = null;
 		} catch (e) {
 			if (seq !== this.loadSeq) return;
-			if (!sameAuth(auth, false) || (guard && !guard())) return;
+			if (!sameAuth(auth, false) || (guard && !guard())) {
+				this.loadError = t('admin.welcome_review.load_failed');
+				return;
+			}
 			this.loadError = welcomeErrorMessage('load', e);
 		} finally {
 			if (seq === this.loadSeq) this.loading = false;

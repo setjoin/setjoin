@@ -312,6 +312,7 @@ describe('/settings/rules', () => {
 		expect(alert).toHaveTextContent(t('rules.readFailed'));
 		const retry = screen.getByRole('button', { name: t('common.retry') });
 		expect(retry).toBeVisible();
+		await waitFor(() => expect(retry).toHaveFocus());
 
 		await fireEvent.click(retry);
 		await waitFor(() => expect(api.listRules).toHaveBeenCalledTimes(2));

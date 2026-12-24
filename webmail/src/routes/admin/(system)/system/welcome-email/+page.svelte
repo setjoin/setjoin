@@ -3,8 +3,9 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { t, locale } from '$lib/i18n';
-	import { user, adminPermissions, hasPermission, authGeneration, authIdentity } from '$lib/stores/auth';
+	import { user, adminPermissions, hasPermission, authIdentity } from '$lib/stores/auth';
 	import { jmapSession } from '$lib/stores/session';
+	import { captureMailLogin } from '$lib/offline/personalSession';
 	import { Card, Button, Badge, Tooltip, Dialog, showToast } from '$lib/components/ui';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
@@ -48,7 +49,6 @@
 		typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform ?? '')
 	);
 	const currentOwner = $derived($user ? authIdentity($user) : '');
-	const currentGeneration = $derived($authGeneration);
 	const canConfigure = $derived(hasPermission($adminPermissions, 'system.config'));
 	const currentLocale = $derived($locale);
 
@@ -202,18 +202,18 @@
 	}
 
 	// ── Save / test / discard ──
-	type AccessSnapshot = { owner: string; generation: number; permitted: boolean };
+	type AccessSnapshot = { owner: string; sameLogin: () => boolean; permitted: boolean };
 
 	function captureAccess(): AccessSnapshot {
 		return {
 			owner: currentOwner,
-			generation: currentGeneration,
+			sameLogin: captureMailLogin(),
 			permitted: canConfigure
 		};
 	}
 
 	function sameAccessIdentity(snapshot: AccessSnapshot): boolean {
-		return !disposed && currentOwner === snapshot.owner && currentGeneration === snapshot.generation;
+		return !disposed && currentOwner === snapshot.owner && snapshot.sameLogin();
 	}
 
 	function mutationAccessValid(snapshot: AccessSnapshot): boolean {

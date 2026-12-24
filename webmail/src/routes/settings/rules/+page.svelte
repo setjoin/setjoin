@@ -415,6 +415,14 @@
 		fallback?.focus();
 	}
 
+	async function focusPageError() {
+		await tick();
+		const target =
+			document.querySelector<HTMLElement>('.sj-rules-page [data-testid="rules-retry-btn"]') ??
+			document.querySelector<HTMLElement>('.sj-rules-page [role="alert"]');
+		target?.focus();
+	}
+
 	function requestDelete(r: UserRule, event: MouseEvent) {
 		const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
 		if (saving || applyBusy || applyDraft || deletePrompt) return;
@@ -476,6 +484,7 @@
 			// so the page alert and Retry path are immediately visible.
 			deletePrompt = null;
 			deleteError = '';
+			await focusPageError();
 			return;
 		}
 		deleteError = error;
@@ -609,7 +618,7 @@
 	</div>
 
 	{#if error && !deletePrompt}
-		<p class="sj-rules-error" role="alert">{error}</p>
+		<p class="sj-rules-error" role="alert" tabindex="-1">{error}</p>
 	{/if}
 
 	{#if form}
@@ -679,7 +688,7 @@
 	{:else if loading}
 		<div class="sj-rules-loading"><Spinner size={20} label={t('rules.loading')} /></div>
 	{:else if loadFailed}
-		<Button variant="secondary" onclick={() => load()}>{t('common.retry')}</Button>
+		<Button variant="secondary" data-testid="rules-retry-btn" onclick={() => load()}>{t('common.retry')}</Button>
 	{:else if rules.length === 0}
 		<EmptyState title={t('rules.empty')} />
 	{:else}

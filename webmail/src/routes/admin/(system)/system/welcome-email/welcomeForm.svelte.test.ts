@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { WelcomeEmailConfig } from '$lib/admin/client';
 
 // ── admin client mocks (established seam — see emailActionStore.svelte.test.ts) ──
@@ -23,6 +23,9 @@ import {
 	localeStatus,
 	emptyLocale
 } from './welcomeForm.svelte';
+import { authGeneration, bumpAuthGeneration, user } from '$lib/stores/auth';
+import { jmapSession } from '$lib/stores/session';
+import { endMailLogin, startFreshMailLogin } from '$lib/offline/personalSession';
 
 function cfgWith(en: { subject?: string; body_text?: string; body_html?: string }): WelcomeEmailConfig {
 	return {
@@ -401,5 +404,150 @@ describe('WelcomeForm.save + sendTest', () => {
 		expect(form.isDirty).toBe(true);
 		expect(sent.locales.en.body_text).toBe('Synthetic submitted body 6c1a');
 		expect(adminTestSendWelcomeEmail).not.toHaveBeenCalled();
+	});
+});
+
+// ── #905 P1: token rotation (bumpAuthGeneration) is not an auth change ──
+describe('WelcomeForm auth fence (#905)', () => {
+	function grantWelcomeConfig() {
+		jmapSession.set({
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['system'], permissions: ['system.config'] }
+				}
+			}
+		} as never);
+		user.set({ email: 'admin@example.test', userId: 1, isAdmin: true, hasMailbox: true });
+	}
+
+	beforeEach(() => {
+		authGeneration.set(0);
+		startFreshMailLogin();
+		grantWelcomeConfig();
+	});
+
+	afterEach(() => {
+		authGeneration.set(0);
+		user.set(null);
+		jmapSession.set(null);
+		endMailLogin();
+	});
+
+	it('lands loaded config when only the access token rotates mid-load', async () => {
+		let resolveGet!: (value: WelcomeEmailConfig) => void;
+		adminGetWelcomeEmail.mockReturnValueOnce(
+			new Promise<WelcomeEmailConfig>((resolve) => {
+				resolveGet = resolve;
+			})
+		);
+		const form = new WelcomeForm();
+		const loading = form.load();
+		expect(adminGetWelcomeEmail).toHaveBeenCalledTimes(1);
+
+		bumpAuthGeneration();
+		resolveGet(cfgWith({ subject: 'Rotation-safe subject', body_text: 'Rotation-safe body' }));
+		await loading;
+
+		expect(form.loading).toBe(false);
+		expect(form.loadError).toBe('');
+		expect(form.cfg.locales.en.subject).toBe('Rotation-safe subject');
+		expect(form.cfg.locales.en.body_text).toBe('Rotation-safe body');
+		expect(form.isDirty).toBe(false);
+	});
+
+	it('advances the saved snapshot when only the access token rotates mid-save', async () => {
+		adminGetWelcomeEmail.mockResolvedValue(cfgWith({ subject: 'Original', body_text: 'Body' }));
+		const form = new WelcomeForm();
+		await form.load();
+		form.setField('subject', 'Rotation-safe save');
+
+		let resolvePut!: () => void;
+		adminPutWelcomeEmail.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolvePut = resolve;
+			})
+		);
+		const saving = form.save();
+		expect(adminPutWelcomeEmail).toHaveBeenCalledTimes(1);
+
+		bumpAuthGeneration();
+		resolvePut();
+		expect(await saving).toBe(true);
+
+		expect(form.saving).toBe(false);
+		expect(form.isDirty).toBe(false);
+		expect(form.saved.locales.en.subject).toBe('Rotation-safe save');
+	});
+
+	it('accepts a test send when only the access token rotates mid-send', async () => {
+		adminGetWelcomeEmail.mockResolvedValue(cfgWith({ subject: 'Original', body_text: 'Body' }));
+		const form = new WelcomeForm();
+		await form.load();
+		form.activeLocale = 'de';
+		form.setField('subject', 'Willkommen', 'de');
+		form.setField('body_text', 'Hallo', 'de');
+
+		let resolveSend!: () => void;
+		adminTestSendWelcomeEmail.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolveSend = resolve;
+			})
+		);
+		const sending = form.sendTest();
+		expect(adminTestSendWelcomeEmail).toHaveBeenCalledTimes(1);
+
+		bumpAuthGeneration();
+		resolveSend();
+		await sending;
+
+		expect(form.testing).toBe(false);
+		expect(form.testError).toBe('');
+		expect(form.testSubmittedLocale).toBe('de');
+	});
+
+	it('still discards a load after a real account switch and reports an explicit load error', async () => {
+		adminGetWelcomeEmail.mockResolvedValueOnce(cfgWith({ subject: 'Existing', body_text: 'Body' }));
+		const form = new WelcomeForm();
+		await form.load();
+
+		let resolveGet!: (value: WelcomeEmailConfig) => void;
+		adminGetWelcomeEmail.mockReturnValueOnce(
+			new Promise<WelcomeEmailConfig>((resolve) => {
+				resolveGet = resolve;
+			})
+		);
+		const reloading = form.load();
+		endMailLogin();
+		user.set({ email: 'other@example.test', userId: 2, isAdmin: true, hasMailbox: true });
+		resolveGet(cfgWith({ subject: 'Other account', body_text: 'Other body' }));
+		await reloading;
+
+		expect(form.loading).toBe(false);
+		expect(form.cfg.locales.en.subject).toBe('Existing');
+		expect(form.saved.locales.en.subject).toBe('Existing');
+		expect(form.loadError.trim()).not.toBe('');
+	});
+
+	it('still rejects a save after a real logout and keeps edits dirty', async () => {
+		adminGetWelcomeEmail.mockResolvedValue(cfgWith({ subject: 'Original', body_text: 'Body' }));
+		const form = new WelcomeForm();
+		await form.load();
+		form.setField('subject', 'Logout draft');
+
+		let resolvePut!: () => void;
+		adminPutWelcomeEmail.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolvePut = resolve;
+			})
+		);
+		const saving = form.save();
+		endMailLogin();
+		user.set(null);
+		resolvePut();
+
+		expect(await saving).toBe(false);
+		expect(form.saving).toBe(false);
+		expect(form.isDirty).toBe(true);
+		expect(form.saved.locales.en.subject).toBe('Original');
 	});
 });
