@@ -309,12 +309,22 @@ describe.each(requestModes)("adminUserList %s", (_mode, request) => {
 });
 
 describe.each(requestModes)("adminMailboxList %s", (_mode, request) => {
-  it("returns valid rows and preserves the GET request", async () => {
-    const rows = [mailbox, { ...mailbox, id: 12, userId: null, email: "shared@example.test", isPrimary: false }];
+  it("returns valid owner-scoped rows and preserves the GET request", async () => {
+    const rows = [
+      { ...mailbox, userId: 7 },
+      { ...mailbox, id: 12, userId: 7, email: "secondary@example.test", isPrimary: false },
+    ];
     const fetchMock = stubFetch(wire(rows));
     await expect(adminMailboxList("sample", 7, request)).resolves.toEqual(rows);
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/admin/mailboxes?q=sample&user_id=7");
     expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
+  });
+
+  it("allows nullable userId for unfiltered shared/retained mailbox listings", async () => {
+    const rows = [{ ...mailbox, id: 12, userId: null, email: "shared@example.test", isPrimary: false }];
+    const fetchMock = stubFetch(wire(rows));
+    await expect(adminMailboxList("sample", undefined, request)).resolves.toEqual(rows);
+    expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain("user_id=");
   });
 
   it.each([
