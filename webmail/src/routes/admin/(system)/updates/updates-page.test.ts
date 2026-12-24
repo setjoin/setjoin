@@ -307,13 +307,44 @@ describe('client updates page', () => {
 		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
 	});
 
-	it('rejects unsafe integer device IDs instead of deduplicating colliding i64 values', async () => {
+	it('keeps unsafe integer device IDs instead of rejecting the page or deduplicating collisions', async () => {
+		const bigA = Number.MAX_SAFE_INTEGER + 1;
+		const bigB = Number.MAX_SAFE_INTEGER + 2;
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
-			? response(summaryOnly(1))
-			: response({ devices: [{ ...device(1), id: Number.MAX_SAFE_INTEGER + 1 }], limit: 50, offset: 0 }));
+			? response(summaryOnly(2))
+			: response({
+				devices: [
+					{ ...device(1), id: bigA, name: 'Big Device A' },
+					{ ...device(2), id: bigB, name: 'Big Device B' },
+				],
+				limit: 50,
+				offset: 0,
+			}));
 		await renderAsUser(Page, {}, { isAdmin: true });
-		expect(await screen.findByRole('alert')).toBeInTheDocument();
-		expect(screen.queryByText('Device 1')).not.toBeInTheDocument();
+		expect(await screen.findByText('Big Device A')).toBeInTheDocument();
+		expect(screen.getByText('Big Device B')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('drops the stale summary total from the range label once pagination ends short of it', async () => {
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(101));
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			const count = offset < 100 ? 50 : 0;
+			return response({
+				devices: Array.from({ length: count }, (_, index) => device(offset + index + 1)),
+				limit: 50,
+				offset,
+			});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 100')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		await waitFor(() => expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument());
+		expect(screen.getByText('Showing 1–100')).toBeInTheDocument();
+		expect(screen.queryByText('Showing 1–100 of 101')).not.toBeInTheDocument();
 	});
 
 	it('treats a malformed devices response as an error rather than an empty fleet', async () => {
@@ -519,7 +550,7 @@ describe('client updates page', () => {
 		expect(await screen.findByText('Device 120')).toBeInTheDocument();
 		expect(requested[2]).toBe('/admin/updates/devices?limit=50&offset=100');
 		expect(container.querySelectorAll('tbody tr')).toHaveLength(95);
-		expect(screen.getByText('Showing 1–95 of 120')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–95')).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
 	});
 
@@ -585,7 +616,8 @@ describe('client updates page', () => {
 			'/admin/updates/devices?limit=50&offset=0',
 			'/admin/updates/devices?limit=50&offset=50',
 		]);
-		expect(screen.getByText('Showing 1–50 of 120')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–50')).toBeInTheDocument();
+		expect(screen.queryByText('Showing 1–50 of 120')).not.toBeInTheDocument();
 	});
 
 	it('keeps the device range on its loaded snapshot when the summary total shrinks and refreshes the list from scratch', async () => {

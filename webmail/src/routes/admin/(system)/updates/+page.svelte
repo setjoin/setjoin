@@ -79,7 +79,7 @@
 		for (const item of raw) {
 			if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
 			const device = item as Record<string, unknown>;
-			if (!Number.isSafeInteger(device.id)) return null;
+			if (typeof device.id !== 'number' || !Number.isFinite(device.id)) return null;
 			if (
 				typeof device.name !== 'string' ||
 				typeof device.platform !== 'string' ||
@@ -162,11 +162,15 @@
 			let duplicates = reset ? 0 : duplicateDeviceCount;
 			const unique: DeviceInfo[] = [];
 			for (const device of parsed) {
-				if (seen.has(device.id)) {
-					duplicates += 1;
-					continue;
+				// Only deduplicate exact safe integers so distinct i64 IDs above
+				// Number.MAX_SAFE_INTEGER can never collide or be silently dropped.
+				if (Number.isSafeInteger(device.id)) {
+					if (seen.has(device.id)) {
+						duplicates += 1;
+						continue;
+					}
+					seen.add(device.id);
 				}
-				seen.add(device.id);
 				unique.push(device);
 			}
 			seenDeviceIds = seen;
@@ -225,7 +229,7 @@
 		if (devices.length === 0) return '';
 		const from = 1;
 		const to = devices.length;
-		if (devicesSnapshotTotal !== null) {
+		if (devicesSnapshotTotal !== null && !(devicesExhausted && devices.length < devicesSnapshotTotal)) {
 			const total = Math.max(devicesSnapshotTotal, devices.length);
 			return t('admin.updates.range_known', {
 				from: String(from),
