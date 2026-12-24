@@ -77,6 +77,7 @@ async function confirmApplyAll() {
 describe('email address policy workflows', () => {
 	beforeEach(() => {
 		resetStores();
+		sessionStorage.clear();
 		vi.clearAllMocks();
 		api.list.mockResolvedValue(policies);
 		api.create.mockResolvedValue({ id: 13 });
@@ -265,7 +266,7 @@ describe('email address policy workflows', () => {
 	});
 
 	it('surfaces enqueue and terminal apply-job failures', async () => {
-		api.apply.mockRejectedValueOnce(new Error('queue unavailable'));
+		api.apply.mockRejectedValueOnce(Object.assign(new Error('queue unavailable'), { status: 400 }));
 		await renderPage();
 		await confirmApplyAll();
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not start apply');
@@ -568,6 +569,9 @@ describe('email address policy workflows', () => {
 			pending.resolve({ jobId: 55 });
 			await vi.advanceTimersByTimeAsync(2000);
 			expect(api.status).not.toHaveBeenCalled();
+			const keys = Object.keys(sessionStorage).filter((k) => k.startsWith('setjoin:eap-apply:'));
+			expect(keys.length).toBe(1);
+			expect(JSON.parse(sessionStorage.getItem(keys[0])!)).toMatchObject({ jobId: 55, status: 'running' });
 		} finally {
 			vi.useRealTimers();
 		}

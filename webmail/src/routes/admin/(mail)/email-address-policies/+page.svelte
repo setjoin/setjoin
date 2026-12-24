@@ -125,6 +125,7 @@
 	let applyPollSeq = 0;
 	let applyConfirm = $state<{ policyId: number | null; policy: EmailAddressPolicy | null } | null>(null);
 	let destroyed = false;
+	let authTornDown = false;
 	const canWrite = $derived(hasPermission($adminPermissions, 'identity.write'));
 	const applyLocked = $derived(applyStatus === 'enqueueing' || applyStatus === 'running' || applyStatus === 'statusUnknown');
 	const applyPanelIsError = $derived(
@@ -202,6 +203,7 @@
 	onMount(() => {
 		hydrateApplyState();
 		teardownApplyAuth = registerAuthSessionTeardown(() => {
+			authTornDown = true;
 			if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
 			applyPollSeq += 1;
 			clearPersistedApplyState();
@@ -623,6 +625,7 @@
 	// ── DR4 + DR2: apply flow ──
 	function requestApply(policyId: number | null, policy: EmailAddressPolicy | null = null) {
 		if (!canWrite || applyLocked) return;
+		if (policyId === null && (loading || Boolean(listError))) return;
 		if (policyId !== null && showEditor && editorDirty) return;
 		applyConfirm = { policyId, policy };
 	}
@@ -634,6 +637,7 @@
 	function confirmApply() {
 		if (!canWrite || !applyConfirm || applyLocked) return;
 		const { policyId } = applyConfirm;
+		if (policyId === null && (loading || Boolean(listError))) return;
 		applyConfirm = null;
 		startApply(policyId);
 	}
@@ -653,11 +657,33 @@
 	}
 
 	async function enqueueApply(policyId: number | null) {
+		const storageKey = applyStorageKey();
+		const capturedPolicyId = policyId;
+		const capturedPolicyName = applyPolicyName;
+		const writeDetached = (payload: PersistedApplyState) => {
+			if (authTornDown || !storageKey || typeof sessionStorage === 'undefined') return;
+			try { sessionStorage.setItem(storageKey, JSON.stringify(payload)); } catch { /* quota ignored */ }
+		};
 		try {
 			const res = (await adminApplyEAPolicy(policyId ?? undefined)) as { jobId?: unknown } | null | undefined;
-			if (destroyed || applyStatus !== 'enqueueing') return;
 			const jobId = res?.jobId;
-			if (typeof jobId !== 'number' || !Number.isSafeInteger(jobId) || jobId <= 0) {
+			const validJobId = typeof jobId === 'number' && Number.isSafeInteger(jobId) && jobId > 0;
+			if (destroyed) {
+				if (!authTornDown) {
+					writeDetached({
+						jobId: validJobId ? jobId : null,
+						policyId: capturedPolicyId,
+						policyName: capturedPolicyName,
+						status: validJobId ? 'running' : 'statusUnknown',
+						error: '',
+						applied: 0,
+						total: null,
+					});
+				}
+				return;
+			}
+			if (applyStatus !== 'enqueueing') return;
+			if (!validJobId) {
 				// Server may have accepted the enqueue despite a malformed receipt; lock resubmission.
 				applyStatus = 'statusUnknown';
 				applyError = '';
@@ -670,14 +696,30 @@
 			persistApplyState();
 			schedulePoll(jobId);
 		} catch (e) {
-			if (destroyed || applyStatus !== 'enqueueing') return;
 			const status =
 				e && typeof e === 'object' && 'status' in e && typeof (e as { status: unknown }).status === 'number'
 					? (e as { status: number }).status
 					: null;
 			// Only definite 4xx rejections are safe to treat as not-accepted; lost/5xx stay locked.
-			applyStatus = status !== null && status >= 400 && status < 500 ? 'enqueueFailed' : 'statusUnknown';
-			applyError = parseError(e).message;
+			const nextStatus: ApplyStatus = status !== null && status >= 400 && status < 500 ? 'enqueueFailed' : 'statusUnknown';
+			const nextError = parseError(e).message;
+			if (destroyed) {
+				if (!authTornDown) {
+					writeDetached({
+						jobId: null,
+						policyId: capturedPolicyId,
+						policyName: capturedPolicyName,
+						status: nextStatus,
+						error: nextError,
+						applied: 0,
+						total: null,
+					});
+				}
+				return;
+			}
+			if (applyStatus !== 'enqueueing') return;
+			applyStatus = nextStatus;
+			applyError = nextError;
 			persistApplyState();
 		}
 	}
@@ -791,6 +833,7 @@
 			requestApply(applyPolicyId, policy);
 			return;
 		}
+		if (loading || Boolean(listError)) return;
 		requestApply(null, null);
 	}
 
@@ -1306,7 +1349,7 @@
 		<p class="sj-hint">{t('admin.eap.apply_confirm_consequence')}</p>
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite}>{t('admin.eap.apply_confirm_action')}</Button>
+		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || (confirm.policyId === null && (loading || Boolean(listError)))}>{t('admin.eap.apply_confirm_action')}</Button>
 		<Button variant="ghost" onclick={cancelApplyConfirm}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
