@@ -20,8 +20,6 @@ const statsPayload = {
 		{ domain: 'example.com', pass: 8, fail: 1, policy: 'reject' },
 		{ domain: 'mail.example.org', pass: 2, fail: 2, policy: 'quarantine' },
 		{ domain: 'legacy.example', pass: 1, fail: 0, policy: 'none' },
-		// Missing policy falls back to the neutral 'none' label.
-		{ domain: 'unsigned.example', pass: 1, fail: 1 },
 		// Unrecognized policy still renders, with the neutral variant.
 		{ domain: 'odd.example', pass: 0, fail: 0, policy: 'mystery' },
 	],
@@ -36,8 +34,8 @@ const trendPayload = {
 
 const failuresPayload = {
 	failures: [
-		{ time: '2026-09-15T10:30:00Z', from: 'spoof@bad.example', spf: 'fail', dkim: 'none', dmarc: 'fail' },
-		{ time: '2026-09-15T11:00:00Z', from: 'phish@worse.example', spf: 'softfail', dkim: 'pass', dmarc: 'fail' },
+		{ time: '2026-09-15T10:30:00Z', from: 'spoof@bad.example', spf: 'fail', dkim: 'none', dmarc: 'fail', details: '' },
+		{ time: '2026-09-15T11:00:00Z', from: 'phish@worse.example', spf: 'softfail', dkim: 'pass', dmarc: 'fail', details: '' },
 	],
 };
 
@@ -53,7 +51,7 @@ const secondStats = {
 const secondTrend = { days: [{ date: '2026-09-20', pass: 9, fail: 3, none: 1 }] };
 const secondFailures = {
 	failures: [
-		{ time: '2026-09-20T12:00:00Z', from: 'second@bad.example', spf: 'fail', dkim: 'fail', dmarc: 'fail' },
+		{ time: '2026-09-20T12:00:00Z', from: 'second@bad.example', spf: 'fail', dkim: 'fail', dmarc: 'fail', details: '' },
 	],
 };
 
@@ -108,17 +106,14 @@ describe('admin DMARC monitor page', () => {
 		expect(screen.getByText('4')).toBeInTheDocument();
 		expect(screen.getByText('3')).toBeInTheDocument();
 
-		// Every domain row renders, including missing and unknown policies
-		// ('none' appears for the explicit policy and the missing-policy fallback).
+		// Every domain row renders, including an unknown policy with the neutral variant.
 		expect(screen.getByText('mail.example.org')).toBeInTheDocument();
 		expect(screen.getByText('legacy.example')).toBeInTheDocument();
-		expect(screen.getByText('unsigned.example')).toBeInTheDocument();
 		expect(screen.getByText('odd.example')).toBeInTheDocument();
 		expect(screen.getByText('reject')).toBeInTheDocument();
 		expect(screen.getByText('quarantine')).toBeInTheDocument();
-		// Two policy badges default to 'none' (explicit + missing policy) and the
-		// first failure row reports dkim: 'none'.
-		expect(screen.getAllByText('none')).toHaveLength(3);
+		// The explicit 'none' policy badge and the first failure row's dkim: 'none'.
+		expect(screen.getAllByText('none')).toHaveLength(2);
 		expect(screen.getByText('mystery')).toBeInTheDocument();
 
 		// Trend chart: max day total is 8, so bar heights scale to (value/8*80)px.
@@ -593,6 +588,154 @@ describe('admin DMARC monitor page', () => {
 		expect(liveScope().getByText(/Last successful read/).textContent).toBe(before);
 		expect(liveScope().queryByText('1.5')).not.toBeInTheDocument();
 	});
+
+	it('rejects a live refresh domain missing policy while preserving confirmed data and lastSuccessAt', async () => {
+		const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(43 as never);
+		vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+		let now = 1_700_000_000_000;
+		vi.spyOn(Date, 'now').mockImplementation(() => now);
+		const { container } = render(DmarcPage);
+		await screen.findByText('example.com');
+		const liveScope = () => within(section(container, 'live'));
+		const before = liveScope().getByText(/Last successful read/).textContent;
+
+		now += 60_000;
+		api.adminFetch.mockImplementation(
+			dispatcher(
+				res({
+					...statsPayload,
+					byDomain: [{ domain: 'missing-policy.example', pass: 1, fail: 1 }],
+				}),
+				res(failuresPayload),
+				res(trendPayload),
+			),
+		);
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
+		const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
+		tick();
+
+		await waitFor(() =>
+			expect(within(section(container, 'live')).getByRole('alert')).toHaveTextContent(
+				'Unexpected DMARC response from the server.',
+			),
+		);
+		expect(liveScope().getByText('example.com')).toBeInTheDocument();
+		expect(liveScope().queryByText('missing-policy.example')).not.toBeInTheDocument();
+		expect(liveScope().getByText(/Last successful read/).textContent).toBe(before);
+	});
+
+	it('rejects a failures refresh missing details while preserving confirmed data and lastSuccessAt', async () => {
+		const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(47 as never);
+		vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+		let now = 1_700_000_000_000;
+		vi.spyOn(Date, 'now').mockImplementation(() => now);
+		const { container } = render(DmarcPage);
+		await screen.findByText('spoof@bad.example');
+		const failuresScope = () => within(section(container, 'failures'));
+		const before = failuresScope().getByText(/Last successful read/).textContent;
+
+		now += 60_000;
+		api.adminFetch.mockImplementation(
+			dispatcher(
+				res(statsPayload),
+				res({
+					failures: [
+						{
+							time: '2026-09-20T12:00:00Z',
+							from: 'missing-details@bad.example',
+							spf: 'fail',
+							dkim: 'fail',
+							dmarc: 'fail',
+						},
+					],
+				}),
+				res(trendPayload),
+			),
+		);
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
+		const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
+		tick();
+
+		await waitFor(() =>
+			expect(within(section(container, 'failures')).getByRole('alert')).toHaveTextContent(
+				'Unexpected DMARC response from the server.',
+			),
+		);
+		expect(failuresScope().getByText('spoof@bad.example')).toBeInTheDocument();
+		expect(failuresScope().queryByText('missing-details@bad.example')).not.toBeInTheDocument();
+		expect(failuresScope().getByText(/Last successful read/).textContent).toBe(before);
+	});
+
+	it.each(['not-a-date', '2026-02-30T10:30:00Z'])(
+		'rejects a failures refresh with invalid timestamp %s while preserving confirmed data',
+		async (time) => {
+			const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(53 as never);
+			vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+			let now = 1_700_000_000_000;
+			vi.spyOn(Date, 'now').mockImplementation(() => now);
+			const { container } = render(DmarcPage);
+			await screen.findByText('spoof@bad.example');
+			const failuresScope = () => within(section(container, 'failures'));
+			const before = failuresScope().getByText(/Last successful read/).textContent;
+
+			now += 60_000;
+			api.adminFetch.mockImplementation(
+				dispatcher(
+					res(statsPayload),
+					res({
+						failures: [
+							{ time, from: 'invalid-time@bad.example', spf: 'fail', dkim: 'fail', dmarc: 'fail', details: '' },
+						],
+					}),
+					res(trendPayload),
+				),
+			);
+			await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
+			const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
+			tick();
+
+			await waitFor(() =>
+				expect(within(section(container, 'failures')).getByRole('alert')).toHaveTextContent(
+					'Unexpected DMARC response from the server.',
+				),
+			);
+			expect(failuresScope().getByText('spoof@bad.example')).toBeInTheDocument();
+			expect(failuresScope().queryByText('invalid-time@bad.example')).not.toBeInTheDocument();
+			expect(failuresScope().getByText(/Last successful read/).textContent).toBe(before);
+			expect(screen.queryByText(/Invalid Date/)).not.toBeInTheDocument();
+		},
+	);
+
+	it.each(['bogus', '2026-99-99'])(
+		'rejects a trend refresh with invalid date %s while preserving confirmed data',
+		async (date) => {
+			const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(59 as never);
+			vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+			let now = 1_700_000_000_000;
+			vi.spyOn(Date, 'now').mockImplementation(() => now);
+			const { container } = render(DmarcPage);
+			await screen.findByTitle('2026-09-14: Pass 5, Fail 2, None 1');
+			const trendScope = () => within(section(container, 'trend'));
+			const before = trendScope().getByText(/Last successful read/).textContent;
+
+			now += 60_000;
+			api.adminFetch.mockImplementation(
+				dispatcher(res(statsPayload), res(failuresPayload), res({ days: [{ date, pass: 9, fail: 3, none: 1 }] })),
+			);
+			await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
+			const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
+			tick();
+
+			await waitFor(() =>
+				expect(within(section(container, 'trend')).getByRole('alert')).toHaveTextContent(
+					'Unexpected DMARC response from the server.',
+				),
+			);
+			expect(trendScope().getByTitle('2026-09-14: Pass 5, Fail 2, None 1')).toBeInTheDocument();
+			expect(trendScope().getByText(/Last successful read/).textContent).toBe(before);
+			expect(screen.queryByText(date)).not.toBeInTheDocument();
+		},
+	);
 
 	it('exposes trend dates and per-day counts in an accessible data list', async () => {
 		render(DmarcPage);

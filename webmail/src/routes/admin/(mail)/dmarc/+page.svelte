@@ -11,7 +11,7 @@
 		domain: string;
 		pass: number;
 		fail: number;
-		policy?: string | null;
+		policy: string;
 	}
 	interface DmarcLive {
 		pass: number;
@@ -26,7 +26,7 @@
 		spf: string;
 		dkim: string;
 		dmarc: string;
-		details?: string;
+		details: string;
 	}
 	interface DmarcTrendDay {
 		date: string;
@@ -102,6 +102,40 @@
 	function isString(value: unknown): value is string {
 		return typeof value === 'string';
 	}
+	// dmarc.rs emits timestamps as UTC `YYYY-MM-DDTHH:MM:SSZ`
+	// (`to_char(..., 'YYYY-MM-DD"T"HH24:MI:SS"Z"')`) and trend dates as
+	// `YYYY-MM-DD`. Validate the exact shapes and real calendar dates so a
+	// malformed payload cannot replace confirmed data or render `Invalid Date`.
+	const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+	const ISO_UTC_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
+	function daysInMonth(year: number, month: number): number {
+		switch (month) {
+			case 2:
+				return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
+			case 4:
+			case 6:
+			case 9:
+			case 11:
+				return 30;
+			default:
+				return 31;
+		}
+	}
+	function isCalendarDate(year: number, month: number, day: number): boolean {
+		if (year < 1 || month < 1 || month > 12 || day < 1) return false;
+		return day <= daysInMonth(year, month);
+	}
+	function isTrendDate(value: string): boolean {
+		const match = ISO_DATE_RE.exec(value);
+		if (!match) return false;
+		return isCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]));
+	}
+	function isTimestamp(value: string): boolean {
+		const match = ISO_UTC_TIMESTAMP_RE.exec(value);
+		if (!match) return false;
+		if (!isCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) return false;
+		return Number(match[4]) <= 23 && Number(match[5]) <= 59 && Number(match[6]) <= 59;
+	}
 	function malformedResponse(): Error {
 		return new Error(t('admin.dmarc.invalid_response'));
 	}
@@ -122,17 +156,17 @@
 					!isString(domain) ||
 					!isCount(domainPass) ||
 					!isCount(domainFail) ||
-					(policy !== undefined && policy !== null && !isString(policy))
+					!isString(policy) ||
+					policy.length === 0
 				) {
 					throw malformedResponse();
 				}
-				const domainEntry: DmarcDomain = {
+				domains.push({
 					domain,
 					pass: domainPass,
 					fail: domainFail,
-				};
-				if (typeof policy === 'string' || policy === null) domainEntry.policy = policy;
-				domains.push(domainEntry);
+					policy,
+				});
 			}
 		}
 		return { pass, fail, none, temperror, byDomain: domains };
@@ -147,18 +181,16 @@
 			if (!isRecord(entry)) throw malformedResponse();
 			const { time, from, spf, dkim, dmarc, details } = entry;
 			if (
-				!isString(time) ||
+				!isTimestamp(time) ||
 				!isString(from) ||
 				!isString(spf) ||
 				!isString(dkim) ||
 				!isString(dmarc) ||
-				(details !== undefined && !isString(details))
+				!isString(details)
 			) {
 				throw malformedResponse();
 			}
-			const item: DmarcFailure = { time, from, spf, dkim, dmarc };
-			if (details !== undefined) item.details = details;
-			items.push(item);
+			items.push({ time, from, spf, dkim, dmarc, details });
 		}
 		return items;
 	}
@@ -171,7 +203,7 @@
 		for (const entry of days) {
 			if (!isRecord(entry)) throw malformedResponse();
 			const { date, pass, fail, none } = entry;
-			if (!isString(date) || !isCount(pass) || !isCount(fail) || !isCount(none)) {
+			if (!isTrendDate(date) || !isCount(pass) || !isCount(fail) || !isCount(none)) {
 				throw malformedResponse();
 			}
 			items.push({ date, pass, fail, none });
@@ -292,7 +324,7 @@
 						<thead><tr><th>Domain</th><th>Pass</th><th>Fail</th><th>Policy</th></tr></thead>
 						<tbody>
 							{#if stats.byDomain.length === 0}<tr><td colspan="4">No data today</td></tr>
-							{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy || 'none')} label={d.policy || 'none'} /></td></tr>{/each}{/if}
+							{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy)} label={d.policy} /></td></tr>{/each}{/if}
 						</tbody>
 					</table>
 				{/snippet}
