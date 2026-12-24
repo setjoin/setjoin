@@ -229,12 +229,15 @@
 		if (devices.length === 0) return '';
 		const from = 1;
 		const to = devices.length;
-		if (devicesSnapshotTotal !== null && !(devicesExhausted && devices.length < devicesSnapshotTotal)) {
-			const total = Math.max(devicesSnapshotTotal, devices.length);
+		if (
+			devicesSnapshotTotal !== null &&
+			devices.length <= devicesSnapshotTotal &&
+			!(devicesExhausted && devices.length < devicesSnapshotTotal)
+		) {
 			return t('admin.updates.range_known', {
 				from: String(from),
 				to: String(to),
-				total: String(total),
+				total: String(devicesSnapshotTotal),
 			});
 		}
 		return t('admin.updates.range_unknown', { from: String(from), to: String(to) });
@@ -420,6 +423,9 @@
 				</div>
 			{:else if devicesLoaded && devices.length === 0}
 				{#if summaryPositiveTotal !== null}
+					<p class="sj-device-range" data-updates-range>
+						{t('admin.updates.range_unknown', { from: '0', to: '0' })}
+					</p>
 					<p class="sj-device-range" data-updates-summary-total>
 						{t('admin.updates.total_devices')}: {summaryPositiveTotal}
 					</p>

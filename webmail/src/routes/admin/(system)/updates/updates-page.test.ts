@@ -825,4 +825,23 @@ describe('client updates page', () => {
 		resolveRefresh(response({ devices: Array.from({ length: 50 }, (_, i) => device(i + 1)), limit: 50, offset: 0 }));
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled());
 	});
+
+	it('does not invent an exact total when the summary undercounts loaded devices', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response(summaryOnly(49))
+			: response({ devices: Array.from({ length: 50 }, (_, i) => device(i + 1)), limit: 50, offset: 0 }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Showing 1–50')).toBeInTheDocument();
+		expect(screen.queryByText(/of 50/)).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled();
+	});
+
+	it('shows the 0–0 range alongside a positive summary total when devices are empty', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response(summaryOnly(5))
+			: response({ devices: [], limit: 50, offset: 0 }));
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Showing 0–0')).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-summary-total]')).toHaveTextContent('Total devices: 5');
+	});
 });
