@@ -6381,6 +6381,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-presentation-format"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "sha2 0.10.9",
+ "zip",
+]
+
+[[package]]
 name = "setjoin-push"
 version = "0.0.0"
 dependencies = [
@@ -6514,6 +6525,17 @@ dependencies = [
  "regex",
  "setjoin-mime",
  "setjoin-pg",
+]
+
+[[package]]
+name = "setjoin-spreadsheet"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

@@ -36,9 +36,11 @@ describe('App Layout', () => {
 		auth.authInitializing.set(true);
 		auth.authenticated.set(false);
 		render(Layout);
-		// New shell: loading is shown via role="status" with aria-label="loading"
-		// (Spinner is async-imported so no text node; check the status role)
-		expect(screen.getByRole('status')).toBeTruthy();
+		const main = screen.getByRole('main');
+		expect(main).toHaveAttribute('aria-busy', 'true');
+		expect(main).toHaveAccessibleName();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(document.title);
+		expect(screen.getByRole('status')).toHaveAccessibleName(/loading/i);
 	});
 
 	it('renders nav items when authenticated', async () => {

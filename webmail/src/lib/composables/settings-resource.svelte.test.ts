@@ -268,6 +268,49 @@ describe('settings-resource save', () => {
 		expect(res.saving).toBe(false);
 	});
 
+	it('drops a parse:json save result when cleanup happens while its body is decoding', async () => {
+		const res = makeResource();
+		const body = Promise.withResolvers<unknown>();
+		let jsonStarted = false;
+		fetchMock.mockResolvedValueOnce({
+			ok: true,
+			status: 200,
+			headers: { get: () => null },
+			json: () => {
+				jsonStarted = true;
+				return body.promise;
+			}
+		} as unknown as Response);
+		const promise = res.save({
+			url: '/api/settings/thing',
+			method: 'PUT',
+			body: { n: 1 },
+			parse: 'json'
+		});
+		await vi.waitFor(() => expect(jsonStarted).toBe(true));
+		res.cleanup();
+		body.resolve({ stale: true });
+		expect(await promise).toEqual({ ok: false });
+		expect(res.saving).toBe(false);
+	});
+
+	it('drops a no-content save result when the external signal aborts as the response arrives', async () => {
+		const res = makeResource();
+		const external = new AbortController();
+		fetchMock.mockImplementationOnce(async () => {
+			external.abort();
+			return new Response(null, { status: 204 });
+		});
+		const result = await res.save({
+			url: '/api/settings/thing',
+			method: 'PUT',
+			body: { n: 1 },
+			signal: external.signal
+		});
+		expect(result).toEqual({ ok: false });
+		expect(res.saving).toBe(false);
+	});
+
 	it('save and load are independent lanes (a save does not abort a load)', async () => {
 		const pending: ((r: Response) => void)[] = [];
 		fetchMock.mockImplementation(() => new Promise<Response>((r) => pending.push(r)));

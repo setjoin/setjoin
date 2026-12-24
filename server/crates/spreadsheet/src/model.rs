@@ -1,0 +1,1385 @@
+//! In-memory workbook model, sheet operations and the no-clobber save API.
+//!
+//! Mutations go through `Workbook`; `Sheet` and `Cell` expose read-only views
+//! plus public data fields on `Cell` so callers can inspect formulas and
+//! cached values without a separate query layer.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::address::CellAddr;
+use crate::date::ExcelDate;
+use crate::error::{with_context, Error, Result};
+use crate::format::{is_date_format_code, CellFormat};
+use crate::formula::{
+    normalize_formula, rewrite_sheet_references, scan_sheet_references, sheet_names_equal,
+    translate_formula_references,
+};
+use crate::grid::{self, FragmentRewrite, GridEdit};
+use crate::limits::Limits;
+use crate::styles::StyleTable;
+use crate::value::{is_xml_safe_text, CellValue};
+use crate::xml::{strip_attr_in_elements, MAIN_NS, OFFICE_REL_NS};
+
+/// Excel's maximum formula text length.
+pub(crate) const MAX_FORMULA_CHARS: usize = 8_192;
+/// Maximum sheet-name length.
+const MAX_SHEET_NAME_CHARS: usize = 31;
+/// Default date number format used when a date is stored without a date format.
+pub const DEFAULT_DATE_FORMAT: &str = "yyyy-mm-dd";
+
+/// One cell entry. A cell with a formula keeps `value == Empty`; its last
+/// cached formula result (if any) is in `cached` and is never treated as a
+/// computed value by this slice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    /// Literal value, or `Empty` when `formula` is set.
+    pub value: CellValue,
+    /// Formula text without the leading `=`, or `None` for a literal cell.
+    pub formula: Option<String>,
+    /// Cached formula result read from `<v>`; never written after value edits.
+    pub cached: Option<CellValue>,
+    /// Index into the workbook style table.
+    pub style: Option<u32>,
+}
+
+impl Cell {
+    /// True when the cell carries a formula.
+    pub fn is_formula(&self) -> bool {
+        self.formula.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Row {
+    /// Raw `<row ...>` start tag with `r` and the derived `spans` hint removed.
+    /// Preserving the tag text keeps row attributes and namespace prefixes
+    /// verbatim without needing to re-resolve them.
+    pub open: String,
+    pub cells: BTreeMap<u32, Cell>,
+}
+
+impl Default for Row {
+    fn default() -> Self {
+        Self {
+            open: "<row>".to_owned(),
+            cells: BTreeMap::new(),
+        }
+    }
+}
+
+/// Raw worksheet layout elements preserved around regenerated `sheetData`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SheetLayout {
+    /// Worksheet root attributes, including namespace declarations.
+    pub root_attrs: Vec<(String, String)>,
+    /// Elements emitted before `<dimension>`/`<sheetData>`, in schema order.
+    pub before_data: Vec<(String, String)>,
+    /// Elements emitted after `<sheetData>`, in schema order.
+    pub after_data: Vec<(String, String)>,
+}
+
+/// One worksheet.
+#[derive(Clone, Debug)]
+pub struct Sheet {
+    pub(crate) name: String,
+    pub(crate) sheet_id: u32,
+    pub(crate) rel_id: String,
+    pub(crate) part: String,
+    pub(crate) rows: BTreeMap<u32, Row>,
+    pub(crate) layout: SheetLayout,
+}
+
+impl Sheet {
+    /// Worksheet display name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Stable workbook sheet id (`sheetId` attribute), unchanged by move.
+    pub fn sheet_id(&self) -> u32 {
+        self.sheet_id
+    }
+
+    /// Read one cell, including explicit empty cells with formatting.
+    pub fn cell(&self, addr: CellAddr) -> Option<&Cell> {
+        self.rows
+            .get(&addr.row())
+            .and_then(|row| row.cells.get(&addr.column()))
+    }
+
+    /// Iterate explicit cells in row-major order.
+    pub fn cells(&self) -> impl Iterator<Item = (CellAddr, &Cell)> + '_ {
+        self.rows.iter().flat_map(|(row, data)| {
+            data.cells.iter().filter_map(move |(column, cell)| {
+                CellAddr::new(*row, *column)
+                    .ok()
+                    .map(|address| (address, cell))
+            })
+        })
+    }
+
+    /// Number of explicit cell entries (blank cells with formatting included).
+    pub fn cell_count(&self) -> usize {
+        self.rows.values().map(|row| row.cells.len()).sum()
+    }
+
+    /// Inclusive first and last explicitly stored cell, if any.
+    pub fn used_range(&self) -> Option<(CellAddr, CellAddr)> {
+        let mut min_row = u32::MAX;
+        let mut max_row = 0u32;
+        let mut min_column = u32::MAX;
+        let mut max_column = 0u32;
+        for (row, data) in &self.rows {
+            for column in data.cells.keys() {
+                min_row = min_row.min(*row);
+                max_row = max_row.max(*row);
+                min_column = min_column.min(*column);
+                max_column = max_column.max(*column);
+            }
+        }
+        if max_row == 0 {
+            return None;
+        }
+        let first = CellAddr::new(min_row, min_column).ok()?;
+        let last = CellAddr::new(max_row, max_column).ok()?;
+        Some((first, last))
+    }
+}
+
+/// Metadata preserved from `xl/workbook.xml` that is not sheet data.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorkbookMeta {
+    /// Root attributes, including namespace declarations.
+    pub root_attrs: Vec<(String, String)>,
+    /// Raw `<fileVersion .../>` element.
+    pub file_version: Option<String>,
+    /// Raw `<workbookPr .../>` element (validated: not 1904-date).
+    pub workbook_pr: Option<String>,
+    /// Raw empty `<workbookProtection/>` element (non-empty protection refused).
+    pub workbook_protection: Option<String>,
+    /// Attributes of the single supported `<workbookView>` element. `None`
+    /// means the source had no `<bookViews>`.
+    pub book_view_attrs: Option<Vec<(String, String)>>,
+    /// Raw `<definedNames>...</definedNames>` element, unchanged.
+    pub defined_names: Option<String>,
+    /// Attributes of `<calcPr>`; `None` means absent.
+    pub calc_pr: Option<Vec<(String, String)>>,
+}
+
+/// An opaque preserved part (theme or document property).
+#[derive(Clone, Debug)]
+pub(crate) struct ExtraPart {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// A multi-sheet XLSX workbook within the C01 narrow slice.
+#[derive(Clone, Debug)]
+pub struct Workbook {
+    pub(crate) sheets: Vec<Sheet>,
+    pub(crate) active: usize,
+    pub(crate) meta: WorkbookMeta,
+    pub(crate) styles: StyleTable,
+    pub(crate) extras: Vec<ExtraPart>,
+    pub(crate) style_rel_id: Option<String>,
+    pub(crate) shared_rel_id: Option<String>,
+    /// (relationship id, zip part path) for preserved theme parts.
+    pub(crate) theme_rels: Vec<(String, String)>,
+    /// `docProps/app.xml` carries sheet titles that structural edits would make stale.
+    pub(crate) sheet_indexed_metadata: bool,
+    /// Drop every formula cache on save because literal values or formulas changed.
+    pub(crate) drop_caches_on_save: bool,
+    /// Ask the consuming spreadsheet application to recalculate on open.
+    pub(crate) full_calc_on_load: bool,
+}
+
+impl Default for Workbook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workbook {
+    /// Create a workbook with one empty sheet named `Sheet1`.
+    pub fn new() -> Self {
+        Self::from_one_sheet("Sheet1").unwrap_or_else(|_| Self::blank())
+    }
+
+    fn blank() -> Self {
+        Self {
+            sheets: Vec::new(),
+            active: 0,
+            meta: WorkbookMeta {
+                root_attrs: vec![
+                    ("xmlns".to_owned(), MAIN_NS.to_owned()),
+                    ("xmlns:r".to_owned(), OFFICE_REL_NS.to_owned()),
+                ],
+                ..WorkbookMeta::default()
+            },
+            styles: StyleTable::fresh(),
+            extras: Vec::new(),
+            style_rel_id: None,
+            shared_rel_id: None,
+            theme_rels: Vec::new(),
+            sheet_indexed_metadata: false,
+            drop_caches_on_save: true,
+            full_calc_on_load: true,
+        }
+    }
+
+    fn from_one_sheet(name: &str) -> Result<Self> {
+        validate_sheet_name(name)?;
+        let mut workbook = Self::blank();
+        workbook.sheets.push(Sheet {
+            name: name.to_owned(),
+            sheet_id: 1,
+            rel_id: "rId1".to_owned(),
+            part: "xl/worksheets/sheet1.xml".to_owned(),
+            rows: BTreeMap::new(),
+            layout: SheetLayout {
+                root_attrs: vec![("xmlns".to_owned(), MAIN_NS.to_owned())],
+                before_data: Vec::new(),
+                after_data: Vec::new(),
+            },
+        });
+        Ok(workbook)
+    }
+
+    /// Create a fresh workbook whose first sheet has the given name.
+    pub fn with_sheet_name(name: &str) -> Result<Self> {
+        Self::from_one_sheet(name)
+    }
+
+    /// Parse a workbook from XLSX bytes with the default [`Limits`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_with_limits(bytes, &Limits::default())
+    }
+
+    /// Parse a workbook from XLSX bytes with explicit bounds.
+    pub fn from_bytes_with_limits(bytes: &[u8], limits: &Limits) -> Result<Self> {
+        crate::xlsx::read_workbook(bytes, limits)
+    }
+
+    /// Read and parse an XLSX file with default bounds. The file is never modified.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_limits(path, &Limits::default())
+    }
+
+    /// Read and parse an XLSX file with explicit bounds.
+    pub fn open_with_limits(path: impl AsRef<Path>, limits: &Limits) -> Result<Self> {
+        let metadata = std::fs::metadata(path.as_ref())?;
+        let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+        if length > limits.max_package_bytes {
+            return Err(Error::LimitExceeded(format!(
+                "package is {length} bytes; limit is {}",
+                limits.max_package_bytes
+            )));
+        }
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::from_bytes_with_limits(&bytes, limits)
+    }
+
+    /// Serialize the workbook to XLSX bytes. Validates the supported profile
+    /// and never writes through the filesystem.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        crate::xlsx::write_workbook(self)
+    }
+
+    /// Write the workbook to a path that must not already exist.
+    ///
+    /// The original input is never overwritten: this method refuses an
+    /// existing destination, validates/builds the entire package before
+    /// touching the filesystem, writes a same-directory temp file, and
+    /// publishes it without clobbering. On failure the temp file is removed.
+    pub fn save_new(&self, path: impl AsRef<Path>) -> Result<()> {
+        let destination = path.as_ref();
+        let bytes = self.to_bytes()?;
+        if destination.exists() {
+            return Err(Error::Conflict(format!(
+                "destination already exists and is never overwritten: {}",
+                destination.display()
+            )));
+        }
+        let file_name = destination
+            .file_name()
+            .ok_or_else(|| Error::Conflict("destination path has no file name".to_owned()))?;
+        let parent = match destination.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if !parent.is_dir() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("destination directory does not exist: {}", parent.display()),
+            )));
+        }
+
+        let mut temp_path: Option<PathBuf> = None;
+        let mut file: Option<std::fs::File> = None;
+        for attempt in 0..64u32 {
+            let candidate = parent.join(format!(
+                ".{}.{}.{}.tmp",
+                file_name.to_string_lossy(),
+                std::process::id(),
+                attempt
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(handle) => {
+                    temp_path = Some(candidate);
+                    file = Some(handle);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        let (temp_path, mut handle) = match (temp_path, file) {
+            (Some(path), Some(handle)) => (path, handle),
+            _ => {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not allocate a temporary output file name",
+                )));
+            }
+        };
+        let write_result = handle.write_all(&bytes).and_then(|_| handle.sync_all());
+        drop(handle);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(Error::Io(error));
+        }
+
+        // Publish no-clobber. A hard link is atomic and refuses an existing
+        // destination on every supported filesystem; rename is the fallback.
+        match std::fs::hard_link(&temp_path, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temp_path);
+                Ok(())
+            }
+            Err(_link_error) => {
+                if destination.exists() {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(Error::Conflict(format!(
+                        "destination already exists and is never overwritten: {}",
+                        destination.display()
+                    )));
+                }
+                match std::fs::rename(&temp_path, destination) {
+                    Ok(()) => Ok(()),
+                    Err(rename_error) => {
+                        let _ = std::fs::remove_file(&temp_path);
+                        if destination.exists() {
+                            Err(Error::Conflict(format!(
+                                "destination already exists and is never overwritten: {}",
+                                destination.display()
+                            )))
+                        } else {
+                            Err(Error::Io(rename_error))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// All worksheets in workbook order.
+    pub fn sheets(&self) -> &[Sheet] {
+        &self.sheets
+    }
+
+    /// Number of worksheets.
+    pub fn sheet_count(&self) -> usize {
+        self.sheets.len()
+    }
+
+    /// Worksheet at a zero-based index.
+    pub fn sheet(&self, index: usize) -> Option<&Sheet> {
+        self.sheets.get(index)
+    }
+
+    /// Zero-based index of the sheet with this name (case-insensitive).
+    pub fn sheet_index(&self, name: &str) -> Option<usize> {
+        self.sheets
+            .iter()
+            .position(|sheet| sheet_names_equal(&sheet.name, name))
+    }
+
+    /// Worksheet with this name (case-insensitive).
+    pub fn sheet_by_name(&self, name: &str) -> Option<&Sheet> {
+        self.sheet_index(name)
+            .and_then(|index| self.sheets.get(index))
+    }
+
+    /// Zero-based index of the active worksheet.
+    pub fn active_sheet_index(&self) -> usize {
+        self.active
+    }
+
+    /// The active worksheet.
+    pub fn active_sheet(&self) -> Option<&Sheet> {
+        self.sheets.get(self.active)
+    }
+
+    /// Change the active worksheet. Does not invalidate formula caches.
+    ///
+    /// When the active sheet changes, per-sheet `tabSelected` markers are
+    /// removed so they cannot keep the previously active tab selected next to
+    /// the new `activeTab`; spreadsheet applications select the sheet named by
+    /// `activeTab`.
+    pub fn set_active_sheet(&mut self, index: usize) -> Result<()> {
+        if index >= self.sheets.len() {
+            return Err(Error::Conflict(format!(
+                "sheet index {index} is outside 0..{}",
+                self.sheets.len()
+            )));
+        }
+        if self.active != index {
+            for sheet in &mut self.sheets {
+                for (name, xml) in &mut sheet.layout.before_data {
+                    if name == "sheetViews" {
+                        *xml = strip_attr_in_elements(xml, "sheetView", "tabSelected");
+                    }
+                }
+            }
+            self.active = index;
+        }
+        Ok(())
+    }
+
+    fn ensure_sheet_index(&self, index: usize) -> Result<()> {
+        if index >= self.sheets.len() {
+            return Err(Error::Conflict(format!(
+                "sheet index {index} is outside 0..{}",
+                self.sheets.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn structure_edits_blocked(&self) -> Result<()> {
+        if self.sheet_indexed_metadata {
+            return Err(Error::Unsupported(
+                "docProps/app.xml contains sheet-indexed metadata (TitlesOfParts/HeadingPairs); \
+                 inserting, copying or moving worksheets would leave it stale"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn allocate_sheet_identity(&self) -> Result<(u32, String, String)> {
+        let max_sheet_id = self
+            .sheets
+            .iter()
+            .map(|sheet| sheet.sheet_id)
+            .max()
+            .unwrap_or(0);
+        let sheet_id = max_sheet_id
+            .checked_add(1)
+            .ok_or_else(|| Error::Conflict("sheetId space exhausted".to_owned()))?;
+        let max_part = self
+            .sheets
+            .iter()
+            .filter_map(|sheet| {
+                sheet
+                    .part
+                    .strip_prefix("xl/worksheets/sheet")
+                    .and_then(|rest| rest.strip_suffix(".xml"))
+                    .and_then(|number| number.parse::<u32>().ok())
+            })
+            .max()
+            .unwrap_or(0);
+        let next_part = max_part
+            .checked_add(1)
+            .ok_or_else(|| Error::Conflict("worksheet part name space exhausted".to_owned()))?;
+        let part = format!("xl/worksheets/sheet{next_part}.xml");
+        let mut used: Vec<&str> = Vec::new();
+        for sheet in &self.sheets {
+            used.push(sheet.rel_id.as_str());
+        }
+        if let Some(id) = &self.style_rel_id {
+            used.push(id.as_str());
+        }
+        if let Some(id) = &self.shared_rel_id {
+            used.push(id.as_str());
+        }
+        for (id, _) in &self.theme_rels {
+            used.push(id.as_str());
+        }
+        let mut counter = 1u32;
+        loop {
+            let candidate = format!("rId{counter}");
+            if !used.contains(&candidate.as_str()) {
+                return Ok((sheet_id, part, candidate));
+            }
+            counter = counter
+                .checked_add(1)
+                .ok_or_else(|| Error::Conflict("relationship id space exhausted".to_owned()))?;
+        }
+    }
+
+    fn ensure_name_available(&self, name: &str) -> Result<()> {
+        validate_sheet_name(name)?;
+        if self
+            .sheets
+            .iter()
+            .any(|sheet| sheet_names_equal(&sheet.name, name))
+        {
+            return Err(Error::Conflict(format!(
+                "worksheet name {name:?} already exists (names are case-insensitive)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Insert a new empty worksheet at `index` (`0..=sheet_count`).
+    ///
+    /// Existing sheet names, sheet ids and formulas are unchanged; the active
+    /// worksheet follows the same sheet object when it shifts. Inserting at
+    /// the active index places the new sheet before it.
+    pub fn insert_sheet(&mut self, index: usize, name: &str) -> Result<usize> {
+        self.structure_edits_blocked()?;
+        if index > self.sheets.len() {
+            return Err(Error::Conflict(format!(
+                "insert index {index} is outside 0..={}",
+                self.sheets.len()
+            )));
+        }
+        self.ensure_name_available(name)?;
+        let (sheet_id, part, rel_id) = self.allocate_sheet_identity()?;
+        let sheet = Sheet {
+            name: name.to_owned(),
+            sheet_id,
+            rel_id,
+            part,
+            rows: BTreeMap::new(),
+            layout: SheetLayout {
+                root_attrs: vec![("xmlns".to_owned(), MAIN_NS.to_owned())],
+                before_data: Vec::new(),
+                after_data: Vec::new(),
+            },
+        };
+        self.sheets.insert(index, sheet);
+        if index <= self.active {
+            self.active += 1;
+        }
+        Ok(index)
+    }
+
+    /// Append a new empty worksheet at the end.
+    pub fn add_sheet(&mut self, name: &str) -> Result<usize> {
+        let index = self.sheets.len();
+        self.insert_sheet(index, name)
+    }
+
+    fn auto_copy_name(&self, source_name: &str) -> Result<String> {
+        for number in 2u32..=1_000_000 {
+            let suffix = format!(" ({number})");
+            let available = MAX_SHEET_NAME_CHARS.saturating_sub(suffix.chars().count());
+            let mut base: String = source_name.chars().take(available).collect();
+            while base.ends_with('\'') || base.ends_with(' ') {
+                base.pop();
+            }
+            if base.trim().is_empty() {
+                base = "Sheet".to_owned();
+            }
+            let candidate = format!("{base}{suffix}");
+            if !self
+                .sheets
+                .iter()
+                .any(|sheet| sheet_names_equal(&sheet.name, &candidate))
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(Error::Conflict(
+            "could not allocate a unique copy name".to_owned(),
+        ))
+    }
+
+    /// Copy worksheet `source`, inserting the copy immediately after it.
+    ///
+    /// `new_name` defaults to the Excel-style `"{name} (2)"`, incrementing as
+    /// needed. The copy keeps styles, row attributes and preserved layout.
+    /// Formula semantics:
+    ///
+    /// - unqualified references stay unqualified (they point at the copy);
+    /// - explicit qualifiers to `source` are rewritten to the copy's name;
+    /// - qualifiers to every other sheet are unchanged;
+    /// - workbook-scoped defined names are not duplicated and keep pointing at
+    ///   the original sheet;
+    /// - a rewritten formula loses its cached result and the package asks for
+    ///   recalculation on open.
+    ///
+    /// The source worksheet and every other sheet keep their formulas.
+    pub fn copy_sheet(&mut self, source: usize, new_name: Option<&str>) -> Result<usize> {
+        self.structure_edits_blocked()?;
+        self.ensure_sheet_index(source)?;
+        let source_name = match self.sheets.get(source) {
+            Some(sheet) => sheet.name.clone(),
+            None => {
+                return Err(Error::Conflict(format!(
+                    "sheet index {source} does not exist"
+                )));
+            }
+        };
+        let name = match new_name {
+            Some(name) => {
+                self.ensure_name_available(name)?;
+                name.to_owned()
+            }
+            None => self.auto_copy_name(&source_name)?,
+        };
+        let (sheet_id, part, rel_id) = self.allocate_sheet_identity()?;
+        let mut copy = match self.sheets.get(source) {
+            Some(sheet) => sheet.clone(),
+            None => {
+                return Err(Error::Conflict(format!(
+                    "sheet index {source} does not exist"
+                )));
+            }
+        };
+        copy.name = name.clone();
+        copy.sheet_id = sheet_id;
+        copy.part = part;
+        copy.rel_id = rel_id;
+        for (fragment_name, xml) in &mut copy.layout.before_data {
+            if fragment_name == "sheetViews" {
+                *xml = strip_attr_in_elements(xml, "sheetView", "tabSelected");
+            }
+        }
+        let mut rewritten_any = false;
+        for (row_index, row) in copy.rows.iter_mut() {
+            for (column, cell) in row.cells.iter_mut() {
+                let Some(formula) = cell.formula.as_deref() else {
+                    continue;
+                };
+                let (rewritten, count) = rewrite_sheet_references(formula, &source_name, &name)?;
+                if rewritten.chars().count() > MAX_FORMULA_CHARS {
+                    let address = CellAddr::new(*row_index, *column)?;
+                    return Err(Error::Conflict(format!(
+                        "sheet {source_name:?} cell {address}: copied formula exceeds \
+                         {MAX_FORMULA_CHARS} characters"
+                    )));
+                }
+                if count > 0 {
+                    cell.formula = Some(rewritten);
+                    cell.cached = None;
+                    rewritten_any = true;
+                }
+            }
+        }
+        let insert_at = source + 1;
+        self.sheets.insert(insert_at, copy);
+        if insert_at <= self.active {
+            self.active += 1;
+        }
+        if rewritten_any {
+            self.full_calc_on_load = true;
+        }
+        Ok(insert_at)
+    }
+
+    /// Move worksheet `from` so that it ends up at index `to`.
+    ///
+    /// Sheet names, ids, relationships and formulas are untouched; only order
+    /// changes. The active worksheet follows the same sheet object.
+    pub fn move_sheet(&mut self, from: usize, to: usize) -> Result<usize> {
+        self.structure_edits_blocked()?;
+        self.ensure_sheet_index(from)?;
+        self.ensure_sheet_index(to)?;
+        if from == to {
+            return Ok(to);
+        }
+        let sheet = self.sheets.remove(from);
+        self.sheets.insert(to, sheet);
+        let active = self.active;
+        self.active = if active == from {
+            to
+        } else if from < active && active <= to {
+            active - 1
+        } else if to <= active && active < from {
+            active + 1
+        } else {
+            active
+        };
+        Ok(to)
+    }
+
+    /// Insert `count` empty rows before 1-based row `before_row` of
+    /// `sheet_index`.
+    ///
+    /// Cells and row attributes at or below `before_row` move down; existing
+    /// rows keep their attributes. Every formula in the workbook is translated
+    /// for the edit:
+    ///
+    /// - references to cells at or below the insertion point move down by
+    ///   `count`, including `$`-anchored references (anchors keep their `$`);
+    /// - a range containing the insertion point grows by `count`; a range
+    ///   starting at or below it moves as a whole;
+    /// - references qualified with another worksheet name, unqualified
+    ///   references on other sheets, string literals, error literals and
+    ///   function/defined names keep their bytes;
+    /// - whole-row ranges follow the same range rules; whole-column ranges are
+    ///   unchanged by a row edit;
+    /// - merged ranges follow the same range rules; sheet-qualified defined
+    ///   names are translated, while defined names with sheet-relative
+    ///   (unqualified) references refuse the edit with `Error::Unsupported`.
+    ///
+    /// Any formula cache may become stale, so every cached result is dropped on
+    /// save and `fullCalcOnLoad` is requested. The edit is atomic: on any error
+    /// (bad arguments, grid overflow, unsupported reference shapes) the model
+    /// is unchanged and the caller must keep the original file.
+    pub fn insert_rows(&mut self, sheet_index: usize, before_row: u32, count: u32) -> Result<()> {
+        self.apply_grid_edit(
+            sheet_index,
+            GridEdit::InsertRows {
+                at: before_row,
+                count,
+            },
+        )
+    }
+
+    /// Delete `count` rows starting at 1-based row `first_row` of
+    /// `sheet_index`.
+    ///
+    /// Cells in the deleted rows (including their formulas) are removed and
+    /// rows below move up. Reference translation follows the same rules as
+    /// [`Workbook::insert_rows`], except that a reference to a deleted cell and
+    /// a range wholly inside the deleted band become `#REF!` (the whole
+    /// qualified token is replaced); an overlapping range shrinks to its
+    /// surviving cells. Merged ranges shrink or are dropped, and a merge that
+    /// collapses to one cell is removed. Defined names and caches follow the
+    /// same rules as row insertion. The edit is atomic and `fullCalcOnLoad` is
+    /// requested.
+    pub fn delete_rows(&mut self, sheet_index: usize, first_row: u32, count: u32) -> Result<()> {
+        self.apply_grid_edit(
+            sheet_index,
+            GridEdit::DeleteRows {
+                at: first_row,
+                count,
+            },
+        )
+    }
+
+    /// Insert `count` empty columns before 1-based column `before_column` of
+    /// `sheet_index`.
+    ///
+    /// Cells and row attributes move right; `<cols>` definitions translate
+    /// like ranges (a width/style group containing the insertion grows); merged
+    /// ranges and formula references follow the same rules as
+    /// [`Workbook::insert_rows`], with whole-column ranges affected and
+    /// whole-row ranges unchanged. Dates and styles move with their cells and
+    /// keep their number formats. The edit is atomic, caches are dropped on
+    /// save and `fullCalcOnLoad` is requested.
+    pub fn insert_columns(
+        &mut self,
+        sheet_index: usize,
+        before_column: u32,
+        count: u32,
+    ) -> Result<()> {
+        self.apply_grid_edit(
+            sheet_index,
+            GridEdit::InsertColumns {
+                at: before_column,
+                count,
+            },
+        )
+    }
+
+    /// Delete `count` columns starting at 1-based column `first_column` of
+    /// `sheet_index`.
+    ///
+    /// Cells and formulas in the deleted columns are removed and cells to the
+    /// right move left; `<cols>` groups shrink, split or disappear, and merged
+    /// ranges shrink or disappear as for [`Workbook::delete_rows`]. Formula
+    /// references follow the same `#REF!`/shrink rules as row deletion; whole-
+    /// row ranges are unchanged. The edit is atomic, caches are dropped on save
+    /// and `fullCalcOnLoad` is requested.
+    pub fn delete_columns(
+        &mut self,
+        sheet_index: usize,
+        first_column: u32,
+        count: u32,
+    ) -> Result<()> {
+        self.apply_grid_edit(
+            sheet_index,
+            GridEdit::DeleteColumns {
+                at: first_column,
+                count,
+            },
+        )
+    }
+
+    fn apply_grid_edit(&mut self, sheet_index: usize, edit: GridEdit) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        edit.validate()?;
+        // Work on a clone so any refusal (unsupported reference shape, grid
+        // overflow, untranslatable layout fragment) leaves the model untouched.
+        let mut candidate = self.clone();
+        candidate.apply_grid_edit_inner(sheet_index, edit)?;
+        *self = candidate;
+        Ok(())
+    }
+
+    fn apply_grid_edit_inner(&mut self, sheet_index: usize, edit: GridEdit) -> Result<()> {
+        let edited_name = match self.sheets.get(sheet_index) {
+            Some(sheet) => sheet.name.clone(),
+            None => {
+                return Err(Error::Conflict(format!(
+                    "sheet index {sheet_index} does not exist"
+                )));
+            }
+        };
+        let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
+
+        // Move rows and cells first, so formula text can be translated at the
+        // cells' new addresses. Grid overflow is a conflict, never truncation.
+        match edit {
+            GridEdit::InsertRows { at, count } => {
+                let sheet = &mut self.sheets[sheet_index];
+                if let Some((&max_row, _)) = sheet.rows.iter().next_back() {
+                    if max_row >= at {
+                        max_row
+                            .checked_add(count)
+                            .filter(|end| *end <= CellAddr::MAX_ROW)
+                            .ok_or_else(|| {
+                                Error::Conflict(format!(
+                                    "inserting {count} rows at {at} would move existing row \
+                                     {max_row} outside the worksheet grid"
+                                ))
+                            })?;
+                    }
+                }
+                let old_rows = std::mem::take(&mut sheet.rows);
+                let mut rows = BTreeMap::new();
+                for (row_index, row) in old_rows {
+                    let new_index = if row_index >= at {
+                        row_index + count
+                    } else {
+                        row_index
+                    };
+                    rows.insert(new_index, row);
+                }
+                sheet.rows = rows;
+            }
+            GridEdit::DeleteRows { at, count } => {
+                let deleted_end = edit.end();
+                let sheet = &mut self.sheets[sheet_index];
+                let old_rows = std::mem::take(&mut sheet.rows);
+                let mut rows = BTreeMap::new();
+                for (row_index, row) in old_rows {
+                    if row_index < at {
+                        rows.insert(row_index, row);
+                    } else if row_index > deleted_end {
+                        rows.insert(row_index - count, row);
+                    }
+                }
+                sheet.rows = rows;
+            }
+            GridEdit::InsertColumns { at, count } => {
+                let sheet = &mut self.sheets[sheet_index];
+                for row in sheet.rows.values_mut() {
+                    let old_cells = std::mem::take(&mut row.cells);
+                    let mut cells = BTreeMap::new();
+                    for (column, cell) in old_cells {
+                        let new_column = if column >= at {
+                            column
+                                .checked_add(count)
+                                .filter(|column| *column <= CellAddr::MAX_COLUMN)
+                                .ok_or_else(|| {
+                                    Error::Conflict(format!(
+                                        "inserting {count} columns at {at} would move existing \
+                                     column {column} outside the worksheet grid"
+                                    ))
+                                })?
+                        } else {
+                            column
+                        };
+                        cells.insert(new_column, cell);
+                    }
+                    row.cells = cells;
+                }
+            }
+            GridEdit::DeleteColumns { at, count } => {
+                let deleted_end = edit.end();
+                let sheet = &mut self.sheets[sheet_index];
+                for row in sheet.rows.values_mut() {
+                    let old_cells = std::mem::take(&mut row.cells);
+                    let mut cells = BTreeMap::new();
+                    for (column, cell) in old_cells {
+                        if column < at {
+                            cells.insert(column, cell);
+                        } else if column > deleted_end {
+                            cells.insert(column - count, cell);
+                        }
+                    }
+                    row.cells = cells;
+                }
+                // A row that only existed because of deleted cells and carried
+                // no attributes is dropped, matching `clear_cell` semantics.
+                sheet
+                    .rows
+                    .retain(|_, row| !row.cells.is_empty() || !row_has_no_attributes(&row.open));
+            }
+        }
+
+        // Translate formulas in every sheet. Unqualified references resolve to
+        // their own sheet; explicit qualifiers resolve by name.
+        for (index, sheet) in self.sheets.iter_mut().enumerate() {
+            let formula_sheet = sheet_names[index].as_str();
+            for (row_index, row) in sheet.rows.iter_mut() {
+                for (column, cell) in row.cells.iter_mut() {
+                    let Some(formula) = cell.formula.clone() else {
+                        continue;
+                    };
+                    let address = CellAddr::new(*row_index, *column)?;
+                    let location = format!("sheet {formula_sheet:?} cell {address}");
+                    let (translated, changed) = translate_formula_references(
+                        &formula,
+                        Some(formula_sheet),
+                        &edited_name,
+                        edit,
+                    )
+                    .map_err(|error| with_context(error, &location))?;
+                    if translated.chars().count() > MAX_FORMULA_CHARS {
+                        return Err(Error::Conflict(format!(
+                            "{location}: translated formula exceeds {MAX_FORMULA_CHARS} characters"
+                        )));
+                    }
+                    if changed > 0 || translated != formula {
+                        cell.formula = Some(translated);
+                        cell.cached = None;
+                    }
+                }
+            }
+        }
+
+        // Merge ranges and column groups follow the same range arithmetic.
+        {
+            let sheet = &mut self.sheets[sheet_index];
+            if let Some(position) = sheet
+                .layout
+                .after_data
+                .iter()
+                .position(|(name, _)| name == "mergeCells")
+            {
+                let raw = sheet.layout.after_data[position].1.clone();
+                let rewritten = grid::rewrite_merge_cells(&raw, edit).map_err(|error| {
+                    with_context(error, &format!("sheet {edited_name:?} merged cells"))
+                })?;
+                match rewritten {
+                    FragmentRewrite::Unchanged => {}
+                    FragmentRewrite::Removed => {
+                        sheet.layout.after_data.remove(position);
+                    }
+                    FragmentRewrite::Replaced(text) => {
+                        sheet.layout.after_data[position].1 = text;
+                    }
+                }
+            }
+            if !edit.is_rows() {
+                if let Some(position) = sheet
+                    .layout
+                    .before_data
+                    .iter()
+                    .position(|(name, _)| name == "cols")
+                {
+                    let raw = sheet.layout.before_data[position].1.clone();
+                    let rewritten = grid::rewrite_cols(&raw, edit).map_err(|error| {
+                        with_context(error, &format!("sheet {edited_name:?} column definitions"))
+                    })?;
+                    match rewritten {
+                        FragmentRewrite::Unchanged => {}
+                        FragmentRewrite::Removed => {
+                            sheet.layout.before_data.remove(position);
+                        }
+                        FragmentRewrite::Replaced(text) => {
+                            sheet.layout.before_data[position].1 = text;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Workbook-scoped defined names keep their order and attributes; only
+        // qualified references and string spans are rewritten.
+        if let Some(raw) = self.meta.defined_names.clone() {
+            let rewritten = grid::rewrite_defined_names(&raw, &edited_name, edit)
+                .map_err(|error| with_context(error, "workbook defined names"))?;
+            match rewritten {
+                FragmentRewrite::Unchanged => {}
+                FragmentRewrite::Removed => {
+                    self.meta.defined_names = None;
+                }
+                FragmentRewrite::Replaced(text) => {
+                    self.meta.defined_names = Some(text);
+                }
+            }
+        }
+
+        // Any structural edit can invalidate caches; the consuming application
+        // must recalculate on open.
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(())
+    }
+
+    /// Read one cell entry.
+    pub fn cell(&self, sheet_index: usize, addr: CellAddr) -> Option<&Cell> {
+        self.sheets.get(sheet_index)?.cell(addr)
+    }
+
+    fn current_style(&self, sheet_index: usize, addr: CellAddr) -> Result<Option<u32>> {
+        let sheet = self
+            .sheets
+            .get(sheet_index)
+            .ok_or_else(|| Error::Conflict(format!("sheet index {sheet_index} does not exist")))?;
+        Ok(sheet.cell(addr).and_then(|cell| cell.style))
+    }
+
+    /// Set a literal cell value, clearing any formula.
+    ///
+    /// The cell keeps its style unless the value type conflicts with the
+    /// number format: a date written into a non-date cell receives the default
+    /// ISO date format (derived from the current style so fonts/fills/borders
+    /// stay), and a number written into a date-formatted cell gets General.
+    /// The invariant is that the value type read after reopening equals the
+    /// value type written here.
+    pub fn set_cell_value(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        value: CellValue,
+    ) -> Result<()> {
+        value.validate()?;
+        self.ensure_sheet_index(sheet_index)?;
+        let current = self.cell(sheet_index, addr).cloned();
+        let current_style = current.as_ref().and_then(|cell| cell.style);
+        let is_date_style = self.styles.is_date_style(current_style);
+        let new_style = match &value {
+            CellValue::Date(_) if !is_date_style => Some(
+                self.styles
+                    .derive_number_format(current_style, DEFAULT_DATE_FORMAT)?,
+            ),
+            CellValue::Number(_) if is_date_style => {
+                Some(self.styles.derive_number_format(current_style, "General")?)
+            }
+            _ => current_style,
+        };
+        let sheet = self
+            .sheets
+            .get_mut(sheet_index)
+            .ok_or_else(|| Error::Conflict(format!("sheet index {sheet_index} does not exist")))?;
+        let row = sheet.rows.entry(addr.row()).or_default();
+        let cell = row.cells.entry(addr.column()).or_insert_with(|| Cell {
+            value: CellValue::Empty,
+            formula: None,
+            cached: None,
+            style: None,
+        });
+        cell.value = value;
+        cell.formula = None;
+        cell.cached = None;
+        cell.style = new_style;
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(())
+    }
+
+    /// Replace a cell with a plain (non-shared, non-array) formula.
+    ///
+    /// `formula` may include a leading `=`; the normalized text is stored
+    /// without it. Only sheet qualifiers are interpreted: 3D, external and
+    /// structured references, malformed string literals and references to
+    /// missing sheets are rejected. The cached value is not computed here.
+    pub fn set_formula(&mut self, sheet_index: usize, addr: CellAddr, formula: &str) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        let normalized = normalize_formula(formula);
+        if normalized.is_empty() {
+            return Err(Error::Invalid("formula must not be empty".to_owned()));
+        }
+        if normalized.chars().count() > MAX_FORMULA_CHARS {
+            return Err(Error::Unsupported(format!(
+                "formula exceeds {MAX_FORMULA_CHARS} characters"
+            )));
+        }
+        if !is_xml_safe_text(normalized) {
+            return Err(Error::Unsupported(
+                "formula contains a character XML 1.0 cannot represent".to_owned(),
+            ));
+        }
+        self.validate_formula_references(normalized)?;
+        let existing_style = self.current_style(sheet_index, addr)?;
+        let sheet = self
+            .sheets
+            .get_mut(sheet_index)
+            .ok_or_else(|| Error::Conflict(format!("sheet index {sheet_index} does not exist")))?;
+        let row = sheet.rows.entry(addr.row()).or_default();
+        let cell = row.cells.entry(addr.column()).or_insert_with(|| Cell {
+            value: CellValue::Empty,
+            formula: None,
+            cached: None,
+            style: None,
+        });
+        cell.value = CellValue::Empty;
+        cell.formula = Some(normalized.to_owned());
+        cell.cached = None;
+        cell.style = existing_style;
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(())
+    }
+
+    fn validate_formula_references(&self, formula: &str) -> Result<()> {
+        for reference in scan_sheet_references(formula)? {
+            if self.sheet_index(&reference.sheet).is_none() {
+                return Err(Error::Unsupported(format!(
+                    "formula references unknown worksheet {:?}",
+                    reference.sheet
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a cell entry entirely. A row left without cells or attributes is
+    /// removed too.
+    pub fn clear_cell(&mut self, sheet_index: usize, addr: CellAddr) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        let sheet = self
+            .sheets
+            .get_mut(sheet_index)
+            .ok_or_else(|| Error::Conflict(format!("sheet index {sheet_index} does not exist")))?;
+        let Some(row) = sheet.rows.get_mut(&addr.row()) else {
+            return Ok(());
+        };
+        let removed = row.cells.remove(&addr.column()).is_some();
+        if row.cells.is_empty() && row_has_no_attributes(&row.open) {
+            sheet.rows.remove(&addr.row());
+        }
+        if removed {
+            self.drop_caches_on_save = true;
+            self.full_calc_on_load = true;
+        }
+        Ok(())
+    }
+
+    fn apply_style(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        style: u32,
+        date_format: bool,
+    ) -> Result<()> {
+        let existing = self.cell(sheet_index, addr).cloned();
+        let mut cell = existing.unwrap_or(Cell {
+            value: CellValue::Empty,
+            formula: None,
+            cached: None,
+            style: None,
+        });
+        cell.value = match (cell.value, date_format) {
+            (CellValue::Number(number), true) => CellValue::Date(ExcelDate::from_serial(number)?),
+            (CellValue::Date(date), false) => CellValue::Number(date.serial()),
+            (other, _) => other,
+        };
+        cell.style = Some(style);
+        let sheet = self
+            .sheets
+            .get_mut(sheet_index)
+            .ok_or_else(|| Error::Conflict(format!("sheet index {sheet_index} does not exist")))?;
+        let row = sheet.rows.entry(addr.row()).or_default();
+        row.cells.insert(addr.column(), cell);
+        Ok(())
+    }
+
+    /// Apply a full supported format to a cell. Formatting an absent cell
+    /// creates an explicit empty cell with that style. A literal number/date
+    /// is reclassified so its value type agrees with the new number format.
+    pub fn set_cell_format(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        format: &CellFormat,
+    ) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        let date_format = is_date_format_code(&format.number_format);
+        let style = self.styles.register_format(format)?;
+        self.apply_style(sheet_index, addr, style, date_format)
+    }
+
+    /// Change only the number format of a cell, cloning its existing `xf` so
+    /// font, fill, border and alignment stay intact.
+    pub fn set_number_format(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        code: &str,
+    ) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        if code.is_empty() {
+            return Err(Error::Invalid(
+                "number format code must not be empty".to_owned(),
+            ));
+        }
+        if !is_xml_safe_text(code) {
+            return Err(Error::Unsupported(
+                "number format code contains a character XML 1.0 cannot represent".to_owned(),
+            ));
+        }
+        let base = self.current_style(sheet_index, addr)?;
+        let style = self.styles.derive_number_format(base, code)?;
+        self.apply_style(sheet_index, addr, style, is_date_format_code(code))
+    }
+
+    /// Resolved view of the cell's supported format attributes.
+    pub fn cell_format(&self, sheet_index: usize, addr: CellAddr) -> Option<CellFormat> {
+        let cell = self.sheets.get(sheet_index)?.cell(addr)?;
+        self.styles.format(cell.style.unwrap_or(0))
+    }
+
+    /// Formula cache and calculation hints as they would be written now.
+    pub(crate) fn write_hints(&self) -> (bool, bool) {
+        (self.drop_caches_on_save, self.full_calc_on_load)
+    }
+}
+
+/// True for a preserved `<row>` start tag without any attributes, i.e. an
+/// empty `<row>` or `<row/>` created only as a container for cells.
+fn row_has_no_attributes(open: &str) -> bool {
+    let Some(inner) = open.strip_prefix("<row") else {
+        return false;
+    };
+    let inner = inner.trim_end_matches('>').trim_end_matches('/');
+    inner.trim().is_empty()
+}
+
+/// Validate a user-supplied worksheet name against Excel's rules.
+pub fn validate_sheet_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::Invalid(
+            "worksheet name must not be empty".to_owned(),
+        ));
+    }
+    if name.chars().count() > MAX_SHEET_NAME_CHARS {
+        return Err(Error::Invalid(format!(
+            "worksheet name {name:?} exceeds {MAX_SHEET_NAME_CHARS} characters"
+        )));
+    }
+    if name.trim().is_empty() {
+        return Err(Error::Invalid(
+            "worksheet name must not be only whitespace".to_owned(),
+        ));
+    }
+    if name.starts_with('\'') || name.ends_with('\'') {
+        return Err(Error::Invalid(format!(
+            "worksheet name {name:?} must not start or end with an apostrophe"
+        )));
+    }
+    for character in name.chars() {
+        if matches!(character, ':' | '\\' | '/' | '?' | '*' | '[' | ']') || character.is_control() {
+            return Err(Error::Invalid(format!(
+                "worksheet name {name:?} contains a character Excel forbids"
+            )));
+        }
+    }
+    if !is_xml_safe_text(name) {
+        return Err(Error::Invalid(format!(
+            "worksheet name {name:?} contains an XML-unsafe character"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(a1: &str) -> CellAddr {
+        CellAddr::from_a1(a1).unwrap_or_else(|error| panic!("bad test address: {error}"))
+    }
+
+    #[test]
+    fn active_sheet_follows_its_object_across_insert_copy_and_move() {
+        let Ok(mut workbook) = Workbook::with_sheet_name("A") else {
+            panic!("test workbook must be created");
+        };
+        for name in ["B", "C"] {
+            assert!(workbook.add_sheet(name).is_ok());
+        }
+        assert!(workbook.set_active_sheet(1).is_ok());
+        assert_eq!(workbook.active_sheet().map(Sheet::name), Some("B"));
+        // Insert before active: B shifts right.
+        assert!(workbook.insert_sheet(0, "Intro").is_ok());
+        assert_eq!(workbook.active_sheet().map(Sheet::name), Some("B"));
+        // Copy A after A: B shifts right.
+        assert!(workbook.copy_sheet(1, None).is_ok());
+        assert_eq!(workbook.active_sheet().map(Sheet::name), Some("B"));
+        // Move active sheet to the end.
+        let names: Vec<String> = workbook
+            .sheets()
+            .iter()
+            .map(|sheet| sheet.name().to_owned())
+            .collect();
+        let active = workbook.active_sheet_index();
+        assert_eq!(names.get(active).map(String::as_str), Some("B"));
+        let last = workbook.sheet_count() - 1;
+        assert!(workbook.move_sheet(active, last).is_ok());
+        assert_eq!(workbook.active_sheet_index(), last);
+        assert_eq!(workbook.active_sheet().map(Sheet::name), Some("B"));
+        // Move an earlier sheet past active: active follows its object leftwards.
+        assert!(workbook.move_sheet(0, last).is_ok());
+        assert_eq!(workbook.active_sheet().map(Sheet::name), Some("B"));
+    }
+
+    #[test]
+    fn date_and_number_value_types_reconcile_with_formats() {
+        let Ok(mut workbook) = Workbook::with_sheet_name("Data") else {
+            panic!("test workbook must be created");
+        };
+        let cell = addr("A1");
+        assert!(workbook
+            .set_cell_value(
+                0,
+                cell,
+                CellValue::Date(
+                    ExcelDate::from_ymd(2026, 12, 23).unwrap_or_else(|_| panic!("date"))
+                )
+            )
+            .is_ok());
+        assert!(workbook
+            .cell_format(0, cell)
+            .is_some_and(|format| format.number_format == DEFAULT_DATE_FORMAT));
+        // Changing to a plain number clears only the incompatible date format.
+        assert!(workbook
+            .set_cell_value(0, cell, CellValue::Number(12.5))
+            .is_ok());
+        assert_eq!(
+            workbook.cell(0, cell).map(|c| c.value.clone()),
+            Some(CellValue::Number(12.5))
+        );
+        assert!(workbook
+            .cell_format(0, cell)
+            .is_some_and(|format| format.number_format == "General"));
+        // Formatting an empty cell creates an explicit empty styled cell.
+        let empty = addr("B2");
+        let format = CellFormat::general()
+            .with_bold()
+            .with_number_format("0.00%");
+        assert!(workbook.set_cell_format(0, empty, &format).is_ok());
+        assert_eq!(
+            workbook.cell(0, empty).map(|c| c.value.clone()),
+            Some(CellValue::Empty)
+        );
+        assert!(workbook
+            .cell_format(0, empty)
+            .is_some_and(|resolved| resolved.bold && resolved.number_format == "0.00%"));
+    }
+}

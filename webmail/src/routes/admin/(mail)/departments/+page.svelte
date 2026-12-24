@@ -2,6 +2,7 @@
 
 <script lang="ts">
     import { onMount } from 'svelte';
+    import { t } from '$lib/i18n';
     import {
         adminDeptTree,
         adminDeptCreate,
@@ -126,9 +127,12 @@
     {:else}
         <Card title="Departments" flush={true}>
             {#snippet children()}
+                <!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                <div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.sidebar.departments')}>
                 <table class="sj-table">
                     <thead>
-                        <tr><th>Name</th><th>Path</th><th>LDAP OU</th><th>Users</th><th>Actions</th></tr>
+                        <tr><th>Name</th><th>Path</th><th>LDAP OU</th><th>Users</th><th>{t('admin.common.actions')}</th></tr>
                     </thead>
                     <tbody>
                         {#each flatList as { node, depth } (node.id)}
@@ -163,6 +167,7 @@
                         {/each}
                     </tbody>
                 </table>
+                </div>
             {/snippet}
         </Card>
 
@@ -172,9 +177,12 @@
                 {#if usersLoadError}
                     <div class="sj-field-error">{usersLoadError}</div>
                 {/if}
+                <!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+                <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                <div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.table.assign_users')}>
                 <table class="sj-table">
                     <thead>
-                        <tr><th>User</th><th>Current department</th><th>Assign to</th></tr>
+                        <tr><th>User</th><th>Current department</th><th>{t('admin.table.assign_to')}</th></tr>
                     </thead>
                     <tbody>
                         {#each users as u (u.id)}
@@ -193,6 +201,7 @@
                         {/each}
                     </tbody>
                 </table>
+                </div>
             {/snippet}
         </Card>
         </div>
@@ -247,6 +256,8 @@
     .sj-page-head-right { display: flex; gap: 8px; align-items: center; }
     .sj-alert-danger { padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; font-size: var(--text-sm); background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-fg); }
     .sj-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+    .sj-table-scroll { overflow-x: auto; max-width: 100%; }
+    .sj-table-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
     .sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-caption); font-weight: 600; border-bottom: 1px solid var(--border-default); white-space: nowrap; }
     .sj-table td { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); }
     .sj-mono { font-family: var(--font-mono); font-size: var(--text-xs); }
@@ -260,4 +271,8 @@
     .sj-select { width: 100%; height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
     .sj-select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
     .form-group label { display: block; font-size: var(--text-sm); font-weight: 500; margin-bottom: 4px; color: var(--text-primary); }
+
+    @media (forced-colors: active) {
+        .sj-table-scroll:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
+    }
 </style>

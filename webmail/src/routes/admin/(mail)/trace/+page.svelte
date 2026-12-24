@@ -665,8 +665,9 @@
 		.sj-page-head-right { width: 100%; }
 	}
 
-	@media (pointer: coarse) {
+	@media (pointer: coarse), (max-width: 767px) {
 		.sj-msgid-btn {
+			min-width: var(--touch-target-min);
 			min-height: var(--touch-target-min);
 			display: inline-flex;
 			align-items: center;

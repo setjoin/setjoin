@@ -1,6 +1,7 @@
 // Toast service — module-level reactive store ($state) plus timer bookkeeping.
 // Consumers call showToast(); <Toast /> (Toast.svelte) renders the `toasts` array.
 // Do not mutate `toasts` from outside this module — use the exported functions.
+export const TOAST_HOST_CONTEXT = Symbol('toast-host');
 
 export interface ToastOptions {
 	actionLabel?: string;

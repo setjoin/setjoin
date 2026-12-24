@@ -231,6 +231,8 @@ export interface JmapMethodResponse {
   created?: Record<string, { id: string }>;
   updated?: Record<string, unknown>;
   destroyed?: string[];
+  /** EmailTemplate/delete returns the per-record outcome `{ deleted, id }`. */
+  result?: unknown;
   // addresses is set by the S/MIME fail-closed encrypt check (smime_encrypt_no_cert)
   // to name every recipient without a usable cert; the compose UX lists them.
   notCreated?: Record<
@@ -381,6 +383,12 @@ export interface EmailTemplate {
   name: string;
   subject: string;
   bodyHtml: string;
+}
+
+/** Per-record receipt from EmailTemplate/delete: whether it was deleted and which id. */
+export interface EmailTemplateDeleteReceipt {
+  deleted: boolean;
+  id: string;
 }
 
 // ── Saved-search folders (named per-mailbox persisted queries the user re-runs) ──

@@ -1,0 +1,152 @@
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+
+use crate::address::CellAddr;
+use crate::date::ExcelDate;
+use crate::formula::{scan_sheet_references, translate_formula_references};
+use crate::grid::GridEdit;
+use crate::model::Workbook;
+use crate::Limits;
+
+fn cfg() -> ProptestConfig {
+    ProptestConfig {
+        cases: 256,
+        max_shrink_iters: 1024,
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(0x5E71_0713_0000_0C01),
+        ..ProptestConfig::default()
+    }
+}
+
+fn tight_limits() -> Limits {
+    Limits {
+        max_package_bytes: 16 * 1024,
+        max_entries: 32,
+        max_part_bytes: 8 * 1024,
+        max_uncompressed_bytes: 16 * 1024,
+        max_sheets: 8,
+        max_cells: 64,
+    }
+}
+
+proptest! {
+    #![proptest_config(cfg())]
+
+    /// Arbitrary package bytes must fail as a `Result`, never panic.
+    #[test]
+    fn arbitrary_package_bytes_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..2048)) {
+        let _ = Workbook::from_bytes_with_limits(&raw, &tight_limits());
+    }
+
+    /// Arbitrary formula text must scan without panicking.
+    #[test]
+    fn arbitrary_formula_text_never_panics(text in "\\PC{0,256}") {
+        let _ = scan_sheet_references(&text);
+    }
+
+    /// Arbitrary formula text must translate without panicking; a successful
+    /// translation must still be a formula the scanner accepts.
+    #[test]
+    fn arbitrary_formula_translation_never_panics(
+        text in "\\PC{0,160}",
+        at in 1u32..=16,
+        count in 1u32..=4,
+        kind in 0u8..4,
+        defined_name in any::<bool>(),
+    ) {
+        let edit = match kind {
+            0 => GridEdit::InsertRows { at, count },
+            1 => GridEdit::DeleteRows { at, count },
+            2 => GridEdit::InsertColumns { at, count },
+            _ => GridEdit::DeleteColumns { at, count },
+        };
+        let sheet = if defined_name { None } else { Some("Sheet1") };
+        if let Ok((translated, _)) =
+            translate_formula_references(&text, sheet, "Sheet1", edit)
+        {
+            prop_assert!(scan_sheet_references(&translated).is_ok());
+        }
+    }
+
+    /// A1 parsing and rendering round-trip inside the Excel grid.
+    #[test]
+    fn a1_addresses_round_trip(row in 1u32..=1_048_576, column in 1u32..=16_384) {
+        if let Ok(address) = CellAddr::new(row, column) {
+            let rendered = address.to_a1();
+            prop_assert_eq!(CellAddr::from_a1(&rendered), Ok(address));
+        }
+    }
+
+    /// Arbitrary text is either rejected or round-trips through the A1 parser.
+    #[test]
+    fn arbitrary_a1_text_never_panics(text in "\\PC{0,32}") {
+        if let Ok(address) = CellAddr::from_a1(&text) {
+            prop_assert_eq!(CellAddr::from_a1(&address.to_a1()), Ok(address));
+        }
+    }
+
+    /// Calendar dates in the valid Excel range survive `ymd -> serial -> ymd`.
+    #[test]
+    fn valid_dates_round_trip(
+        year in 1900i32..=9999,
+        month in 1u32..=12,
+        day in 1u32..=28,
+    ) {
+        if let Ok(date) = ExcelDate::from_ymd(year, month, day) {
+            prop_assert_eq!(date.to_ymd(), Some((year, month, day)));
+        }
+    }
+
+    /// Arbitrary serials never panic and never fabricate invalid calendar days.
+    #[test]
+    fn arbitrary_serials_never_panic(serial in any::<f64>()) {
+        if let Ok(date) = ExcelDate::from_serial(serial) {
+            let _ = date.to_ymd();
+            let _ = date.to_ymd_hms();
+            let _ = date.has_time();
+        }
+    }
+
+    /// Small workbooks with text/numbers/dates survive a write/reopen cycle.
+    #[test]
+    fn small_workbook_values_round_trip(
+        name in "S[A-Za-z0-9 ]{0,10}",
+        text in "[A-Za-z0-9 &<>\"'\\n]{0,40}",
+        number in -1.0e12f64..1.0e12f64,
+        year in 1900i32..=9999,
+        month in 1u32..=12,
+        day in 1u32..=28,
+    ) {
+        let workbook = Workbook::with_sheet_name("Data");
+        prop_assert!(workbook.is_ok());
+        if let Ok(mut workbook) = workbook {
+            let address = CellAddr::new(1, 1);
+            prop_assert!(address.is_ok());
+            if let Ok(address) = address {
+                prop_assert!(workbook.set_cell_value(0, address, crate::CellValue::Text(text)).is_ok());
+                let number_address = CellAddr::new(2, 1);
+                prop_assert!(number_address.is_ok());
+                if let Ok(number_address) = number_address {
+                    prop_assert!(workbook.set_cell_value(0, number_address, crate::CellValue::Number(number)).is_ok());
+                }
+                let date_address = CellAddr::new(3, 1);
+                prop_assert!(date_address.is_ok());
+                if let Ok(date_address) = date_address {
+                    if let Ok(date) = ExcelDate::from_ymd(year, month, day) {
+                        prop_assert!(workbook.set_cell_value(0, date_address, crate::CellValue::Date(date)).is_ok());
+                    }
+                }
+                prop_assert!(workbook.insert_sheet(0, &name).is_ok());
+                let bytes = workbook.to_bytes();
+                prop_assert!(bytes.is_ok());
+                if let Ok(bytes) = bytes {
+                    let reopened = Workbook::from_bytes(&bytes);
+                    prop_assert!(reopened.is_ok());
+                    if let Ok(reopened) = reopened {
+                        prop_assert_eq!(reopened.sheet_count(), workbook.sheet_count());
+                    }
+                }
+            }
+        }
+    }
+}

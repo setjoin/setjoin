@@ -71,6 +71,7 @@ export default defineConfig({
 				'assessment-history.spec.ts',
 				'mailbox-scopes.spec.ts',
 				'migration-admin.spec.ts',
+				'settings-editors-review.spec.ts',
 				'mam-selection.spec.ts',
 			],
 			use: { ...devices['Desktop Chrome'] },

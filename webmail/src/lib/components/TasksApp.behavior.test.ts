@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { settled } from 'svelte';
+import { setLocale } from '$lib/i18n';
 import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from '$lib/sync/webmail/runtime.svelte';
 import TasksApp from './TasksApp.svelte';
 
@@ -89,10 +90,32 @@ describe('TasksApp behavior', () => {
 		})));
 	});
 
+	it.each([
+		['en', 'Edit task', 'Delete task'],
+		['de', 'Aufgabe bearbeiten', 'Aufgabe löschen'],
+		['zh', '编辑任务', '删除任务'],
+	] as const)('localizes task-table row edit and delete action names in %s', async (language, editLabel, deleteLabel) => {
+		setLocale(language);
+		try {
+			render(TasksApp);
+			await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
+			const row = screen.getByText('Prepare launch').closest('tr');
+			expect(row).toBeTruthy();
+			expect(within(row!).getByRole('button', { name: editLabel })).toBeInTheDocument();
+			expect(within(row!).getByRole('button', { name: deleteLabel })).toBeInTheDocument();
+			if (language !== 'en') {
+				expect(within(row!).queryByRole('button', { name: 'Edit task' })).toBeNull();
+				expect(within(row!).queryByRole('button', { name: 'Delete task' })).toBeNull();
+			}
+		} finally {
+			setLocale('en');
+		}
+	});
+
 	it('edits, completes, deletes, and offers a behavioral undo', async () => {
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
-		await fireEvent.click(screen.getAllByLabelText('Mark task done')[0]);
+		await fireEvent.click(screen.getByLabelText('Mark task done — Prepare launch'));
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
 
 		const editButton = screen.getAllByRole('button', { name: 'Edit task' })[0];
