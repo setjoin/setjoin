@@ -1,0 +1,795 @@
+//! In-memory body model for the explicitly supported WordprocessingML subset.
+//!
+//! Paragraph properties and run properties are kept as raw, validated XML
+//! fragments so an edit never has to understand or reserialize formatting it
+//! does not own. Only text and its exposed whitespace nodes are rewritten.
+
+use crate::error::{EditError, OpenError};
+
+/// Which run formatting properties this slice understands well enough to
+/// expose to callers. The raw `w:rPr` fragment is also preserved verbatim and
+/// may carry properties not enumerated here (language, spacing, effects).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunStyle {
+    /// `w:rStyle w:val` character style id, if present.
+    pub run_style: Option<String>,
+    /// `w:b` on/off (absent means off).
+    pub bold: bool,
+    /// `w:i` on/off (absent means off).
+    pub italic: bool,
+    /// `w:u` is present and its value is not `none`.
+    pub underline: bool,
+    /// `w:strike` on/off.
+    pub strike: bool,
+    /// `w:color w:val`, e.g. `1F3864` or the lowercase `auto` keyword.
+    pub color: Option<String>,
+    /// `w:sz w:val` in half-points.
+    pub size_half_points: Option<u32>,
+    /// Explicit font slots from `w:rFonts`.
+    pub fonts: RunFonts,
+}
+
+/// Font slots exposed from `w:rFonts`. Absent slots stay `None`; the raw
+/// `w:rPr` fragment still preserves every other attribute.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunFonts {
+    /// `w:rFonts w:ascii`.
+    pub ascii: Option<String>,
+    /// `w:rFonts w:hAnsi`.
+    pub h_ansi: Option<String>,
+    /// `w:rFonts w:eastAsia`.
+    pub east_asia: Option<String>,
+    /// `w:rFonts w:cs`.
+    pub complex_script: Option<String>,
+}
+
+/// How a run written by a structural edit is formatted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RunFormat {
+    /// Create an unstyled run with no `w:rPr`.
+    #[default]
+    Plain,
+    /// Copy the raw `w:rPr` of the paragraph's original run at this index.
+    ///
+    /// Indices refer to the runs as they were before the edit, and preserve
+    /// every raw property, including ones [`RunStyle`] does not expose. A new
+    /// paragraph has no original runs, so `Keep` is rejected there.
+    Keep(usize),
+    /// Write a fresh `w:rPr` rendered from the exposed [`RunStyle`] subset.
+    Styled(RunStyle),
+}
+
+/// Text and formatting for one run created or replaced by a structural edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDraft {
+    /// Text; `\t` becomes `w:tab`, `\n` becomes `w:br`, `\r\n`/`\r` normalize
+    /// to a break, exactly like [`Document::set_run_text`](crate::Document::set_run_text).
+    pub text: String,
+    /// Formatting choice for the written run.
+    pub format: RunFormat,
+}
+
+impl RunDraft {
+    /// An unstyled run draft with no `w:rPr`.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            format: RunFormat::Plain,
+        }
+    }
+
+    /// A run draft that copies the raw `w:rPr` of the paragraph's original run
+    /// at `original_run` (lossless, including properties `RunStyle` omits).
+    pub fn keep(text: impl Into<String>, original_run: usize) -> Self {
+        Self {
+            text: text.into(),
+            format: RunFormat::Keep(original_run),
+        }
+    }
+
+    /// A run draft whose `w:rPr` is rendered from explicit exposed formatting.
+    pub fn styled(text: impl Into<String>, style: RunStyle) -> Self {
+        Self {
+            text: text.into(),
+            format: RunFormat::Styled(style),
+        }
+    }
+}
+
+/// Paragraph formatting for a paragraph inserted by
+/// [`Document::insert_paragraph`](crate::Document::insert_paragraph).
+///
+/// Only the paragraph style reference is exposed; spacing, indentation and
+/// other properties come from the referenced style, the document defaults or
+/// stay unset. A style id is written verbatim (XML-escaped) and is not
+/// resolved against `word/styles.xml` by this crate.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParagraphFormat {
+    /// `w:pStyle w:val` of the new paragraph; `None` leaves its default style.
+    pub style_id: Option<String>,
+}
+
+impl ParagraphFormat {
+    /// A paragraph that references the named paragraph style.
+    pub fn styled(style_id: impl Into<String>) -> Self {
+        Self {
+            style_id: Some(style_id.into()),
+        }
+    }
+}
+
+/// One exposed whitespace or text item inside a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunItem {
+    /// Text characters belonging to one `w:t` element.
+    Text(String),
+    /// A `w:tab` element, exposed as `\t`.
+    Tab,
+    /// A plain `w:br` or `w:cr` soft line break, exposed as `\n`.
+    Break,
+}
+
+impl RunItem {
+    pub(crate) fn push_text(&self, out: &mut String) {
+        match self {
+            Self::Text(text) => out.push_str(text),
+            Self::Tab => out.push('\t'),
+            Self::Break => out.push('\n'),
+        }
+    }
+}
+
+/// A run whose content is limited to text, tabs and plain soft line breaks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub(crate) open_tag: String,
+    pub(crate) qname: String,
+    pub(crate) rpr_raw: Option<String>,
+    pub(crate) items: Vec<RunItem>,
+    pub(crate) style: RunStyle,
+    pub(crate) raw: String,
+    pub(crate) dirty: bool,
+}
+
+impl Run {
+    /// Text of the run. A `w:tab` is returned as `\t`; a plain `w:br`/`w:cr`
+    /// is returned as `\n`.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for item in &self.items {
+            item.push_text(&mut out);
+        }
+        out
+    }
+
+    /// Parsed summary of the explicit run formatting. The raw `w:rPr` is
+    /// preserved separately on save, including properties not listed here.
+    pub fn style(&self) -> &RunStyle {
+        &self.style
+    }
+
+    pub(crate) fn new_unstyled(w_prefix: &str, items: Vec<RunItem>) -> Self {
+        let qname = qualified(w_prefix, "r");
+        Self {
+            open_tag: format!("<{qname}>"),
+            qname,
+            rpr_raw: None,
+            items,
+            style: RunStyle::default(),
+            raw: String::new(),
+            dirty: true,
+        }
+    }
+
+    /// Build one run for a structural edit from a caller draft.
+    ///
+    /// `originals` are the paragraph's runs before the edit (empty for a new
+    /// paragraph); `paragraph` is only used to report out-of-range `Keep`
+    /// indices. Text and style validation happen before any caller mutation.
+    pub(crate) fn from_draft(
+        w_prefix: &str,
+        draft: &RunDraft,
+        originals: &[Run],
+        paragraph: Option<usize>,
+    ) -> Result<Self, EditError> {
+        let items = parse_edit_text(&draft.text)?;
+        let qname = qualified(w_prefix, "r");
+        let open_tag = format!("<{qname}>");
+        match &draft.format {
+            RunFormat::Plain => Ok(Self {
+                open_tag,
+                qname,
+                rpr_raw: None,
+                items,
+                style: RunStyle::default(),
+                raw: String::new(),
+                dirty: true,
+            }),
+            RunFormat::Keep(index) => {
+                let Some(original) = originals.get(*index) else {
+                    return Err(EditError::KeepRunOutOfRange {
+                        paragraph,
+                        index: *index,
+                        count: originals.len(),
+                    });
+                };
+                Ok(Self {
+                    open_tag,
+                    qname,
+                    rpr_raw: original.rpr_raw.clone(),
+                    items,
+                    style: original.style.clone(),
+                    raw: String::new(),
+                    dirty: true,
+                })
+            }
+            RunFormat::Styled(style) => {
+                let rpr_raw = render_run_style(w_prefix, style)?;
+                Ok(Self {
+                    open_tag,
+                    qname,
+                    rpr_raw: Some(rpr_raw),
+                    items,
+                    style: style.clone(),
+                    raw: String::new(),
+                    dirty: true,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn render(&self, w_prefix: &str) -> String {
+        if !self.dirty {
+            return self.raw.clone();
+        }
+        let mut out = String::new();
+        out.push_str(&self.open_tag);
+        if let Some(rpr) = &self.rpr_raw {
+            out.push_str(rpr);
+        }
+        for item in &self.items {
+            match item {
+                RunItem::Text(text) => {
+                    out.push('<');
+                    out.push_str(&qualified(w_prefix, "t"));
+                    out.push_str(" xml:space=\"preserve\">");
+                    push_escaped_text(&mut out, text);
+                    out.push_str("</");
+                    out.push_str(&qualified(w_prefix, "t"));
+                    out.push('>');
+                }
+                RunItem::Tab => {
+                    out.push('<');
+                    out.push_str(&qualified(w_prefix, "tab"));
+                    out.push_str("/>");
+                }
+                RunItem::Break => {
+                    out.push('<');
+                    out.push_str(&qualified(w_prefix, "br"));
+                    out.push_str("/>");
+                }
+            }
+        }
+        out.push_str("</");
+        out.push_str(&self.qname);
+        out.push('>');
+        out
+    }
+}
+
+/// One body paragraph with its raw paragraph properties and its runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paragraph {
+    pub(crate) open_tag: String,
+    pub(crate) qname: String,
+    pub(crate) ppr_raw: Option<String>,
+    pub(crate) style_id: Option<String>,
+    pub(crate) runs: Vec<Run>,
+    pub(crate) raw: String,
+    pub(crate) dirty: bool,
+}
+
+impl Paragraph {
+    /// Runs in document order.
+    pub fn runs(&self) -> &[Run] {
+        &self.runs
+    }
+
+    /// Paragraph text: runs concatenated, with tabs as `\t` and plain soft
+    /// breaks as `\n`.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for run in &self.runs {
+            for item in &run.items {
+                item.push_text(&mut out);
+            }
+        }
+        out
+    }
+
+    /// `w:pStyle w:val` from `w:pPr`, when present.
+    pub fn style_id(&self) -> Option<&str> {
+        self.style_id.as_deref()
+    }
+
+    /// Author a new paragraph from caller drafts and exposed paragraph
+    /// formatting. `RunFormat::Keep` is refused because a new paragraph has no
+    /// original runs.
+    pub(crate) fn from_drafts(
+        w_prefix: &str,
+        runs: &[RunDraft],
+        format: &ParagraphFormat,
+    ) -> Result<Self, EditError> {
+        let ppr_raw = match &format.style_id {
+            None => None,
+            Some(style_id) => {
+                if !is_attr_safe(style_id) {
+                    return Err(EditError::InvalidParagraphStyle { field: "style_id" });
+                }
+                let ppr_name = qualified(w_prefix, "pPr");
+                let pstyle_name = qualified(w_prefix, "pStyle");
+                let val_name = qualified(w_prefix, "val");
+                let mut ppr = format!("<{ppr_name}><{pstyle_name} {val_name}=\"");
+                push_escaped_attr(&mut ppr, style_id);
+                ppr.push_str("\"/></");
+                ppr.push_str(&ppr_name);
+                ppr.push('>');
+                Some(ppr)
+            }
+        };
+        let mut built = Vec::with_capacity(runs.len());
+        for draft in runs {
+            built.push(Run::from_draft(w_prefix, draft, &[], None)?);
+        }
+        let qname = qualified(w_prefix, "p");
+        Ok(Self {
+            open_tag: format!("<{qname}>"),
+            qname,
+            ppr_raw,
+            style_id: format.style_id.clone(),
+            runs: built,
+            raw: String::new(),
+            dirty: true,
+        })
+    }
+
+    pub(crate) fn render(&self, w_prefix: &str) -> String {
+        if !self.dirty {
+            return self.raw.clone();
+        }
+        let mut out = String::new();
+        out.push_str(&self.open_tag);
+        if let Some(ppr) = &self.ppr_raw {
+            out.push_str(ppr);
+        }
+        for run in &self.runs {
+            out.push_str(&run.render(w_prefix));
+        }
+        out.push_str("</");
+        out.push_str(&self.qname);
+        out.push('>');
+        out
+    }
+}
+
+/// Editable body state: the exact XML before/after the paragraph list, the
+/// raw separators between paragraphs, and the parsed paragraphs themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EditableDocument {
+    pub(crate) w_prefix: String,
+    pub(crate) head: String,
+    pub(crate) prefixes: Vec<String>,
+    pub(crate) paragraphs: Vec<Paragraph>,
+    pub(crate) tail: String,
+    pub(crate) changed: bool,
+}
+
+impl EditableDocument {
+    /// Insert one authored paragraph at `index` (`index == len()` appends
+    /// before the final `w:sectPr`, which stays in the raw tail).
+    pub(crate) fn insert_paragraph(
+        &mut self,
+        index: usize,
+        runs: &[RunDraft],
+        format: &ParagraphFormat,
+    ) -> Result<(), EditError> {
+        let count = self.paragraphs.len();
+        if index > count {
+            return Err(EditError::ParagraphInsertOutOfRange { index, count });
+        }
+        let paragraph = Paragraph::from_drafts(&self.w_prefix, runs, format)?;
+        let separator = insertion_separator(&self.prefixes, index);
+        self.prefixes.insert(index, separator);
+        self.paragraphs.insert(index, paragraph);
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Delete one paragraph. Pure-whitespace layout in its separator is
+    /// removed with it; a separator carrying comments or processing
+    /// instructions is kept by merging it into the following separator (or
+    /// into the tail after the last paragraph) so no non-paragraph content is
+    /// dropped. The final `w:sectPr` lives in `tail` and is never removed.
+    pub(crate) fn delete_paragraph(&mut self, index: usize) -> Result<(), EditError> {
+        let count = self.paragraphs.len();
+        if index >= count {
+            return Err(EditError::ParagraphOutOfRange { index, count });
+        }
+        self.paragraphs.remove(index);
+        let separator = self.prefixes.remove(index);
+        if !separator.trim().is_empty() {
+            if index < self.prefixes.len() {
+                let following = &mut self.prefixes[index];
+                *following = format!("{separator}{following}");
+            } else {
+                self.tail = format!("{separator}{}", self.tail);
+            }
+        }
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Insert one authored run at `run_index` (`run_index == len()` appends).
+    pub(crate) fn insert_run(
+        &mut self,
+        paragraph: usize,
+        run_index: usize,
+        draft: &RunDraft,
+    ) -> Result<(), EditError> {
+        let paragraph_count = self.paragraphs.len();
+        let w_prefix = self.w_prefix.clone();
+        let target = self
+            .paragraphs
+            .get_mut(paragraph)
+            .ok_or(EditError::ParagraphOutOfRange {
+                index: paragraph,
+                count: paragraph_count,
+            })?;
+        let count = target.runs.len();
+        if run_index > count {
+            return Err(EditError::RunInsertOutOfRange {
+                paragraph,
+                index: run_index,
+                count,
+            });
+        }
+        let run = Run::from_draft(&w_prefix, draft, &target.runs, Some(paragraph))?;
+        target.runs.insert(run_index, run);
+        target.dirty = true;
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Delete one run. A paragraph may be left with zero runs and stays
+    /// editable.
+    pub(crate) fn delete_run(
+        &mut self,
+        paragraph: usize,
+        run_index: usize,
+    ) -> Result<(), EditError> {
+        let paragraph_count = self.paragraphs.len();
+        let target = self
+            .paragraphs
+            .get_mut(paragraph)
+            .ok_or(EditError::ParagraphOutOfRange {
+                index: paragraph,
+                count: paragraph_count,
+            })?;
+        let count = target.runs.len();
+        if run_index >= count {
+            return Err(EditError::RunOutOfRange {
+                paragraph,
+                index: run_index,
+                count,
+            });
+        }
+        target.runs.remove(run_index);
+        target.dirty = true;
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Replace all runs of one paragraph, keeping its raw `w:pPr` and start
+    /// tag. Runs are built completely before the model is mutated, so every
+    /// error is atomic.
+    pub(crate) fn set_paragraph_runs(
+        &mut self,
+        paragraph: usize,
+        runs: &[RunDraft],
+    ) -> Result<(), EditError> {
+        let paragraph_count = self.paragraphs.len();
+        let w_prefix = self.w_prefix.clone();
+        let target = self
+            .paragraphs
+            .get_mut(paragraph)
+            .ok_or(EditError::ParagraphOutOfRange {
+                index: paragraph,
+                count: paragraph_count,
+            })?;
+        let mut built = Vec::with_capacity(runs.len());
+        for draft in runs {
+            built.push(Run::from_draft(
+                &w_prefix,
+                draft,
+                &target.runs,
+                Some(paragraph),
+            )?);
+        }
+        target.runs = built;
+        target.dirty = true;
+        self.changed = true;
+        Ok(())
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let mut out = String::with_capacity(self.head.len() + self.tail.len() + 4096);
+        out.push_str(&self.head);
+        for (index, paragraph) in self.paragraphs.iter().enumerate() {
+            if let Some(prefix) = self.prefixes.get(index) {
+                out.push_str(prefix);
+            }
+            out.push_str(&paragraph.render(&self.w_prefix));
+        }
+        out.push_str(&self.tail);
+        out
+    }
+}
+
+/// Separator placed before a newly inserted paragraph. Reuse the adjacent raw
+/// separator only when it is pure whitespace: a separator may contain
+/// comments or processing instructions, and those must not be duplicated onto
+/// the new paragraph. Otherwise fall back to a single newline.
+fn insertion_separator(prefixes: &[String], index: usize) -> String {
+    let candidate = if index < prefixes.len() {
+        prefixes.get(index)
+    } else {
+        prefixes.last()
+    };
+    match candidate {
+        Some(prefix) if prefix.trim().is_empty() => prefix.clone(),
+        _ => "\n".to_string(),
+    }
+}
+
+pub(crate) fn qualified(w_prefix: &str, local: &str) -> String {
+    if w_prefix.is_empty() {
+        local.to_string()
+    } else {
+        format!("{w_prefix}:{local}")
+    }
+}
+
+/// Text replacement syntax: `\n` becomes a `w:br`, `\t` becomes a `w:tab`, and
+/// `\r\n`/`\r` are normalized to `\n`. Every other character becomes `w:t`
+/// text. Rejects characters XML 1.0 cannot carry.
+pub(crate) fn parse_edit_text(text: &str) -> Result<Vec<RunItem>, EditError> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for character in normalized.chars() {
+        if !is_valid_xml_char(character) {
+            return Err(EditError::InvalidXmlCharacter { character });
+        }
+    }
+    let mut items = Vec::new();
+    let mut buffer = String::new();
+    for character in normalized.chars() {
+        match character {
+            '\n' => {
+                if !buffer.is_empty() {
+                    items.push(RunItem::Text(std::mem::take(&mut buffer)));
+                }
+                items.push(RunItem::Break);
+            }
+            '\t' => {
+                if !buffer.is_empty() {
+                    items.push(RunItem::Text(std::mem::take(&mut buffer)));
+                }
+                items.push(RunItem::Tab);
+            }
+            _ => buffer.push(character),
+        }
+    }
+    if !buffer.is_empty() {
+        items.push(RunItem::Text(buffer));
+    }
+    Ok(items)
+}
+
+fn is_valid_xml_char(character: char) -> bool {
+    matches!(
+        character,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+pub(crate) fn push_escaped_text(out: &mut String, text: &str) {
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(character),
+        }
+    }
+}
+
+/// Escape a value written inside a double-quoted XML attribute.
+pub(crate) fn push_escaped_attr(out: &mut String, text: &str) {
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(character),
+        }
+    }
+}
+
+/// Values this slice writes into XML attributes must survive XML attribute
+/// normalization unchanged: non-empty, no surrounding whitespace, no
+/// tab/newline/CR and only XML 1.0 characters.
+fn is_attr_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().all(|character| {
+            !matches!(character, '\t' | '\n' | '\r') && is_valid_xml_char(character)
+        })
+}
+
+fn push_empty_element(out: &mut String, w_prefix: &str, local: &str) {
+    out.push('<');
+    out.push_str(&qualified(w_prefix, local));
+    out.push_str("/>");
+}
+
+fn push_valued_empty_element(out: &mut String, w_prefix: &str, local: &str, value: &str) {
+    out.push('<');
+    out.push_str(&qualified(w_prefix, local));
+    out.push(' ');
+    out.push_str(&qualified(w_prefix, "val"));
+    out.push_str("=\"");
+    push_escaped_attr(out, value);
+    out.push_str("\"/>");
+}
+
+/// Render a fresh, schema-ordered `w:rPr` from the exposed [`RunStyle`]
+/// subset. Unsupported values are rejected instead of emitting invalid
+/// WordprocessingML; callers that need lossless copying of unexposed raw
+/// properties use [`RunFormat::Keep`].
+fn render_run_style(w_prefix: &str, style: &RunStyle) -> Result<String, EditError> {
+    if let Some(value) = &style.run_style {
+        if !is_attr_safe(value) {
+            return Err(EditError::InvalidRunStyle { field: "run_style" });
+        }
+    }
+    for (field, value) in [
+        ("fonts.ascii", &style.fonts.ascii),
+        ("fonts.h_ansi", &style.fonts.h_ansi),
+        ("fonts.east_asia", &style.fonts.east_asia),
+        ("fonts.complex_script", &style.fonts.complex_script),
+    ] {
+        if let Some(value) = value {
+            if !is_attr_safe(value) {
+                return Err(EditError::InvalidRunStyle { field });
+            }
+        }
+    }
+    if let Some(color) = &style.color {
+        // ECMA-376 `ST_HexColorAuto` spells the automatic keyword exactly
+        // `auto`; `AUTO` is not a valid `ST_HexColorAuto` value.
+        let valid = color == "auto"
+            || (color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if !valid {
+            return Err(EditError::InvalidRunStyle { field: "color" });
+        }
+    }
+    if let Some(size) = style.size_half_points {
+        if !(1..=1638).contains(&size) {
+            return Err(EditError::InvalidRunStyle {
+                field: "size_half_points",
+            });
+        }
+    }
+
+    let mut out = String::new();
+    let rpr = qualified(w_prefix, "rPr");
+    out.push('<');
+    out.push_str(&rpr);
+    out.push('>');
+    if let Some(value) = &style.run_style {
+        push_valued_empty_element(&mut out, w_prefix, "rStyle", value);
+    }
+    let fonts = &style.fonts;
+    let has_fonts = fonts.ascii.is_some()
+        || fonts.h_ansi.is_some()
+        || fonts.east_asia.is_some()
+        || fonts.complex_script.is_some();
+    if has_fonts {
+        out.push('<');
+        out.push_str(&qualified(w_prefix, "rFonts"));
+        for (local, value) in [
+            ("ascii", &fonts.ascii),
+            ("hAnsi", &fonts.h_ansi),
+            ("eastAsia", &fonts.east_asia),
+            ("cs", &fonts.complex_script),
+        ] {
+            if let Some(value) = value {
+                out.push(' ');
+                out.push_str(&qualified(w_prefix, local));
+                out.push_str("=\"");
+                push_escaped_attr(&mut out, value);
+                out.push('"');
+            }
+        }
+        out.push_str("/>");
+    }
+    if style.bold {
+        push_empty_element(&mut out, w_prefix, "b");
+    }
+    if style.italic {
+        push_empty_element(&mut out, w_prefix, "i");
+    }
+    if style.strike {
+        push_empty_element(&mut out, w_prefix, "strike");
+    }
+    if let Some(color) = &style.color {
+        push_valued_empty_element(&mut out, w_prefix, "color", color);
+    }
+    if let Some(size) = style.size_half_points {
+        push_valued_empty_element(&mut out, w_prefix, "sz", &size.to_string());
+    }
+    if style.underline {
+        push_valued_empty_element(&mut out, w_prefix, "u", "single");
+    }
+    out.push_str("</");
+    out.push_str(&rpr);
+    out.push('>');
+    Ok(out)
+}
+
+/// Locate the opening tag of a raw element slice and normalize a self-closing
+/// tag into an explicit opening tag. Returns `(open_tag, qname)` where `qname`
+/// includes any namespace prefix, e.g. `w:p`.
+pub(crate) fn opening_tag(raw: &str) -> Option<(String, String)> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut quote = 0u8;
+    let mut end = None;
+    for (index, &byte) in bytes.iter().enumerate().skip(1) {
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+        } else if byte == b'\'' || byte == b'"' {
+            quote = byte;
+        } else if byte == b'>' {
+            end = Some(index);
+            break;
+        }
+    }
+    let end = end?;
+    let before = &raw[..end];
+    let self_closing = before.trim_end().ends_with('/');
+    let opening = if self_closing {
+        let without_slash = before.trim_end().strip_suffix('/')?;
+        format!("{}>", without_slash.trim_end())
+    } else {
+        raw[..=end].to_string()
+    };
+    let qname = opening[1..]
+        .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .next()?
+        .to_string();
+    if qname.is_empty() {
+        return None;
+    }
+    Some((opening, qname))
+}
+
+/// Small helper used by the parser for structurally impossible short slices.
+pub(crate) fn invalid_document(detail: impl Into<String>) -> OpenError {
+    OpenError::InvalidDocument(detail.into())
+}

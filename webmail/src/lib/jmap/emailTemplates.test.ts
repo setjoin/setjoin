@@ -42,10 +42,32 @@ describe('emailTemplates client', () => {
 		expect(row).toEqual({ id: '9', name: 'Ping', subject: 'S', bodyHtml: '<b>b</b>' });
 	});
 
-	it('emailTemplateDelete calls EmailTemplate/delete with the stringified id', async () => {
+	it('emailTemplateDelete calls EmailTemplate/delete and returns the per-record receipt', async () => {
 		jmapCall.mockResolvedValue(resp({ result: { deleted: true, id: '3' } }));
-		await emailTemplateDelete('3');
+		const receipt = await emailTemplateDelete('3');
 		expect(jmapCall).toHaveBeenCalledWith([['EmailTemplate/delete', { accountId: 'a1', id: '3' }, '0']]);
+		expect(receipt).toEqual({ deleted: true, id: '3' });
+	});
+
+	it('emailTemplateDelete preserves a deleted:false receipt and normalizes numeric ids', async () => {
+		jmapCall.mockResolvedValue(resp({ result: { deleted: false, id: 3 } }));
+		await expect(emailTemplateDelete('3')).resolves.toEqual({ deleted: false, id: '3' });
+	});
+
+	it.each([
+		{},
+		{ result: null },
+		{ result: { deleted: true } },
+		{ result: { deleted: 'yes', id: '3' } },
+		{ result: { deleted: true, id: '   ' } },
+	])('emailTemplateDelete rejects a missing or malformed receipt (%j)', async (payload) => {
+		jmapCall.mockResolvedValue(resp(payload));
+		await expect(emailTemplateDelete('3')).rejects.toThrow(/deletion receipt/);
+	});
+
+	it('emailTemplateDelete surfaces a method-level error envelope', async () => {
+		jmapCall.mockResolvedValue(resp({ type: 'notFound', description: 'template not found' }));
+		await expect(emailTemplateDelete('3')).rejects.toThrow('template not found');
 	});
 
 	it('throws when the gateway returns a method-level error envelope', async () => {

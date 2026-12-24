@@ -33,6 +33,8 @@
 	import Spinner from './ui/Spinner.svelte';
 	import Progress from './ui/Progress.svelte';
 	import { showToast } from '$lib/components/ui';
+	import Dialog from './ui/Dialog.svelte';
+	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 	import Input from './ui/Input.svelte';
 	import { effectiveCaps } from '$lib/stores/session';
 	import { buildTimeSlots } from './ui/datetime';
@@ -73,6 +75,12 @@
 	const mountedLogin = captureMailLogin();
 	let closed = false;
 	let revision = 0;
+	// Revision pair of our own programmatic reply-quote write. #947 routes that
+	// write through programmaticSetEditorContent(), so handleUpdate normally
+	// leaves the revision unchanged; the pair is kept so that if an editor
+	// update is still reported for the call, only the signature fence may
+	// cross this exact own insertion and never a real user edit.
+	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
 	let cancelTicket: { id: string; account: string | null; from: string; current: Current } | null = null;
 	// Keep the window identity stable through edits. Server IDs are scoped to
@@ -102,6 +110,17 @@
 	let undoCountdown = $state(30);
 	let undoInterval = $state<ReturnType<typeof setInterval> | null>(null);
 	let draftTimer = $state<ReturnType<typeof setTimeout> | null>(null);
+	let confirmedRevision = $state(0);
+	let pristineRevision = $state(0);
+	let recoveredUnacknowledged = $state(false);
+	let localSaveError = $state(false);
+	let programmaticEditorWrite = false;
+	let exitPromptOpen = $state(false);
+	let exitSaveBusy = $state(false);
+	let exitSaveOutcome = $state<'idle' | 'failed' | 'unknown' | 'blocked'>('idle');
+	let exitCloseIntent = 0;
+	let exitKeepEditingWrap = $state<HTMLSpanElement | null>(null);
+
 
 	let mailboxError = $state('');
 	let replyContextFailed = $state(false);
@@ -437,6 +456,13 @@
 		replyContextFailed = false;
 		draftLoadError = '';
 		compose.draftSaveError = false;
+		localSaveError = false;
+		exitPromptOpen = false;
+		exitSaveBusy = false;
+		exitSaveOutcome = 'idle';
+		recoveredUnacknowledged = Boolean(opts.isRecoveredSnapshot);
+		pristineRevision = revision;
+		confirmedRevision = revision;
 		compose.galError = false;
 		sent = false;
 		compose.editingDraftId = opts.draftId ?? null;
@@ -454,7 +480,7 @@
 			const safeBody = sanitizeHTML(stripBlobUrlsFromHtml(opts.body ?? ''));
 			compose.bodyHtml = safeBody;
 			if (safeBody) {
-				tick().then(() => editorRef?.setContent(safeBody));
+				tick().then(() => { if (!closed) programmaticSetEditorContent(safeBody); });
 			}
 		} else if (opts.body) {
 			const prefill = opts.body;
@@ -463,7 +489,7 @@
 			// bodyHtml alone leaves the editor empty (the forward body is sent but
 			// invisible, and lost the moment the user types). Push it in imperatively
 			// once the editor is ready, mirroring the reply-quote path.
-			tick().then(() => editorRef?.setContent(prefill));
+			tick().then(() => { if (!closed) programmaticSetEditorContent(prefill); });
 		}
 
 		loadUndoWindowPref();
@@ -532,8 +558,13 @@
 		composeStore.setMeta(session.id, {
 			subject: compose.subject,
 			recipient: compose.to,
-			saveError: compose.draftSaveError
+			saveError: compose.draftSaveError || localSaveError
 		});
+	});
+	$effect(() => {
+		const currentSession = session;
+		if (!currentSession) return;
+		return composeStore.registerCloseRequest(currentSession.id, () => requestClose('dock'));
 	});
 
 	// Resolve a shared preset after mailbox discovery. Prefer a matching alias,
@@ -569,10 +600,198 @@
 		const isMax = !!session && !session.minimized;
 		if (isMax && !wasOpen) {
 			previousFocus = (typeof document !== 'undefined' ? (document.activeElement as HTMLElement) : null);
-			tick().then(() => { document.getElementById(`${uid}-to`)?.focus(); });
+			tick().then(() => {
+				if (exitPromptOpen || hasActiveEscapeLayer()) return;
+				if (!session || session.minimized || closed) return;
+				document.getElementById(`${uid}-to`)?.focus();
+			});
 		}
 		wasOpen = isMax;
 	});
+
+	function nestedLayerOpen(event: KeyboardEvent): boolean {
+		if (hasActiveEscapeLayer() || compose.galShow) return true;
+		const target = event.target;
+		if (!(target instanceof Element)) return false;
+		if (target.closest('[role="menu"], [role="listbox"]')) return true;
+		const dialog = target.closest('[role="dialog"]');
+		return !!dialog && dialog !== composeRootEl;
+	}
+
+	function programmaticSetEditorContent(html: string) {
+		const target = editorRef;
+		if (!target) return;
+		programmaticEditorWrite = true;
+		try {
+			target.setContent(html);
+		} finally {
+			programmaticEditorWrite = false;
+		}
+	}
+
+	function draftFingerprint(): string {
+		return JSON.stringify([
+			compose.sharedAccountId,
+			compose.fromEmail,
+			compose.to,
+			compose.cc,
+			compose.bcc,
+			compose.replyTo,
+			compose.subject,
+			editorRef?.getHTML() ?? compose.bodyHtml,
+			compose.bodyText,
+			compose.priority,
+			compose.sensitivity,
+			compose.categories,
+			compose.attachments.map((a) => [a.name, a.size, a.blobId, a.uploadId, a.status, a.inline]),
+			compose.scheduledAt,
+			compose.readReceipt,
+			compose.useVoting,
+			compose.voteOptions,
+			compose.voteResponse
+		]);
+	}
+
+	function isDirty(): boolean {
+		return recoveredUnacknowledged || (revision !== pristineRevision && revision !== confirmedRevision);
+	}
+
+	function focusDraftAfterPrompt() {
+		tick().then(() => {
+			if (closed || !session || session.minimized || exitPromptOpen) return;
+			document.getElementById(`${uid}-subject`)?.focus();
+		});
+	}
+
+	function focusExitKeepEditing() {
+		const keepButton = exitKeepEditingWrap?.querySelector<HTMLElement>('button, [role="button"]');
+		if (keepButton) {
+			keepButton.focus();
+			return;
+		}
+		exitKeepEditingWrap?.closest<HTMLElement>('[role="dialog"]')?.focus();
+	}
+
+	function requestClose(source: 'escape' | 'close' | 'dock') {
+		const currentSession = session;
+		if (!currentSession || closed || !mountedLogin()) return;
+		if (exitPromptOpen) {
+			if (source !== 'dock' || !currentSession.minimized) return;
+			composeStore.restore(currentSession.id);
+			tick().then(() => {
+				if (closed || !exitPromptOpen || !session || session.minimized) return;
+				focusExitKeepEditing();
+			});
+			return;
+		}
+		// A confirmed draft has no local text to discard. Submission state
+		// remains attached to the original draft aliases after close.
+		if (!isDirty() && !exitSaveBusy && !compose.draftSaving && !compose.uploading &&
+			compose.failedUploads.length === 0 && !compose.draftSaveError && !localSaveError) {
+			composeStore.close(currentSession.id);
+			return;
+		}
+		if (draftTimer) {
+			clearTimeout(draftTimer);
+			draftTimer = null;
+		}
+		if (exitSaveOutcome === 'blocked') exitSaveOutcome = 'idle';
+		// A save can finish after Keep editing or Minimize and a second close
+		// request. That old completion can update save status, but cannot close
+		// an editor on behalf of the newer prompt.
+		exitCloseIntent += 1;
+		exitPromptOpen = true;
+		if (currentSession.minimized || source === 'dock') composeStore.restore(currentSession.id);
+		tick().then(() => {
+			if (closed || !exitPromptOpen || !session || session.minimized) return;
+			focusExitKeepEditing();
+		});
+	}
+
+	function keepEditing() {
+		exitPromptOpen = false;
+		focusDraftAfterPrompt();
+	}
+
+	function minimizeExitPrompt() {
+		exitPromptOpen = false;
+		if (session) composeStore.minimize(session.id);
+	}
+
+	function discardExitPrompt() {
+		if (exitSaveBusy || compose.draftSaving || sending) return;
+		exitPromptOpen = false;
+		exitSaveOutcome = 'idle';
+		localSaveError = false;
+		recoveredUnacknowledged = false;
+		resetForm();
+		if (session) composeStore.close(session.id);
+	}
+
+	const exitSaveForbidden = $derived(
+		compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
+		(compose.sharedAccountId !== null && !sharedAccounts.some((a) => a.id === compose.sharedAccountId))
+	);
+	const exitRetryBlocked = $derived(exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
+
+	async function attemptExitSave() {
+		if (exitSaveBusy || !session || closed) return;
+		if (exitSaveOutcome === 'unknown' || exitSaveOutcome === 'blocked') return;
+		const targetSession = session;
+		const targetId = targetSession.id;
+		const current = captureEditor();
+		if (!current() || exitRetryBlocked) {
+			if (writeState === 'unknown' || compose.pendingDelivery === 'unknown') {
+				exitSaveOutcome = 'unknown';
+			} else {
+				exitSaveOutcome = 'blocked';
+			}
+			localSaveError = true;
+			return;
+		}
+		if (!isDirty() && !localSaveError && !compose.draftSaveError) {
+			exitPromptOpen = false;
+			composeStore.close(targetId);
+			return;
+		}
+		if (draftTimer) {
+			clearTimeout(draftTimer);
+			draftTimer = null;
+		}
+		const edit = revision;
+		const snapshot = draftFingerprint();
+		const closeIntent = exitCloseIntent;
+		const stillCurrent = () => !closed && mountedLogin() && session?.id === targetId &&
+			$composeStore.sessions.some((entry) => entry.id === targetId);
+		exitSaveBusy = true;
+		try {
+			const outcome = await saveDraft(current);
+			if (!stillCurrent() || exitCloseIntent !== closeIntent || !exitPromptOpen || session?.minimized) return;
+			const exact = current() && revision === edit && draftFingerprint() === snapshot;
+			if (outcome === 'saved') {
+				if (exact) {
+					exitSaveOutcome = 'idle';
+					localSaveError = false;
+					exitPromptOpen = false;
+					composeStore.close(targetId);
+				} else {
+					exitSaveOutcome = 'blocked';
+					localSaveError = true;
+				}
+			} else if (outcome === 'unknown') {
+				exitSaveOutcome = exact ? 'unknown' : 'blocked';
+				localSaveError = true;
+			} else if (outcome === 'failed' && exact) {
+				exitSaveOutcome = exitSaveForbidden ? 'blocked' : 'failed';
+				localSaveError = true;
+			} else {
+				exitSaveOutcome = 'blocked';
+				localSaveError = true;
+			}
+		} finally {
+			if (stillCurrent()) exitSaveBusy = false;
+		}
+	}
 
 	function focusableEls(): HTMLElement[] {
 		if (!composeRootEl) return [];
@@ -584,34 +803,49 @@
 	}
 
 	function handleDialogKeydown(e: KeyboardEvent) {
-		if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing && !e.repeat) {
+		if (e.defaultPrevented || e.isComposing || e.key === 'Process') return;
+		if (exitPromptOpen || nestedLayerOpen(e)) return;
+		if ((showSignatureMenu || showTemplateMenu) && (e.key === 'Escape' || e.key === 'Enter')) {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				showSignatureMenu = showTemplateMenu = false;
+			}
+			return;
+		}
+		if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+			if (e.repeat) return;
 			e.preventDefault();
 			void handleSend();
 			return;
 		}
 		if (e.key === 'Escape') {
+			if (e.repeat) return;
 			e.preventDefault();
-			if (session) composeStore.close(session.id);
+			e.stopPropagation();
+			requestClose('escape');
 			return;
 		}
-		if (e.key === 'Tab') {
-			const els = focusableEls();
-			if (els.length === 0) return;
-			const first = els[0];
-			const last = els[els.length - 1];
-			const active = document.activeElement as HTMLElement;
-			if (e.shiftKey && active === first) {
-				e.preventDefault();
-				last.focus();
-			} else if (!e.shiftKey && active === last) {
-				e.preventDefault();
-				first.focus();
-			}
+		if (e.key !== 'Tab') return;
+		const els = focusableEls();
+		if (els.length === 0) return;
+		const first = els[0];
+		const last = els[els.length - 1];
+		const active = document.activeElement as HTMLElement;
+		if (e.shiftKey && active === first) {
+			e.preventDefault();
+			last.focus();
+		} else if (!e.shiftKey && active === last) {
+			e.preventDefault();
+			first.focus();
 		}
 	}
 
 	onDestroy(() => {
 		closed = true;
+		exitPromptOpen = false;
+		exitSaveBusy = false;
+		exitSaveOutcome = 'idle';
+		localSaveError = false;
 		cancelTicket = null;
 		if (closeTimer) clearTimeout(closeTimer);
 		if (draftTimer) clearTimeout(draftTimer);
@@ -660,16 +894,36 @@
 	}
 
 	async function loadSignatures() {
+		const source = session?.id;
+		const current = captureEditor(true);
+		const sender = compose.fromEmail;
 		try {
 			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null });
+			if (closed || !mountedLogin() || !source || session?.id !== source) return;
 			compose.signatures = Array.isArray(data) ? data : [];
-		} catch { /* unavailable */ }
-		// A1: auto-select the new-vs-reply default for the current From alias on a
-		// fresh compose. Skip when restoring a draft (the body is authoritative) —
-		// pickSignatureForAlias is otherwise re-run on From-select change.
-		if (!session?.opts.draftId && !session?.opts.isRecoveredSnapshot) {
+		} catch { return; }
+		// Late metadata can populate Insert without overwriting current editing or restored content.
+		if (current() && (!sender || sender === compose.fromEmail) &&
+			!session?.opts.draftId && !session?.opts.isRecoveredSnapshot) {
 			pickSignatureForAlias(compose.fromEmail);
 		}
+	}
+
+	type SignatureEntry = (typeof compose.signatures)[number];
+
+	function signatureMatchesMode(sig: SignatureEntry, isReply: boolean) {
+		return isReply
+			? sig.default_for === 'reply' || sig.default_for === 'both'
+			: sig.default_for === 'new' || sig.default_for === 'both';
+	}
+
+	function isTrueLegacyDefault(sig: SignatureEntry) {
+		return sig.is_default === true || String(sig.is_default).toLowerCase() === 'true';
+	}
+
+	function signatureContent(sig: { signature_html?: string | null; signature_text?: string | null }) {
+		if (sig.signature_html) return sanitizeHTML(sig.signature_html);
+		return escapeHTML(sig.signature_text || '').replace(/\n/g, '<br>');
 	}
 
 	function pickSignatureForAlias(email: string) {
@@ -678,45 +932,43 @@
 			compose.selectedSignatureId = null;
 			return;
 		}
-		// An empty email never matches an alias, so it falls through to the
-		// role-based default below (A1: the new/reply default still applies before
-		// the From address has resolved).
-		const match = email ? compose.signatures.find((s) => s.alias_email === email) : undefined;
-		if (match) {
-			compose.signature = match.signature_text || '';
-			compose.selectedSignatureId = match.id;
-		} else {
-			// A1: pick the signature whose default_for matches the compose mode.
-			// A reply/forward (composeStore opts.replyTo set) prefers 'reply' (or
-			// 'both'); a fresh compose prefers 'new' (or 'both'). Fall back to the
-			// legacy is_default flag, then to the auto-generated stub.
-			const isReply = !!session?.opts.replyTo;
-			const def = isReply
-				? compose.signatures.find((s) => s.default_for === 'reply' || s.default_for === 'both')
-				: compose.signatures.find((s) => s.default_for === 'new' || s.default_for === 'both');
-			const chosen = def ?? compose.signatures.find((s) => s.is_default);
-			if (chosen) {
-				compose.signature = chosen.signature_text || '';
-				compose.selectedSignatureId = chosen.id;
-			} else {
-				compose.signature = '--\n' + (userEmail || '') + '\n';
-				compose.selectedSignatureId = null;
+		const isReply = !!session?.opts.replyTo;
+		// Only records without a mode use the pre-default_for convention.
+		const legacy = compose.signatures.filter((sig) => sig.default_for == null);
+		const eligible = compose.signatures.filter((sig) => signatureMatchesMode(sig, isReply));
+		const matchesSender = (sig: SignatureEntry) => !!email && sig.alias_email === email;
+		const chosen = eligible.find(matchesSender) ?? eligible[0] ??
+			legacy.find(matchesSender) ?? legacy.find(isTrueLegacyDefault);
+		if (chosen) {
+			compose.signature = chosen.signature_text || '';
+			compose.selectedSignatureId = chosen.id;
+			if (compose.useSignature && editorRef) {
+				const signatureText = (chosen.signature_text || '').trim();
+				const html = signatureContent(chosen);
+				// A signature with HTML but no plain-text fallback must use the HTML
+				// check too; otherwise every From change appends another copy.
+				const alreadyInserted = signatureText
+					? editorRef.getText().includes(signatureText)
+					: !!html && editorRef.getHTML().includes(html);
+				if (html && !alreadyInserted) {
+					// #947: an auto-selected signature is programmatic body content, not a
+					// user edit — do not bump the draft revision or trigger the dirty-exit
+					// prompt. Manual Insert→Signature (insertSignature) still uses the raw
+					// editorRef.setContent() path and IS recorded as a user edit.
+					programmaticSetEditorContent(editorRef.getHTML() + '<p><br></p>' + html);
+				}
 			}
+			return;
 		}
-		if (compose.useSignature && editorRef && compose.signature) {
-			const text = editorRef.getText();
-			if (!text.includes(compose.signature.trim())) {
-				editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + compose.signature.replace(/\n/g, '<br>'));
-			}
-		}
+		compose.signature = '--\n' + (userEmail || '') + '\n';
+		compose.selectedSignatureId = null;
 	}
 
 	// Insert→Signature: append the chosen signature to the current body. HTML is
 	// sanitized (mirrors the reply-context path) before it enters the editor.
 	function insertSignature(sig: { signature_html: string; signature_text: string }) {
-		const html = sig.signature_html || sig.signature_text.replace(/\n/g, '<br>');
 		if (editorRef) {
-			editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + sanitizeHTML(html));
+			editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + signatureContent(sig));
 		}
 		showSignatureMenu = false;
 	}
@@ -734,9 +986,23 @@
 	// sanitizeHTML before it enters the editor (never insert raw). Subject fills in
 	// only when the compose subject is still empty (never clobbers a typed subject).
 	function insertTemplate(tpl: EmailTemplate) {
+		edited();
 		editorRef?.getEditor()?.commands.insertContent(sanitizeHTML(tpl.bodyHtml));
 		if (tpl.subject && !compose.subject.trim()) compose.subject = tpl.subject;
 		showTemplateMenu = false;
+	}
+
+	function applyOwnReplyQuote(quoteHTML: string) {
+		if (!editorRef) return;
+		const before = revision;
+		// #947: the reply quote is programmatic body content, not a user edit.
+		// Write it through the same helper as prefills/restores so it neither
+		// bumps the draft revision nor marks an unedited reply dirty.
+		programmaticSetEditorContent(editorRef.getHTML() + quoteHTML);
+		// Keep the exact own-write revision pair: if an editor update is still
+		// reported around this call, captureEditor(true) accepts only this quote
+		// insertion and never a real user edit.
+		replyQuoteRevision = { before, after: revision };
 	}
 
 	async function loadReplyContext(replyToId: string) {
@@ -750,7 +1016,7 @@
 				if (editorRef) {
 					if (replyBodyHTML) {
 						const safeHTML = sanitizeHTML(replyBodyHTML);
-						editorRef.setContent(editorRef.getHTML() + '<p><br></p><blockquote>' + safeHTML + '</blockquote>');
+						applyOwnReplyQuote('<p><br></p><blockquote>' + safeHTML + '</blockquote>');
 					} else {
 						// Plain-text boundary (occ_b60bbe1192d7e36f597f1d56): the text
 						// body is attacker-controlled plain TEXT — entity-encode it
@@ -758,7 +1024,7 @@
 						// (`<img src="https://…">`) becomes real HTML in the editor
 						// and bypasses the remote-image gate sanitizeHTML enforces on
 						// the HTML branch above.
-						editorRef.setContent(editorRef.getHTML() + '<p></p><p>--- Original message ---</p><p>' + escapeHTML(replyBodyText).replace(/\n/g, '<br>') + '</p>');
+						applyOwnReplyQuote('<p></p><p>--- Original message ---</p><p>' + escapeHTML(replyBodyText).replace(/\n/g, '<br>') + '</p>');
 					}
 				}
 			}
@@ -795,7 +1061,8 @@
 				// opens. Re-check after tick so reset/user edits cannot be overwritten
 				// by a response whose store portion was current one microtask earlier.
 				tick().then(() => {
-					if (compose.canApplyHydration(editorHydration)) editorRef?.setContent(compose.bodyHtml);
+					if (closed) return;
+					if (compose.canApplyHydration(editorHydration)) programmaticSetEditorContent(compose.bodyHtml);
 				});
 			}
 		} catch (e) {
@@ -808,20 +1075,23 @@
 	// moved to ComposeStore (A6 slice 1). Body-reading methods take the editor handle
 	// as a parameter — the store never owns the `bind:this` editor ref.
 
-	function captureEditor() {
+	function captureEditor(acceptReplyQuote = false) {
 		const id = session?.id;
 		const account = compose.sharedAccountId;
 		const edit = revision;
 		const grant = sharedAccounts.find((a) => a.id === account);
 		const permission = grant?.grants.join(',');
 		return () => !closed && mountedLogin() && id !== undefined && session?.id === id &&
-			$composeStore.sessions.some((entry) => entry.id === id) && edit === revision &&
+			$composeStore.sessions.some((entry) => entry.id === id) &&
+			(edit === revision || (acceptReplyQuote && replyQuoteRevision !== null &&
+				replyQuoteRevision.before === edit && replyQuoteRevision.after === revision)) &&
 			compose.sharedAccountId === account &&
 			(account === null || (!!grant && sharedAccounts.some((a) => a.id === account && a.grants.join(',') === permission)));
 	}
 
 	function edited() {
 		revision++;
+		if (exitSaveOutcome !== 'unknown') exitSaveOutcome = 'idle';
 		compose.noteEdit();
 		clearUndoInterval();
 		cancelTicket = null;
@@ -837,20 +1107,37 @@
 		return { finish, trackDraft: (id: string) => finish.addAlias(draftKey(account, id)) };
 	}
 
-	async function saveDraft(current = captureEditor()) {
-		if (writeBlocked || !current()) return;
+	async function saveDraft(current = captureEditor()): Promise<DraftOutcome | undefined> {
+		// buildMsg omits incomplete attachments. A receipt for that partial
+		// payload must never mark the editor as safe to close.
+		if (writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
+		const edit = revision;
+		const snapshot = draftFingerprint();
 		const write = beginWrite('saving');
-		if (!write) return;
+		if (!write) return undefined;
 		let outcome: DraftOutcome = 'failed';
 		try {
 			outcome = await compose.saveDraft(editorRef, userEmail, current, write.trackDraft);
+			const exact = current() && revision === edit && draftFingerprint() === snapshot;
+			if (outcome === 'saved') {
+				if (exact) {
+					confirmedRevision = edit;
+					recoveredUnacknowledged = false;
+					localSaveError = false;
+					exitSaveOutcome = 'idle';
+				}
+			} else if (exact && (outcome === 'failed' || outcome === 'unknown')) {
+				localSaveError = true;
+				exitSaveOutcome = outcome;
+			}
+			return outcome;
 		} finally {
 			write.finish(outcome);
 		}
 	}
 
 	async function handleSend() {
-		if (writeBlocked || compose.uploading || compose.sharedDraftReadOnly ||
+		if (writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1027,7 +1314,14 @@
 
 	function resetForm() {
 		edited();
-		if (draftTimer) clearTimeout(draftTimer);
+		if (draftTimer) {
+			clearTimeout(draftTimer);
+			draftTimer = null;
+		}
+		exitPromptOpen = false;
+		exitSaveBusy = false;
+		exitSaveOutcome = 'idle';
+		localSaveError = false;
 		compose.resetOwnedState();
 		initialDraftKey = null;
 		mailboxError = ''; draftLoadError = ''; replyContextFailed = false;
@@ -1036,12 +1330,19 @@
 		fromSelectValue = 'own';
 		compose.fromEmail = userEmail;
 		editorRef?.clearContent();
+		pristineRevision = revision;
+		confirmedRevision = revision;
+		recoveredUnacknowledged = false;
 	}
 
 	function handleEditorReady(ed: Editor) { tipTapEditor = ed; }
 
 	function handleUpdate(html: string, text: string) {
 		if (undoSendEmailId && !text.trim()) return;
+		if (programmaticEditorWrite) {
+			compose.bodyHtml = html; compose.bodyText = text;
+			return;
+		}
 		edited();
 		compose.bodyHtml = html; compose.bodyText = text;
 		// WAVE-5 #2: drop any inline-image row whose <img> the user deleted from the
@@ -1052,6 +1353,10 @@
 	}
 
 	function handleFieldInput(event: Event) {
+		if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement) {
+			edited();
+			return;
+		}
 		if (!(event.target instanceof HTMLInputElement)) return;
 		// Record a subject edit once, then capture its revision for autosave.
 		edited();
@@ -1060,6 +1365,8 @@
 
 	function scheduleDraftSave() {
 		if (draftTimer) clearTimeout(draftTimer);
+		if (exitPromptOpen) return;
+		if (recoveredUnacknowledged && revision === pristineRevision) return;
 		const current = captureEditor();
 		draftTimer = setTimeout(() => { void saveDraft(current); }, 5000);
 	}
@@ -1120,6 +1427,7 @@
 	// toast — the store returns the skipped names and stays UI-agnostic (no toast/
 	// i18n import). Upload feedback (compose.uploading / compose.failedUploads) lives on the store.
 	async function onFiles(files: FileList | File[] | null) {
+		if (files?.length) edited();
 		const skipped = await compose.handleFiles(files);
 		for (const name of skipped) {
 			showToast(t('compose.attachmentTooLarge', { name }), { durationMs: 5000 });
@@ -1156,11 +1464,11 @@
 		if (cat && !compose.categories.includes(cat)) { compose.categories = [...compose.categories, cat]; compose.newCategory = ''; }
 	}
 
-	function removeCategory(cat: string) { compose.categories = compose.categories.filter((c) => c !== cat); }
+	function removeCategory(cat: string) { edited(); compose.categories = compose.categories.filter((c) => c !== cat); }
 
 	function addVoteOption() { compose.voteOptions = [...compose.voteOptions, '']; }
 	function updateVoteOption(i: number, val: string) { compose.voteOptions = compose.voteOptions.map((v, idx) => (idx === i ? val : v)); }
-	function removeVoteOption(i: number) { compose.voteOptions = compose.voteOptions.filter((_, idx) => idx !== i); }
+	function removeVoteOption(i: number) { edited(); compose.voteOptions = compose.voteOptions.filter((_, idx) => idx !== i); }
 
 	// -- Tag on send helpers --
 	function toggleSendTag(id: string) {
@@ -1229,7 +1537,7 @@
 			<IconButton label={t('compose.minimize')} variant="ghost" size="sm" onclick={() => session && composeStore.minimize(session.id)}>
 				<Icon name="Minus" size={16} />
 			</IconButton>
-			<IconButton label={t('compose.close')} variant="ghost" size="sm" onclick={() => session && composeStore.close(session.id)}>
+			<IconButton label={t('compose.close')} variant="ghost" size="sm" onclick={() => requestClose('close')}>
 				<Icon name="X" size={16} />
 			</IconButton>
 		</div>
@@ -1469,7 +1777,7 @@
 										aria-label={status === 'preparing' || status === 'uploading'
 											? t('compose.uploadCancel', { name: att.name })
 											: t('compose.removeAttachment', { name: att.name })}
-										onclick={() => compose.removeAttachment(i)}>×</button>
+										onclick={() => { edited(); compose.removeAttachment(i); }}>×</button>
 								</div>
 								{#if status === 'preparing'}
 									<!-- Whole-file SHA-256 digest blocks before progress can start. -->
@@ -1502,7 +1810,7 @@
 				<div class="editor-container">
 					<RichTextEditorToolbar editor={tipTapEditor} onInlineImageFile={stageInlineImage} />
 					<RichTextEditor bind:this={editorRef} content={compose.bodyHtml} placeholder={t('compose.body_placeholder')}
-						onUpdate={handleUpdate} onEditorReady={handleEditorReady}
+						onUpdate={handleUpdate} onEditorReady={handleEditorReady} onEditorEscape={handleDialogKeydown}
 						onMentionPick={(label, email) => compose.mentionRecipient(label, email)}
 						onInlineImageFile={stageInlineImage} onNonInlineFiles={onNonInlineFiles} inlineUploads={inlineUploads} />
 				</div>
@@ -1512,7 +1820,7 @@
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={!compose.to.trim() || writeBlocked || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={!compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
@@ -1577,11 +1885,11 @@
 							{writeState === 'queued' ? t('mail.submission_queued')
 								: writeState === 'draft' ? t('mail.draft_queued') : t('mail.write_unknown')}
 						</span>
-					{:else if compose.draftSaveError}
-						<span class="draft-save-error" role="button" tabindex="0" onclick={() => saveDraft()} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); saveDraft(); } }}>
+					{:else if compose.draftSaveError || localSaveError}
+						<span class="draft-save-error" role="button" tabindex="0" onclick={() => { void saveDraft(); }} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void saveDraft(); } }}>
 							{t('compose.draftNotSaved')}</span>
 					{/if}
-					<IconButton label={t('compose.discard')} onclick={discard} variant="ghost" size="sm">
+					<IconButton label={t('compose.discard')} onclick={discard} disabled={exitSaveBusy || compose.draftSaving || sending} variant="ghost" size="sm">
 						<Icon name="Trash2" size={16} />
 					</IconButton>
 				</div>
@@ -1741,11 +2049,59 @@
 		</div>
 	</div>
 {/if}
+<Dialog
+	open={!!session && !session.minimized && exitPromptOpen}
+	title={t('compose.exit_title')}
+	onClose={keepEditing}
+>
+	<p>{t('compose.exit_reason')}</p>
+	{#if exitSaveBusy}
+		<p role="status">{t('compose.exit_saving')}</p>
+	{:else if exitSaveOutcome !== 'idle'}
+		<p class="compose-error-text" role="alert">
+			{exitSaveOutcome === 'unknown' ? t('compose.exit_unknown')
+				: exitSaveOutcome === 'blocked' || exitSaveForbidden ? t('compose.exit_blocked')
+				: t('compose.exit_saveFailed')}
+		</p>
+	{/if}
+	{#snippet footer()}
+		<div class="draft-exit-actions">
+		<Button variant="primary" size="sm" disabled={exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
+			{t('compose.exit_saveAndClose')}
+		</Button>
+		{#if exitSaveOutcome === 'failed' && !exitRetryBlocked}
+			<Button variant="primary" size="sm" disabled={exitSaveBusy} onclick={() => { void attemptExitSave(); }}>
+				{t('compose.exit_retrySave')}
+			</Button>
+		{/if}
+		<span bind:this={exitKeepEditingWrap}>
+			<Button variant="secondary" size="sm" onclick={keepEditing}>
+				{t('compose.exit_keepEditing')}
+			</Button>
+		</span>
+		<Button variant="secondary" size="sm" onclick={minimizeExitPrompt}>
+			{t('compose.exit_minimize')}
+		</Button>
+		<Button variant="ghost" size="sm" disabled={exitSaveBusy || compose.draftSaving || sending} onclick={discardExitPrompt}>
+			{t('compose.exit_discard')}
+		</Button>
+		</div>
+	{/snippet}
+</Dialog>
 
 <!-- The minimized dock (bars for every minimized window, roving tabindex) is rendered
      ONCE by ComposeDock in +layout — not per compose instance. -->
 
 <style>
+	.draft-exit-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		justify-content: flex-end;
+		width: 100%;
+	}
+	.draft-exit-actions :global(button) { min-height: var(--touch-target-min); }
+
 	.sj-compose-header { height: var(--topbar-height); flex: none; display: flex; align-items: center; gap: 10px; padding: 0 16px; border-bottom: 1px solid var(--border-default); }
 	.sj-compose-title { font-size: var(--text-md); font-weight: 600; color: var(--text-primary); }
 	.sj-compose-spacer { flex: 1; }

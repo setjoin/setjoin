@@ -7,6 +7,7 @@ import {
 	replyAllRecipients,
 } from './inboxModel';
 import type { Email, Mailbox } from '$lib/types/jmap';
+import { parseSearch } from './searchQuery';
 
 function makeMailbox(id: string, overrides: Partial<Mailbox> = {}): Mailbox {
 	return { id, name: id, ...overrides };
@@ -83,6 +84,7 @@ describe('computeListFilter', () => {
 			searchFilter: {},
 		});
 		expect(result.inMailbox).toBeUndefined();
+		expect(result).toEqual({ inAllMail: true });
 	});
 
 	it('tagFilter wins over view (inbox)', () => {
@@ -165,14 +167,72 @@ describe('computeListFilter', () => {
 		expect(result).toEqual({ inMailbox: 'mb3' });
 	});
 
-	it('all view with text search → no inMailbox, only text', () => {
+	it('keeps text searches inside All Mail without requiring any tag', () => {
 		const result = computeListFilter({
 			view: 'all',
 			tagFilter: null,
 			mailboxes: FIXTURE,
 			searchFilter: { text: 'hello' },
 		});
-		expect(result).toEqual({ text: 'hello' });
+		expect(result).toEqual({ inAllMail: true, text: 'hello' });
+	});
+
+	it('narrows All Mail by a sidebar label, sender, received dates and keyword together', () => {
+		const result = computeListFilter({
+			view: 'all',
+			tagFilter: 'mb8',
+			mailboxes: FIXTURE,
+			searchFilter: parseSearch('from:team after:2026-01-01 before:2026-02-01 is:unread', FIXTURE),
+			focusTab: 'other',
+		});
+		expect(result).toEqual({
+			inAllMail: true, inMailbox: 'mb8', from: 'team', after: '2026-01-01',
+			before: '2026-02-01', hasKeyword: '$unseen',
+		});
+	});
+
+	it.each([
+		['label:Work', 'mb9'],
+		['tag:missing', '__no_match__'],
+		['in:Quarantined', 'mb10'],
+	])('keeps %s inside All Mail when it overrides a sidebar label', (term, id) => {
+		const mailboxes = [...FIXTURE, makeMailbox('mb10', { name: 'Quarantined' })];
+		const result = computeListFilter({
+			view: 'all', tagFilter: 'mb8', mailboxes, searchFilter: parseSearch(term, mailboxes),
+		});
+		expect(result).toEqual({ inAllMail: true, inMailbox: id });
+	});
+
+	it.each([
+		['Trash', 'mb4'],
+		['Spam', 'mb5'],
+		['Junk', 'mb10'],
+	])('allows an explicit %s destination to replace All Mail', (name, id) => {
+		const mailboxes = [...FIXTURE, makeMailbox('mb10', { name: 'Junk', role: 'junk' })];
+		const result = computeListFilter({
+			view: 'all', tagFilter: 'mb8', mailboxes,
+			searchFilter: parseSearch(`in:${name} report`, mailboxes),
+		});
+		expect(result).toEqual({ inMailbox: id, text: 'report' });
+	});
+
+	it('keeps a user label named Archive inside All Mail when it is searched or selected', () => {
+		// The server derives `role` from the tag name only; tag_type='user' is
+		// visible as mayRename/mayDelete. A normal label named Archive must not
+		// become an explicit destination that drops the All Mail scope.
+		const userArchive = makeMailbox('mb11', {
+			name: 'Archive',
+			role: 'archive',
+			myRights: { mayRename: true, mayDelete: true },
+		});
+		const mailboxes = [...FIXTURE, userArchive];
+		expect(computeListFilter({
+			view: 'all', tagFilter: null, mailboxes,
+			searchFilter: parseSearch('in:Archive Harbor', mailboxes),
+		})).toEqual({ inAllMail: true, inMailbox: 'mb11', text: 'Harbor' });
+		expect(computeListFilter({
+			view: 'all', tagFilter: 'mb11', mailboxes, searchFilter: {},
+		})).toEqual({ inAllMail: true, inMailbox: 'mb11' });
 	});
 
 	// ── Focused/Other split (V078) ──
@@ -244,7 +304,7 @@ describe('computeListFilter', () => {
 	it('does NOT add focus to archive/trash/sent views', () => {
 		expect(
 			computeListFilter({ view: 'archive', tagFilter: null, mailboxes: FIXTURE, searchFilter: {}, focusTab: 'other' }),
-		).toEqual({ inArchive: true });
+		).toEqual({ inArchive: true, inAllMail: true });
 		expect(
 			computeListFilter({ view: 'trash', tagFilter: null, mailboxes: FIXTURE, searchFilter: {}, focusTab: 'other' }),
 		).toEqual({ inMailbox: 'mb4' });
@@ -402,10 +462,20 @@ describe('replyAllRecipients (A2)', () => {
 });
 
 describe('computeListFilter — Archive view (A2)', () => {
-	it('emits inArchive for the archive view and no inMailbox', () => {
-		const f = computeListFilter({ view: 'archive', tagFilter: null, mailboxes: [], searchFilter: {} });
+	it('emits inArchive and the All Mail scope for the archive view and no inMailbox', () => {
+		const mailboxes = [...FIXTURE, makeMailbox('mb10', { name: 'Quarantined' })];
+		const f = computeListFilter({ view: 'archive', tagFilter: null, mailboxes, searchFilter: {} });
 		expect(f.inArchive).toBe(true);
+		expect(f.inAllMail).toBe(true);
 		expect(f.inMailbox).toBeUndefined();
+		expect(f).toEqual({ inArchive: true, inAllMail: true });
+	});
+
+	it('an Archive text search keeps the All Mail quarantine exclusion', () => {
+		const f = computeListFilter({
+			view: 'archive', tagFilter: null, mailboxes: FIXTURE, searchFilter: { text: 'Harbor' },
+		});
+		expect(f).toEqual({ inArchive: true, inAllMail: true, text: 'Harbor' });
 	});
 
 	it('a sidebar tag filter overrides the archive view', () => {

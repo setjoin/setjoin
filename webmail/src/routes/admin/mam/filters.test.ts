@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen } from '@testing-library/svelte/svelte5';
+import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import Devices from './devices/+page.svelte';
 import Policies from './policies/+page.svelte';
+import { setDeviceAccess } from './devices/deviceTestSession';
 
 vi.mock('$lib/admin/client', () => ({
 	adminMAMListDevices: vi.fn(async () => {
@@ -20,35 +22,39 @@ vi.mock('$lib/admin/client', () => ({
 }));
 
 describe('device administration field names', () => {
-	afterEach(() => { vi.clearAllMocks(); });
+	afterEach(() => { vi.clearAllMocks(); resetStores(); vi.unstubAllGlobals(); });
 
 	it('keeps the device and compliance filters distinct after filtering', async () => {
-		render(Devices);
+		mockSessionLoad();
+		await renderAsUser(Devices, {}, { isAdmin: true });
+		setDeviceAccess(['mam.read']);
 		const platform = await screen.findByRole('combobox', { name: 'Platform' });
 		const status = screen.getByRole('combobox', { name: 'Compliance status' });
 		expect(platform).toHaveValue('');
-		expect(await screen.findByRole('link', { name: 'Lab phone' })).toBeVisible();
+		expect(await screen.findByRole('link', { name: 'View details for Lab phone (6)' })).toBeVisible();
 		await fireEvent.change(platform, { target: { value: 'Android' } });
 		expect(platform).toHaveAccessibleName('Platform');
 		expect(platform).toHaveValue('Android');
 		expect(status).toHaveValue('');
-		expect(screen.queryByRole('link', { name: 'Lab phone' })).toBeNull();
-		expect(screen.getByRole('link', { name: 'Meeting tablet' })).toBeVisible();
+		expect(screen.queryByRole('link', { name: 'View details for Lab phone (6)' })).toBeNull();
+		expect(screen.getByRole('link', { name: 'View details for Meeting tablet (5)' })).toBeVisible();
 		await fireEvent.change(status, { target: { value: 'non_compliant' } });
 		expect(status).toHaveValue('non_compliant');
 		expect(status).toHaveAccessibleName('Compliance status');
 		expect(platform).toHaveValue('Android');
 		expect(platform).toHaveAccessibleName('Platform');
-		expect(screen.getByRole('link', { name: 'Office tablet' })).toBeVisible();
-		expect(screen.queryByRole('link', { name: 'Meeting tablet' })).toBeNull();
+		expect(screen.getByRole('link', { name: 'View details for Office tablet (4)' })).toBeVisible();
+		expect(screen.queryByRole('link', { name: 'View details for Meeting tablet (5)' })).toBeNull();
 		await fireEvent.change(platform, { target: { value: '' } });
 		expect(platform).toHaveValue('');
 		expect(status).toHaveValue('non_compliant');
-		expect(screen.getByRole('link', { name: 'Lab phone' })).toBeVisible();
+		expect(screen.getByRole('link', { name: 'View details for Lab phone (6)' })).toBeVisible();
 	});
 
 	it('identifies the target type independently of its selected group', async () => {
-		render(Policies);
+		mockSessionLoad();
+		await renderAsUser(Policies, {}, { isAdmin: true });
+		setDeviceAccess();
 		const type = await screen.findByRole('combobox', { name: 'Policy target type' });
 		expect(type).toHaveValue('department');
 		await fireEvent.change(type, { target: { value: 'role' } });

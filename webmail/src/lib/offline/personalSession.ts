@@ -252,10 +252,18 @@ export function personalPrimary(s: JmapSession): string | null {
 	return id;
 }
 
-function confirmedPrimary(s: JmapSession, owner: Member): string | null {
+function confirmedPrimary(s: JmapSession, owner: Pick<Member, 'email'>): string | null {
 	if (!s || !Object.hasOwn(s, 'username') || s.username !== owner.email ||
 		(s.isGuest !== undefined && s.isGuest !== false)) return null;
 	return personalPrimary(s);
+}
+
+/** Online list reads only. This confers no access to the cache or write queue. */
+export function onlineMailPrimary(session: JmapSession | null): string | null {
+	if (!principal?.online || principal.hasMailbox !== true || principal.accountType === 'guest' ||
+		typeof principal.email !== 'string' || !principal.email.trim() || session?.effectiveCapabilities?.apps?.mail !== true ||
+		!Object.hasOwn(session.effectiveCapabilities.apps, 'mail')) return null;
+	return confirmedPrimary(session, principal);
 }
 
 function personalAccount(s: JmapSession, owner: Member, origin: string): string | null {

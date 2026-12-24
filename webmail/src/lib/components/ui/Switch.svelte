@@ -11,6 +11,8 @@
 		label?: string;
 		/** Accessible name when the visible context is provided by a table row. */
 		'aria-label'?: string;
+		/** External description IDs wired to the switch input (e.g. a visible reason). */
+		'aria-describedby'?: string;
 		/** Secondary line under the label (e.g. resource impact). */
 		description?: string;
 		id?: string;
@@ -23,6 +25,7 @@
 		disabled = false,
 		label,
 		'aria-label': ariaLabel,
+		'aria-describedby': ariaDescribedBy,
 		description,
 		id,
 		class: className = '',
@@ -54,6 +57,7 @@
 		role="switch"
 		aria-checked={checked}
 		aria-label={ariaLabel}
+		aria-describedby={ariaDescribedBy}
 		{checked}
 		{disabled}
 		onclick={handleClick}

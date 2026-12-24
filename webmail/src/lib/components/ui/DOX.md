@@ -68,7 +68,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 | `menuNav.ts` | `MenuOption`, `enabledMenuIndices()`, `nextEnabledMenuIndex()` — shared menu option contract & disabled-skipping arrow/Home/End navigation |
 | `avatarHash.ts` | `avatarHash()`, `avatarHue()`, `avatarInitials()` — cross-client stable algorithm |
 | `datetime.ts` | `buildTimeSlots()`, `combineDateTime()`, `isFuture()`, `toDateStr()`, `toTimeSlot()` |
-| `pagination.ts` | `pageCount()`, `formatRange()` |
+| `pagination.ts` | `pageCount()`, `rangeBounds()`, legacy `formatRange()` |
 | `splitMath.ts` | `resolveSplit()`, `paneLimits()`, `dragSize()`, `stepSize()`, `ratioFor()`, `clamp()`, constants |
 | `commandBar.ts` | `CommandBarItem`, `CommandBarItemKind`, `CommandBarMenuOption`, `partitionCommandItems()`, `nextToolbarIndex()` |
 | `filterBar.ts` | `FilterChip`, `FilterFocusTarget`, `nextFocusAfterChipRemoval()`, `countActiveFilters()` |
@@ -90,13 +90,13 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 ### Forms
 
-- **Input** (`Input.svelte`) renders `label`, `hint` and `error` around a bindable `value`. It supports `size` (`md` or `lg`), `mono` and native input attributes except native `size` and `value`. An explicit ID wins, otherwise `$props.id()` supplies the stable suffix. `aria-describedby` keeps caller-provided IDs in order and appends the active hint or error ID without duplicates. The error replaces the hint and sets `aria-invalid`. Use a separate external description for instructions that must remain audible with an error. `oninput` updates the binding and forwards the native event so `type` can pass through the rest props. Long machine identifiers wrap in the label. The field uses `.sj-input`.
+- **Input** (`Input.svelte`) renders `label`, `hint` and `error` around a bindable `value`. It supports `size` (`md` or `lg`), `mono` and native input attributes except native `size` and `value`. An explicit ID wins, otherwise `$props.id()` supplies the stable suffix. `aria-describedby` keeps caller-provided IDs in order and appends the active hint or error ID without duplicates. The error replaces the hint and sets `aria-invalid`. A caller-provided `aria-invalid="true"` is preserved without an error message and uses the same error border. Use a separate external description for instructions that must remain audible with an error. `oninput` updates the binding and forwards the native event so `type` can pass through the rest props. Long machine identifiers wrap in the label. The field uses `.sj-input`.
 
 - **Select** (`Select.svelte`) — styled native `<select>` with label. Props: `label`, `options` (array of strings or `{value,label}` objects, normalized via `normalizeOptions()`), `value` (bindable), `children` (fallback `<option>` elements). Custom SVG caret; `appearance: none`. CSS class: `.sj-select`.
 
 - **Checkbox** (`Checkbox.svelte`) — 16px square checkbox with indeterminate support. Props: `checked` (bindable), `indeterminate` (dash for select-all rows; sets `inputEl.indeterminate` via `$effect`), `disabled`, `label`, `id`, `onchange`. Native input is visually hidden (`position:absolute; opacity:0; width:0; height:0`); visible box is a sibling `<span>` with SVG check or dash. Disabled guard on both `onclick` and `onchange`. Focus ring via `:focus-visible + .sj-check__box`.
 
-- **Switch** (`Switch.svelte`) — hot-toggle for settings. The 32×18px track, 14px thumb, and 2px inset come from shared `--switch-*` geometry tokens; motion uses `duration-base`. Props: `checked` (bindable), `disabled`, `label`, `description` (secondary line under label in `--text-caption`), `aria-label` (localized name for a switch without a visible label), `id`, `onchange`. Role `switch` with `aria-checked`. Disabled guard on both `onclick` and `onchange`. Focus ring via `:focus-visible + .sj-switch__track`; bounded labels wrap instead of forcing horizontal overflow.
+- **Switch** (`Switch.svelte`) — hot-toggle for settings. The 32×18px track, 14px thumb, and 2px inset come from shared `--switch-*` geometry tokens; motion uses `duration-base`. Props: `checked` (bindable), `disabled`, `label`, `description` (secondary line under label in `--text-caption`), `aria-label` (localized name for a switch without a visible label), `aria-describedby` (external description IDs forwarded to the switch input), `id`, `onchange`. Role `switch` with `aria-checked`. Disabled guard on both `onclick` and `onchange`. Focus ring via `:focus-visible + .sj-switch__track`; bounded labels wrap instead of forcing horizontal overflow.
 
 - **Radio** (`Radio.svelte`) — 16px radio button. Props: `checked`, `disabled`, `label`, `name`, `value`, `onchange(value: string)`. Native input hidden; visible circle with indigo fill + white inner dot when selected. Focus ring via `:focus-visible + .radio__circle`. Disabled guard on `onchange`.
 
@@ -150,7 +150,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **EmptyState** (`EmptyState.svelte`) — centered empty-list placeholder. Props: `title` (required message, `--text-primary` AA contrast), `description` (optional secondary guidance, `--text-caption` AA contrast), `icon` (optional `IconName` or `Snippet`, decorative `aria-hidden`), `watermark` (show 35%-opacity brand logo mark), `action` (Snippet for a CTA button). CSS class: `.sj-empty`.
 
-- **Pagination** (`Pagination.svelte` + `pagination.ts`) — row navigator. Props: `page` (1-based), `pageSize`, `total`, `pageSizeOptions` (default `[25,50,100]`), `onPageChange(page)`, `onPageSizeChange(size)`. Shows range label (`"1–50 of 1,283"` — en-dash, en-US comma grouping) via `formatRange()` in `--text-caption`. Prev/next `<button>` with SVG chevrons; disabled when at boundary. Rows-per-page `<select>`. `pageCount()` helper: `ceil(total/pageSize)`, min 1. CSS class: `.sj-pagination`.
+- **Pagination** (`Pagination.svelte` + `pagination.ts`) — row navigator. Props: `page` (1-based), `pageSize`, `total`, `pageSizeOptions` (default `[25,50,100]`), `onPageChange(page)`, `onPageSizeChange(size)`. Renders the active-locale range (`pagination.range` / `pagination.empty_range`, via `rangeBounds()` + `formatNumber()`), rows-per-page label and prev/next accessible names from the en/de/zh catalog in `--text-caption`. Prev/next `<button>` with SVG chevrons; disabled when at boundary. Rows-per-page `<select>`. `pageCount()` helper: `ceil(total/pageSize)`, min 1. `formatRange()` remains an English compatibility helper for pure unit tests, not the rendered UI. CSS class: `.sj-pagination`.
 
 - **DateTimePicker** (`DateTimePicker.svelte` + `datetime.ts`) — inline date+time picker popover panel. Props: `value` (optional seed `Date`), `confirmLabel` (default `"Confirm"`), `onConfirm(date: Date)`. Renders a native `<input type="date">` and a `<select>` of 48 half-hour slots (00:00–23:30) built by `buildTimeSlots()`. On confirm: `combineDateTime()` parses and validates the pair, then `isFuture()` checks it; shows inline error if invalid or past. Seeded once at construction from `value ?? new Date()`; no controlled re-sync after mount. Mono font for date/time inputs. CSS class: `.sj-dtp`.
 
@@ -170,7 +170,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **`datetime.ts`** — `TimeSlot` interface, `buildTimeSlots()` (48 half-hour slots), `combineDateTime(dateStr, timeStr)` (returns `Date | null`; validates calendar rollover), `isFuture(d, now?)`, `toDateStr(d)` (`"YYYY-MM-DD"`), `toTimeSlot(d)` (nearest half-hour at or before).
 
-- **`pagination.ts`** — `pageCount(total, pageSize)`, `formatRange(page, pageSize, total)` (en-US locale, en-dash).
+- **`pagination.ts`** — `pageCount(total, pageSize)`, `rangeBounds(page, pageSize, total)` (inclusive start/end + empty flag), and legacy `formatRange(page, pageSize, total)` (English/en-US compatibility helper, en-dash).
 
 - **`splitMath.ts`** — `PaneConstraints`, `SplitInput`, `PaneLimits`, `SplitResult` interfaces; `KEYBOARD_STEP_PX=16`, `DIVIDER_PX=1`; `paneLimits()`, `resolveSplit()`, `stepSize()`, `dragSize()`, `ratioFor()`, `clamp()`.
 

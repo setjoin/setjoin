@@ -1,0 +1,651 @@
+//! Bounded ZIP/package inspection for the narrow DOCX slice.
+//!
+//! This module decides whether a package is inside the explicitly supported
+//! part, relationship, settings and content-type set. Anything outside it is a
+//! read-only reason, not an edit attempt and not a rewrite.
+
+use std::collections::BTreeSet;
+use std::io::{Cursor, Read};
+
+use roxmltree::{Document as XmlDocument, Node, ParsingOptions};
+use zip::result::ZipError;
+use zip::ZipArchive;
+
+use crate::error::{push_reason, OpenError, ReadOnlyReason};
+use crate::Limits;
+
+pub(crate) const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+pub(crate) const DOCUMENT_PART: &str = "word/document.xml";
+pub(crate) const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
+pub(crate) const PACKAGE_RELS_PART: &str = "_rels/.rels";
+pub(crate) const DOCUMENT_RELS_PART: &str = "word/_rels/document.xml.rels";
+pub(crate) const SETTINGS_PART: &str = "word/settings.xml";
+
+const CONTENT_TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const PACKAGE_RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const NORMAL_DOCUMENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+
+const OFFICE_DOCUMENT_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const CORE_PROPERTIES_REL: &str =
+    "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+const EXTENDED_PROPERTIES_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties";
+const CUSTOM_PROPERTIES_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
+
+const PACKAGE_REL_TYPES: &[&str] = &[
+    OFFICE_DOCUMENT_REL,
+    CORE_PROPERTIES_REL,
+    EXTENDED_PROPERTIES_REL,
+    CUSTOM_PROPERTIES_REL,
+];
+
+const DOCUMENT_REL_TYPES: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/stylesWithEffects",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/webSettings",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering",
+];
+
+/// Entries that are either inert metadata or formatting parts this slice can
+/// carry through untouched. Everything else is a read-only reason.
+const ALLOWED_PARTS: &[&str] = &[
+    CONTENT_TYPES_PART,
+    PACKAGE_RELS_PART,
+    "docProps/core.xml",
+    "docProps/app.xml",
+    "docProps/custom.xml",
+    DOCUMENT_PART,
+    DOCUMENT_RELS_PART,
+    "word/styles.xml",
+    "word/stylesWithEffects.xml",
+    SETTINGS_PART,
+    "word/webSettings.xml",
+    "word/fontTable.xml",
+    "word/numbering.xml",
+    "word/theme/theme1.xml",
+];
+
+/// Result of package inspection. `document_xml` is read only when package
+/// checks found no read-only reason.
+pub(crate) struct PackageInspection {
+    pub(crate) reasons: Vec<ReadOnlyReason>,
+    pub(crate) document_xml: Option<Vec<u8>>,
+}
+
+/// Parse an XML part with DTDs disabled and a node limit.
+pub(crate) fn parse_xml<'a>(part: &str, text: &'a str) -> Result<XmlDocument<'a>, OpenError> {
+    let options = ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 1_000_000,
+        ..ParsingOptions::default()
+    };
+    XmlDocument::parse_with_options(text, options).map_err(|error| OpenError::InvalidXml {
+        part: part.to_string(),
+        detail: error.to_string(),
+    })
+}
+
+fn part_text<'a>(part: &str, bytes: &'a [u8]) -> Result<&'a str, OpenError> {
+    std::str::from_utf8(bytes).map_err(|_| OpenError::InvalidXml {
+        part: part.to_string(),
+        detail: "part is not valid UTF-8".to_string(),
+    })
+}
+
+fn zip_error(error: ZipError) -> String {
+    error.to_string()
+}
+
+/// Pre-read the EOCD entry count so a huge central directory is rejected
+/// before the ZIP reader allocates its entry table. A ZIP64 marker (`0xFFFF`)
+/// is treated as over the limit because any package that needs ZIP64 entry
+/// counts is far outside this slice.
+fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
+    let start = bytes.len().saturating_sub(65_557);
+    let mut pos = bytes.len();
+    while pos > start {
+        pos -= 1;
+        if pos + 22 <= bytes.len() && bytes[pos..pos + 4] == *b"PK\x05\x06" {
+            let count = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]) as usize;
+            return Some(if count == 0xFFFF { usize::MAX } else { count });
+        }
+    }
+    None
+}
+
+fn validate_entry_name(name: &str) -> Result<(), OpenError> {
+    if name.is_empty()
+        || name.len() > 512
+        || name.contains('\0')
+        || name.contains('\\')
+        || name.starts_with('/')
+        || name
+            .split('/')
+            .any(|component| component == ".." || component == ".")
+    {
+        return Err(OpenError::UnsafeEntryName(name.to_string()));
+    }
+    Ok(())
+}
+
+fn is_allowed_entry(name: &str) -> bool {
+    if ALLOWED_PARTS.contains(&name) {
+        return true;
+    }
+    name.ends_with('/') && ALLOWED_PARTS.iter().any(|part| part.starts_with(name))
+}
+
+fn entry_read_only_reason(name: &str) -> Option<ReadOnlyReason> {
+    if is_allowed_entry(name) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("vbaproject")
+        || lower.contains("vbadata")
+        || lower.contains("activex")
+        || lower.contains("/vba")
+        || lower.starts_with("vba")
+    {
+        return Some(ReadOnlyReason::MacroEnabled(name.to_string()));
+    }
+    Some(ReadOnlyReason::UnsupportedPart(name.to_string()))
+}
+
+/// Shared actual-decompressed-bytes budget for every part read during one
+/// package inspection. Central-directory sizes can be forged, so each bounded
+/// read consumes its real decompressed length from the same package budget.
+struct DecompressionBudget {
+    remaining: u64,
+    limit: u64,
+}
+
+impl DecompressionBudget {
+    fn new(limit: usize) -> Self {
+        let limit = limit as u64;
+        Self {
+            remaining: limit,
+            limit,
+        }
+    }
+
+    fn read_part(
+        &mut self,
+        archive: &mut ZipArchive<Cursor<&[u8]>>,
+        name: &str,
+        part_limit: usize,
+    ) -> Result<Option<Vec<u8>>, OpenError> {
+        let file = match archive.by_name(name) {
+            Ok(file) => file,
+            Err(ZipError::FileNotFound) => return Ok(None),
+            Err(error) => {
+                return Err(OpenError::InvalidZip(format!(
+                    "could not open part {name}: {}",
+                    zip_error(error)
+                )))
+            }
+        };
+        if file.encrypted() {
+            return Err(OpenError::EncryptedEntry(name.to_string()));
+        }
+        let remaining = usize::try_from(self.remaining).unwrap_or(usize::MAX);
+        let allowed = remaining.min(part_limit);
+        let mut limited = file.take(allowed.saturating_add(1) as u64);
+        let mut bytes = Vec::new();
+        limited.read_to_end(&mut bytes).map_err(|error| {
+            OpenError::InvalidZip(format!("could not read part {name}: {error}"))
+        })?;
+        if bytes.len() > allowed {
+            if bytes.len() > part_limit {
+                return Err(OpenError::PartTooLarge {
+                    part: name.to_string(),
+                    bytes: bytes.len(),
+                    limit: part_limit,
+                });
+            }
+            let consumed = self.limit.saturating_sub(self.remaining);
+            return Err(OpenError::TotalUncompressedTooLarge {
+                bytes: consumed.saturating_add(bytes.len() as u64),
+                limit: self.limit,
+            });
+        }
+        self.remaining = self.remaining.saturating_sub(bytes.len() as u64);
+        Ok(Some(bytes))
+    }
+}
+
+/// Inspect a DOCX package and decide whether it is inside the supported slice.
+pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection, OpenError> {
+    if bytes.len() > limits.max_package_bytes {
+        return Err(OpenError::PackageTooLarge {
+            bytes: bytes.len(),
+            limit: limits.max_package_bytes,
+        });
+    }
+    if let Some(declared) = declared_entry_count(bytes) {
+        if declared > limits.max_entries {
+            return Err(OpenError::TooManyEntries {
+                declared,
+                limit: limits.max_entries,
+            });
+        }
+    }
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
+    // `ZipArchive`'s index keeps one entry per name, so check the raw central
+    // directory flag explicitly instead of relying on the index loop below.
+    if archive.has_duplicate_names() {
+        return Err(OpenError::DuplicateEntry(
+            "central directory contains duplicate entry names".to_string(),
+        ));
+    }
+    if archive.len() > limits.max_entries {
+        return Err(OpenError::TooManyEntries {
+            declared: archive.len(),
+            limit: limits.max_entries,
+        });
+    }
+
+    let mut names = BTreeSet::new();
+    let mut reasons: Vec<ReadOnlyReason> = Vec::new();
+    let mut declared_total: u64 = 0;
+    for index in 0..archive.len() {
+        let file = archive.by_index_raw(index).map_err(|error| {
+            OpenError::InvalidZip(format!("entry {index}: {}", zip_error(error)))
+        })?;
+        let name = match file.name() {
+            Ok(name) => name.into_owned(),
+            Err(_) => {
+                return Err(OpenError::UnsafeEntryName(format!(
+                    "entry {index} has a non-UTF-8 name"
+                )))
+            }
+        };
+        validate_entry_name(&name)?;
+        if file.encrypted() {
+            return Err(OpenError::EncryptedEntry(name));
+        }
+        if !names.insert(name.clone()) {
+            return Err(OpenError::DuplicateEntry(name));
+        }
+        declared_total = declared_total.saturating_add(file.size());
+        if declared_total > limits.max_total_uncompressed_bytes as u64 {
+            return Err(OpenError::TotalUncompressedTooLarge {
+                bytes: declared_total,
+                limit: limits.max_total_uncompressed_bytes as u64,
+            });
+        }
+        if let Some(reason) = entry_read_only_reason(&name) {
+            push_reason(&mut reasons, reason);
+        }
+    }
+
+    for required in [CONTENT_TYPES_PART, PACKAGE_RELS_PART, DOCUMENT_PART] {
+        if !names.contains(required) {
+            return Err(OpenError::MissingPart(required.to_string()));
+        }
+    }
+
+    // Every part read draws from one shared actual-bytes budget, and each
+    // metadata buffer is dropped as soon as its XML has been inspected.
+    let mut budget = DecompressionBudget::new(limits.max_total_uncompressed_bytes);
+    {
+        let content_types = budget
+            .read_part(&mut archive, CONTENT_TYPES_PART, usize::MAX)?
+            .ok_or_else(|| OpenError::MissingPart(CONTENT_TYPES_PART.to_string()))?;
+        inspect_content_types(part_text(CONTENT_TYPES_PART, &content_types)?, &mut reasons)?;
+    }
+
+    {
+        let package_rels = budget
+            .read_part(&mut archive, PACKAGE_RELS_PART, usize::MAX)?
+            .ok_or_else(|| OpenError::MissingPart(PACKAGE_RELS_PART.to_string()))?;
+        inspect_relationships(
+            PACKAGE_RELS_PART,
+            part_text(PACKAGE_RELS_PART, &package_rels)?,
+            &names,
+            PACKAGE_REL_TYPES,
+            &mut reasons,
+        )?;
+    }
+
+    if let Some(document_rels) = budget.read_part(&mut archive, DOCUMENT_RELS_PART, usize::MAX)? {
+        inspect_relationships(
+            DOCUMENT_RELS_PART,
+            part_text(DOCUMENT_RELS_PART, &document_rels)?,
+            &names,
+            DOCUMENT_REL_TYPES,
+            &mut reasons,
+        )?;
+    }
+
+    if let Some(settings) = budget.read_part(&mut archive, SETTINGS_PART, usize::MAX)? {
+        inspect_settings(part_text(SETTINGS_PART, &settings)?, &mut reasons)?;
+    }
+
+    let document_xml = if reasons.is_empty() {
+        budget.read_part(&mut archive, DOCUMENT_PART, limits.max_document_xml_bytes)?
+    } else {
+        None
+    };
+    Ok(PackageInspection {
+        reasons,
+        document_xml,
+    })
+}
+
+fn inspect_content_types(text: &str, reasons: &mut Vec<ReadOnlyReason>) -> Result<(), OpenError> {
+    let document = parse_xml(CONTENT_TYPES_PART, text)?;
+    let root = document.root_element();
+    if root.tag_name().namespace() != Some(CONTENT_TYPES_NS) || root.tag_name().name() != "Types" {
+        return Err(OpenError::InvalidXml {
+            part: CONTENT_TYPES_PART.to_string(),
+            detail: "root element is not a content-types Types element".to_string(),
+        });
+    }
+    let mut main_type: Option<String> = None;
+    for child in root.children().filter(Node::is_element) {
+        if child.tag_name().namespace() != Some(CONTENT_TYPES_NS) {
+            continue;
+        }
+        let (part_name, content_type) = match child.tag_name().name() {
+            "Override" => (
+                child.attribute("PartName").unwrap_or(""),
+                child.attribute("ContentType").unwrap_or(""),
+            ),
+            "Default" => (
+                child.attribute("Extension").unwrap_or(""),
+                child.attribute("ContentType").unwrap_or(""),
+            ),
+            _ => continue,
+        };
+        let lower = content_type.to_ascii_lowercase();
+        let executable = lower.contains("macroenabled")
+            || lower.contains("vbaproject")
+            || lower.contains("activex");
+        if executable {
+            push_reason(
+                reasons,
+                ReadOnlyReason::MacroEnabled(format!(
+                    "[Content_Types].xml: {part_name} declares {content_type}"
+                )),
+            );
+        }
+        if child.tag_name().name() == "Override" && part_name == "/word/document.xml" {
+            main_type = Some(content_type.to_string());
+        }
+    }
+    let Some(main_type) = main_type else {
+        return Err(OpenError::NotWordDocument(
+            "missing main content type override for /word/document.xml".to_string(),
+        ));
+    };
+    if main_type == NORMAL_DOCUMENT_TYPE {
+        return Ok(());
+    }
+    let lower = main_type.to_ascii_lowercase();
+    if lower.contains("macroenabled") || lower.contains("vbaproject") || lower.contains("activex") {
+        push_reason(
+            reasons,
+            ReadOnlyReason::MacroEnabled(format!(
+                "[Content_Types].xml: main content type {main_type}"
+            )),
+        );
+        return Ok(());
+    }
+    if lower.contains("wordprocessingml") && lower.ends_with(".main+xml") {
+        push_reason(reasons, ReadOnlyReason::UnsupportedContentType(main_type));
+        return Ok(());
+    }
+    Err(OpenError::NotWordDocument(format!(
+        "main content type is {main_type}"
+    )))
+}
+
+fn inspect_relationships(
+    rels_part: &str,
+    text: &str,
+    entries: &BTreeSet<String>,
+    allowed_types: &[&str],
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<(), OpenError> {
+    let document = parse_xml(rels_part, text)?;
+    let root = document.root_element();
+    if root.tag_name().namespace() != Some(PACKAGE_RELS_NS)
+        || root.tag_name().name() != "Relationships"
+    {
+        return Err(OpenError::InvalidXml {
+            part: rels_part.to_string(),
+            detail: "root element is not a package relationships element".to_string(),
+        });
+    }
+    for child in root.children().filter(Node::is_element) {
+        if child.tag_name().namespace() != Some(PACKAGE_RELS_NS)
+            || child.tag_name().name() != "Relationship"
+        {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: unexpected relationship element {}",
+                    child.tag_name().name()
+                )),
+            );
+            continue;
+        }
+        let Some(rel_type) = child.attribute("Type") else {
+            return Err(OpenError::InvalidXml {
+                part: rels_part.to_string(),
+                detail: "relationship without Type".to_string(),
+            });
+        };
+        let Some(target) = child.attribute("Target") else {
+            return Err(OpenError::InvalidXml {
+                part: rels_part.to_string(),
+                detail: "relationship without Target".to_string(),
+            });
+        };
+        let mode = child.attribute("TargetMode");
+        if mode.is_some_and(|mode| mode.eq_ignore_ascii_case("External")) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::ExternalRelationship(format!(
+                    "{rels_part}: {rel_type} -> {target}"
+                )),
+            );
+            continue;
+        }
+        if mode.is_some_and(|mode| !mode.eq_ignore_ascii_case("Internal")) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: unknown TargetMode {mode:?} on {rel_type}"
+                )),
+            );
+            continue;
+        }
+        if !allowed_types.contains(&rel_type) {
+            let lower = rel_type.to_ascii_lowercase();
+            if lower.contains("vba") || lower.contains("activex") || lower.contains("macro") {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::MacroEnabled(format!("{rels_part}: {rel_type} -> {target}")),
+                );
+            } else {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedRelationship(format!(
+                        "{rels_part}: {rel_type} -> {target}"
+                    )),
+                );
+            }
+            continue;
+        }
+        let Some(resolved) = resolve_relationship_target(rels_part, target) else {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: unsafe or external relationship target {target:?}"
+                )),
+            );
+            continue;
+        };
+        if !entries.contains(&resolved) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{rels_part}: relationship target {resolved} is missing"
+                )),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() || target.contains('\\') || target.contains(':') || target.contains('#') {
+        return None;
+    }
+    let relative = if let Some(stripped) = target.strip_prefix('/') {
+        stripped.to_string()
+    } else if rels_part == PACKAGE_RELS_PART {
+        target.trim_start_matches("./").to_string()
+    } else {
+        let base = rels_part.split("/_rels/").next()?;
+        format!("{base}/{target}")
+    };
+    let mut components: Vec<&str> = Vec::new();
+    for component in relative.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                components.pop()?;
+            }
+            other => components.push(other),
+        }
+    }
+    if components.is_empty() {
+        return None;
+    }
+    Some(components.join("/"))
+}
+
+fn inspect_settings(text: &str, reasons: &mut Vec<ReadOnlyReason>) -> Result<(), OpenError> {
+    let document = parse_xml(SETTINGS_PART, text)?;
+    let root = document.root_element();
+    if root.tag_name().namespace() != Some(WML_NS) || root.tag_name().name() != "settings" {
+        return Err(OpenError::InvalidXml {
+            part: SETTINGS_PART.to_string(),
+            detail: "root element is not a WordprocessingML settings element".to_string(),
+        });
+    }
+    for child in root.children().filter(Node::is_element) {
+        if child.tag_name().namespace() != Some(WML_NS) {
+            continue;
+        }
+        match child.tag_name().name() {
+            "trackRevisions" if on_off(child) => {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::TrackedChanges(
+                        "word/settings.xml: w:trackRevisions is enabled".to_string(),
+                    ),
+                );
+            }
+            "documentProtection" => {
+                let enforced = child
+                    .attribute((WML_NS, "enforcement"))
+                    .is_none_or(|value| !is_false_value(value));
+                if enforced {
+                    push_reason(
+                        reasons,
+                        ReadOnlyReason::EditingRestriction(
+                            "word/settings.xml: w:documentProtection is enforced".to_string(),
+                        ),
+                    );
+                }
+            }
+            "writeProtection" => {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::EditingRestriction(
+                        "word/settings.xml: w:writeProtection is present".to_string(),
+                    ),
+                );
+            }
+            "readOnlyRecommended" if on_off(child) => {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::EditingRestriction(
+                        "word/settings.xml: w:readOnlyRecommended is enabled".to_string(),
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn on_off(node: Node<'_, '_>) -> bool {
+    node.attribute((WML_NS, "val"))
+        .is_none_or(|value| !is_false_value(value))
+}
+
+pub(crate) fn is_false_value(value: &str) -> bool {
+    value.eq_ignore_ascii_case("false") || value == "0" || value.eq_ignore_ascii_case("off")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    use super::{DecompressionBudget, OpenError};
+
+    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options = SimpleFileOptions::default();
+            for (name, bytes) in entries {
+                writer.start_file(*name, options).expect("start entry");
+                writer.write_all(bytes).expect("write entry");
+            }
+            writer.finish().expect("finish zip");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn decompression_budget_is_shared_across_part_reads() {
+        let first = [b'a'; 50];
+        let second = [b'b'; 50];
+        let bytes = archive(&[("first", &first), ("second", &second)]);
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(bytes.as_slice())).expect("valid test archive");
+        let mut budget = DecompressionBudget::new(80);
+        let read = budget
+            .read_part(&mut archive, "first", usize::MAX)
+            .expect("first read is within budget")
+            .expect("first part exists");
+        assert_eq!(read.len(), 50);
+        assert_eq!(budget.remaining, 30);
+        let second_read = budget.read_part(&mut archive, "second", usize::MAX);
+        assert!(
+            matches!(
+                second_read,
+                Err(OpenError::TotalUncompressedTooLarge { .. })
+            ),
+            "second read must consume the shared remaining budget, got {second_read:?}"
+        );
+        assert_eq!(budget.remaining, 30);
+    }
+}
