@@ -175,16 +175,12 @@
 				devices = unique;
 				devicesLoaded = true;
 				if (devicesSnapshotPending && !summaryLoading) {
-					const cachedTotal = summary?.total_devices ?? null;
-					// A device-only retry returning a full page cannot confirm a
-					// stale cached summary total at or below that page; keep the
-					// total unknown so Load more can reveal devices added since.
-					const unconfirmedFullPage = !pairedSummary
-						&& parsed.length === PAGE_SIZE
-						&& cachedTotal !== null
-						&& cachedTotal <= parsed.length;
-					if (!summaryError && !unconfirmedFullPage) {
-						devicesSnapshotTotal = cachedTotal;
+					// Only adopt summary.total_devices when loadSummary() was
+					// freshly paired with this page-1 fetch; a device-only retry
+					// keeps the total unknown so a stale cached total (e.g. 100
+					// when 101 devices exist) cannot hide Load more.
+					if (pairedSummary && !summaryError) {
+						devicesSnapshotTotal = summary?.total_devices ?? null;
 					}
 					devicesSnapshotPending = false;
 				}
