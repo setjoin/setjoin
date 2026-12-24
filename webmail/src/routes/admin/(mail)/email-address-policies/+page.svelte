@@ -1,5 +1,19 @@
 <svelte:options runes={true} />
 
+<script module lang="ts">
+	type ApplyStatus = 'idle' | 'enqueueing' | 'running' | 'done' | 'enqueueFailed' | 'jobFailed' | 'statusUnknown';
+	type PersistedApplyState = {
+		jobId: number | null;
+		policyId: number | null;
+		policyName: string | null;
+		status: ApplyStatus;
+		error: string;
+		applied: number;
+		total: number | null;
+	};
+	const activeApplyListeners: Record<string, ((state: PersistedApplyState) => void) | undefined> = Object.create(null);
+</script>
+
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import {
@@ -104,16 +118,6 @@
 	let deleteError = $state('');
 
 	// ── Apply flow ──
-	type ApplyStatus = 'idle' | 'enqueueing' | 'running' | 'done' | 'enqueueFailed' | 'jobFailed' | 'statusUnknown';
-	type PersistedApplyState = {
-		jobId: number | null;
-		policyId: number | null;
-		policyName: string | null;
-		status: ApplyStatus;
-		error: string;
-		applied: number;
-		total: number | null;
-	};
 	let applyJobId = $state<number | null>(null);
 	let applyStatus = $state<ApplyStatus>('idle');
 	let applyApplied = $state(0);
@@ -199,9 +203,37 @@
 	}
 
 	let teardownApplyAuth: (() => void) | null = null;
+	let registeredApplyKey: string | null = null;
+	let registeredApplyListener: ((state: PersistedApplyState) => void) | null = null;
+
+	function applyPersistedPayload(parsed: PersistedApplyState) {
+		if (destroyed || authTornDown) return;
+		const jobId = typeof parsed.jobId === 'number' && Number.isSafeInteger(parsed.jobId) && parsed.jobId > 0 ? parsed.jobId : null;
+		applyJobId = jobId;
+		applyPolicyId = typeof parsed.policyId === 'number' && Number.isSafeInteger(parsed.policyId) ? parsed.policyId : null;
+		applyPolicyName = typeof parsed.policyName === 'string' ? parsed.policyName : null;
+		applyError = typeof parsed.error === 'string' ? parsed.error : '';
+		applyApplied = typeof parsed.applied === 'number' && Number.isSafeInteger(parsed.applied) && parsed.applied >= 0 ? parsed.applied : 0;
+		applyTotal = typeof parsed.total === 'number' && Number.isSafeInteger(parsed.total) && parsed.total >= 0 ? parsed.total : null;
+		applyStatus = (parsed.status === 'enqueueing' || parsed.status === 'running') && jobId === null ? 'statusUnknown' : parsed.status;
+		if (applyStatus === 'running' && jobId !== null) {
+			schedulePoll(jobId);
+		}
+	}
 
 	onMount(() => {
 		hydrateApplyState();
+		const key = applyStorageKey();
+		if (key) {
+			const listener = (payload: PersistedApplyState) => {
+				if (applyStatus === 'statusUnknown' && applyJobId === null) {
+					applyPersistedPayload(payload);
+				}
+			};
+			registeredApplyKey = key;
+			registeredApplyListener = listener;
+			activeApplyListeners[key] = listener;
+		}
 		teardownApplyAuth = registerAuthSessionTeardown(() => {
 			authTornDown = true;
 			if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
@@ -221,6 +253,11 @@
 
 	onDestroy(() => {
 		destroyed = true;
+		if (registeredApplyKey && registeredApplyListener && activeApplyListeners[registeredApplyKey] === registeredApplyListener) {
+			delete activeApplyListeners[registeredApplyKey];
+		}
+		registeredApplyKey = null;
+		registeredApplyListener = null;
 		teardownApplyAuth?.();
 		teardownApplyAuth = null;
 		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
@@ -624,8 +661,7 @@
 
 	// ── DR4 + DR2: apply flow ──
 	function requestApply(policyId: number | null, policy: EmailAddressPolicy | null = null) {
-		if (!canWrite || applyLocked) return;
-		if (policyId === null && (loading || Boolean(listError))) return;
+		if (!canWrite || applyLocked || loading || Boolean(listError)) return;
 		if (policyId !== null && showEditor && editorDirty) return;
 		applyConfirm = { policyId, policy };
 	}
@@ -635,9 +671,8 @@
 	}
 
 	function confirmApply() {
-		if (!canWrite || !applyConfirm || applyLocked) return;
+		if (!canWrite || !applyConfirm || applyLocked || loading || Boolean(listError)) return;
 		const { policyId } = applyConfirm;
-		if (policyId === null && (loading || Boolean(listError))) return;
 		applyConfirm = null;
 		startApply(policyId);
 	}
@@ -663,6 +698,7 @@
 		const writeDetached = (payload: PersistedApplyState) => {
 			if (authTornDown || !storageKey || typeof sessionStorage === 'undefined') return;
 			try { sessionStorage.setItem(storageKey, JSON.stringify(payload)); } catch { /* quota ignored */ }
+			activeApplyListeners[storageKey]?.(payload);
 		};
 		try {
 			const res = (await adminApplyEAPolicy(policyId ?? undefined)) as { jobId?: unknown } | null | undefined;
@@ -820,7 +856,7 @@
 	}
 
 	function retryApply() {
-		if (!canWrite || applyLocked) return;
+		if (!canWrite || applyLocked || loading || Boolean(listError)) return;
 		if (applyStatus !== 'enqueueFailed' && applyStatus !== 'jobFailed') return;
 		if (applyPolicyId !== null) {
 			const policy = policies.find((p) => p.id === applyPolicyId) ?? null;
@@ -833,7 +869,6 @@
 			requestApply(applyPolicyId, policy);
 			return;
 		}
-		if (loading || Boolean(listError)) return;
 		requestApply(null, null);
 	}
 
@@ -1349,7 +1384,7 @@
 		<p class="sj-hint">{t('admin.eap.apply_confirm_consequence')}</p>
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || (confirm.policyId === null && (loading || Boolean(listError)))}>{t('admin.eap.apply_confirm_action')}</Button>
+		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || loading || Boolean(listError)}>{t('admin.eap.apply_confirm_action')}</Button>
 		<Button variant="ghost" onclick={cancelApplyConfirm}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
