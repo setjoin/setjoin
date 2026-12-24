@@ -216,6 +216,8 @@
 			else await adminDomainCreate(payload);
 			showForm = false;
 			clearFormErrors();
+			// Release saving before refreshing the list so opening a new dialog isn't locked.
+			saving = false;
 			// Re-read the list so the visible size is the persisted value, not the typed one.
 			await load();
 		} catch (e) {
