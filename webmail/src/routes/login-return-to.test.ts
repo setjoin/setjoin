@@ -276,45 +276,118 @@ describe('Login page safe returnTo navigation', () => {
 			};
 		}
 
-		it('warns and blocks navigation for an oversized OIDC target when storage fails', async () => {
+		function observeSsoClicks() {
+			const prevented: boolean[] = [];
+			const observe = (event: Event) => {
+				prevented.push(event.defaultPrevented);
+				// Record the page handler's decision first, then stop jsdom's
+				// unimplemented anchor navigation from masking an allowed click.
+				if (!event.defaultPrevented) event.preventDefault();
+			};
+			document.addEventListener('click', observe);
+			return {
+				prevented,
+				stop: () => document.removeEventListener('click', observe),
+			};
+		}
+
+		it('warns on the first click and allows an oversized OIDC target on the second click when storage fails', async () => {
 			const longTarget = `/agent/confirm/${'a'.repeat(128)}?state=${'b'.repeat(400)}`;
 			expect(longTarget.length).toBeGreaterThan(512);
 			const { oidc } = await renderSsoLinks(longTarget);
 			const restoreStorage = failSessionStorageAccess();
-			let prevented = false;
-			const observe = (event: Event) => {
-				prevented = event.defaultPrevented;
-			};
-			document.addEventListener('click', observe);
+			const observe = observeSsoClicks();
 			try {
 				await fireEvent.click(oidc);
-				expect(prevented).toBe(true);
+				expect(observe.prevented).toEqual([true]);
+				expect(screen.getByRole('alert')).toHaveTextContent(
+					/browser storage is unavailable/i,
+				);
+
+				await fireEvent.click(oidc);
+				expect(observe.prevented).toEqual([true, false]);
 				expect(screen.getByRole('alert')).toHaveTextContent(
 					/browser storage is unavailable/i,
 				);
 			} finally {
-				document.removeEventListener('click', observe);
+				observe.stop();
 				restoreStorage();
 			}
 		});
 
-		it('warns and blocks SAML navigation when storage fails because there is no inline fallback', async () => {
+		it('warns on the first click and allows SAML navigation on the second click when storage fails because there is no inline fallback', async () => {
 			const target = '/agent/confirm/11111111-1111-4111-8111-111111111111';
 			const { saml } = await renderSsoLinks(target);
 			const restoreStorage = failSessionStorageAccess();
-			let prevented = false;
-			const observe = (event: Event) => {
-				prevented = event.defaultPrevented;
-			};
-			document.addEventListener('click', observe);
+			const observe = observeSsoClicks();
 			try {
 				await fireEvent.click(saml);
-				expect(prevented).toBe(true);
+				expect(observe.prevented).toEqual([true]);
+				expect(screen.getByRole('alert')).toHaveTextContent(
+					/browser storage is unavailable/i,
+				);
+
+				await fireEvent.click(saml);
+				expect(observe.prevented).toEqual([true, false]);
+			} finally {
+				observe.stop();
+				restoreStorage();
+			}
+		});
+
+		it('requires a fresh confirmation for each provider and target pair', async () => {
+			const longTarget = `/agent/confirm/${'a'.repeat(128)}?state=${'b'.repeat(400)}`;
+			const { saml, oidc } = await renderSsoLinks(longTarget);
+			const restoreStorage = failSessionStorageAccess();
+			const observe = observeSsoClicks();
+			try {
+				await fireEvent.click(saml);
+				expect(observe.prevented).toEqual([true]);
+				await fireEvent.click(saml);
+				expect(observe.prevented).toEqual([true, false]);
+
+				// The earlier confirmation for SAML does not authorize another target.
+				await fireEvent.click(oidc);
+				expect(observe.prevented).toEqual([true, false, true]);
+				await fireEvent.click(oidc);
+				expect(observe.prevented).toEqual([true, false, true, false]);
+			} finally {
+				observe.stop();
+				restoreStorage();
+			}
+		});
+
+		it('re-arms the warning after a later SSO click can persist the target', async () => {
+			const target = '/agent/confirm/11111111-1111-4111-8111-111111111111';
+			const { saml } = await renderSsoLinks(target);
+			const observe = observeSsoClicks();
+			let restoreStorage = failSessionStorageAccess();
+			try {
+				await fireEvent.click(saml);
+				expect(observe.prevented).toEqual([true]);
 				expect(screen.getByRole('alert')).toHaveTextContent(
 					/browser storage is unavailable/i,
 				);
 			} finally {
-				document.removeEventListener('click', observe);
+				restoreStorage();
+			}
+			try {
+				// Storage works again: this click persists the target and clears the warning.
+				await fireEvent.click(saml);
+				expect(observe.prevented).toEqual([true, false]);
+				expect(screen.queryByRole('alert')).toBeNull();
+			} finally {
+				restoreStorage = failSessionStorageAccess();
+			}
+			try {
+				// Storage failing again must require the warning click anew.
+				await fireEvent.click(saml);
+				expect(observe.prevented).toEqual([true, false, true]);
+				expect(screen.getByRole('alert')).toHaveTextContent(
+					/browser storage is unavailable/i,
+				);
+			} finally {
+				observe.stop();
 				restoreStorage();
 			}
 		});

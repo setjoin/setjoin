@@ -41,6 +41,13 @@
 	let loading = $state(false);
 	let rememberDevice = $state(true);
 	let ssoReturnWarning = $state('');
+	let ssoWarningShownFor = $state<string | null>(null);
+
+	$effect(() => {
+		// A new pending return target re-arms the warn-then-proceed confirmation.
+		void loginReturnTo;
+		ssoWarningShownFor = null;
+	});
 
 	let hostname = $derived(typeof window !== 'undefined' ? window.location.hostname : '');
 	const signInSite = typeof window !== 'undefined' ? window.location.origin || window.location.hostname : '';
@@ -127,7 +134,15 @@
 	}
 
 	function handleSsoClick(event: MouseEvent, provider: 'saml' | 'oidc'): void {
-		if (!prepareReturnToForSso(provider)) event.preventDefault();
+		const targetKey = `${provider}:${(event.currentTarget as HTMLAnchorElement | null)?.getAttribute('href') ?? ''}`;
+		if (prepareReturnToForSso(provider)) {
+			ssoWarningShownFor = null;
+			return;
+		}
+		if (ssoWarningShownFor !== targetKey) {
+			ssoWarningShownFor = targetKey;
+			event.preventDefault();
+		}
 	}
 
 	onMount(async () => {
