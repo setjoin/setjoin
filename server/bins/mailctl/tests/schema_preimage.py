@@ -11,6 +11,8 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+import all_mail_admission
+import all_mail_upgrade as all_mail
 import calendar_schedule_upgrade as scheduling
 import compliance_hold as hold
 import deleted_retention as retention
@@ -152,6 +154,7 @@ def load_owned_catalog(
     v005_identity=False,
     v006_retention=False,
     calendar_predecessor=False,
+    mail_predecessor=False,
 ):
     # Build the requested prefix using the installer's dedicated DDL ownership.
     # Canonical reducers supply the baseline and fixture deltas ship their
@@ -174,6 +177,10 @@ def load_owned_catalog(
     load(stdin=local)
     for _, filename in catalog:
         load("--single-transaction", "--file", str(MIGRATIONS / filename))
+    if mail_predecessor:
+        if catalog[-1][0] != 9:
+            raise AssertionError("V010 bootstrap needs an empty V009 catalog")
+        all_mail_admission.bootstrap(dsn)
     if v002_wrapper and catalog[-1][0] == 2:
         mailbox.bootstrap(dsn)
     if v003_hold and catalog[-1][0] == 3:
@@ -211,6 +218,8 @@ def load_owned_catalog(
         load("--single-transaction", "--file", str(retention.PREDECESSOR))
     if calendar_predecessor:
         load("--single-transaction", "--file", str(scheduling.PREDECESSOR))
+    if mail_predecessor:
+        load("--single-transaction", "--file", str(all_mail.PREDECESSOR))
     # Narrow handover of the freshly replayed fixture. Preserve extension
     # members and the worker-owned definers installed by provisioning.
     load(
@@ -384,6 +393,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     v007 = product and len(CATALOG) >= 7
     v008 = product and len(CATALOG) >= 8
     v009 = product and len(CATALOG) >= 9
+    v010 = product and len(CATALOG) >= 10
     prefixes = []
     if product:
         prefixes.append(CATALOG[:2])
@@ -413,6 +423,11 @@ def exercise_upgrades(binary, dsn, pending, exercise):
         if CATALOG[8] != (9, "V009__calendar_availability.sql"):
             raise AssertionError("V009 catalog mismatch")
         prefixes.append(CATALOG[:8])
+    if v010:
+        if CATALOG[9] != (10, all_mail.MIGRATION.name):
+            raise AssertionError("V010 catalog mismatch")
+        all_mail.check_sources()
+        prefixes.append(CATALOG[:9])
     current = next(c for c in pending if c["name"] == "schema-apply-current")
     empty = next(c for c in pending if c["name"] == "schema-missing-baseline")
     behind = [c for c in pending if c.get("schema") == "behind"]
@@ -462,6 +477,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 check_retention = v007 and start == 6
                 old_retention = check_retention and historical
                 check_scheduling = (v008 and start == 7) or (v009 and start == 8)
+                check_mail = v010 and start == 9
                 load_owned_catalog(
                     dsn,
                     prefix,
@@ -471,6 +487,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     v005_identity=old_identity,
                     v006_retention=old_retention,
                     calendar_predecessor=check_scheduling and historical,
+                    mail_predecessor=check_mail and historical,
                 )
                 check_catalog(dsn, prefix)
                 if product:
@@ -508,6 +525,14 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     calendar = scheduling.snapshot(
                         dsn, version=start, historical=historical
                     )
+                if check_mail:
+                    inbox = all_mail.snapshot(dsn, version=9, historical=historical)
+                    if historical:
+                        all_mail_admission.installed(owner)
+                        with advisory_lock(dsn, 21840):
+                            all_mail_admission.exercise(
+                                owner, "", "operator lock unavailable"
+                            )
                 for case in [*checks, success]:
                     check_catalog(dsn, prefix)
                     step = dict(case, schema_from=start)
@@ -531,6 +556,10 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         step["calendar_avail_oid"] = found.get(
                             scheduling.AVAIL, {}
                         ).get("oid")
+                    if check_mail and case.get("schema_fault"):
+                        step["all_mail_query_oid"] = inbox["routines"][
+                            "jmap_email_query"
+                        ]["oid"]
                     exercise(step, owner)
                     applied = case is success
                     if product:
@@ -559,6 +588,14 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                             historical=historical,
                             applied=applied,
                         )
+                    if check_mail:
+                        all_mail.verify_step(
+                            dsn,
+                            inbox,
+                            historical=historical,
+                            applied=applied,
+                            latest=CATALOG[-1][0],
+                        )
                     check_catalog(dsn, CATALOG if applied else prefix)
                 if check_retention:
                     # The current-target CLI reprovisions even with no pending step.
@@ -571,6 +608,12 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                     exercise(current, owner)
                     if scheduling.snapshot(dsn, version=CATALOG[-1][0]) != installed:
                         raise AssertionError("scheduling snapshot mismatch")
+                    check_catalog(dsn, CATALOG)
+                if check_mail:
+                    installed = all_mail.snapshot(dsn, version=CATALOG[-1][0])
+                    exercise(current, owner)
+                    if all_mail.snapshot(dsn, version=CATALOG[-1][0]) != installed:
+                        raise AssertionError("V010 replay changed the installed query")
                     check_catalog(dsn, CATALOG)
         owner_refusals(binary, dsn, owner)
         exercise(empty, owner)
@@ -586,6 +629,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             final = adapters.snapshot(dsn, legacy=False, applied=True)
         if v006:
             final_people = identity.snapshot(dsn, legacy=False, applied=True)
+        if v010:
+            last_mail = all_mail.snapshot(dsn, version=CATALOG[-1][0])
         exercise(current, owner)
         assert sql(dsn, stamps) == before
         if product:
@@ -596,6 +641,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             assert adapters.snapshot(dsn, legacy=False, applied=True) == final
         if v006:
             assert identity.snapshot(dsn, legacy=False, applied=True) == final_people
+        if v010 and all_mail.snapshot(dsn, version=CATALOG[-1][0]) != last_mail:
+            raise AssertionError("final V010 snapshot changed")
         check_catalog(dsn, CATALOG)
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)

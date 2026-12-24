@@ -20,13 +20,10 @@ export const TOUR_STEPS: TourStep[] = [
 ];
 
 function isVisible(el: HTMLElement): boolean {
-	// Non-zero box AND (in real browsers) checkVisibility — catches collapsed-but-
-	// sized / visibility:hidden / content-visibility containers per spec §4.4.
-	// In jsdom `checkVisibility` is undefined → `?? true` falls back to the rect
-	// check, so unit tests still pass. The desktop rail is hidden via display:none
-	// (→ 0×0 rect) below the shell breakpoint, so the burger's [data-tour="apps"]
-	// wins on narrow viewports; document order returns the visible one in the
-	// rail+burger overlap band (≈768–1024px).
+	// Non-zero box, fully inside the layout viewport, and (in real browsers)
+	// checkVisibility — catches collapsed-but-sized / visibility:hidden /
+	// content-visibility containers per spec §4.4. In jsdom `checkVisibility`
+	// is undefined → `?? true` falls back to the rect check.
 	const r = el.getBoundingClientRect();
 	const disabled =
 		(el instanceof HTMLButtonElement ||
@@ -38,19 +35,38 @@ function isVisible(el: HTMLElement): boolean {
 		el.hidden ||
 		el.getAttribute('aria-hidden') === 'true' ||
 		el.closest('[aria-hidden="true"], [hidden]') !== null;
+	const view = el.ownerDocument.defaultView;
+	const inViewport =
+		r.width > 0 &&
+		r.height > 0 &&
+		r.left >= 0 &&
+		r.top >= 0 &&
+		r.right <= (view?.innerWidth ?? 0) &&
+		r.bottom <= (view?.innerHeight ?? 0);
 	return (
 		!disabled &&
 		!hiddenFromUsers &&
-		r.width > 0 &&
-		r.height > 0 &&
-		(el.checkVisibility?.() ?? true)
+		inViewport &&
+		view?.getComputedStyle(el).visibility === 'visible' &&
+		(el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ?? true)
 	);
 }
 
 /** First *visible* element matching the selector (so rail vs burger resolves by viewport). */
 export function resolveTarget(selector: string, doc: Document = document): HTMLElement | null {
-	const els = Array.from(doc.querySelectorAll<HTMLElement>(selector));
-	return els.find(isVisible) ?? null;
+	const hosts = Array.from(doc.querySelectorAll<HTMLElement>(selector));
+	const candidates = hosts
+		.map((host) => {
+			const subject = host.matches('[data-tour="organize"]')
+				? host.querySelector<HTMLElement>('.sj-mailrow__subject')
+				: null;
+			return subject ?? host;
+		})
+		.filter(isVisible);
+	if (selector === '[data-tour="apps"]') {
+		return candidates.find((el) => el.tagName === 'BUTTON') ?? candidates[0] ?? null;
+	}
+	return candidates[0] ?? null;
 }
 
 /** TOUR_STEPS minus any step whose actionable anchor is absent/hidden right now. */
