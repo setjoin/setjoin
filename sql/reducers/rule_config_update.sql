@@ -93,7 +93,7 @@ BEGIN
             END IF;
 
             WITH locked AS MATERIALIZED (
-                SELECT name, mailbox_id, is_transport_rule, enabled, priority, conditions
+                SELECT mailbox_id, is_transport_rule, enabled, priority, conditions
                 FROM public.rules
                 WHERE id = p_rule_id
                   AND mailbox_id IS NOT DISTINCT FROM v_cand_mailbox
@@ -104,7 +104,7 @@ BEGIN
                   )
                 FOR UPDATE
             )
-            SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
+            SELECT jsonb_build_object('mailbox_id', mailbox_id,
                        'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
                    mailbox_id,
                    NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
@@ -180,7 +180,7 @@ BEGIN
                   AND (dst.user_id = p_actor OR public.rule_has_global_pipeline(p_actor))
            ))
       )
-    RETURNING jsonb_build_object('name', r.name, 'mailbox_id', r.mailbox_id,
+    RETURNING jsonb_build_object('mailbox_id', r.mailbox_id,
         'is_transport_rule', r.is_transport_rule, 'enabled', r.enabled, 'priority', r.priority)
     INTO v_after;
     IF NOT FOUND THEN

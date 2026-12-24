@@ -976,9 +976,9 @@ test.describe('Welcome email editor in German at narrow widths @admin', () => {
 				start: expectedCaret,
 				end: expectedCaret,
 			});
-			await expect(page.locator('.sr-only[role="status"]')).toHaveText(
-				'{{DisplayName}} eingefügt',
-			);
+			await expect(
+				page.locator('.sr-only[role="status"]').filter({ hasText: '{{DisplayName}} eingefügt' }),
+			).toHaveText('{{DisplayName}} eingefügt');
 			await expect(subject).toHaveValue(MODIFIED_DE_SUBJECT);
 			await expect(html).toHaveValue(MODIFIED_DE_HTML);
 

@@ -151,7 +151,7 @@ test.describe('Identity model modernization @admin', () => {
       retryable: false,
     });
     await expect(page.getByRole('alert').filter({ hasText: 'BZ234' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Execute exact preview' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Authorize exact preview' })).toHaveCount(0);
   });
 });
 

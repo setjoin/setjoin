@@ -10,6 +10,12 @@
 	import { typedFetch } from '$lib/http';
 	import { createEdgeClient } from '$lib/edge/client';
 	import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
+	import {
+		clearPendingLoginReturnTo,
+		oidcReturnToParam,
+		parseLoginReturnTo,
+		rememberPendingLoginReturnTo,
+	} from '$lib/auth/returnTo';
 
 	// D-I.3: show a flash when redirected here after secure-account
 	const securedFlash = $derived(page.url.searchParams.get('secured') === '1' ? t('security.secured_relogin') : '');
@@ -22,12 +28,27 @@
 	const oidcOPContinuation = $derived(
 		parseOIDCOPContinuation(page.url.searchParams.get('continue'))
 	);
+	const loginReturnToRaw = $derived(page.url.searchParams.get('returnTo'));
+	const loginReturnTo = $derived(parseLoginReturnTo(loginReturnToRaw));
+	const unsafeReturnToNotice = $derived(
+		(loginReturnToRaw !== null && loginReturnTo === null) ||
+			page.url.searchParams.get('returnInvalid') === '1'
+	);
 
 	let email = $state('');
 	let password = $state('');
 	let error = $state('');
 	let loading = $state(false);
 	let rememberDevice = $state(true);
+	let ssoReturnWarning = $state('');
+	let ssoWarningShownFor = $state<string | null>(null);
+
+	$effect(() => {
+		// A new pending return target re-arms the warn-then-proceed confirmation.
+		void loginReturnTo;
+		ssoWarningShownFor = null;
+		ssoReturnWarning = '';
+	});
 
 	let hostname = $derived(typeof window !== 'undefined' ? window.location.hostname : '');
 	const signInSite = typeof window !== 'undefined' ? window.location.origin || window.location.hostname : '';
@@ -85,10 +106,44 @@
 
 	function oidcLoginHref(name: string): string {
 		const params = new URLSearchParams({ provider: name });
-		if (oidcOPContinuation) {
-			params.set('return_to', oidcOPContinuation);
+		const continuation = oidcOPContinuation ?? oidcReturnToParam(loginReturnTo);
+		if (continuation) {
+			params.set('return_to', continuation);
 		}
 		return `/auth/oidc/login?${params.toString()}`;
+	}
+
+	function prepareReturnToForSso(provider: 'saml' | 'oidc'): boolean {
+		if (oidcOPContinuation || !loginReturnTo) {
+			clearPendingLoginReturnTo();
+			ssoReturnWarning = '';
+			return true;
+		}
+		if (rememberPendingLoginReturnTo(loginReturnTo)) {
+			ssoReturnWarning = '';
+			return true;
+		}
+		clearPendingLoginReturnTo();
+		// OIDC can still carry a short target inline through the server's
+		// bounded return_to cookie; SAML has no inline fallback.
+		if (provider === 'oidc' && oidcReturnToParam(loginReturnTo) !== null) {
+			ssoReturnWarning = '';
+			return true;
+		}
+		ssoReturnWarning = t('login.sso_return_unavailable');
+		return false;
+	}
+
+	function handleSsoClick(event: MouseEvent, provider: 'saml' | 'oidc'): void {
+		const targetKey = `${provider}:${(event.currentTarget as HTMLAnchorElement | null)?.getAttribute('href') ?? ''}`;
+		if (prepareReturnToForSso(provider)) {
+			ssoWarningShownFor = null;
+			return;
+		}
+		if (ssoWarningShownFor !== targetKey) {
+			ssoWarningShownFor = targetKey;
+			event.preventDefault();
+		}
 	}
 
 	onMount(async () => {
@@ -217,8 +272,15 @@
 
 	async function finishLoginNavigation() {
 		if (!alive) return;
+		// A foreground password/TOTP/passkey sign-in is not an SSO continuation:
+		// drop any task remembered for a previous SSO round-trip.
+		clearPendingLoginReturnTo();
 		if (oidcOPContinuation) {
 			window.location.assign(oidcOPContinuation);
+			return;
+		}
+		if (loginReturnTo) {
+			await goto(loginReturnTo, { replaceState: true });
 			return;
 		}
 		await goto('/apps');
@@ -414,6 +476,22 @@
 				<div class="sj-session-expired-banner" role="status" aria-live="polite">{sessionNotice}</div>
 			{/if}
 
+			{#if ssoReturnWarning}
+				<div
+					class="sj-session-expired-banner"
+					role="alert"
+					data-testid="login-sso-return-warning"
+				>{ssoReturnWarning}</div>
+			{/if}
+
+			{#if unsafeReturnToNotice}
+				<div
+					class="sj-session-expired-banner"
+					role="alert"
+					data-testid="login-return-to-invalid"
+				>{t('login.return_to_invalid')}</div>
+			{/if}
+
 			<!-- CA-3b: failed-cert info banner (non-blocking; shown when the browser
 			     presented a client cert that the gateway couldn't verify). -->
 			{#if certStatus}
@@ -599,9 +677,17 @@
 						<div class="sj-login-sso">
 							<div class="sj-login-sso-divider"><span>{t('login.sso_divider')}</span></div>
 							<div class="sj-login-sso-buttons">
-								<a class="sj-login-sso-btn" href="/auth/saml/default/login">{t('login.sso_saml')}</a>
+								<a
+									class="sj-login-sso-btn"
+									href="/auth/saml/default/login"
+									onclick={(event) => handleSsoClick(event, 'saml')}
+								>{t('login.sso_saml')}</a>
 								{#each oidcProviders as provider (provider.name)}
-									<a class="sj-login-sso-btn" href={oidcLoginHref(provider.name)}>
+									<a
+										class="sj-login-sso-btn"
+										href={oidcLoginHref(provider.name)}
+										onclick={(event) => handleSsoClick(event, 'oidc')}
+									>
 										{oidcProviders.length === 1 ? t('login.sso_oidc') : `${t('login.sso_oidc')} · ${provider.name}`}
 									</a>
 								{/each}

@@ -51,11 +51,8 @@
 	});
 </script>
 
-<svelte:head>
-	<title>{t('setup.title')}</title>
-</svelte:head>
 
-<main class="setup-page">
+<div class="setup-page">
 	<section class="setup-card" aria-labelledby="setup-title">
 		<header class="setup-brand">
 			<h1 id="setup-title" class="setup-wordmark">{t('setup.title')}</h1>
@@ -85,7 +82,7 @@
 
 		<p class="setup-note">{t('setup.next')}</p>
 	</section>
-</main>
+</div>
 
 <style>
 	.setup-page {

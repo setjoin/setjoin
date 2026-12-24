@@ -364,7 +364,7 @@
 </script>
 
 <div class="sj-tpl-page">
-	<Card title={t('templates.title')}>
+	<Card title={t('templates.title')} headingLevel={1}>
 		{#snippet actions()}
 			<Button
 				size="sm"

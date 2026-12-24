@@ -5,6 +5,7 @@
 	import { t } from '$lib/i18n';
 	import { approvalConsumerLabels } from '$lib/types/approvals';
 	import type { ApprovalRequest, ApprovalStatus } from '$lib/types/approvals';
+	import { isPendingApprovalForUser } from '$lib/stores/approvals.svelte';
 
 	interface Props {
 		pendingItems: ApprovalRequest[];
@@ -14,16 +15,17 @@
 		loading: boolean;
 		error: string;
 		currentUserEmail: string;
+		currentUserId?: number;
 		onSelect: (id: number) => void;
 		onTabChange: (tab: 'pending' | 'my_requests') => void;
 		onRetry: () => void;
 	}
 
-	let { pendingItems, myRequests, selectedId, tab, loading, error, currentUserEmail, onSelect, onTabChange, onRetry }: Props = $props();
+	let { pendingItems, myRequests, selectedId, tab, loading, error, currentUserEmail, currentUserId, onSelect, onTabChange, onRetry }: Props = $props();
 
 	// SoD defense: never show the current user's own rows in Pending
 	// (backend already excludes them; this is a client-side guard)
-	let displayPending = $derived(pendingItems.filter(r => r.requesterEmail !== currentUserEmail));
+	let displayPending = $derived(pendingItems.filter(r => isPendingApprovalForUser(r, currentUserEmail, currentUserId)));
 	let displayMy = $derived(myRequests);
 	let items = $derived(tab === 'pending' ? displayPending : displayMy);
 
@@ -98,18 +100,20 @@
 		<div class="aq-loading">
 			<Spinner size={20} label={t('approvals.loading')} />
 		</div>
-	{:else if error}
+	{/if}
+	{#if error}
 		<div class="aq-error">
 			<p class="aq-error__text">{t('approvals.error.load')}</p>
 			<Button variant="secondary" size="sm" onclick={onRetry}>{t('approvals.retry')}</Button>
 		</div>
-	{:else if items.length === 0}
+	{/if}
+	{#if items.length === 0 && !error && !loading}
 		{#if tab === 'pending'}
 			<EmptyState watermark title={t('approvals.empty.pending_title')} />
 		{:else}
 			<EmptyState title={t('approvals.empty.my_requests_title')} />
 		{/if}
-	{:else}
+	{:else if items.length}
 		<div class="aq-list" role="listbox" aria-label={tab === 'pending' ? t('approvals.tab.pending') : t('approvals.tab.my_requests')}>
 			{#each items as item, i (item.id)}
 				<button
@@ -231,5 +235,15 @@
 		font-size: var(--text-xs);
 		font-family: var(--font-mono);
 		color: var(--text-caption);
+	}
+
+	@media (forced-colors: active) {
+		.aq-row:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
+		.aq-row--selected {
+			border: 1px solid Highlight;
+		}
 	}
 </style>

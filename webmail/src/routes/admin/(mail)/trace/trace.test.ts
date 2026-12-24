@@ -534,4 +534,23 @@ describe('message trace page', () => {
 		expect(within(screen.getByRole('table')).getByText(/^delivered$/i)).toBeVisible();
 		expect(exportButton).toBeDisabled();
 	});
+
+	it('names the results table as a keyboard-scrollable region', async () => {
+		render(Page);
+		await screen.findByRole('table');
+		const region = screen.getByRole('region', { name: 'Message trace results' });
+		expect(region).toHaveAttribute('tabindex', '0');
+		expect(within(region).getByText('Message ID')).toBeInTheDocument();
+	});
+
+	it('localizes the trace region and date filter labels in de', async () => {
+		setLocale('de');
+		render(Page);
+		await waitFor(() => expect(screen.getByText('Zugestellt')).toBeInTheDocument());
+		const region = screen.getByRole('region', { name: 'Ergebnisse der Nachrichtenverfolgung' });
+		expect(region).toHaveAttribute('tabindex', '0');
+		expect(within(region).getByText('Nachrichten-ID')).toBeInTheDocument();
+		expect(screen.getByLabelText('Beginn mit Datum und Uhrzeit')).toBeInTheDocument();
+		expect(screen.getByLabelText('Ende mit Datum und Uhrzeit')).toBeInTheDocument();
+	});
 });

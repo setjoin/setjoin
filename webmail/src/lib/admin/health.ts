@@ -1,5 +1,6 @@
 import { t } from '$lib/i18n';
 import { adminFetch } from './transport';
+import { createResponseStatusError } from './unavailable';
 
 export interface HealthCheck {
 	check_name: string;
@@ -26,7 +27,8 @@ const CHECK_KEYS = new Set([
 	'checked_at',
 ]);
 
-function failHealth(): never {
+function failHealth(response?: Response): never {
+	if (response && !response.ok) throw createResponseStatusError(response);
 	throw new Error(t('admin.health_view.invalid_health'));
 }
 
@@ -65,28 +67,31 @@ function isCompatibleStatus(status: string, httpStatus: number): boolean {
 	return httpStatus === 200 && status !== 'error';
 }
 
-function parseHealth(value: unknown, httpStatus: number): HealthResponse {
-	if (!isRecord(value) || !hasOnlyKeys(value, RESPONSE_KEYS)) return failHealth();
-	if (typeof value.status !== 'string' || !isCompatibleStatus(value.status, httpStatus)) {
-		return failHealth();
+function parseHealth(value: unknown, response: Response): HealthResponse {
+	if (!isRecord(value) || !hasOnlyKeys(value, RESPONSE_KEYS)) return failHealth(response);
+	if (typeof value.status !== 'string' || !isCompatibleStatus(value.status, response.status)) {
+		return failHealth(response);
 	}
-	if (!Array.isArray(value.checks)) return failHealth();
+	if (!Array.isArray(value.checks)) return failHealth(response);
 	const checks: HealthCheck[] = [];
 	for (let index = 0; index < value.checks.length; index += 1) {
 		const check: unknown = value.checks[index];
-		if (!isValidCheck(check)) return failHealth();
+		if (!isValidCheck(check)) return failHealth(response);
 		checks.push(check);
 	}
 	return { status: value.status, checks };
 }
 
 export async function adminHealth(): Promise<HealthResponse> {
+	// A degraded/error health verdict is still a 503 with the full {status, checks}
+	// body (server platform/src/health.rs); let it through only when it matches
+	// the strict health contract, preserving the HTTP status error otherwise.
 	const response = await adminFetch('/admin/health', { allowStatuses: [503] });
 	let body: unknown;
 	try {
 		body = await response.json();
 	} catch {
-		return failHealth();
+		return failHealth(response);
 	}
-	return parseHealth(body, response.status);
+	return parseHealth(body, response);
 }

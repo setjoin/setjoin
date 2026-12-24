@@ -245,7 +245,7 @@
 		<thead>
 			<tr>
 				{#if selectable}
-					<th class="sj-table__select-col">
+					<th class="sj-table__select-col" aria-label={t('table.selectAllPage')}>
 						<div class="sj-table__select-wrap" bind:this={headerSelectWrap}>
 							<Checkbox
 								checked={selectAllState === 'all'}
@@ -257,7 +257,11 @@
 					</th>
 				{/if}
 				{#each columns as col (col.key)}
-					<th style:width={col.width} aria-sort={ariaSort(col, sortKey, sortDir)}>
+					<th
+						style:width={col.width}
+						aria-sort={ariaSort(col, sortKey, sortDir)}
+						aria-label={(col.key === 'actions' || col.key === 'manage') && !col.label ? t('admin.common.actions') : undefined}
+					>
 						{#if col.sortable}
 							<button type="button" class="sj-table__sort" onclick={() => handleSort(col)}>
 								{col.label}

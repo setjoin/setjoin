@@ -6,108 +6,170 @@
 	import { parseError } from '$lib/errors';
 	import { logger } from '$lib/logger';
 	import { user } from '$lib/stores/auth';
-	import { Card } from '$lib/components/ui';
+	import { Button, Card } from '$lib/components/ui';
 	import { createEdgeClient } from '$lib/edge/client';
 
 	const aboutEdgeClient = createEdgeClient({ loginRedirect: null });
 
-	interface HealthStatus {
-		status: string;
+	// The public contract carries one aggregate verdict (`ok` | `warn` | `error`).
+	// `version` is optional forward-compatible metadata: the current /health handler
+	// does not send it, so absence is shown as "not reported" rather than invented.
+	interface HealthPayload {
+		status?: string;
 		version?: string;
-		uptime?: string;
-		go_version?: string;
-		db_status?: string;
-		s3_status?: string;
 	}
 
-	let health: HealthStatus | null = $state(null);
-	let loading = $state(true);
-	let error = $state('');
+	type HealthTone = 'ok' | 'warn' | 'error' | 'unknown';
 
-	onMount(async () => {
+	interface HealthOutcome {
+		kind: 'verdict' | 'failed';
+		tone: HealthTone;
+		label: string;
+		detail?: string;
+	}
+
+	let health = $state<HealthPayload | null>(null);
+	let version = $state('');
+	let loading = $state(true);
+	let failureDetail = $state('');
+	let requestId = 0;
+
+	function asHealthPayload(value: unknown): HealthPayload | null {
+		if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+		const record = value as Record<string, unknown>;
+		if (typeof record.status !== 'string') return null;
+		return {
+			status: record.status,
+			version: typeof record.version === 'string' ? record.version : undefined,
+		};
+	}
+
+	function verdictOutcome(raw: string | undefined): HealthOutcome {
+		switch ((raw ?? '').trim().toLowerCase()) {
+			case 'ok':
+				return { kind: 'verdict', tone: 'ok', label: t('settings.health.ok') };
+			case 'warn':
+				return { kind: 'verdict', tone: 'warn', label: t('settings.health.warn') };
+			case 'error':
+				return { kind: 'verdict', tone: 'error', label: t('settings.health.error') };
+			default:
+				return { kind: 'verdict', tone: 'unknown', label: t('settings.health.unknown') };
+		}
+	}
+
+	async function loadHealth() {
+		const current = ++requestId;
+		loading = true;
+		failureDetail = '';
 		try {
-			const { data, response } = await aboutEdgeClient.GET('/health');
-			if (response.ok && data) {
-				health = data as HealthStatus;
+			const { data, error: responseError, response } = await aboutEdgeClient.GET('/health');
+			if (current !== requestId) return;
+			// 503 with `{status:"error"}` is the contract's error verdict, not a
+			// transport failure. openapi-fetch exposes a non-2xx JSON body as `error`.
+			const payload = response.ok
+				? (asHealthPayload(data) ?? { status: undefined })
+				: response.status === 503
+					? asHealthPayload(responseError)
+					: null;
+			if (payload) {
+				// An HTTP 503 is the contract's error verdict regardless of a
+				// malformed/older body; never let it render as healthy.
+				health = response.ok ? payload : { ...payload, status: 'error' };
+				version = payload.version?.trim() ?? '';
+				failureDetail = '';
+			} else {
+				health = null;
+				version = '';
+				failureDetail = t('errors.request_failed_status', { status: String(response.status) });
 			}
 		} catch (e) {
-			error = parseError(e).message;
+			if (current !== requestId) return;
+			health = null;
+			version = '';
+			failureDetail = parseError(e).message;
 			logger.error('settings/about: failed to load health', e);
+		} finally {
+			if (current === requestId) loading = false;
 		}
-		loading = false;
+	}
+
+	onMount(() => {
+		void loadHealth();
 	});
 
 	let brandName = $derived('SetJoin');
 	let userEmail = $derived($user?.email ?? '');
+
+	let outcome = $derived.by<HealthOutcome>(() => {
+		if (failureDetail) {
+			return {
+				kind: 'failed',
+				tone: 'error',
+				label: t('settings.health.request_failed'),
+				detail: failureDetail,
+			};
+		}
+		return verdictOutcome(health?.status);
+	});
 </script>
 
 <div class="sj-about-page">
-	<h1 class="sj-page-title">About</h1>
+	<h1 class="sj-page-title">{t('settings.about.title')}</h1>
 
 	<div class="sj-about-hero">
 		<img class="sj-about-logo sj-ink" src="/brand/logo-mark.svg" alt="SetJoin" width="64" height="64" />
 		<h2>{brandName}</h2>
-		<p class="sj-about-tagline">集合 &middot; Self-hosted workspace</p>
-		{#if health?.version}
-			<code class="sj-version-code">Version {health.version}</code>
+		<p class="sj-about-tagline">{t('settings.about.tagline')}</p>
+		{#if !loading}
+			{#if version}
+				<code class="sj-version-code">{t('settings.health.version', { version })}</code>
+			{:else}
+				<code class="sj-version-code">{t('settings.health.version_not_reported')}</code>
+			{/if}
 		{/if}
 	</div>
 
 	{#if loading}
-		<p class="sj-loading">{t('common.loading')}</p>
-	{:else if health}
-		<Card title="System Status">
-			<div class="sj-status-grid">
-				<div class="sj-status-item">
-					<span class="sj-status-label">Server</span>
-					<span class="sj-status-val sj-ok">{health.status || 'healthy'}</span>
-				</div>
-				<div class="sj-status-item">
-					<span class="sj-status-label">Database</span>
-					<span class="sj-status-val" class:sj-ok={health.db_status === 'ok'} class:sj-err={health.db_status !== 'ok'}>
-						{health.db_status || 'connected'}
-					</span>
-				</div>
-				<div class="sj-status-item">
-					<span class="sj-status-label">Blob Storage</span>
-					<span class="sj-status-val" class:sj-ok={health.s3_status === 'ok'} class:sj-err={health.s3_status !== 'ok'}>
-						{health.s3_status || 'connected'}
-					</span>
-				</div>
-				{#if health.uptime}
-					<div class="sj-status-item">
-						<span class="sj-status-label">Uptime</span>
-						<span class="sj-status-val">{health.uptime}</span>
+		<p class="sj-loading" role="status">{t('common.loading')}</p>
+	{:else}
+		<Card title={t('settings.about.system_status')}>
+			{#snippet children()}
+				<div class="sj-status-grid">
+					<div class="sj-status-item" data-health-result={outcome.kind}>
+						<span class="sj-status-label">{t('settings.about.server')}</span>
+						<span
+							class="sj-status-val"
+							class:sj-ok={outcome.tone === 'ok'}
+							class:sj-warn={outcome.tone === 'warn'}
+							class:sj-err={outcome.tone === 'error'}
+							data-health-tone={outcome.tone}
+						>{outcome.label}</span>
 					</div>
+				</div>
+				{#if outcome.kind === 'failed'}
+					<p class="sj-error-detail" role="alert">{outcome.detail}</p>
+					<Button variant="secondary" size="sm" onclick={loadHealth}>{t('common.retry')}</Button>
 				{/if}
-				{#if health.go_version}
-					<div class="sj-status-item">
-						<span class="sj-status-label">Go Version</span>
-						<span class="sj-status-val">{health.go_version}</span>
-					</div>
-				{/if}
-			</div>
+			{/snippet}
 		</Card>
-	{:else if error}
-		<p class="sj-error">Unable to load system status: {error}</p>
 	{/if}
 
-	<Card title="Account">
+	<Card title={t('settings.about.account')}>
 		{#if userEmail}
 			<code class="sj-mono-block">{userEmail}</code>
 		{/if}
-		<p class="sj-card-desc">SetJoin Mail is part of the SetJoin platform — a self-hosted alternative to Microsoft 365 for organizations of 300 to 10,000 users.</p>
+		<p class="sj-card-desc">{t('settings.about.account_desc')}</p>
 	</Card>
 
-	<Card title="Open Source">
-		<p class="sj-card-desc">SetJoin is built on open standards and open source software. See the documentation for a full list of dependencies and licenses.</p>
+	<Card title={t('settings.about.open_source')}>
+		<p class="sj-card-desc">{t('settings.about.open_source_desc')}</p>
 		<div class="sj-link-list">
 			<a href="https://github.com/setjoin/setjoin" target="_blank" rel="noopener" class="sj-link-item">
-				GitHub Repository
+				{t('settings.about.repo')}
 				<span class="sj-link-arrow">&rarr;</span>
 			</a>
 			<a href="/docs" class="sj-link-item">
-				Documentation
+				{t('settings.about.docs')}
 				<span class="sj-link-arrow">&rarr;</span>
 			</a>
 		</div>
@@ -198,6 +260,7 @@
 	}
 
 	.sj-ok { color: var(--success-fg); }
+	.sj-warn { color: var(--warning-fg); }
 	.sj-err { color: var(--danger-fg); }
 
 	.sj-mono-block {
@@ -239,5 +302,9 @@
 	.sj-link-arrow { font-size: 18px; }
 
 	.sj-loading { color: var(--text-caption); text-align: center; }
-	.sj-error { color: var(--danger-fg); }
+	.sj-error-detail {
+		margin: var(--space-1) 0 var(--space-2);
+		font-size: var(--text-sm);
+		color: var(--danger-fg);
+	}
 </style>

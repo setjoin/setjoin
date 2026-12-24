@@ -65,24 +65,76 @@ pub async fn resolve(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeniedOperation {
+    RuleList,
+    RuleCreate,
+    RuleForwardingCreate,
+    RuleInstantiate,
+    RuleRead,
+    RuleUpdate,
+    RuleDelete,
+    RuleForwardingUpdate,
+    RuleTemplateList,
+    RuleTemplateCreate,
+    RuleTemplateRead,
+    RuleTemplateUpdate,
+    RuleTemplateDelete,
+    RuleTemplateResolve,
+    RuleTemplateVisibilityRead,
+    RuleTemplateVisibilitySet,
+    TransportReplay,
+    DlpReplay,
+    Unknown,
+}
+
+impl DeniedOperation {
+    fn metadata(self) -> (&'static str, &'static str) {
+        match self {
+            Self::RuleList => ("rule", "list"),
+            Self::RuleCreate => ("rule", "create"),
+            Self::RuleForwardingCreate => ("rule", "forwarding_create"),
+            Self::RuleInstantiate => ("rule", "instantiate"),
+            Self::RuleRead => ("rule", "read"),
+            Self::RuleUpdate => ("rule", "update"),
+            Self::RuleDelete => ("rule", "delete"),
+            Self::RuleForwardingUpdate => ("rule", "forwarding_update"),
+            Self::RuleTemplateList => ("rule_template", "list"),
+            Self::RuleTemplateCreate => ("rule_template", "create"),
+            Self::RuleTemplateRead => ("rule_template", "read"),
+            Self::RuleTemplateUpdate => ("rule_template", "update"),
+            Self::RuleTemplateDelete => ("rule_template", "delete"),
+            Self::RuleTemplateResolve => ("rule_template", "resolve"),
+            Self::RuleTemplateVisibilityRead => ("rule_template", "visibility_read"),
+            Self::RuleTemplateVisibilitySet => ("rule_template", "visibility_set"),
+            Self::TransportReplay => ("transport_policy", "replay"),
+            Self::DlpReplay => ("dlp_policy", "replay"),
+            Self::Unknown => ("console", "unknown"),
+        }
+    }
+}
+
 pub async fn denied(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
-    email: &str,
-    path: &str,
-    detail: &str,
+    operation: DeniedOperation,
     op: [u8; 16],
 ) {
-    let before =
-        serde_json::json!({"actor":email,"target":path,"missingPermission":detail}).to_string();
-    let envelope = user_envelope(user, op, "console.denied", &format!("{before}:{path}"));
+    let actor = user.user().get();
+    let (surface, operation) = operation.metadata();
+    let envelope = user_envelope(
+        user,
+        op,
+        "console.denied",
+        &format!("{actor}:{surface}:{operation}"),
+    );
     let _ = tx_factory
         .run_user_write_contract_pipelined(
             user,
             &envelope,
             deadline(),
             &crate::sql::AUTHORITY_DENIED_AUDIT,
-            &[&before, &path],
+            &[&actor, &surface, &operation],
             project_text0,
         )
         .await;
