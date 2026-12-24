@@ -89,7 +89,7 @@ def _verify_new_sql():
 
 
 def bootstrap(dsn):
-    """Called only before V010 reducer replay under the direct loader."""
+    """Called only on the V010 catalog before reducer replay under the direct loader."""
     exercise(dsn, "", checks=_verify_new_sql())
     for relation in ("users", "mailboxes", "messages", "rules", "rule_templates", "admin_audit_log"):
         exercise(
@@ -115,6 +115,11 @@ def installed(dsn):
     exercise(dsn, f"ALTER FUNCTION {sig} SECURITY DEFINER;", f"incompatible installed routine: {name}")
     exercise(dsn, f"REVOKE EXECUTE ON FUNCTION {sig} FROM setjoin_app;", f"incompatible installed routine: {name}")
     exercise(dsn, f"GRANT EXECUTE ON FUNCTION {sig} TO PUBLIC;", f"incompatible installed routine: {name}")
+    exercise(
+        dsn,
+        f"CREATE OR REPLACE FUNCTION {sig} RETURNS {ROUTINES[0][5]} LANGUAGE plpgsql AS $$ BEGIN RETURN 0; END; $$;",
+        f"incompatible installed routine: {name}",
+    )
     exercise(dsn, f"CREATE FUNCTION public.{name}(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';", f"unexpected overload or shadow routine: {name}")
     exercise(dsn, "DELETE FROM public.schema_migrations WHERE version = 10;", "requires the owned standard V010 prefix")
     exercise(dsn, "SET LOCAL ROLE setjoin_app;", "direct migration login required")

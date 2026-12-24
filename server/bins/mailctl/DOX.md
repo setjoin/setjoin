@@ -361,8 +361,8 @@ its expected refusal. A failed setup or changed catalog fails the test.
 The V010 preimage checks [V011 rule audit metadata](../../../sql/DOX.md#rule-audit-metadata-v011)
 against both the [pinned predecessor](tests/v010_rule_audit_predecessor.sql) and
 the current reducer bodies. [The upgrade fixture](tests/rule_audit_upgrade.py)
-verifies OID invariance, descriptors, and grants across all 7 routines, runs
-[synthetic canary probes](tests/v011_rule_audit_probes.sql) inside a rolled-back
-transaction, and tests pre-ledger failure, rollback, apply, and replay no-op.
-[Admission probes](tests/rule_audit_admission.py) exercise fresh-bootstrap and
-installed-owner negative refusals on a disposable database.
+verifies OID invariance, descriptors, and grants across all 7 routines and tests
+pre-ledger failure, rollback, apply, and replay no-op. [Admission probes](tests/rule_audit_admission.py)
+exercise fresh-bootstrap and installed-owner negative refusals (including
+prosrc hash drift) on a disposable database. Metadata leak coverage lives in
+`sql/tests/rules_wave4c.pg` (canary scan and 20-event chain check).
