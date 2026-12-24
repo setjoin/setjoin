@@ -119,7 +119,7 @@ describe('/admin/conditional-access/why page', () => {
 		expect(await screen.findByTestId('result-state')).toBeInTheDocument();
 		expect(api.adminFetch).toHaveBeenCalledWith(
 			'/admin/conditional-access/why-lookup?user=alice%40example.com&since=24h',
-			{ allowStatuses: [404] }
+			{ allowStatuses: [404], signal: expect.any(AbortSignal) }
 		);
 		const rows = screen.getAllByTestId('signin-record');
 		expect(rows).toHaveLength(2);
@@ -168,7 +168,7 @@ describe('/admin/conditional-access/why page', () => {
 		// The lookup explicitly admits the 404 through the transport seam.
 		expect(api.adminFetch).toHaveBeenCalledWith(
 			'/admin/conditional-access/why-lookup?user=ghost%40example.com&since=7d',
-			{ allowStatuses: [404] }
+			{ allowStatuses: [404], signal: expect.any(AbortSignal) }
 		);
 	});
 
@@ -190,16 +190,16 @@ describe('/admin/conditional-access/why page', () => {
 		await waitFor(() =>
 			expect(api.adminFetch).toHaveBeenLastCalledWith(
 				'/admin/conditional-access/why-lookup?user=alice%40example.com&since=30d',
-				{ allowStatuses: [404] }
+				{ allowStatuses: [404], signal: expect.any(AbortSignal) }
 			)
 		);
 		const limit = await screen.findByTestId('zero-signins-state');
-		expect(limit).toHaveTextContent(/30.day limit/i);
+		expect(screen.getByTestId('window-limit')).toHaveTextContent(/30.day limit/i);
 		expect(within(limit).queryByRole('button', { name: 'Widen the window' })).toBeNull();
 		expect(api.adminFetch).toHaveBeenCalledTimes(2);
 		expect(api.adminFetch).toHaveBeenLastCalledWith(
 			'/admin/conditional-access/why-lookup?user=alice%40example.com&since=30d',
-			{ allowStatuses: [404] }
+			{ allowStatuses: [404], signal: expect.any(AbortSignal) }
 		);
 	});
 
@@ -208,7 +208,7 @@ describe('/admin/conditional-access/why page', () => {
 			found: true, user_id: 71,
 			rows: [{
 				id: 13, user_id: 71, occurred_at: '2026-09-15T11:00:00Z', correlation_id: 'example-13',
-				decision: 'blocked', report_only: false, matched_policy_id: null, evaluated: []
+				decision: 'block', report_only: false, matched_policy_id: null, evaluated: []
 			}]
 		}));
 		render(WhyPage);
@@ -224,7 +224,7 @@ describe('/admin/conditional-access/why page', () => {
 		expect(row).toHaveAttribute('data-signin-id', '13');
 		expect(api.adminFetch).toHaveBeenCalledExactlyOnceWith(
 			'/admin/conditional-access/why-lookup?user=71&since=24h&correlation_id=example-13',
-			{ allowStatuses: [404] }
+			{ allowStatuses: [404], signal: expect.any(AbortSignal) }
 		);
 		await fireEvent.input(person, { target: { value: '72' } });
 		await fireEvent.input(correlation, { target: { value: 'changed' } });
@@ -250,11 +250,17 @@ describe('/admin/conditional-access/why page', () => {
 		await fireEvent.click(within(failure).getByRole('button', { name: 'Retry' }));
 		const empty = await screen.findByTestId('zero-signins-state');
 		expect(api.adminFetch.mock.calls).toEqual([
-			['/admin/conditional-access/why-lookup?correlation_id=link%202&since=30d'],
-			['/admin/conditional-access/why-lookup?correlation_id=link%202&since=30d']
+			[
+				'/admin/conditional-access/why-lookup?correlation_id=link%202&since=30d',
+				{ signal: expect.any(AbortSignal) }
+			],
+			[
+				'/admin/conditional-access/why-lookup?correlation_id=link%202&since=30d',
+				{ signal: expect.any(AbortSignal) }
+			]
 		]);
 		expect(empty).toHaveTextContent('link 2');
-		expect(empty).toHaveTextContent(/30.day limit/i);
+		expect(screen.getByTestId('window-limit')).toHaveTextContent(/30.day limit/i);
 		expect(within(empty).queryByRole('button', { name: 'Widen the window' })).toBeNull();
 	});
 
@@ -296,7 +302,8 @@ describe('/admin/conditional-access/why page', () => {
 		expect(await screen.findByTestId('result-state')).toBeInTheDocument();
 		expect(screen.getByLabelText('Correlation ID (optional)')).toHaveValue('c-2');
 		expect(api.adminFetch).toHaveBeenCalledWith(
-			'/admin/conditional-access/why-lookup?correlation_id=c-2'
+			'/admin/conditional-access/why-lookup?correlation_id=c-2',
+			{ signal: expect.any(AbortSignal) }
 		);
 
 		// The matching record (by correlation_id) is highlighted, expanded and
@@ -328,7 +335,8 @@ describe('/admin/conditional-access/why page', () => {
 
 		expect(await screen.findByTestId('zero-signins-state')).toBeInTheDocument();
 		expect(api.adminFetch).toHaveBeenCalledWith(
-			'/admin/conditional-access/why-lookup?correlation_id=c-quiet'
+			'/admin/conditional-access/why-lookup?correlation_id=c-quiet',
+			{ signal: expect.any(AbortSignal) }
 		);
 	});
 
@@ -355,7 +363,8 @@ describe('/admin/conditional-access/why page', () => {
 		expect(api.adminFetch).toHaveBeenCalledTimes(2);
 		expect(await screen.findByTestId('result-state')).toBeInTheDocument();
 		expect(api.adminFetch).toHaveBeenLastCalledWith(
-			'/admin/conditional-access/why-lookup?correlation_id=c-boom'
+			'/admin/conditional-access/why-lookup?correlation_id=c-boom',
+			{ signal: expect.any(AbortSignal) }
 		);
 	});
 
@@ -373,7 +382,8 @@ describe('/admin/conditional-access/why page', () => {
 
 		const errorState = await screen.findByTestId('error-state');
 		expect(api.adminFetch).toHaveBeenCalledWith(
-			'/admin/conditional-access/why-lookup?correlation_id=c-2'
+			'/admin/conditional-access/why-lookup?correlation_id=c-2',
+			{ signal: expect.any(AbortSignal) }
 		);
 		expect(errorState).toHaveTextContent('Request failed (500)');
 
@@ -382,10 +392,424 @@ describe('/admin/conditional-access/why page', () => {
 
 		await waitFor(() => expect(api.adminFetch).toHaveBeenCalledTimes(2));
 		expect(api.adminFetch).toHaveBeenLastCalledWith(
-			'/admin/conditional-access/why-lookup?correlation_id=c-2'
+			'/admin/conditional-access/why-lookup?correlation_id=c-2',
+			{ signal: expect.any(AbortSignal) }
 		);
 		expect(await screen.findByTestId('result-state')).toBeInTheDocument();
 		expect(screen.getAllByTestId('signin-record')).toHaveLength(1);
 		expect(screen.getByTestId('why-announce')).toHaveTextContent('Showing sign-in c-2.');
+	});
+
+	it('maps service evaluated rows: name, scope, first_failed, matched policy and ordered ImpactCard', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 13, occurred_at: '2026-09-15T11:00:00Z', user_id: 71,
+				protocol: 'imap', client_type: 'imap', country: 'US', source_ip: '203.0.113.7',
+				matched_policy_id: 9402, decision: 'block', would_decision: null, report_only: false,
+				correlation_id: 'CA-abc',
+				evaluated: [
+					{
+						policy_id: 9400, name: 'Skip beta', priority: 20, scope: 'global',
+						outcome: 'skipped', first_failed: 'scope:group'
+					},
+					{
+						policy_id: 9402, name: 'Block legacy IMAP', priority: 10, scope: 'global',
+						outcome: 'applied'
+					}
+				]
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByTestId('decision-badge')).toHaveTextContent('Blocked');
+		expect(within(row).getByTestId('decision-badge')).toHaveAttribute('data-decision', 'block');
+		expect(within(row).queryByTestId('unknown-decision')).not.toBeInTheDocument();
+		// The matched policy name comes from the evaluated row, not row.policy_name.
+		expect(within(row).getByTestId('record-policy-name')).toHaveTextContent('Block legacy IMAP');
+		// A matched policy with evaluated rows is the only place ImpactCard mounts.
+		expect(impact.calls).toEqual([]);
+		const expand = within(row).getByTestId('expand-btn');
+		expect(expand).toBeEnabled();
+		await fireEvent.click(expand);
+		expect(expand).toHaveAttribute('aria-expanded', 'true');
+		expect(impact.calls).toEqual([{ policyId: 9402, fetchData: true }]);
+
+		const trace = within(row).getByTestId('trace-list');
+		const traceRows = within(trace).getAllByTestId('trace-row');
+		expect(traceRows).toHaveLength(2);
+		expect(traceRows.map((item) => item.querySelector('.ptr__name')?.textContent))
+			.toEqual(['Skip beta', 'Block legacy IMAP']);
+		expect(traceRows[0]).toHaveAttribute('data-outcome', 'skipped');
+		expect(traceRows[0].querySelector('.ptr__scope')?.textContent).toContain('global');
+		const reason = traceRows[0].querySelector('[data-testid="trace-row-reason"]');
+		expect(reason).toHaveTextContent('first failed: Scope');
+		expect(reason).toHaveTextContent('scope: group');
+		expect(reason?.textContent).not.toContain('trace.condition');
+		expect(traceRows[1]).toHaveAttribute('data-outcome', 'applied');
+		expect(traceRows[1].classList.contains('ptr--matched')).toBe(true);
+		expect(traceRows[1].querySelector('.ptr__scope')?.textContent).toContain('global');
+
+		await fireEvent.click(expand);
+		expect(within(row).queryByTestId('trace-list')).not.toBeInTheDocument();
+	});
+
+	it('renders report-only rows with would_* outcome, report-only badge and would-hit policy name', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 14, occurred_at: '2026-09-15T11:05:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'allow', would_decision: 'block', report_only: true,
+				evaluated: [{
+					policy_id: 9400, name: 'Report block', priority: 20, scope: 'global',
+					outcome: 'would_block'
+				}]
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByText('Would block')).toBeInTheDocument();
+		expect(within(row).getByTestId('report-only-badge')).toHaveTextContent('Report-only');
+		expect(within(row).queryByTestId('decision-badge')).not.toBeInTheDocument();
+		expect(within(row).getByTestId('record-policy-name')).toHaveTextContent('Report block');
+		await fireEvent.click(within(row).getByTestId('expand-btn'));
+		const traceRow = within(row).getByTestId('trace-row');
+		expect(traceRow).toHaveAttribute('data-outcome', 'would_block');
+		// Without an enforced matched policy, the would-hit row is the deciding row.
+		expect(traceRow.classList.contains('ptr--matched')).toBe(true);
+		// No matched policy → no ImpactCard, even though the would-hit policy is named.
+		expect(impact.calls).toEqual([]);
+	});
+
+	it('renders an enforced allow decision with its matched policy name and applied trace', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 15, occurred_at: '2026-09-15T11:10:00Z', user_id: 71,
+				matched_policy_id: 7, decision: 'allow', report_only: false,
+				evaluated: [{
+					policy_id: 7, name: 'Allow staff', priority: 5, scope: 'role',
+					outcome: 'applied'
+				}]
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByTestId('decision-badge')).toHaveTextContent('Allowed');
+		expect(within(row).getByTestId('decision-badge')).toHaveAttribute('data-decision', 'allow');
+		expect(within(row).getByTestId('record-policy-name')).toHaveTextContent('Allow staff');
+		expect(within(row).queryByTestId('default-allow')).not.toBeInTheDocument();
+		await fireEvent.click(within(row).getByTestId('expand-btn'));
+		expect(within(row).getByTestId('trace-row')).toHaveAttribute('data-outcome', 'applied');
+		expect(within(row).getByTestId('trace-row').classList.contains('ptr--matched')).toBe(true);
+		expect(impact.calls).toEqual([{ policyId: 7, fetchData: true }]);
+	});
+
+	it('shows default allow without a trace but does not let the row expand to nothing', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 16, occurred_at: '2026-09-15T11:15:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'allow', report_only: false, evaluated: []
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByTestId('decision-badge')).toHaveTextContent('Allowed');
+		expect(within(row).getByTestId('default-allow'))
+			.toHaveTextContent('No policy matched — access allowed by default.');
+		expect(within(row).getByTestId('expand-btn')).toBeDisabled();
+		expect(within(row).queryByTestId('trace-list')).not.toBeInTheDocument();
+		expect(screen.queryByTestId('zero-signins-state')).not.toBeInTheDocument();
+	});
+
+	it('keeps a matched record with empty evaluated: policy fallback, ImpactCard and explicit no-trace copy', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 17, occurred_at: '2026-09-15T11:20:00Z', user_id: 71,
+				matched_policy_id: 9402, decision: 'block', report_only: false, evaluated: []
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByTestId('decision-badge')).toHaveTextContent('Blocked');
+		expect(within(row).getByTestId('record-policy-name')).toHaveTextContent('Policy #9402');
+		await fireEvent.click(within(row).getByTestId('expand-btn'));
+		expect(impact.calls).toEqual([{ policyId: 9402, fetchData: true }]);
+		expect(within(row).getByTestId('trace-empty'))
+			.toHaveTextContent('No evaluation steps were recorded for this sign-in.');
+		expect(within(row).queryByTestId('trace-list')).not.toBeInTheDocument();
+	});
+
+	it('maps other real first_failed keys and scope:user to readable labels', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 18, occurred_at: '2026-09-15T11:25:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'allow', report_only: false,
+				evaluated: [
+					{
+						policy_id: 9001, name: 'Platform gate', priority: 3, scope: 'global',
+						outcome: 'skipped', first_failed: 'device_platform'
+					},
+					{
+						policy_id: 9002, name: 'User scope gate', priority: 2, scope: 'global',
+						outcome: 'skipped', first_failed: 'scope:user'
+					},
+					{
+						policy_id: 9003, name: 'Time gate', priority: 1, scope: 'global',
+						outcome: 'skipped', first_failed: 'time_of_day'
+					}
+				]
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		await fireEvent.click(within(row).getByTestId('expand-btn'));
+		const reasons = within(row).getAllByTestId('trace-row-reason');
+		expect(reasons).toHaveLength(3);
+		expect(reasons[0]).toHaveTextContent('first failed: Device platform');
+		expect(reasons[1]).toHaveTextContent('first failed: Scope');
+		expect(reasons[1]).toHaveTextContent('scope: user');
+		expect(reasons[2]).toHaveTextContent('first failed: Time of day');
+		for (const reason of reasons) {
+			expect(reason.textContent).not.toContain('admin.conditional_access.trace.condition');
+		}
+	});
+
+	it('keeps an unknown server decision raw with an explicit explanation', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 19, occurred_at: '2026-09-15T11:30:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'throttle', report_only: false, evaluated: []
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByTestId('decision-badge')).toHaveTextContent('throttle');
+		expect(within(row).getByTestId('decision-badge')).toHaveAttribute('data-decision', 'throttle');
+		expect(within(row).getByTestId('unknown-decision'))
+			.toHaveTextContent('Unrecognised decision value from a newer server.');
+	});
+
+	it('states the 30-day limit for non-empty results and clears all search conditions', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 20, occurred_at: '2026-09-15T11:35:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'allow', report_only: false, evaluated: []
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.input(screen.getByLabelText('Correlation ID (optional)'), { target: { value: 'c-20' } });
+		expect(screen.getByTestId('clear-btn')).toBeEnabled();
+		await fireEvent.change(screen.getByLabelText('Time window'), { target: { value: '30d' } });
+		// The upper bound is explained as soon as it is selected, before any result.
+		expect(screen.getByTestId('window-limit')).toHaveTextContent(/30.day limit/i);
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		await screen.findByTestId('result-state');
+		expect(screen.getByTestId('window-limit')).toBeVisible();
+		expect(api.adminFetch).toHaveBeenLastCalledWith(
+			'/admin/conditional-access/why-lookup?user=71&since=30d&correlation_id=c-20',
+			{ allowStatuses: [404], signal: expect.any(AbortSignal) }
+		);
+
+		await fireEvent.click(screen.getByTestId('clear-btn'));
+
+		expect(screen.getByLabelText('User (email or ID)')).toHaveValue('');
+		expect(screen.getByLabelText('Correlation ID (optional)')).toHaveValue('');
+		expect(screen.getByLabelText('Time window')).toHaveValue('7d');
+		expect(screen.queryByTestId('lookup-scope')).toBeNull();
+		expect(screen.queryByTestId('window-limit')).toBeNull();
+		expect(screen.queryByTestId('result-state')).toBeNull();
+		expect(screen.getByText('Enter a user to see why their sign-ins were evaluated.')).toBeInTheDocument();
+		expect(screen.getByTestId('clear-btn')).toBeDisabled();
+	});
+
+	it('allows clearing an in-flight lookup so its late response cannot restore old results', async () => {
+		let resolveLookup!: (value: unknown) => void;
+		api.adminFetch.mockImplementationOnce(() => new Promise((r) => { resolveLookup = r; }));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		expect(screen.getByTestId('loading-state')).toBeInTheDocument();
+		// Clear stays available while loading so an admin can abandon the lookup.
+		const clear = screen.getByTestId('clear-btn');
+		expect(clear).toBeEnabled();
+		await fireEvent.click(clear);
+		expect(screen.queryByTestId('loading-state')).toBeNull();
+		expect(screen.getByTestId('clear-btn')).toBeDisabled();
+
+		resolveLookup(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 31, occurred_at: '2026-09-15T11:40:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'allow', report_only: false, evaluated: []
+			}]
+		}));
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.queryByTestId('result-state')).toBeNull();
+		expect(screen.queryByTestId('signin-record')).toBeNull();
+		expect(screen.getByText('Enter a user to see why their sign-ins were evaluated.')).toBeInTheDocument();
+	});
+
+	it('aborts the in-flight lookup on Clear, stays quiet on AbortError, and starts a fresh signal', async () => {
+		api.adminFetch.mockImplementationOnce(
+			(_path: string, opts?: RequestInit) =>
+				new Promise((_resolve, reject) => {
+					opts?.signal?.addEventListener('abort', () =>
+						reject(new DOMException('Aborted', 'AbortError'))
+					);
+				})
+		);
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		expect(screen.getByTestId('loading-state')).toBeInTheDocument();
+		const firstSignal = (api.adminFetch.mock.calls[0][1] as { signal?: AbortSignal }).signal;
+		expect(firstSignal?.aborted).toBe(false);
+
+		await fireEvent.click(screen.getByTestId('clear-btn'));
+		expect(firstSignal?.aborted).toBe(true);
+		expect(screen.queryByTestId('loading-state')).toBeNull();
+		expect(screen.queryByTestId('error-state')).toBeNull();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.queryByTestId('error-state')).toBeNull();
+		expect(screen.getByText('Enter a user to see why their sign-ins were evaluated.')).toBeInTheDocument();
+
+		api.adminFetch.mockResolvedValueOnce(res(records));
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '72' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		await screen.findByTestId('result-state');
+		const secondSignal = (api.adminFetch.mock.calls[1][1] as { signal?: AbortSignal }).signal;
+		expect(secondSignal).toBeDefined();
+		expect(secondSignal).not.toBe(firstSignal);
+		expect(secondSignal?.aborted).toBe(false);
+	});
+
+	it('aborts the in-flight lookup on unmount', async () => {
+		api.adminFetch.mockImplementationOnce(() => new Promise(() => {}));
+		const view = render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+		expect(screen.getByTestId('loading-state')).toBeInTheDocument();
+		const signal = (api.adminFetch.mock.calls[0][1] as { signal?: AbortSignal }).signal;
+		expect(signal?.aborted).toBe(false);
+		view.unmount();
+		expect(signal?.aborted).toBe(true);
+	});
+
+	it('renders the older report-only shape whose evaluated rows predate name/priority/outcome', async () => {
+		// Shape seeded by ca_remaining_oracle's history(): report_only=true with
+		// matched_policy_id set and evaluated=[{policy_id, matched:true}] only.
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 941101, occurred_at: '2026-09-15T11:45:00Z', user_id: 71,
+				protocol: 'imap', client_type: 'imap', country: 'US', source_ip: '203.0.113.7',
+				matched_policy_id: 941402, decision: 'allow', would_decision: 'block', report_only: true,
+				correlation_id: 'ca2-corr-1', evaluated: [{ policy_id: 941402, matched: true }]
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByText('Would block')).toBeInTheDocument();
+		expect(within(row).getByTestId('report-only-badge')).toBeInTheDocument();
+		expect(within(row).queryByTestId('decision-badge')).not.toBeInTheDocument();
+		expect(within(row).getByTestId('record-policy-name')).toHaveTextContent('Policy #941402');
+		await fireEvent.click(within(row).getByTestId('expand-btn'));
+		expect(impact.calls).toEqual([{ policyId: 941402, fetchData: true }]);
+		expect(within(row).getByTestId('trace-empty'))
+			.toHaveTextContent('No evaluation steps were recorded for this sign-in.');
+	});
+
+	it('expands a default-allow record with its real skipped trace and no ImpactCard', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 32, occurred_at: '2026-09-15T11:50:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'allow', report_only: false,
+				evaluated: [
+					{
+						policy_id: 9400, name: 'Skip beta', priority: 20, scope: 'group',
+						outcome: 'skipped', first_failed: 'scope:group'
+					},
+					{
+						policy_id: 9401, name: 'Geo gate', priority: 10, scope: 'global',
+						outcome: 'skipped', first_failed: 'country_in'
+					}
+				]
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByTestId('decision-badge')).toHaveTextContent('Allowed');
+		expect(within(row).getByTestId('default-allow')).toBeInTheDocument();
+		await fireEvent.click(within(row).getByTestId('expand-btn'));
+		const traceRows = within(row).getAllByTestId('trace-row');
+		expect(traceRows.map((item) => item.querySelector('.ptr__name')?.textContent))
+			.toEqual(['Skip beta', 'Geo gate']);
+		expect(traceRows[0]).toHaveAttribute('data-outcome', 'skipped');
+		expect(traceRows[0].querySelector('.ptr__scope')?.textContent).toContain('group');
+		expect(traceRows[0].querySelector('[data-testid="trace-row-reason"]')).toHaveTextContent('scope: group');
+		expect(traceRows[0].classList.contains('ptr--matched')).toBe(false);
+		expect(impact.calls).toEqual([]);
+	});
+
+	it('shows Allowed for a report-only would_allow row and names its deciding policy', async () => {
+		api.adminFetch.mockResolvedValueOnce(res({
+			found: true, user_id: 71,
+			rows: [{
+				id: 33, occurred_at: '2026-09-15T11:55:00Z', user_id: 71,
+				matched_policy_id: null, decision: 'allow', would_decision: 'allow', report_only: true,
+				evaluated: [{
+					policy_id: 9403, name: 'Report allow', priority: 30, scope: 'global',
+					outcome: 'would_allow'
+				}]
+			}]
+		}));
+		render(WhyPage);
+		await fireEvent.input(screen.getByLabelText('User (email or ID)'), { target: { value: '71' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+		const row = await screen.findByTestId('signin-record');
+		expect(within(row).getByTestId('decision-badge')).toHaveTextContent('Allowed');
+		expect(within(row).getByTestId('report-only-badge')).toBeInTheDocument();
+		expect(within(row).getByTestId('record-policy-name')).toHaveTextContent('Report allow');
+		await fireEvent.click(within(row).getByTestId('expand-btn'));
+		const traceRow = within(row).getByTestId('trace-row');
+		expect(traceRow).toHaveAttribute('data-outcome', 'would_allow');
+		expect(traceRow.classList.contains('ptr--matched')).toBe(true);
+		expect(impact.calls).toEqual([]);
 	});
 });

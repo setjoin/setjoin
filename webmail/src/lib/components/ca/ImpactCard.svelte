@@ -238,7 +238,7 @@
 		gap: 4px;
 		font-size: var(--text-2xs);
 		font-weight: var(--weight-medium);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		white-space: nowrap;
 	}
 

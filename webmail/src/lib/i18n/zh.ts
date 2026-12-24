@@ -3849,12 +3849,38 @@ const zh: Record<string, string> = {
 
   // ── F3: simulate ────────────────────────────────────────────────────────
   "admin.conditional_access.simulate.empty":
-    "在左侧构建上下文并运行模拟，查看哪条策略会生效。",
+    "构建上下文并运行模拟，查看哪条策略会生效。",
   "admin.conditional_access.simulate.run": "运行模拟",
   "admin.conditional_access.simulate.running": "正在运行……",
   "admin.conditional_access.simulate.more_conditions": "更多条件",
+  "admin.conditional_access.simulate.form_label": "模拟上下文",
+  "admin.conditional_access.simulate.results_label": "策略评估结果",
   "admin.conditional_access.simulate.seed_from_signin": "从某次登录填充",
+  "admin.conditional_access.simulate.seed_correlation_label": "登录关联 ID",
+  "admin.conditional_access.simulate.seed_not_found":
+    "没有登录记录匹配该关联 ID。",
+  "admin.conditional_access.simulate.seed_error": "无法加载登录记录。请重试。",
+  "admin.conditional_access.simulate.seed_invalid": "登录查询未返回可读取的记录。",
+  "admin.conditional_access.simulate.seeded_title": "已从登录 {id} 填充",
+  "admin.conditional_access.simulate.seed_missing":
+    "此登录记录未提供（已留空）：{fields}",
   "admin.conditional_access.simulate.seed_toast": "已从登录 {id} 加载上下文。",
+  "admin.conditional_access.simulate.user_id": "用户 ID（数字）",
+  "admin.conditional_access.simulate.user_id_invalid": "请输入正数用户 ID，或留空。",
+  "admin.conditional_access.simulate.protocol": "协议",
+  "admin.conditional_access.simulate.user_agent": "用户代理",
+  "admin.conditional_access.simulate.auth_method": "认证方式",
+  "admin.conditional_access.simulate.not_specified": "未指定",
+  "admin.conditional_access.simulate.inputs": "模拟输入",
+  "admin.conditional_access.simulate.no_inputs":
+    "未指定输入——使用服务器默认值。",
+  "admin.conditional_access.simulate.incomplete": "模拟返回了不完整的结果。",
+  "admin.conditional_access.simulate.missing_policy_trace":
+    "评估轨迹中未包含命中的策略。",
+  "admin.conditional_access.simulate.report_only":
+    "仅报告结果——没有生效的策略命中：",
+  "admin.conditional_access.simulate.announce_report_only":
+    "仅报告：{outcome}（{policy}）。",
   "admin.conditional_access.simulate.nomatch":
     "没有策略适用于此上下文——该登录将默认放行。",
   "admin.conditional_access.simulate.load_error": "无法运行模拟。重试。",
@@ -3871,6 +3897,24 @@ const zh: Record<string, string> = {
   "admin.conditional_access.trace.condition.factors": "认证因素",
   "admin.conditional_access.trace.condition.acr": "ACR 级别",
   "admin.conditional_access.trace.condition.scope": "范围",
+  "admin.conditional_access.trace.condition.device_trust": "设备信任",
+  "admin.conditional_access.trace.condition.ip_reputation": "IP 信誉",
+  "admin.conditional_access.trace.condition.geo_risk_tier": "地理风险等级",
+  "admin.conditional_access.trace.condition.user_group": "用户组",
+  "admin.conditional_access.trace.condition.auth_method": "认证方式",
+  "admin.conditional_access.trace.condition.time_of_day": "时段",
+  "admin.conditional_access.trace.condition.location_in": "位置",
+  "admin.conditional_access.trace.condition.device_platform": "设备平台",
+  "admin.conditional_access.trace.condition.device_bound": "绑定设备",
+  "admin.conditional_access.trace.condition.require_approved_client_app": "已批准的客户端应用",
+  "admin.conditional_access.trace.policy_fallback": "策略 #{id}",
+
+  // ── T42: sign-in/decision semantics shared by why + simulate ─────────────
+  "admin.conditional_access.decision.allow": "已允许",
+  "admin.conditional_access.decision.block": "已阻止",
+  "admin.conditional_access.decision.step_up": "需要升级验证",
+  "admin.conditional_access.decision.notify": "仅通知",
+  "admin.conditional_access.decision.unknown": "来自较新服务器的未识别判定值。",
 
   // ── F3: coverage ─────────────────────────────────────────────────────────
   "admin.conditional_access.coverage.all_clear":
@@ -3906,6 +3950,7 @@ const zh: Record<string, string> = {
   "admin.conditional_access.why.window_limit": "已达到 30 天上限。可修改或清除查询条件后重新查看。",
   "admin.conditional_access.why.sign_ins": "登录记录",
   "admin.conditional_access.why.policy_trace": "策略评估过程",
+  "admin.conditional_access.why.no_trace": "此登录没有记录评估步骤。",
   "admin.conditional_access.why.widen": "扩大时间范围",
   "admin.conditional_access.why.load_error": "无法加载登录追踪。重试。",
   "admin.conditional_access.why.announce_correlation": "正在显示登录 {id}。",
@@ -3914,6 +3959,7 @@ const zh: Record<string, string> = {
   "admin.conditional_access.why.window_label": "时间范围",
   "admin.conditional_access.why.correlation_label": "关联 ID（可选）",
   "admin.conditional_access.why.lookup_btn": "查询",
+  "admin.conditional_access.why.clear": "清除条件",
   "admin.conditional_access.why.window.24h": "最近 24 小时",
   "admin.conditional_access.why.window.7d": "最近 7 天",
   "admin.conditional_access.why.window.30d": "最近 30 天",

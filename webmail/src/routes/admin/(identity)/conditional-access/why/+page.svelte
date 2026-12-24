@@ -11,22 +11,38 @@
 	import { adminFetch } from '$lib/admin/client';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
-	import { Button, Input, Select, EmptyState } from '$lib/components/ui';
+	import { Badge, Button, Input, Select, EmptyState } from '$lib/components/ui';
 	import OutcomeLegend from '$lib/components/ca/OutcomeLegend.svelte';
 	import OutcomeChip from '$lib/components/ca/OutcomeChip.svelte';
 	import PolicyTraceRow from '$lib/components/ca/PolicyTraceRow.svelte';
 	import type { TraceRow } from '$lib/components/ca/PolicyTraceRow.svelte';
 	import ImpactCard from '$lib/components/ca/ImpactCard.svelte';
+	import {
+		decisionKey,
+		decisionTone,
+		isRecord,
+		isTraceOutcome,
+		mapLegacyOutcome,
+		readTraceRows,
+		reportOnlyOutcome,
+		safePositiveInt
+	} from '$lib/components/ca/trace-evidence';
 
 	// ── Types ──
 	interface SignInRecord {
 		id: string;
 		correlation_id: string;
-		outcome: string;
+		/** Service decision (allow/block/step_up/notify), or mapped legacy outcome. */
+		decision: string;
+		/** Report-only rows carry would_decision and should show the would_* chip. */
+		report_only: boolean;
+		would_outcome?: string;
+		/** True for the older UI fixture shape, which used trace outcomes directly. */
+		legacy: boolean;
 		policy_name?: string;
 		policy_id?: number;
 		timestamp: string;
-		trace?: TraceRow[];
+		trace: TraceRow[];
 	}
 
 	// ── Form state ──
@@ -48,49 +64,72 @@
 	type LookupRequest = { user: string; correlationId: string; since: string };
 	let lastRequest = $state.raw<LookupRequest | null>(null);
 	let requestGeneration = 0;
+	let lookupAbort: AbortController | null = null;
 	const requestedTarget = $derived(
 		lastRequest ? [lastRequest.user, lastRequest.correlationId].filter(Boolean).join(' · ') : ''
 	);
-
-	function rowObject(value: unknown): value is Record<string, unknown> {
-		return typeof value === 'object' && value !== null && !Array.isArray(value);
-	}
-
-	function readTrace(raw: unknown): TraceRow[] {
-		if (!Array.isArray(raw)) return [];
-		return raw.filter((row): row is TraceRow =>
-			rowObject(row) && Number.isSafeInteger(row.policy_id) && typeof row.priority === 'number'
-			&& typeof row.policy_name === 'string' && typeof row.outcome === 'string'
-		);
-	}
 
 	function readRecords(value: unknown): SignInRecord[] {
 		// The gateway supplies { found, user_id, rows }. Older clients also pass
 		// the normalized list or { records }. A missing list is not an empty one.
 		const invalid = () => new Error(t('admin.conditional_access.why.invalid_response'));
-		const rows = Array.isArray(value) ? value : rowObject(value)
+		const rows = Array.isArray(value) ? value : isRecord(value)
 			? ('rows' in value ? (value.found === true ? value.rows : null) : value.records)
 			: null;
 		if (!Array.isArray(rows)) throw invalid();
 		const seen = new SvelteSet<string>();
 		return rows.map((row): SignInRecord => {
-			if (!rowObject(row)) throw invalid();
+			if (!isRecord(row)) throw invalid();
 			const id = typeof row.id === 'string' ? row.id :
 				typeof row.id === 'number' && Number.isSafeInteger(row.id) && row.id > 0 ? String(row.id) : '';
 			const timestamp = row.occurred_at ?? row.timestamp;
-			const outcome = row.decision ?? row.outcome;
+			const rawDecision = typeof row.decision === 'string' && row.decision.trim()
+				? row.decision.trim()
+				: undefined;
+			const outcome = rawDecision ?? row.outcome;
 			if (!id.trim() || seen.has(id) || typeof timestamp !== 'string' || !timestamp.trim()
 				|| typeof outcome !== 'string' || !outcome.trim()) throw invalid();
 			seen.add(id);
-			const policyId = row.matched_policy_id ?? row.policy_id;
+
+			// Real why rows carry matched_policy_id (nullable) and evaluated rows with
+			// name/scope/first_failed. Legacy fixtures carry policy_id + trace.
+			const rawPolicyId = Object.hasOwn(row, 'matched_policy_id')
+				? row.matched_policy_id
+				: row.policy_id;
+			const policyId = safePositiveInt(rawPolicyId);
+			const reportOnly = row.report_only === true;
+			const wouldOutcome = reportOnly ? reportOnlyOutcome(row.would_decision) : undefined;
+			const trace = readTraceRows(row.evaluated ?? row.trace, policyId);
+			const matchedRow = policyId === undefined
+				? undefined
+				: trace.find((item) => item.policy_id === policyId);
+			const wouldRow = wouldOutcome === undefined
+				? undefined
+				: trace.find((item) => item.outcome === wouldOutcome);
+			// The highlighted deciding row: the matched policy when the service gave
+			// one, otherwise the would-hit row (or first applied row) selected by
+			// readTraceRows. Its name is useful even without matched_policy_id.
+			const decidingRow = trace.find((item) => item.matched === true);
+			const rowPolicyName = typeof row.policy_name === 'string' && row.policy_name.trim()
+				? row.policy_name
+				: undefined;
 			return {
-				id, timestamp, outcome,
+				id, timestamp,
+				decision: rawDecision ?? mapLegacyOutcome(outcome),
+				report_only: reportOnly,
+				would_outcome: wouldOutcome,
+				legacy: rawDecision === undefined,
 				correlation_id: typeof row.correlation_id === 'string' ? row.correlation_id : '',
-				policy_name: typeof row.policy_name === 'string' ? row.policy_name : undefined,
-				policy_id: typeof policyId === 'number' && Number.isSafeInteger(policyId) ? policyId : undefined,
-				trace: readTrace(row.evaluated ?? row.trace)
+				policy_name: rowPolicyName ?? matchedRow?.policy_name ?? wouldRow?.policy_name ?? decidingRow?.policy_name,
+				policy_id: policyId,
+				trace
 			};
 		});
+	}
+
+	function decisionText(decision: string): string {
+		const key = decisionKey(decision);
+		return key ? t(key) : decision;
 	}
 
 	onMount(() => {
@@ -99,7 +138,11 @@
 			correlationInput = correlationId;
 			void readLookup({ user: '', correlationId, since: '7d' });
 		}
-		return () => { requestGeneration += 1; };
+		return () => {
+			requestGeneration += 1;
+			lookupAbort?.abort();
+			lookupAbort = null;
+		};
 	});
 
 	function lookup() {
@@ -110,8 +153,28 @@
 		}
 	}
 
+	/** Explicit modification entry: reset every search condition and discard results. */
+	function clearLookup() {
+		requestGeneration += 1;
+		lookupAbort?.abort();
+		lookupAbort = null;
+		query = '';
+		correlationInput = '';
+		timeWindow = '7d';
+		lastRequest = null;
+		records = [];
+		phase = 'idle';
+		errMsg = '';
+		announce = '';
+		expandedId = null;
+		highlightedId = null;
+	}
+
 	async function readLookup(request: LookupRequest) {
 		const generation = ++requestGeneration;
+		lookupAbort?.abort();
+		const controller = new AbortController();
+		lookupAbort = controller;
 		const { user, correlationId, since } = request;
 		lastRequest = request;
 		phase = 'loading';
@@ -126,10 +189,16 @@
 			if (user) {
 				const params = new SvelteURLSearchParams({ user, since });
 				if (correlationId) params.set('correlation_id', correlationId);
-				res = await adminFetch(endpoint + params, { allowStatuses: [404] });
+				res = await adminFetch(endpoint + params, {
+					allowStatuses: [404],
+					signal: controller.signal
+				});
 			} else {
 				const suffix = since === '7d' ? '' : '&since=' + encodeURIComponent(since);
-				res = await adminFetch(endpoint + 'correlation_id=' + encodeURIComponent(correlationId) + suffix);
+				res = await adminFetch(
+					endpoint + 'correlation_id=' + encodeURIComponent(correlationId) + suffix,
+					{ signal: controller.signal }
+				);
 			}
 			if (generation !== requestGeneration) return;
 			if (res.status === 404 && user) {
@@ -154,9 +223,11 @@
 			el?.scrollIntoView({ block: 'center' });
 			el?.querySelector('button')?.focus({ preventScroll: true });
 		} catch (e) {
-			if (generation !== requestGeneration) return;
+			if (generation !== requestGeneration || controller.signal.aborted) return;
 			errMsg = parseError(e).message;
 			phase = 'error';
+		} finally {
+			if (lookupAbort === controller) lookupAbort = null;
 		}
 	}
 
@@ -226,12 +297,25 @@
 		>
 			{t('admin.conditional_access.why.lookup_btn')}
 		</Button>
+		<Button
+			variant="secondary"
+			onclick={clearLookup}
+			disabled={phase === 'idle' && !lastRequest && !query.trim() && !correlationInput.trim()}
+			data-testid="clear-btn"
+		>
+			{t('admin.conditional_access.why.clear')}
+		</Button>
 	</div>
 
 	{#if lastRequest}
 		<p class="why-scope" data-testid="lookup-scope">
 			{t('admin.conditional_access.why.applied')}: <bdi>{requestedTarget}</bdi>
 			· {t(`admin.conditional_access.why.window.${lastRequest.since}`)}
+		</p>
+	{/if}
+	{#if timeWindow === '30d' || lastRequest?.since === '30d'}
+		<p class="why-window-limit" data-testid="window-limit">
+			{t('admin.conditional_access.why.window_limit')}
 		</p>
 	{/if}
 
@@ -274,9 +358,7 @@
 			<p class="why-zero-msg">
 				{t('admin.conditional_access.why.zero_signins', { user: requestedTarget, window: lastRequest?.since ?? '' })}
 			</p>
-			{#if lastRequest?.since === '30d'}
-				<p>{t('admin.conditional_access.why.window_limit')}</p>
-			{:else}
+			{#if lastRequest?.since !== '30d'}
 				<Button variant="secondary" size="sm" onclick={widen}>{t('admin.conditional_access.why.widen')}</Button>
 			{/if}
 		</div>
@@ -286,40 +368,80 @@
 		<div data-testid="result-state">
 			<ul class="why-list" aria-label={t('admin.conditional_access.why.sign_ins')}>
 				{#each records as rec (rec.id)}
+					{@const canExpand = rec.trace.length > 0 || rec.policy_id !== undefined}
 					<li
 						class="why-record"
 						class:why-record--highlight={highlightedId === rec.id}
 						data-signin-id={rec.id}
 						data-testid="signin-record"
 					>
-						<!-- expandable header -->
+						<!-- Only rows with evaluated evidence (or a matched policy) expand. -->
 						<button
 							class="why-record-head"
 							type="button"
-							aria-expanded={expandedId === rec.id}
+							aria-expanded={canExpand && expandedId === rec.id}
+							disabled={!canExpand}
 							onclick={() => toggleExpand(rec.id)}
 							aria-label={t('admin.conditional_access.why.expand_trace', { id: rec.id })}
 							data-testid="expand-btn"
 						>
 							<span class="why-record-ts">{rec.timestamp}</span>
-							<OutcomeChip outcome={rec.outcome} size="sm" />
-							{#if rec.policy_name}
-								<span class="why-record-policy">{rec.policy_name}</span>
+							{#if rec.report_only}
+								{#if rec.would_outcome}
+									<OutcomeChip outcome={rec.would_outcome} size="sm" />
+								{:else}
+									<span data-testid="decision-badge" data-decision={rec.decision}>
+										<Badge variant={decisionTone(rec.decision)} label={decisionText(rec.decision)} />
+									</span>
+								{/if}
+								<span data-testid="report-only-badge">
+									<Badge variant="info" label={t('admin.ca.state.report_only')} />
+								</span>
+							{:else if rec.legacy && isTraceOutcome(rec.decision)}
+								<OutcomeChip outcome={rec.decision} size="sm" />
+							{:else}
+								<span data-testid="decision-badge" data-decision={rec.decision}>
+									<Badge variant={decisionTone(rec.decision)} label={decisionText(rec.decision)} />
+								</span>
+								{#if !decisionKey(rec.decision)}
+									<span class="why-unknown-decision" data-testid="unknown-decision">
+										{t('admin.conditional_access.decision.unknown')}
+									</span>
+								{/if}
 							{/if}
-							<span class="why-record-caret" aria-hidden="true">{expandedId === rec.id ? '▲' : '▼'}</span>
+							{#if rec.policy_name}
+								<span class="why-record-policy" data-testid="record-policy-name">{rec.policy_name}</span>
+							{:else if rec.policy_id !== undefined}
+								<span class="why-record-policy" data-testid="record-policy-name">
+									{t('admin.conditional_access.trace.policy_fallback', { id: String(rec.policy_id) })}
+								</span>
+							{:else if rec.decision === 'allow' && !rec.report_only}
+								<span class="why-record-policy why-record-policy--default" data-testid="default-allow">
+									{t('ca.trace.default_allow')}
+								</span>
+							{/if}
+							{#if canExpand}
+								<span class="why-record-caret" aria-hidden="true">{expandedId === rec.id ? '▲' : '▼'}</span>
+							{/if}
 						</button>
 
 						<!-- expanded trace + F1 ImpactCard for the matched policy — §brief "Consumes: ImpactCard (F1)" -->
-						{#if expandedId === rec.id && rec.trace?.length}
+						{#if expandedId === rec.id && canExpand}
 							<div class="why-trace-wrap">
 								{#if rec.policy_id}
 									<ImpactCard policyId={rec.policy_id} fetchData />
 								{/if}
-								<ol class="why-trace" aria-label={t('admin.conditional_access.why.policy_trace')} data-testid="trace-list">
-									{#each rec.trace as row (row.policy_id)}
-										<PolicyTraceRow {row} />
-									{/each}
-								</ol>
+								{#if rec.trace.length}
+									<ol class="why-trace" aria-label={t('admin.conditional_access.why.policy_trace')} data-testid="trace-list">
+										{#each rec.trace as row (row.policy_id)}
+											<PolicyTraceRow {row} />
+										{/each}
+									</ol>
+								{:else}
+									<p class="why-no-trace" data-testid="trace-empty">
+										{t('admin.conditional_access.why.no_trace')}
+									</p>
+								{/if}
 							</div>
 						{/if}
 					</li>
@@ -416,6 +538,12 @@
 		color: var(--text-secondary);
 	}
 
+	.why-window-limit {
+		margin: 0 0 var(--space-2);
+		font-size: var(--text-sm);
+		color: var(--warning-fg);
+	}
+
 	/* Sign-in record list */
 	.why-list {
 		list-style: none;
@@ -473,11 +601,16 @@
 		box-shadow: var(--focus-ring);
 	}
 	.why-record-head:hover { background: var(--surface-hover); }
+	.why-record-head:disabled {
+		cursor: default;
+		opacity: 1;
+	}
+	.why-record-head:disabled:hover { background: transparent; }
 
 	.why-record-ts {
 		font-family: var(--font-mono);
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		flex: none;
 	}
 
@@ -491,10 +624,19 @@
 		/* Long policy names truncate — §(z) */
 		min-width: 0;
 	}
+	.why-record-policy--default {
+		color: var(--text-caption);
+	}
+
+	.why-unknown-decision {
+		font-size: var(--text-xs);
+		color: var(--text-caption);
+		flex: 1 1 100%;
+	}
 
 	.why-record-caret {
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		flex: none;
 	}
 
@@ -511,6 +653,11 @@
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
+	}
+	.why-no-trace {
+		margin: var(--space-2) 0 0;
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 	}
 
 	.sr-only {
