@@ -206,7 +206,8 @@ describe('federation administration', () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		await screen.findByText(alpha.peerDomain);
 
-		await fireEvent.click(screen.getByRole('button', { name: /(delete.*alpha-peer\.test|alpha-peer\.test.*delete)/i }));
+		const trigger = screen.getByRole('button', { name: /(delete.*alpha-peer\.test|alpha-peer\.test.*delete)/i });
+		await fireEvent.click(trigger);
 		const dialog = screen.getByRole('dialog');
 		const focusables = [...dialog.querySelectorAll<HTMLElement>(
 			'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -218,16 +219,31 @@ describe('federation administration', () => {
 		await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
 		expect(confirm).not.toHaveFocus();
 
-		// Repeated Enter on the safe initial control must not delete.
-		await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Enter' });
-		await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Enter' });
-		expect(api.remove).not.toHaveBeenCalled();
-
 		// Forward wrap (last -> first) and reverse wrap (first -> last).
 		last.focus();
 		await fireEvent.keyDown(last, { key: 'Tab' });
 		expect(first).toHaveFocus();
 		await fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
 		expect(last).toHaveFocus();
+
+		// Activate the safe Cancel control via click (jsdom does not synthesize
+		// native Enter activation on <button>), confirm deletion never fired,
+		// and verify focus returns to the triggering Delete button.
+		const cancel = within(dialog).getByRole('button', { name: /cancel/i });
+		cancel.focus();
+		await fireEvent.click(cancel);
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.remove).not.toHaveBeenCalled();
+		await waitFor(() => expect(trigger).toHaveFocus());
+
+		// Reopen and cancel again to verify repeated safe activation and focus restoration.
+		await fireEvent.click(trigger);
+		const reopened = screen.getByRole('dialog');
+		const reopenedCancel = within(reopened).getByRole('button', { name: /cancel/i });
+		expect(within(reopened).getByRole('button', { name: /delete/i })).not.toHaveFocus();
+		await fireEvent.click(reopenedCancel);
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.remove).not.toHaveBeenCalled();
+		await waitFor(() => expect(trigger).toHaveFocus());
 	});
 });

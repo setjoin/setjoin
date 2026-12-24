@@ -457,6 +457,15 @@
 		try {
 			const preview = await adminMailboxLifecyclePreview(Number(target.mailboxId));
 			if (seq !== lifecycleMutationSeq || retainedTarget !== target) return;
+			if (
+				purgeApproverId !== approverId ||
+				approverSelected?.id !== approverId ||
+				!approverSelected.manageable ||
+				!approverCandidates.some((u) => u.id === approverId && u.manageable)
+			) {
+				retainedActionError = t('admin.mailbox_lifecycle.approver_eligibility_hint');
+				return;
+			}
 			await adminMailboxPurgeSchedule(Number(target.mailboxId), preview.state.generation,
 				preview.previewDigest, approverId, reason);
 			if (seq !== lifecycleMutationSeq || retainedTarget !== target) return;
@@ -1489,6 +1498,7 @@
 			</div>
 			<p class="sj-hint">{t('admin.mailbox_lifecycle.explanation')}</p>
 			<Input label={t('admin.mailbox_lifecycle.audit_reason')} value={lifecycleReason} minlength={8} maxlength={1024}
+				disabled={lifecycleBusy}
 				oninput={(e) => lifecycleReason = (e.target as HTMLInputElement).value} />
 			{#if lifecycleError}<p class="sj-dialog-error" role="alert">{lifecycleError}</p>{/if}
 		{/snippet}
@@ -1514,6 +1524,7 @@
 				<p class="sj-hint">{t('admin.mailbox_lifecycle.reconnect_eligibility_hint')}</p>
 				<Input label={t('admin.mailbox_lifecycle.reconnect_search_label')} value={reconnectCandidateQuery}
 					placeholder={t('admin.mailbox_lifecycle.candidates_search_placeholder')}
+					disabled={lifecycleBusy}
 					oninput={(e) => onReconnectCandidateQuery((e.target as HTMLInputElement).value)} />
 				{#if reconnectCandidateLoading}
 					<p class="sj-hint" role="status">{t('admin.mailbox_lifecycle.candidates_loading')}</p>
@@ -1523,9 +1534,9 @@
 						<p>{t('admin.mailbox_lifecycle.candidates_load_failed')}</p>
 						<p>{reconnectCandidateError}</p>
 					</div>
-					<Button variant="secondary" size="sm" onclick={retryReconnectCandidates}>{t('common.retry')}</Button>
+					<Button variant="secondary" size="sm" onclick={retryReconnectCandidates} disabled={lifecycleBusy}>{t('common.retry')}</Button>
 				{/if}
-				<select id="reconnect-user" value={reconnectUserId ?? ''} onchange={onReconnectSelect}>
+				<select id="reconnect-user" value={reconnectUserId ?? ''} disabled={lifecycleBusy} onchange={onReconnectSelect}>
 					<option value="">{t('admin.mailbox_lifecycle.select_user')}</option>
 					{#each reconnectCandidates as u (u.id)}
 						<option value={u.id}>{u.displayName || u.email} — {u.email}</option>
@@ -1540,6 +1551,7 @@
 				<p class="sj-hint">{t('admin.mailbox_lifecycle.approver_eligibility_hint')}</p>
 				<Input label={t('admin.mailbox_lifecycle.approver_search_label')} value={approverCandidateQuery}
 					placeholder={t('admin.mailbox_lifecycle.candidates_search_placeholder')}
+					disabled={lifecycleBusy}
 					oninput={(e) => onApproverCandidateQuery((e.target as HTMLInputElement).value)} />
 				{#if approverCandidateLoading}
 					<p class="sj-hint" role="status">{t('admin.mailbox_lifecycle.candidates_loading')}</p>
@@ -1549,9 +1561,9 @@
 						<p>{t('admin.mailbox_lifecycle.candidates_load_failed')}</p>
 						<p>{approverCandidateError}</p>
 					</div>
-					<Button variant="secondary" size="sm" onclick={retryApproverCandidates}>{t('common.retry')}</Button>
+					<Button variant="secondary" size="sm" onclick={retryApproverCandidates} disabled={lifecycleBusy}>{t('common.retry')}</Button>
 				{/if}
-				<select id="purge-approver" value={purgeApproverId ?? ''} onchange={onApproverSelect}>
+				<select id="purge-approver" value={purgeApproverId ?? ''} disabled={lifecycleBusy} onchange={onApproverSelect}>
 					<option value="">{t('admin.mailbox_lifecycle.select_approver')}</option>
 					{#each approverCandidates as u (u.id)}
 						<option value={u.id}>{u.displayName || u.email} — {u.email}</option>
@@ -1562,6 +1574,7 @@
 				{/if}
 			</div>
 			<Input label={t('admin.mailbox_lifecycle.audit_reason')} value={lifecycleReason} minlength={8} maxlength={1024}
+				disabled={lifecycleBusy}
 				oninput={(e) => lifecycleReason = (e.target as HTMLInputElement).value} />
 			{#if retainedActionError}<p class="sj-dialog-error" role="alert">{retainedActionError}</p>{/if}
 			{#if retained.addresses.length > 0}<p class="sj-hint">{t('admin.mailbox_lifecycle.reserved')}: {retained.addresses.join(', ')}</p>{/if}
