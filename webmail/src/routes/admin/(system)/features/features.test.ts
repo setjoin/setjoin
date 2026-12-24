@@ -6,6 +6,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svel
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 import { setLocale } from '$lib/i18n';
+import { clearToasts, toasts } from '$lib/components/ui';
 
 const IMAP_DESC_EN = 'Allow mail clients to read and synchronize messages using IMAP.';
 const SPF_DESC_EN = 'Check whether a sending server is authorized by the sender domain.';
@@ -166,6 +167,7 @@ describe('admin feature registry UI', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		resetStores();
+		clearToasts();
 		mockSessionLoad();
 		rows = baseRows.map((row) => ({ ...row }));
 		api.switches.mockImplementation(async () => rows.filter(row => row.classification === 'known').map(row => ({ ...row })));
@@ -516,7 +518,7 @@ describe('admin feature registry UI', () => {
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 	});
 
-	it('closes the preset dialog when reconciliation shows every target already applied', async () => {
+	it('keeps the preset dialog open and retains a failed key even when reload shows it applied', async () => {
 		rows = [
 			toggle({
 				key: 'feature.imap',
@@ -529,13 +531,14 @@ describe('admin feature registry UI', () => {
 				defaultEnabled: true
 			})
 		];
+		let spfReject = true;
 		api.set.mockImplementation(async (key: string, enabled: boolean) => {
 			rows = rows.map((row) =>
 				row.key === key
 					? { ...row, enabled, storedEnabled: enabled, gatewayEffective: enabled }
 					: row
 			);
-			if (key === 'feature.spf') throw new Error('response lost');
+			if (key === 'feature.spf' && spfReject) throw new Error('response lost');
 		});
 		await renderConfigured();
 		await fireEvent.click(screen.getByRole('button', { name: 'Enterprise' }));
@@ -543,8 +546,146 @@ describe('admin feature registry UI', () => {
 		await fillAuditReason();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (2 on, 0 off)' }));
 
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(/partially applied.*feature\.spf/);
+		expect(within(dialog).getByText('Actions: Enable SPF')).toBeVisible();
+		expect(within(dialog).getByText('Will enable (1)')).toBeVisible();
+		expect(within(dialog).getByText('Unchanged (1)')).toBeVisible();
+		expect(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' })).toBeEnabled();
+		expect(toasts.some((toast) => toast.message === 'Preset Enterprise applied.')).toBe(false);
+
+		spfReject = false;
+		api.set.mockClear();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' }));
+
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(api.set).toHaveBeenCalledTimes(1);
+		expect(api.set).toHaveBeenCalledWith('feature.spf', true, 'approved test change');
+	});
+
+	it.each(['missing', 'unknown', 'unconfirmed-default'] as const)(
+		'withholds preset success and keeps the failed key when reload reports %s',
+		async (outcome) => {
+			rows = baseRows.map((row) => ({ ...row }));
+			api.set.mockImplementation(async () => {
+				if (outcome === 'missing') rows = rows.filter((row) => row.key !== 'feature.spf');
+				if (outcome === 'unknown') {
+					rows = rows.map((row) =>
+						row.key === 'feature.spf' ? { ...row, classification: 'unknown' as const } : row
+					);
+				}
+				if (outcome === 'unconfirmed-default') {
+					rows = rows.map((row) =>
+						row.key === 'feature.spf'
+							? {
+								...row,
+								enabled: true,
+								storedEnabled: null,
+								defaultEnabled: true,
+								gatewayEffective: true
+							}
+							: row
+					);
+				}
+				throw new Error('spf rejected');
+			});
+			await renderConfigured();
+			await fireEvent.click(screen.getByRole('button', { name: 'Enterprise' }));
+			const dialog = screen.getByRole('dialog', { name: 'Apply Enterprise preset?' });
+			await fillAuditReason();
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' }));
+
+			expect(await within(dialog).findByRole('alert')).toHaveTextContent(/partially applied.*feature\.spf/);
+			expect(within(dialog).getByText('Actions: Enable SPF')).toBeVisible();
+			expect(within(dialog).getByText('Will enable (1)')).toBeVisible();
+			expect(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' })).toBeEnabled();
+			expect(toasts.some((toast) => toast.message === 'Preset Enterprise applied.')).toBe(false);
+		}
+	);
+
+	it('never pulls unrelated keys changed outside the reviewed preview into a partial retry', async () => {
+		rows = baseRows.map((row) => ({ ...row }));
+		api.set.mockImplementation(async () => {
+			rows = [
+				...rows,
+				toggle({
+					key: 'feature.dlp',
+					description: 'Data loss prevention',
+					storedEnabled: false,
+					defaultEnabled: false
+				})
+			];
+			throw new Error('spf rejected');
+		});
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('button', { name: 'Enterprise' }));
+		const dialog = screen.getByRole('dialog', { name: 'Apply Enterprise preset?' });
+		await fillAuditReason();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' }));
+
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(/partially applied.*feature\.spf/);
+		expect(within(dialog).getByText('Actions: Enable SPF')).toBeVisible();
+		expect(within(dialog).getByText('Will enable (1)')).toBeVisible();
+		expect(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' })).toBeEnabled();
+		expect(within(dialog).queryByText('DLP')).not.toBeInTheDocument();
+		expect(within(dialog).queryByText('feature.dlp')).not.toBeInTheDocument();
+	});
+
+	it('drops confirmed keys from a stale preset preview so retry submits only the mismatched key', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: false,
+				gatewayEffective: true
+			})
+		];
+		api.set.mockImplementation(async (key: string, enabled: boolean) => {
+			if (key === 'feature.spf') return;
+			rows = rows.map((row) =>
+				row.key === key
+					? { ...row, enabled, storedEnabled: enabled, gatewayEffective: enabled }
+					: row
+			);
+		});
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('button', { name: 'Minimal' }));
+		const dialog = screen.getByRole('dialog', { name: 'Apply Minimal preset?' });
+		await fillAuditReason();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (0 on, 2 off)' }));
+
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+			'The reloaded server state does not match the preset for: feature.spf.'
+		);
+		expect(within(dialog).getByText('Actions: Disable SPF')).toBeVisible();
+		expect(within(dialog).getByText('Will disable (1)')).toBeVisible();
+		expect(within(dialog).getByText('Unchanged (1)')).toBeVisible();
+		expect(within(dialog).getByRole('button', { name: 'Apply (0 on, 1 off)' })).toBeEnabled();
+
+		api.set.mockImplementation(async (key: string, enabled: boolean) => {
+			rows = rows.map((row) =>
+				row.key === key
+					? { ...row, enabled, storedEnabled: enabled, gatewayEffective: enabled }
+					: row
+			);
+		});
+		api.set.mockClear();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (0 on, 1 off)' }));
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.set).toHaveBeenCalledTimes(1);
+		expect(api.set).toHaveBeenCalledWith('feature.spf', false, 'approved test change');
+		expect(api.set).not.toHaveBeenCalledWith('feature.imap', false, expect.anything());
 	});
 
 	it('gives the clickable feature label a 44px minimum touch target', async () => {
@@ -622,7 +763,11 @@ describe('admin feature registry UI', () => {
 			['feature.spam_ml_detectors', 'Spam ML Detectors'],
 			['feature.mta_sts', 'MTA-STS'],
 			['feature.tls_rpt', 'TLS-RPT'],
-			['feature.smtp_submission', 'SMTP Submission']
+			['feature.smtp_submission', 'SMTP Submission'],
+			['approval.rbac', 'Approval RBAC'],
+			['rbac.jit', 'RBAC JIT'],
+			['feature.captcha', 'CAPTCHA'],
+			['feature.oidc_op', 'OIDC OP']
 		];
 		rows = acronymCases.map(([key]) => toggle({ key, description: `${key} description` }));
 		await renderAsUser(Page, {}, { isAdmin: true });
@@ -1090,6 +1235,66 @@ describe('admin feature registry UI', () => {
 		expect(screen.getByRole('button', { name: 'Minimal' })).toBeDisabled();
 		expect(screen.getByRole('button', { name: 'Enterprise' })).toBeDisabled();
 		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeDisabled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('sets access_lost and closes pending dialogs when system.config is lost during a reload', async () => {
+		rows = baseRows.map((row) => ({ ...row }));
+		const result = await renderAsUser(Page, {}, { isAdmin: true }, {
+			capabilities: configSession(true).capabilities
+		});
+		await screen.findByText(IMAP_DESC_EN);
+		await fireEvent.click(screen.getByRole('switch', { name: 'IMAP' }));
+		await screen.findByRole('dialog', { name: 'Change feature setting?' });
+
+		let resolveSwitches!: (value: TestToggle[]) => void;
+		let resolveList!: (value: TestToggle[]) => void;
+		api.switches.mockImplementationOnce(
+			() => new Promise<TestToggle[]>((resolve) => { resolveSwitches = resolve; })
+		);
+		api.list.mockImplementationOnce(
+			() => new Promise<TestToggle[]>((resolve) => { resolveList = resolve; })
+		);
+		const reload = result.component.loadToggles();
+		jmapSession.set(configSession(false));
+		rows = baseRows.map((row) => ({
+			...row,
+			description: row.key === 'feature.imap' ? 'Stale after access loss' : row.description
+		}));
+		resolveSwitches(rows.filter((row) => row.classification === 'known'));
+		resolveList(rows);
+
+		await reload;
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'Configuration permission is no longer available. Check the current settings before another change.'
+		);
+		expect(screen.queryByRole('dialog', { name: 'Change feature setting?' })).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Minimal' })).toBeDisabled();
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeDisabled();
+		expect(screen.queryByText('Stale after access loss')).not.toBeInTheDocument();
+	});
+
+	it('refreshes a verified read-only viewer registry instead of discarding the reload', async () => {
+		const result = await renderAsUser(Page, {}, { isAdmin: true });
+		allowConfig(false);
+		await screen.findByText(IMAP_DESC_EN);
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeDisabled();
+
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				enabled: false,
+				storedEnabled: false,
+				defaultEnabled: false,
+				gatewayEffective: false,
+				description: 'Refreshed IMAP description'
+			})
+		];
+		await result.component.loadToggles();
+
+		await waitFor(() => expect(screen.getByRole('switch', { name: 'IMAP' })).not.toBeChecked());
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeDisabled();
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 });

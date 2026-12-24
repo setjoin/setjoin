@@ -187,7 +187,11 @@
 		mfa: 'MFA',
 		sso: 'SSO',
 		smime: 'S/MIME',
-		ml: 'ML'
+		ml: 'ML',
+		rbac: 'RBAC',
+		jit: 'JIT',
+		captcha: 'CAPTCHA',
+		op: 'OP'
 	};
 
 	function message(e: unknown, fallback: string): string {
@@ -271,6 +275,26 @@
 			const enabled = targets.get(row.key);
 			return enabled === undefined ? row : { ...row, storedEnabled: enabled };
 		});
+	}
+
+	function remainingPresetPlan(
+		base: PresetPlan,
+		remaining: PresetChange[],
+		rows: SwitchRow[]
+	): PresetPlan {
+		const remainingKeys = new Set(remaining.map((change) => change.row.key));
+		const confirmed = base.changes
+			.filter((change) => !remainingKeys.has(change.row.key))
+			.map((change) => {
+				const row = rows.find((candidate) => candidate.key === change.row.key);
+				return row && row.category !== 'unknown' ? row : change.row;
+			});
+		return {
+			changes: remaining,
+			enable: remaining.filter((change) => change.enabled).map((change) => change.row),
+			disable: remaining.filter((change) => !change.enabled).map((change) => change.row),
+			unchanged: [...base.unchanged, ...confirmed]
+		};
 	}
 
 	function presetActionSummary(plan: PresetPlan): string {
@@ -379,7 +403,7 @@
 		};
 	}
 
-	async function loadToggles() {
+	export async function loadToggles() {
 		const generation = ++loadGeneration;
 		const startedWithAccess = untrack(() => hasConfigPermission());
 		loading = true;
@@ -387,9 +411,14 @@
 		try {
 			const next = await fetchRegistry();
 			if (generation !== loadGeneration) return;
-			const hasAccessNow = hasConfigPermission();
-			if ((startedWithAccess && !hasAccessNow) || (verified && !hasAccessNow)) {
-				if (!verified) error = t('admin.features_review.access_lost');
+			if (startedWithAccess && !hasConfigPermission()) {
+				error = t('admin.features_review.access_lost');
+				toggleTarget = null;
+				presetTarget = '';
+				presetPreview = null;
+				removeTarget = null;
+				modeTarget = null;
+				void restoreFocus();
 				return;
 			}
 			registry = next;
@@ -516,12 +545,15 @@
 		presetError = '';
 		presetBusy = true;
 		const name = presetTarget;
-		const changed = (presetPreview ?? presetPlan(name)).changes;
+		const originalPlan = presetPreview ?? presetPlan(name);
+		const changed = originalPlan.changes;
 		try {
 			const results = await Promise.allSettled(
 				changed.map((change) => adminSwitchSet(change.row.key, change.enabled, reason))
 			);
-			const failed = changed.filter((_, index) => results[index].status === 'rejected').map((change) => change.row.key);
+			const failedKeys = changed
+				.filter((_, index) => results[index].status === 'rejected')
+				.map((change) => change.row.key);
 			const [fresh] = await Promise.all([fetchRegistry(), loadSessionStore()]);
 			if (!hasConfigPermission()) {
 				presetError = t('admin.features_review.access_lost');
@@ -529,28 +561,20 @@
 			}
 			registry = fresh;
 			switchRevision += 1;
-			if (failed.length > 0) {
-				const remaining = presetPlan(name, fresh.rows);
-				if (remaining.changes.length === 0) {
-					presetTarget = '';
-					presetPreview = null;
-					showToast(t('admin.features.preset_success', { name }));
-					void restoreFocus();
-					return;
-				}
-				presetPreview = remaining;
-				presetError = t('admin.features.preset_partial', { name, keys: failed.join(', ') });
-				return;
-			}
-			const stale = changed.filter((change) => {
+			const remainingChanges = changed.filter((change, index) => {
+				if (results[index].status === 'rejected') return true;
 				const row = fresh.rows.find((candidate) => candidate.key === change.row.key);
-				return !storedStateMatches(row, change.enabled);
+				return !row || row.category === 'unknown' || !storedStateMatches(row, change.enabled);
 			});
-			if (stale.length > 0) {
-				presetError = t('admin.features_review.preset_verify_failed', {
-					name,
-					keys: stale.map((change) => change.row.key).join(', ')
-				});
+			if (failedKeys.length > 0 || remainingChanges.length > 0) {
+				const remainingKeys = remainingChanges.map((change) => change.row.key);
+				presetPreview = remainingPresetPlan(originalPlan, remainingChanges, fresh.rows);
+				presetError = failedKeys.length > 0
+					? t('admin.features.preset_partial', { name, keys: remainingKeys.join(', ') })
+					: t('admin.features_review.preset_verify_failed', {
+						name,
+						keys: remainingKeys.join(', ')
+					});
 				return;
 			}
 			presetTarget = '';
