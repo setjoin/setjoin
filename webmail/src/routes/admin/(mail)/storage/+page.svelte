@@ -15,6 +15,7 @@
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { derived } from 'svelte/store';
 	import { adminConsoles, adminPermissions, authGeneration, user, hasPermission } from '$lib/stores/auth';
+	import { page } from '$app/state';
 	import {
 		adminStorageStatus,
 		adminStorageDRScanStart,
@@ -31,6 +32,8 @@
 	let scans = $state<DRScan[]>([]);
 	let trackedScanId = $state<number | null>(null);
 	let trackedScan = $state<DRScan | null>(null);
+	let trackedScanAmbiguous = $state(false);
+	let pendingTrackedScanId: number | null = null;
 	let selectedScan = $state<DRScan | null>(null);
 	let lastUpdatedAt = $state<number | null>(null);
 	let selectedRequest = 0;
@@ -62,6 +65,7 @@
 	let accessOwner: string | null = null;
 
 	const POLL_INTERVAL_MS = 3000;
+	const TRACKED_SCAN_PARAM = 'scan';
 	const confirmedTerminalScans = new SvelteMap<number, DRScan>();
 
 	function isNonNegativeInteger(value: unknown): value is number {
@@ -72,12 +76,67 @@
 		return isNonNegativeInteger(value) && value > 0;
 	}
 
+	function daysInMonth(year: number, month: number): number {
+		if (month === 2) {
+			const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+			return leap ? 29 : 28;
+		}
+		return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
+	}
+
 	function isRFC3339Timestamp(value: unknown): value is string {
-		return (
-			typeof value === 'string' &&
-			/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(value) &&
-			Number.isFinite(Date.parse(value))
-		);
+		if (typeof value !== 'string') return false;
+		const match =
+			/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/.exec(
+				value
+			);
+		if (!match) return false;
+		const year = Number(match[1]);
+		const month = Number(match[2]);
+		const day = Number(match[3]);
+		const hour = Number(match[4]);
+		const minute = Number(match[5]);
+		const second = Number(match[6]);
+		if (month < 1 || month > 12) return false;
+		if (day < 1 || day > daysInMonth(year, month)) return false;
+		if (hour > 23 || minute > 59 || second > 59) return false;
+		if (match[8] !== 'Z') {
+			const offsetHour = Number(match[10]);
+			const offsetMinute = Number(match[11]);
+			if (offsetHour > 23 || offsetMinute > 59) return false;
+		}
+		return Number.isFinite(Date.parse(value));
+	}
+
+	function parseTrackedScanId(raw: string | null): number | null {
+		if (raw === null || !/^[1-9]\d*$/.test(raw)) return null;
+		const id = Number(raw);
+		return Number.isSafeInteger(id) && id > 0 ? id : null;
+	}
+
+	function readTrackedScanParam(): number | null {
+		try {
+			return parseTrackedScanId(page.url.searchParams.get(TRACKED_SCAN_PARAM));
+		} catch {
+			return null;
+		}
+	}
+
+	function persistTrackedScanId(id: number | null) {
+		if (typeof window === 'undefined') return;
+		try {
+			const url = new URL(window.location.href);
+			if (id === null) {
+				if (!url.searchParams.has(TRACKED_SCAN_PARAM)) return;
+				url.searchParams.delete(TRACKED_SCAN_PARAM);
+			} else {
+				if (url.searchParams.get(TRACKED_SCAN_PARAM) === String(id)) return;
+				url.searchParams.set(TRACKED_SCAN_PARAM, String(id));
+			}
+			history.replaceState(history.state, '', url);
+		} catch {
+			/* history unavailable — tracking still works for this mount */
+		}
 	}
 
 	function isScanDetail(value: unknown): boolean {
@@ -148,6 +207,7 @@
 		confirmedTerminalScans.clear();
 		trackedScan = selectedScan = pendingReconcileScan = null;
 		trackedScanId = lastUpdatedAt = null;
+		trackedScanAmbiguous = false;
 		status = null;
 		scans = [];
 		statusUnavailableError = scansUnavailableError = null;
@@ -161,6 +221,7 @@
 		const code = (e as { status?: number } | null)?.status;
 		if (code !== 401 && code !== 403) return false;
 		leaveScope();
+		persistTrackedScanId(null);
 		denied = true;
 		canView = false;
 		return true;
@@ -168,6 +229,7 @@
 
 	onMount(() => {
 		mounted = true;
+		pendingTrackedScanId = readTrackedScanParam();
 		// Both status and scan GETs have the mail-console gate. The two
 		// mutations have the separate system.config requirement.
 		const stop = derived(
@@ -207,24 +269,27 @@
 	async function showHistory(scan: DRScan) {
 		if (!canView || scan.status === 'running') return;
 		const request = ++selectedRequest;
+		const owner = scope;
 		selectedScan = scan;
 		detailsError = '';
 		detailsLoading = !Array.isArray(scan.details);
 		if (!detailsLoading) return;
 		try {
 			const result = await adminStorageDRScanGet(scan.id);
-			if (!mounted || request !== selectedRequest) return;
+			if (!mounted || owner !== scope || request !== selectedRequest) return;
 			if (!isValidScanRecord(result) || result.id !== scan.id || result.status === 'running') {
 				detailsError = t('admin.recovery_review.unavailable');
 				return;
 			}
 			selectedScan = result;
 		} catch (e) {
-			if (mounted && request === selectedRequest && !lostRead(e)) {
+			if (!mounted) return;
+			if (owner === scope && lostRead(e)) return;
+			if (owner === scope && request === selectedRequest) {
 				detailsError = t('admin.recovery_review.unavailable');
 			}
 		} finally {
-			if (request === selectedRequest) detailsLoading = false;
+			if (mounted && owner === scope && request === selectedRequest) detailsLoading = false;
 		}
 	}
 
@@ -309,15 +374,23 @@
 			scansError = '';
 			scansUnavailableError = null;
 
+			if (trackedScanId === null && pendingTrackedScanId !== null) {
+				trackedScanId = pendingTrackedScanId;
+				pendingTrackedScanId = null;
+			}
+
 			if (trackedScanId !== null) {
 				const trackedResult = list.find((s) => s.id === trackedScanId);
 				if (!trackedResult) {
 					// The list omitted the tracked scan. Keep polling it instead of
 					// switching to another running scan whose terminal state is unknown.
+					trackedScanAmbiguous = false;
 					if (!pollError) ensurePolling(trackedScanId);
 					return;
 				}
 				if (trackedResult.status === 'running') {
+					trackedScanAmbiguous = false;
+					persistTrackedScanId(trackedScanId);
 					if (!trackedScan) {
 						trackedScan = trackedResult;
 						lastUpdatedAt = Date.now();
@@ -329,20 +402,37 @@
 				trackedScanId = null;
 				trackedScan = null;
 				pollError = '';
+				trackedScanAmbiguous = false;
+				persistTrackedScanId(null);
 			}
 
-			const running = list.find((s) => s.status === 'running') ?? null;
+			const runningScans = list.filter((s) => s.status === 'running');
+			if (runningScans.length > 1) {
+				// Without an explicitly persisted tracked id, never pick one of several
+				// running scans arbitrarily after a reload.
+				stopPolling();
+				trackedScanId = null;
+				trackedScan = null;
+				pollError = '';
+				trackedScanAmbiguous = true;
+				persistTrackedScanId(null);
+				return;
+			}
+			const running = runningScans[0] ?? null;
 			if (running) {
 				stopPolling();
 				trackedScanId = running.id;
 				trackedScan = running;
 				lastUpdatedAt = Date.now();
 				pollError = '';
+				trackedScanAmbiguous = false;
+				persistTrackedScanId(running.id);
 				ensurePolling(running.id);
 				return;
 			}
 
 			stopPolling();
+			trackedScanAmbiguous = false;
 		} catch (e) {
 			if (!mounted || request !== scansLoadSequence) return;
 			if (lostRead(e)) return;
@@ -415,6 +505,8 @@
 				stopPolling();
 				trackedScanId = null;
 				trackedScan = null;
+				trackedScanAmbiguous = false;
+				persistTrackedScanId(null);
 				await loadScans(updated);
 			}
 		} catch (e) {
@@ -464,8 +556,10 @@
 			stopPolling();
 			trackedScanId = res.id;
 			trackedScan = null;
+			trackedScanAmbiguous = false;
 			lastUpdatedAt = Date.now();
 			pollError = '';
+			persistTrackedScanId(res.id);
 			ensurePolling(res.id);
 			await pollTrackedScan(res.id, pollSequence);
 			if (mounted && owner === scope && trackedScanId !== null) await loadScans();
@@ -481,6 +575,18 @@
 
 	function reconcileScan(scan: DRScan) {
 		pendingReconcileScan = scan;
+	}
+
+	function trackRunningScan(scan: DRScan) {
+		if (!mounted || !canView || scan.status !== 'running') return;
+		stopPolling();
+		trackedScanId = scan.id;
+		trackedScan = scan;
+		lastUpdatedAt = Date.now();
+		pollError = '';
+		trackedScanAmbiguous = false;
+		persistTrackedScanId(scan.id);
+		ensurePolling(scan.id);
 	}
 
 	async function confirmReconcile() {
@@ -712,6 +818,10 @@
 		</div>
 	{/if}
 
+	{#if trackedScanAmbiguous}
+		<div class="storage-error" role="alert">{t('admin.recovery_review.ambiguous')}</div>
+	{/if}
+
 	{#if trackedScanId !== null}
 		<div class="card-stack">
 			<Card title={`Scan #${trackedScan ? trackedScan.id : trackedScanId} in progress`}>
@@ -771,6 +881,9 @@
 								<div class="scan-actions">
 									{#if scan.status === 'completed' && scan.orphanedCount > 0 && scan.reimportedCount === 0}
 										<Button variant="primary" size="sm" onclick={() => reconcileScan(scan)} disabled={!hasPermission($adminPermissions, 'system.config')}>Reconcile</Button>
+									{/if}
+									{#if scan.status === 'running'}
+										<Button variant="ghost" size="sm" onclick={() => trackRunningScan(scan)} disabled={!canView || trackedScanId === scan.id}>{t('admin.recovery_review.track_scan')}</Button>
 									{/if}
 									<Button variant="ghost" size="sm" onclick={() => showHistory(scan)} disabled={scan.status === 'running'}>Details</Button>
 								</div>

@@ -1595,6 +1595,8 @@ const de: Record<string, string> = {
   "admin.recovery_review.retrying_poll": "Scanstatus wird erneut versucht…",
   "admin.recovery_review.waiting": "Scanstatus wird geprüft…",
   "admin.recovery_review.uncertain": "Scanstatus nicht bestätigt. Prüfen Sie vor einem neuen Start die Scanliste.",
+  "admin.recovery_review.ambiguous": "Mehrere DR-Scans laufen. Wählen Sie vor dem Neuladen einen Scan zum Verfolgen aus.",
+  "admin.recovery_review.track_scan": "Scan verfolgen",
   "admin.recovery_review.unavailable": "Scandetails nicht verfügbar.",
   "admin.recovery_review.denied": "Kein Zugriff auf Speicherberichte.",
   "admin.health_view.invalid_health": "Ungültige Health-Antwort",

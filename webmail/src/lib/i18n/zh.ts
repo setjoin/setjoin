@@ -1495,6 +1495,8 @@ const zh: Record<string, string> = {
   "admin.recovery_review.retrying_poll": "正在重试扫描状态…",
   "admin.recovery_review.waiting": "正在核对扫描状态…",
   "admin.recovery_review.uncertain": "尚未确认扫描状态。请先核对扫描清单，再启动新扫描。",
+  "admin.recovery_review.ambiguous": "多个 DR 扫描正在运行。请选择要跟踪的扫描后再刷新页面。",
+  "admin.recovery_review.track_scan": "跟踪扫描",
   "admin.recovery_review.unavailable": "扫描详情暂不可用。",
   "admin.recovery_review.denied": "当前无法查看存储报告。",
   "admin.health_view.invalid_health": "健康响应无效",

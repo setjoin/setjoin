@@ -4,6 +4,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svel
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 import { setLocale } from '$lib/i18n';
+import { page } from '$app/state';
 
 const api = vi.hoisted(() => ({ status: vi.fn(), start: vi.fn(), list: vi.fn(), get: vi.fn(), reconcile: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({
@@ -30,6 +31,9 @@ const completed = {
 function grant() {
 	jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['reports.read', 'system.config'] } } } } as never);
 }
+function setPageSearch(search: string) {
+	(page.url as { searchParams: URLSearchParams }).searchParams = new URLSearchParams(search);
+}
 async function renderPage() {
 	const r = await renderAsUser(Page, {}, { isAdmin: true }); grant();
 	await waitFor(() => expect(screen.queryByText('Loading cluster status…')).not.toBeInTheDocument());
@@ -39,6 +43,8 @@ async function renderPage() {
 describe('admin storage workflows', () => {
 	beforeEach(() => {
 		resetStores(); vi.clearAllMocks();
+		setPageSearch('');
+		window.history.replaceState(null, '', '/');
 		api.get.mockReset(); api.list.mockReset();
 		api.status.mockResolvedValue(status); api.list.mockResolvedValue([completed]);
 		api.start.mockResolvedValue({ id: 9 }); api.get.mockResolvedValue({ ...completed, id: 9, status: 'running', orphanedCount: 0, missingCount: 0, details: [] });
@@ -275,6 +281,45 @@ describe('admin storage workflows', () => {
 		await tick();
 		expect(screen.queryByText('Scan #4 details')).not.toBeInTheDocument();
 		expect(screen.queryByText(lateDetail4)).not.toBeInTheDocument();
+	});
+
+	it.each([401, 403] as const)('clears sensitive data and stops polling when a closed detail read is rejected with %s', async (statusCode) => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const running9 = makeRunning(9, 20);
+			const scan4 = {
+				id: 4, status: 'completed' as const, totalScanned: 11, orphanedCount: 2,
+				missingCount: 1, reimportedCount: 0, startedAt: '2026-08-01T00:00:00Z'
+			};
+			const pendingDetail = deferred<typeof completed>();
+			api.list.mockResolvedValue([scan4, running9]);
+			api.get.mockReturnValue(pendingDetail.promise);
+			const rendered = await renderPage();
+			unmount = rendered.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Details' }));
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(4));
+			expect(screen.getByText('Scan #4 details')).toBeInTheDocument();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+			expect(screen.queryByText('Scan #4 details')).not.toBeInTheDocument();
+
+			pendingDetail.reject(Object.assign(new Error('access revoked'), { status: statusCode }));
+			await waitFor(() => expect(screen.getByText('Access to storage reports is unavailable.')).toBeInTheDocument());
+			expect(screen.queryByText('#4')).not.toBeInTheDocument();
+			expect(screen.queryByText('Scan #4 details')).not.toBeInTheDocument();
+			expect(screen.queryByText('Scan #9 in progress')).not.toBeInTheDocument();
+			expect(screen.queryByText('abc')).not.toBeInTheDocument();
+
+			await vi.advanceTimersByTimeAsync(9000);
+			expect(api.get).toHaveBeenCalledTimes(1);
+			expect(api.get).toHaveBeenCalledWith(4);
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
 	});
 
 	it('lets reports.read inspect completed scan history while scan start remains tied to system.config', async () => {
@@ -689,6 +734,13 @@ describe('admin storage workflows', () => {
 		['missing startedAt', { startedAt: undefined }],
 		['numeric startedAt', { startedAt: 123 }],
 		['invalid startedAt', { startedAt: 'not-a-date' }],
+		['impossible calendar startedAt', { startedAt: '2026-02-30T00:00:00Z' }],
+		['impossible calendar completedAt', { completedAt: '2026-04-31T00:00:00Z' }],
+		['non-leap-year startedAt', { startedAt: '2025-02-29T00:00:00Z' }],
+		['invalid hour startedAt', { startedAt: '2026-07-20T24:00:00Z' }],
+		['bogus positive offset', { startedAt: '2026-07-20T00:00:00+24:00' }],
+		['bogus negative offset', { completedAt: '2026-07-20T00:00:00-25:00' }],
+		['bogus offset minutes', { startedAt: '2026-07-20T00:00:00+00:60' }],
 		['numeric completedAt', { completedAt: 123 }],
 		['invalid completedAt', { completedAt: '2026-13-01T00:00:00Z' }],
 		['object details', { details: { sha256: 'abc', issue: 'orphaned' } }],
@@ -731,6 +783,22 @@ describe('admin storage workflows', () => {
 			await fireEvent.click(screen.getByRole('button', { name: 'Details' }));
 			await waitFor(() => expect(api.get).toHaveBeenCalledWith(4));
 			expect(await screen.findByText('Scan #4 details')).toBeInTheDocument();
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		} finally {
+			rendered.unmount();
+		}
+	});
+
+	it('accepts valid backend RFC3339 timestamps with leap day, fractional seconds, and offsets', async () => {
+		api.list.mockResolvedValueOnce([{
+			...completed,
+			startedAt: '2024-02-29T23:59:59.123456Z',
+			completedAt: '2024-03-01T05:30:00+05:30'
+		}]);
+		const rendered = await renderPage();
+		try {
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			expect(screen.getByText('#4')).toBeInTheDocument();
 			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 		} finally {
 			rendered.unmount();
@@ -885,6 +953,7 @@ describe('admin storage workflows', () => {
 			const running9 = makeRunning(9, 20);
 			const running10 = makeRunning(10, 5);
 			const polled9 = { ...running9, totalScanned: 33 };
+			setPageSearch('scan=9');
 			api.list
 				.mockResolvedValueOnce([completed, running9, running10])
 				.mockResolvedValue([running10, running9, completed]);
@@ -922,6 +991,81 @@ describe('admin storage workflows', () => {
 			expect(api.get.mock.calls.every(([id]) => id === 9)).toBe(true);
 			expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument();
 			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('restores a persisted tracked scan id across reload when multiple scans are running', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let first: (() => void) | undefined;
+		let second: (() => void) | undefined;
+		try {
+			const running9 = makeRunning(9, 20);
+			const running10 = makeRunning(10, 5);
+			api.get.mockResolvedValue({ ...running9, totalScanned: 33 });
+
+			// First mount with a single running scan records the tracked id in the URL.
+			setPageSearch('');
+			api.list.mockResolvedValueOnce([running9]);
+			const renderedFirst = await renderPage();
+			first = renderedFirst.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			expect(new URLSearchParams(window.location.search).get('scan')).toBe('9');
+			first();
+			first = undefined;
+			resetStores();
+
+			// Reload with both scans running and scan 10 listed first: the persisted id wins.
+			setPageSearch('scan=9');
+			api.list.mockResolvedValue([running10, running9]);
+			const renderedSecond = await renderPage();
+			second = renderedSecond.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			expect(screen.queryByText('Scan #10 in progress')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+			expect(api.get.mock.calls.every(([id]) => id === 9)).toBe(true);
+			expect(await screen.findByText(/33 objects/)).toBeInTheDocument();
+			expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument();
+		} finally {
+			first?.();
+			second?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('flags ambiguity instead of picking an arbitrary running scan after reload and tracks an explicit choice', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const running9 = makeRunning(9, 20);
+			const running10 = makeRunning(10, 5);
+			setPageSearch('');
+			api.list.mockResolvedValue([running9, running10]);
+			api.get.mockResolvedValue({ ...running9, totalScanned: 33 });
+			const rendered = await renderPage();
+			unmount = rendered.unmount;
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Multiple DR scans are running. Select a scan to track before reloading.')).toBeInTheDocument());
+			expect(screen.queryByText('Scan #9 in progress')).not.toBeInTheDocument();
+			expect(screen.queryByText('Scan #10 in progress')).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(api.get).not.toHaveBeenCalled();
+
+			await fireEvent.click(within(getScanRow(9)).getByRole('button', { name: 'Track scan' }));
+			expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument();
+			expect(screen.queryByText('Multiple DR scans are running. Select a scan to track before reloading.')).not.toBeInTheDocument();
+			expect(new URLSearchParams(window.location.search).get('scan')).toBe('9');
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+			expect(api.get.mock.calls.every(([id]) => id === 9)).toBe(true);
 		} finally {
 			unmount?.();
 			vi.useRealTimers();
@@ -973,6 +1117,7 @@ describe('admin storage workflows', () => {
 		try {
 			const running9 = makeRunning(9, 20);
 			const running10 = makeRunning(10, 5);
+			setPageSearch('scan=9');
 			api.list
 				.mockResolvedValueOnce([completed, running9, running10])
 				.mockResolvedValue([completed, running10]);

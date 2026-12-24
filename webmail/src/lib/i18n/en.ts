@@ -1592,6 +1592,8 @@ const en: Record<string, string> = {
   "admin.recovery_review.retrying_poll": "Retrying scan status…",
   "admin.recovery_review.waiting": "Checking scan status…",
   "admin.recovery_review.uncertain": "Scan status is unconfirmed. Check the scan list before starting another scan.",
+  "admin.recovery_review.ambiguous": "Multiple DR scans are running. Select a scan to track before reloading.",
+  "admin.recovery_review.track_scan": "Track scan",
   "admin.recovery_review.unavailable": "Scan details unavailable.",
   "admin.recovery_review.denied": "Access to storage reports is unavailable.",
   "admin.health_view.invalid_health": "Invalid health response",
