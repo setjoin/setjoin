@@ -47,6 +47,8 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 
 [Evidence review](DOX.md#evidence-review) covers two static admin journeys with intercepted services. Count them as browser checks. They do not establish server retention enforcement or a real evidence export.
 
+[Conditional-access why and simulator](conditional-access-why-simulate.spec.ts) covers the why-blocked trace and What-If simulator UI with intercepted services: real evaluated trace fields, report-only and legacy row shapes, default allow, unknown decisions, 30-day limit and Clear, retries and late responses, seeding, keyboard focus, and 390/320-pixel axe checks. Count it as a UI browser check; it does not establish the live conditional-access backend or real sign-in data.
+
 ## Feature-option ownership
 
 [Recipient mail](DOX.md#recipient-mail-and-read-synchronization) covers

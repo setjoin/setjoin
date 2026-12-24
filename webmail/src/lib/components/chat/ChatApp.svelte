@@ -536,6 +536,7 @@
 </script>
 
 <div class="chat-app">
+	<h1 class="sr-only">{t('app.chat')}</h1>
 	{#if bannerError}
 		<div class="chat-app__banner" role="alert">
 			<Icon name="AlertTriangle" size={14} />

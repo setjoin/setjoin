@@ -83,4 +83,22 @@ describe('PimShell', () => {
 		expect(root).not.toBeNull();
 		expect(root!.getAttribute('style')).toContain('container-type: inline-size');
 	});
+
+	it('exposes the shell title as the one level-1 heading and names the content section', () => {
+		const { container } = render(PimShell, {
+			props: {
+				title: 'Calendar',
+				sidebar: snippet('sidebar content'),
+				main: snippet('main content')
+			}
+		});
+		const headings = screen.getAllByRole('heading', { level: 1 });
+		expect(headings).toHaveLength(1);
+		expect(headings[0]).toHaveTextContent('Calendar');
+		expect(container.querySelectorAll('h1')).toHaveLength(1);
+		expect(container.querySelector('main')).toBeNull();
+		expect(screen.getByRole('region', { name: 'Calendar' })).toBe(
+			container.querySelector('.pim-main')
+		);
+	});
 });

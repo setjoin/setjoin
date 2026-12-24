@@ -27,12 +27,14 @@
 	let { row, policyHref }: Props = $props();
 
 	// Resolve human label for the condition key from i18n; fall back to raw key.
-	// ponytail: one lookup, no local map.
-	const conditionLabel = $derived(
-		row.first_failed_key
-			? t(`admin.conditional_access.trace.condition.${row.first_failed_key}`)
-			: ''
-	);
+	// ponytail: one lookup, no local map. A newer server condition must not render
+	// the whole admin.conditional_access.trace.condition.* path as its label.
+	const conditionLabel = $derived.by(() => {
+		if (!row.first_failed_key) return '';
+		const key = `admin.conditional_access.trace.condition.${row.first_failed_key}`;
+		const label = t(key);
+		return label === key ? row.first_failed_key : label;
+	});
 
 	// Long names truncate to ellipsis — title attr carries full value for mouse hover.
 	// (SR: OutcomeChip aria-label and PolicyName link label cover meaning.)
@@ -110,7 +112,7 @@
 	.ptr__priority {
 		font-family: var(--font-mono);
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		min-width: 24px;
 		text-align: end;
 		flex: none;
@@ -133,7 +135,7 @@
 
 	.ptr__scope {
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		background: var(--gray-100);
 		padding: 1px 6px;
 		border-radius: var(--radius-full);
@@ -156,7 +158,7 @@
 	.ptr__raw {
 		font-family: var(--font-mono);
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 	}
 
 	/* Bold the raw condition key — §4 "key bolded" */

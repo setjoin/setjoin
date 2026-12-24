@@ -544,7 +544,6 @@
 	});
 </script>
 
-<svelte:head><title>{t('admin.agent_access.title')} · setjoin</title></svelte:head>
 
 <div class="aa-page" data-agent-admin-page>
 	<div class="aa-header">

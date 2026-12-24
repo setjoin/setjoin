@@ -1,10 +1,13 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { toasts, showToast, dismissToast, pauseToast, resumeToast } from './toasts.svelte';
+	import { getContext } from 'svelte';
+	import { toasts, showToast, dismissToast, pauseToast, resumeToast, TOAST_HOST_CONTEXT } from './toasts.svelte';
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
+	let { host = false }: { host?: boolean } = $props();
+	const rootHostPresent = getContext<boolean | undefined>(TOAST_HOST_CONTEXT) !== undefined;
 	let pendingActions = $state(new Set<number>());
 	let politeToasts = $derived(toasts.filter((item) => item.variant !== 'danger'));
 	let assertiveToasts = $derived(toasts.filter((item) => item.variant === 'danger'));
@@ -72,18 +75,20 @@
 	</div>
 {/snippet}
 
-<div class="sj-toast-stack">
-	<div class="sj-toast-region" aria-live="polite" aria-atomic="false">
-		{#each politeToasts as toast (toast.id)}
-			{@render toastCard(toast)}
-		{/each}
+{#if host || !rootHostPresent}
+	<div class="sj-toast-stack">
+		<div class="sj-toast-region" aria-live="polite" aria-atomic="false">
+			{#each politeToasts as toast (toast.id)}
+				{@render toastCard(toast)}
+			{/each}
+		</div>
+		<div class="sj-toast-region" aria-live="assertive" aria-atomic="false">
+			{#each assertiveToasts as toast (toast.id)}
+				{@render toastCard(toast)}
+			{/each}
+		</div>
 	</div>
-	<div class="sj-toast-region" aria-live="assertive" aria-atomic="false">
-		{#each assertiveToasts as toast (toast.id)}
-			{@render toastCard(toast)}
-		{/each}
-	</div>
-</div>
+{/if}
 
 <style>
 	.sj-toast-stack {

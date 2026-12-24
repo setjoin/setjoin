@@ -16,14 +16,14 @@
 	style="container-type: inline-size; height: 100%; display: flex; flex-direction: column;"
 >
 	<header class="pim-topbar">
-		<span class="pim-topbar__title">{title}</span>
+		<h1 class="pim-topbar__title">{title}</h1>
 		{#if topbarActions}
 			<div class="pim-topbar__actions">{@render topbarActions()}</div>
 		{/if}
 	</header>
 	<div class="pim-body">
 		<aside class="pim-sidebar">{@render sidebar()}</aside>
-		<main class="pim-main">{@render main()}</main>
+		<section class="pim-main" aria-label={title}>{@render main()}</section>
 	</div>
 </div>
 
@@ -42,6 +42,7 @@
 		background: var(--surface-card);
 	}
 	.pim-topbar__title {
+		margin: 0;
 		font-size: var(--text-md);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);

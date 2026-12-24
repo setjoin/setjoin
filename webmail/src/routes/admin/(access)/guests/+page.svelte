@@ -347,7 +347,6 @@
 	});
 </script>
 
-<svelte:head><title>{t('admin.guests.title')} · setjoin</title></svelte:head>
 
 <div class="guest-admin">
 	<header class="guest-admin__header">

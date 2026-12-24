@@ -1299,6 +1299,30 @@
 		word-break: normal;
 		hyphens: auto;
 	}
+
+	.sj-category-links a:focus-visible {
+		outline: 2px solid var(--link);
+		outline-offset: 2px;
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-category-links a {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+			padding-inline: var(--space-2);
+			max-width: 100%;
+			overflow-wrap: anywhere;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.sj-category-links a:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+	}
 	h2 {
 		margin: var(--space-4) 0 var(--space-2);
 		font-size: var(--text-lg);

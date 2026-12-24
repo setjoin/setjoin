@@ -217,7 +217,6 @@
 </script>
 
 <svelte:head>
-	<title>{t('guest_accept.page_title')}</title>
 	<meta name="referrer" content="no-referrer" />
 </svelte:head>
 

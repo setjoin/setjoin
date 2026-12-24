@@ -1,0 +1,93 @@
+//! Setjoin-owned PresentationML (`.pptx`) package seam: the first narrow,
+//! independent editing slice from [#996](https://github.com/setjoin/setjoin/issues/996).
+//!
+//! The crate is a pure library. It has no database, authentication, migration,
+//! runtime, network or file-system dependency. It does not run PowerPoint or
+//! claim native PowerPoint round-trip qualification: native re-open, playback,
+//! timing, media and dual-screen behavior remain separate acceptance work.
+//!
+//! # Narrow slice contract
+//!
+//! [`open`] returns an [`OpenOutcome`]. Only [`OpenOutcome::Editable`] carries a
+//! [`PresentationDocument`]; every other input returns [`ReadOnlyPresentation`]
+//! with the **unchanged original bytes**, their SHA-256, and one or more
+//! [`ReadOnlyReason`]s. A caller therefore cannot reach a write path for an
+//! unsupported original, and the original is always recoverable.
+//!
+//! The editable slice deliberately covers a small, auditable subset of a
+//! macro-free `.pptx` package:
+//!
+//! * slides made of `p:sp` text shapes (ordinary text boxes or shapes bound to
+//!   a text placeholder via `p:ph`) and an optional solid/gradient/theme
+//!   background; no non-text placeholder roles, pictures, groups, tables,
+//!   charts, media, SmartArt, comments, notes, OLE objects, animations,
+//!   transitions or unknown extensions;
+//! * slide layouts, one or more slide masters, themes, presentation properties,
+//!   view properties, table styles, core properties and app properties that are
+//!   preserved byte-for-byte (a layout's content placeholders can seed a new
+//!   slide; its bytes are never rewritten);
+//! * optional PowerPoint 2010 sections (`p14:sectionLst`) that partition the
+//!   slide list in display order;
+//! * a hidden flag (`show` on `p:sld`), slide order, stable slide IDs
+//!   (`p:sldId/@id`), and stable object IDs and names (`p:cNvPr/@id`,
+//!   `p:cNvPr/@name`).
+//!
+//! Supported edits are [`PresentationDocument::add_slide`] (materializing the
+//! first slide's layout content placeholders when they are text `p:sp`
+//! shapes, otherwise one text box), [`PresentationDocument::duplicate_slide`],
+//! [`PresentationDocument::move_slide`],
+//! [`PresentationDocument::set_slide_hidden`] and
+//! [`PresentationDocument::set_paragraph_text`] (one simple run or the first
+//! run of an empty paragraph) plus
+//! [`PresentationDocument::set_paragraph_runs`] (one text per existing plain
+//! run, preserving each run's formatting and placeholder binding).
+//! [`PresentationDocument::undo`] and [`PresentationDocument::redo`] restore
+//! complete package revisions, so slide relationships, section membership,
+//! content types and identities move together.
+//!
+//! Everything outside the slice is refused **before** any write as read-only;
+//! see the crate `DOX.md` for the complete gate list and residual limits.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use setjoin_presentation_format::{
+//!     open, OpenOutcome, ObjectId, SlideId,
+//! };
+//!
+//! let bytes = std::fs::read("synthetic.pptx").expect("fixture bytes");
+//! match open(bytes) {
+//!     OpenOutcome::Editable(mut deck) => {
+//!         let new_slide = deck.add_slide().expect("slide id space");
+//!         deck.set_paragraph_text(new_slide, ObjectId(2), 0, "Agenda")
+//!             .expect("simple paragraph");
+//!         let saved = deck.to_bytes().expect("ZIP output");
+//!         assert_eq!(deck.original_bytes(), &std::fs::read("synthetic.pptx").unwrap());
+//!         let _ = saved;
+//!         let _ = SlideId(256);
+//!     }
+//!     OpenOutcome::ReadOnly(read_only) => {
+//!         // Keep `read_only.original_bytes()` and show `read_only.reasons()`.
+//!         assert!(!read_only.reasons().is_empty());
+//!     }
+//! }
+//! ```
+#![forbid(unsafe_code)]
+
+mod archive;
+mod document;
+mod model;
+mod ooxml;
+mod slide;
+
+#[cfg(test)]
+mod proptest_test;
+#[cfg(test)]
+mod tests;
+
+pub use document::{open, OpenOutcome, PresentationDocument, ReadOnlyPresentation};
+pub use model::{
+    EditError, ObjectId, ParagraphSnapshot, PlaceholderKind, PlaceholderRef, PresentationSnapshot,
+    ReadOnlyCode, ReadOnlyReason, SaveError, SectionSnapshot, ShapeSnapshot, SlideId,
+    SlideSnapshot,
+};
