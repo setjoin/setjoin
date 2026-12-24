@@ -103,6 +103,15 @@ async function expectAccessible(page: Page, label: string): Promise<void> {
 	).toEqual([]);
 }
 
+async function flushFrames(page: Page): Promise<void> {
+	await page.evaluate(
+		() =>
+			new Promise<void>((resolve) => {
+				requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+			}),
+	);
+}
+
 async function installMocks(page: Page, baseURL: string | undefined, admin: CaHandler) {
 	await page.routeWebSocket('**/*', () => {});
 	if (!baseURL) throw new Error('Missing local fixture origin');
@@ -412,12 +421,22 @@ test.describe('Conditional access trace and simulator (mocked built SPA) @admin'
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
 		});
+		let markSettled!: () => void;
+		const settled = new Promise<void>((resolve) => {
+			markSettled = resolve;
+		});
 		let calls = 0;
 		await installMocks(page, baseURL, async (route, url, method) => {
 			if (method === 'GET' && url.pathname === '/api/admin/conditional-access/why-lookup') {
 				calls += 1;
 				await gate;
-				await route.fulfill(json({ found: true, user_id: 71, rows: [whyRow()] })).catch(() => {});
+				try {
+					await route.fulfill(json({ found: true, user_id: 71, rows: [whyRow()] }));
+				} catch {
+					// Clear aborts the delayed lookup before its response can be fulfilled.
+				} finally {
+					markSettled();
+				}
 				return true;
 			}
 			return false;
@@ -444,7 +463,9 @@ test.describe('Conditional access trace and simulator (mocked built SPA) @admin'
 
 		// Release the old response after the clear: the generation guard must ignore it.
 		release();
-		await expect.poll(() => calls).toBe(1);
+		await settled;
+		await flushFrames(page);
+		expect(calls).toBe(1);
 		await expect(page.getByTestId('signin-record')).toHaveCount(0);
 		await expect(page.getByTestId('result-state')).toHaveCount(0);
 		await expect(page.getByText('Enter a user to see why their sign-ins were evaluated.')).toBeVisible();
@@ -786,14 +807,18 @@ test.describe('Conditional access trace and simulator (mocked built SPA) @admin'
 		const firstGate = new Promise<void>((resolve) => {
 			releaseFirst = resolve;
 		});
+		let markFirstSettled!: () => void;
+		const firstSettled = new Promise<void>((resolve) => {
+			markFirstSettled = resolve;
+		});
 		let calls = 0;
 		await installMocks(page, baseURL, async (route, url, method) => {
 			if (method === 'POST' && url.pathname === '/api/admin/conditional-access/simulate') {
 				calls += 1;
 				if (calls === 1) {
 					await firstGate;
-					await route
-						.fulfill(
+					try {
+						await route.fulfill(
 							json({
 								matched_policy: 1,
 								decision: 'block',
@@ -801,8 +826,12 @@ test.describe('Conditional access trace and simulator (mocked built SPA) @admin'
 									{ policy_id: 1, name: 'US only', priority: 1, scope: 'global', outcome: 'applied' },
 								],
 							}),
-						)
-						.catch(() => {});
+						);
+					} catch {
+						// Editing aborts the first simulation before its response can be fulfilled.
+					} finally {
+						markFirstSettled();
+					}
 					return true;
 				}
 				await route.fulfill(
@@ -838,7 +867,9 @@ test.describe('Conditional access trace and simulator (mocked built SPA) @admin'
 
 		// Let the old response settle late: it must not replace the current DE result.
 		releaseFirst();
-		await expect.poll(() => calls).toBe(2);
+		await firstSettled;
+		await flushFrames(page);
+		expect(calls).toBe(2);
 		await expect(page.getByTestId('match-banner')).toContainText('DE only');
 		await expect(page.getByTestId('match-banner')).not.toContainText('US only');
 		await expect(page.getByTestId('input-summary')).toContainText('DE');

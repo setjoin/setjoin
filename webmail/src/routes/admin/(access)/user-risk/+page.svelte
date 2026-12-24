@@ -124,12 +124,16 @@
 			a.signals.every((signal, index) => signal === b.signals[index]);
 	}
 
-	function invalidateAccess() {
-		accessLost = true;
-		rows = [];
+	function clearReceipts() {
 		receipts.clear();
 		receiptSummary = null;
 		announce = '';
+	}
+
+	function invalidateAccess(options: { retainReceipts?: boolean } = {}) {
+		accessLost = true;
+		rows = [];
+		if (!options.retainReceipts) clearReceipts();
 		resetting = false;
 		accessEpoch += 1;
 		loadToken += 1;
@@ -190,6 +194,9 @@
 			confirmRow = null;
 			selectedKeys.clear();
 			allMatchingSelected = false;
+			// A successful single-user reset starts a fresh reconciliation state.
+			receipts.clear();
+			receiptSummary = null;
 			await load();
 		} finally { if (epoch === accessEpoch) resetting = false; }
 	}
@@ -291,7 +298,9 @@
 			bulkPlan = null;
 
 			if (denied) {
-				invalidateAccess();
+				// Keep this batch's per-user receipts and announcement for reconciliation,
+				// while clearing rows, selection, and write access.
+				invalidateAccess({ retainReceipts: true });
 				showToast(t('risk.review.toast_partial'), { variant: 'danger' });
 				return;
 			}
@@ -491,7 +500,6 @@
 			<ul class="risk-receipt-list">
 				{#each [...receipts.values()] as receipt (receipt.user_id)}
 					<li class="risk-receipt" data-receipt-kind={receipt.kind}>
-						<span class="risk-receipt-email">{receipt.email}</span>
 						<span>{receiptText(receipt)}</span>
 					</li>
 				{/each}
@@ -564,7 +572,6 @@
 	.risk-receipts-scope, .risk-receipts-summary, .risk-receipt-limit { margin: 0; color: var(--text-caption); font-size: var(--text-sm); }
 	.risk-receipt-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
 	.risk-receipt { display: flex; flex-wrap: wrap; gap: var(--space-3); font-size: var(--text-sm); }
-	.risk-receipt-email { max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.risk-toolbar { display: flex; align-items: center; gap: var(--space-3); height: 100%; }
 	.risk-filter-label { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); white-space: nowrap; }
 	.risk-count { color: var(--text-caption); font-size: var(--text-xs); white-space: nowrap; }

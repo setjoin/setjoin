@@ -358,4 +358,127 @@ describe('user-risk dashboard', () => {
 		await waitFor(() => expect(resetIds.filter((id) => id === '90922')).toHaveLength(2));
 		expect(resetIds.filter((id) => id === '90921')).toHaveLength(1);
 	});
+
+	it('retains per-user receipts and announcement when a bulk reset is denied mid-batch', async () => {
+		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
+		const rows: Row[] = [
+			{ user_id: 90931, email: 'risk-204@example.test', score: 95, level: 'high', signals: [], updated_at: '2026-06-23T00:07:00Z' },
+			{ user_id: 90932, email: 'risk-403@example.test', score: 90, level: 'high', signals: [], updated_at: '2026-06-23T00:08:00Z' },
+			{ user_id: 90933, email: 'risk-skipped@example.test', score: 85, level: 'high', signals: [], updated_at: '2026-06-23T00:09:00Z' },
+		];
+		const resetIds: string[] = [];
+		const resetIdFor = (url: string): string | null => {
+			const parts = new URL(url, 'https://example.test').pathname.split('/');
+			const resetAt = parts.lastIndexOf('reset');
+			return resetAt > 0 ? parts[resetAt - 1] : null;
+		};
+		mockFetch((url: string) => {
+			const resetId = resetIdFor(url);
+			if (resetId) {
+				resetIds.push(resetId);
+				if (resetId === '90932') return { ok: false, status: 403, headers: new Headers() };
+				return { ok: true, status: 204 };
+			}
+			return { ok: true, status: 200, headers: new Headers(), json: async () => rows };
+		});
+
+		const { findByRole, getByRole, container } = render(Risk);
+		const selectAll = await findByRole('checkbox', { name: /select all rows on this page/i });
+		await fireEvent.click(selectAll);
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		const dialog = await findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 3 users/i }));
+
+		await waitFor(() => expect(resetIds).toEqual(['90931', '90932']));
+		await waitFor(() => expect(container.querySelectorAll('.risk-receipt')).toHaveLength(3));
+
+		// Sensitive row data is gone and access is revoked, but receipts stay for reconciliation.
+		expect(container.querySelector('.risk-error')).not.toBeNull();
+		expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+		const byKind = new Map(
+			[...container.querySelectorAll('.risk-receipt')].map((item) => [
+				item.getAttribute('data-receipt-kind'),
+				item.textContent ?? '',
+			]),
+		);
+		expect(byKind.get('success')).toContain('risk-204@example.test: reset confirmed (HTTP 204).');
+		expect(byKind.get('denied')).toContain('risk-403@example.test: permission denied (HTTP 403)');
+		expect(byKind.get('denied')).toContain('not reset by this batch.');
+		expect(byKind.get('skipped')).toContain(
+			'risk-skipped@example.test: not attempted after permission was denied.',
+		);
+
+		const summary = container.querySelector('.risk-receipts-summary')?.textContent ?? '';
+		expect(summary).toContain('1 of 3 reset confirmed');
+		expect(summary).toContain('2 not confirmed');
+		const live = container.querySelector('[aria-live="polite"]');
+		expect(live?.textContent).toContain('1 of 3 confirmed');
+		expect(live?.textContent).toContain('2 unconfirmed');
+	});
+
+	it('renders each receipt email only once', async () => {
+		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
+		const row: Row = {
+			user_id: 90941,
+			email: 'receipt-once@example.test',
+			score: 95,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:10:00Z',
+		};
+		mockFetch((url: string) => {
+			if (url.includes('/reset')) return { ok: true, status: 204 };
+			return { ok: true, status: 200, headers: new Headers(), json: async () => [row] };
+		});
+
+		const { findByRole, getByRole, container } = render(Risk);
+		const rowBox = await findByRole('checkbox', { name: /receipt-once@example.test/i });
+		await fireEvent.click(rowBox);
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		const dialog = await findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 1 user/i }));
+
+		await waitFor(() => expect(container.querySelectorAll('.risk-receipt')).toHaveLength(1));
+		const receipt = container.querySelector('.risk-receipt') as HTMLElement;
+		const text = receipt.textContent ?? '';
+		expect(text.split('receipt-once@example.test')).toHaveLength(2);
+		expect(text).toContain('receipt-once@example.test: reset confirmed (HTTP 204).');
+	});
+
+	it('clears prior bulk-reset receipts when a single-user reset succeeds and reloads', async () => {
+		type Row = { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string };
+		const row: Row = {
+			user_id: 90951,
+			email: 'single-reset@example.test',
+			score: 95,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:11:00Z',
+		};
+		let resetCalls = 0;
+		mockFetch((url: string) => {
+			if (url.includes('/reset')) {
+				resetCalls += 1;
+				return { ok: true, status: 204 };
+			}
+			return { ok: true, status: 200, headers: new Headers(), json: async () => [row] };
+		});
+
+		const { findByRole, getByRole, container } = render(Risk);
+		const rowBox = await findByRole('checkbox', { name: /single-reset@example.test/i });
+		await fireEvent.click(rowBox);
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		let dialog = await findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /reset 1 user/i }));
+		await waitFor(() => expect(container.querySelectorAll('.risk-receipt')).toHaveLength(1));
+		expect(container.querySelector('.risk-receipts')).not.toBeNull();
+
+		const singleReset = await findByRole('button', { name: /reset risk for single-reset@example.test/i });
+		await fireEvent.click(singleReset);
+		dialog = await findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /^reset risk$/i }));
+		await waitFor(() => expect(resetCalls).toBe(2));
+		await waitFor(() => expect(container.querySelector('.risk-receipts')).toBeNull());
+		expect(container.querySelectorAll('.risk-receipt')).toHaveLength(0);
+	});
 });
