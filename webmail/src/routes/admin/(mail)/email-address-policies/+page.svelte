@@ -130,6 +130,14 @@
 	let applyTimer: ReturnType<typeof setTimeout> | null = null;
 	let applyPollSeq = 0;
 	let applyConfirm = $state<{ policyId: number | null; policy: EmailAddressPolicy | null } | null>(null);
+	let applyMatchCount = $state<number | null>(null);
+	let applyMatchCounting = $state(false);
+	let applyMatchError = $state('');
+	let applyMatchSeq = 0;
+	let applyConfirmUsesEditorCount = $state(false);
+	const confirmMatchCounting = $derived(applyConfirmUsesEditorCount ? matchCounting : applyMatchCounting);
+	const confirmMatchCount = $derived(applyConfirmUsesEditorCount ? matchCount : applyMatchCount);
+	const confirmMatchError = $derived(applyConfirmUsesEditorCount ? matchCountError : applyMatchError);
 	let destroyed = false;
 	let authTornDown = false;
 	const canWrite = $derived(hasPermission($adminPermissions, 'identity.write'));
@@ -246,6 +254,7 @@
 			authTornDown = true;
 			if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
 			applyPollSeq += 1;
+			resetApplyMatchCount();
 			clearPersistedApplyState();
 			applyJobId = null;
 			applyStatus = 'idle';
@@ -275,6 +284,7 @@
 		matchSeq += 1;
 		previewSeq += 1;
 		applyPollSeq += 1;
+		resetApplyMatchCount();
 	});
 
 	async function load() {
@@ -407,6 +417,7 @@
 		editorDirty = false;
 		showDiscardConfirm = false;
 		applyConfirm = null;
+		resetApplyMatchCount();
 	}
 
 	function requestCloseEditor() {
@@ -572,14 +583,14 @@
 		};
 	}
 
-	async function runMatchCount(pendingSeq?: number, policyOverride?: EmailAddressPolicy) {
+	async function runMatchCount(pendingSeq?: number) {
 		if (pendingSeq !== undefined && pendingSeq !== matchSeq) return;
 		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
 		const seq = pendingSeq ?? ++matchSeq;
 		matchCounting = true;
 		matchCountError = '';
 		try {
-			const res = await adminMatchCountEAPolicy(policyOverride ? conditionsFromPolicy(policyOverride) : buildConditions());
+			const res = await adminMatchCountEAPolicy(buildConditions());
 			if (seq !== matchSeq) return;
 			matchCount = res.count;
 		} catch (e) {
@@ -588,6 +599,32 @@
 			matchCountError = parseError(e).message || t('admin.eap.match_count_unknown');
 		} finally {
 			if (seq === matchSeq) matchCounting = false;
+		}
+	}
+
+	function resetApplyMatchCount() {
+		applyMatchSeq += 1;
+		applyMatchCounting = false;
+		applyMatchCount = null;
+		applyMatchError = '';
+		applyConfirmUsesEditorCount = false;
+	}
+
+	async function runApplyMatchCount(policy: EmailAddressPolicy) {
+		const seq = ++applyMatchSeq;
+		applyMatchCounting = true;
+		applyMatchCount = null;
+		applyMatchError = '';
+		try {
+			const res = await adminMatchCountEAPolicy(conditionsFromPolicy(policy));
+			if (seq !== applyMatchSeq) return;
+			applyMatchCount = res.count;
+		} catch (e) {
+			if (seq !== applyMatchSeq) return;
+			applyMatchCount = null;
+			applyMatchError = parseError(e).message || t('admin.eap.match_count_unknown');
+		} finally {
+			if (seq === applyMatchSeq) applyMatchCounting = false;
 		}
 	}
 
@@ -682,23 +719,29 @@
 	function requestApply(policyId: number | null, policy: EmailAddressPolicy | null = null) {
 		if (!canWrite || applyLocked || loading || Boolean(listError)) return;
 		if (policyId !== null && showEditor && editorDirty) return;
-		applyConfirm = { policyId, policy };
-		if (policyId !== null && policy && (!showEditor || editing?.id !== policyId || (matchCount === null && !matchCounting && !matchCountError))) {
-			matchCount = null;
-			matchCountError = '';
-			void runMatchCount(undefined, policy);
+		const targetPolicy = policy ?? (policyId !== null ? policies.find((p) => p.id === policyId) ?? null : null);
+		resetApplyMatchCount();
+		applyConfirm = { policyId, policy: targetPolicy };
+		if (policyId !== null) {
+			if (showEditor && editing?.id === policyId && !editorDirty) {
+				applyConfirmUsesEditorCount = true;
+			} else if (targetPolicy) {
+				void runApplyMatchCount(targetPolicy);
+			}
 		}
 	}
 
 	function cancelApplyConfirm() {
 		applyConfirm = null;
+		resetApplyMatchCount();
 	}
 
 	function confirmApply() {
 		if (!canWrite || !applyConfirm || applyLocked || loading || Boolean(listError)) return;
-		if (applyConfirm.policyId !== null && matchCounting) return;
+		if (applyConfirm.policyId !== null && confirmMatchCounting) return;
 		const { policyId } = applyConfirm;
 		applyConfirm = null;
+		resetApplyMatchCount();
 		startApply(policyId);
 	}
 
@@ -974,9 +1017,9 @@
 	}
 
 	function applyConfirmMatchText(): string {
-		if (matchCounting) return t('admin.eap.apply_confirm_match_counting');
-		if (matchCountError || matchCount === null) return t('admin.eap.apply_confirm_match_unknown');
-		return t('admin.eap.apply_confirm_match_known', { n: String(matchCount) });
+		if (confirmMatchCounting) return t('admin.eap.apply_confirm_match_counting');
+		if (confirmMatchError || confirmMatchCount === null) return t('admin.eap.apply_confirm_match_unknown');
+		return t('admin.eap.apply_confirm_match_known', { n: String(confirmMatchCount) });
 	}
 
 	const COLUMNS: TableColumn[] = [
@@ -1405,7 +1448,7 @@
 			<p>{t('admin.eap.apply_confirm_single_body', { name: confirm.policy?.name ?? `#${confirm.policyId}` })}</p>
 			{#if confirm.policy}<p class="apply-confirm__meta">{versionText(confirm.policy)}</p>{/if}
 			<p class="apply-confirm__meta">{applyConfirmMatchText()}</p>
-			{#if matchCountError}<p class="preview__err" role="alert">{matchCountError}</p>{/if}
+			{#if confirmMatchError}<p class="preview__err" role="alert">{confirmMatchError}</p>{/if}
 		{:else}
 			<p>{t('admin.eap.apply_all_confirm_body', { n: String(policies.length) })}</p>
 			<p class="apply-confirm__meta">{t('admin.eap.apply_all_match_unknown')}</p>
@@ -1413,7 +1456,7 @@
 		<p class="sj-hint">{t('admin.eap.apply_confirm_consequence')}</p>
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || loading || Boolean(listError) || (confirm.policyId !== null && matchCounting)}>{t('admin.eap.apply_confirm_action')}</Button>
+		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || loading || Boolean(listError) || (confirm.policyId !== null && confirmMatchCounting)}>{t('admin.eap.apply_confirm_action')}</Button>
 		<Button variant="ghost" onclick={cancelApplyConfirm}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
