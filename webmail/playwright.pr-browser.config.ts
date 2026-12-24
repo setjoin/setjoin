@@ -66,6 +66,7 @@ export default defineConfig({
 				'admin-agent-access.spec.ts',
 				'admin-logs-review.spec.ts',
 				'admin-evidence.spec.ts',
+				'conditional-access-why-simulate.spec.ts',
 				'exchange-replacement.spec.ts',
 				'assessment-history.spec.ts',
 				'mailbox-scopes.spec.ts',

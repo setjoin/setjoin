@@ -1,0 +1,812 @@
+//! Strict WordprocessingML body slice parser.
+//!
+//! The parser accepts only the shape the slice can write back without loss:
+//! `w:document/w:body` containing supported paragraphs, optional final
+//! `w:sectPr`, and paragraphs containing supported runs. Everything else
+//! becomes a read-only reason; malformed XML or a non-WordprocessingML root is
+//! an open error.
+
+use roxmltree::Node;
+
+use crate::error::{push_reason, OpenError, ReadOnlyReason};
+use crate::model::{
+    invalid_document, opening_tag, EditableDocument, Paragraph, Run, RunFonts, RunItem, RunStyle,
+};
+use crate::package::parse_xml;
+use crate::package::{DOCUMENT_PART, WML_NS};
+
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+const ALLOWED_PPR_CHILDREN: &[&str] = &[
+    "pStyle",
+    "keepNext",
+    "keepLines",
+    "pageBreakBefore",
+    "widowControl",
+    "suppressLineNumbers",
+    "pBdr",
+    "shd",
+    "tabs",
+    "suppressAutoHyphens",
+    "kinsoku",
+    "wordWrap",
+    "overflowPunct",
+    "topLinePunct",
+    "autoSpaceDE",
+    "autoSpaceDN",
+    "bidi",
+    "adjustRightInd",
+    "snapToGrid",
+    "spacing",
+    "ind",
+    "contextualSpacing",
+    "mirrorIndents",
+    "suppressOverlap",
+    "jc",
+    "textDirection",
+    "textAlignment",
+    "textboxTightWrap",
+    "outlineLvl",
+    "divId",
+    "cnfStyle",
+    "rPr",
+];
+
+/// Parsed body plus any reasons it must stay read-only. `editable` is present
+/// only when `reasons` is empty.
+pub(crate) struct ParsedDocument {
+    pub(crate) reasons: Vec<ReadOnlyReason>,
+    pub(crate) editable: Option<EditableDocument>,
+}
+
+/// Parse `word/document.xml` (already decoded as UTF-8, without a BOM).
+pub(crate) fn parse_document_xml(xml: &str) -> Result<ParsedDocument, OpenError> {
+    let document = parse_xml(DOCUMENT_PART, xml)?;
+    let root = document.root_element();
+    if root.tag_name().namespace() != Some(WML_NS) || root.tag_name().name() != "document" {
+        return Err(OpenError::NotWordDocument(format!(
+            "root element is {}",
+            raw_qname(xml, root)
+        )));
+    }
+    let (_, root_qname) = opening_tag(&xml[root.range()]).ok_or_else(|| OpenError::InvalidXml {
+        part: DOCUMENT_PART.to_string(),
+        detail: "could not locate the w:document opening tag".to_string(),
+    })?;
+    let root_prefix = root_qname
+        .split_once(':')
+        .map(|(prefix, _)| prefix.to_string())
+        .unwrap_or_default();
+    // Word writes WordprocessingML with an explicit prefix (`w:`). When the
+    // root uses the default namespace, reuse any in-scope non-empty prefix
+    // bound to the namespace so generated `w:val`-style attributes stay
+    // qualified. Without one, attribute-bearing formatting cannot be read or
+    // written faithfully, so the document stays read-only.
+    let w_prefix = if root_prefix.is_empty() {
+        root.namespaces()
+            .find(|namespace| namespace.name().is_some() && namespace.uri() == WML_NS)
+            .and_then(|namespace| namespace.name())
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        root_prefix
+    };
+
+    let mut reasons: Vec<ReadOnlyReason> = Vec::new();
+    if w_prefix.is_empty() {
+        push_reason(
+            &mut reasons,
+            ReadOnlyReason::UnsupportedStructure(
+                "w:document: no XML prefix is bound to the WordprocessingML namespace".to_string(),
+            ),
+        );
+    }
+    let mut body_node: Option<Node<'_, '_>> = None;
+    for child in root.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                push_reason(
+                    &mut reasons,
+                    ReadOnlyReason::UnsupportedStructure(
+                        "w:document: non-whitespace text outside w:body".to_string(),
+                    ),
+                );
+            }
+        } else if child.is_element() {
+            if is_wml(child, "body") {
+                if body_node.is_some() {
+                    push_reason(
+                        &mut reasons,
+                        ReadOnlyReason::UnsupportedStructure(
+                            "w:document: multiple w:body elements".to_string(),
+                        ),
+                    );
+                } else {
+                    body_node = Some(child);
+                }
+            } else {
+                push_reason(
+                    &mut reasons,
+                    ReadOnlyReason::UnsupportedElement(format!(
+                        "w:document/{}",
+                        raw_qname(xml, child)
+                    )),
+                );
+            }
+        }
+    }
+    let Some(body) = body_node else {
+        if reasons.is_empty() {
+            return Err(invalid_document("missing w:body"));
+        }
+        // A valid WordprocessingML root whose only body wrapper is outside the
+        // slice (for example mc:AlternateContent) stays read-only instead of
+        // being misreported as a structurally invalid document.
+        return Ok(ParsedDocument {
+            reasons,
+            editable: None,
+        });
+    };
+    let editable = parse_body(xml, body, &w_prefix, &mut reasons)?;
+    if reasons.is_empty() {
+        Ok(ParsedDocument {
+            reasons,
+            editable: Some(editable),
+        })
+    } else {
+        Ok(ParsedDocument {
+            reasons,
+            editable: None,
+        })
+    }
+}
+
+fn parse_body(
+    xml: &str,
+    body: Node<'_, '_>,
+    w_prefix: &str,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<EditableDocument, OpenError> {
+    check_prefix_binding(body, w_prefix, "w:body", reasons);
+    let body_raw = &xml[body.range()];
+    let (body_open, body_qname) = opening_tag(body_raw).ok_or_else(|| OpenError::InvalidXml {
+        part: DOCUMENT_PART.to_string(),
+        detail: "could not locate the w:body opening tag".to_string(),
+    })?;
+    if body_raw.trim_end().ends_with("/>") {
+        // Normalize a self-closing `w:body` into an explicit opening tag and
+        // synthesize its closing tag, so a later paragraph insertion renders a
+        // valid body. A no-edit save still returns the original input bytes.
+        let head = format!("{}{body_open}", &xml[..body.range().start]);
+        let tail = format!("</{body_qname}>{}", &xml[body.range().end..]);
+        return Ok(EditableDocument {
+            w_prefix: w_prefix.to_string(),
+            head,
+            prefixes: Vec::new(),
+            paragraphs: Vec::new(),
+            tail,
+            changed: false,
+        });
+    }
+    let content_start = body.range().start + body_open.len();
+    let close_relative = body_raw
+        .rfind("</")
+        .ok_or_else(|| invalid_document("w:body is missing its closing tag"))?;
+    let content_end = body.range().start + close_relative;
+    if content_start > content_end || content_end > xml.len() {
+        return Err(invalid_document("w:body content bounds are invalid"));
+    }
+
+    let element_total = body.children().filter(Node::is_element).count();
+    let mut element_index = 0usize;
+    let mut paragraph_index = 0usize;
+    let mut paragraphs: Vec<Paragraph> = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut last_paragraph_end: Option<usize> = None;
+    let mut seen_section = false;
+
+    for child in body.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(
+                        "w:body: non-whitespace text outside a paragraph".to_string(),
+                    ),
+                );
+            }
+            continue;
+        }
+        if !child.is_element() {
+            // Comments and processing instructions between body elements are
+            // preserved verbatim by the raw prefix/tail slices.
+            continue;
+        }
+        let is_last = element_index + 1 == element_total;
+        element_index += 1;
+        if is_wml(child, "p") {
+            if seen_section {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(
+                        "w:body: paragraph follows w:sectPr".to_string(),
+                    ),
+                );
+            }
+            let prefix_start = last_paragraph_end.unwrap_or(content_start);
+            if prefix_start <= child.range().start {
+                prefixes.push(xml[prefix_start..child.range().start].to_string());
+            } else {
+                prefixes.push(String::new());
+            }
+            paragraphs.push(parse_paragraph(
+                xml,
+                child,
+                w_prefix,
+                paragraph_index,
+                reasons,
+            )?);
+            last_paragraph_end = Some(child.range().end);
+            paragraph_index += 1;
+        } else if is_wml(child, "sectPr") {
+            if !is_last {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(
+                        "w:body: w:sectPr must be the final body element".to_string(),
+                    ),
+                );
+            }
+            if seen_section {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(
+                        "w:body: multiple w:sectPr elements".to_string(),
+                    ),
+                );
+            }
+            seen_section = true;
+            inspect_section(xml, child, reasons);
+        } else {
+            push_child_reason(reasons, "w:body", xml, child);
+        }
+    }
+
+    let tail_start = last_paragraph_end.unwrap_or(content_start);
+    let tail = xml[tail_start..].to_string();
+    let head = xml[..content_start].to_string();
+    if prefixes.len() != paragraphs.len() {
+        return Err(invalid_document("paragraph prefix bookkeeping mismatch"));
+    }
+    Ok(EditableDocument {
+        w_prefix: w_prefix.to_string(),
+        head,
+        prefixes,
+        paragraphs,
+        tail,
+        changed: false,
+    })
+}
+
+fn parse_paragraph(
+    xml: &str,
+    paragraph: Node<'_, '_>,
+    w_prefix: &str,
+    paragraph_index: usize,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<Paragraph, OpenError> {
+    let raw = xml[paragraph.range()].to_string();
+    let (open_tag, qname) = opening_tag(&raw).ok_or_else(|| OpenError::InvalidXml {
+        part: DOCUMENT_PART.to_string(),
+        detail: format!("could not locate paragraph {paragraph_index} opening tag"),
+    })?;
+    let location = format!("w:p[{paragraph_index}]");
+    check_prefix_binding(paragraph, w_prefix, &location, reasons);
+    let mut ppr_raw = None;
+    let mut style_id = None;
+    let mut runs = Vec::new();
+    let mut run_index = 0usize;
+    let mut element_seen = false;
+
+    for child in paragraph.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}: non-whitespace text is not inside w:r/w:t"
+                    )),
+                );
+            }
+            continue;
+        }
+        if !child.is_element() {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{location}: comments and processing instructions inside a paragraph are not supported"
+                )),
+            );
+            continue;
+        }
+        if is_wml(child, "pPr") {
+            if element_seen {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}: w:pPr must be the first element"
+                    )),
+                );
+            }
+            if ppr_raw.is_some() {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}: multiple w:pPr elements"
+                    )),
+                );
+            }
+            inspect_ppr(xml, child, &location, reasons);
+            if ppr_raw.is_none() {
+                style_id = paragraph_style_id(child);
+                ppr_raw = Some(xml[child.range()].to_string());
+            }
+        } else if is_wml(child, "r") {
+            runs.push(parse_run(
+                xml, child, w_prefix, &location, run_index, reasons,
+            )?);
+            run_index += 1;
+        } else {
+            push_child_reason(reasons, &location, xml, child);
+        }
+        element_seen = true;
+    }
+
+    Ok(Paragraph {
+        open_tag,
+        qname,
+        ppr_raw,
+        style_id,
+        runs,
+        raw,
+        dirty: false,
+    })
+}
+
+fn paragraph_style_id(ppr: Node<'_, '_>) -> Option<String> {
+    for child in ppr.children().filter(Node::is_element) {
+        if is_wml(child, "pStyle") {
+            return child.attribute((WML_NS, "val")).map(str::to_string);
+        }
+    }
+    None
+}
+
+fn parse_run(
+    xml: &str,
+    run: Node<'_, '_>,
+    w_prefix: &str,
+    paragraph_location: &str,
+    run_index: usize,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<Run, OpenError> {
+    let raw = xml[run.range()].to_string();
+    let (open_tag, qname) = opening_tag(&raw).ok_or_else(|| OpenError::InvalidXml {
+        part: DOCUMENT_PART.to_string(),
+        detail: format!("could not locate run {run_index} opening tag"),
+    })?;
+    let location = format!("{paragraph_location}/w:r[{run_index}]");
+    check_prefix_binding(run, w_prefix, &location, reasons);
+    let mut rpr_raw = None;
+    let mut style = RunStyle::default();
+    let mut items: Vec<RunItem> = Vec::new();
+    let mut element_seen = false;
+
+    for child in run.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}: non-whitespace text directly inside w:r"
+                    )),
+                );
+            }
+            continue;
+        }
+        if !child.is_element() {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{location}: comments and processing instructions inside a run are not supported"
+                )),
+            );
+            continue;
+        }
+        if is_wml(child, "rPr") {
+            if element_seen {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}: w:rPr must be the first element"
+                    )),
+                );
+            }
+            if rpr_raw.is_some() {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}: multiple w:rPr elements"
+                    )),
+                );
+            }
+            inspect_rpr(xml, child, &location, reasons);
+            if rpr_raw.is_none() {
+                style = parse_run_style(child);
+                rpr_raw = Some(xml[child.range()].to_string());
+            }
+        } else if is_wml(child, "t") {
+            parse_text_node(xml, child, &location, &mut items, reasons);
+        } else if is_wml(child, "tab") {
+            reject_attributes(xml, child, &location, reasons);
+            items.push(RunItem::Tab);
+        } else if is_wml(child, "br") || is_wml(child, "cr") {
+            reject_attributes(xml, child, &location, reasons);
+            items.push(RunItem::Break);
+        } else {
+            push_child_reason(reasons, &location, xml, child);
+        }
+        element_seen = true;
+    }
+
+    Ok(Run {
+        open_tag,
+        qname,
+        rpr_raw,
+        items,
+        style,
+        raw,
+        dirty: false,
+    })
+}
+
+fn parse_text_node(
+    xml: &str,
+    node: Node<'_, '_>,
+    location: &str,
+    items: &mut Vec<RunItem>,
+    reasons: &mut Vec<ReadOnlyReason>,
+) {
+    let text_location = format!("{location}/w:t");
+    let mut text = String::new();
+    for child in node.children() {
+        if child.is_text() {
+            text.push_str(child.text().unwrap_or(""));
+        } else if child.is_element() {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedElement(format!(
+                    "{text_location}: nested element {}",
+                    raw_qname(xml, child)
+                )),
+            );
+        } else {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{text_location}: comment or processing instruction inside text"
+                )),
+            );
+        }
+    }
+    for attribute in node.attributes() {
+        if attribute.namespace() == Some(XML_NS) && attribute.name() == "space" {
+            let value = attribute.value();
+            if value != "preserve" && value != "default" {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedProperty(format!(
+                        "{text_location}: xml:space={value:?} is not supported"
+                    )),
+                );
+            }
+        } else {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedProperty(format!(
+                    "{text_location}: unexpected attribute {}",
+                    attribute.name()
+                )),
+            );
+        }
+    }
+
+    let leading_or_trailing_space =
+        text.chars().next().is_some_and(is_xml_ws) || text.chars().last().is_some_and(is_xml_ws);
+    let effective_space = effective_xml_space(node);
+    if leading_or_trailing_space && effective_space != Some("preserve") {
+        push_reason(
+            reasons,
+            ReadOnlyReason::AmbiguousWhitespace(format!(
+                "{text_location}: leading/trailing whitespace without xml:space=\"preserve\""
+            )),
+        );
+    }
+    if text
+        .chars()
+        .any(|character| matches!(character, '\t' | '\n' | '\r'))
+    {
+        push_reason(
+            reasons,
+            ReadOnlyReason::AmbiguousWhitespace(format!(
+                "{text_location}: literal tab/newline inside w:t; use w:tab/w:br whitespace nodes"
+            )),
+        );
+    }
+    if !text.is_empty() {
+        items.push(RunItem::Text(text));
+    }
+}
+
+fn effective_xml_space<'a, 'input>(node: Node<'a, 'input>) -> Option<&'a str> {
+    let mut current = Some(node);
+    while let Some(candidate) = current {
+        if candidate.is_element() {
+            if let Some(value) = candidate.attribute((XML_NS, "space")) {
+                return Some(value);
+            }
+        }
+        current = candidate.parent();
+    }
+    None
+}
+
+fn reject_attributes(
+    xml: &str,
+    node: Node<'_, '_>,
+    location: &str,
+    reasons: &mut Vec<ReadOnlyReason>,
+) {
+    if node.attributes().next().is_some() {
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedProperty(format!(
+                "{location}/{}: attributes on whitespace nodes are not supported",
+                raw_qname(xml, node)
+            )),
+        );
+    }
+}
+
+fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
+    let mut style = RunStyle::default();
+    for child in rpr.children().filter(Node::is_element) {
+        if child.tag_name().namespace() != Some(WML_NS) {
+            continue;
+        }
+        match child.tag_name().name() {
+            "rStyle" => style.run_style = wml_val(child).map(str::to_string),
+            "b" => style.bold = on_off_property(child),
+            "i" => style.italic = on_off_property(child),
+            "strike" => style.strike = on_off_property(child),
+            "u" => {
+                style.underline = !matches!(
+                    wml_val(child),
+                    Some(value) if value.eq_ignore_ascii_case("none")
+                );
+            }
+            "color" => style.color = wml_val(child).map(str::to_string),
+            "sz" => {
+                style.size_half_points = wml_val(child).and_then(|value| value.parse::<u32>().ok());
+            }
+            "rFonts" => {
+                style.fonts = RunFonts {
+                    ascii: wml_attr(child, "ascii").map(str::to_string),
+                    h_ansi: wml_attr(child, "hAnsi").map(str::to_string),
+                    east_asia: wml_attr(child, "eastAsia").map(str::to_string),
+                    complex_script: wml_attr(child, "cs").map(str::to_string),
+                };
+            }
+            _ => {}
+        }
+    }
+    style
+}
+
+fn wml_val<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    node.attribute((WML_NS, "val"))
+}
+
+fn wml_attr<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attribute((WML_NS, name))
+}
+
+fn on_off_property(node: Node<'_, '_>) -> bool {
+    wml_val(node).is_none_or(|value| !crate::package::is_false_value(value))
+}
+
+fn inspect_rpr(xml: &str, rpr: Node<'_, '_>, location: &str, reasons: &mut Vec<ReadOnlyReason>) {
+    for child in rpr.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}/w:rPr: non-whitespace text"
+                    )),
+                );
+            }
+        } else if child.is_element() {
+            let tag = child.tag_name();
+            if tag.namespace() == Some(WML_NS) && is_tracked_change_name(tag.name()) {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::TrackedChanges(format!(
+                        "{location}/w:rPr/{}",
+                        raw_qname(xml, child)
+                    )),
+                );
+            }
+            // Other formatting children are preserved verbatim in rpr_raw.
+        } else {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{location}/w:rPr: comment or processing instruction"
+                )),
+            );
+        }
+    }
+}
+
+fn inspect_ppr(
+    xml: &str,
+    ppr: Node<'_, '_>,
+    paragraph_location: &str,
+    reasons: &mut Vec<ReadOnlyReason>,
+) {
+    let location = format!("{paragraph_location}/w:pPr");
+    for child in ppr.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                push_reason(
+                    reasons,
+                    ReadOnlyReason::UnsupportedStructure(format!(
+                        "{location}: non-whitespace text"
+                    )),
+                );
+            }
+            continue;
+        }
+        if !child.is_element() {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedStructure(format!(
+                    "{location}: comment or processing instruction"
+                )),
+            );
+            continue;
+        }
+        let tag = child.tag_name();
+        let qname = raw_qname(xml, child);
+        if tag.namespace() != Some(WML_NS) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedProperty(format!("{location}/{qname}")),
+            );
+            continue;
+        }
+        let name = tag.name();
+        if name == "rPr" {
+            inspect_rpr(xml, child, &location, reasons);
+        } else if is_tracked_change_name(name) {
+            push_reason(
+                reasons,
+                ReadOnlyReason::TrackedChanges(format!("{location}/{qname}")),
+            );
+        } else if ALLOWED_PPR_CHILDREN.contains(&name) {
+            // Preserved verbatim in ppr_raw.
+        } else {
+            push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedProperty(format!("{location}/{qname}")),
+            );
+        }
+    }
+}
+
+fn inspect_section(xml: &str, section: Node<'_, '_>, reasons: &mut Vec<ReadOnlyReason>) {
+    for descendant in section.descendants().skip(1) {
+        if !descendant.is_element() {
+            continue;
+        }
+        let tag = descendant.tag_name();
+        if tag.namespace() != Some(WML_NS) {
+            continue;
+        }
+        match tag.name() {
+            "headerReference" | "footerReference" => push_reason(
+                reasons,
+                ReadOnlyReason::UnsupportedElement(format!(
+                    "w:sectPr/{}",
+                    raw_qname(xml, descendant)
+                )),
+            ),
+            name if is_tracked_change_name(name) => push_reason(
+                reasons,
+                ReadOnlyReason::TrackedChanges(format!("w:sectPr/{}", raw_qname(xml, descendant))),
+            ),
+            _ => {}
+        }
+    }
+}
+
+fn push_child_reason(
+    reasons: &mut Vec<ReadOnlyReason>,
+    location: &str,
+    xml: &str,
+    child: Node<'_, '_>,
+) {
+    let qname = raw_qname(xml, child);
+    let tag = child.tag_name();
+    if tag.namespace() == Some(WML_NS) && is_tracked_change_name(tag.name()) {
+        push_reason(
+            reasons,
+            ReadOnlyReason::TrackedChanges(format!("{location}/{qname}")),
+        );
+    } else {
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedElement(format!("{location}/{qname}")),
+        );
+    }
+}
+
+fn is_tracked_change_name(name: &str) -> bool {
+    matches!(name, "ins" | "del" | "moveFrom" | "moveTo") || name.ends_with("Change")
+}
+
+fn is_wml(node: Node<'_, '_>, local: &str) -> bool {
+    node.is_element()
+        && node.tag_name().namespace() == Some(WML_NS)
+        && node.tag_name().name() == local
+}
+
+/// Reject a body/paragraph/run element whose in-scope binding for the prefix
+/// used to generate WordprocessingML has been shadowed by a descendant
+/// namespace declaration. Generated tags and `w:`-style attributes would then
+/// land in a foreign namespace instead of WordprocessingML.
+fn check_prefix_binding(
+    node: Node<'_, '_>,
+    w_prefix: &str,
+    location: &str,
+    reasons: &mut Vec<ReadOnlyReason>,
+) {
+    if !w_prefix.is_empty() && node.lookup_namespace_uri(Some(w_prefix)) != Some(WML_NS) {
+        push_reason(
+            reasons,
+            ReadOnlyReason::UnsupportedStructure(format!(
+                "{location}: XML prefix {w_prefix:?} is shadowed and does not bind the WordprocessingML namespace"
+            )),
+        );
+    }
+}
+
+fn is_xml_ws(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\n' | '\r')
+}
+
+fn raw_qname(xml: &str, node: Node<'_, '_>) -> String {
+    let raw = &xml[node.range()];
+    if let Some(rest) = raw.strip_prefix('<') {
+        let end = rest
+            .find(|character: char| {
+                character.is_whitespace() || character == '>' || character == '/'
+            })
+            .unwrap_or(rest.len());
+        if end > 0 {
+            return rest[..end].to_string();
+        }
+    }
+    node.tag_name().name().to_string()
+}
