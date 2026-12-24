@@ -176,7 +176,8 @@ describe('root identity binding', () => {
 		expect(canonicalStableId(1.5)).toBeNull();
 	});
 
-	it('binds same-named spaces by stable id; origin and account also distinguish', () => {
+	it('binds same-named spaces by stable id and isolates each identity axis', () => {
+		const baseline = makeBinding();
 		const spaceTen = makeBinding({ spaceId: '10' });
 		const spaceEleven = makeBinding({ spaceId: '11' });
 		expect(rootBindingKey(spaceTen)).not.toBe(rootBindingKey(spaceEleven));
@@ -189,6 +190,33 @@ describe('root identity binding', () => {
 		const otherAccount = makeBinding({ accountId: '42' });
 		expect(new Set([spaceTen, otherOrigin, otherAccount].map(rootBindingKey)).size).toBe(3);
 		expect(new Set([spaceTen, otherOrigin, otherAccount].map(rootDirectoryName)).size).toBe(3);
+
+		// Isolated single-axis checks: hold every other identity field at the
+		// baseline so omitting one field from derivation cannot be masked by
+		// another field changing at the same time.
+		const originOnly = makeBinding({ origin: 'https://other.example.test' });
+		expect(originOnly).toEqual({ ...baseline, serverOrigin: 'https://other.example.test' });
+		expect(rootBindingKey(originOnly)).not.toBe(rootBindingKey(baseline));
+		expect(rootDirectoryName(originOnly)).not.toBe(rootDirectoryName(baseline));
+		expect(suggestRootPath('C:\\Users\\ada\\Setjoin', originOnly)).not.toBe(
+			suggestRootPath('C:\\Users\\ada\\Setjoin', baseline),
+		);
+
+		const accountOnly = makeBinding({ accountId: '42' });
+		expect(accountOnly).toEqual({ ...baseline, accountId: '42' });
+		expect(rootBindingKey(accountOnly)).not.toBe(rootBindingKey(baseline));
+		expect(rootDirectoryName(accountOnly)).not.toBe(rootDirectoryName(baseline));
+		expect(suggestRootPath('C:\\Users\\ada\\Setjoin', accountOnly)).not.toBe(
+			suggestRootPath('C:\\Users\\ada\\Setjoin', baseline),
+		);
+
+		const spaceOnly = makeBinding({ spaceId: '10' });
+		expect(spaceOnly).toEqual({ ...baseline, spaceId: '10', rootObject: { kind: 'space', id: '10' } });
+		expect(rootBindingKey(spaceOnly)).not.toBe(rootBindingKey(baseline));
+		expect(rootDirectoryName(spaceOnly)).not.toBe(rootDirectoryName(baseline));
+		expect(suggestRootPath('C:\\Users\\ada\\Setjoin', spaceOnly)).not.toBe(
+			suggestRootPath('C:\\Users\\ada\\Setjoin', baseline),
+		);
 	});
 
 	it('derives a stable, name-independent directory name and suggested path', () => {
@@ -1621,6 +1649,19 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 			file(101, 'Budget.xlsx', null, { sizeBytes: 1000, headVersionId: 900, contentSha256: 'budget-sha' }),
 			file(102, 'Restricted.xlsx', null, { sizeBytes: 5000, capabilities: ['read_metadata', 'preview'] }),
 		];
+		const spaceBNodes = [
+			file(201, 'Budget.xlsx', null, {
+				spaceId: rootB.spaceId,
+				sizeBytes: 1000,
+				headVersionId: 901,
+				contentSha256: 'budget-b-sha',
+			}),
+			file(202, 'Restricted.xlsx', null, {
+				spaceId: rootB.spaceId,
+				sizeBytes: 5000,
+				capabilities: ['read_metadata', 'preview'],
+			}),
+		];
 
 		// Space 7 fits (1200 free > 1000 needed); restricted content is excluded.
 		const selectedA = preflightRootSelection(
@@ -1653,7 +1694,7 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 		const wrongIdentity = preflightRootSelection(
 			makeRequest({
 				space: financeB,
-				nodes: sharedNodes,
+				nodes: spaceBNodes,
 				target: makeDirectory([ROOT_MARKER_FILE_NAME, 'Budget.xlsx'], {
 					path: targetA,
 					canonicalPath: targetA,
@@ -1664,9 +1705,95 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 		);
 		expect(wrongIdentity.ok).toBe(false);
 		expect(codes(wrongIdentity)).toContain('root-bound-to-other-identity');
+		expect(codes(wrongIdentity)).not.toContain('snapshot-integrity');
 		expect(wrongIdentity.downloads).toEqual([]);
 		expect(wrongIdentity.marker).toBeNull();
 		expect(wrongIdentity.existingDataPreserved).toBe(true);
+
+		// Space 8 with its own matching snapshot nodes selects into its own
+		// derived root alongside the already-registered space 7 root.
+		const knownRootA: KnownRoot = { managerId: MANAGER, binding: rootA, path: targetA };
+		const selectedB = preflightRootSelection(
+			makeRequest({
+				space: financeB,
+				nodes: spaceBNodes,
+				target: makeTarget({ path: targetB, canonicalPath: targetB }),
+				knownRoots: [knownRootA],
+				capacity: { freeBytes: 1200 },
+			}),
+		);
+		expect(selectedB.ok).toBe(true);
+		expect(selectedB.binding).toEqual(rootB);
+		expect(selectedB.targetPath).toBe(targetB);
+		expect(selectedB.suggestedDirectoryName).toBe(rootDirectoryName(rootB));
+		expect(selectedB.suggestedDirectoryName).not.toBe(selectedA.suggestedDirectoryName);
+		expect(rootDirectoryName(rootB)).not.toBe(rootDirectoryName(rootA));
+		expect(selectedB.downloads).toEqual([
+			{
+				nodeId: 201,
+				spaceId: '8',
+				relPath: 'Budget.xlsx',
+				headVersionId: 901,
+				contentSha256: 'budget-b-sha',
+				bytes: 1000,
+			},
+		]);
+		expect(selectedB.excluded.map((e) => [e.nodeId, e.reason])).toEqual([[202, 'download-not-granted']]);
+		expect(selectedB.storage).toMatchObject({ requiredBytes: 1000, shortfallBytes: 0, affectedFiles: [] });
+		const writtenMarkerB = selectedB.marker as RootMarker;
+		expect(writtenMarkerB.binding).toEqual(rootB);
+		expect(rootBindingKey(writtenMarkerB.binding)).not.toBe(rootBindingKey(writtenMarker.binding));
+
+		const knownRoots: KnownRoot[] = [
+			knownRootA,
+			{ managerId: MANAGER, binding: rootB, path: targetB },
+		];
+		const knownRootsBefore = JSON.stringify(knownRoots);
+
+		// A conflicting selection against both registered roots is refused and
+		// leaves both registrations untouched.
+		const conflictingBoth = preflightRootSelection(
+			makeRequest({
+				space: financeB,
+				nodes: spaceBNodes,
+				target: makeDirectory([ROOT_MARKER_FILE_NAME, 'Budget.xlsx'], {
+					path: targetA,
+					canonicalPath: targetA,
+					rootMarker: { state: 'present', value: writtenMarker },
+				}),
+				knownRoots,
+				capacity: { freeBytes: 1200 },
+			}),
+		);
+		expect(conflictingBoth.ok).toBe(false);
+		expect(codes(conflictingBoth)).toContain('root-bound-to-other-identity');
+		expect(conflictingBoth.existingDataPreserved).toBe(true);
+		expect(conflictingBoth.marker).toBeNull();
+		expect(conflictingBoth.downloads).toEqual([]);
+
+		// A nested selection inside B's root is refused while both roots stay
+		// registered.
+		const nestedTargetB = `${targetB}\\Invoices`;
+		const nestedB = preflightRootSelection(
+			makeRequest({
+				space: financeB,
+				nodes: spaceBNodes,
+				target: makeTarget({ path: nestedTargetB, canonicalPath: nestedTargetB }),
+				knownRoots,
+				capacity: { freeBytes: 1200 },
+			}),
+		);
+		expect(nestedB.ok).toBe(false);
+		expect(codes(nestedB)).toContain('nested-root');
+		expect(nestedB.existingDataPreserved).toBe(true);
+		expect(nestedB.marker).toBeNull();
+		expect(nestedB.downloads).toEqual([]);
+
+		expect(JSON.stringify(knownRoots)).toBe(knownRootsBefore);
+		expect(knownRoots.map((entry) => [entry.binding, entry.path])).toEqual([
+			[rootA, targetA],
+			[rootB, targetB],
+		]);
 
 		// A child/sibling directory inside A's selected root is nested and refused.
 		const nestedTarget = `${targetA}\\Invoices`;
