@@ -602,7 +602,11 @@
 		reconciling = true;
 		try {
 			const res = await adminStorageDRScanReconcile(scan.id);
-			if (!mounted || owner !== scope || !hasPermission($adminPermissions, 'system.config')) return;
+			if (!mounted || owner !== scope) return;
+			if (!hasPermission($adminPermissions, 'system.config')) {
+				pendingReconcileScan = null;
+				return;
+			}
 			pendingReconcileScan = null;
 			confirmedTerminalScans.delete(scan.id);
 			await loadScans();
@@ -614,7 +618,11 @@
 			}
 			showToast(`Re-imported ${res.reimported} objects.`);
 		} catch (e) {
-			if (!mounted || owner !== scope || !hasPermission($adminPermissions, 'system.config')) return;
+			if (!mounted || owner !== scope) return;
+			if (!hasPermission($adminPermissions, 'system.config')) {
+				pendingReconcileScan = null;
+				return;
+			}
 			scansError = parseError(e).message;
 			pendingReconcileScan = null;
 		} finally {
@@ -921,7 +929,7 @@
 						<p role="status">{t('admin.recovery_review.waiting')}</p>
 					{:else if detailsError}
 						<p role="alert">{detailsError}</p>
-						<Button variant="secondary" size="sm" onclick={() => showHistory(a)}>{t('common.retry')}</Button>
+						<Button variant="secondary" size="sm" onclick={() => showHistory(a, true)}>{t('common.retry')}</Button>
 					{:else if a.details && a.details.length > 0}
 						<details class="scan-details">
 							<summary>Show {a.details.length} details</summary>

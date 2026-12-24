@@ -1263,6 +1263,91 @@ describe('admin storage workflows', () => {
 		}
 	});
 
+	it('retries post-reconcile detail refresh when the scan already has cached details', async () => {
+		const refreshed = {
+			...completed, reimportedCount: 2,
+			details: [{ sha256: 'stale-detail', issue: 'orphaned', size: 12 }]
+		};
+		const finalDetail = {
+			...completed, reimportedCount: 2,
+			details: [{ sha256: 'fresh-detail', issue: 'missing', size: 24 }]
+		};
+		api.list.mockResolvedValueOnce([completed]).mockResolvedValue([refreshed]);
+		api.get
+			.mockRejectedValueOnce(new Error('detail unavailable'))
+			.mockResolvedValueOnce(finalDetail);
+		const rendered = await renderPage();
+		try {
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Details' }));
+			expect(screen.getByText('abc')).toBeInTheDocument();
+			expect(api.get).not.toHaveBeenCalled();
+
+			await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' }));
+			const dialog = await screen.findByRole('dialog');
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Reconcile' }));
+
+			await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1));
+			expect(api.get).toHaveBeenCalledWith(4);
+			await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Scan details unavailable.'));
+			expect(screen.queryByText('fresh-detail')).not.toBeInTheDocument();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+			expect(api.get).toHaveBeenNthCalledWith(2, 4);
+			expect(await screen.findByText('fresh-detail')).toBeInTheDocument();
+			expect(screen.queryByText('stale-detail')).not.toBeInTheDocument();
+			expect(screen.queryByText('Scan details unavailable.')).not.toBeInTheDocument();
+		} finally {
+			rendered.unmount();
+		}
+	});
+
+	it('closes the reconcile confirmation when system.config is revoked while reconcile settles', async () => {
+		const reconcile = deferred<{ reimported: number }>();
+		api.reconcile.mockReturnValue(reconcile.promise);
+		const rendered = await renderPage();
+		try {
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' }));
+			const dialog = await screen.findByRole('dialog');
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Reconcile' }));
+			await waitFor(() => expect(api.reconcile).toHaveBeenCalledWith(4));
+
+			setMailPermissions(['reports.read']);
+			await waitFor(() => expect(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' })).toBeDisabled());
+			reconcile.resolve({ reimported: 2 });
+
+			await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+			expect(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' })).toBeDisabled();
+			expect(api.list).toHaveBeenCalledTimes(1);
+		} finally {
+			rendered.unmount();
+		}
+	});
+
+	it('closes the reconcile confirmation when system.config is revoked and reconcile rejects', async () => {
+		const reconcile = deferred<{ reimported: number }>();
+		api.reconcile.mockReturnValue(reconcile.promise);
+		const rendered = await renderPage();
+		try {
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' }));
+			const dialog = await screen.findByRole('dialog');
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Reconcile' }));
+			await waitFor(() => expect(api.reconcile).toHaveBeenCalledWith(4));
+
+			setMailPermissions(['reports.read']);
+			await waitFor(() => expect(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' })).toBeDisabled());
+			reconcile.reject(new Error('reconcile failed'));
+
+			await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+			expect(screen.queryByText('reconcile failed')).not.toBeInTheDocument();
+		} finally {
+			rendered.unmount();
+		}
+	});
+
 	it('renders the independent recovery retry actions in zh', async () => {
 		setLocale('zh');
 		api.status.mockRejectedValueOnce(new Error('status down'));
