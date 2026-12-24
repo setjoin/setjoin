@@ -1083,6 +1083,84 @@ wave1_case!(
     }
 );
 
+// #924. The filter refines an authorized mailbox. It never supplies a grant.
+wave1_case!(all_mail_delegation_requires_a_live_read_grant, |e| {
+    let principal = e.token(e.a.user);
+    let account = e.b.mailbox.to_string();
+    let archive = fixture::message(&e.owner, e.b.mailbox, e.b.inbox, &[], false)
+        .await
+        .unwrap();
+    let trash: i64 = e
+        .owner
+        .query_one(
+            "SELECT id FROM tags WHERE mailbox_id=$1 AND name='Trash'",
+            &[&e.b.mailbox],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    fixture::message(&e.owner, e.b.mailbox, e.b.inbox, &[trash], false)
+        .await
+        .unwrap();
+    let query = json!(["Email/query", {"accountId":account,"filter":{"inAllMail":true}}, "q"]);
+    let direct = json!(["Email/get", {"accountId":account,"ids":[archive.to_string()],"properties":["id"]}, "g"]);
+    let read_page = json!(["Email/get", {
+        "accountId":account,
+        "#ids":{"resultOf":"q","name":"Email/query","path":"/ids"},
+        "properties":["id"]
+    }, "g"]);
+    let request = |get: &Value| {
+        json!({
+            "using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
+            "methodCalls":[query,get]
+        })
+        .to_string()
+    };
+    for phase in ["denied", "allowed", "revoked"] {
+        if phase == "allowed" {
+            e.grant(e.b.mailbox, e.a.user, e.b.user, "read").await;
+        } else if phase == "revoked" {
+            e.revoke(e.b.mailbox, e.a.user).await;
+        }
+        let allowed = phase == "allowed";
+        let before = e.audit_rows(e.b.mailbox).await;
+        let body = request(if allowed { &read_page } else { &direct });
+        let (status, raw, hit) = e.post(&principal, &body).await;
+        assert_eq!((status, hit), (200, false), "{phase}");
+        let response: Value = serde_json::from_str(&raw).unwrap();
+        let replies = response["methodResponses"].as_array().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0][2], "q");
+        assert_eq!(replies[1][2], "g");
+        if allowed {
+            let ids = [archive, e.b.inbox_only, e.b.two_labels].map(|id| id.to_string());
+            assert_eq!(replies[0][0], "Email/query");
+            assert_eq!(replies[0][1]["accountId"], account);
+            assert_eq!(replies[0][1]["total"], 3);
+            assert_eq!(replies[0][1]["position"], 0);
+            assert_eq!(replies[0][1]["ids"], json!(ids));
+            assert_eq!(replies[1][0], "Email/get");
+            assert_eq!(replies[1][1]["accountId"], account);
+            let list = replies[1][1]["list"].as_array().unwrap();
+            assert_eq!(list.len(), 3);
+            for (row, expected) in list.iter().zip(ids) {
+                assert_eq!(row["id"], expected);
+            }
+            assert_eq!(e.audit_rows(e.b.mailbox).await, before + 1);
+        } else {
+            for reply in replies {
+                assert_eq!(reply[0], "error");
+                assert_eq!(
+                    reply[1]["type"],
+                    "urn:ietf:params:jmap:error:accountNotFound"
+                );
+                assert!(reply[1].get("ids").is_none() && reply[1].get("list").is_none());
+            }
+            assert_eq!(e.audit_rows(e.b.mailbox).await, before);
+        }
+    }
+});
+
 wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
     let delegate_token = e.token(e.a.user);
     let target_mb = e.b.mailbox.to_string();
