@@ -38,6 +38,8 @@
 	let lastPageSize = $state(0);
 	let devicesExhausted = $state(false);
 	let duplicateDeviceCount = $state(0);
+	let devicesSnapshotTotal = $state<number | null>(null);
+	let devicesSnapshotPending = false;
 	let nextDevicesOffset = 0;
 	let seenDeviceIds = new SvelteSet<number>();
 	let devicesRequest = 0;
@@ -111,6 +113,10 @@
 			}
 			summary = next;
 			summaryLoadedAt = Date.now();
+			if (devicesSnapshotPending && next.total_devices !== null) {
+				devicesSnapshotTotal = next.total_devices;
+				devicesSnapshotPending = false;
+			}
 		} catch {
 			if (request !== summaryRequest) return;
 			summaryError = t('admin.updates.summary_failed');
@@ -125,9 +131,12 @@
 		const offset = reset ? 0 : nextDevicesOffset;
 		if (reset) {
 			devicesLoading = true;
+			loadingMore = false;
 			devicesError = '';
 			loadMoreError = '';
 			devicesExhausted = false;
+			devicesSnapshotTotal = null;
+			devicesSnapshotPending = true;
 		} else {
 			loadingMore = true;
 			loadMoreError = '';
@@ -161,6 +170,10 @@
 			if (reset) {
 				devices = unique;
 				devicesLoaded = true;
+				if (devicesSnapshotPending && !summaryLoading && !summaryError) {
+					devicesSnapshotTotal = summary?.total_devices ?? null;
+					devicesSnapshotPending = false;
+				}
 			} else {
 				devices = [...devices, ...unique];
 				devicesExhausted = parsed.length < PAGE_SIZE;
@@ -188,9 +201,14 @@
 		void loadDevices(true);
 	});
 
+	function refreshDevices() {
+		void loadSummary();
+		void loadDevices(true);
+	}
+
 	let hasMore = $derived.by(() => {
 		if (!devicesLoaded || devices.length === 0 || devicesExhausted) return false;
-		if (summary && summary.total_devices !== null) return devices.length < summary.total_devices;
+		if (devicesSnapshotTotal !== null) return devices.length < devicesSnapshotTotal;
 		return lastPageSize === PAGE_SIZE;
 	});
 
@@ -198,14 +216,22 @@
 		if (devices.length === 0) return '';
 		const from = 1;
 		const to = devices.length;
-		if (summary && summary.total_devices !== null) {
+		if (devicesSnapshotTotal !== null) {
+			const total = Math.max(devicesSnapshotTotal, devices.length);
 			return t('admin.updates.range_known', {
 				from: String(from),
 				to: String(to),
-				total: String(summary.total_devices),
+				total: String(total),
 			});
 		}
 		return t('admin.updates.range_unknown', { from: String(from), to: String(to) });
+	});
+
+	let summaryTotalMismatch = $derived.by(() => {
+		if (summary === null || summary.total_devices === null || devicesSnapshotTotal === null) {
+			return null;
+		}
+		return summary.total_devices !== devicesSnapshotTotal ? summary.total_devices : null;
 	});
 
 	function platformVariant(p: string): 'info' | 'accent' | 'success' | 'neutral' {
@@ -355,7 +381,14 @@
 		</div>
 	{/if}
 
-	<h2 class="sj-section-head">{t('admin.updates.devices')}</h2>
+	<div class="sj-devices-head">
+		<h2 class="sj-section-head">{t('admin.updates.devices')}</h2>
+		{#if devicesLoaded}
+			<Button variant="ghost" size="sm" onclick={refreshDevices} disabled={devicesLoading}>
+				{devicesLoading ? t('common.loading') : t('admin.updates.refresh_devices')}
+			</Button>
+		{/if}
+	</div>
 	<Card flush={true}>
 		{#snippet children()}
 			{#if devicesLoading && !devicesLoaded && devices.length === 0}
@@ -371,6 +404,11 @@
 				<EmptyState title={t('admin.updates.no_devices')} />
 			{:else if devices.length > 0}
 				<p class="sj-device-range" data-updates-range>{deviceRange}</p>
+				{#if summaryTotalMismatch !== null}
+					<p class="sj-device-range" data-updates-summary-total>
+						{t('admin.updates.total_devices')}: {summaryTotalMismatch}
+					</p>
+				{/if}
 				{#if duplicateDeviceCount > 0}
 					<p class="sj-device-range" data-updates-overlap>
 						{t('admin.updates.devices_overlap', { count: String(duplicateDeviceCount) })}
@@ -492,6 +530,13 @@
 		font-size: var(--text-lg);
 		font-weight: 600;
 		color: var(--text-primary);
+	}
+	.sj-devices-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: var(--space-2);
 	}
 	.sj-summary-grid {
 		display: grid;

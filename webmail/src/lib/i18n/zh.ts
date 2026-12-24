@@ -3041,6 +3041,7 @@ const zh: Record<string, string> = {
   "admin.updates.summary_stale": "正在显示过期的版本数据，上次成功读取汇总时间为 {time}。",
   "admin.updates.summary_failed": "无法加载版本数据。",
   "admin.updates.refresh_summary": "刷新汇总",
+  "admin.updates.refresh_devices": "刷新设备",
   "admin.updates.retry_summary": "重试汇总",
   "admin.updates.devices_failed": "无法加载设备列表。",
   "admin.updates.retry_devices": "重试设备列表",

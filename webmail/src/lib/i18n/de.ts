@@ -3185,6 +3185,7 @@ const de: Record<string, string> = {
   "admin.updates.summary_stale": "Anzeige veralteter Versionsdaten vom letzten erfolgreichen Zusammenfassungsabruf um {time}.",
   "admin.updates.summary_failed": "Versionsdaten konnten nicht geladen werden.",
   "admin.updates.refresh_summary": "Zusammenfassung aktualisieren",
+  "admin.updates.refresh_devices": "Geräte aktualisieren",
   "admin.updates.retry_summary": "Zusammenfassung erneut laden",
   "admin.updates.devices_failed": "Geräteliste konnte nicht geladen werden.",
   "admin.updates.retry_devices": "Geräteliste erneut laden",

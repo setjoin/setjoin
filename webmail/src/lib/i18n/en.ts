@@ -3169,6 +3169,7 @@ const en: Record<string, string> = {
   "admin.updates.summary_stale": "Showing stale version data from the last successful summary read at {time}.",
   "admin.updates.summary_failed": "Could not load version data.",
   "admin.updates.refresh_summary": "Refresh summary",
+  "admin.updates.refresh_devices": "Refresh devices",
   "admin.updates.retry_summary": "Retry summary",
   "admin.updates.devices_failed": "Could not load the device list.",
   "admin.updates.retry_devices": "Retry device list",

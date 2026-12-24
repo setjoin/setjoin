@@ -458,6 +458,93 @@ describe('client updates page', () => {
 		expect(screen.getByText('Showing 1–50 of 120')).toBeInTheDocument();
 	});
 
+	it('keeps the device range on its loaded snapshot when the summary total shrinks and refreshes the list from scratch', async () => {
+		let total = 51;
+		const deviceRequests: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(total));
+			deviceRequests.push(path);
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			const count = Math.max(0, Math.min(50, total - offset));
+			return response({
+				devices: Array.from({ length: count }, (_, index) => device(offset + index + 1)),
+				limit: 50,
+				offset,
+			});
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(await screen.findByText('Showing 1–50 of 51')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 51')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–51 of 51')).toBeInTheDocument();
+
+		total = 40;
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh summary' }));
+		await waitFor(() =>
+			expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('40')
+		);
+		expect(screen.getByText('Showing 1–51 of 51')).toBeInTheDocument();
+		expect(screen.queryByText('Showing 1–51 of 40')).not.toBeInTheDocument();
+		expect(container.querySelector('[data-updates-summary-total]')).toHaveTextContent('40');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh devices' }));
+		expect(await screen.findByText('Showing 1–40 of 40')).toBeInTheDocument();
+		expect(screen.queryByText('Device 51')).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+		expect(deviceRequests).toEqual([
+			'/admin/updates/devices?limit=50&offset=0',
+			'/admin/updates/devices?limit=50&offset=50',
+			'/admin/updates/devices?limit=50&offset=0',
+		]);
+	});
+
+	it('keeps Refresh devices usable after a short page and exposes newly reported devices after the summary grows', async () => {
+		let total = 51;
+		const deviceRequests: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(total));
+			deviceRequests.push(path);
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			const count = Math.max(0, Math.min(50, total - offset));
+			return response({
+				devices: Array.from({ length: count }, (_, index) => device(offset + index + 1)),
+				limit: 50,
+				offset,
+			});
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(await screen.findByText('Showing 1–50 of 51')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 51')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–51 of 51')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+
+		total = 60;
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh summary' }));
+		await waitFor(() =>
+			expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('60')
+		);
+		const refreshDevices = screen.getByRole('button', { name: 'Refresh devices' });
+		expect(refreshDevices).toBeEnabled();
+		await fireEvent.click(refreshDevices);
+		expect(await screen.findByText('Showing 1–50 of 60')).toBeInTheDocument();
+		expect(screen.queryByText('Device 51')).not.toBeInTheDocument();
+		expect(container.querySelector('[data-updates-summary-total]')).toBeNull();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 60')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–60 of 60')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+		expect(deviceRequests).toEqual([
+			'/admin/updates/devices?limit=50&offset=0',
+			'/admin/updates/devices?limit=50&offset=50',
+			'/admin/updates/devices?limit=50&offset=0',
+			'/admin/updates/devices?limit=50&offset=50',
+		]);
+	});
+
 	it('localizes the page controls and read-only scope in Chinese', async () => {
 		setLocale('zh');
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
