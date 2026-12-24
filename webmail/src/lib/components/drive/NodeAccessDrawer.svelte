@@ -82,7 +82,7 @@
 		return parts.length > 0 ? parts.join(', ') : null;
 	});
 	const trimmedRequestReason = $derived(requestReason.trim());
-	const showRequestTooShort = $derived(trimmedRequestReason.length > 0 && trimmedRequestReason.length < 8);
+	const showRequestTooShort = $derived(requestReason.length > 0 && trimmedRequestReason.length < 8);
 	const searchTrimmedLen = $derived(query.trim().length);
 
 	/** The drawer is non-modal on wide screens, but becomes an overlay below
@@ -514,7 +514,7 @@
 </div>
 
 <ConfirmDestructive open={revokeTarget !== null} title={t('drive.access.remove')} message={revokeTarget ? t('drive.access.revokeConfirmWithObject', { name: revokeTarget.subjectLabel, object: node.name }) : ''} confirmWord={revokeTarget?.subjectLabel ?? ''} confirmLabel={t('drive.access.remove')} busy={revokeBusy} error={mutationError} onConfirm={revoke} onCancel={() => (revokeTarget = null)} />
-<ConfirmDestructive open={inheritancePreview !== null} title={inheritancePreview?.requestedBreak ? t('drive.access.stopInheritance') : t('drive.access.resumeInheritance')} message={inheritancePreview ? `${node.name} — ${t('drive.access.inheritanceImpact', { nodes: String(inheritancePreview.affectedNodeCount), people: String(inheritancePreview.affectedPrincipalCount), offline: inheritancePreview.mayRemoveOfflineContent ? t('drive.access.offlineRemoval') : '' })}` : ''} confirmWord={node.name} confirmLabel={inheritancePreview?.requestedBreak ? t('drive.access.stopInheritance') : t('drive.access.resumeInheritance')} busy={inheritanceBusy} error={inheritanceError} onConfirm={applyInheritance} onCancel={() => (inheritancePreview = null)} />
+<ConfirmDestructive open={inheritancePreview !== null} title={inheritancePreview?.requestedBreak ? t('drive.access.stopInheritance') : t('drive.access.resumeInheritance')} message={inheritancePreview ? `${node.name} — ${t('drive.access.inheritanceImpact', { nodes: String(inheritancePreview.affectedNodeCount), people: String(inheritancePreview.affectedPrincipalCount), offline: inheritancePreview.mayRemoveOfflineContent ? t('drive.access.offlineRemoval') : '' })}` : ''} confirmWord={node.name} confirmLabel={inheritancePreview?.requestedBreak ? t('drive.access.stopInheritance') : t('drive.access.resumeInheritance')} busy={inheritanceBusy} error={inheritanceError} onConfirm={applyInheritance} onCancel={() => { inheritancePreview = null; inheritanceError = ''; }} />
 
 <style>
 	.nad { width: 384px; flex: 0 0 384px; min-width: 0; border-left: 1px solid var(--border-default); background: var(--surface-card); display: flex; flex-direction: column; height: 100%; }

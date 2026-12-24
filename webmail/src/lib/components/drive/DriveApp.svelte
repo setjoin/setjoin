@@ -307,6 +307,7 @@
 		quickView = null;
 		virtualAnchor = null;
 		selectedSpaceId = id;
+		listing = [];
 		currentFolderId = null;
 		currentFolderCapabilities = spaces.find((space) => space.id === id)?.rootCapabilities ?? [];
 		confirmedFolderTrail = [];
@@ -574,6 +575,7 @@
 	function toggleTrashView() {
 		fileVersionGen += 1;
 		deletedView = !deletedView;
+		listing = [];
 		trashedNoticeAction = false;
 		bannerNotice = '';
 		selectedFile = null;
