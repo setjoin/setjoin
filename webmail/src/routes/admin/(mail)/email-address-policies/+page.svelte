@@ -564,6 +564,8 @@
 	}
 
 	async function runMatchCount(pendingSeq?: number) {
+		if (pendingSeq !== undefined && pendingSeq !== matchSeq) return;
+		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
 		const seq = pendingSeq ?? ++matchSeq;
 		matchCounting = true;
 		matchCountError = '';
@@ -940,7 +942,10 @@
 		editorDirty = true;
 		overwriteConfirmed = false; // toggling either way needs explicit confirm on re-enable
 		clearPreview();
-		if (on) void runMatchCount();
+		if (on) {
+			if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
+			void runMatchCount();
+		}
 	}
 
 	function versionText(policy: EmailAddressPolicy): string {
