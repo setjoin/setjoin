@@ -246,7 +246,7 @@ export async function bootstrapLocale(l: Locale = detectLocale()): Promise<Local
  * If the translation value contains ICU MessageFormat syntax (`, plural,` or `, select,`),
  * it delegates to `formatMessage`. Otherwise, simple `{param}` string replacement is used.
  */
-export function t(key: string, params?: Record<string, string>): string {
+export function t(key: string, params?: Record<string, string | number>): string {
 	// Reading the runes proxy makes every Svelte render-site reactive without a
 	// destructive root-wide keyed remount.
 	const bundle = i18nRuntime.catalog;
@@ -258,7 +258,7 @@ export function t(key: string, params?: Record<string, string>): string {
 			text = formatMessage(text, params as Record<string, unknown>);
 		} else {
 			for (const [k, v] of Object.entries(params)) {
-				text = text.replaceAll(`{${k}}`, v);
+				text = text.replaceAll(`{${k}}`, String(v));
 			}
 		}
 	}

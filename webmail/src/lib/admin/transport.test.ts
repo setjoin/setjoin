@@ -116,8 +116,8 @@ describe('admin transport ownership boundaries', () => {
 		const publicExports = [...directExports, ...compatibilityExports];
 		// #778 replaces seven updater types and seven actions with one typed read,
 		// and retires adminOfficeAppInstall from the admin client surface.
-		expect(publicExports).toHaveLength(396);
-		expect(new Set(publicExports).size).toBe(396);
+		expect(publicExports).toHaveLength(401);
+		expect(new Set(publicExports).size).toBe(401);
 		expect(publicExports).toEqual(expect.arrayContaining(['SystemVersion', 'adminSystemVersion']));
 		expect(publicExports).not.toContain('adminOfficeAppInstall');
 		expect(publicExports.filter(name => /^(?:admin)?Upgrade/.test(name))).toEqual([]);

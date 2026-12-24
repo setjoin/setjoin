@@ -49,10 +49,15 @@ import {
   adminPreviewEAPolicy,
   adminUpdateGroupMappings,
   adminIdentitySources,
+  adminIdentitySourcesPage,
   adminIdentityPeople,
+  adminIdentityPeoplePage,
   adminIdentityConflicts,
+  adminIdentityConflictsPage,
   adminIdentityTransitions,
+  adminIdentityTransitionsPage,
   adminIdentityEvents,
+  adminIdentityEventsPage,
   adminIdentitySourceDetail,
   adminIdentitySourcePlan,
   adminIdentitySourceApply,
@@ -315,27 +320,38 @@ describe("admin client", () => {
   });
 
   it("Exchange comparison clients exercise every read, transition, evidence, publish, and deletion contract", async () => {
-    const mockFetch = vi
-      .fn()
-      .mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true }),
-      });
+    // The assessment reducers return database column names for writes.
+    // Only GET projections are camelCase.
+    const project = { id: 11, domainId: 7, name: "Migration", state: "active" };
+    const run = { id: 12, projectId: 11, generation: 3, state: "partial" };
+    const digest = "a".repeat(64);
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ registryVersion: 1, sourceDigest: digest, capabilities: [], supportCells: [] }))
+      .mockResolvedValueOnce(Response.json([project]))
+      .mockResolvedValueOnce(Response.json({ id: 11, domain_id: 7 }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json([run]))
+      .mockResolvedValueOnce(Response.json({ id: 12, project_id: 11, generation: 3 }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ id: 12, project_id: 11, generation: 4, state: "ready" }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, capability_id: "calendar", decision: "accepted", outcome_mapping: "native" }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, kind: "completeness", subject_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, run_generation: 5, projection_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ claims: [{ run_id: 12 }], attestations: [], evidence: [], publications: [] }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, projection_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ project_id: 11, run_id: 12, artifact_id: null, scope: "run" }, { status: 202 }));
     vi.stubGlobal("fetch", mockFetch);
     await adminExchangeRegistry();
-    await adminExchangeProjects();
-    await adminCreateExchangeProject({ domainId: 7, name: "Migration" });
-    await adminExchangeRuns(11);
-    await adminCreateExchangeRun(11, {
+    expect(await adminExchangeProjects()).toEqual([project]);
+    expect(await adminCreateExchangeProject({ domainId: 7, name: "Migration" })).toEqual({ id: 11, domain_id: 7 });
+    expect(await adminExchangeRuns(11)).toEqual([run]);
+    expect(await adminCreateExchangeRun(11, {
       supportCellId: "cell",
       supportCellDigest: "digest",
       registryVersion: 1,
       registryDigest: "registry",
       catalogVersion: 1,
       collectorVersion: "1.0.0",
-    });
-    await adminExchangeTransitionRun(12, 3, "collecting");
+    })).toEqual({ id: 12, project_id: 11, generation: 3 });
+    expect(await adminExchangeTransitionRun(12, 3, "ready")).toEqual({ id: 12, project_id: 11, generation: 4 });
     await adminExchangeDecision(12, {
       expectedGeneration: 4,
       capabilityId: "calendar",
@@ -344,13 +360,13 @@ describe("admin client", () => {
       reason: "兼容性已验证",
     });
     await adminExchangeAttest(12, {
-      kind: "operator",
-      subjectDigest: "subject",
+      kind: "completeness",
+      subjectDigest: digest,
       statement: { verified: true },
     });
     await adminExchangeResolveClaims(12, 5);
     await adminExchangeAudit(12);
-    await adminExchangePublish(12, "projection");
+    await adminExchangePublish(12, digest);
     await adminExchangeDelete(11, {
       scope: "run",
       runId: 12,
@@ -523,7 +539,7 @@ describe("admin client", () => {
     await expect(adminUserResetPassword(7, "newpass88")).rejects.toThrow("Request failed");
   });
 
-  it("identity v2 list clients preserve bounded items and normalize missing items", async () => {
+  it("identity v2 list clients preserve bounded items and reject missing items", async () => {
     const responses = [
       { items: [{ sourceKey: "legacy:ad" }] },
       { items: [{ userId: "42" }] },
@@ -548,7 +564,7 @@ describe("admin client", () => {
     await expect(adminIdentityTransitions()).resolves.toEqual([
       { id: "transition-1" },
     ]);
-    await expect(adminIdentityEvents()).resolves.toEqual([]);
+    await expect(adminIdentityEvents()).rejects.toThrow("Invalid identity list response");
     expect(mockFetch.mock.calls.map((call) => call[0])).toEqual([
       "/api/admin/identity/v2/sources",
       "/api/admin/identity/v2/people",
@@ -556,6 +572,86 @@ describe("admin client", () => {
       "/api/admin/identity/v2/transitions",
       "/api/admin/identity/v2/events",
     ]);
+  });
+
+  it("identity v2 page clients preserve nextCursor and forward cursor while array clients stay compatible", async () => {
+    const mockFetch = vi.fn().mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [{ id: "row-1" }], nextCursor: "next-page" }),
+    }));
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(adminIdentitySourcesPage("active", "cursor-1")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityPeoplePage("alice", "cursor-2")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityConflictsPage("open", "cursor-3")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityTransitionsPage("open", "cursor-4")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityEventsPage("audit", "cursor-5")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    expect(mockFetch.mock.calls.map((call) => call[0])).toEqual([
+      "/api/admin/identity/v2/sources?filter=active&cursor=cursor-1",
+      "/api/admin/identity/v2/people?filter=alice&cursor=cursor-2",
+      "/api/admin/identity/v2/conflicts?filter=open&cursor=cursor-3",
+      "/api/admin/identity/v2/transitions?filter=open&cursor=cursor-4",
+      "/api/admin/identity/v2/events?filter=audit&cursor=cursor-5",
+    ]);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [{ id: "row-1" }], nextCursor: "ignored-by-array-wrapper" }),
+    });
+    await expect(adminIdentitySources()).resolves.toEqual([{ id: "row-1" }]);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [] }),
+    });
+    await expect(adminIdentitySourcesPage()).resolves.toEqual({ items: [] });
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], nextCursor: "a".repeat(4095) + "\u{1F600}" }),
+    });
+    await expect(adminIdentitySourcesPage()).resolves.toEqual({
+      items: [],
+      nextCursor: "a".repeat(4095) + "\u{1F600}",
+    });
+
+    for (const invalid of [
+      null,
+      [],
+      { items: null },
+      { items: {} },
+      { items: Array.from({ length: 501 }, () => ({})) },
+      { items: [], nextCursor: null },
+      { items: [], nextCursor: "" },
+      { items: [], nextCursor: "a".repeat(4097) },
+      { items: [], nextCursor: 123 },
+    ]) {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => invalid,
+      });
+      await expect(adminIdentitySourcesPage()).rejects.toThrow("Invalid identity list response");
+    }
   });
 
   it("identity transition clients require challenge, elevation, and exact mutation fences", async () => {
@@ -970,6 +1066,11 @@ describe("admin client", () => {
     });
     vi.stubGlobal("fetch", mockFetch);
 
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [] }),
+    });
     await adminIdentitySources("active");
     await adminIdentitySourceApply(document, "create", "create-1");
     await adminIdentitySourceDryRun("corp/ldap", "1", "dry run", "dry-1");

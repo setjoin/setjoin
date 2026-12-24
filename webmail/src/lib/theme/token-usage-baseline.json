@@ -143,13 +143,6 @@
 			"--overlay",
 			"--text-base"
 		],
-		"routes/admin/(mail)/exchange-replacement/+page.svelte": [
-			"--accent-primary",
-			"--status-danger",
-			"--status-success",
-			"--surface-muted",
-			"--text-on-accent"
-		],
 		"routes/admin/(mail)/smime-trust/+page.svelte": [
 			"--surface-input"
 		],

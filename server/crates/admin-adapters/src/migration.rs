@@ -189,6 +189,7 @@ struct StartBody {
     imap_host: String,
     imap_port: i64,
     imap_ssl: Option<bool>,
+    tls_mode: String,
     ews_url: String,
     ews_username: String,
     ews_password: String,
@@ -201,6 +202,7 @@ struct TestBody {
     host: String,
     port: i64,
     ssl: Option<bool>,
+    tls_mode: String,
     url: String,
     username: String,
     password: String,
@@ -477,27 +479,15 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         return problem(400, "host is required");
                     }
                     let port = if body.port == 0 { 993 } else { body.port };
-                    let mut tls = body.tls_mode;
-                    if tls.is_empty() {
-                        tls = "tls".into();
-                    }
-                    if tls == "ssl" {
-                        tls = "tls".into();
-                    }
+                    let tls = match normalize_imap_tls_mode(&body.tls_mode, None) {
+                        Ok(tls) => tls,
+                        Err(e) => return problem(400, &e),
+                    };
                     let (hosts, cidrs) = (flat(body.private_hosts), flat(body.private_cidrs));
-                    if !matches!(tls.as_str(), "tls" | "starttls" | "none") {
-                        return problem(
-                            400,
-                            &format!(
-                                "unsupported tls_mode {} (must be tls, starttls, or none)",
-                                private_policy::quote(&tls)
-                            ),
-                        );
-                    }
                     if let Err(e) = private_policy::compile_private_policy(&hosts, &cidrs) {
                         return problem(400, &format!("invalid private-network policy: {e}"));
                     }
-                    let raw = db::imap_json(&body.host, port, &tls, &hosts, &cidrs);
+                    let raw = db::imap_json(&body.host, port, tls, &hosts, &cidrs);
                     save(
                         worker_pool_exec,
                         &proof,
@@ -665,16 +655,15 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                             if body.host.is_empty() {
                                 return problem(400, "host is required");
                             }
+                            let tls = match normalize_imap_tls_mode(&body.tls_mode, body.ssl) {
+                                Ok(tls) => tls,
+                                Err(e) => return problem(400, &e),
+                            };
                             let connector = crate::migration_runner::ImapConnector::new(
                                 crate::migration_runner::ImapConfig {
                                     host: body.host.clone(),
                                     port: default_port(body.port),
-                                    tls_mode: if body.ssl == Some(false) {
-                                        "none"
-                                    } else {
-                                        "tls"
-                                    }
-                                    .into(),
+                                    tls_mode: tls.to_owned(),
                                     username: body.username.clone(),
                                     password: body.password.clone(),
                                     ..Default::default()
@@ -923,6 +912,39 @@ fn default_port(p: i64) -> i64 {
     }
 }
 
+/// Normalize an IMAP `tls_mode` with the legacy `ssl` boolean fallback shared
+/// by `PutImap`, `TestConnection` and `start()`. Matching is exact and
+/// byte-for-byte: no trimming and no case folding (`"SSL"`, `" tls "` are
+/// rejected). An empty string uses the legacy boolean (`Some(false)` yields
+/// `"none"`, `Some(true)` and `None` yield `"tls"`), while a non-empty
+/// `tls_mode` always wins over the legacy flag. The legacy `"ssl"` alias
+/// normalizes to `"tls"`. `PutImap` has no legacy boolean and passes `None`.
+fn normalize_imap_tls_mode(
+    tls_mode: &str,
+    legacy_ssl: Option<bool>,
+) -> Result<&'static str, String> {
+    let mode = if tls_mode.is_empty() {
+        if legacy_ssl == Some(false) {
+            "none"
+        } else {
+            "tls"
+        }
+    } else if tls_mode == "ssl" {
+        "tls"
+    } else {
+        tls_mode
+    };
+    match mode {
+        "tls" => Ok("tls"),
+        "starttls" => Ok("starttls"),
+        "none" => Ok("none"),
+        _ => Err(format!(
+            "unsupported tls_mode {} (must be tls, starttls, or none)",
+            private_policy::quote(mode)
+        )),
+    }
+}
+
 /// Go's `AdminAPI.Start`: one job per target, keyed on the target user so
 /// multi-target bulk starts succeed concurrently under `migration_one_active_per_user`
 /// while preserving org-wide admin authorization and verified actor provenance (#229, #317).
@@ -937,10 +959,14 @@ async fn start(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    match body.source_type.as_str() {
+    let imap_tls = match body.source_type.as_str() {
         "imap" => {
             if body.imap_host.is_empty() {
                 return problem(400, "imap_host is required");
+            }
+            match normalize_imap_tls_mode(&body.tls_mode, body.imap_ssl) {
+                Ok(tls) => tls.to_owned(),
+                Err(e) => return problem(400, &e),
             }
         }
         "ews" => {
@@ -950,10 +976,11 @@ async fn start(
             if let Err(e) = private_policy::validate_ews_url(&body.ews_url, &[]) {
                 return problem(400, e);
             }
+            String::new()
         }
-        "m365" => {}
+        "m365" => String::new(),
         _ => return problem(400, "source_type must be one of imap, ews, m365"),
-    }
+    };
     if body.targets.is_empty() {
         return problem(
             400,
@@ -990,7 +1017,7 @@ async fn start(
                 config["imap"] = serde_json::json!({
                     "host": body.imap_host,
                     "port": default_port(body.imap_port),
-                    "tls_mode": if body.imap_ssl == Some(false) { "none" } else { "tls" },
+                    "tls_mode": imap_tls.as_str(),
                     "credentials": {"username": target.source_email, "password": target.password},
                 });
             }
@@ -1197,4 +1224,120 @@ async fn callback(
         hyper::header::HeaderValue::from_static("text/html; charset=utf-8"),
     );
     finish(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn normalize_start(json: &str) -> Result<&'static str, String> {
+        let body: StartBody = serde_json::from_str(json).expect("StartBody JSON");
+        normalize_imap_tls_mode(&body.tls_mode, body.imap_ssl)
+    }
+
+    fn normalize_test(json: &str) -> Result<&'static str, String> {
+        let body: TestBody = serde_json::from_str(json).expect("TestBody JSON");
+        normalize_imap_tls_mode(&body.tls_mode, body.ssl)
+    }
+
+    #[test]
+    fn start_and_test_bodies_accept_omitted_tls_mode() {
+        let start: StartBody =
+            serde_json::from_str(r#"{"source_type":"imap"}"#).expect("StartBody");
+        assert_eq!(start.source_type, "imap");
+        assert!(start.tls_mode.is_empty());
+        assert_eq!(start.imap_ssl, None);
+
+        let test: TestBody = serde_json::from_str(r#"{"source_type":"imap"}"#).expect("TestBody");
+        assert_eq!(test.source_type, "imap");
+        assert!(test.tls_mode.is_empty());
+        assert_eq!(test.ssl, None);
+    }
+
+    #[test]
+    fn starttls_is_preserved() {
+        assert_eq!(
+            normalize_start(r#"{"tls_mode":"starttls"}"#),
+            Ok("starttls")
+        );
+        assert_eq!(normalize_test(r#"{"tls_mode":"starttls"}"#), Ok("starttls"));
+    }
+
+    #[test]
+    fn unsupported_tls_mode_is_rejected_verbatim() {
+        for result in [
+            normalize_start(r#"{"tls_mode":"future_tls"}"#),
+            normalize_test(r#"{"tls_mode":"future_tls"}"#),
+            normalize_imap_tls_mode("future_tls", None),
+        ] {
+            let error = result.expect_err("future_tls must be rejected");
+            assert!(error.contains("future_tls"), "error was {error}");
+            assert_eq!(
+                error,
+                r#"unsupported tls_mode "future_tls" (must be tls, starttls, or none)"#
+            );
+        }
+    }
+
+    #[test]
+    fn ssl_alias_normalizes_to_tls() {
+        for result in [
+            normalize_start(r#"{"tls_mode":"ssl"}"#),
+            normalize_test(r#"{"tls_mode":"ssl"}"#),
+            normalize_imap_tls_mode("ssl", None),
+        ] {
+            assert_eq!(result, Ok("tls"));
+        }
+    }
+
+    #[test]
+    fn empty_or_missing_tls_mode_uses_legacy_ssl_bool() {
+        for json in [
+            r#"{"imap_ssl":false}"#,
+            r#"{"imap_ssl":false,"tls_mode":""}"#,
+        ] {
+            assert_eq!(normalize_start(json), Ok("none"), "{json}");
+        }
+        for json in [
+            r#"{"imap_ssl":true}"#,
+            r#"{"imap_ssl":true,"tls_mode":""}"#,
+            r#"{}"#,
+            r#"{"tls_mode":""}"#,
+        ] {
+            assert_eq!(normalize_start(json), Ok("tls"), "{json}");
+        }
+        for json in [r#"{"ssl":false}"#, r#"{"ssl":false,"tls_mode":""}"#] {
+            assert_eq!(normalize_test(json), Ok("none"), "{json}");
+        }
+        for json in [
+            r#"{"ssl":true}"#,
+            r#"{"ssl":true,"tls_mode":""}"#,
+            r#"{}"#,
+            r#"{"tls_mode":""}"#,
+        ] {
+            assert_eq!(normalize_test(json), Ok("tls"), "{json}");
+        }
+        // A non-empty tls_mode always wins over the legacy boolean.
+        assert_eq!(
+            normalize_start(r#"{"imap_ssl":false,"tls_mode":"starttls"}"#),
+            Ok("starttls")
+        );
+        assert_eq!(
+            normalize_test(r#"{"ssl":false,"tls_mode":"starttls"}"#),
+            Ok("starttls")
+        );
+        // PutImap has no legacy boolean: an empty tls_mode means tls.
+        assert_eq!(normalize_imap_tls_mode("", None), Ok("tls"));
+    }
+
+    #[test]
+    fn tls_mode_is_not_trimmed_or_case_folded() {
+        for invalid in [" ", " tls ", "TLS", "StartTLS", "NONE"] {
+            let error = normalize_imap_tls_mode(invalid, None)
+                .expect_err("non-exact spelling must be rejected");
+            assert!(error.starts_with("unsupported tls_mode "), "{error}");
+        }
+        assert_eq!(normalize_imap_tls_mode("none", Some(true)), Ok("none"));
+        assert_eq!(normalize_imap_tls_mode("tls", Some(false)), Ok("tls"));
+    }
 }
