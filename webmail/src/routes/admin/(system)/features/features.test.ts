@@ -331,6 +331,10 @@ describe('admin feature registry UI', () => {
 		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeDisabled();
 		expect(screen.getAllByText(unknown.key)).toHaveLength(1);
 		expect(screen.getByText('Out-of-band row')).toBeVisible();
+		const renderedRows = Array.from(document.querySelectorAll('.sj-feature-row'));
+		expect(renderedRows.length).toBeGreaterThan(1);
+		expect(renderedRows[0]).toHaveClass('sj-feature-row--unknown');
+		expect(within(renderedRows[0] as HTMLElement).getByText(unknown.key)).toBeInTheDocument();
 		const imapRow = screen.getByText(IMAP_DESC_EN).closest('.sj-feature-row');
 		expect(within(imapRow as HTMLElement).getByText('Technical key: feature.imap')).toBeInTheDocument();
 		expect(within(imapRow as HTMLElement).queryByText('feature.imap', { exact: true })).not.toBeInTheDocument();
@@ -880,6 +884,13 @@ describe('admin feature registry UI', () => {
 		expect(screen.queryByText(IMAP_DESC_EN)).not.toBeInTheDocument();
 		expect(screen.queryByText(SPF_DESC_EN)).not.toBeInTheDocument();
 
+		// Display-name-only query: "SMTP Submission" matches the rendered display
+		// label, not the key ("feature.smtp_submission") or description.
+		await fireEvent.input(search, { target: { value: 'SMTP Submission' } });
+		expect(screen.getByText(SMTP_SUBMISSION_DESC_EN)).toBeVisible();
+		expect(screen.queryByText(IMAP_DESC_EN)).not.toBeInTheDocument();
+		expect(screen.queryByText(SPF_DESC_EN)).not.toBeInTheDocument();
+
 		await fireEvent.input(search, { target: { value: 'feature.imap' } });
 		expect(screen.getByText(IMAP_DESC_EN)).toBeVisible();
 		expect(screen.queryByText(SMTP_SUBMISSION_DESC_EN)).not.toBeInTheDocument();
@@ -1373,21 +1384,21 @@ describe('admin feature registry UI', () => {
 
 		imap.focus();
 		expect(imap).toHaveFocus();
-		await fireEvent.keyDown(imap, { key: 'Tab' });
+		expect(await fireEvent.keyDown(imap, { key: 'Tab' })).toBe(true);
 		expect(api.set).not.toHaveBeenCalled();
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(imap).toBeChecked();
 
 		// jsdom does not implement browser Tab traversal, so walk the real
-		// focusable DOM order and verify navigation never opens a confirmation
-		// or mutates switch state.
+		// focusable DOM order, assert Tab is never preventDefault'd, and verify
+		// navigation never opens a confirmation or mutates switch state.
 		nextAfterImap.focus();
 		expect(nextAfterImap).toHaveFocus();
-		await fireEvent.keyDown(nextAfterImap, { key: 'Tab' });
+		expect(await fireEvent.keyDown(nextAfterImap, { key: 'Tab' })).toBe(true);
 		for (const control of tabbable) {
 			control.focus();
 			expect(control).toHaveFocus();
-			await fireEvent.keyDown(control, { key: 'Tab' });
+			expect(await fireEvent.keyDown(control, { key: 'Tab' })).toBe(true);
 		}
 		expect(api.set).not.toHaveBeenCalled();
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
