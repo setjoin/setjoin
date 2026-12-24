@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { SvelteDate } from 'svelte/reactivity';
+	import { SvelteDate, SvelteMap } from 'svelte/reactivity';
 	import { formatBytes } from '$lib/utils/display';
 	import {
 		Card, Table, Tabs, Badge, Button, Dialog, Progress,
@@ -62,6 +62,25 @@
 	let accessOwner: string | null = null;
 
 	const POLL_INTERVAL_MS = 3000;
+	const confirmedTerminalScans = new SvelteMap<number, DRScan>();
+
+	function isValidScanRecord(value: unknown): value is DRScan {
+		if (!value || typeof value !== 'object') return false;
+		const record = value as { id?: unknown; status?: unknown; totalScanned?: unknown };
+		return (
+			typeof record.id === 'number' &&
+			Number.isSafeInteger(record.id) &&
+			record.id > 0 &&
+			typeof record.status === 'string' &&
+			['running', 'completed', 'failed'].includes(record.status) &&
+			typeof record.totalScanned === 'number' &&
+			Number.isFinite(record.totalScanned)
+		);
+	}
+
+	function formatScanned(value: unknown): string {
+		return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : '—';
+	}
 
 	const TAB_ITEMS: TabItem[] = [
 		{ id: 'status', label: 'Cluster status' },
@@ -91,6 +110,7 @@
 		stopPolling();
 		scansLoadSequence++;
 		statusLoadSequence++;
+		confirmedTerminalScans.clear();
 		trackedScan = selectedScan = pendingReconcileScan = null;
 		trackedScanId = lastUpdatedAt = null;
 		status = null;
@@ -159,7 +179,7 @@
 		try {
 			const result = await adminStorageDRScanGet(scan.id);
 			if (!mounted || request !== selectedRequest) return;
-			if (result.id !== scan.id || result.status === 'running') {
+			if (!isValidScanRecord(result) || result.id !== scan.id || result.status === 'running') {
 				detailsError = t('admin.recovery_review.unavailable');
 				return;
 			}
@@ -203,58 +223,87 @@
 		const request = ++scansLoadSequence;
 		scansLoading = true;
 		try {
-			let list = await adminStorageDRScanList();
+			const raw = await adminStorageDRScanList();
 			if (!mounted || request !== scansLoadSequence) return;
-			if (!Array.isArray(list) || list.some((r) => !Number.isSafeInteger(r.id) || r.id <= 0 ||
-					!['running','completed','failed'].includes(r.status))) {
+			if (!Array.isArray(raw) || !raw.every(isValidScanRecord)) {
 				scansError = t('admin.recovery_review.uncertain');
 				scansUnavailableError = null;
 				return;
 			}
+			let list = raw as DRScan[];
 			if (confirmedTerminal) {
 				const existing = list.find((s) => s.id === confirmedTerminal.id);
 				const terminal =
 					existing && confirmedTerminal.details === undefined && existing.details !== undefined
 						? { ...confirmedTerminal, details: existing.details }
 						: confirmedTerminal;
+				confirmedTerminalScans.set(confirmedTerminal.id, terminal);
 				list = existing
 					? list.map((s) => (s.id === confirmedTerminal.id ? terminal : s))
 					: [terminal, ...list];
+			}
+			for (const row of list) {
+				if (row.status === 'running') continue;
+				const known = confirmedTerminalScans.get(row.id);
+				const terminal =
+					known && row.details === undefined && known.details !== undefined
+						? { ...row, details: known.details }
+						: row;
+				confirmedTerminalScans.set(row.id, terminal);
+			}
+			list = list.map((row) => {
+				const terminal = confirmedTerminalScans.get(row.id);
+				if (!terminal || terminal === row) return row;
+				if (row.status !== 'running') {
+					const merged =
+						terminal.details !== undefined && row.details === undefined
+							? { ...row, details: terminal.details }
+							: row;
+					confirmedTerminalScans.set(row.id, merged);
+					return merged;
+				}
+				return terminal.details === undefined && row.details !== undefined
+					? { ...terminal, details: row.details }
+					: terminal;
+			});
+			for (const [id, terminal] of confirmedTerminalScans) {
+				if (!list.some((s) => s.id === id)) list = [terminal, ...list];
 			}
 			scans = list;
 			scansLoaded = true;
 			scansError = '';
 			scansUnavailableError = null;
 
-			const running =
-				list.find((s) => s.status === 'running' && s.id === trackedScanId) ??
-				list.find((s) => s.status === 'running') ??
-				null;
-			if (running) {
-				if (trackedScanId !== running.id) {
-					stopPolling();
-					trackedScanId = running.id;
-					trackedScan = running;
-					lastUpdatedAt = Date.now();
-					pollError = '';
-				} else if (!trackedScan) {
-					trackedScan = running;
-					lastUpdatedAt = Date.now();
-				}
-				if (!pollError) ensurePolling(running.id);
-				return;
-			}
-
 			if (trackedScanId !== null) {
 				const trackedResult = list.find((s) => s.id === trackedScanId);
-				if (trackedResult) {
-					stopPolling();
-					trackedScanId = null;
-					trackedScan = null;
-					pollError = '';
+				if (!trackedResult) {
+					// The list omitted the tracked scan. Keep polling it instead of
+					// switching to another running scan whose terminal state is unknown.
+					if (!pollError) ensurePolling(trackedScanId);
 					return;
 				}
-				if (!pollError && trackedScan?.status === 'running') ensurePolling(trackedScanId);
+				if (trackedResult.status === 'running') {
+					if (!trackedScan) {
+						trackedScan = trackedResult;
+						lastUpdatedAt = Date.now();
+					}
+					if (!pollError) ensurePolling(trackedScanId);
+					return;
+				}
+				stopPolling();
+				trackedScanId = null;
+				trackedScan = null;
+				pollError = '';
+			}
+
+			const running = list.find((s) => s.status === 'running') ?? null;
+			if (running) {
+				stopPolling();
+				trackedScanId = running.id;
+				trackedScan = running;
+				lastUpdatedAt = Date.now();
+				pollError = '';
+				ensurePolling(running.id);
 				return;
 			}
 
@@ -309,7 +358,7 @@
 				stopPolling();
 				return;
 			}
-			if (updated.id !== scanId || !['running', 'failed', 'completed'].includes(updated.status)) {
+			if (!isValidScanRecord(updated) || updated.id !== scanId) {
 				pollError = t('admin.recovery_review.uncertain');
 				stopPolling();
 				return;
@@ -318,6 +367,7 @@
 			lastUpdatedAt = Date.now();
 			pollError = '';
 			if (updated.status !== 'running') {
+				confirmedTerminalScans.set(updated.id, updated);
 				if (!selectedScan || selectedScan.id === updated.id) {
 					selectedRequest++;
 					detailsError = '';
@@ -367,12 +417,15 @@
 		try {
 			const res = await adminStorageDRScanStart();
 			if (owner !== scope) return;
-			if (!Number.isSafeInteger(res.id) || res.id <= 0) {
+			if (!res || typeof res !== 'object' || !Number.isSafeInteger(res.id) || res.id <= 0) {
 				scansError = t('admin.recovery_review.uncertain');
 				return;
 			}
 			startedId = res.id;
-			if (!mounted || !hasPermission($adminPermissions, 'system.config')) return;
+			if (!mounted) return;
+			// The backend accepted the scan. Keep tracking it even if system.config
+			// was revoked while the start request was in flight; read permission is
+			// enough to poll it and prevents a duplicate start after recovery.
 			stopPolling();
 			trackedScanId = res.id;
 			trackedScan = null;
@@ -380,12 +433,12 @@
 			pollError = '';
 			ensurePolling(res.id);
 			await pollTrackedScan(res.id, pollSequence);
-			if (mounted && owner === scope && hasPermission($adminPermissions, 'system.config') && trackedScanId !== null) await loadScans();
+			if (mounted && owner === scope && trackedScanId !== null) await loadScans();
 		} catch (e) {
 			if (!mounted) return;
 			if (owner !== scope) return;
 			if (startedId === null) scansError = t('admin.recovery_review.uncertain');
-			else if (hasPermission($adminPermissions, 'system.config')) pollError = parseError(e).message;
+			else pollError = parseError(e).message;
 		} finally {
 			if (owner === scope) starting = false;
 		}
@@ -630,7 +683,7 @@
 				{#snippet children()}
 					{#if trackedScan}
 						<Progress value={0} label="Scan in progress" indeterminate={true} />
-						<p class="scan-progress-meta">Scanned: {trackedScan.totalScanned.toLocaleString()} objects</p>
+						<p class="scan-progress-meta">Scanned: {formatScanned(trackedScan.totalScanned)} objects</p>
 						{#if lastUpdatedAt}
 							<p class="scan-progress-meta">{t('admin.recovery_review.last_updated', { time: new SvelteDate(lastUpdatedAt).toLocaleString() })}</p>
 						{/if}
@@ -670,7 +723,7 @@
 							{:else if col.key === 'status'}
 								<Badge variant={scanStatusVariant(scan.status)} dot={true} label={scan.status} />
 							{:else if col.key === 'totalScanned'}
-								{scan.totalScanned.toLocaleString()}
+								{formatScanned(scan.totalScanned)}
 							{:else if col.key === 'orphanedCount'}
 								{#if scan.orphanedCount > 0}<Badge variant="warning" label={String(scan.orphanedCount)} />{:else}{scan.orphanedCount}{/if}
 							{:else if col.key === 'missingCount'}
@@ -704,7 +757,7 @@
 				{#snippet children()}
 					<dl class="kv">
 						<div><dt>Status</dt><dd><Badge variant={scanStatusVariant(a.status)} dot={true} label={a.status} /></dd></div>
-						<div><dt>Total scanned</dt><dd>{a.totalScanned.toLocaleString()}</dd></div>
+						<div><dt>Total scanned</dt><dd>{formatScanned(a.totalScanned)}</dd></div>
 						<div><dt>Orphaned</dt><dd>{a.orphanedCount}</dd></div>
 						<div><dt>Missing</dt><dd>{a.missingCount}</dd></div>
 						<div><dt>Reimported</dt><dd>{a.reimportedCount}</dd></div>

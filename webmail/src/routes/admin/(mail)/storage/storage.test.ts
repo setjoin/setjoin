@@ -876,6 +876,157 @@ describe('admin storage workflows', () => {
 		}
 	});
 
+	it('keeps tracking scan 9 when a refresh omits it and only lists running scan 10', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const running9 = makeRunning(9, 20);
+			const running10 = makeRunning(10, 5);
+			api.list
+				.mockResolvedValueOnce([completed, running9, running10])
+				.mockResolvedValue([completed, running10]);
+			api.get.mockResolvedValue({ ...running9, totalScanned: 33 });
+			api.reconcile.mockResolvedValue({ reimported: 2 });
+			const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+			unmount = rendered.unmount;
+			grant();
+			await waitFor(() => expect(screen.getByText('1,200')).toBeInTheDocument());
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+
+			await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' }));
+			const dialog = await screen.findByRole('dialog');
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Reconcile' }));
+			await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+
+			expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument();
+			expect(screen.queryByText('Scan #10 in progress')).not.toBeInTheDocument();
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+			expect(await screen.findByText(/33 objects/)).toBeInTheDocument();
+			expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument();
+			expect(api.get.mock.calls.every(([id]) => id === 9)).toBe(true);
+			expect(api.start).not.toHaveBeenCalled();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps a confirmed terminal scan terminal across later reconciliation refreshes', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		let unmount: (() => void) | undefined;
+		try {
+			const running9 = makeRunning(9, 21);
+			const finalDetail = {
+				...running9, status: 'completed' as const, totalScanned: 37,
+				orphanedCount: 3, missingCount: 1,
+				details: [{ sha256: '9'.repeat(64), issue: 'orphaned', size: 42 }]
+			};
+			api.list
+				.mockResolvedValueOnce([completed, running9])
+				.mockResolvedValue([completed, running9]);
+			api.get.mockResolvedValue(finalDetail);
+			api.reconcile.mockResolvedValue({ reimported: 2 });
+			const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+			unmount = rendered.unmount;
+			grant();
+			await waitFor(() => expect(screen.getByText('1,200')).toBeInTheDocument());
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+
+			await vi.advanceTimersByTimeAsync(3000);
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+			await waitFor(() => expect(screen.queryByText('Scan #9 in progress')).not.toBeInTheDocument());
+			await waitFor(() => {
+				const row9 = getScanRow(9);
+				expect(within(row9).getByText('completed')).toBeInTheDocument();
+				expect(within(row9).getByText('37')).toBeInTheDocument();
+			});
+			const callsAtTerminal = api.get.mock.calls.length;
+
+			await fireEvent.click(within(getScanRow(4)).getByRole('button', { name: 'Reconcile' }));
+			const dialog = await screen.findByRole('dialog');
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Reconcile' }));
+			await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
+
+			const row9 = getScanRow(9);
+			expect(within(row9).getByText('completed')).toBeInTheDocument();
+			expect(within(row9).getByText('37')).toBeInTheDocument();
+			expect(screen.queryByText('Scan #9 in progress')).not.toBeInTheDocument();
+
+			await vi.advanceTimersByTimeAsync(9000);
+			expect(api.get).toHaveBeenCalledTimes(callsAtTerminal);
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('treats null rows and scans without a finite totalScanned as uncertain without TypeError', async () => {
+		api.list.mockResolvedValueOnce([null] as never);
+		const first = await renderAsUser(Page, {}, { isAdmin: true });
+		try {
+			grant();
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan status is unconfirmed. Check the scan list before starting another scan.')).toBeInTheDocument());
+			expect(document.body.textContent).not.toMatch(/TypeError|Cannot read propert/i);
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+		} finally {
+			first.unmount();
+		}
+		resetStores();
+
+		const missingTotal = {
+			id: 9, status: 'completed', orphanedCount: 0, missingCount: 0,
+			reimportedCount: 0, startedAt: '2026-08-03T00:00:00Z'
+		};
+		api.list.mockResolvedValueOnce([missingTotal] as never);
+		const second = await renderAsUser(Page, {}, { isAdmin: true });
+		try {
+			grant();
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan status is unconfirmed. Check the scan list before starting another scan.')).toBeInTheDocument());
+			expect(document.body.textContent).not.toMatch(/TypeError|Cannot read propert/i);
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+		} finally {
+			second.unmount();
+		}
+	});
+
+	it('tracks an accepted start scan id even when system.config is revoked while the request is in flight', async () => {
+		const start = deferred<{ id: number }>();
+		const running9 = makeRunning(9, 20);
+		api.list.mockResolvedValue([]);
+		api.start.mockReturnValue(start.promise);
+		api.get.mockResolvedValue(running9);
+		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+		try {
+			grant();
+			await waitFor(() => expect(screen.queryByText('Loading cluster status…')).not.toBeInTheDocument());
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			const button = screen.getByRole('button', { name: 'Start DR scan' });
+			await waitFor(() => expect(button).toBeEnabled());
+			await fireEvent.click(button);
+			await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+
+			setMailPermissions(['reports.read']);
+			await waitFor(() => expect(button).toBeDisabled());
+			start.resolve({ id: 9 });
+
+			await waitFor(() => expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument());
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(9));
+
+			setMailPermissions(['reports.read', 'system.config']);
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled());
+			expect(screen.getByText('Scan #9 in progress')).toBeInTheDocument();
+			expect(api.start).toHaveBeenCalledTimes(1);
+		} finally {
+			rendered.unmount();
+		}
+	});
+
 	it('renders the independent recovery retry actions in zh', async () => {
 		setLocale('zh');
 		api.status.mockRejectedValueOnce(new Error('status down'));
