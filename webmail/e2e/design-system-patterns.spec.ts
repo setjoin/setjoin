@@ -1247,7 +1247,7 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		const liveStatus = filterBar.locator('[data-filter-status="true"]');
 		await expect(liveStatus).toHaveAttribute('role', 'status');
 		await expect(liveStatus).toHaveAttribute('aria-live', 'polite');
-		await expect(liveStatus).toContainText('2 results 路 Last 1h');
+		await expect(liveStatus).toContainText('2 results · Last 1h');
 
 		const filtersTrigger = filterBar.locator('[data-filter-trigger="true"]');
 		await expect(filtersTrigger.locator('.badge--count')).toBeHidden();
@@ -1295,7 +1295,7 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		await expect(page.locator('.sj-table tbody tr')).toHaveCount(1);
 		await expect(filtersTrigger).toBeFocused();
 		await expect(filtersTrigger.locator('.badge--count')).toHaveText('3');
-		await expect(liveStatus).toContainText('This page: 1 shown 路 1 loaded 路 1 matching 路 Last 24h');
+		await expect(liveStatus).toContainText('This page: 1 shown · 1 loaded · 1 matching · Last 24h');
 
 		// Axe scan on FilterBar + table surface with active chips
 		const pageAxe = await new AxeBuilder({ page })
@@ -1315,7 +1315,7 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		await expect(removeSearch).toBeFocused();
 		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
 
-		// 2. Remove trailing chip (Window) while chips remain -> focus moves to Clear all (DESIGN_PATTERNS.md 搂2.3)
+		// 2. Remove trailing chip (Window) while chips remain -> focus moves to Clear all (DESIGN_PATTERNS.md §2.3)
 		const clearAllBtn = filterBar.locator('[data-filter-clear="true"]');
 		const removeWindow = filterBar.getByRole('button', { name: 'Remove tag Window: Last 24h' });
 		await removeWindow.focus();
@@ -1324,7 +1324,7 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
 
 		// 3. Remove final chip (Search) -> focus recovers to search input (never BODY)
-		const searchInput = filterBar.getByPlaceholder('Filter by IP, host, rule鈥?);
+		const searchInput = filterBar.getByPlaceholder('Filter by IP, host, rule…');
 		await removeSearch.focus();
 		await page.keyboard.press('Enter');
 		await expect(searchInput).toBeFocused();
