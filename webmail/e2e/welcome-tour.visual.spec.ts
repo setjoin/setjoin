@@ -87,11 +87,30 @@ async function expectInsideViewport(locator: Locator, page: Page) {
   expect(box!.y + box!.height).toBeLessThanOrEqual(viewport!.height);
 }
 
+async function intendedVisibleAnchor(page: Page, step: Step): Promise<Locator> {
+  const hosts = page.locator(`[data-tour="${step}"]:visible`);
+  expect(await hosts.count()).toBeGreaterThan(0);
+  if (step === "apps") {
+    const buttons = page.locator('button[data-tour="apps"]:visible');
+    if ((await buttons.count()) > 0) {
+      await expect(buttons).toHaveCount(1);
+      await expect(buttons).toBeEnabled();
+      return buttons;
+    }
+  }
+  if (step === "organize") {
+    const subjects = page.locator(
+      '[data-tour="organize"]:visible .sj-mailrow__subject:visible',
+    );
+    expect(await subjects.count()).toBeGreaterThan(0);
+    return subjects.first();
+  }
+  return hosts.first();
+}
+
 async function expectAttachedWithoutOverlap(page: Page, step: Step) {
   const card = tour(page);
-  const targets = page.locator(`[data-tour="${step}"]:visible`);
-  expect(await targets.count()).toBeGreaterThan(0);
-  const target = targets.first();
+  const target = await intendedVisibleAnchor(page, step);
   const [cardBox, targetBox, className] = await Promise.all([
     card.boundingBox(),
     target.boundingBox(),
@@ -148,7 +167,7 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
 
           const search = page.locator('[data-tour="search"]');
           const icon = search.locator('[aria-hidden="true"]').first();
-          const field = search.getByRole("textbox", { name: "Search mail" });
+          const field = search.getByRole("textbox", { name: locale === "zh" ? "搜索邮件" : "Search mail", exact: true });
           await expect(field).toBeVisible();
           const iconBox = await icon.boundingBox();
           expect(iconBox).not.toBeNull();

@@ -271,16 +271,17 @@ describe('ReadingPane', () => {
 		expect(container.querySelector('[aria-label="Trash"]')).toBeNull();
 	});
 
-	it('shows Trash button with Delete permanently label when currentRole is trash', () => {
-		const { container } = render(ReadingPane, {
-			email: makeEmail(),
+	it('shows no move or permanent removal action when currentRole is trash', () => {
+		const { queryByRole } = render(ReadingPane, {
+			email: makeEmail({ id: 'e-trash-role-902' }),
 			mailboxes: [],
 			currentRole: 'trash',
 			actions: acts(),
 		});
 
-		expect(container.querySelector('[aria-label="Delete permanently"]')).not.toBeNull();
-		expect(container.querySelector('[aria-label="Trash"]')).toBeNull();
+		expect(queryByRole('button', { name: 'Move to Trash' })).toBeNull();
+		expect(queryByRole('button', { name: 'Trash' })).toBeNull();
+		expect(queryByRole('button', { name: 'Delete permanently' })).toBeNull();
 	});
 
 	it('calls onNotSpam when Not Spam button is clicked', async () => {
@@ -295,6 +296,69 @@ describe('ReadingPane', () => {
 		const notSpamBtn = container.querySelector('[aria-label="Not Spam"]') as HTMLButtonElement;
 		expect(notSpamBtn).not.toBeNull();
 		await fireEvent.click(notSpamBtn);
+		expect(onNotSpam).toHaveBeenCalledTimes(1);
+	});
+
+	it('invokes onTrash exactly once from the Move to Trash action', async () => {
+		const onTrash = vi.fn();
+		const inbox = makeTag('mb-inbox-902', 'Inbox');
+		const destination = makeTag('mb-bin-902', 'Trash');
+		destination.role = 'trash';
+		inbox.role = 'inbox';
+		const { getByRole } = render(ReadingPane, {
+			email: makeEmail({
+				id: 'e-regular-902',
+				mailboxIds: { 'mb-inbox-902': true },
+			}),
+			mailboxes: [inbox, destination],
+			currentRole: 'inbox',
+			actions: acts({ onTrash }),
+		});
+
+		const moveToTrash = getByRole('button', { name: 'Move to Trash' });
+		await fireEvent.click(moveToTrash);
+		expect(onTrash).toHaveBeenCalledTimes(1);
+	});
+
+	it('hides move and permanent removal actions when the message is in Trash outside the trash view', () => {
+		const inbox = makeTag('mb-inbox-902', 'Inbox');
+		inbox.role = 'inbox';
+		const trash = makeTag('mb-trash-902', 'Trash');
+		trash.role = 'trash';
+		const { queryByRole } = render(ReadingPane, {
+			email: makeEmail({
+				id: 'e-search-902',
+				mailboxIds: { 'mb-trash-902': true, 'mb-tag-902': true },
+			}),
+			mailboxes: [inbox, trash],
+			currentRole: 'search',
+			actions: acts(),
+		});
+
+		expect(queryByRole('button', { name: 'Move to Trash' })).toBeNull();
+		expect(queryByRole('button', { name: 'Trash' })).toBeNull();
+		expect(queryByRole('button', { name: 'Delete permanently' })).toBeNull();
+	});
+
+	it('keeps Not Spam available when a spam-context message is also in Trash', async () => {
+		const onNotSpam = vi.fn();
+		const trash = makeTag('mb-trash-spam-902', 'Trash');
+		trash.role = 'trash';
+		const { getByRole, queryByRole } = render(ReadingPane, {
+			email: makeEmail({
+				id: 'e-spam-trash-902',
+				mailboxIds: { 'mb-trash-spam-902': true },
+			}),
+			mailboxes: [trash],
+			currentRole: 'spam',
+			actions: acts({ onNotSpam }),
+		});
+
+		expect(queryByRole('button', { name: 'Move to Trash' })).toBeNull();
+		expect(queryByRole('button', { name: 'Trash' })).toBeNull();
+		expect(queryByRole('button', { name: 'Delete permanently' })).toBeNull();
+		const notSpam = getByRole('button', { name: 'Not Spam' });
+		await fireEvent.click(notSpam);
 		expect(onNotSpam).toHaveBeenCalledTimes(1);
 	});
 

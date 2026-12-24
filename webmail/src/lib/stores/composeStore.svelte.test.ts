@@ -887,7 +887,12 @@ describe('ComposeStore.saveDraft (slice 2a)', () => {
 		await c.saveDraft(null);
 		expect(c.draftSaveError).toBe(true);
 		await vi.advanceTimersByTimeAsync(3000);
+		expect(c.draftSaveError).toBe(true);
+		expect(c.editingDraftId).toBe('old');
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { created: { 'draft-1': { id: 'new' } } } } as never);
+		expect(await c.saveDraft(null)).toBe('saved');
 		expect(c.draftSaveError).toBe(false);
+		expect(c.editingDraftId).toBe('new');
 	});
 
 	it.each(['offline', 'unknown', 'edited', 'login', 'closed'])('keeps a prior draft through %s save', async (mode) => {

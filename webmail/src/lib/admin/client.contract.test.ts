@@ -159,7 +159,11 @@ describe('admin REST helper endpoint contracts', () => {
 		const invoke = admin[name] as unknown as (...values: unknown[]) => Promise<unknown>;
 		// The retention adapter acknowledges creation by id. Its other writes
 		// (apart from prune) return no content rather than a JSON array.
-		if (name === 'adminRetentionCreate' || name === 'adminMailboxCreate' || name === 'adminMailboxCreateFolder') {
+		if (name === 'adminMAMListPolicies') {
+			fetchMock.mockResolvedValueOnce(Response.json({ global: null, groups: [] }));
+		} else if (name === 'adminOfflinePolicyDelete') {
+			fetchMock.mockResolvedValueOnce(Response.json({ status: 'deleted' }, { status: 200 }));
+		} else if (name === 'adminRetentionCreate' || name === 'adminMailboxCreate' || name === 'adminMailboxCreateFolder') {
 			fetchMock.mockResolvedValueOnce(Response.json({ id: 4 }, { status: 201 }));
 		} else if (name === 'adminRetentionUpdate' || name === 'adminRetentionDelete' || name === 'adminLogRetentionSet' ||
 			name === 'adminMailboxUpdate' || name === 'adminMailboxDelete' || name === 'adminMailboxDeleteFolder') {
@@ -167,6 +171,7 @@ describe('admin REST helper endpoint contracts', () => {
 		}
 		const result = await invoke(...args);
 		if (name === 'adminRetentionCreate') expect(result).toEqual({ id: 4 });
+		if (name === 'adminMAMListPolicies') expect(result).toEqual({ global: [], groups: [] });
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		const [url, options] = fetchMock.mock.calls[0] as [string, RequestInit];
 		expect(url).toContain(path);

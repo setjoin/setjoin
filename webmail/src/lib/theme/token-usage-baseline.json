@@ -76,11 +76,6 @@
 		"lib/components/mail/MessageCard.svelte": [
 			"--font-weight-semibold"
 		],
-		"lib/components/mail/SearchIntentRail.svelte": [
-			"--border-focus",
-			"--surface-default",
-			"--text-danger"
-		],
 		"lib/components/mail/SenderControlPanel.svelte": [
 			"--text-danger"
 		],
@@ -148,9 +143,6 @@
 			"--overlay",
 			"--text-base"
 		],
-		"routes/admin/(logs)/audit/+page.svelte": [
-			"--text-on-accent"
-		],
 		"routes/admin/(mail)/smime-trust/+page.svelte": [
 			"--surface-input"
 		],
@@ -159,10 +151,6 @@
 		],
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"
-		],
-		"routes/inbox/+page.svelte": [
-			"--surface-danger-subtle",
-			"--text-danger"
 		],
 		"routes/settings/rules/+page.svelte": [
 			"--surface-subtle"
@@ -184,7 +172,6 @@
 		"routes/admin/(access)/chat-compliance/RetentionPolicyEditor.svelte": 1,
 		"routes/admin/(access)/scope-sets/+page.svelte": 1,
 		"routes/admin/(identity)/device-lockdown/+page.svelte": 1,
-		"routes/admin/(logs)/audit/+page.svelte": 5,
 		"routes/blocked/+page.svelte": 7,
 		"routes/security-event/+page.svelte": 2,
 		"routes/settings/storage/+page.svelte": 6

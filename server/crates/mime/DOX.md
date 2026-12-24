@@ -1,9 +1,10 @@
 # Shared MIME byte parser
 
-`setjoin-mime` handles message bytes without database, network or crypto I/O.
-Mailbox imports re-export it as `setjoin_mailboxes::mimeutil`. Other consumers
-depend on the crate directly. SMTP uses the same decoder for indexed fields,
-calendar text, detached signatures and link rewriting.
+`setjoin-mime` handles message bytes and the pure Office package preflight
+without database, network, storage or credential access. Mailbox imports
+re-export it as `setjoin_mailboxes::mimeutil`. Other consumers depend on the
+crate directly. SMTP uses the same decoder for indexed fields, calendar text,
+detached signatures and link rewriting.
 
 ## Message fields
 
@@ -43,6 +44,75 @@ The text visitor receives decoded bytes of plain text and HTML leaves.
 Only changed leaves are re-encoded with their original transfer encoding.
 Preserve untouched leaves, headers, preamble, epilogue, nested boundaries and
 framing newlines. `quoted_printable` encodes outgoing guest and calendar text.
+
+## Office package preflight (#992)
+
+`src/office.rs` is a candidate pure, bounded preflight for opening or editing
+Office family files (`assess_office_open`). It inspects the supplied bytes; it
+does not read storage, authorize a write or mutate the original. The caller
+supplies the `OriginalLocator` (positive space/node/version plus the recorded
+SHA-256 of that exact version), display name, optional declared MIME/size and
+current permission facts (`read`, `download`, `edit`).
+`PermissionFacts::default()` is all `Unknown` and fails closed. The report
+echoes the original, validates its digest and size, and classifies `editable`,
+`read_only`, `external_required` or `blocked` with stable reasons, fallback
+paths and a new-version-only writeback policy (`overwriteOriginal` is always
+false). Missing/invalid locator coordinates and an inexactly formatted digest
+(case-insensitive hex only; surrounding whitespace is not trimmed) block before
+content is trusted, and digest format is checked before the input-size
+short-circuit. Declared MIME is checked against both the detected family and
+container shape, while legacy Word/Sheet MIME aliases stay accepted for
+RTF/CSV content. Only `.docx`, `.xlsx` and `.pptx` can be `editable`;
+template/slideshow extensions (`.dotx`, `.xltx`, `.potx`, `.ppsx`) remain
+`external_required`.
+
+The candidate verifies real ZIP entries (CRC, declared size and actual
+decompressed bytes), package/content-type and relationship structure,
+Strict/Transitional namespaces, and protection markers. It reads entry names,
+content types and relationship types as untrusted input: the main part comes
+from the root relationship, active relationships are classified regardless of
+`TargetMode` (so internal OLE/ActiveX/template/custom-UI and `aFChunk`/`control`
+links on non-standard or secondary Word parts are caught), and XML character
+or predefined entity references in attribute values and custom-property
+boolean text are resolved before classification (malformed references fail
+closed as `InvalidXml`). Protection carriers follow ISO/IEC 29500-1: Word
+`writeProtection` `recommended`/AG_Password hashes (plus defensive standalone
+`readOnlyRecommended`), Excel `fileSharing` `reservationPassword`/`hashValue`,
+`workbookProtection` lock/revision fields, and sheet protection (`sheet`,
+`objects`, scenarios, chart-content and password/hash attributes) in
+worksheets, chart sheets, dialog sheets and macro sheets located by
+conventional folder or sheet content type. Word
+settings and custom properties are likewise located by conventional path or
+content type.
+
+VBA/macrosheets/VBA data, ActiveX, OLE embeddings, external
+links/templates/data relationships, altChunk, macro-enabled packages or
+extensions, Office web extensions/task panes, custom UI parts, encryption,
+unsupported OLE2/ODF/RTF/CSV content, extension/MIME/content mismatches,
+corruption and over-limit inputs are never editable. Active content and
+encrypted/unsupported content are `external_required`; protection is
+conservatively `read_only`. When protection and a denied/unknown edit
+permission both apply, both causes stay in `reasons`; when active content
+dominates a read-only finding, the outcome is `external_required` while the
+protection evidence is retained. Default limits follow the search extractor
+envelope (20 MiB input, 256 ZIP entries, 32 MiB decompressed, 100:1 ratio) via
+`OfficePreflightLimits`.
+
+`tests/office_admission.rs` builds only synthetic OOXML fixtures (plus legacy,
+ODF, RTF and CSV bytes) and covers valid/strict, spoofed extension/MIME,
+non-standard active relationships and parts, custom UI/web extensions,
+macro-enabled extension evidence, encryption (including a central-directory-only
+flag), multiple protection carriers, corruption/truncation, ZIP bounds and
+exact boundaries, identity mismatch and permission inputs. The
+`office_preflight_never_panics...` property in `src/proptest_test.rs` tightens
+writeback, locator, reason/fallback and outcome invariants.
+No production open, launch, local-open, preview or search caller is wired to
+this candidate yet; those paths keep their existing allowlists until an
+owner-reviewed integration covers live authority, protocol/API and UI changes.
+The module does not claim an original Office application reopens these files.
+Known detector limits remain: DDE/field-code analysis, arbitrary embedded
+formats, legacy OLE2 or ODF protection details, digital signatures, full OOXML
+schema validation, and content that hides activity outside the scanned markers.
 
 ## Verification
 
