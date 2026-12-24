@@ -219,6 +219,9 @@
 	async function loadPreview(id: string) {
 		const generation = ++viewGeneration;
 		activeAbort?.abort();
+		submitAbort?.abort();
+		submitAbort = null;
+		deciding = null;
 		const controller = new AbortController();
 		activeAbort = controller;
 		loading = true;

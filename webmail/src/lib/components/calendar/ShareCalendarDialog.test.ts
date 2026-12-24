@@ -105,7 +105,7 @@ describe('ShareCalendarDialog', () => {
 		expect(bobRow.textContent).toContain('Can view details');
 		expect(bobRow.textContent).toContain('read');
 		const eveRow = screen.getByText('eve@x.test').closest('li')!;
-		expect(eveRow.querySelector('.sd-level')?.textContent?.trim()).toBe('custom_level custom_level');
+		expect(eveRow.querySelector('.sd-level')?.textContent?.trim()).toBe('custom_level');
 		expect(eveRow.textContent).not.toContain('calendar.share.level.custom_level');
 	});
 

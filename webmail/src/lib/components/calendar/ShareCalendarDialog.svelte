@@ -233,10 +233,11 @@
 		{:else}
 			<ul class="sd-list">
 				{#each shares as grant (grant.userEmail)}
+					{@const label = levelLabel(grant.level)}
 					<li class="sd-row">
 						<div class="sd-person">
 							<span class="sd-email">{grant.userEmail}</span>
-							<span class="sd-level">{levelLabel(grant.level)} <code>{grant.level}</code></span>
+							<span class="sd-level">{#if label !== grant.level}{label} {/if}<code>{grant.level}</code></span>
 						</div>
 						<Button
 							variant="ghost"
