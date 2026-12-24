@@ -563,14 +563,23 @@
 		}, 400);
 	}
 
-	async function runMatchCount(pendingSeq?: number) {
+	function conditionsFromPolicy(policy: EmailAddressPolicy) {
+		return {
+			condDepartment: policy.condDepartment?.length ? policy.condDepartment : null,
+			condDomainIds: policy.condDomainIds?.length ? policy.condDomainIds : null,
+			condMailboxType: policy.condMailboxType?.length ? policy.condMailboxType : null,
+			condAdOu: policy.condAdOu?.length ? policy.condAdOu : null,
+		};
+	}
+
+	async function runMatchCount(pendingSeq?: number, policyOverride?: EmailAddressPolicy) {
 		if (pendingSeq !== undefined && pendingSeq !== matchSeq) return;
 		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
 		const seq = pendingSeq ?? ++matchSeq;
 		matchCounting = true;
 		matchCountError = '';
 		try {
-			const res = await adminMatchCountEAPolicy(buildConditions());
+			const res = await adminMatchCountEAPolicy(policyOverride ? conditionsFromPolicy(policyOverride) : buildConditions());
 			if (seq !== matchSeq) return;
 			matchCount = res.count;
 		} catch (e) {
@@ -674,6 +683,11 @@
 		if (!canWrite || applyLocked || loading || Boolean(listError)) return;
 		if (policyId !== null && showEditor && editorDirty) return;
 		applyConfirm = { policyId, policy };
+		if (policyId !== null && policy && (!showEditor || editing?.id !== policyId || (matchCount === null && !matchCounting && !matchCountError))) {
+			matchCount = null;
+			matchCountError = '';
+			void runMatchCount(undefined, policy);
+		}
 	}
 
 	function cancelApplyConfirm() {
@@ -682,6 +696,7 @@
 
 	function confirmApply() {
 		if (!canWrite || !applyConfirm || applyLocked || loading || Boolean(listError)) return;
+		if (applyConfirm.policyId !== null && matchCounting) return;
 		const { policyId } = applyConfirm;
 		applyConfirm = null;
 		startApply(policyId);
@@ -1398,7 +1413,7 @@
 		<p class="sj-hint">{t('admin.eap.apply_confirm_consequence')}</p>
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || loading || Boolean(listError)}>{t('admin.eap.apply_confirm_action')}</Button>
+		<Button variant="primary" onclick={confirmApply} disabled={applyLocked || !canWrite || loading || Boolean(listError) || (confirm.policyId !== null && matchCounting)}>{t('admin.eap.apply_confirm_action')}</Button>
 		<Button variant="ghost" onclick={cancelApplyConfirm}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
