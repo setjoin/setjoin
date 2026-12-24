@@ -3153,6 +3153,11 @@
       "rls_scope_column": "mailbox_id",
       "read_contracts": [
         {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "All Mail excludes active quarantine decisions by checking only their existence for the same mailbox and message ID before counting and paging."
+        },
+        {
           "consumer": "platform",
           "mode": "read_only",
           "reason": "Quarantined message count in platform monitoring."

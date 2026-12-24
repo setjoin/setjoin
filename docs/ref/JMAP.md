@@ -98,7 +98,7 @@ but revisit once `Identity/*` and account provisioning land.
 | `Email/get` | `SELECT` from `messages` (partitioned) | Always filter on `(mailbox_id, received_at)` to hit the partition; the composite PK is `(id, received_at)` |
 | `Email/set` (update) | `UPDATE messages` | Honour `litigation_hold` via the existing trigger; no raw destroy |
 | `Email/set` (destroy) | Move to Trash if not there; soft-delete (`is_deleted = TRUE`) if already in Trash | Returns string IDs in `destroyed`; adjusts quota on soft-delete |
-| `Email/query` | FTS over `body_tsv` / `subject_tsv` / `from_tsv` (GIN-indexed) | Supports `text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `before`, `after`, `inMailbox`, `hasKeyword`, `allInThreadHaveKeyword` |
+| `Email/query` | FTS over `body_tsv` / `subject_tsv` / `from_tsv` (GIN-indexed) | Supports `text`, `from`, `to`, `subject`, `body`, `hasAttachment`, `before`, `after`, `inMailbox`, `inAllMail`, `inArchive`, `hasKeyword`, `allInThreadHaveKeyword` |
 | `Email/changes` | `SELECT` where `jmap_email_state > $since` | |
 | `Email/deletedQuery` | `SELECT` from `messages WHERE is_deleted` | Lists soft-deleted emails for recovery; includes `deletedAt` |
 | `Email/recover` | `UPDATE is_deleted = FALSE` + move to Inbox | Restores soft-deleted emails; adjusts quota |

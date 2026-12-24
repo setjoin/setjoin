@@ -24,13 +24,6 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
       visible: /Source Configuration/,
     },
   ],
-  "/admin/logs": [
-    {
-      status: 404,
-      url: /\/api\/admin\/system\/logs\?/,
-      visible: /Feature disabled|功能已关闭/,
-    },
-  ],
   "/admin/guests": [
     {
       status: 404,
@@ -95,6 +88,7 @@ test.describe("Canonical admin route matrix @admin", () => {
         method: string;
         url: string;
       }> = [];
+      const requestedPaths: string[] = [];
       const expectedFailures = EXPECTED_HTTP_FAILURES[item.path] ?? [];
       if (expectedFailures.length > 0) {
         allowExpectedErrors(
@@ -133,6 +127,10 @@ test.describe("Canonical admin route matrix @admin", () => {
             url: response.url(),
           });
         }
+      });
+      page.on("request", (request) => {
+        const url = new URL(request.url());
+        requestedPaths.push(url.pathname + url.search);
       });
 
       const reads = (REQUIRED_GETS[item.path] ?? []).map((path) =>
@@ -186,10 +184,18 @@ test.describe("Canonical admin route matrix @admin", () => {
       } else if (item.path === "/admin/terms-of-use") {
         await expect(page.getByRole("row", { name: /E2E Acceptable Use/ })).toBeVisible();
       } else if (item.path === "/admin/mam/policies") {
-        await expect(page.getByText("Global Policies", { exact: true })).toBeVisible();
-        await expect(page.getByText("Group Policies", { exact: true })).toBeVisible();
+        await expect(page.getByText("Global policies", { exact: true })).toBeVisible();
+        await expect(page.getByText("Group policies", { exact: true })).toBeVisible();
       } else if (item.path === "/admin/dmarc") {
         await expect(page.getByRole("columnheader", { name: "Domain", exact: true })).toBeVisible();
+      } else if (item.path === "/admin/logs") {
+        await expect(page.getByRole("tab", { name: "System", exact: true })).toHaveAttribute("aria-selected", "true");
+        await expect(page.getByText(/System logs are unavailable/i)).toBeVisible();
+        await expect(page.getByLabel("Search messages")).toBeDisabled();
+        expect(
+          requestedPaths.some((path) => path.startsWith("/api/admin/system/logs")),
+          "/admin/logs must not call the retired system log endpoint",
+        ).toBe(false);
       }
 
       const unexpectedFailures = httpFailures.filter(

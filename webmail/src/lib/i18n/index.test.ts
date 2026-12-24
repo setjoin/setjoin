@@ -17,6 +17,20 @@ describe('i18n framework', () => {
 			setLocale('en');
 		});
 
+		it.each(['en', 'de', 'zh'] as const)('names the same mail destination in %s actions and receipts', (language) => {
+			setLocale(language);
+			const destination = t('inbox.view.trash');
+			expect(destination).not.toBe('inbox.view.trash');
+			for (const key of [
+				'mail.trash_review.action',
+				'mail.trash_review.already_in_trash',
+				'mail.trash_review.destination_missing',
+				'mail.trash_review.destination_ambiguous',
+				'mail.trash_review.invalid_target',
+				'mail.trash_review.moved',
+			] as const) expect(t(key)).toContain(destination);
+		});
+
 		it('t() returns the active-locale translation immediately after setLocale', () => {
 			setLocale('zh');
 			const zhInbox = t('tags.Inbox');
