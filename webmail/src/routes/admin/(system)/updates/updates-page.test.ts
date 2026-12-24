@@ -545,6 +545,81 @@ describe('client updates page', () => {
 		]);
 	});
 
+	it('does not adopt a later summary retry into an already-loaded device list snapshot', async () => {
+		const firstSummary = deferred<unknown>();
+		let summaryCalls = 0;
+		const deviceRequests: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') {
+				summaryCalls += 1;
+				if (summaryCalls === 1) return firstSummary.promise;
+				return response(summaryOnly(30));
+			}
+			deviceRequests.push(path);
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			const rows = offset === 0
+				? Array.from({ length: 50 }, (_, index) => device(index + 1))
+				: Array.from({ length: 10 }, (_, index) => device(offset + index + 1));
+			return response({ devices: rows, limit: 50, offset });
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–50')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Load more' })).toBeInTheDocument();
+
+		firstSummary.reject(new Error('summary offline'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Could not load version data.');
+		await fireEvent.click(within(alert).getByRole('button', { name: 'Retry summary' }));
+		expect(await screen.findByText('Total devices')).toBeInTheDocument();
+		await waitFor(() =>
+			expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('30')
+		);
+		expect(screen.getByText('Showing 1–50')).toBeInTheDocument();
+		expect(screen.queryByText('Showing 1–50 of 30')).not.toBeInTheDocument();
+		expect(screen.queryByText('Showing 1–50 of 50')).not.toBeInTheDocument();
+		expect(container.querySelector('[data-updates-summary-total]')).toBeNull();
+		const loadMore = screen.getByRole('button', { name: 'Load more' });
+		expect(loadMore).toBeEnabled();
+		await fireEvent.click(loadMore);
+		expect(await screen.findByText('Device 60')).toBeInTheDocument();
+		expect(deviceRequests).toEqual([
+			'/admin/updates/devices?limit=50&offset=0',
+			'/admin/updates/devices?limit=50&offset=50',
+		]);
+	});
+
+	it('replaces the empty device claim with a mismatch notice when a later summary reports devices', async () => {
+		let total = 0;
+		const deviceRequests: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(total));
+			deviceRequests.push(path);
+			return response({ devices: [], limit: 50, offset: 0 });
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('No devices registered.')).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-summary-total]')).toBeNull();
+
+		total = 5;
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh summary' }));
+		await waitFor(() =>
+			expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('5')
+		);
+		expect(screen.queryByText('No devices registered.')).not.toBeInTheDocument();
+		const notice = container.querySelector('[data-updates-summary-total]');
+		expect(notice).toBeTruthy();
+		expect(notice).toHaveTextContent('Total devices: 5');
+		const refresh = screen.getByRole('button', { name: 'Refresh devices' });
+		expect(refresh).toBeEnabled();
+
+		total = 0;
+		await fireEvent.click(refresh);
+		expect(await screen.findByText('No devices registered.')).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-summary-total]')).toBeNull();
+		expect(deviceRequests).toHaveLength(2);
+	});
+
 	it('localizes the page controls and read-only scope in Chinese', async () => {
 		setLocale('zh');
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')

@@ -109,17 +109,19 @@
 			const next = normalizeSummary(data);
 			if (!next) {
 				summaryError = t('admin.updates.summary_failed');
+				devicesSnapshotPending = false;
 				return;
 			}
 			summary = next;
 			summaryLoadedAt = Date.now();
-			if (devicesSnapshotPending && next.total_devices !== null) {
-				devicesSnapshotTotal = next.total_devices;
+			if (devicesSnapshotPending && !devicesLoading) {
+				if (next.total_devices !== null) devicesSnapshotTotal = next.total_devices;
 				devicesSnapshotPending = false;
 			}
 		} catch {
 			if (request !== summaryRequest) return;
 			summaryError = t('admin.updates.summary_failed');
+			devicesSnapshotPending = false;
 		} finally {
 			if (request === summaryRequest) summaryLoading = false;
 		}
@@ -149,6 +151,7 @@
 			if (!parsed) {
 				if (reset) {
 					devicesError = t('admin.updates.devices_malformed');
+					devicesSnapshotPending = false;
 				} else {
 					loadMoreError = t('admin.updates.devices_malformed');
 				}
@@ -170,8 +173,8 @@
 			if (reset) {
 				devices = unique;
 				devicesLoaded = true;
-				if (devicesSnapshotPending && !summaryLoading && !summaryError) {
-					devicesSnapshotTotal = summary?.total_devices ?? null;
+				if (devicesSnapshotPending && !summaryLoading) {
+					if (!summaryError) devicesSnapshotTotal = summary?.total_devices ?? null;
 					devicesSnapshotPending = false;
 				}
 			} else {
@@ -185,6 +188,7 @@
 			if (request !== devicesRequest) return;
 			if (reset) {
 				devicesError = t('admin.updates.devices_failed');
+				devicesSnapshotPending = false;
 			} else {
 				loadMoreError = t('admin.updates.load_more_failed');
 			}
@@ -232,6 +236,11 @@
 			return null;
 		}
 		return summary.total_devices !== devicesSnapshotTotal ? summary.total_devices : null;
+	});
+
+	let summaryPositiveTotal = $derived.by(() => {
+		const total = summary?.total_devices;
+		return typeof total === 'number' && Number.isFinite(total) && total > 0 ? total : null;
 	});
 
 	function platformVariant(p: string): 'info' | 'accent' | 'success' | 'neutral' {
@@ -401,7 +410,13 @@
 					</Button>
 				</div>
 			{:else if devicesLoaded && devices.length === 0}
-				<EmptyState title={t('admin.updates.no_devices')} />
+				{#if summaryPositiveTotal !== null}
+					<p class="sj-device-range" data-updates-summary-total>
+						{t('admin.updates.total_devices')}: {summaryPositiveTotal}
+					</p>
+				{:else}
+					<EmptyState title={t('admin.updates.no_devices')} />
+				{/if}
 			{:else if devices.length > 0}
 				<p class="sj-device-range" data-updates-range>{deviceRange}</p>
 				{#if summaryTotalMismatch !== null}
