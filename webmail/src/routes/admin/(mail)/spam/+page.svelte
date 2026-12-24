@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Card, Button, Dialog, ListSkeleton } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
 	import { errorStatus } from '$lib/admin/domainInput';
@@ -121,9 +122,11 @@
 		}
 		if (!Array.isArray(top_users)) throw invalid();
 		const models: SpamModel[] = [];
+		const seenUserIds = new SvelteSet<number>();
 		for (const entry of top_users) {
 			const model = parseSpamModel(entry);
-			if (!model) throw invalid();
+			if (!model || seenUserIds.has(model.user_id)) throw invalid();
+			seenUserIds.add(model.user_id);
 			models.push(model);
 		}
 		return {
@@ -226,7 +229,7 @@
 	}
 
 	async function confirmAction() {
-		if (!pendingAction || actionBusy) return;
+		if (!pendingAction || actionBusy || mutationNeedsRefresh) return;
 		if (!canWrite) {
 			actionError = t('admin.spam.permission_lost');
 			return;
@@ -482,7 +485,7 @@
 			<Button variant="ghost" disabled={actionBusy} onclick={closeAction}>
 				{t('common.cancel')}
 			</Button>
-			<Button variant={isReset || !isEnable ? 'danger' : 'primary'} disabled={actionBusy || !canWrite} onclick={confirmAction}>
+			<Button variant={isReset || !isEnable ? 'danger' : 'primary'} disabled={actionBusy || !canWrite || mutationNeedsRefresh} onclick={confirmAction}>
 				{#if actionError}
 					{isReset
 						? t('admin.spam.retry_reset')

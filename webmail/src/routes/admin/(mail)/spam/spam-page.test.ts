@@ -571,6 +571,7 @@ describe('spam administration', () => {
 		const dialog = await screen.findByRole('dialog');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Disable' }));
 		expect(await within(dialog).findByRole('alert')).toHaveTextContent(/Not confirmed for active@example\.test/i);
+		expect(within(dialog).getByRole('button', { name: 'Retry disable' })).toBeDisabled();
 
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
@@ -586,5 +587,19 @@ describe('spam administration', () => {
 		await fireEvent.click(within(pageAlert).getByRole('button', { name: 'Retry' }));
 		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
 		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeEnabled();
+	});
+
+	it('rejects duplicate user_id rows in top_users as an invalid statistics response', async () => {
+		api.fetch.mockResolvedValueOnce(response({
+			...stats,
+			top_users: [
+				{ user_id: 7, email: 'a@example.test', disabled: false, sample_count: 10, model_size_kb: 4, trained_at: 'today' },
+				{ user_id: 7, email: 'b@example.test', disabled: true, sample_count: 12, model_size_kb: 5, trained_at: 'today' },
+			],
+		}));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByRole('alert')).toBeInTheDocument();
+		expect(screen.queryByText('a@example.test')).not.toBeInTheDocument();
+		expect(screen.queryByText('b@example.test')).not.toBeInTheDocument();
 	});
 });
