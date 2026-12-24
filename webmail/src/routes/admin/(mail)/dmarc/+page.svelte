@@ -125,12 +125,14 @@
 		if (year < 1 || month < 1 || month > 12 || day < 1) return false;
 		return day <= daysInMonth(year, month);
 	}
-	function isTrendDate(value: string): boolean {
+	function isTrendDate(value: unknown): value is string {
+		if (typeof value !== 'string') return false;
 		const match = ISO_DATE_RE.exec(value);
 		if (!match) return false;
 		return isCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]));
 	}
-	function isTimestamp(value: string): boolean {
+	function isTimestamp(value: unknown): value is string {
+		if (typeof value !== 'string') return false;
 		const match = ISO_UTC_TIMESTAMP_RE.exec(value);
 		if (!match) return false;
 		if (!isCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) return false;
@@ -367,9 +369,9 @@
 							<div class="sj-trend-chart">
 								{#each trendRows as d, dayIndex (d.date + ':' + dayIndex)}
 									<div class="sj-bar-group" title={d.date + ': Pass ' + d.pass + ', Fail ' + d.fail + ', None ' + d.none}>
-										<div class="sj-bar sj-bar--pass" style="height: {d.pass / maxTrend() * 80}px"></div>
-										<div class="sj-bar sj-bar--fail" style="height: {d.fail / maxTrend() * 80}px"></div>
-										<div class="sj-bar sj-bar--none" style="height: {d.none / maxTrend() * 80}px"></div>
+										{#if d.pass > 0}<div class="sj-bar sj-bar--pass" style="height: {d.pass / maxTrend() * 80}px"></div>{/if}
+										{#if d.fail > 0}<div class="sj-bar sj-bar--fail" style="height: {d.fail / maxTrend() * 80}px"></div>{/if}
+										{#if d.none > 0}<div class="sj-bar sj-bar--none" style="height: {d.none / maxTrend() * 80}px"></div>{/if}
 									</div>
 								{/each}
 							</div>
