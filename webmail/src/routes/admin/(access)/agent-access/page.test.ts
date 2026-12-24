@@ -816,6 +816,8 @@ describe('/admin/agent-access governance page', () => {
 		regionNames.push(region.getAttribute('aria-label')!);
 
 		expect(new Set(regionNames).size).toBe(3);
+		// Static source guard only: verifies the :focus-visible ring declaration exists
+		// in CSS. Rendered keyboard focus visibility requires real browser verification.
 		const src = readFileSync(
 			join(dirname(fileURLToPath(import.meta.url)), '+page.svelte'),
 			'utf-8',
