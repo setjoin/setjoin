@@ -106,6 +106,9 @@
 	let formErrors = $state<Record<string, string>>({});
 	let formServerError = $state('');
 	let formServerErrorElement = $state<HTMLDivElement | null>(null);
+	let taskFormElement = $state<HTMLFormElement | null>(null);
+	let statusFilterHost = $state<HTMLDivElement | null>(null);
+	let dialogReturnFocus: HTMLElement | null = null;
 	let modalEpoch = 0;
 	let modalActionTarget = $state<ActionTarget | null>(null);
 	type UnsavedGuard = { surface: 'task' | 'list'; action: 'close' | 'new' };
@@ -698,6 +701,63 @@
 		return target ? taskActions.isTaskBusy(target, taskId) : false;
 	}
 
+	/** Remember where a Detail/Edit dialog was opened from (never a control
+	 *  inside a dialog: switching Detail → Edit must keep the original opener). */
+	function captureDialogOpener() {
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active !== document.body && !active.closest('[role="dialog"]')) {
+			dialogReturnFocus = active;
+		}
+	}
+
+	// Per-instance task surfaces; a sibling TasksApp must never steal focus.
+	const taskNodes: Record<string, HTMLElement> = Object.create(null);
+
+	function trackTaskNode(node: HTMLElement, taskId: string) {
+		taskNodes[taskId] = node;
+		return {
+			destroy() {
+				if (taskNodes[taskId] === node) delete taskNodes[taskId];
+			}
+		};
+	}
+
+	function taskElement(taskId: string): HTMLElement | null {
+		return taskNodes[taskId] ?? null;
+	}
+
+	function focusTaskTrigger(taskId: string): boolean {
+		const trigger = taskElement(taskId)?.querySelector<HTMLElement>('.task-open');
+		if (!trigger) return false;
+		trigger.focus();
+		return document.activeElement === trigger;
+	}
+
+	function focusStatusFilterFallback(): boolean {
+		const control = statusFilterHost?.querySelector<HTMLSelectElement>('select') ?? null;
+		if (!control) return false;
+		control.focus();
+		return document.activeElement === control;
+	}
+
+	/** A status move can destroy the focused control (kanban card changes
+	 *  column, or a status filter removes the row). Land on the same task's
+	 *  new control, else the filter that explains where the row went. */
+	function restoreFocusAfterStatusMove(taskId: string): void {
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active.isConnected && active !== document.body) return;
+		const surface = taskElement(taskId);
+		if (surface?.classList.contains('list-row')) {
+			const checkbox = surface.querySelector<HTMLInputElement>('input[type="checkbox"]');
+			if (checkbox) { checkbox.focus(); return; }
+		}
+		if (surface?.classList.contains('task-card')) {
+			const action = surface.querySelector<HTMLElement>('.card-actions button:not([disabled])');
+			if (action) { action.focus(); return; }
+		}
+		focusStatusFilterFallback();
+	}
+
 	// ── Shared task lists (Phase 1): sidebar nav + list CRUD dialog ──
 	const assignedOpenCount = $derived(
 		$assignedTasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').length
@@ -863,6 +923,7 @@
 	function openCreateModalNow() {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
+		dialogReturnFocus = null;
 		modalMode = 'create';
 		editingTask = null;
 		formServerError = '';
@@ -891,6 +952,7 @@
 	function openEditModal(task: Task) {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
+		captureDialogOpener();
 		modalMode = 'edit';
 		editingTask = task;
 		formServerError = '';
@@ -920,6 +982,7 @@
 	function openDetailModal(task: Task) {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
+		captureDialogOpener();
 		modalMode = 'detail';
 		editingTask = task;
 		showModal = true;
@@ -931,8 +994,11 @@
 		loadActivity(task.id);
 	}
 
-	function closeModal() {
+	async function closeModal() {
 		modalEpoch += 1;
+		const closingTaskId = editingTask?.id ?? null;
+		const restoreTarget = dialogReturnFocus;
+		dialogReturnFocus = null;
 		showModal = false;
 		editingTask = null;
 		closeAssigneeSuggestions();
@@ -945,6 +1011,14 @@
 			pendingUnsaved = null;
 			unsavedReturnFocus = null;
 		}
+		await tick();
+		if (!alive) return;
+		if (restoreTarget?.isConnected) {
+			restoreTarget.focus();
+			if (document.activeElement === restoreTarget) return;
+		}
+		if (closingTaskId && focusTaskTrigger(closingTaskId)) return;
+		if (closingTaskId) focusStatusFilterFallback();
 	}
 
 	function requestCloseModal() {
@@ -1005,7 +1079,12 @@
 			title: [required(t('tasks.form.titleRequired')), maxLength(255)],
 			description: [maxLength(5000)],
 		}, { title: normalize(form.title), description: normalize(form.description) });
-		if (!result.valid) { formErrors = result.errors; return; }
+		if (!result.valid) {
+			formErrors = result.errors;
+			await tick();
+			if (alive) taskFormElement?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+			return;
+		}
 		submittedEpoch = operationEpoch;
 		const session = getWebmailSyncCoordinator('member');
 		const generation = session.sessionGeneration;
@@ -1217,6 +1296,10 @@
 		try {
 			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move', isCurrent);
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
+			if (!isCurrent()) return;
+			await tick();
+			if (!isCurrent()) return;
+			restoreFocusAfterStatusMove(task.id);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
 			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
@@ -1579,7 +1662,7 @@
 					{/each}
 				{/if}
 			</nav>
-			<div class="sidebar-filter">
+			<div class="sidebar-filter" bind:this={statusFilterHost}>
 				<Select
 					label={t('tasks.board.filter')}
 					value={activeStatusFilter ?? ''}
@@ -1629,7 +1712,6 @@
 											await setAssignedStatus(row.id, status);
 										} catch (err) {
 											error = parseError(err).message;
-											showToast(t('tasks.assigned.statusUpdateFailed'), {});
 										}
 									}}
 									options={statusColumns.map((s) => ({ value: s, label: statusLabel(s) }))}
@@ -1676,12 +1758,14 @@
 									<div
 										class="task-card"
 										class:dragging={draggingId === task.id}
+										data-task-id={task.id}
+										use:trackTaskNode={task.id}
+										role="listitem"
 										draggable={!isTaskBusy(task.id)}
 										ondragstart={(e) => { if (isTaskBusy(task.id)) { e.preventDefault(); return; } draggingId = task.id; e.dataTransfer?.setData('text/plain', task.id); }}
 										ondragend={() => { draggingId = null; }}
 										ondragover={(e) => e.preventDefault()}
 										ondrop={(e) => { e.preventDefault(); e.stopPropagation(); reorderBefore(task, grouped[status] || [], status); }}
-										role="listitem"
 									>
 										<div class="card-header">
 											<span class="card-priority">
@@ -1746,6 +1830,8 @@
 						<tbody>
 							{#snippet taskRow(task: Task, isChild: boolean)}
 								<tr
+									data-task-id={task.id}
+									use:trackTaskNode={task.id}
 									draggable={!isTaskBusy(task.id)}
 									ondragstart={(e) => { if (isTaskBusy(task.id)) { e.preventDefault(); return; } draggingId = task.id; e.dataTransfer?.setData('text/plain', task.id); }}
 									ondragend={() => { draggingId = null; }}
@@ -1835,7 +1921,7 @@
 		onClose={requestCloseModal}
 	>
 		{#snippet children()}
-			<form class="tasks-form" onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
+			<form class="tasks-form" bind:this={taskFormElement} onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
 				{#if formServerError}
 					<div class="error-banner" role="alert" tabindex="-1" bind:this={formServerErrorElement}>{formServerError}</div>
 				{/if}
@@ -2521,7 +2607,6 @@
 		border-radius: var(--radius-md);
 		padding: 0.75rem;
 		box-shadow: var(--shadow-sm, 0 1px 3px rgb(20,21,29,0.08));
-		cursor: pointer;
 		transition: box-shadow var(--duration-fast, 0.15s) var(--ease-out);
 	}
 
@@ -2625,6 +2710,32 @@
 		font-size: var(--text-md);
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
+	}
+
+	.task-open {
+		display: block;
+		width: 100%;
+		min-height: var(--sidebar-item-height);
+		padding: 0;
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: start;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+
+	.task-open:hover {
+		color: var(--text-accent);
+		text-decoration: underline;
+		text-underline-offset: var(--space-1);
+	}
+
+	.task-open:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
 	}
 
 	.card-desc {

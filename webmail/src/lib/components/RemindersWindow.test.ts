@@ -1,0 +1,166 @@
+/**
+ * U09 (#988) synthetic checks for the reminders surface: per-item action names
+ * and a single persistent polite announcement for arriving reminders. These are
+ * DOM-level checks only — a real screen reader must still confirm exact
+ * utterance counts.
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { settled } from 'svelte';
+import RemindersWindow from './RemindersWindow.svelte';
+
+const h = vi.hoisted(() => ({
+	reminderGet: vi.fn(),
+	reminderDismiss: vi.fn(),
+	reminderSnooze: vi.fn(),
+	refresh: null as null | (() => Promise<void>),
+}));
+
+vi.mock('$lib/jmap/client', () => ({
+	reminderGet: h.reminderGet, reminderDismiss: h.reminderDismiss, reminderSnooze: h.reminderSnooze,
+}));
+vi.mock('$lib/sync/webmail/runtime.svelte', () => ({
+	getWebmailSyncCoordinator: () => ({
+		register: (adapter: { refresh: () => Promise<void> }) => { h.refresh = adapter.refresh; return () => {}; },
+	}),
+}));
+vi.mock('$lib/sync/webmail/adapters/jmapOnline', () => ({
+	createJmapRefreshAdapter: (options: unknown) => options,
+	REMINDERS_DEBOUNCE_MS: 500,
+}));
+
+const first = { id: 'r1', sourceType: 'task', sourceId: '11', fireAt: '2026-12-24T09:00:00Z', firedAt: '2026-12-24T09:00:00Z', title: 'Prepare launch', body: 'Start the release checklist' };
+const second = { id: 'r2', sourceType: 'event', sourceId: 'e2', fireAt: '2026-12-24T09:05:00Z', firedAt: '2026-12-24T09:05:00Z', title: 'Board review', body: null };
+const third = { id: 'r3', sourceType: 'task', sourceId: '12', fireAt: '2026-12-24T09:10:00Z', firedAt: '2026-12-24T09:10:00Z', title: 'Notify support', body: null };
+
+describe('RemindersWindow U09 — item names and single live announcement', () => {
+	beforeEach(() => {
+		h.reminderGet.mockReset();
+		h.reminderDismiss.mockReset();
+		h.reminderSnooze.mockReset();
+		h.refresh = null;
+		h.reminderGet.mockResolvedValue([first, second]);
+		h.reminderDismiss.mockResolvedValue(undefined);
+		h.reminderSnooze.mockResolvedValue(undefined);
+	});
+
+	it('distinguishes every reminder action by its reminder title and still targets that reminder', async () => {
+		render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'In 5 minutes' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Dismiss — Prepare launch' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Dismiss — Board review' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'In 5 minutes — Prepare launch' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'In 1 hour — Board review' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Tomorrow — Board review' })).toBeEnabled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'In 5 minutes — Prepare launch' }));
+		await vi.waitFor(() => expect(h.reminderSnooze).toHaveBeenCalledWith('r1', expect.any(String)));
+		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
+		expect(screen.getByText('Board review')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss — Board review' }));
+		await vi.waitFor(() => expect(h.reminderDismiss).toHaveBeenCalledWith('r2'));
+	});
+
+	it('announces the first loaded reminders once in one persistent polite region and not on a same-id refresh', async () => {
+		const { container } = render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		await settled();
+		const live = screen.getByRole('status');
+		expect(container.querySelectorAll('[aria-live]')).toHaveLength(1);
+		expect(live).toHaveAttribute('aria-live', 'polite');
+		expect(live.textContent).toContain('Prepare launch');
+		expect(live.textContent).toContain('Board review');
+
+		const initialText = live.textContent;
+		h.reminderGet.mockResolvedValue([first, second]);
+		await h.refresh?.();
+		await settled();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.textContent).toBe(initialText);
+	});
+
+	it('announces only a newly arrived reminder once, not the reminders already seen', async () => {
+		render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		await settled();
+		const live = screen.getByRole('status');
+
+		h.reminderGet.mockResolvedValue([first, second, third]);
+		await h.refresh?.();
+		await screen.findByText('Notify support');
+		await settled();
+		expect(screen.getAllByRole('status')).toHaveLength(1);
+		expect(live.textContent).toContain('Notify support');
+		expect(live.textContent).not.toContain('Prepare launch');
+		expect(live.textContent).not.toContain('Board review');
+
+		const afterArrival = live.textContent;
+		await h.refresh?.();
+		await settled();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.textContent).toBe(afterArrival);
+	});
+
+	it('keeps the live region mounted when the initial load is empty, then announces the first arrival', async () => {
+		h.reminderGet.mockResolvedValueOnce([]);
+		render(RemindersWindow);
+		await settled();
+		const live = screen.getByRole('status');
+		expect(live.textContent).toBe('');
+		expect(screen.queryByText('Prepare launch')).toBeNull();
+
+		h.reminderGet.mockResolvedValueOnce([first]);
+		await h.refresh?.();
+		await screen.findByText('Prepare launch');
+		await settled();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.textContent).toContain('Prepare launch');
+	});
+
+	it('re-announces a reminder that re-fires after snooze with a new firedAt', async () => {
+		render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		await settled();
+		const live = screen.getByRole('status');
+		expect(live.textContent).toContain('Prepare launch');
+		expect(live.textContent).toContain('Board review');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'In 5 minutes — Prepare launch' }));
+		await vi.waitFor(() => expect(h.reminderSnooze).toHaveBeenCalledWith('r1', expect.any(String)));
+		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
+		await settled();
+
+		const refired = { ...first, firedAt: '2026-12-24T09:15:00Z' };
+		h.reminderGet.mockResolvedValue([refired, second]);
+		await h.refresh?.();
+		await screen.findByText('Prepare launch');
+		await settled();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.textContent).toContain('Prepare launch');
+		expect(live.textContent).toContain('Start the release checklist');
+		expect(live.textContent).not.toContain('Board review');
+	});
+
+	it('clears the polite status region when the last reminder is dismissed', async () => {
+		render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		await settled();
+		const live = screen.getByRole('status');
+		expect(live.textContent).not.toBe('');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss — Prepare launch' }));
+		await vi.waitFor(() => expect(h.reminderDismiss).toHaveBeenCalledWith('r1'));
+		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss — Board review' }));
+		await vi.waitFor(() => expect(h.reminderDismiss).toHaveBeenCalledWith('r2'));
+		await vi.waitFor(() => expect(screen.queryByText('Board review')).toBeNull());
+		await settled();
+
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.textContent).toBe('');
+	});
+});

@@ -239,6 +239,8 @@ describe('Tasks Page - Loading States', () => {
 		});
 
 		const row = screen.getByRole('row', { name: /Keyboard Task/ });
+		expect(row).not.toHaveAttribute('role');
+		expect(row).not.toHaveAttribute('tabindex');
 		const trigger = within(row).getByRole('button', { name: 'View task — Keyboard Task' });
 		expect(trigger.tagName).toBe('BUTTON');
 		trigger.focus();
@@ -270,6 +272,7 @@ describe('Tasks Page - Loading States', () => {
 			expect(screen.getByText('Task to delete')).toBeTruthy();
 		});
 
+		// Find the per-task delete button by its title-scoped accessible name.
 		const deleteBtn = screen.getByRole('button', { name: 'Delete task — Task to delete' });
 		expect(deleteBtn).toBeTruthy();
 
