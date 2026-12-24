@@ -60,6 +60,9 @@
 
 	const canWrite = $derived(hasPermission($adminPermissions, 'security.write'));
 	const statsStale = $derived(loaded && Boolean(readError));
+	const rowActionsBlocked = $derived(
+		!canWrite || loading || actionBusy || statsStale || mutationNeedsRefresh,
+	);
 
 	function isPlainObject(value: unknown): value is Record<string, unknown> {
 		if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -159,7 +162,6 @@
 	async function loadStats() {
 		const seq = ++loadSeq;
 		loading = true;
-		readError = '';
 		try {
 			const res = await adminFetch('/admin/spam');
 			if (!res.ok) {
@@ -171,6 +173,7 @@
 			if (seq !== loadSeq) return;
 			d = body;
 			loaded = true;
+			readError = '';
 			lastSuccessAt = Date.now();
 			mutationNeedsRefresh = false;
 		} catch (error) {
@@ -186,13 +189,13 @@
 	});
 
 	function resetModel(userId: number, email: string) {
-		if (!canWrite || statsStale) return;
+		if (rowActionsBlocked) return;
 		actionError = '';
 		pendingAction = { kind: 'reset', userId, email };
 	}
 
 	function toggleModel(userId: number, email: string, disabled: boolean) {
-		if (!canWrite || statsStale) return;
+		if (rowActionsBlocked) return;
 		actionError = '';
 		pendingAction = { kind: 'toggle', userId, email, disabled };
 	}
@@ -260,7 +263,7 @@
 			<h1>{t('admin.spam.title')}</h1>
 		</div>
 		<div class="sj-page-head-right">
-			<Button variant="secondary" size="sm" onclick={() => void loadStats()}>
+			<Button variant="secondary" size="sm" disabled={loading || actionBusy} onclick={() => void loadStats()}>
 				{t('admin.common.refresh')}
 			</Button>
 		</div>
@@ -282,7 +285,7 @@
 			{:else}
 				<span>{t('admin.spam.load_failed')}: {readError}</span>
 			{/if}
-			<Button variant="secondary" size="sm" onclick={() => void loadStats()}>
+			<Button variant="secondary" size="sm" disabled={loading || actionBusy} onclick={() => void loadStats()}>
 				{t('common.retry')}
 			</Button>
 		</div>
@@ -396,7 +399,7 @@
 														<Button
 															variant="ghost"
 															size="sm"
-															disabled={!canWrite || actionBusy || statsStale}
+															disabled={rowActionsBlocked}
 															aria-label={u.disabled
 																? t('admin.spam.enable_action', { email: u.email })
 																: t('admin.spam.disable_action', { email: u.email })}
@@ -407,7 +410,7 @@
 														<Button
 															variant="danger"
 															size="sm"
-															disabled={!canWrite || actionBusy || statsStale}
+															disabled={rowActionsBlocked}
 															aria-label={t('admin.spam.reset_action', { email: u.email })}
 															onclick={() => resetModel(u.user_id, u.email)}
 														>

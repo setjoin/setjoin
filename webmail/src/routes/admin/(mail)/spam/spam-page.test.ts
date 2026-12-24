@@ -138,12 +138,14 @@ describe('spam administration', () => {
 		api.fetch.mockImplementationOnce(() => pending.promise);
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		expect(screen.getByRole('status', { name: /Loading records/ })).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
 		expect(screen.queryByText('Disabled')).not.toBeInTheDocument();
 		expect(screen.queryByText('No trained models yet')).not.toBeInTheDocument();
 		expect(screen.queryByText(/Feature space/)).not.toBeInTheDocument();
 		pending.resolve(response(stats));
 		expect(await screen.findByText('active@example.test')).toBeInTheDocument();
 		expect(screen.queryByRole('status', { name: /Loading records/ })).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
 	});
 
 	it('shows a read failure with retry instead of zeroed statistics or an empty model list', async () => {
@@ -273,6 +275,89 @@ describe('spam administration', () => {
 		}
 	});
 
+	it('keeps the stale alert and row actions blocked while retrying a failed refresh, clearing only after success', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		expect(await screen.findByText('active@example.test')).toBeInTheDocument();
+		api.fetch.mockRejectedValueOnce(new Error('refresh failed'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('refresh failed');
+		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeDisabled();
+
+		const retry = deferred<ReturnType<typeof response>>();
+		api.fetch.mockImplementationOnce(() => retry.promise);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Retry' })).toBeDisabled());
+		expect(screen.getByRole('alert')).toHaveTextContent('refresh failed');
+		expect(screen.getByText('100')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Enable off@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Reset active@example.test' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+		retry.resolve(response({ ...stats, total_samples: 222 }));
+		expect(await screen.findByText('222')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Enable off@example.test' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeEnabled();
+	});
+
+	it('disables Refresh during a mutation reload so it cannot supersede the reload, and keeps stale retry pending', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		expect(await screen.findByText('active@example.test')).toBeInTheDocument();
+		const mutation = deferred<ReturnType<typeof response>>();
+		const reload = deferred<ReturnType<typeof response>>();
+		api.fetch
+			.mockImplementationOnce(() => mutation.promise)
+			.mockImplementationOnce(() => reload.promise);
+		await fireEvent.click(screen.getByRole('button', { name: 'Reset active@example.test' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Reset' }));
+		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/spam/models/1', { method: 'DELETE' }));
+		const refresh = screen.getByRole('button', { name: 'Refresh' });
+		await waitFor(() => expect(refresh).toBeDisabled());
+		await fireEvent.click(refresh);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(api.fetch.mock.calls.filter(([path]) => path === '/admin/spam')).toHaveLength(1);
+
+		mutation.resolve(response({}));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await waitFor(() => expect(api.fetch.mock.calls.filter(([path]) => path === '/admin/spam')).toHaveLength(2));
+		expect(refresh).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeDisabled();
+		await fireEvent.click(refresh);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(api.fetch.mock.calls.filter(([path]) => path === '/admin/spam')).toHaveLength(2);
+
+		reload.reject(new Error('stats reload interrupted'));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(/model change succeeded/i);
+		expect(alert).toHaveTextContent('stats reload interrupted');
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeDisabled();
+
+		const retry = deferred<ReturnType<typeof response>>();
+		api.fetch.mockImplementationOnce(() => retry.promise);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(refresh).toBeDisabled());
+		const pendingAlert = screen.getByRole('alert');
+		expect(pendingAlert).toHaveTextContent(/model change succeeded/i);
+		expect(pendingAlert).toHaveTextContent('stats reload interrupted');
+		expect(screen.getByText('100')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Enable off@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeDisabled();
+
+		retry.resolve(response({ ...stats, total_samples: 333 }));
+		expect(await screen.findByText('333')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(refresh).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeEnabled();
+	});
+
 	it('keeps toggle actions blocked after a failed reload and leaves rejected actions unconfirmed for retry', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		expect(await screen.findByText('active@example.test')).toBeInTheDocument();
@@ -314,23 +399,21 @@ describe('spam administration', () => {
 		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeEnabled();
 	});
 
-	it('ignores an older refresh response that arrives after a newer one', async () => {
-		const first = deferred<ReturnType<typeof response>>();
-		const second = deferred<ReturnType<typeof response>>();
+	it('disables Refresh while a read is pending and does not start an overlapping load', async () => {
+		const pending = deferred<ReturnType<typeof response>>();
 		await renderAsUser(Page, {}, { isAdmin: true }); grant();
 		expect(await screen.findByText('active@example.test')).toBeInTheDocument();
-		api.fetch
-			.mockImplementationOnce(() => first.promise)
-			.mockImplementationOnce(() => second.promise);
-		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-		await waitFor(() => expect(api.fetch.mock.calls.filter(([path]) => path === '/admin/spam')).toHaveLength(3));
-		second.resolve(response({ ...stats, total_samples: 222 }));
-		expect(await screen.findByText('222')).toBeInTheDocument();
-		first.resolve(response({ ...stats, total_samples: 111 }));
+		api.fetch.mockImplementationOnce(() => pending.promise);
+		const refresh = screen.getByRole('button', { name: 'Refresh' });
+		await fireEvent.click(refresh);
+		await waitFor(() => expect(refresh).toBeDisabled());
+		expect(api.fetch.mock.calls.filter(([path]) => path === '/admin/spam')).toHaveLength(2);
+		await fireEvent.click(refresh);
 		await new Promise((resolve) => setTimeout(resolve, 0));
-		expect(screen.getByText('222')).toBeInTheDocument();
-		expect(screen.queryByText('111')).not.toBeInTheDocument();
+		expect(api.fetch.mock.calls.filter(([path]) => path === '/admin/spam')).toHaveLength(2);
+		pending.resolve(response({ ...stats, total_samples: 222 }));
+		expect(await screen.findByText('222')).toBeInTheDocument();
+		expect(refresh).toBeEnabled();
 	});
 
 	it('keeps a rejected action in the Dialog with the target and retries the same action', async () => {
