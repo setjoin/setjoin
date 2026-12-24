@@ -41,10 +41,15 @@ import {
   adminDeptTree,
   adminUpdateGroupMappings,
   adminIdentitySources,
+  adminIdentitySourcesPage,
   adminIdentityPeople,
+  adminIdentityPeoplePage,
   adminIdentityConflicts,
+  adminIdentityConflictsPage,
   adminIdentityTransitions,
+  adminIdentityTransitionsPage,
   adminIdentityEvents,
+  adminIdentityEventsPage,
   adminIdentitySourceDetail,
   adminIdentitySourcePlan,
   adminIdentitySourceApply,
@@ -495,6 +500,50 @@ describe("admin client", () => {
       "/api/admin/identity/v2/transitions",
       "/api/admin/identity/v2/events",
     ]);
+  });
+
+  it("identity v2 page clients preserve nextCursor and forward cursor while array clients stay compatible", async () => {
+    const mockFetch = vi.fn().mockImplementation(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [{ id: "row-1" }], nextCursor: "next-page" }),
+    }));
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(adminIdentitySourcesPage("active", "cursor-1")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityPeoplePage("alice", "cursor-2")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityConflictsPage("open", "cursor-3")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityTransitionsPage("open", "cursor-4")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    await expect(adminIdentityEventsPage("audit", "cursor-5")).resolves.toEqual({
+      items: [{ id: "row-1" }],
+      nextCursor: "next-page",
+    });
+    expect(mockFetch.mock.calls.map((call) => call[0])).toEqual([
+      "/api/admin/identity/v2/sources?filter=active&cursor=cursor-1",
+      "/api/admin/identity/v2/people?filter=alice&cursor=cursor-2",
+      "/api/admin/identity/v2/conflicts?filter=open&cursor=cursor-3",
+      "/api/admin/identity/v2/transitions?filter=open&cursor=cursor-4",
+      "/api/admin/identity/v2/events?filter=audit&cursor=cursor-5",
+    ]);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [{ id: "row-1" }], nextCursor: "ignored-by-array-wrapper" }),
+    });
+    await expect(adminIdentitySources()).resolves.toEqual([{ id: "row-1" }]);
   });
 
   it("identity transition clients require challenge, elevation, and exact mutation fences", async () => {

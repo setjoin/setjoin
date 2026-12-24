@@ -797,8 +797,6 @@
 		"max-height: 420px",
 		"min-height: 44px",
 		"min-height: 44px",
-		"min-height: 44px",
-		"min-height: 44px",
 		"min-height: 64px"
 	],
 	"lib/components/ca/ImpactCard.svelte": [

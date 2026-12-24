@@ -1980,10 +1980,15 @@ async function identityProblemDetail(res: Response): Promise<string> {
   return evidence.length > 0 ? `${detail} — ${evidence.join(" · ")}` : detail;
 }
 
-async function identityV2List<T>(
+interface IdentityV2ListPage<T> {
+  items: T[];
+  nextCursor?: string;
+}
+
+async function identityV2ListPage<T>(
   kind: "sources" | "people" | "conflicts" | "transitions" | "events",
   params?: Record<string, string | undefined>,
-): Promise<T[]> {
+): Promise<IdentityV2ListPage<T>> {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params ?? {})) {
     if (value) query.set(key, value);
@@ -1992,20 +1997,43 @@ async function identityV2List<T>(
   const res = await adminFetch(`/admin/identity/v2/${kind}${suffix}`, {
     onError: identityProblemDetail,
   });
-  const body = (await res.json()) as { items?: T[] };
-  return body.items ?? [];
+  const body = (await res.json()) as {
+    items?: T[] | null;
+    nextCursor?: string | null;
+  } | null;
+  const items = body?.items ?? [];
+  return typeof body?.nextCursor === "string" && body.nextCursor
+    ? { items, nextCursor: body.nextCursor }
+    : { items };
+}
+
+async function identityV2List<T>(
+  kind: "sources" | "people" | "conflicts" | "transitions" | "events",
+  params?: Record<string, string | undefined>,
+): Promise<T[]> {
+  return (await identityV2ListPage<T>(kind, params)).items;
 }
 
 export const adminIdentitySources = (filter?: string) =>
   identityV2List<IdentityV2Source>("sources", { filter });
+export const adminIdentitySourcesPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Source>("sources", { filter, cursor });
 export const adminIdentityPeople = (filter?: string) =>
   identityV2List<IdentityV2Person>("people", { filter });
+export const adminIdentityPeoplePage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Person>("people", { filter, cursor });
 export const adminIdentityConflicts = (filter?: string) =>
   identityV2List<IdentityV2Conflict>("conflicts", { filter });
+export const adminIdentityConflictsPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Conflict>("conflicts", { filter, cursor });
 export const adminIdentityTransitions = (filter?: string) =>
   identityV2List<IdentityV2Transition>("transitions", { filter });
+export const adminIdentityTransitionsPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Transition>("transitions", { filter, cursor });
 export const adminIdentityEvents = (filter?: string) =>
   identityV2List<IdentityV2Event>("events", { filter });
+export const adminIdentityEventsPage = (filter?: string, cursor?: string) =>
+  identityV2ListPage<IdentityV2Event>("events", { filter, cursor });
 
 export async function adminIdentitySourceDetail(
   sourceKey: string,
