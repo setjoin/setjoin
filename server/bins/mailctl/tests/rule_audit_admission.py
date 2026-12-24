@@ -117,7 +117,17 @@ def installed(dsn):
     exercise(dsn, f"GRANT EXECUTE ON FUNCTION {sig} TO PUBLIC;", f"incompatible installed routine: {name}")
     exercise(
         dsn,
-        f"CREATE OR REPLACE FUNCTION {sig} RETURNS {ROUTINES[0][5]} LANGUAGE plpgsql AS $$ BEGIN RETURN 0; END; $$;",
+        f"""DO $drift$
+DECLARE
+    v_def text := pg_catalog.pg_get_functiondef('{sig}'::regprocedure);
+    v_mut text := pg_catalog.replace(v_def, 'v_id BIGINT;', 'v_id BIGINT; -- hash drift');
+BEGIN
+    IF v_mut = v_def THEN
+        RAISE EXCEPTION 'failed to mutate routine body for hash-drift probe';
+    END IF;
+    EXECUTE v_mut;
+END
+$drift$;""",
         f"incompatible installed routine: {name}",
     )
     exercise(dsn, f"CREATE FUNCTION public.{name}(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';", f"unexpected overload or shadow routine: {name}")
