@@ -35,25 +35,14 @@
 		showToast,
 	} from '$lib/components/ui';
 	import { t } from '$lib/i18n';
+	import { AGENT_SCOPES, agentScopeLabelKey } from '$lib/agent/scopes';
 	import { validate, required, maxLength, normalize } from '$lib/validation';
 
 	type AgentGrantSummary = components['schemas']['Agent.AgentGrantSummary'];
 	type AgentPolicySummary = components['schemas']['Agent.AgentPolicySummary'];
 	type AgentAuditEntry = components['schemas']['Agent.AgentAuditEntry'];
 
-	const DEFAULT_AVAILABLE_SCOPES = [
-		'mail:read',
-		'mail:write_local',
-		'mail:act',
-		'calendar:read',
-		'calendar:write_local',
-		'calendar:act',
-		'drive:read',
-		'drive:write_local',
-		'drive:act',
-		'chat:read',
-		'chat:act',
-	] as const;
+	const DEFAULT_AVAILABLE_SCOPES = AGENT_SCOPES;
 
 	const TTL_PRESETS = [86400, 604800, 2592000, 7776000] as const;
 
@@ -71,6 +60,13 @@
 	let loading = $state(false);
 	let loadError = $state<string | null>(null);
 	let serverDisabled = $state(false);
+	// Personal activity is loaded and retried independently of grants. Only a
+	// completed successful read may show the empty state; a failed refresh keeps
+	// the last good rows and the time they were last read.
+	let auditLoading = $state(false);
+	let auditError = $state<string | null>(null);
+	let auditLoaded = $state(false);
+	let lastAuditSuccessAt = $state<string | null>(null);
 
 	// Grant creation form state (read-only defaults, allowDelegatedMailboxes opt-in false)
 	let grantName = $state('');
@@ -87,6 +83,8 @@
 	let reauthOpen = $state(false);
 	let createdToken = $state<string | null>(null);
 	let createdGrantName = $state('');
+	let tokenCopyState = $state<'idle' | 'copied' | 'failed'>('idle');
+	let tokenCopyAttempt = 0;
 
 	// Non-native Edit / Widen Dialog state (step-up via agent.grant.widen)
 	let editTarget = $state<AgentGrantSummary | null>(null);
@@ -105,10 +103,21 @@
 
 	let pageGeneration = 0;
 	let activeAbort: AbortController | null = null;
+	let auditAbort: AbortController | null = null;
 
 	const availableScopes = $derived(
 		policy?.maxScopes?.length ? policy.maxScopes : [...DEFAULT_AVAILABLE_SCOPES],
 	);
+
+	function scopeDescription(scope: string): string | null {
+		const key = agentScopeLabelKey(scope);
+		return key ? t(key) : null;
+	}
+
+	function scopeOptionLabel(scope: string): string {
+		const description = scopeDescription(scope);
+		return description ? `${scope} — ${description}` : scope;
+	}
 
 	const ttlOptions = $derived.by(() => {
 		const maxTtl = policy?.grantMaxTtlSeconds ?? 7776000;
@@ -143,42 +152,126 @@
 		pageGeneration += 1;
 		activeAbort?.abort();
 		activeAbort = null;
+		auditAbort?.abort();
+		auditAbort = null;
 		createdToken = null;
 		createdGrantName = '';
+		tokenCopyState = 'idle';
 		reauthOpen = false;
 		editTarget = null;
 		editError = null;
 		editReauthOpen = false;
 		revokeTarget = null;
 		revokeError = null;
+		auditError = null;
+		auditLoading = false;
+		auditLoaded = false;
+		lastAuditSuccessAt = null;
 		return () => {
 			pageGeneration += 1;
 			activeAbort?.abort();
+			auditAbort?.abort();
 		};
 	});
 
 	onDestroy(() => {
 		activeAbort?.abort();
 		activeAbort = null;
+		auditAbort?.abort();
+		auditAbort = null;
 	});
+
+	type AuditLoadOutcome =
+		| { kind: 'ok'; entries: AgentAuditEntry[] }
+		| { kind: 'disabled' }
+		| { kind: 'error'; message: string }
+		| { kind: 'aborted' };
+
+	async function fetchAudit(signal: AbortSignal): Promise<AuditLoadOutcome> {
+		try {
+			const { data, error, response } = await edge.GET('/api/v1/agent/audit', {
+				params: { query: { limit: 50 } },
+				signal,
+			});
+			if (response.status === 403) {
+				const problem = toEdgeProblemError(
+					error,
+					response,
+					t('agent.settings.audit_load_error'),
+				);
+				if (problem.type === 'agent_access_disabled') return { kind: 'disabled' };
+				return {
+					kind: 'error',
+					message: problem.detail || t('agent.settings.audit_load_error'),
+				};
+			}
+			if (!response.ok || !data) {
+				const problem = toEdgeProblemError(
+					error,
+					response,
+					t('agent.settings.audit_load_error'),
+				);
+				return {
+					kind: 'error',
+					message: problem.detail || t('agent.settings.audit_load_error'),
+				};
+			}
+			return { kind: 'ok', entries: data.entries ?? [] };
+		} catch (err) {
+			if ((err as { name?: string })?.name === 'AbortError') return { kind: 'aborted' };
+			return {
+				kind: 'error',
+				message:
+					err instanceof Error && err.message
+						? err.message
+						: t('agent.settings.audit_load_error'),
+			};
+		}
+	}
+
+	function applyAuditOutcome(outcome: AuditLoadOutcome, gen: number): void {
+		if (gen !== pageGeneration || outcome.kind === 'aborted') return;
+		if (outcome.kind === 'disabled') {
+			serverDisabled = true;
+			grants = [];
+			auditEntries = [];
+			auditError = null;
+			auditLoaded = false;
+			lastAuditSuccessAt = null;
+			return;
+		}
+		if (outcome.kind === 'ok') {
+			auditEntries = outcome.entries;
+			auditError = null;
+			auditLoaded = true;
+			lastAuditSuccessAt = new Date().toISOString();
+			return;
+		}
+		// Keep the last successful rows and timestamp; only a successful read may
+		// replace them or show the empty state.
+		auditError = outcome.message;
+	}
 
 	async function loadAll(): Promise<void> {
 		if (!enabled) return;
 		const gen = pageGeneration;
 		activeAbort?.abort();
+		auditAbort?.abort();
+		auditAbort = null;
 		const controller = new AbortController();
 		activeAbort = controller;
 		loading = true;
+		auditLoading = true;
 		loadError = null;
 		serverDisabled = false;
 
 		try {
-			const [grantsRes, auditRes, passkeys] = await Promise.all([
-				edge.GET('/api/v1/agent/grants', { signal: controller.signal }),
-				edge.GET('/api/v1/agent/audit', {
-					params: { query: { limit: 50 } },
-					signal: controller.signal,
-				}),
+			const [grantsOutcome, auditOutcome, passkeys] = await Promise.all([
+				edge
+					.GET('/api/v1/agent/grants', { signal: controller.signal })
+					.then((res) => ({ kind: 'response' as const, res }))
+					.catch((err: unknown) => ({ kind: 'thrown' as const, err })),
+				fetchAudit(controller.signal),
 				fetchPasskeyCredentials().catch(() => []),
 				agentPendingStore.refresh({ status: 'pending', limit: 50, signal: controller.signal }),
 			]);
@@ -189,46 +282,74 @@
 				? passkeys.some((cred) => Boolean((cred as { uv_capable?: boolean }).uv_capable))
 				: false;
 
-			if (grantsRes.response.status === 403 || auditRes.response.status === 403) {
-				const problem = toEdgeProblemError(
-					grantsRes.error ?? auditRes.error,
-					grantsRes.response.status === 403 ? grantsRes.response : auditRes.response,
-				);
-				if (problem.type === 'agent_access_disabled') {
-					serverDisabled = true;
-					grants = [];
-					auditEntries = [];
-					return;
+			if (grantsOutcome.kind === 'thrown') {
+				if ((grantsOutcome.err as { name?: string })?.name === 'AbortError') return;
+				loadError =
+					grantsOutcome.err instanceof Error && grantsOutcome.err.message
+						? grantsOutcome.err.message
+						: t('agent.settings.load_error');
+			} else {
+				const grantsRes = grantsOutcome.res;
+				if (grantsRes.response.status === 403) {
+					const problem = toEdgeProblemError(grantsRes.error, grantsRes.response);
+					if (problem.type === 'agent_access_disabled') {
+						serverDisabled = true;
+						grants = [];
+						auditEntries = [];
+						auditError = null;
+						auditLoaded = false;
+						lastAuditSuccessAt = null;
+						return;
+					}
+				}
+
+				if (!grantsRes.response.ok || !grantsRes.data) {
+					const problem = toEdgeProblemError(grantsRes.error, grantsRes.response);
+					loadError = problem.detail || t('agent.settings.load_error');
+				} else {
+					grants = grantsRes.data.grants ?? [];
+					policy = grantsRes.data.policy ?? null;
+					if (!scopesTouched && policy?.maxScopes?.length) {
+						selectedScopes = defaultReadOnlyScopes(policy.maxScopes);
+					}
+					if (policy) {
+						const boundedDefault = Math.min(policy.grantDefaultTtlSeconds, policy.grantMaxTtlSeconds);
+						const matchingPreset = TTL_PRESETS.find((p) => p === boundedDefault);
+						ttlSecondsStr = String(matchingPreset ?? boundedDefault);
+					}
 				}
 			}
 
-			if (!grantsRes.response.ok || !grantsRes.data) {
-				const problem = toEdgeProblemError(grantsRes.error, grantsRes.response);
-				loadError = problem.detail || t('agent.settings.load_error');
-				return;
-			}
-
-			grants = grantsRes.data.grants ?? [];
-			policy = grantsRes.data.policy ?? null;
-			if (!scopesTouched && policy?.maxScopes?.length) {
-				selectedScopes = defaultReadOnlyScopes(policy.maxScopes);
-			}
-			if (policy) {
-				const boundedDefault = Math.min(policy.grantDefaultTtlSeconds, policy.grantMaxTtlSeconds);
-				const matchingPreset = TTL_PRESETS.find((p) => p === boundedDefault);
-				ttlSecondsStr = String(matchingPreset ?? boundedDefault);
-			}
-
-			if (auditRes.response.ok && auditRes.data) {
-				auditEntries = auditRes.data.entries ?? [];
-			}
+			// Keep a successful activity read even when the grants request failed.
+			applyAuditOutcome(auditOutcome, gen);
 		} catch (err) {
 			if (gen !== pageGeneration) return;
 			if ((err as { name?: string })?.name === 'AbortError') return;
 			loadError = err instanceof Error ? err.message : t('agent.settings.load_error');
 		} finally {
-			if (gen === pageGeneration) {
+			if (gen === pageGeneration && activeAbort === controller) {
 				loading = false;
+				auditLoading = false;
+				activeAbort = null;
+			}
+		}
+	}
+
+	async function retryAudit(): Promise<void> {
+		if (!enabled || auditLoading) return;
+		const gen = pageGeneration;
+		auditAbort?.abort();
+		const controller = new AbortController();
+		auditAbort = controller;
+		auditLoading = true;
+		try {
+			const outcome = await fetchAudit(controller.signal);
+			if (gen !== pageGeneration || controller.signal.aborted) return;
+			applyAuditOutcome(outcome, gen);
+		} finally {
+			if (gen === pageGeneration && auditAbort === controller) {
+				auditLoading = false;
+				auditAbort = null;
 			}
 		}
 	}
@@ -241,6 +362,12 @@
 			policy = null;
 			loadError = null;
 			loading = false;
+			auditAbort?.abort();
+			auditAbort = null;
+			auditLoading = false;
+			auditError = null;
+			auditLoaded = false;
+			lastAuditSuccessAt = null;
 			return;
 		}
 		void loadAll();
@@ -320,6 +447,7 @@
 			reauthOpen = false;
 			createdToken = data.token;
 			createdGrantName = data.grant.name;
+			tokenCopyState = 'idle';
 			grantName = '';
 			allowDelegatedMailboxes = false;
 			scopesTouched = false;
@@ -441,12 +569,29 @@
 	}
 
 	async function copyRevealedToken(): Promise<void> {
-		if (!createdToken) return;
+		const token = createdToken;
+		if (!token) return;
+		const gen = pageGeneration;
+		const attempt = ++tokenCopyAttempt;
+		tokenCopyState = 'idle';
+		let clipboard: Clipboard | undefined;
 		try {
-			await navigator.clipboard?.writeText(createdToken);
+			clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+		} catch {
+			clipboard = undefined;
+		}
+		if (!clipboard || typeof clipboard.writeText !== 'function') {
+			tokenCopyState = 'failed';
+			return;
+		}
+		try {
+			await clipboard.writeText(token);
+			if (gen !== pageGeneration || attempt !== tokenCopyAttempt || createdToken !== token) return;
+			tokenCopyState = 'copied';
 			showToast(t('agent.settings.token_copied'));
 		} catch {
-			// Fallback silent if clipboard API unavailable in restricted contexts
+			if (gen !== pageGeneration || attempt !== tokenCopyAttempt || createdToken !== token) return;
+			tokenCopyState = 'failed';
 		}
 	}
 
@@ -556,6 +701,11 @@
 					</div>
 					<p class="sj-token-reveal__body">{t('agent.settings.token_reveal_body')}</p>
 					<pre class="sj-token-reveal__code">{createdToken}</pre>
+					{#if tokenCopyState === 'failed'}
+						<p class="sj-token-reveal__error" role="alert" data-testid="agent-token-copy-error">
+							{t('agent.settings.token_copy_failed')}
+						</p>
+					{/if}
 					<div class="sj-token-reveal__actions">
 						<Button variant="primary" size="sm" onclick={copyRevealedToken}>
 							{t('agent.settings.token_copy')}
@@ -566,6 +716,7 @@
 							onclick={() => {
 								createdToken = null;
 								createdGrantName = '';
+								tokenCopyState = 'idle';
 							}}
 						>
 							{t('agent.settings.token_dismiss')}
@@ -644,7 +795,7 @@
 						<div class="sj-scope-grid">
 							{#each availableScopes as scope (scope)}
 								<Checkbox
-									label={scope}
+									label={scopeOptionLabel(scope)}
 									checked={selectedScopes.includes(scope)}
 									onchange={(e) => toggleScope(scope, e.currentTarget.checked)}
 								/>
@@ -728,7 +879,13 @@
 									</div>
 									<div class="sj-agent-item__scopes">
 										{#each grant.scopes as scope (scope)}
-											<span class="sj-scope-chip">{scope}</span>
+											{@const description = scopeDescription(scope)}
+											<span class="sj-scope-chip" data-scope={scope}>
+												<span class="sj-scope-chip__id">{scope}</span>
+												{#if description}
+													<span class="sj-scope-chip__desc">{description}</span>
+												{/if}
+											</span>
 										{/each}
 									</div>
 									<div class="sj-agent-item__meta">
@@ -755,6 +912,11 @@
 											variant="danger"
 											size="sm"
 											data-testid="agent-grant-revoke-{grant.id}"
+											aria-label={[
+												t('agent.settings.grant_revoke'),
+												grant.name,
+												grant.clientId,
+											].join(' — ')}
 											onclick={() => {
 												revokeError = null;
 												revokeTarget = grant;
@@ -774,9 +936,39 @@
 			<Card title={t('agent.settings.audit_title')}>
 				<div data-testid="agent-audit-section">
 					<p class="sj-audit-note">{t('agent.settings.audit_readonly_note')}</p>
-					{#if auditEntries.length === 0}
-						<p class="sj-agents-empty">{t('agent.settings.audit_empty')}</p>
-					{:else}
+					{#if auditError}
+						<div class="sj-audit-error-row">
+							<div class="sj-agents-alert sj-agents-alert--danger" role="alert" data-testid="agent-audit-error">
+								<Icon name="AlertTriangle" size={16} strokeWidth={1.75} />
+								<span>{auditError}</span>
+							</div>
+							<Button
+								variant="secondary"
+								size="sm"
+								disabled={auditLoading}
+								data-testid="agent-audit-retry"
+								onclick={() => void retryAudit()}
+							>
+								{t('common.retry')}
+							</Button>
+						</div>
+					{/if}
+					{#if auditError && lastAuditSuccessAt}
+						<p class="sj-audit-status" data-testid="agent-audit-last-success">
+							<time datetime={lastAuditSuccessAt}>
+								{t('agent.settings.audit_last_success', { time: formatTimestamp(lastAuditSuccessAt) })}
+							</time>
+						</p>
+					{/if}
+					{#if auditLoading && !auditLoaded}
+						<p class="sj-audit-status" role="status" data-testid="agent-audit-loading">
+							{t('common.loading')}
+						</p>
+					{:else if auditLoaded && auditEntries.length === 0 && !auditError}
+						<p class="sj-agents-empty" data-testid="agent-audit-empty">
+							{t('agent.settings.audit_empty')}
+						</p>
+					{:else if auditEntries.length > 0}
 						<div class="sj-audit-table-wrap">
 							<table class="sj-audit-table">
 								<thead>
@@ -847,7 +1039,7 @@
 				{#each availableScopes as scope (scope)}
 					<div data-testid="agent-grant-edit-scope-{scope}">
 						<Checkbox
-							label={scope}
+							label={scopeOptionLabel(scope)}
 							checked={editScopes.includes(scope)}
 							disabled={editSaving}
 							onchange={(e) => toggleEditScope(scope, e.currentTarget.checked)}
@@ -1048,6 +1240,12 @@
 		font-size: var(--text-sm);
 	}
 
+	.sj-token-reveal__error {
+		margin: 0;
+		font-size: var(--text-sm);
+		font-weight: 600;
+	}
+
 	.sj-token-reveal__code {
 		margin: 0;
 		padding: var(--space-3);
@@ -1145,13 +1343,23 @@
 	}
 
 	.sj-scope-chip {
+		display: inline-flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-1);
 		padding: var(--space-1) var(--space-2);
 		border-radius: var(--radius-xs);
 		background: var(--surface-card);
 		border: 1px solid var(--border-default);
-		font-family: var(--font-mono);
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
+	}
+	.sj-scope-chip__id {
+		font-family: var(--font-mono);
+	}
+	.sj-scope-chip__desc {
+		font-family: var(--font-sans);
+		color: var(--text-caption);
 	}
 
 	.sj-agent-item__meta {
@@ -1187,6 +1395,24 @@
 
 	.sj-audit-table-wrap {
 		overflow-x: auto;
+	}
+
+	.sj-audit-error-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		margin-bottom: var(--space-3);
+		flex-wrap: wrap;
+	}
+
+	.sj-audit-error-row .sj-agents-alert {
+		flex: 1 1 240px;
+	}
+
+	.sj-audit-status {
+		margin: 0 0 var(--space-2);
+		font-size: var(--text-xs);
+		color: var(--text-caption);
 	}
 
 	.sj-audit-table {

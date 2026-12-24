@@ -1,11 +1,19 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
-	import { authenticated, authInitializing } from '$lib/stores/auth';
+	import { buildLoginHrefWithReturnTo } from '$lib/auth/returnTo';
+	import {
+		authenticated,
+		authGeneration,
+		authIdentity,
+		authInitializing,
+		clearLocalAuthSession,
+		user
+	} from '$lib/stores/auth';
 	import { Badge, Button, Card, EmptyState, Input, Spinner } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { validate, maxLength, normalize } from '$lib/validation';
@@ -13,7 +21,9 @@
 
 	const confirmEdge = createEdgeClient({
 		loginRedirect: null,
-		allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403]
+		// Handle an expired session as page data (sign-in requirement) instead of
+		// letting the transport turn it into an unreadable generic failure.
+		allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 401, 403]
 	});
 
 	type PendingAction = components['schemas']['Agent.AgentPendingActionResponse'];
@@ -30,8 +40,20 @@
 	let rejectReasonError = $state('');
 	let deciding = $state<'approve' | 'reject' | null>(null);
 	let submitError = $state('');
+	// The server may have committed the decision even when the response was lost
+	// (503 unknown outcome / transport failure). Keep that outcome distinct from
+	// a definite rejection and require a fresh status read before deciding again.
+	let outcomeUnknown = $state(false);
+	let outcomeUnknownDetail = $state('');
 	let nowMs = $state(Date.now());
 	let lastLoadedKey = '';
+	let lastIdentityKey = '';
+	let viewGeneration = 0;
+	let activeAbort: AbortController | null = null;
+	let submitAbort: AbortController | null = null;
+
+	const accountIdentity = $derived($user ? authIdentity($user) : null);
+	const identityKey = $derived(`${$authGeneration}:${accountIdentity ?? ''}`);
 
 	onMount(() => {
 		const timer = setInterval(() => {
@@ -48,6 +70,7 @@
 		preview?.status === 'pending' && Number.isFinite(expiresAtMs) && remainingSeconds <= 0
 	);
 	let effectiveStatus = $derived.by(() => {
+		if (outcomeUnknown) return 'unknown';
 		if (decisionResult) return decisionResult.status;
 		if (!preview) return '';
 		return isExpiredClient ? 'expired' : preview.status;
@@ -57,6 +80,7 @@
 			preview.agentAccessEnabled !== false &&
 			effectiveStatus === 'pending' &&
 			!preview.grantRevoked &&
+			!outcomeUnknown &&
 			deciding === null
 	);
 
@@ -76,6 +100,7 @@
 			case 'executing':
 				return 'info';
 			case 'expired':
+			case 'unknown':
 				return 'warning';
 			case 'rejected':
 			case 'cancelled':
@@ -139,11 +164,71 @@
 			}));
 	}
 
+	function isAbortError(error: unknown): boolean {
+		return (
+			error !== null &&
+			typeof error === 'object' &&
+			'name' in error &&
+			(error as { name?: unknown }).name === 'AbortError'
+		);
+	}
+
+	/**
+	 * A 503 can mean the server committed the decision but could not confirm the
+	 * result (`UnknownExecution` / `UnknownOutcome` in the agent adapter). Treat
+	 * only the explicit unknown-outcome shapes as ambiguous, never every 503.
+	 */
+	function isUnknownOutcomeProblem(
+		response: Response,
+		problem: Record<string, unknown> | undefined
+	): boolean {
+		if (response.status !== 503) return false;
+		const detail = typeof problem?.detail === 'string' ? problem.detail : '';
+		const title = typeof problem?.title === 'string' ? problem.title : '';
+		const code = typeof problem?.code === 'string' ? problem.code : '';
+		const type = typeof problem?.type === 'string' ? problem.type : '';
+		if (/outcome unknown/i.test(detail) || /outcome unknown/i.test(title)) return true;
+		if (/unknown[_-]?(?:outcome|effect|execution)/i.test(`${code} ${type}`)) return true;
+		return Boolean(response.headers.get('x-operation-id'));
+	}
+
+	function clearOutcomeUnknown() {
+		outcomeUnknown = false;
+		outcomeUnknownDetail = '';
+	}
+
+	function signInHref(): string {
+		const url = page.url;
+		if (!url) return '/';
+		const rawSearch = (url as { search?: unknown }).search;
+		const search =
+			typeof rawSearch === 'string'
+				? rawSearch
+				: url.searchParams?.toString()
+					? `?${url.searchParams.toString()}`
+					: '';
+		const hash = url.hash ?? '';
+		return buildLoginHrefWithReturnTo(`${url.pathname}${search}${hash}`);
+	}
+
+	function goToSignIn() {
+		clearLocalAuthSession();
+		void goto(signInHref());
+	}
+
 	async function loadPreview(id: string) {
+		const generation = ++viewGeneration;
+		activeAbort?.abort();
+		submitAbort?.abort();
+		submitAbort = null;
+		deciding = null;
+		const controller = new AbortController();
+		activeAbort = controller;
 		loading = true;
 		errorState = 'none';
 		errorMessage = '';
 		submitError = '';
+		clearOutcomeUnknown();
 		decisionResult = null;
 		preview = null;
 
@@ -152,8 +237,10 @@
 				'/api/v1/agent/confirm/{actionId}',
 				{
 					params: { path: { actionId: id } },
+					signal: controller.signal,
 				}
 			);
+			if (generation !== viewGeneration || controller.signal.aborted) return;
 			if (data) {
 				if (data.agentAccessEnabled === false) {
 					errorState = 'disabled';
@@ -180,19 +267,65 @@
 				errorMessage =
 					typeof problem?.detail === 'string' ? problem.detail : t('agent.confirm.load_error');
 			}
-		} catch {
+		} catch (error) {
+			if (generation !== viewGeneration || controller.signal.aborted || isAbortError(error)) {
+				return;
+			}
 			errorState = 'error';
 			errorMessage = t('agent.confirm.load_error');
 		} finally {
-			loading = false;
+			if (generation === viewGeneration) {
+				loading = false;
+				if (activeAbort === controller) activeAbort = null;
+			}
 		}
 	}
 
+	onDestroy(() => {
+		viewGeneration += 1;
+		activeAbort?.abort();
+		activeAbort = null;
+		submitAbort?.abort();
+		submitAbort = null;
+	});
+
 	$effect(() => {
+		const currentIdentity = identityKey;
+		if (currentIdentity !== lastIdentityKey) {
+			lastIdentityKey = currentIdentity;
+			// A new account/session must never inherit an old preview, an
+			// in-flight request, or a pending decision from the previous identity.
+			viewGeneration += 1;
+			activeAbort?.abort();
+			activeAbort = null;
+			submitAbort?.abort();
+			submitAbort = null;
+			errorState = 'none';
+			errorMessage = '';
+			preview = null;
+			decisionResult = null;
+			submitError = '';
+			rejectReason = '';
+			rejectReasonError = '';
+			clearOutcomeUnknown();
+			deciding = null;
+			lastLoadedKey = '';
+		}
 		if ($authInitializing) return;
 		if (!$authenticated) {
+			viewGeneration += 1;
+			activeAbort?.abort();
+			activeAbort = null;
+			submitAbort?.abort();
+			submitAbort = null;
 			loading = false;
 			errorState = 'auth_required';
+			preview = null;
+			decisionResult = null;
+			deciding = null;
+			submitError = '';
+			clearOutcomeUnknown();
+			lastLoadedKey = '';
 			return;
 		}
 		if (!actionId) {
@@ -200,17 +333,26 @@
 			errorState = 'not_found';
 			return;
 		}
-		const key = `${actionId}`;
+		const key = `${actionId}|${currentIdentity}`;
 		if (key !== lastLoadedKey) {
 			lastLoadedKey = key;
 			void loadPreview(actionId);
 		}
 	});
 
-	async function submitDecision(decision: 'approve' | 'reject') {
+	function refreshStatus() {
 		if (!preview || deciding !== null) return;
+		void loadPreview(preview.actionId);
+	}
+
+	async function submitDecision(decision: 'approve' | 'reject') {
+		if (!preview || deciding !== null || outcomeUnknown) return;
+		// Guard against a store update that has not flushed into the effect yet.
+		if (identityKey !== lastIdentityKey) return;
+
 		rejectReasonError = '';
 		submitError = '';
+		clearOutcomeUnknown();
 		const cleanReason = normalize(rejectReason);
 		if (decision === 'reject') {
 			const check = validate(
@@ -222,6 +364,11 @@
 				return;
 			}
 		}
+		const submittedPreview = preview;
+		const requestGeneration = viewGeneration;
+		const requestIdentity = identityKey;
+		const controller = new AbortController();
+		submitAbort = controller;
 		deciding = decision;
 		try {
 			const body: { decision: 'approve' | 'reject'; reason?: string } = { decision };
@@ -231,14 +378,24 @@
 			const { data, error, response } = await confirmEdge.POST(
 				'/api/v1/agent/confirm/{actionId}',
 				{
-					params: { path: { actionId: preview.actionId } },
+					params: { path: { actionId: submittedPreview.actionId } },
 					body,
+					signal: controller.signal,
 				}
 			);
+			// The account changed (or the page was left) while the decision was
+			// in flight: the old response must not update the new identity's UI.
+			if (
+				requestGeneration !== viewGeneration ||
+				requestIdentity !== identityKey ||
+				controller.signal.aborted
+			) {
+				return;
+			}
 			if (data) {
 				decisionResult = data;
 				preview = {
-					...preview,
+					...submittedPreview,
 					status: data.status,
 					decidedAt: data.decidedAt,
 					resultSummary: data.resultSummary,
@@ -248,19 +405,52 @@
 			}
 			const problem = error as Record<string, unknown> | undefined;
 			const problemType = typeof problem?.type === 'string' ? problem.type : '';
-			if (response.status === 403 && problemType === 'agent_access_disabled') {
+			const problemCode = typeof problem?.code === 'string' ? problem.code : '';
+			const status = response.status;
+			if (
+				status === 403 &&
+				(problemType === 'agent_access_disabled' || problemCode === 'agent_access_disabled')
+			) {
 				errorState = 'disabled';
+				preview = null;
+				decisionResult = null;
+				return;
+			}
+			if (status === 401) {
+				errorState = 'auth_required';
+				preview = null;
+				decisionResult = null;
+				return;
+			}
+			if (status === 409 || status === 404) {
+				// The action was decided/cancelled/removed elsewhere: re-read the
+				// current server state instead of keeping a stale decision UI.
+				deciding = null;
+				await loadPreview(submittedPreview.actionId);
+				return;
+			}
+			if (isUnknownOutcomeProblem(response, problem)) {
+				outcomeUnknown = true;
+				outcomeUnknownDetail = typeof problem?.detail === 'string' ? problem.detail : '';
 				return;
 			}
 			submitError =
 				typeof problem?.detail === 'string' ? problem.detail : t('agent.confirm.load_error');
-			if (response.status === 409) {
-				await loadPreview(preview.actionId);
+		} catch (error) {
+			if (
+				requestGeneration !== viewGeneration ||
+				requestIdentity !== identityKey ||
+				controller.signal.aborted ||
+				isAbortError(error)
+			) {
+				return;
 			}
-		} catch {
-			submitError = t('agent.confirm.load_error');
+			// A lost response cannot prove the decision was not committed.
+			outcomeUnknown = true;
+			outcomeUnknownDetail = '';
 		} finally {
-			deciding = null;
+			if (submitAbort === controller) submitAbort = null;
+			if (requestGeneration === viewGeneration) deciding = null;
 		}
 	}
 </script>
@@ -298,8 +488,12 @@
 						icon="Lock"
 					>
 						{#snippet action()}
-							<Button variant="primary" onclick={() => goto('/')}>
-								{t('agent.confirm.back_to_inbox')}
+							<Button
+								variant="primary"
+								onclick={goToSignIn}
+								data-testid="agent-confirm-sign-in-btn"
+							>
+								{t('agent.sign_in')}
 							</Button>
 						{/snippet}
 					</EmptyState>
@@ -326,9 +520,14 @@
 				<div data-testid="agent-confirm-error">
 					<EmptyState title={t('agent.confirm.load_error')} description={errorMessage} icon="AlertTriangle">
 						{#snippet action()}
-							<Button variant="secondary" onclick={() => loadPreview(actionId)}>
-								{t('agent.confirm.back_to_inbox')}
-							</Button>
+							<div class="confirm-error-actions">
+								<Button variant="primary" onclick={() => loadPreview(actionId)}>
+									{t('common.retry')}
+								</Button>
+								<Button variant="secondary" onclick={() => goto('/')}>
+									{t('agent.confirm.back_to_inbox')}
+								</Button>
+							</div>
 						{/snippet}
 					</EmptyState>
 				</div>
@@ -359,6 +558,18 @@
 			{#if preview.grantRevoked}
 				<div class="confirm-alert confirm-alert--danger" role="alert" data-testid="agent-confirm-revoked-alert">
 					{t('agent.confirm.grant_revoked_notice')}
+				</div>
+			{/if}
+
+			{#if outcomeUnknown}
+				<div class="confirm-alert confirm-alert--warning" role="alert" data-testid="agent-confirm-outcome-unknown">
+					<p class="confirm-alert__title">{t('agent.confirm.outcome_unknown_title')}</p>
+					<p class="confirm-alert__text">{t('agent.confirm.outcome_unknown_body')}</p>
+					{#if outcomeUnknownDetail}
+						<p class="confirm-alert__detail mono" data-testid="agent-confirm-outcome-unknown-detail">
+							{outcomeUnknownDetail}
+						</p>
+					{/if}
 				</div>
 			{/if}
 
@@ -639,6 +850,14 @@
 						>
 							{deciding === 'reject' ? t('agent.confirm.rejecting') : t('agent.confirm.reject')}
 						</Button>
+						<Button
+							variant="secondary"
+							disabled={deciding !== null}
+							onclick={refreshStatus}
+							data-testid="agent-confirm-refresh-btn"
+						>
+							{t('agent.confirm.refresh_status')}
+						</Button>
 						<Button variant="ghost" onclick={() => goto('/')}>
 							{t('agent.confirm.back_to_inbox')}
 						</Button>
@@ -693,6 +912,29 @@
 	.confirm-alert--danger {
 		background: var(--danger-bg);
 		color: var(--danger-fg);
+	}
+	.confirm-alert--warning {
+		background: var(--warning-bg);
+		color: var(--warning-fg);
+	}
+	.confirm-alert__title {
+		margin: 0 0 var(--space-1);
+		font-weight: var(--weight-semibold);
+	}
+	.confirm-alert__text {
+		margin: 0;
+	}
+	.confirm-alert__detail {
+		margin: var(--space-2) 0 0;
+		font-size: var(--text-xs);
+		overflow-wrap: anywhere;
+	}
+	.confirm-error-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-3);
 	}
 	.confirm-meta {
 		display: flex;
@@ -774,5 +1016,21 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-3);
+	}
+
+	@media (max-width: 480px) {
+		.confirm-page {
+			padding: var(--space-4) var(--space-3);
+		}
+		.confirm-header {
+			flex-direction: column;
+		}
+		.confirm-meta__row {
+			grid-template-columns: minmax(0, 1fr);
+			gap: var(--space-1);
+		}
+		.confirm-actions__buttons > :global(button) {
+			flex: 1 1 auto;
+		}
 	}
 </style>

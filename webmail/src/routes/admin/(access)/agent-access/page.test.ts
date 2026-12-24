@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AGENT_SCOPES, AGENT_SCOPE_LABEL_KEYS } from '$lib/agent/scopes';
+import { user } from '$lib/stores/auth';
+import { jmapSession } from '$lib/stores/session';
+import en from '$lib/i18n/en';
 
 const mocks = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
@@ -166,12 +173,126 @@ const AUDIT_ENTRIES = [
 	},
 ];
 
+const GRANTS_PAGE_SIZE = 50;
+const AUDIT_PAGE_SIZE = 100;
+const UI_STATE_KEY = 'setjoin.admin.agent_access.ui_state.v1';
+const ADMIN_A_EMAIL = 'admin-a@example.test';
+
+function uiStateKey(owner = ADMIN_A_EMAIL): string {
+	return `${UI_STATE_KEY}:${owner}`;
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function scopeDescription(scope: (typeof AGENT_SCOPES)[number]): string {
+	return en[AGENT_SCOPE_LABEL_KEYS[scope]];
+}
+
+function makeGrant(index: number) {
+	return {
+		id: `grant-${index}`,
+		userId: 1000 + index,
+		userEmail: `user${index}@example.com`,
+		name: `Grant ${index}`,
+		clientId: `client-${index}`,
+		scopes: ['mail:read'],
+		expiresAt: '2027-01-01T00:00:00Z',
+		pendingActionCount: 0,
+		revokedAt: null,
+	};
+}
+
+function makeAuditEntry(index: number) {
+	return {
+		id: `aud-${index}`,
+		occurredAt: '2026-12-04T00:00:00Z',
+		userEmail: `user${index}@example.com`,
+		clientId: `client-${index}`,
+		toolOrAction: 'mail_search',
+		surface: 'mcp',
+		outcome: 'ok',
+		targetType: 'email',
+		targetIds: [`m${index}`],
+	};
+}
+
+const ALL_GRANTS = Array.from({ length: 120 }, (_, i) => makeGrant(i + 1));
+const ALL_AUDIT = Array.from({ length: 250 }, (_, i) => makeAuditEntry(i + 1));
+// Representative server ordering (newest first) used to prove the page keeps
+// the API's active order intact across paging and restoration.
+const ORDERED_GRANTS = [...ALL_GRANTS].reverse();
+const ORDERED_AUDIT = [...ALL_AUDIT].reverse();
+
+function mockPagedGrants(grants = ALL_GRANTS) {
+	mocks.adminListAgentGrants.mockImplementation(
+		async (params?: { limit?: number; offset?: number }) => {
+			const offset = params?.offset ?? 0;
+			const limit = params?.limit ?? GRANTS_PAGE_SIZE;
+			return { grants: grants.slice(offset, offset + limit), total: grants.length };
+		},
+	);
+}
+
+function mockPagedAudit(entries = ALL_AUDIT) {
+	mocks.adminQueryAgentAudit.mockImplementation(
+		async (params?: { limit?: number; offset?: number }) => {
+			const offset = params?.offset ?? 0;
+			const limit = params?.limit ?? AUDIT_PAGE_SIZE;
+			return {
+				entries: entries.slice(offset, offset + limit),
+				total: entries.length,
+				auditPolicy: OVERVIEW_DATA.auditPolicy,
+			};
+		},
+	);
+}
+
+function grantRowIds(container: HTMLElement): string[] {
+	return Array.from(container.querySelectorAll('[data-agent-grant-row]')).map(
+		(el) => el.getAttribute('data-agent-grant-row') ?? '',
+	);
+}
+
+function auditRowIds(container: HTMLElement): string[] {
+	return Array.from(container.querySelectorAll('[data-agent-audit-row]')).map(
+		(el) => el.getAttribute('data-agent-audit-row') ?? '',
+	);
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (reason: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+function persistedState(overrides: Record<string, unknown> = {}) {
+	return {
+		tab: 'overview',
+		appliedGrantsQuery: '',
+		appliedGrantsStatus: 'active',
+		grantsOffset: 0,
+		appliedAuditQuery: '',
+		appliedAuditOutcome: '',
+		auditOffset: 0,
+		...overrides,
+	};
+}
+
 describe('/admin/agent-access governance page', () => {
 	const origCreateObjectUrl = URL.createObjectURL;
 	const origRevokeObjectUrl = URL.revokeObjectURL;
 
 	beforeEach(() => {
 		localStorage.setItem('locale', 'en');
+		sessionStorage.clear();
+		user.set({ email: ADMIN_A_EMAIL, isAdmin: true, hasMailbox: true });
+		jmapSession.set(null);
 		mocks.adminPermissions.set([
 			'roles.manage',
 			'system.config',
@@ -353,9 +474,14 @@ describe('/admin/agent-access governance page', () => {
 		await fireEvent.input(within(dialog).getByLabelText(/Redirect URIs/i), {
 			target: { value: 'http://127.0.0.1:4555/cb' },
 		});
-		const scopeCheckboxes = within(dialog).getAllByRole('checkbox');
-		await fireEvent.click(scopeCheckboxes[0]!); // toggle off mail:read
-		await fireEvent.click(scopeCheckboxes[1]!); // toggle on mail:write_local
+		await fireEvent.click(
+			within(dialog).getByRole('checkbox', { name: new RegExp(escapeRegExp('mail:read')) }),
+		); // toggle off mail:read
+		await fireEvent.click(
+			within(dialog).getByRole('checkbox', {
+				name: new RegExp(escapeRegExp('mail:write_local')),
+			}),
+		); // toggle on mail:write_local
 
 		mocks.adminUpsertAgentOAuthClient.mockRejectedValueOnce(new Error('Duplicate client'));
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save client' }));
@@ -366,6 +492,9 @@ describe('/admin/agent-access governance page', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save client' }));
 		await waitFor(() => {
 			expect(mocks.adminUpsertAgentOAuthClient).toHaveBeenCalledTimes(2);
+			expect(mocks.adminUpsertAgentOAuthClient).toHaveBeenLastCalledWith(
+				expect.objectContaining({ allowedScopes: ['mail:write_local'] }),
+			);
 		});
 
 		// Revoke active client -> error -> confirm
@@ -471,5 +600,1401 @@ describe('/admin/agent-access governance page', () => {
 				expect.objectContaining({ format: 'json', reason: 'SOC2 quarterly audit' }),
 			);
 		});
+	});
+
+	it('renders all 11 scopes with plain-language descriptions and raw ids in the policy grid, with single-toggle labels and no nested labels', async () => {
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(container.querySelectorAll('[data-agent-scope]').length).toBe(11);
+		});
+
+		const policyItems = Array.from(
+			container.querySelectorAll('[data-agent-scope]'),
+		) as HTMLElement[];
+		expect(policyItems.map((el) => el.getAttribute('data-agent-scope'))).toEqual([
+			...AGENT_SCOPES,
+		]);
+
+		for (const scope of AGENT_SCOPES) {
+			const item = container.querySelector(`[data-agent-scope="${scope}"]`) as HTMLElement;
+			const description = scopeDescription(scope);
+			expect(item).toHaveTextContent(description);
+			expect(within(item).getByText(scope)).toBeTruthy();
+			const checkbox = within(item).getByRole('checkbox');
+			expect(checkbox).toHaveAccessibleName(
+				new RegExp(`${escapeRegExp(description)}.*${escapeRegExp(scope)}`),
+			);
+			expect(checkbox).toHaveAttribute('aria-label', expect.stringContaining(scope));
+		}
+		expect(container.querySelector('label label')).toBeNull();
+
+		const expected = new Set<string>(BASE_POLICY.maxScopes);
+		for (const scope of AGENT_SCOPES) {
+			const item = container.querySelector(`[data-agent-scope="${scope}"]`) as HTMLElement;
+			const checkbox = within(item).getByRole('checkbox') as HTMLInputElement;
+			const before = checkbox.checked;
+			await fireEvent.click(within(item).getByText(scope));
+			expect(checkbox.checked).toBe(!before);
+			if (expected.has(scope)) expected.delete(scope);
+			else expected.add(scope);
+		}
+
+		await fireEvent.click(container.querySelector('[data-agent-policy-save]') as HTMLElement);
+		await waitFor(() => {
+			expect(mocks.adminSetAgentPolicy).toHaveBeenCalledTimes(1);
+		});
+		const payload = mocks.adminSetAgentPolicy.mock.calls[0]![0] as { maxScopes: string[] };
+		expect([...payload.maxScopes].sort()).toEqual([...expected].sort());
+	});
+
+	it('renders all 11 scopes with descriptions and raw ids in the client editor and toggles each once from label text and input without touching siblings', async () => {
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'OAuth Clients' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'OAuth Clients' }));
+		await fireEvent.click(container.querySelector('[data-agent-client-add]') as HTMLElement);
+		const dialog = await waitFor(() => screen.getByRole('dialog'));
+
+		expect(dialog.querySelector('label label')).toBeNull();
+		const scopeItems = Array.from(
+			dialog.querySelectorAll('[data-agent-client-scope]'),
+		) as HTMLElement[];
+		expect(scopeItems.map((el) => el.getAttribute('data-agent-client-scope'))).toEqual([
+			...AGENT_SCOPES,
+		]);
+
+		const scopeCheckbox = (scope: (typeof AGENT_SCOPES)[number]): HTMLInputElement =>
+			within(
+				dialog.querySelector(`[data-agent-client-scope="${scope}"]`) as HTMLElement,
+			).getByRole('checkbox') as HTMLInputElement;
+		const scopeStates = (): Record<string, boolean> =>
+			Object.fromEntries(
+				AGENT_SCOPES.map((scope) => [scope, scopeCheckbox(scope).checked]),
+			);
+		const expectOnlyScopeToggled = (
+			scope: (typeof AGENT_SCOPES)[number],
+			before: Record<string, boolean>,
+		) => {
+			const after = scopeStates();
+			for (const other of AGENT_SCOPES) {
+				expect(after[other]).toBe(other === scope ? !before[other] : before[other]);
+			}
+		};
+
+		for (const scope of AGENT_SCOPES) {
+			const item = dialog.querySelector(`[data-agent-client-scope="${scope}"]`) as HTMLElement;
+			const description = scopeDescription(scope);
+			expect(item).toHaveTextContent(description);
+			expect(within(item).getByText(scope)).toBeTruthy();
+			const checkbox = within(item).getByRole('checkbox') as HTMLInputElement;
+			expect(checkbox).toHaveAccessibleName(
+				new RegExp(`${escapeRegExp(description)}.*${escapeRegExp(scope)}`),
+			);
+			expect(checkbox).toHaveAttribute('aria-label', expect.stringContaining(scope));
+			expect(checkbox.checked).toBe(scope === 'mail:read');
+		}
+
+		// Every scope toggles exactly once from its label text without mutating siblings.
+		for (const scope of AGENT_SCOPES) {
+			const before = scopeStates();
+			const item = dialog.querySelector(`[data-agent-client-scope="${scope}"]`) as HTMLElement;
+			await fireEvent.click(within(item).getByText(scope));
+			expectOnlyScopeToggled(scope, before);
+		}
+		expect(scopeStates()).toEqual(
+			Object.fromEntries(AGENT_SCOPES.map((scope) => [scope, scope !== 'mail:read'])),
+		);
+
+		// Every checkbox input toggles exactly once back without mutating siblings.
+		for (const scope of AGENT_SCOPES) {
+			const before = scopeStates();
+			await fireEvent.click(scopeCheckbox(scope));
+			expectOnlyScopeToggled(scope, before);
+		}
+		expect(scopeStates()).toEqual(
+			Object.fromEntries(AGENT_SCOPES.map((scope) => [scope, scope === 'mail:read'])),
+		);
+
+		// Leave a non-default selection to assert the saved payload.
+		await fireEvent.click(
+			within(
+				dialog.querySelector('[data-agent-client-scope="mail:read"]') as HTMLElement,
+			).getByText('mail:read'),
+		);
+		await fireEvent.click(
+			within(
+				dialog.querySelector('[data-agent-client-scope="mail:write_local"]') as HTMLElement,
+			).getByText('mail:write_local'),
+		);
+		await fireEvent.click(scopeCheckbox('calendar:read'));
+
+		await fireEvent.input(within(dialog).getByLabelText('Client ID'), {
+			target: { value: 'client-1' },
+		});
+		await fireEvent.input(within(dialog).getByLabelText('Client name'), {
+			target: { value: 'Scoped Client' },
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save client' }));
+		await waitFor(() => {
+			expect(mocks.adminUpsertAgentOAuthClient).toHaveBeenCalledTimes(1);
+		});
+		expect(mocks.adminUpsertAgentOAuthClient).toHaveBeenCalledWith(
+			expect.objectContaining({
+				allowedScopes: expect.arrayContaining(['mail:write_local', 'calendar:read']),
+			}),
+		);
+		const savedScopes = (
+			mocks.adminUpsertAgentOAuthClient.mock.calls[0]![0] as { allowedScopes: string[] }
+		).allowedScopes;
+		expect([...savedScopes].sort()).toEqual(['calendar:read', 'mail:write_local']);
+	});
+
+	it('keeps a stable accessible switch name, links the default-off consequence description, and toggles once', async () => {
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+		});
+		const toggleWrap = container.querySelector('[data-agent-feature-toggle]') as HTMLElement;
+		const featureSwitch = within(toggleWrap).getByRole('switch', { name: 'Agent Access' });
+		expect(featureSwitch).toHaveAttribute('aria-checked', 'false');
+		expect(featureSwitch).toHaveAccessibleName('Agent Access');
+
+		const description = screen.getByText(en['admin.agent_access.feature.description']);
+		expect(description).toBeVisible();
+		expect(description.id).not.toBe('');
+		expect(featureSwitch).toHaveAttribute('aria-describedby', description.id);
+		expect(screen.getByText('Disabled')).toBeTruthy();
+
+		await fireEvent.click(featureSwitch);
+		await waitFor(() => {
+			expect(mocks.adminSetAgentFeature).toHaveBeenCalledTimes(1);
+		});
+		expect(mocks.adminSetAgentFeature).toHaveBeenCalledWith({
+			enabled: true,
+			reason: undefined,
+		});
+		await waitFor(() => {
+			expect(featureSwitch).toHaveAttribute('aria-checked', 'true');
+		});
+		expect(featureSwitch).toHaveAccessibleName('Agent Access');
+		expect(screen.getByRole('switch', { name: 'Agent Access' })).toBe(featureSwitch);
+		expect(screen.getByText('Enabled')).toBeTruthy();
+	});
+
+	it('exposes all three table wrappers as uniquely named keyboard-scrollable regions with focus-visible styling', async () => {
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'OAuth Clients' })).toBeTruthy();
+		});
+		const regionNames: string[] = [];
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'OAuth Clients' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-client-row="setjoin-mcp"]')).toBeTruthy();
+		});
+		let region = screen.getByRole('region', {
+			name: en['admin.agent_access.clients.title'],
+		});
+		expect(region).toHaveAttribute('tabindex', '0');
+		regionNames.push(region.getAttribute('aria-label')!);
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		region = screen.getByRole('region', { name: en['admin.agent_access.grants.title'] });
+		expect(region).toHaveAttribute('tabindex', '0');
+		regionNames.push(region.getAttribute('aria-label')!);
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		region = screen.getByRole('region', { name: en['admin.agent_access.audit.title'] });
+		expect(region).toHaveAttribute('tabindex', '0');
+		regionNames.push(region.getAttribute('aria-label')!);
+
+		expect(new Set(regionNames).size).toBe(3);
+		// Static source guard only: verifies the :focus-visible ring declaration exists
+		// in CSS. Rendered keyboard focus visibility requires real browser verification.
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), '+page.svelte'),
+			'utf-8',
+		);
+		expect(src).toMatch(
+			/\.aa-table-wrap:focus-visible\s*\{[^}]*box-shadow:\s*var\(--focus-ring\)/,
+		);
+	});
+
+	it('paginates user grants with limit/offset, updates rows and range, and resets offset to 0 on filter refresh', async () => {
+		mockPagedGrants();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: GRANTS_PAGE_SIZE, offset: 0, status: 'active' }),
+		);
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 1–50 of 120',
+		);
+		expect(container.querySelector('[data-agent-grant-row="grant-50"]')).toBeTruthy();
+		expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeNull();
+		expect(container.querySelector('[data-agent-grants-prev]')).toBeDisabled();
+		expect(container.querySelector('[data-agent-grants-next]')).toBeEnabled();
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: GRANTS_PAGE_SIZE, offset: 50 }),
+		);
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 51–100 of 120',
+		);
+		expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeNull();
+		expect(container.querySelector('[data-agent-grants-prev]')).toBeEnabled();
+		expect(container.querySelector('[data-agent-grants-next]')).toBeEnabled();
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-101"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: GRANTS_PAGE_SIZE, offset: 100 }),
+		);
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 101–120 of 120',
+		);
+		expect(container.querySelector('[data-agent-grants-next]')).toBeDisabled();
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-prev]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: GRANTS_PAGE_SIZE, offset: 50 }),
+		);
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 51–100 of 120',
+		);
+
+		const queryInput = container.querySelector(
+			'[data-agent-grants-query]',
+		) as HTMLInputElement;
+		const statusSelect = container.querySelector(
+			'[data-agent-grants-status]',
+		) as HTMLSelectElement;
+		await fireEvent.input(queryInput, { target: { value: 'alice' } });
+		await fireEvent.change(statusSelect, { target: { value: 'revoked' } });
+		await fireEvent.click(container.querySelector('[data-agent-grants-refresh]') as HTMLElement);
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					q: 'alice',
+					status: 'revoked',
+					limit: GRANTS_PAGE_SIZE,
+					offset: 0,
+				}),
+			);
+		});
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 1–50 of 120',
+		);
+		expect((container.querySelector('[data-agent-grants-query]') as HTMLInputElement).value).toBe(
+			'alice',
+		);
+		expect(
+			(container.querySelector('[data-agent-grants-status]') as HTMLSelectElement).value,
+		).toBe('revoked');
+	});
+
+	it('paginates audit entries with limit/offset, updates rows and range, and resets offset to 0 on filter refresh', async () => {
+		mockPagedAudit();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'Audit & Export' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: AUDIT_PAGE_SIZE, offset: 0 }),
+		);
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 1–100 of 250',
+		);
+		expect(container.querySelector('[data-agent-audit-row="aud-100"]')).toBeTruthy();
+		expect(container.querySelector('[data-agent-audit-row="aud-101"]')).toBeNull();
+		expect(container.querySelector('[data-agent-audit-prev]')).toBeDisabled();
+		expect(container.querySelector('[data-agent-audit-next]')).toBeEnabled();
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: AUDIT_PAGE_SIZE, offset: 100 }),
+		);
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 101–200 of 250',
+		);
+		expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeNull();
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-201"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: AUDIT_PAGE_SIZE, offset: 200 }),
+		);
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 201–250 of 250',
+		);
+		expect(container.querySelector('[data-agent-audit-next]')).toBeDisabled();
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-prev]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: AUDIT_PAGE_SIZE, offset: 100 }),
+		);
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 101–200 of 250',
+		);
+
+		const queryInput = container.querySelector(
+			'[data-agent-audit-query]',
+		) as HTMLInputElement;
+		const outcomeSelect = container.querySelector(
+			'[data-agent-audit-outcome]',
+		) as HTMLSelectElement;
+		await fireEvent.input(queryInput, { target: { value: 'mail' } });
+		await fireEvent.change(outcomeSelect, { target: { value: 'denied' } });
+		await fireEvent.click(container.querySelector('[data-agent-audit-refresh]') as HTMLElement);
+		await waitFor(() => {
+			expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					q: 'mail',
+					outcome: 'denied',
+					limit: AUDIT_PAGE_SIZE,
+					offset: 0,
+				}),
+			);
+		});
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 1–100 of 250',
+		);
+	});
+
+	it('paginates grants with the applied filters when draft filters change before refresh', async () => {
+		mockPagedGrants();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		mocks.adminListAgentGrants.mockClear();
+
+		const queryInput = container.querySelector('[data-agent-grants-query]') as HTMLInputElement;
+		const statusSelect = container.querySelector('[data-agent-grants-status]') as HTMLSelectElement;
+		await fireEvent.input(queryInput, { target: { value: 'alice' } });
+		await fireEvent.change(statusSelect, { target: { value: 'revoked' } });
+
+		// Next keeps paginating the displayed (applied) dataset instead of mixing
+		// the edited draft filters with page 2's offset.
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+			q: undefined,
+			status: 'active',
+			limit: GRANTS_PAGE_SIZE,
+			offset: 50,
+		});
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 51–100 of 120',
+		);
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-101"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+			q: undefined,
+			status: 'active',
+			limit: GRANTS_PAGE_SIZE,
+			offset: 100,
+		});
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-prev]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+			q: undefined,
+			status: 'active',
+			limit: GRANTS_PAGE_SIZE,
+			offset: 50,
+		});
+
+		// Applying the drafts starts at page 1 with the edited filters.
+		await fireEvent.click(container.querySelector('[data-agent-grants-refresh]') as HTMLElement);
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+				q: 'alice',
+				status: 'revoked',
+				limit: GRANTS_PAGE_SIZE,
+				offset: 0,
+			});
+		});
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 1–50 of 120',
+		);
+	});
+
+	it('paginates audit entries with the applied filters when draft filters change before refresh', async () => {
+		mockPagedAudit();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'Audit & Export' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		mocks.adminQueryAgentAudit.mockClear();
+
+		const queryInput = container.querySelector('[data-agent-audit-query]') as HTMLInputElement;
+		const outcomeSelect = container.querySelector('[data-agent-audit-outcome]') as HTMLSelectElement;
+		await fireEvent.input(queryInput, { target: { value: 'mail' } });
+		await fireEvent.change(outcomeSelect, { target: { value: 'denied' } });
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith({
+			q: undefined,
+			outcome: undefined,
+			limit: AUDIT_PAGE_SIZE,
+			offset: 100,
+		});
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 101–200 of 250',
+		);
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-prev]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith({
+			q: undefined,
+			outcome: undefined,
+			limit: AUDIT_PAGE_SIZE,
+			offset: 0,
+		});
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-refresh]') as HTMLElement);
+		await waitFor(() => {
+			expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith({
+				q: 'mail',
+				outcome: 'denied',
+				limit: AUDIT_PAGE_SIZE,
+				offset: 0,
+			});
+		});
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 1–100 of 250',
+		);
+	});
+
+	it('persists applied filters and offsets, ignores unapplied drafts, and restores them on remount', async () => {
+		mockPagedGrants();
+		mockPagedAudit();
+		const first = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(first.container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		await fireEvent.input(
+			first.container.querySelector('[data-agent-grants-query]') as HTMLInputElement,
+			{ target: { value: 'alice' } },
+		);
+		await fireEvent.change(
+			first.container.querySelector('[data-agent-grants-status]') as HTMLSelectElement,
+			{ target: { value: 'expired' } },
+		);
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-refresh]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					q: 'alice',
+					status: 'expired',
+					limit: GRANTS_PAGE_SIZE,
+					offset: 0,
+				}),
+			);
+		});
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(first.container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		// Editing a draft filter without applying it must not replace the persisted
+		// applied filters or move the saved slice on return.
+		await fireEvent.input(
+			first.container.querySelector('[data-agent-grants-query]') as HTMLInputElement,
+			{ target: { value: 'bob' } },
+		);
+		await fireEvent.change(
+			first.container.querySelector('[data-agent-grants-status]') as HTMLSelectElement,
+			{ target: { value: 'all' } },
+		);
+		await waitFor(() => {
+			const raw = sessionStorage.getItem(uiStateKey());
+			expect(raw).toBeTruthy();
+			const saved = JSON.parse(raw!);
+			expect(saved).toMatchObject({
+				tab: 'grants',
+				appliedGrantsQuery: 'alice',
+				appliedGrantsStatus: 'expired',
+				grantsOffset: 50,
+			});
+			expect(saved).not.toHaveProperty('grantsQuery');
+			expect(saved).not.toHaveProperty('grantsStatus');
+		});
+		first.unmount();
+
+		mocks.adminListAgentGrants.mockClear();
+		const second = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenCalledWith(
+				expect.objectContaining({
+					q: 'alice',
+					status: 'expired',
+					limit: GRANTS_PAGE_SIZE,
+					offset: 50,
+				}),
+			);
+		});
+		await waitFor(() => {
+			expect(second.container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(second.container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 51–100 of 120',
+		);
+		expect(
+			(second.container.querySelector('[data-agent-grants-query]') as HTMLInputElement).value,
+		).toBe('alice');
+		expect(
+			(second.container.querySelector('[data-agent-grants-status]') as HTMLSelectElement).value,
+		).toBe('expired');
+		expect(screen.getByRole('tab', { name: 'User Grants' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		);
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(second.container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		await fireEvent.input(
+			second.container.querySelector('[data-agent-audit-query]') as HTMLInputElement,
+			{ target: { value: 'mail' } },
+		);
+		await fireEvent.change(
+			second.container.querySelector('[data-agent-audit-outcome]') as HTMLSelectElement,
+			{ target: { value: 'denied' } },
+		);
+		await fireEvent.click(
+			second.container.querySelector('[data-agent-audit-refresh]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					q: 'mail',
+					outcome: 'denied',
+					limit: AUDIT_PAGE_SIZE,
+					offset: 0,
+				}),
+			);
+		});
+		await fireEvent.click(
+			second.container.querySelector('[data-agent-audit-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(second.container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		await fireEvent.input(
+			second.container.querySelector('[data-agent-audit-query]') as HTMLInputElement,
+			{ target: { value: 'other' } },
+		);
+		await fireEvent.change(
+			second.container.querySelector('[data-agent-audit-outcome]') as HTMLSelectElement,
+			{ target: { value: 'ok' } },
+		);
+		await waitFor(() => {
+			const raw = sessionStorage.getItem(uiStateKey());
+			const saved = JSON.parse(raw!);
+			expect(saved).toMatchObject({
+				tab: 'audit',
+				appliedAuditQuery: 'mail',
+				appliedAuditOutcome: 'denied',
+				auditOffset: 100,
+			});
+			expect(saved).not.toHaveProperty('auditQueryText');
+			expect(saved).not.toHaveProperty('auditOutcome');
+		});
+		second.unmount();
+
+		mocks.adminQueryAgentAudit.mockClear();
+		const third = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(mocks.adminQueryAgentAudit).toHaveBeenCalledWith(
+				expect.objectContaining({
+					q: 'mail',
+					outcome: 'denied',
+					limit: AUDIT_PAGE_SIZE,
+					offset: 100,
+				}),
+			);
+		});
+		await waitFor(() => {
+			expect(third.container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		expect(third.container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 101–200 of 250',
+		);
+		expect(
+			(third.container.querySelector('[data-agent-audit-query]') as HTMLInputElement).value,
+		).toBe('mail');
+		expect(
+			(third.container.querySelector('[data-agent-audit-outcome]') as HTMLSelectElement).value,
+		).toBe('denied');
+		expect(screen.getByRole('tab', { name: 'Audit & Export' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		);
+	});
+
+	it('preserves the active server ordering across grants page navigation and restoration', async () => {
+		mockPagedGrants(ORDERED_GRANTS);
+		const first = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(grantRowIds(first.container)).toEqual(
+				ORDERED_GRANTS.slice(0, GRANTS_PAGE_SIZE).map((grant) => grant.id),
+			);
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: GRANTS_PAGE_SIZE, offset: 0 }),
+		);
+
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(grantRowIds(first.container)).toEqual(
+				ORDERED_GRANTS.slice(GRANTS_PAGE_SIZE, GRANTS_PAGE_SIZE * 2).map(
+					(grant) => grant.id,
+				),
+			);
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: GRANTS_PAGE_SIZE, offset: GRANTS_PAGE_SIZE }),
+		);
+		await waitFor(() => {
+			expect(JSON.parse(sessionStorage.getItem(uiStateKey())!)).toMatchObject({
+				grantsOffset: GRANTS_PAGE_SIZE,
+			});
+		});
+
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-prev]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(grantRowIds(first.container)).toEqual(
+				ORDERED_GRANTS.slice(0, GRANTS_PAGE_SIZE).map((grant) => grant.id),
+			);
+		});
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(grantRowIds(first.container)).toEqual(
+				ORDERED_GRANTS.slice(GRANTS_PAGE_SIZE, GRANTS_PAGE_SIZE * 2).map(
+					(grant) => grant.id,
+				),
+			);
+		});
+		first.unmount();
+
+		mocks.adminListAgentGrants.mockClear();
+		const restored = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(grantRowIds(restored.container)).toEqual(
+				ORDERED_GRANTS.slice(GRANTS_PAGE_SIZE, GRANTS_PAGE_SIZE * 2).map(
+					(grant) => grant.id,
+				),
+			);
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenCalledWith(
+			expect.objectContaining({ limit: GRANTS_PAGE_SIZE, offset: GRANTS_PAGE_SIZE }),
+		);
+		expect(screen.getByRole('tab', { name: 'User Grants' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		);
+	});
+
+	it('preserves the active server ordering across audit page navigation and restoration', async () => {
+		mockPagedAudit(ORDERED_AUDIT);
+		const first = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'Audit & Export' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(auditRowIds(first.container)).toEqual(
+				ORDERED_AUDIT.slice(0, AUDIT_PAGE_SIZE).map((entry) => entry.id),
+			);
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: AUDIT_PAGE_SIZE, offset: 0 }),
+		);
+
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-audit-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(auditRowIds(first.container)).toEqual(
+				ORDERED_AUDIT.slice(AUDIT_PAGE_SIZE, AUDIT_PAGE_SIZE * 2).map((entry) => entry.id),
+			);
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+			expect.objectContaining({ limit: AUDIT_PAGE_SIZE, offset: AUDIT_PAGE_SIZE }),
+		);
+		await waitFor(() => {
+			expect(JSON.parse(sessionStorage.getItem(uiStateKey())!)).toMatchObject({
+				auditOffset: AUDIT_PAGE_SIZE,
+			});
+		});
+
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-audit-prev]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(auditRowIds(first.container)).toEqual(
+				ORDERED_AUDIT.slice(0, AUDIT_PAGE_SIZE).map((entry) => entry.id),
+			);
+		});
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-audit-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(auditRowIds(first.container)).toEqual(
+				ORDERED_AUDIT.slice(AUDIT_PAGE_SIZE, AUDIT_PAGE_SIZE * 2).map((entry) => entry.id),
+			);
+		});
+		first.unmount();
+
+		mocks.adminQueryAgentAudit.mockClear();
+		const restored = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(auditRowIds(restored.container)).toEqual(
+				ORDERED_AUDIT.slice(AUDIT_PAGE_SIZE, AUDIT_PAGE_SIZE * 2).map((entry) => entry.id),
+			);
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenCalledWith(
+			expect.objectContaining({ limit: AUDIT_PAGE_SIZE, offset: AUDIT_PAGE_SIZE }),
+		);
+	});
+
+	it('restores safe defaults when persisted UI state is invalid', async () => {
+		sessionStorage.setItem(
+			uiStateKey(),
+			JSON.stringify({
+				tab: 'grants',
+				appliedGrantsQuery: 42,
+				appliedGrantsStatus: 'active',
+				grantsOffset: 50,
+				appliedAuditQuery: '',
+				appliedAuditOutcome: '',
+				auditOffset: 0,
+			}),
+		);
+		const first = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(first.container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+		});
+		expect(screen.getByRole('tab', { name: 'Feature & Policy' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		);
+		expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+		first.unmount();
+
+		sessionStorage.setItem(uiStateKey(), '{broken');
+		const second = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(second.container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+		});
+		expect(screen.getByRole('tab', { name: 'Feature & Policy' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		);
+		expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+	});
+
+	it('scopes persisted filters and offsets to the signed-in administrator', async () => {
+		mockPagedGrants();
+		const first = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(first.container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		await fireEvent.input(
+			first.container.querySelector('[data-agent-grants-query]') as HTMLInputElement,
+			{ target: { value: 'alice' } },
+		);
+		await fireEvent.change(
+			first.container.querySelector('[data-agent-grants-status]') as HTMLSelectElement,
+			{ target: { value: 'expired' } },
+		);
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-refresh]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+				expect.objectContaining({ q: 'alice', status: 'expired', offset: 0 }),
+			);
+		});
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(first.container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		await waitFor(() => {
+			expect(JSON.parse(sessionStorage.getItem(uiStateKey())!)).toMatchObject({
+				tab: 'grants',
+				appliedGrantsQuery: 'alice',
+				appliedGrantsStatus: 'expired',
+				grantsOffset: 50,
+			});
+		});
+		first.unmount();
+
+		mocks.adminListAgentGrants.mockClear();
+		user.set({ email: 'admin-b@example.test', isAdmin: true, hasMailbox: true });
+		const second = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(second.container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+		});
+		expect(screen.getByRole('tab', { name: 'Feature & Policy' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		);
+		expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+		await waitFor(() => {
+			expect(
+				JSON.parse(sessionStorage.getItem(uiStateKey('admin-b@example.test'))!),
+			).toMatchObject({
+				tab: 'overview',
+				appliedGrantsQuery: '',
+				appliedGrantsStatus: 'active',
+				grantsOffset: 0,
+			});
+		});
+		expect(JSON.parse(sessionStorage.getItem(uiStateKey())!)).toMatchObject({
+			tab: 'grants',
+			appliedGrantsQuery: 'alice',
+			appliedGrantsStatus: 'expired',
+			grantsOffset: 50,
+		});
+		expect(sessionStorage.getItem(UI_STATE_KEY)).toBeNull();
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenCalledWith(
+				expect.objectContaining({
+					q: undefined,
+					status: 'active',
+					limit: GRANTS_PAGE_SIZE,
+					offset: 0,
+				}),
+			);
+		});
+		expect(
+			(second.container.querySelector('[data-agent-grants-query]') as HTMLInputElement).value,
+		).toBe('');
+		expect(
+			(second.container.querySelector('[data-agent-grants-status]') as HTMLSelectElement).value,
+		).toBe('active');
+	});
+
+	it('scopes persisted state by normalized jmap username when the user store is absent', async () => {
+		mockPagedGrants();
+		user.set(null);
+		jmapSession.set({ username: ' Admin-B@Example.Test ' } as never);
+		sessionStorage.setItem(
+			uiStateKey('admin-b@example.test'),
+			JSON.stringify(
+				persistedState({
+					tab: 'grants',
+					appliedGrantsQuery: 'bob',
+					appliedGrantsStatus: 'revoked',
+					grantsOffset: 50,
+				}),
+			),
+		);
+
+		const { container } = render(AgentAccessAdminPage);
+
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenCalledWith(
+				expect.objectContaining({
+					q: 'bob',
+					status: 'revoked',
+					limit: GRANTS_PAGE_SIZE,
+					offset: 50,
+				}),
+			);
+		});
+		expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		expect(sessionStorage.getItem(UI_STATE_KEY)).toBeNull();
+	});
+
+	it('never reads or writes the unscoped global key without an authenticated identity', async () => {
+		user.set(null);
+		jmapSession.set(null);
+		const legacy = JSON.stringify(
+			persistedState({
+				tab: 'grants',
+				appliedGrantsQuery: 'legacy-secret',
+				appliedGrantsStatus: 'revoked',
+				grantsOffset: 50,
+			}),
+		);
+		sessionStorage.setItem(UI_STATE_KEY, legacy);
+
+		const { container } = render(AgentAccessAdminPage);
+
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+		});
+		expect(screen.getByRole('tab', { name: 'Feature & Policy' })).toHaveAttribute(
+			'aria-selected',
+			'true',
+		);
+		expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+		expect(sessionStorage.getItem(UI_STATE_KEY)).toBe(legacy);
+		expect(sessionStorage.getItem(uiStateKey())).toBeNull();
+	});
+
+	it('falls back to defaults and still loads the overview when sessionStorage access throws SecurityError', async () => {
+		const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			configurable: true,
+			get() {
+				throw new DOMException('Storage access denied', 'SecurityError');
+			},
+		});
+		try {
+			const { container } = render(AgentAccessAdminPage);
+			await waitFor(() => {
+				expect(container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+			});
+			expect(mocks.adminGetAgentOverview).toHaveBeenCalledTimes(1);
+			expect(screen.getByRole('tab', { name: 'Feature & Policy' })).toHaveAttribute(
+				'aria-selected',
+				'true',
+			);
+		} finally {
+			if (originalDescriptor) {
+				Object.defineProperty(globalThis, 'sessionStorage', originalDescriptor);
+			} else {
+				delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
+			}
+		}
+	});
+
+	it('names each grant and client revoke button with its target object while keeping data attributes', async () => {
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'OAuth Clients' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'OAuth Clients' }));
+		const clientRevoke = container.querySelector(
+			'[data-agent-client-revoke="setjoin-mcp"]',
+		) as HTMLElement;
+		expect(clientRevoke).toHaveTextContent(en['admin.agent_access.clients.revoke']);
+		expect(clientRevoke).toHaveAccessibleName(
+			new RegExp(
+				`${escapeRegExp(en['admin.agent_access.clients.revoke'])}.*Setjoin MCP CLI.*setjoin-mcp`,
+			),
+		);
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		const grantRevoke = container.querySelector(
+			'[data-agent-grant-revoke="grant-1"]',
+		) as HTMLElement;
+		expect(grantRevoke).toHaveTextContent(en['admin.agent_access.grants.revoke']);
+		expect(grantRevoke).toHaveAccessibleName(
+			new RegExp(
+				`${escapeRegExp(en['admin.agent_access.grants.revoke'])}.*Claude Desktop.*alice@example\\.com`,
+			),
+		);
+	});
+
+	it('reverts the Agent Access switch to featureEnabled=false when enabling fails validation or the API rejects (T36-3)', async () => {
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+		});
+		const featureSwitch = within(
+			container.querySelector('[data-agent-feature-toggle]') as HTMLElement,
+		).getByRole('switch', { name: 'Agent Access' }) as HTMLInputElement;
+		expect(featureSwitch).toHaveAttribute('aria-checked', 'false');
+		const reasonInput = screen.getByLabelText(/Audit reason/i) as HTMLInputElement;
+
+		await fireEvent.input(reasonInput, { target: { value: 'r'.repeat(520) } });
+		await fireEvent.click(featureSwitch);
+		expect(mocks.adminSetAgentFeature).not.toHaveBeenCalled();
+		await waitFor(() => {
+			expect(featureSwitch).toHaveAttribute('aria-checked', 'false');
+		});
+		expect(featureSwitch.checked).toBe(false);
+
+		await fireEvent.input(reasonInput, { target: { value: 'Enable rollout' } });
+		mocks.adminSetAgentFeature.mockRejectedValueOnce(new Error('Feature toggle rejected'));
+		await fireEvent.click(featureSwitch);
+		await waitFor(() => {
+			expect(screen.getByRole('alert')).toHaveTextContent('Feature toggle rejected');
+		});
+		expect(featureSwitch).toHaveAttribute('aria-checked', 'false');
+		expect(featureSwitch.checked).toBe(false);
+	});
+
+	it('reverts the Agent Access switch to featureEnabled=true when disabling fails', async () => {
+		mocks.adminGetAgentOverview.mockResolvedValue({
+			...OVERVIEW_DATA,
+			featureEnabled: true,
+		});
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(
+				within(container.querySelector('[data-agent-feature-toggle]') as HTMLElement).getByRole(
+					'switch',
+					{ name: 'Agent Access' },
+				),
+			).toHaveAttribute('aria-checked', 'true');
+		});
+		const featureSwitch = within(
+			container.querySelector('[data-agent-feature-toggle]') as HTMLElement,
+		).getByRole('switch', { name: 'Agent Access' }) as HTMLInputElement;
+		mocks.adminSetAgentFeature.mockRejectedValueOnce(new Error('Feature disable rejected'));
+
+		await fireEvent.click(featureSwitch);
+
+		await waitFor(() => {
+			expect(screen.getByRole('alert')).toHaveTextContent('Feature disable rejected');
+		});
+		expect(featureSwitch).toHaveAttribute('aria-checked', 'true');
+		expect(featureSwitch.checked).toBe(true);
+	});
+
+	it('does not commit the grants offset or persisted state when the next page request fails', async () => {
+		mockPagedGrants();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		await waitFor(() => {
+			expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).grantsOffset).toBe(0);
+		});
+
+		mocks.adminListAgentGrants.mockRejectedValueOnce(new Error('Page 2 unavailable'));
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(screen.getByRole('alert')).toHaveTextContent('Page 2 unavailable');
+		});
+		expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeNull();
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 1–50 of 120',
+		);
+		expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).grantsOffset).toBe(0);
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 51–100 of 120',
+		);
+		expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).grantsOffset).toBe(50);
+	});
+
+	it('does not commit the audit offset or persisted state when the next page request fails', async () => {
+		mockPagedAudit();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'Audit & Export' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		await waitFor(() => {
+			expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).auditOffset).toBe(0);
+		});
+
+		mocks.adminQueryAgentAudit.mockRejectedValueOnce(new Error('Audit page 2 unavailable'));
+		await fireEvent.click(container.querySelector('[data-agent-audit-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(screen.getByRole('alert')).toHaveTextContent('Audit page 2 unavailable');
+		});
+		expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		expect(container.querySelector('[data-agent-audit-row="aud-101"]')).toBeNull();
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 1–100 of 250',
+		);
+		expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).auditOffset).toBe(0);
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 101–200 of 250',
+		);
+		expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).auditOffset).toBe(100);
+	});
+
+	it('clamps a restored grants offset past the last page and reloads exactly once', async () => {
+		mockPagedGrants();
+		sessionStorage.setItem(
+			uiStateKey(),
+			JSON.stringify(persistedState({ tab: 'grants', grantsOffset: 500 })),
+		);
+		const { container } = render(AgentAccessAdminPage);
+
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-101"]')).toBeTruthy();
+		});
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 101–120 of 120',
+		);
+		expect(mocks.adminListAgentGrants.mock.calls.map(([params]) => params?.offset)).toEqual([
+			500, 100,
+		]);
+		expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).grantsOffset).toBe(100);
+	});
+
+	it('clamps a restored audit offset past the last page and reloads exactly once', async () => {
+		mockPagedAudit();
+		sessionStorage.setItem(
+			uiStateKey(),
+			JSON.stringify(persistedState({ tab: 'audit', auditOffset: 500 })),
+		);
+		const { container } = render(AgentAccessAdminPage);
+
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-201"]')).toBeTruthy();
+		});
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 201–250 of 250',
+		);
+		expect(mocks.adminQueryAgentAudit.mock.calls.map(([params]) => params?.offset)).toEqual([
+			500, 200,
+		]);
+		expect(JSON.parse(sessionStorage.getItem(uiStateKey())!).auditOffset).toBe(200);
+	});
+
+	it('computes the pagination range end from the returned item count rather than the page size', async () => {
+		mocks.adminListAgentGrants.mockResolvedValue({
+			grants: ALL_GRANTS.slice(0, 20),
+			total: ALL_GRANTS.length,
+		});
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+				'Showing 1–20 of 120',
+			);
+		});
+		expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		expect(container.querySelector('[data-agent-grant-row="grant-20"]')).toBeTruthy();
+
+		mocks.adminQueryAgentAudit.mockResolvedValue({
+			entries: ALL_AUDIT.slice(0, 30),
+			total: ALL_AUDIT.length,
+			auditPolicy: OVERVIEW_DATA.auditPolicy,
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+				'Showing 1–30 of 250',
+			);
+		});
+	});
+
+	it('ignores a stale grants page response resolved after a newer request starts', async () => {
+		const first = deferred<{ grants: unknown[]; total: number }>();
+		const second = deferred<{ grants: unknown[]; total: number }>();
+		let calls = 0;
+		mocks.adminListAgentGrants.mockImplementation(
+			() => (++calls === 1 ? first.promise : second.promise),
+		);
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => expect(calls).toBe(1));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Feature & Policy' }));
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => expect(calls).toBe(2));
+
+		second.resolve({ grants: [makeGrant(1)], total: 120 });
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		first.resolve({ grants: [makeGrant(2)], total: 120 });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		expect(container.querySelector('[data-agent-grant-row="grant-2"]')).toBeNull();
+	});
+
+	it('ignores a stale audit page response resolved after a newer request starts', async () => {
+		const first = deferred<{
+			entries: unknown[];
+			total: number;
+			auditPolicy: typeof OVERVIEW_DATA.auditPolicy;
+		}>();
+		const second = deferred<{
+			entries: unknown[];
+			total: number;
+			auditPolicy: typeof OVERVIEW_DATA.auditPolicy;
+		}>();
+		let calls = 0;
+		mocks.adminQueryAgentAudit.mockImplementation(
+			() => (++calls === 1 ? first.promise : second.promise),
+		);
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'Audit & Export' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => expect(calls).toBe(1));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Feature & Policy' }));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => expect(calls).toBe(2));
+
+		second.resolve({
+			entries: [makeAuditEntry(1)],
+			total: 250,
+			auditPolicy: OVERVIEW_DATA.auditPolicy,
+		});
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		first.resolve({
+			entries: [makeAuditEntry(2)],
+			total: 250,
+			auditPolicy: OVERVIEW_DATA.auditPolicy,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		expect(container.querySelector('[data-agent-audit-row="aud-2"]')).toBeNull();
+	});
+
+	it('does not show a pointer cursor on disabled or busy policy scope labels', async () => {
+		mocks.adminPermissions.set(['users.read']);
+		const disabledView = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(disabledView.container.querySelectorAll('[data-agent-scope]').length).toBe(11);
+		});
+		for (const item of Array.from(disabledView.container.querySelectorAll('[data-agent-scope]'))) {
+			const label = item.querySelector('label.aa-scope-text');
+			expect(label?.classList.contains('aa-scope-text--disabled')).toBe(true);
+		}
+		disabledView.unmount();
+
+		mocks.adminPermissions.set([
+			'roles.manage',
+			'system.config',
+			'access.policy_read',
+			'access.policy_write',
+			'users.read',
+			'users.suspend',
+			'audit.read',
+			'audit.export',
+		]);
+		const pending = deferred<{ policy: typeof BASE_POLICY; cancelledPendingActions: number }>();
+		mocks.adminSetAgentPolicy.mockReturnValueOnce(pending.promise);
+		const busyView = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(busyView.container.querySelectorAll('[data-agent-scope]').length).toBe(11);
+		});
+		await fireEvent.click(
+			busyView.container.querySelector('[data-agent-policy-save]') as HTMLElement,
+		);
+		await waitFor(() => expect(mocks.adminSetAgentPolicy).toHaveBeenCalledTimes(1));
+		for (const item of Array.from(busyView.container.querySelectorAll('[data-agent-scope]'))) {
+			const label = item.querySelector('label.aa-scope-text');
+			expect(label?.classList.contains('aa-scope-text--disabled')).toBe(true);
+		}
+		pending.resolve({ policy: BASE_POLICY, cancelledPendingActions: 0 });
+		await waitFor(() => {
+			const label = busyView.container.querySelector(
+				'[data-agent-scope="mail:read"] label.aa-scope-text',
+			);
+			expect(label?.classList.contains('aa-scope-text--disabled')).toBe(false);
+		});
+
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), '+page.svelte'),
+			'utf-8',
+		);
+		expect(src).toMatch(/\.aa-scope-text--disabled\s*\{[^}]*cursor:\s*default;/);
 	});
 });

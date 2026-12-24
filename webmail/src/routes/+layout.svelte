@@ -4,6 +4,12 @@
   import '../app.css';
   import { goto } from '$app/navigation';
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
+  import {
+    buildLoginHrefWithReturnTo,
+    clearPendingLoginReturnTo,
+    consumePendingLoginReturnToResult,
+    parseLoginReturnTo,
+  } from '$lib/auth/returnTo';
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
   import { onMount, setContext, tick, untrack } from 'svelte';
@@ -279,6 +285,18 @@
     page.url.pathname.startsWith('/meet/join')
   );
 
+  function currentUrlForReturnTo(): string {
+    const rawSearch = (page.url as { search?: unknown }).search;
+    const search =
+      typeof rawSearch === 'string'
+        ? rawSearch
+        : page.url.searchParams?.toString()
+          ? `?${page.url.searchParams.toString()}`
+          : '';
+    const hash = page.url.hash ?? '';
+    return `${page.url.pathname}${search}${hash}`;
+  }
+
   // Public booking is a standalone unauthenticated app. Start the one auth
   // bootstrap only when this persistent layout first enters a protected route.
   $effect(() => {
@@ -371,19 +389,111 @@
       // second: the guest lobby page — an authenticated visitor who lands
       // there is redirected into the app by the page itself (/meet?slug=…),
       // not by this guard.
-      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
+      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) {
+        const loginHref = buildLoginHrefWithReturnTo(currentUrlForReturnTo());
+        if (loginHref !== '/') goto(loginHref, { replaceState: true });
+        else {
+          // A rejected or oversized agent task cannot be resumed after sign-in;
+          // send the user to the login notice so they know to reopen the
+          // original link instead of silently losing the task.
+          const agentTaskRoute =
+            p.startsWith('/agent/confirm') || p.startsWith('/agent/oauth/authorize');
+          goto(agentTaskRoute ? '/?returnInvalid=1' : '/');
+        }
+      }
     }
   });
+
+  // Deduplicate URL-driven invalid-return toasts so session resolution flipping
+  // from false->true while still on '/' does not emit the warning twice.
+  let lastInvalidReturnToastUrl = '';
 
   // Post-login redirect to first enabled app
   $effect(() => {
     if ($authenticated && page.url.pathname === '/') {
-      const oidcContinuation = parseOIDCOPContinuation(page.url.searchParams.get('continue'));
+      const continueRaw = page.url.searchParams?.get('continue') ?? null;
+      const returnToRaw = page.url.searchParams?.get('returnTo') ?? null;
+      const returnInvalid = page.url.searchParams?.get('returnInvalid') === '1';
+      const oidcContinuation = parseOIDCOPContinuation(continueRaw);
+      const returnTo = parseLoginReturnTo(returnToRaw);
       if (oidcContinuation) {
+        lastInvalidReturnToastUrl = '';
+        clearPendingLoginReturnTo();
         window.location.assign(oidcContinuation);
-      } else if ($sessionResolved || $jmapSession !== null) {
-        goto($firstEnabledApp, { replaceState: true });
+      } else if (returnTo) {
+        lastInvalidReturnToastUrl = '';
+        clearPendingLoginReturnTo();
+        goto(returnTo, { replaceState: true });
+      } else if (continueRaw !== null || returnToRaw !== null || returnInvalid || guestSession) {
+        // An explicit (even unsafe) route target, returnInvalid=1, or a guest
+        // session outranks any task remembered for a previous SSO round-trip.
+        clearPendingLoginReturnTo();
+        if (returnInvalid || (returnToRaw !== null && !returnTo)) {
+          const urlKey = `${page.url.pathname}?${page.url.searchParams?.toString() ?? ''}`;
+          if (lastInvalidReturnToastUrl !== urlKey) {
+            lastInvalidReturnToastUrl = urlKey;
+            untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
+          }
+        }
+        if ($sessionResolved || $jmapSession !== null) {
+          goto($firstEnabledApp, { replaceState: true });
+        }
+      } else {
+        lastInvalidReturnToastUrl = '';
+        const pending = consumePendingLoginReturnToResult();
+        if (pending.status === 'ok') {
+          goto(pending.returnTo, { replaceState: true });
+        } else {
+          if (pending.status === 'invalid') {
+            untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
+          }
+          if ($sessionResolved || $jmapSession !== null) {
+            goto($firstEnabledApp, { replaceState: true });
+          }
+        }
       }
+    } else {
+      lastInvalidReturnToastUrl = '';
+    }
+  });
+
+  // Consume a validated agent task remembered before an external SSO round-trip.
+  // OIDC's server callback lands on /apps by default and SAML on `/` (handled
+  // above). Only those default landing routes may consume the remembered task;
+  // an explicit agent-task deep link or any other route clears the stale target
+  // instead of being hijacked by an abandoned SSO attempt.
+  $effect(() => {
+    if (!$authenticated || $authInitializing) return;
+    const p = page.url.pathname;
+    if (p === '/') return;
+    const params = page.url.searchParams;
+    const hasExplicitTarget =
+      params?.has('continue') ||
+      params?.has('returnTo') ||
+      (params?.size ?? 0) > 0 ||
+      Boolean(page.url.hash);
+    const agentTaskRoute =
+      p.startsWith('/agent/confirm') || p.startsWith('/agent/oauth/authorize');
+    const defaultSsoLandingRoute =
+      p === '/apps' || p === '/inbox' || p === '/chat' || p === $firstEnabledApp;
+    if (
+      guestSession ||
+      p.startsWith('/blocked') ||
+      p.startsWith('/security-event') ||
+      hasExplicitTarget ||
+      agentTaskRoute ||
+      !defaultSsoLandingRoute
+    ) {
+      clearPendingLoginReturnTo();
+      return;
+    }
+    const pending = consumePendingLoginReturnToResult();
+    if (pending.status === 'ok') {
+      if (currentUrlForReturnTo() !== pending.returnTo) {
+        goto(pending.returnTo, { replaceState: true });
+      }
+    } else if (pending.status === 'invalid') {
+      untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
     }
   });
 

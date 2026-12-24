@@ -607,6 +607,7 @@ export async function adminDomainCreate(
   const res = await adminFetch("/admin/domains", {
     method: "POST",
     body: JSON.stringify(data),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
@@ -618,11 +619,15 @@ export async function adminDomainUpdate(
   await adminFetch(`/admin/domains/${id}`, {
     method: "PUT",
     body: JSON.stringify(patch),
+    onError: problemDetail,
   });
 }
 
 export async function adminDomainDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/domains/${id}`, { method: "DELETE" });
+  await adminFetch(`/admin/domains/${id}`, {
+    method: "DELETE",
+    onError: problemDetail,
+  });
 }
 
 // ── Rules ──
@@ -1059,8 +1064,11 @@ export async function adminMailboxExport(
 
 // ── Reports ──
 
-export async function adminReportsSummary(days = 7): Promise<MailFlowSummary> {
-  const res = await adminFetch(`/admin/reports/summary?days=${days}`);
+export async function adminReportsSummary(
+  days = 7,
+  signal?: AbortSignal,
+): Promise<MailFlowSummary> {
+  const res = await adminFetch(`/admin/reports/summary?days=${days}`, signal ? { signal } : undefined);
   return (await res.json()) as MailFlowSummary;
 }
 

@@ -138,14 +138,20 @@ describe('approval policy admin workflows', () => {
 		expect(reorderPolicies).toHaveBeenLastCalledWith('rbac.jit_activation', [1, 2, 3]);
 	});
 
-	it('surfaces reorder failures and preserves the last committed order', async () => {
+	it('surfaces reorder failures and reconciles with the distinct saved server order', async () => {
 		grant('approvals.manage');
-		listPolicies.mockResolvedValueOnce([policy(1), policy(2)]);
+		listPolicies
+			.mockResolvedValueOnce([policy(1), policy(2), policy(3)])
+			.mockResolvedValueOnce([policy(3), policy(1), policy(2)]);
 		reorderPolicies.mockRejectedValueOnce(new Error('reorder denied'));
 		render(Page);
 		await screen.findByText('Policy 1');
 		await fireEvent.click(screen.getAllByRole('button', { name: /move down/i })[0]);
 		expect(await screen.findByRole('alert')).toHaveTextContent(/reorder denied/i);
+		await waitFor(() => expect(listPolicies).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.getAllByRole('row')[1]).toHaveTextContent('Policy 3'));
+		expect(screen.getAllByRole('row')[2]).toHaveTextContent('Policy 1');
+		expect(screen.getAllByRole('row')[3]).toHaveTextContent('Policy 2');
 	});
 
 	it('supports delete cancel, Escape, successful delete, and failed delete recovery', async () => {
@@ -154,23 +160,23 @@ describe('approval policy admin workflows', () => {
 		render(Page);
 		await screen.findByText('Policy 1');
 
-		await fireEvent.click(screen.getAllByRole('button', { name: /^delete$/i })[0]);
+		await fireEvent.click(screen.getAllByRole('button', { name: /^delete — /i })[0]);
 		const dialog = screen.getByRole('dialog', { name: /confirm delete/i });
 		expect(dialog).toHaveTextContent('Policy 1');
 		await fireEvent.keyDown(dialog, { key: 'Escape' });
 		expect(screen.queryByRole('dialog')).toBeNull();
 
-		await fireEvent.click(screen.getAllByRole('button', { name: /^delete$/i })[0]);
+		await fireEvent.click(screen.getAllByRole('button', { name: /^delete — /i })[0]);
 		await fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
 		expect(screen.queryByRole('dialog')).toBeNull();
 
-		await fireEvent.click(screen.getAllByRole('button', { name: /^delete$/i })[0]);
+		await fireEvent.click(screen.getAllByRole('button', { name: /^delete — /i })[0]);
 		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /^delete$/i }));
 		await waitFor(() => expect(deletePolicy).toHaveBeenCalledWith(1));
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
 		deletePolicy.mockRejectedValueOnce(new Error('still referenced'));
-		await fireEvent.click(screen.getAllByRole('button', { name: /^delete$/i })[1]);
+		await fireEvent.click(screen.getAllByRole('button', { name: /^delete — /i })[1]);
 		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /^delete$/i }));
 		expect(await screen.findByRole('alert')).toHaveTextContent(/still referenced/i);
 		expect(screen.getByRole('dialog')).toBeTruthy();
