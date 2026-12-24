@@ -1982,8 +1982,8 @@
 														{t('tasks.checklist_progress', { done: String(clp.done), total: String(clp.total) })}
 													</span>
 												{/if}
-											</span>
-										</button>
+											{/if}
+										</div>
 										{#if task.description}
 											<div class="list-desc">{task.description.slice(0, 60)}{task.description.length > 60 ? '...' : ''}</div>
 										{/if}

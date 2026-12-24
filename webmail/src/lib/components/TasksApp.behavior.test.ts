@@ -108,9 +108,9 @@ describe('TasksApp behavior', () => {
 	});
 
 	it.each([
-		['en', 'Edit task', 'Delete task'],
-		['de', 'Aufgabe bearbeiten', 'Aufgabe löschen'],
-		['zh', '编辑任务', '删除任务'],
+		['en', 'Edit task — Prepare launch', 'Delete task — Prepare launch'],
+		['de', 'Aufgabe bearbeiten — Prepare launch', 'Aufgabe löschen — Prepare launch'],
+		['zh', '编辑任务 — Prepare launch', '删除任务 — Prepare launch'],
 	] as const)('localizes task-table row edit and delete action names in %s', async (language, editLabel, deleteLabel) => {
 		setLocale(language);
 		try {
@@ -121,8 +121,8 @@ describe('TasksApp behavior', () => {
 			expect(within(row!).getByRole('button', { name: editLabel })).toBeInTheDocument();
 			expect(within(row!).getByRole('button', { name: deleteLabel })).toBeInTheDocument();
 			if (language !== 'en') {
-				expect(within(row!).queryByRole('button', { name: 'Edit task' })).toBeNull();
-				expect(within(row!).queryByRole('button', { name: 'Delete task' })).toBeNull();
+				expect(within(row!).queryByRole('button', { name: /Edit task/ })).toBeNull();
+				expect(within(row!).queryByRole('button', { name: /Delete task/ })).toBeNull();
 			}
 		} finally {
 			setLocale('en');
