@@ -339,7 +339,7 @@ the product APIs.
 
 The two `@admin` cases in `admin-mail-forwarding.spec.ts` save a checked or unchecked forwarding rule through the browser, reload and edit the saved preference, and verify delivery and both historical sweeps in a rolled-back transaction. Each case deletes its captured rule through the product API.
 
-The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted.
+The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted. Its unknown-key case asserts absence by the rendered switch label and the key-addressed action container so a present switch cannot hide behind a technical-key name search.
 
 ## Single task submit (#945)
 

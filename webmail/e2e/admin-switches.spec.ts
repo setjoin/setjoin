@@ -10,8 +10,14 @@ test.describe('Admin switch governance @admin', () => {
 		});
 		expect(response.status()).toBe(404);
 		await page.goto('/admin/features');
-		await expect(page.getByRole('switch', { name: /feature\.drive\)$/ })).toBeVisible();
-		await expect(page.getByRole('switch', { name: new RegExp(key) })).toHaveCount(0);
+		await expect(page.getByRole('switch', { name: 'Drive', exact: true })).toBeVisible();
+		// Switches are named by their localized display label, not the technical
+		// key. Assert against the rendered label and the key-addressed action
+		// container so a present switch for this key cannot hide from the check.
+		await expect(page.getByRole('switch', { name: 'Unknown W1 Switch', exact: true })).toHaveCount(0);
+		await expect(
+			page.locator(`[id="feature-actions-${key}"]`).getByRole('switch')
+		).toHaveCount(0);
 	});
 	test('changing Drive updates the current Webmail rail and Drive API admission', async ({ page }) => {
 		const list = await page.request.get('/api/admin/switches');
@@ -27,13 +33,13 @@ test.describe('Admin switch governance @admin', () => {
 		const workloads = page.getByRole('region', { name: 'Workloads' });
 		try {
 			for (const enabled of [!original, original]) {
-				await workloads.getByRole('switch', { name: /\(feature\.drive\)$/ }).click();
+				await workloads.getByRole('switch', { name: 'Drive', exact: true }).click();
 				const dialog = page.getByRole('dialog', { name: 'Change feature setting?' });
 				await dialog.getByLabel('Audit reason').fill('Verify Webmail navigation and Drive access');
 				const acknowledged = page.waitForResponse(r =>
 					new URL(r.url()).pathname === endpoint && r.request().method() === 'PUT'
 				);
-				await dialog.getByRole('button', { name: 'Confirm' }).click();
+				await dialog.getByRole('button', { name: enabled ? 'Enable Drive' : 'Disable Drive' }).click();
 				expect((await acknowledged).status()).toBe(204);
 				await expect(dialog).toHaveCount(0);
 				// The same document must update without navigation or reload.
@@ -65,6 +71,6 @@ test.describe('Admin switch permissions @user', () => {
 		expect(result.status()).toBe(403);
 		await page.goto('/admin/features');
 		await expect(page).toHaveURL(/\/apps(?:[/?#]|$)/);
-		await expect(page.getByRole('switch', { name: /feature\.drive\)$/ })).toHaveCount(0);
+		await expect(page.getByRole('switch', { name: 'Drive', exact: true })).toHaveCount(0);
 	});
 });

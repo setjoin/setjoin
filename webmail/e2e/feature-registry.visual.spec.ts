@@ -348,7 +348,7 @@ test.describe("Feature registry operator safety and visual contract @admin", () 
       .filter((feature) => feature.classification === "known")
       .map((feature) => ({ ...feature, registryMode: "enforce" }));
     await show(page, "zh", { width: 400, height: 860 }, false);
-		const firstSwitch = page.getByRole("switch").first();
+		const firstSwitch = page.locator(".sj-feature-row").getByRole("switch").first();
 		await firstSwitch.focus();
 		await expect(firstSwitch).toBeFocused();
 		await page.keyboard.press("Space");
