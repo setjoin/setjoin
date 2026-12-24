@@ -645,9 +645,16 @@ describe('admin feature registry UI', () => {
 		expect(within(dialog).queryByText('DLP')).not.toBeInTheDocument();
 		expect(within(dialog).queryByText('feature.dlp')).not.toBeInTheDocument();
 
-		api.set.mockResolvedValueOnce(undefined);
+		api.set.mockImplementationOnce(async (key: string, enabled: boolean) => {
+			rows = rows.map((row) =>
+				row.key === key
+					? { ...row, enabled, storedEnabled: enabled, gatewayEffective: enabled }
+					: row
+			);
+		});
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' }));
-		await waitFor(() => expect(api.set).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.set).toHaveBeenCalledTimes(2);
 		expect(api.set).toHaveBeenLastCalledWith('feature.spf', true, 'approved test change');
 		expect(api.set.mock.calls.some(([key]) => key === 'feature.dlp')).toBe(false);
 	});
