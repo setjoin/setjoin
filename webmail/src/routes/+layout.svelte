@@ -341,21 +341,30 @@
     if (!$effectiveCaps.agentAccess) {
       badgeHydratedAgentPending = false;
     }
-    const wantApprovals = !guestSession && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
+    const wantApprovals = !guestSession && !$impersonating && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
     const wantChat = shellEnabledApps.includes('chat') && !badgeHydratedChat;
     const wantAgentPending = !guestSession && $effectiveCaps.agentAccess && !badgeHydratedAgentPending;
     if (!wantApprovals && !wantChat && !wantAgentPending) return;
 
     const approvalGen = approvalsCount.generation;
+    const approvalPublication = approvalsCount.publication;
     const userEmail = $user?.email ?? '';
+    const userId = $user?.userId;
     return scheduleRailBadgeHydration({
       approvalsEnabled: wantApprovals,
       chatEnabled: wantChat,
       agentPendingEnabled: wantAgentPending,
       guestSession,
       userEmail,
+      userId,
       fetchApprovals: (signal) =>
-        typedFetch<ApprovalsResponse>('/api/me/approvals', { signal, loginRedirect: null }),
+        typedFetch<ApprovalsResponse>('/api/me/approvals', {
+          signal,
+          loginRedirect: null,
+          stillCurrent: () => approvalGen === approvalsCount.generation &&
+            approvalPublication === approvalsCount.publication && !guestSession && !$impersonating &&
+            $authenticated && shellEnabledApps.includes('approvals'),
+        }),
       fetchChat: (signal) => chatStore.loadConversations({ signal, loginRedirect: null }),
       fetchAgentPending: (signal) => agentPendingStore.refresh({ signal }),
       onApprovalsStarted: () => {
@@ -368,7 +377,7 @@
         badgeHydratedAgentPending = true;
       },
       onApprovalsCount: (count) => {
-        approvalsCount.setForGeneration(approvalGen, count);
+        approvalsCount.setForGenerationIfUnchanged(approvalGen, approvalPublication, count);
       },
     });
   });

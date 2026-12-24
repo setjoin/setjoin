@@ -52,4 +52,15 @@ describe('TaskListMembersDialog', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Leave' }));
 		await waitFor(() => expect(screen.getByText('cannot leave')).toBeInTheDocument());
 	});
+
+	it('keeps the invite address and announces a failed add without closing the dialog', async () => {
+		mocks.add.mockRejectedValueOnce(new Error('not an internal user'));
+		render(TaskListMembersDialog, { list: list as never, onClose: vi.fn() });
+		const input = screen.getByLabelText('Add member');
+		await fireEvent.input(input, { target: { value: 'nobody@test' } });
+		await fireEvent.submit(input.closest('form')!);
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('not an internal user'));
+		expect(screen.getByLabelText('Add member')).toHaveValue('nobody@test');
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+	});
 });

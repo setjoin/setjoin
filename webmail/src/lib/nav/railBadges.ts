@@ -33,6 +33,7 @@ export interface RailBadgeHydrationParams {
 	agentPendingEnabled?: boolean;
 	guestSession: boolean;
 	userEmail: string;
+	userId?: number;
 	fetchApprovals?: (signal: AbortSignal) => Promise<ApprovalsResponse>;
 	fetchChat?: (signal: AbortSignal) => Promise<void>;
 	fetchAgentPending?: (signal: AbortSignal) => Promise<void>;
@@ -67,7 +68,7 @@ export function scheduleRailBadgeHydration(params: RailBadgeHydrationParams): ()
 				.fetchApprovals(controller.signal)
 				.then((data) => {
 					if (cancelled || controller.signal.aborted) return;
-					const count = countPendingApprovals(data?.pendingForMe ?? [], params.userEmail);
+					const count = countPendingApprovals(data?.pendingForMe ?? [], params.userEmail, params.userId);
 					params.onApprovalsCount?.(count);
 				})
 				.catch(() => {
