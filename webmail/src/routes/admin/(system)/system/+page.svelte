@@ -536,7 +536,8 @@
 			const form = new FormData();
 			form.append('name', brandName);
 			if (brandLogoFile) form.append('logo', brandLogoFile);
-			await adminFetch('/admin/branding', { method: 'POST', body: form });
+			const res = await adminFetch('/admin/branding', { method: 'POST', body: form });
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			// POST was accepted: the typed value is now the saved value, so the
 			// unsaved guard clears even if the confirmation read-back fails.
 			brandLogoFile = null;
