@@ -637,6 +637,8 @@
 
 	function onReconnectCandidateQuery(value: string) {
 		reconnectCandidateQuery = value;
+		reconnectCandidateSeq += 1;
+		reconnectCandidateLoading = false;
 		clearTimeout(reconnectCandidateTimer);
 		reconnectCandidateTimer = setTimeout(() => void loadReconnectCandidates(reconnectCandidateQuery), 300);
 	}
@@ -677,6 +679,8 @@
 
 	function onApproverCandidateQuery(value: string) {
 		approverCandidateQuery = value;
+		approverCandidateSeq += 1;
+		approverCandidateLoading = false;
 		clearTimeout(approverCandidateTimer);
 		approverCandidateTimer = setTimeout(() => void loadApproverCandidates(approverCandidateQuery), 300);
 	}
@@ -1247,7 +1251,7 @@
 					{#each retainedMailboxes as mailbox, i (`${mailbox.email}-${i}`)}
 						<li>
 							<div><strong>{mailbox.displayName || mailbox.email}</strong><span>{mailbox.email} · {t('admin.mailbox_lifecycle.retained_until')} {new Date(mailbox.retentionUntil).toLocaleDateString()}</span></div>
-							<Button variant="secondary" size="sm" onclick={() => openRetained(mailbox)}>{t('admin.mailbox_lifecycle.manage')}</Button>
+							<Button variant="secondary" size="sm" disabled={!!retainedError || retainedLoading} onclick={() => openRetained(mailbox)}>{t('admin.mailbox_lifecycle.manage')}</Button>
 						</li>
 					{/each}
 				</ul>
