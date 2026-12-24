@@ -190,8 +190,8 @@
 				}
 			} else {
 				devices = [...devices, ...unique];
-				devicesExhausted = parsed.length < PAGE_SIZE;
 			}
+			devicesExhausted = parsed.length < PAGE_SIZE;
 			nextDevicesOffset = offset + parsed.length;
 			lastPageSize = parsed.length;
 			devicesError = '';
@@ -465,7 +465,7 @@
 				{#if loadMoreError}
 					<div class="sj-alert-danger sj-section-alert" role="alert" data-updates-more-error>
 						<span>{loadMoreError}</span>
-						<Button variant="secondary" size="sm" onclick={() => loadDevices(false)} disabled={loadingMore}>
+						<Button variant="secondary" size="sm" onclick={() => loadDevices(false)} disabled={loadingMore || devicesLoading}>
 							{t('common.retry')}
 						</Button>
 					</div>
@@ -476,7 +476,7 @@
 							variant="secondary"
 							size="sm"
 							onclick={() => loadDevices(false)}
-							disabled={loadingMore}
+							disabled={loadingMore || devicesLoading}
 						>
 							{loadingMore ? t('admin.updates.loading_more') : t('admin.updates.load_more')}
 						</Button>

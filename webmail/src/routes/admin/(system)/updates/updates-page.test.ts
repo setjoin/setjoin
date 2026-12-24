@@ -793,4 +793,36 @@ describe('client updates page', () => {
 		expect(screen.getByText(/只读/)).toBeInTheDocument();
 		expect(screen.getByText('显示第 1–50 项，共 120 项')).toBeInTheDocument();
 	});
+
+	it('marks page 1 exhausted when short and omits stale summary total', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response(summaryOnly(120))
+			: response({ devices: Array.from({ length: 12 }, (_, i) => device(i + 1)), limit: 50, offset: 0 }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Showing 1–12')).toBeInTheDocument();
+		expect(screen.queryByText(/of 120/)).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+	});
+
+	it('disables Load more while a device refresh is in flight', async () => {
+		let resolveRefresh!: (value: ReturnType<typeof response>) => void;
+		let deviceCall = 0;
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path.endsWith('/summary')) return response(summaryOnly(120));
+			deviceCall += 1;
+			if (deviceCall === 1) {
+				return response({ devices: Array.from({ length: 50 }, (_, i) => device(i + 1)), limit: 50, offset: 0 });
+			}
+			return new Promise<ReturnType<typeof response>>((resolve) => {
+				resolveRefresh = resolve;
+			});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		const loadMore = await screen.findByRole('button', { name: 'Load more' });
+		expect(loadMore).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh devices' }));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' })).toBeDisabled());
+		resolveRefresh(response({ devices: Array.from({ length: 50 }, (_, i) => device(i + 1)), limit: 50, offset: 0 }));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled());
+	});
 });
