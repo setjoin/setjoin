@@ -810,13 +810,17 @@ describe('admin DMARC monitor page', () => {
 		}
 	});
 
-	it('defines category legend styles and forced-colors patterns for the trend visualisation', () => {
+	it('defines category legend styles and distinct forced-colors patterns for the trend visualisation', () => {
 		const source = readFileSync('src/routes/admin/(mail)/dmarc/+page.svelte', 'utf8');
 		for (const selector of ['.sj-trend-legend', '.sj-dot', '.sj-dot--pass', '.sj-dot--fail', '.sj-dot--none']) {
 			expect(source, `missing selector ${selector}`).toContain(selector);
 		}
-		expect(source).toMatch(
-			/@media \(forced-colors: active\) \{[\s\S]*?\.sj-bar--pass[\s\S]*?\.sj-bar--fail[\s\S]*?\.sj-bar--none/,
-		);
+		const passBg = source.match(/\.sj-bar--pass,\s*\.sj-dot--pass\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
+		const failBg = source.match(/\.sj-bar--fail,\s*\.sj-dot--fail\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
+		const noneBg = source.match(/\.sj-bar--none,\s*\.sj-dot--none\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
+		expect(passBg).toMatch(/repeating-linear-gradient\(45deg,/);
+		expect(failBg).toMatch(/repeating-linear-gradient\(135deg,/);
+		expect(noneBg).toBe('CanvasText');
+		expect(new Set([passBg, failBg, noneBg]).size).toBe(3);
 	});
 });
