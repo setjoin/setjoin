@@ -52,6 +52,7 @@
 	let statusError = $state('');
 	let statusUnavailable = $state<unknown>(null);
 	let pollError = $state('');
+	let statusConfirmed = $state(false);
 	let lastUpdatedAt = $state<number | null>(null);
 
 	let nodes = $state<NodeConfig[]>([
@@ -97,8 +98,10 @@
 		if (statusError) return 'read-failed';
 		return 'loading';
 	});
-	// Starting is only offered after a confirmed non-active state.
-	const canStart = $derived(phase === 'empty' || phase === 'done' || phase === 'failed');
+	// A non-active state can still be displayed when stale; starting is actionable
+	// only after a successful status read confirms it and clears refresh errors.
+	const canOfferStart = $derived(phase === 'empty' || phase === 'done' || phase === 'failed');
+	const canStart = $derived(canOfferStart && statusConfirmed && pollError === '' && !statusLoading);
 
 	onMount(() => {
 		void loadStatus('initial');
@@ -165,6 +168,7 @@
 			statusLoading = true;
 			statusError = '';
 			statusUnavailable = null;
+			statusConfirmed = false;
 		}
 		try {
 			const resp = await adminFetch('/admin/deploy/status');
@@ -173,6 +177,7 @@
 			if (!mounted || request !== statusRequest) return false;
 			const next = asDeployState(data);
 			if (!next) {
+				statusConfirmed = false;
 				if (deployState) {
 					pollError = t('admin.deploy.refresh_failed');
 					if (isActiveStatus(deployState.status)) ensurePolling();
@@ -186,12 +191,15 @@
 			statusError = '';
 			statusUnavailable = null;
 			pollError = '';
+			statusConfirmed = true;
 			syncPolling(next.status);
 			return true;
 		} catch (e) {
 			if (!mounted || request !== statusRequest) return false;
+			statusConfirmed = false;
 			if (deployState) {
-				// Keep the last confirmed state. A failed refresh is not a terminal state.
+				// Keep the last confirmed state visible, but a failed refresh is not a
+				// confirmed state: a new deployment cannot start until status is re-read.
 				pollError = t('admin.deploy.refresh_failed');
 				if (isActiveStatus(deployState.status)) ensurePolling();
 			} else if (isUnavailableError(e)) {
@@ -210,6 +218,7 @@
 	}
 
 	function openStartReview() {
+		if (deploying || !canStart) return;
 		error = '';
 		const filled = nodes.filter((node) => node.host.trim() !== '');
 		if (filled.length !== 3) {
@@ -258,6 +267,7 @@
 				log: null,
 				started_at: new Date().toISOString()
 			};
+			statusConfirmed = false;
 			lastUpdatedAt = Date.now();
 			pollError = '';
 			statusError = '';
@@ -389,7 +399,14 @@
 		<p class="sj-deploy-msg" role="status" data-deploy-cancel-info>{cancelInfo}</p>
 	{/if}
 	{#if pollError}
-		<div class="sj-alert-danger" role="alert" data-deploy-poll-error>{pollError}</div>
+		<div class="sj-alert-danger sj-deploy-poll-alert" role="alert" data-deploy-poll-error>
+			<span>{pollError}</span>
+			{#if deployState && !isActiveStatus(deployState.status)}
+				<Button variant="secondary" size="sm" onclick={refreshStatus} disabled={statusLoading}>
+					{t('common.retry')}
+				</Button>
+			{/if}
+		</div>
 	{/if}
 
 	{#if phase === 'loading'}
@@ -509,7 +526,7 @@
 		</Card>
 	{/if}
 
-	{#if deployState && canStart}
+	{#if deployState && canOfferStart}
 		<Card>
 			{#snippet children()}
 				<h2 class="sj-section-head">Node Configuration</h2>
@@ -544,7 +561,7 @@
 					</fieldset>
 				{/each}
 
-				<Button variant="primary" onclick={openStartReview} disabled={deploying || !canUseDeploy}>
+				<Button variant="primary" onclick={openStartReview} disabled={deploying || !canUseDeploy || !canStart}>
 					{deploying ? 'Starting...' : 'Start Deployment'}
 				</Button>
 			{/snippet}
@@ -583,7 +600,7 @@
 			<Button variant="secondary" onclick={closeStartReview} disabled={deploying}>
 				{t('common.cancel')}
 			</Button>
-			<Button variant="primary" onclick={confirmStartDeploy} disabled={deploying}>
+			<Button variant="primary" onclick={confirmStartDeploy} disabled={deploying || !canStart}>
 				{deploying ? 'Starting...' : t('admin.deploy.confirm')}
 			</Button>
 		{/snippet}
@@ -620,6 +637,13 @@
 		background: var(--danger-bg);
 		color: var(--danger-fg);
 		border: 1px solid var(--danger-fg);
+	}
+	.sj-deploy-poll-alert {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+		flex-wrap: wrap;
 	}
 	.sj-section-head {
 		margin: 0 0 8px;

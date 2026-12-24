@@ -360,6 +360,114 @@ describe('deploy wizard state machine', () => {
 		rendered.unmount();
 	});
 
+	it('keeps stale done details visible but blocks starting after a refresh failure until Retry confirms done', async () => {
+		let statusCount = 0;
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/deploy/status') {
+				statusCount += 1;
+				if (statusCount === 2) throw new Error('Request failed (500)');
+				return response(emptyStatus({ status: 'done', steps: [{ name: 'Install', status: 'done' }] }));
+			}
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			throw new Error(`unexpected ${path}`);
+		});
+		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		expect(await screen.findByText('Complete')).toBeInTheDocument();
+		expect(document.querySelector('[data-deploy-state="done"]')).toBeTruthy();
+
+		await fillHosts(['10.0.0.1', '10.0.0.2', '10.0.0.3']);
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		const review = await screen.findByRole('dialog');
+
+		// A failed refresh keeps the last confirmed done state displayable but unconfirmed.
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+		await waitFor(() => expect(document.querySelector('[data-deploy-poll-error]')).toBeTruthy());
+		expect(statusCount).toBe(2);
+		expect(document.querySelector('[data-deploy-poll-error]')).toHaveTextContent(
+			'Could not refresh the deployment status'
+		);
+		expect(screen.getByText('Complete')).toBeInTheDocument();
+		expect(document.querySelector('[data-deploy-state="done"]')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeDisabled();
+		expect(within(review).getByRole('button', { name: 'Confirm deployment' })).toBeDisabled();
+
+		// Neither the disabled start control nor the confirmation can issue a start POST.
+		await fireEvent.click(within(review).getByRole('button', { name: 'Confirm deployment' }));
+		expect(startCalls()).toHaveLength(0);
+		await fireEvent.click(within(review).getByRole('button', { name: 'Cancel' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(startCalls()).toHaveLength(0);
+
+		// Retry must confirm the status again before a new deployment can start.
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(document.querySelector('[data-deploy-poll-error]')).toBeNull());
+		expect(statusCount).toBe(3);
+		expect(screen.getByText('Complete')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeEnabled();
+		rendered.unmount();
+	});
+
+	it('keeps stale failed details visible but blocks starting after a network refresh failure until Retry confirms failed', async () => {
+		let statusCount = 0;
+		const failedStatus = () =>
+			response(
+				emptyStatus({
+					status: 'failed',
+					steps: [
+						{ name: 'Prepare', status: 'done' },
+						{ name: 'Install', status: 'failed', error: 'probe failed' }
+					]
+				})
+			);
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/deploy/status') {
+				statusCount += 1;
+				if (statusCount === 2) throw new TypeError('Failed to fetch');
+				return failedStatus();
+			}
+			if (path === '/admin/deploy/start') return response({ status: 'deploying' });
+			throw new Error(`unexpected ${path}`);
+		});
+		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		expect(await screen.findByText('Failed stage: Install')).toBeInTheDocument();
+		expect(screen.getByText('probe failed')).toBeInTheDocument();
+		expect(document.querySelector('[data-deploy-state="failed"]')).toBeTruthy();
+
+		await fillHosts(['10.0.0.1', '10.0.0.2', '10.0.0.3']);
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeEnabled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		const review = await screen.findByRole('dialog');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
+		await waitFor(() => expect(document.querySelector('[data-deploy-poll-error]')).toBeTruthy());
+		expect(statusCount).toBe(2);
+		expect(screen.getByText('Failed stage: Install')).toBeInTheDocument();
+		expect(screen.getByText('probe failed')).toBeInTheDocument();
+		expect(document.querySelector('[data-deploy-state="failed"]')).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeDisabled();
+		expect(within(review).getByRole('button', { name: 'Confirm deployment' })).toBeDisabled();
+
+		await fireEvent.click(within(review).getByRole('button', { name: 'Confirm deployment' }));
+		expect(startCalls()).toHaveLength(0);
+		await fireEvent.click(within(review).getByRole('button', { name: 'Cancel' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Deployment' }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(startCalls()).toHaveLength(0);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(document.querySelector('[data-deploy-poll-error]')).toBeNull());
+		expect(statusCount).toBe(3);
+		expect(screen.getByText('Failed stage: Install')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Start Deployment' })).toBeEnabled();
+		rendered.unmount();
+	});
+
 	it('does not let a late status response overwrite a newer refresh', async () => {
 		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 		const late = deferred<JsonResponse>();
