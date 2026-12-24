@@ -1,0 +1,274 @@
+/**
+ * U09 (#988) synthetic accessibility/focus checks on the task list, board and
+ * dialogs. These pin DOM-level behaviour and focus landings; they do NOT
+ * replace a real Windows screen-reader pass or Outlook Classic comparison.
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import TasksApp from './TasksApp.svelte';
+
+type Row = {
+	id: string;
+	title: string;
+	status: string;
+	priority: number;
+	sortOrder: number;
+	description: string;
+	categories: string[];
+	checklist: unknown[];
+};
+
+const h = vi.hoisted(() => {
+	function store<T>(initial: T) {
+		let value = initial;
+		const subscribers = new Set<(next: T) => void>();
+		return {
+			subscribe(callback: (next: T) => void) { subscribers.add(callback); callback(value); return () => subscribers.delete(callback); },
+			set(next: T) { value = next; for (const callback of subscribers) callback(next); },
+			update(callback: (current: T) => T) { this.set(callback(value)); },
+			get value() { return value; },
+		};
+	}
+	return {
+		tasks: store<Row[]>([]),
+		viewMode: store('list'),
+		searchText: store(''),
+		statusFilter: store<string | null>(null),
+		taskLists: store<unknown[]>([]),
+		activeView: store<unknown>({ kind: 'personal' }),
+		assignedTasks: store<unknown[]>([]),
+		listTasks: store<Row[]>([]),
+		listLoadError: store<{ listId: string; cause: unknown } | null>(null),
+		loadSession: vi.fn(), loadTasks: vi.fn(), createTask: vi.fn(), updateTask: vi.fn(), deleteTask: vi.fn(),
+		galSearch: vi.fn(), taskActivityList: vi.fn(), taskCommentCreate: vi.fn(), goto: vi.fn(), showToast: vi.fn(),
+		loadLists: vi.fn(), setActiveView: vi.fn(), createTaskList: vi.fn(), renameTaskList: vi.fn(), deleteTaskList: vi.fn(),
+		createListTask: vi.fn(), updateListTask: vi.fn(), deleteListTask: vi.fn(), refreshListTaskTarget: vi.fn(),
+		setAssignedStatus: vi.fn(), onTaskListPush: vi.fn(),
+	};
+});
+
+vi.mock('$lib/stores/tasks', () => ({
+	tasks: h.tasks, viewMode: h.viewMode, searchText: h.searchText, statusFilter: h.statusFilter,
+	loadTasks: h.loadTasks, createTask: h.createTask, updateTask: h.updateTask, deleteTask: h.deleteTask,
+	groupByStatus: (tasks: Row[]) => Object.groupBy(tasks, (task) => task.status),
+	priorityLabel: (priority: number) => priority === 9 ? 'High' : priority === 5 ? 'Medium' : priority === 1 ? 'Low' : 'None',
+	priorityColor: () => 'var(--text-primary)',
+	statusLabel: (status: string) => ({ 'needs-action': 'To Do', 'in-progress': 'In Progress', completed: 'Done', cancelled: 'Cancelled' })[status] ?? status,
+	formatDateShort: (date?: string) => date ? 'Jul 30' : '',
+	isOverdue: () => false,
+	computeReorderSortOrder: (before?: number, after?: number) => ((before ?? 0) + (after ?? 2)) / 2,
+}));
+
+vi.mock('$lib/stores/taskLists', () => ({
+	taskLists: h.taskLists, activeView: h.activeView, assignedTasks: h.assignedTasks, listTasks: h.listTasks, listLoadError: h.listLoadError,
+	loadLists: h.loadLists, setActiveView: h.setActiveView, createTaskList: h.createTaskList, renameTaskList: h.renameTaskList,
+	deleteTaskList: h.deleteTaskList, createListTask: h.createListTask, updateListTask: h.updateListTask,
+	deleteListTask: h.deleteListTask, refreshListTaskTarget: h.refreshListTaskTarget,
+	setAssignedStatus: h.setAssignedStatus, onTaskListPush: h.onTaskListPush,
+}));
+
+vi.mock('$lib/jmap/client', () => ({
+	loadSession: h.loadSession, galSearch: h.galSearch, taskActivityList: h.taskActivityList, taskCommentCreate: h.taskCommentCreate,
+}));
+vi.mock('$app/navigation', () => ({ goto: h.goto }));
+vi.mock('$lib/components/ui', async () => ({ ...(await vi.importActual<typeof import('$lib/components/ui')>('$lib/components/ui')), showToast: h.showToast }));
+
+function taskRow(id: string, title: string, status: string, priority = 0): Row {
+	return { id, title, status, priority, sortOrder: 10, description: '', categories: [], checklist: [] };
+}
+const alpha = taskRow('11', 'Prepare launch', 'needs-action', 9);
+const beta = taskRow('12', 'Review policy', 'completed', 1);
+
+/** Let a status write really move the row between groups, as the store + refresh do. */
+function moveOnUpdate() {
+	h.updateTask.mockImplementation(async (id: string, patch: Partial<Row>) => {
+		h.tasks.set(h.tasks.value.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+	});
+}
+
+async function openDetailFromTrigger(title: string) {
+	const row = screen.getByRole('row', { name: new RegExp(title) });
+	const trigger = within(row).getByRole('button', { name: `View task — ${title}` });
+	trigger.focus();
+	await fireEvent.click(trigger);
+	return (await screen.findByRole('dialog', { name: title })) as HTMLElement;
+}
+
+describe('TasksApp U09 — task reading, keyboard and focus', () => {
+	beforeEach(() => {
+		h.tasks.set([]); h.viewMode.set('list'); h.searchText.set(''); h.statusFilter.set(null);
+		h.taskLists.set([]); h.activeView.set({ kind: 'personal' }); h.assignedTasks.set([]); h.listTasks.set([]); h.listLoadError.set(null);
+		for (const mock of Object.values(h)) if (typeof mock === 'function' && 'mockReset' in mock) (mock as ReturnType<typeof vi.fn>).mockReset();
+		h.loadSession.mockResolvedValue({ capabilities: {} });
+		h.loadTasks.mockResolvedValue(undefined);
+		h.createTask.mockResolvedValue('13');
+		h.updateTask.mockResolvedValue(undefined);
+		h.deleteTask.mockResolvedValue(undefined);
+		h.galSearch.mockResolvedValue([]);
+		h.refreshListTaskTarget.mockResolvedValue(undefined);
+		h.taskActivityList.mockResolvedValue([]);
+		h.taskCommentCreate.mockResolvedValue(undefined);
+	});
+
+	it('names each list action after its task and renames the completed checkbox to reopen', async () => {
+		h.tasks.set([alpha, beta]);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		expect(screen.getByRole('checkbox', { name: 'Mark task done — Prepare launch' })).toBeEnabled();
+		expect(screen.getByRole('checkbox', { name: 'Reopen task — Review policy' })).toBeChecked();
+		expect(screen.getByRole('button', { name: 'View task — Prepare launch' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Edit task — Prepare launch' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Delete task — Review policy' })).toBeEnabled();
+	});
+
+	it('keeps list rows native and gives the detail trigger its own keyboard control', async () => {
+		h.tasks.set([alpha]);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const row = screen.getByRole('row', { name: /Prepare launch/ });
+		expect(row).not.toHaveAttribute('role');
+		expect(row).not.toHaveAttribute('tabindex');
+		const trigger = within(row).getByRole('button', { name: 'View task — Prepare launch' });
+		expect(trigger.tagName).toBe('BUTTON');
+		trigger.focus();
+		expect(trigger).toHaveFocus();
+		const space = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+		await fireEvent(trigger, space);
+		expect(space.defaultPrevented).toBe(false);
+		// jsdom does not synthesize the native button activation click on keyup.
+		await fireEvent.click(trigger);
+		await screen.findByRole('dialog', { name: 'Prepare launch' });
+	});
+
+	it('names kanban actions after their task and offers Reopen on completed cards', async () => {
+		h.viewMode.set('kanban');
+		h.tasks.set([alpha, beta]);
+		render(TasksApp);
+		const todo = await screen.findByRole('list', { name: 'To Do' });
+		expect(within(todo).getByRole('listitem')).toHaveTextContent('Prepare launch');
+		expect(screen.getByRole('button', { name: 'Start — Prepare launch' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Done — Prepare launch' })).toBeEnabled();
+		expect(screen.getByRole('button', { name: 'Reopen — Review policy' })).toBeEnabled();
+		expect(screen.queryByRole('button', { name: 'Start — Review policy' })).toBeNull();
+		expect(screen.getByRole('button', { name: 'View task — Prepare launch' })).toBeEnabled();
+	});
+
+	it('moves kanban focus to the task’s new action after Done instead of dropping it to body', async () => {
+		h.viewMode.set('kanban');
+		h.tasks.set([alpha]);
+		moveOnUpdate();
+		render(TasksApp);
+		await screen.findByRole('list', { name: 'To Do' });
+		const done = screen.getByRole('button', { name: 'Done — Prepare launch' });
+		done.focus();
+		expect(done).toHaveFocus();
+		await fireEvent.click(done);
+		await within(screen.getByRole('list', { name: 'Done' })).findByText('Prepare launch');
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Reopen — Prepare launch' })).toHaveFocus());
+		expect(document.activeElement).not.toBe(document.body);
+	});
+
+	it('keeps list focus on the checkbox and announces completion by renaming it to Reopen', async () => {
+		h.tasks.set([alpha]);
+		moveOnUpdate();
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const checkbox = screen.getByRole('checkbox', { name: 'Mark task done — Prepare launch' });
+		checkbox.focus();
+		await fireEvent.click(checkbox);
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
+		const reopened = await screen.findByRole('checkbox', { name: 'Reopen task — Prepare launch' });
+		expect(reopened).toBeChecked();
+		expect(reopened).toHaveFocus();
+	});
+
+	it('returns focus to the View task trigger after closing Edit from Detail', async () => {
+		h.tasks.set([alpha]);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const trigger = screen.getByRole('button', { name: 'View task — Prepare launch' });
+		await openDetailFromTrigger('Prepare launch');
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+		await screen.findByRole('dialog', { name: 'Edit task' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(trigger).toHaveFocus();
+	});
+
+	it('returns focus to the View task trigger after saving Edit from Detail', async () => {
+		h.tasks.set([alpha]);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const trigger = screen.getByRole('button', { name: 'View task — Prepare launch' });
+		await openDetailFromTrigger('Prepare launch');
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+		const edit = await screen.findByRole('dialog', { name: 'Edit task' });
+		await fireEvent.input(within(edit).getByLabelText('Title'), { target: { value: 'Prepare release' } });
+		await fireEvent.click(within(edit).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ title: 'Prepare release' })));
+		expect(trigger).toHaveFocus();
+	});
+
+	it('falls back to the status filter when completing a task removes its filtered row', async () => {
+		h.statusFilter.set('needs-action');
+		h.tasks.set([alpha]);
+		moveOnUpdate();
+		h.loadTasks.mockResolvedValueOnce(undefined); // initial load keeps the fixture
+		h.loadTasks.mockImplementation(async () => { h.tasks.set([]); }); // server-side status filter excludes it now
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const checkbox = screen.getByRole('checkbox', { name: 'Mark task done — Prepare launch' });
+		checkbox.focus();
+		await fireEvent.click(checkbox);
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
+		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
+		await vi.waitFor(() => expect(screen.getByLabelText('Filter by status')).toHaveFocus());
+	});
+
+	it('falls back to the status filter when a filtered edit changes status and removes the row', async () => {
+		h.statusFilter.set('needs-action');
+		h.tasks.set([alpha]);
+		moveOnUpdate();
+		h.loadTasks.mockResolvedValueOnce(undefined);
+		h.loadTasks.mockImplementation(async () => { h.tasks.set([]); });
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		await openDetailFromTrigger('Prepare launch');
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+		const edit = await screen.findByRole('dialog', { name: 'Edit task' });
+		await fireEvent.change(within(edit).getByLabelText('Status'), { target: { value: 'completed' } });
+		await fireEvent.click(within(edit).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
+		expect(screen.getByLabelText('Filter by status')).toHaveFocus();
+	});
+
+	it('moves focus to Title with its error described when a whitespace-only title is rejected', async () => {
+		h.tasks.set([alpha]);
+		render(TasksApp);
+		await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+		const title = screen.getByLabelText('Title');
+		await fireEvent.input(title, { target: { value: '   ' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await screen.findByText('Title is required');
+		await vi.waitFor(() => expect(title).toHaveFocus());
+		expect(title).toHaveAttribute('aria-invalid', 'true');
+		const describedBy = title.getAttribute('aria-describedby') ?? '';
+		expect(document.getElementById(describedBy.split(' ')[0])?.textContent).toContain('Title is required');
+		expect(h.createTask).not.toHaveBeenCalled();
+	});
+
+	it('announces an assigned-status failure once through the alert banner, not a toast', async () => {
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([{ id: '31', title: 'Review policy', status: 'needs-action', ownerEmail: 'owner@example.test', ownerName: 'Owner', listName: 'Governance' }]);
+		h.setAssignedStatus.mockRejectedValueOnce(new Error('status denied'));
+		render(TasksApp);
+		await screen.findByLabelText('Assigned to me: Review policy');
+		await fireEvent.change(screen.getByLabelText('Assigned to me: Review policy'), { target: { value: 'completed' } });
+		await screen.findByText('status denied');
+		expect(h.showToast).not.toHaveBeenCalled();
+		expect(screen.getAllByRole('alert')).toHaveLength(1);
+	});
+});

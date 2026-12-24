@@ -85,6 +85,9 @@
 	let formErrors = $state<Record<string, string>>({});
 	let formServerError = $state('');
 	let formServerErrorElement = $state<HTMLDivElement | null>(null);
+	let taskFormElement = $state<HTMLFormElement | null>(null);
+	let statusFilterHost = $state<HTMLDivElement | null>(null);
+	let dialogReturnFocus: HTMLElement | null = null;
 	let modalEpoch = 0;
 	let modalActionTarget = $state<ActionTarget | null>(null);
 
@@ -406,6 +409,67 @@
 		return target ? taskActions.isTaskBusy(target, taskId) : false;
 	}
 
+	function taskLabel(action: string, task: Task) {
+		return action + ' — ' + task.title;
+	}
+
+	/** Remember where a Detail/Edit dialog was opened from (never a control
+	 *  inside a dialog: switching Detail → Edit must keep the original opener). */
+	function captureDialogOpener() {
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active !== document.body && !active.closest('[role="dialog"]')) {
+			dialogReturnFocus = active;
+		}
+	}
+
+	// Per-instance task surfaces; a sibling TasksApp must never steal focus.
+	const taskNodes: Record<string, HTMLElement> = Object.create(null);
+
+	function trackTaskNode(node: HTMLElement, taskId: string) {
+		taskNodes[taskId] = node;
+		return {
+			destroy() {
+				if (taskNodes[taskId] === node) delete taskNodes[taskId];
+			}
+		};
+	}
+
+	function taskElement(taskId: string): HTMLElement | null {
+		return taskNodes[taskId] ?? null;
+	}
+
+	function focusTaskTrigger(taskId: string): boolean {
+		const trigger = taskElement(taskId)?.querySelector<HTMLElement>('.task-open');
+		if (!trigger) return false;
+		trigger.focus();
+		return document.activeElement === trigger;
+	}
+
+	function focusStatusFilterFallback(): boolean {
+		const control = statusFilterHost?.querySelector<HTMLSelectElement>('select') ?? null;
+		if (!control) return false;
+		control.focus();
+		return document.activeElement === control;
+	}
+
+	/** A status move can destroy the focused control (kanban card changes
+	 *  column, or a status filter removes the row). Land on the same task's
+	 *  new control, else the filter that explains where the row went. */
+	function restoreFocusAfterStatusMove(taskId: string): void {
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active.isConnected && active !== document.body) return;
+		const surface = taskElement(taskId);
+		if (surface?.classList.contains('list-row')) {
+			const checkbox = surface.querySelector<HTMLInputElement>('input[type="checkbox"]');
+			if (checkbox) { checkbox.focus(); return; }
+		}
+		if (surface?.classList.contains('task-card')) {
+			const action = surface.querySelector<HTMLElement>('.card-actions button:not([disabled])');
+			if (action) { action.focus(); return; }
+		}
+		focusStatusFilterFallback();
+	}
+
 	// ── Shared task lists (Phase 1): sidebar nav + list CRUD dialog ──
 	const assignedOpenCount = $derived(
 		$assignedTasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').length
@@ -489,6 +553,7 @@
 	function openCreateModal() {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
+		dialogReturnFocus = null;
 		modalMode = 'create';
 		editingTask = null;
 		formServerError = '';
@@ -514,6 +579,7 @@
 	function openEditModal(task: Task) {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
+		captureDialogOpener();
 		modalMode = 'edit';
 		editingTask = task;
 		formServerError = '';
@@ -540,6 +606,7 @@
 	function openDetailModal(task: Task) {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
+		captureDialogOpener();
 		modalMode = 'detail';
 		editingTask = task;
 		showModal = true;
@@ -550,8 +617,11 @@
 		loadActivity(task.id);
 	}
 
-	function closeModal() {
+	async function closeModal() {
 		modalEpoch += 1;
+		const closingTaskId = editingTask?.id ?? null;
+		const restoreTarget = dialogReturnFocus;
+		dialogReturnFocus = null;
 		showModal = false;
 		editingTask = null;
 		assigneeShow = false;
@@ -560,6 +630,14 @@
 		mentionResults = [];
 		formServerError = '';
 		modalActionTarget = null;
+		await tick();
+		if (!alive) return;
+		if (restoreTarget?.isConnected) {
+			restoreTarget.focus();
+			if (document.activeElement === restoreTarget) return;
+		}
+		if (closingTaskId && focusTaskTrigger(closingTaskId)) return;
+		if (closingTaskId) focusStatusFilterFallback();
 	}
 
 	/** Jump from a task to the email it was created from (email→task linkage).
@@ -583,7 +661,12 @@
 			title: [required('Title is required'), maxLength(255)],
 			description: [maxLength(5000)],
 		}, { title: normalize(form.title), description: normalize(form.description) });
-		if (!result.valid) { formErrors = result.errors; return; }
+		if (!result.valid) {
+			formErrors = result.errors;
+			await tick();
+			if (alive) taskFormElement?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+			return;
+		}
 		const session = modalMode === 'create' ? getWebmailSyncCoordinator('member') : null;
 		const generation = session?.sessionGeneration;
 		const ownsRead = () => alive && (!session || (!session.disposed && session.sessionGeneration === generation));
@@ -676,6 +759,10 @@
 		try {
 			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move');
 			reportRefreshErrorIfCurrent(target, completion.refreshError);
+			if (!alive || !actionTargetEquals(target, currentActionTarget())) return;
+			await tick();
+			if (!alive || !actionTargetEquals(target, currentActionTarget())) return;
+			restoreFocusAfterStatusMove(task.id);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
 			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
@@ -921,7 +1008,7 @@
 				{/if}
 			</nav>
 			{#if $activeView.kind === 'personal'}
-				<div class="sidebar-filter">
+				<div class="sidebar-filter" bind:this={statusFilterHost}>
 					<Select
 						label="Filter by status"
 						value={$statusFilter || ''}
@@ -962,7 +1049,6 @@
 											await setAssignedStatus(row.id, status);
 										} catch (err) {
 											error = parseError(err).message;
-											showToast(t('tasks.assigned.statusUpdateFailed'), {});
 										}
 									}}
 									options={statusColumns.map((s) => ({ value: s, label: statusLabel(s) }))}
@@ -997,15 +1083,14 @@
 									<div
 										class="task-card"
 										class:dragging={draggingId === task.id}
+										data-task-id={task.id}
+										use:trackTaskNode={task.id}
+										role="listitem"
 										draggable={!isTaskBusy(task.id)}
 										ondragstart={(e) => { if (isTaskBusy(task.id)) { e.preventDefault(); return; } draggingId = task.id; e.dataTransfer?.setData('text/plain', task.id); }}
 										ondragend={() => { draggingId = null; }}
 										ondragover={(e) => e.preventDefault()}
 										ondrop={(e) => { e.preventDefault(); e.stopPropagation(); reorderBefore(task, grouped[status] || [], status); }}
-										onclick={() => openDetailModal(task)}
-										role="button"
-										tabindex="0"
-										onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
 									>
 										<div class="card-header">
 											<span class="priority-dot" style="background: {priorityColor(task.priority)}" title={priorityLabel(task.priority)}></span>
@@ -1013,7 +1098,10 @@
 												<span class="due-date" class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</span>
 											{/if}
 										</div>
-										<h4 class="card-title">{task.title}</h4>
+										<h4 class="card-title" aria-label={task.title}>
+											<button type="button" class="task-open" aria-label={taskLabel('View task', task)}
+												onclick={() => openDetailModal(task)}>{task.title}</button>
+										</h4>
 										{#if checklistProgress(task).total > 0}
 											{@const clp = checklistProgress(task)}
 											<span class="checklist-badge">
@@ -1029,10 +1117,11 @@
 										{/if}
 										<div class="card-actions">
 											{#if status !== 'in-progress'}
-												<button class="action-btn" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); moveStatus(task, 'in-progress'); }}>Start</button>
+												{@const action = status === 'completed' ? 'Reopen' : 'Start'}
+												<button type="button" class="action-btn" aria-label={taskLabel(action, task)} disabled={isTaskBusy(task.id)} onclick={() => moveStatus(task, 'in-progress')}>{action}</button>
 											{/if}
 											{#if status !== 'completed'}
-												<button class="action-btn" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); moveStatus(task, 'completed'); }}>Done</button>
+												<button type="button" class="action-btn" aria-label={taskLabel('Done', task)} disabled={isTaskBusy(task.id)} onclick={() => moveStatus(task, 'completed')}>Done</button>
 											{/if}
 										</div>
 									</div>
@@ -1058,15 +1147,13 @@
 						<tbody>
 							{#snippet taskRow(task: Task, isChild: boolean)}
 								<tr
+									data-task-id={task.id}
+									use:trackTaskNode={task.id}
 									draggable={!isTaskBusy(task.id)}
 									ondragstart={(e) => { if (isTaskBusy(task.id)) { e.preventDefault(); return; } draggingId = task.id; e.dataTransfer?.setData('text/plain', task.id); }}
 									ondragend={() => { draggingId = null; }}
 									ondragover={(e) => e.preventDefault()}
 									ondrop={(e) => { e.preventDefault(); reorderBefore(task, listVisible); }}
-									onclick={() => openDetailModal(task)}
-									onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
-									role="button"
-									tabindex="0"
 									class="list-row"
 									class:dragging={draggingId === task.id}
 									class:sub-row={isChild}
@@ -1074,18 +1161,16 @@
 									<td class="check-col">
 										<input
 											type="checkbox"
-											aria-label="Mark task done"
+											aria-label={taskLabel(task.status === 'completed' ? 'Reopen task' : 'Mark task done', task)}
 											checked={task.status === 'completed'}
 											disabled={isTaskBusy(task.id)}
-											onclick={(e) => {
-												e.stopPropagation();
-												moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed');
-											}}
+											onclick={() => moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed')}
 										/>
 									</td>
 									<td>
 										<div class="list-title" class:done={task.status === 'completed'} class:sub-title={isChild}>
-											{task.title}
+											<button type="button" class="task-open" aria-label={taskLabel('View task', task)}
+												onclick={() => openDetailModal(task)}>{task.title}</button>
 											{#if !isChild}
 												{@const prog = childProgress(task.id)}
 												{#if prog.total > 0}
@@ -1117,10 +1202,10 @@
 									<td class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</td>
 									<td>{task.assigneeName || task.assigneeEmail || '-'}</td>
 									<td class="actions-cell">
-										<IconButton label="Edit task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); openEditModal(task); }}>
+										<IconButton label={taskLabel('Edit task', task)} variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={() => openEditModal(task)}>
 											<Icon name="Pencil" size={16} />
 										</IconButton>
-										<IconButton label="Delete task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); removeTask(task); }}>
+										<IconButton label={taskLabel('Delete task', task)} variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={() => removeTask(task)}>
 											<Icon name="Trash2" size={16} />
 										</IconButton>
 									</td>
@@ -1146,7 +1231,7 @@
 		onClose={closeModal}
 	>
 		{#snippet children()}
-			<form class="tasks-form" onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
+			<form class="tasks-form" bind:this={taskFormElement} onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
 				{#if formServerError}
 					<div class="error-banner" role="alert" tabindex="-1" bind:this={formServerErrorElement}>{formServerError}</div>
 				{/if}
@@ -1678,7 +1763,6 @@
 		border-radius: var(--radius-md);
 		padding: 0.75rem;
 		box-shadow: var(--shadow-sm, 0 1px 3px rgb(20,21,29,0.08));
-		cursor: pointer;
 		transition: box-shadow var(--duration-fast, 0.15s) var(--ease-out);
 	}
 
@@ -1727,6 +1811,32 @@
 		font-size: var(--text-md);
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
+	}
+
+	.task-open {
+		display: block;
+		width: 100%;
+		min-height: var(--sidebar-item-height);
+		padding: 0;
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: start;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+
+	.task-open:hover {
+		color: var(--text-accent);
+		text-decoration: underline;
+		text-underline-offset: var(--space-1);
+	}
+
+	.task-open:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
 	}
 
 	.card-desc {
@@ -1794,10 +1904,6 @@
 		border-bottom: 1px solid var(--border-subtle);
 		font-size: var(--text-sm);
 		color: var(--text-primary);
-	}
-
-	.list-row {
-		cursor: pointer;
 	}
 
 	.list-row:hover {

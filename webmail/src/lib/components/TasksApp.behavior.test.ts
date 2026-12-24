@@ -92,10 +92,10 @@ describe('TasksApp behavior', () => {
 	it('edits, completes, deletes, and offers a behavioral undo', async () => {
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
-		await fireEvent.click(screen.getAllByLabelText('Mark task done')[0]);
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Mark task done — Prepare launch' }));
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
 
-		const editButton = screen.getAllByRole('button', { name: 'Edit task' })[0];
+		const editButton = screen.getByRole('button', { name: 'Edit task — Prepare launch' });
 		await vi.waitFor(() => expect(editButton).toBeEnabled());
 		await fireEvent.click(editButton);
 		await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Prepare release' } });
@@ -104,7 +104,7 @@ describe('TasksApp behavior', () => {
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ title: 'Prepare release', categories: undefined })));
 		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit task' })).toBeNull());
 
-		const deleteButton = screen.getAllByRole('button', { name: 'Delete task' })[0];
+		const deleteButton = screen.getByRole('button', { name: 'Delete task — Prepare launch' });
 		await vi.waitFor(() => expect(deleteButton).toBeEnabled());
 		await fireEvent.click(deleteButton);
 		await vi.waitFor(() => expect(h.deleteTask).toHaveBeenCalledWith('11'));
@@ -135,13 +135,13 @@ describe('TasksApp behavior', () => {
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
 		let release!: () => void;
 		h.loadTasks.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Start — Prepare launch' }));
 		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
 		await fireEvent.click(screen.getByText('Team Plan').closest('button')!);
 		expect(h.activeView.value).toEqual({ kind: 'list', listId: 'team' });
 		if (!empty) {
 			h.refreshListTaskTarget.mockRejectedValueOnce(new Error('Team refresh failed'));
-			await fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Start — Team item' }));
 			await screen.findByText('Team refresh failed');
 		}
 		const busy = view.container.querySelector('[aria-busy="true"]') !== null;
@@ -167,7 +167,7 @@ describe('TasksApp behavior', () => {
 			.mockReturnValueOnce(new Promise<void>((resolve) => { resolveOlder = resolve; }))
 			.mockRejectedValueOnce(new Error('Newer team refresh failed'));
 
-		const startButtons = screen.getAllByRole('button', { name: 'Start' });
+		const startButtons = screen.getAllByRole('button', { name: /^Start — / });
 		await fireEvent.click(startButtons[0]);
 		await fireEvent.click(startButtons[1]);
 		await screen.findByText('Newer team refresh failed');
@@ -399,7 +399,7 @@ describe('TasksApp behavior', () => {
 		h.galSearch.mockResolvedValue([{ id: 'u2', displayName: 'Bob', email: 'bob@example.test' }]);
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
-		await fireEvent.click(screen.getByRole('button', { name: /Prepare launch/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'View task — Prepare launch' }));
 		await vi.waitFor(() => expect(screen.getByText('Alice commented')).toBeTruthy());
 		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Ask @Bo', selectionStart: 7 } });
 		await new Promise((resolve) => setTimeout(resolve, 220));
@@ -431,9 +431,9 @@ describe('TasksApp behavior', () => {
 		expect(screen.getByRole('list', { name: 'Done' })).toBeTruthy();
 		expect(screen.getByRole('list', { name: 'Cancelled' })).toBeTruthy();
 		expect(screen.getByText('1/1')).toBeTruthy();
-		await fireEvent.click(screen.getAllByRole('button', { name: 'Start' })[0]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Start — Prepare launch' }));
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'in-progress' }));
-		const doneButton = screen.getAllByRole('button', { name: 'Done' })[0];
+		const doneButton = screen.getByRole('button', { name: 'Done — Prepare launch' });
 		await vi.waitFor(() => expect(doneButton).toBeEnabled());
 		await fireEvent.click(doneButton);
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
