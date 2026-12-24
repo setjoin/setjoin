@@ -199,6 +199,7 @@
 		if (!queueEl) return;
 		const options = Array.from(queueEl.querySelectorAll<HTMLElement>('[role="option"]'));
 		const target = options[Math.min(index, options.length - 1)] ??
+			queueEl.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ??
 			queueEl.querySelector<HTMLElement>('[role="tab"]');
 		target?.focus();
 	}

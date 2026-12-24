@@ -140,6 +140,7 @@ describe('captured-list action seam', () => {
 		await updateListTask('L1', 'T1', { title: 'B' }, false);
 		await deleteListTask('L1', 'T1', false);
 		expect(taskListTaskSet).toHaveBeenCalledWith('L1', { k1: { title: 'A' } }, null, null, { verify: true });
+		expect(taskListTaskSet).toHaveBeenNthCalledWith(2, 'L1', null, { T1: { title: 'B' } }, null, { verify: true });
 		expect(taskListTaskSet).toHaveBeenLastCalledWith('L1', null, null, ['T1'], { verify: true });
 		expect(taskListTasks).not.toHaveBeenCalled();
 	});
@@ -614,7 +615,7 @@ describe('reset ownership of outstanding task writes (#901)', () => {
 		const pendingWrite = Promise.withResolvers<void>();
 		taskListTaskSet.mockReturnValueOnce(pendingWrite.promise);
 		const updating = updateListTask('L1', 'T1', { title: 'B' });
-		expect(taskListTaskSet).toHaveBeenCalledWith('L1', null, { T1: { title: 'B' } }, null);
+		expect(taskListTaskSet).toHaveBeenCalledWith('L1', null, { T1: { title: 'B' } }, null, { verify: true });
 
 		reset();
 		activeView.set({ kind: 'list', listId: 'new-list-901.test' });
@@ -636,6 +637,18 @@ describe('reset ownership of outstanding task writes (#901)', () => {
 
 		await expect(deleting).resolves.toBeUndefined();
 		expect(taskListTasks).not.toHaveBeenCalled();
+	});
+});
+
+describe('shared task list member write confirmation (#901)', () => {
+	it.each([
+		['invite', () => addTaskListMember('20', 'guest@example.test'), ['20', ['guest@example.test'], []]],
+		['uninvite', () => removeTaskListMember('20', '7'), ['20', [], ['7']]]
+	] as const)('propagates an unconfirmed %s write without refreshing lists', async (_label, send, args) => {
+		taskListMemberSet.mockRejectedValueOnce(new Error('not an internal user'));
+		await expect(send()).rejects.toThrow('not an internal user');
+		expect(taskListMemberSet).toHaveBeenCalledExactlyOnceWith(...args);
+		expect(taskListGet).not.toHaveBeenCalled();
 	});
 });
 
@@ -688,7 +701,7 @@ describe('independent membership retirement (#901)', () => {
 		const pendingDelete = Promise.withResolvers<void>();
 		taskListSet.mockReturnValueOnce(pendingDelete.promise);
 		const deleting = deleteTaskList(listA.id);
-		expect(taskListSet).toHaveBeenCalledWith(null, null, [listA.id]);
+		expect(taskListSet).toHaveBeenCalledWith(null, null, [listA.id], { verify: true });
 
 		taskListTasks.mockRejectedValueOnce(
 			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })

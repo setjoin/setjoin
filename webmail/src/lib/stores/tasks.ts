@@ -83,7 +83,7 @@ export async function createTask(taskData: Partial<Task>): Promise<string | unde
 
 export async function updateTask(id: string, patch: Partial<Task>): Promise<void> {
 	await loadSession();
-	await taskSet(null, { [id]: patch }, null);
+	await taskSet(null, { [id]: patch }, null, { verify: true });
 }
 
 export async function deleteTask(id: string): Promise<void> {

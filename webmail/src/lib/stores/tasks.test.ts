@@ -13,7 +13,7 @@ vi.mock('$lib/jmap/client', () => ({
 	taskSet: (...a: unknown[]) => taskSet(...a),
 }));
 
-import { computeReorderSortOrder, createTask, deleteTask, fetchTasks, loadTasks, reset, tasks } from './tasks';
+import { computeReorderSortOrder, createTask, deleteTask, fetchTasks, loadTasks, reset, tasks, updateTask } from './tasks';
 import type { Task } from '$lib/types/jmap';
 
 // QoL #20: the drag/reorder fractional-key math, unit-tested without DragEvents.
@@ -131,7 +131,7 @@ describe('fetchTasks and loadTasks isolation', () => {
 		expect(get(tasks).map((t) => t.id)).toEqual(['existing']);
 	});
 
-	it('uses verified task reads and single-item receipts for creation and deletion', async () => {
+	it('uses verified task reads and single-item receipts for creation, update and deletion', async () => {
 		taskQuery.mockResolvedValueOnce(['11']);
 		taskGet.mockResolvedValueOnce([mkTask('11')]);
 		await fetchTasks();
@@ -140,8 +140,15 @@ describe('fetchTasks and loadTasks isolation', () => {
 		taskSet.mockResolvedValueOnce({ created: { k1: { id: '123' } } });
 		await expect(createTask({ title: 'Copy' })).resolves.toBe('123');
 		expect(taskSet).toHaveBeenCalledWith({ k1: { title: 'Copy' } }, null, null, { verify: true });
+		await updateTask('11', { title: 'Edited' });
+		expect(taskSet).toHaveBeenLastCalledWith(null, { '11': { title: 'Edited' } }, null, { verify: true });
 		await deleteTask('11');
 		expect(taskSet).toHaveBeenLastCalledWith(null, null, ['11'], { verify: true });
+	});
+
+	it('propagates an unconfirmed update so callers do not refresh it as success', async () => {
+		taskSet.mockRejectedValueOnce(new Error('Unconfirmed task operation'));
+		await expect(updateTask('11', { status: 'completed' })).rejects.toThrow('Unconfirmed task operation');
 	});
 
 	it.each([401, 403])('withdraws verified personal rows on a current %s read failure', async (status) => {

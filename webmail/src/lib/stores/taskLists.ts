@@ -188,7 +188,7 @@ export function setActiveView(v: TasksView): void {
 
 export async function createTaskList(name: string, color?: string | null): Promise<string | undefined> {
 	const owner = resetRevision;
-	const result = await taskListSet({ k1: { name, color } }, null, null);
+	const result = await taskListSet({ k1: { name, color } }, null, null, { verify: true });
 	if (owner !== resetRevision) return undefined;
 	await loadLists();
 	if (owner !== resetRevision) return undefined;
@@ -198,14 +198,14 @@ export async function createTaskList(name: string, color?: string | null): Promi
 export async function renameTaskList(listId: string, name: string): Promise<void> {
 	const owner = resetRevision;
 	const revision = accessRevision;
-	await taskListSet(null, { [listId]: { name } }, null);
+	await taskListSet(null, { [listId]: { name } }, null, { verify: true });
 	if (owner === resetRevision && isListAccessCurrent(listId, revision)) await loadLists();
 }
 
 export async function deleteTaskList(listId: string): Promise<void> {
 	const owner = resetRevision;
 	const revision = accessRevision;
-	await taskListSet(null, null, [listId]);
+	await taskListSet(null, null, [listId], { verify: true });
 	if (owner !== resetRevision || !isListAccessCurrent(listId, revision)) return;
 	const v = get(activeView);
 	if (v.kind === 'list' && v.listId === listId) {
@@ -241,7 +241,7 @@ export async function updateListTask(listId: string, id: string, patch: Partial<
 	const view = get(activeView);
 	const owner = resetRevision;
 	const revision = accessRevision;
-	await taskListTaskSet(listId, null, { [id]: patch }, null);
+	await taskListTaskSet(listId, null, { [id]: patch }, null, { verify: true });
 	if (refresh && owner === resetRevision && get(activeView) === view && isListAccessCurrent(listId, revision)) await loadActiveView();
 }
 

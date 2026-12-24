@@ -296,7 +296,11 @@ function createLifecycleHarness() {
 						responses.push([name, { list: currentListTasks[listId] ?? [], state: 'lt1' }, callId]);
 					}
 				} else if (name === 'TaskList/taskSet') {
-					responses.push([name, { updated: args.update ?? {}, created: args.create ?? {}, destroyed: args.destroy ?? [] }, callId]);
+					responses.push([name, {
+						updated: args.update ? Object.keys(args.update as Record<string, unknown>) : [],
+						created: args.create ?? {},
+						destroyed: args.destroy ?? [],
+					}, callId]);
 				} else if (name === 'Task/query') {
 					const filter = (args.filter ?? {}) as Record<string, unknown>;
 					const isCalendarDueQuery = 'afterDue' in filter || 'beforeDue' in filter;
@@ -344,7 +348,7 @@ function createLifecycleHarness() {
 					} else if (args.destroy) {
 						responses.push([name, { destroyed: args.destroy }, callId]);
 					} else {
-						responses.push([name, { updated: args.update ?? {} }, callId]);
+						responses.push([name, { updated: args.update ? Object.keys(args.update as Record<string, unknown>) : [] }, callId]);
 					}
 				} else {
 					responses.push([name, {}, callId]);

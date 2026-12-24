@@ -500,6 +500,90 @@ describe('Approvals App', () => {
 		expect(onDecision).not.toHaveBeenCalled();
 	});
 
+	it('keeps drafts per request when reselecting, changing queue, and after a normal poll', async () => {
+		const first = { ...PENDING_ROW, requesterEmail: 'requester@example.test' };
+		const second = { ...PENDING_ROW, id: 4, requesterEmail: 'requester@example.test', subject: 'Review billing' };
+		const own = { ...PENDING_ROW, id: 5, requesterUserId: 1, requesterEmail: SELF_EMAIL, subject: 'My own request' };
+		const onDecision = vi.fn(async () => Response.json({ status: 'applied' }));
+		mockFetch({ pendingForMe: [first, second], myRequests: [own], onDecision });
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'First draft' } });
+
+		// Reselecting the current row keeps its draft.
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('First draft');
+
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Second draft' } });
+		await fireEvent.click(screen.getByRole('tab', { name: /My requests/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(own.subject) }));
+		expect(screen.getByRole('button', { name: 'Cancel request' })).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('tab', { name: /Pending/ }));
+
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('First draft');
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('Second draft');
+		expect(approvalsCount.count).toBe(2);
+
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(screen.getByLabelText('Comment')).toHaveValue('Second draft'));
+		expect(approvalsCount.count).toBe(2);
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('First draft');
+		await fireEvent.click(screen.getByRole('tab', { name: /My requests/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(own.subject) }));
+		expect(screen.getByRole('button', { name: 'Cancel request' })).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('tab', { name: /Pending/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('First draft');
+		expect(onDecision).not.toHaveBeenCalled();
+	});
+
+	it('submits a double-clicked approval once and clears only that request draft after success', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		const first = { ...PENDING_ROW, requesterEmail: 'requester@example.test', subject: 'Approve once request' };
+		const second = { ...PENDING_ROW, id: 4, requesterEmail: 'requester@example.test', subject: 'Keep second draft' };
+		const pending = [first, second];
+		const decision = Promise.withResolvers<Response>();
+		const onDecision = vi.fn(() => decision.promise);
+		mockFetch({ pendingForMe: pending, onDecision });
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Approve first' } });
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Keep second' } });
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(first.subject) }));
+
+		const approve = screen.getByRole('button', { name: `Approve: ${first.subject}` });
+		await Promise.all([fireEvent.click(approve), fireEvent.click(approve)]);
+		expect(onDecision).toHaveBeenCalledTimes(1);
+		expect(approve).toBeDisabled();
+		expect(approve).toHaveTextContent(/Approving/);
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('Keep second');
+		expect(screen.getByRole('button', { name: `Approve: ${second.subject}` })).toBeEnabled();
+
+		decision.resolve(Response.json({ status: 'applied' }));
+		await waitFor(() => expect(screen.queryByRole('option', { name: new RegExp(first.subject) })).not.toBeInTheDocument());
+		const notice = await screen.findByRole('status', { name: new RegExp(first.subject) });
+		expect(notice).toHaveTextContent(t('approvals.decision.approved'));
+		expect(screen.getByLabelText('Comment')).toHaveValue('Keep second');
+		expect(approvalsCount.count).toBe(1);
+
+		// A later poll can re-show the same request identity; success must have
+		// cleared only its own draft, not the unrelated one.
+		pending.splice(0, 1);
+		pending.unshift(first);
+		await vi.advanceTimersByTimeAsync(60_000);
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('');
+		await fireEvent.click(screen.getByRole('option', { name: new RegExp(second.subject) }));
+		expect(screen.getByLabelText('Comment')).toHaveValue('Keep second');
+		expect(onDecision).toHaveBeenCalledTimes(1);
+	});
+
 	it('i18n keys resolve in en, de, zh — no missing-key fallback', () => {
 		for (const key of APPROVAL_KEYS) {
 			// en
@@ -1129,6 +1213,78 @@ describe('Approvals App', () => {
 		renderApprovalsPage();
 		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
 		expect(screen.getByLabelText('Comment')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(reads).toBe(2));
+		const notice = await screen.findByRole('status', { name: new RegExp(first.subject) });
+		expect(notice).toHaveTextContent(t('approvals.detail.selection_lost'));
+		expect(screen.queryByRole('option', { name: new RegExp(first.subject) })).not.toBeInTheDocument();
+		await waitFor(() => expect(screen.getByRole('option', { name: new RegExp(second.subject) })).toHaveFocus());
+	});
+
+	it('returns focus to the active Pending tab when a poll removes the last request', async () => {
+		const only = { ...PENDING_ROW, requesterEmail: 'requester@example.test', subject: 'Last pending request' };
+		let reads = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({ pendingForMe: reads === 1 ? [only] : [], myRequests: [] });
+			}
+			return Response.json({});
+		}));
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(only.subject) }));
+		expect(screen.getByLabelText('Comment')).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(reads).toBe(2));
+		const notice = await screen.findByRole('status', { name: new RegExp(only.subject) });
+		expect(notice).toHaveTextContent(t('approvals.detail.selection_lost'));
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+		await waitFor(() => expect(screen.getByRole('tab', { name: /Pending/ })).toHaveFocus());
+	});
+
+	it('returns focus to the active My requests tab when a poll removes its last request', async () => {
+		const own = { ...PENDING_ROW, id: 5, requesterUserId: 1, requesterEmail: SELF_EMAIL, subject: 'Last own request' };
+		let reads = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({ pendingForMe: [], myRequests: reads === 1 ? [own] : [] });
+			}
+			return Response.json({});
+		}));
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('tab', { name: /My requests/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(own.subject) }));
+		expect(screen.getByRole('button', { name: 'Cancel request' })).toBeInTheDocument();
+		await vi.advanceTimersByTimeAsync(60_000);
+		await waitFor(() => expect(reads).toBe(2));
+		const notice = await screen.findByRole('status', { name: new RegExp(own.subject) });
+		expect(notice).toHaveTextContent(t('approvals.detail.selection_lost'));
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+		await waitFor(() => expect(screen.getByRole('tab', { name: /My requests/ })).toHaveFocus());
+	});
+
+	it('returns focus to the next surviving My requests row when a poll removes the selected one', async () => {
+		const first = { ...PENDING_ROW, id: 5, requesterUserId: 1, requesterEmail: SELF_EMAIL, subject: 'Release own request' };
+		const second = { ...PENDING_ROW, id: 6, requesterUserId: 1, requesterEmail: SELF_EMAIL, subject: 'Remaining own request' };
+		let reads = 0;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/me/approvals') && method === 'GET') {
+				reads++;
+				return Response.json({ pendingForMe: [], myRequests: reads === 1 ? [first, second] : [second] });
+			}
+			return Response.json({});
+		}));
+		renderApprovalsPage();
+		await fireEvent.click(await screen.findByRole('tab', { name: /My requests/ }));
+		await fireEvent.click(await screen.findByRole('option', { name: new RegExp(first.subject) }));
+		expect(screen.getByRole('button', { name: 'Cancel request' })).toBeInTheDocument();
 		await vi.advanceTimersByTimeAsync(60_000);
 		await waitFor(() => expect(reads).toBe(2));
 		const notice = await screen.findByRole('status', { name: new RegExp(first.subject) });

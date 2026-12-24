@@ -95,7 +95,8 @@ export function teamTasks() {
 		if (method === 'TaskAssigned/setStatus' && args.taskId === '104' && args.status === 'in-progress') {
 			writes.push(args);
 			assigned.status = 'in-progress';
-			return { taskId: '104', status: assigned.status };
+			// TaskAssigned/setStatus returns the exact stored task id and status.
+			return { id: '104', status: assigned.status };
 		}
 		if (args.accountId !== '71') throw new Error('Task command outside the personal mailbox');
 		const accountId = '71';

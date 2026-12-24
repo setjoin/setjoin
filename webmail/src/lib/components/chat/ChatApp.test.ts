@@ -809,6 +809,77 @@ describe('ChatApp', () => {
 		expect(chatStore.conversations.find((item) => item.channelId === 2)?.memberIds).toEqual([42, 43]);
 	});
 
+	it('adds people once, keeps the reviewed choice after a refusal, and retries with the original members', async () => {
+		verified();
+		const original = conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] });
+		const enlarged = conv({ channelId: 9, kind: 'group_dm', name: null, memberIds: [42, 43, 44] });
+		listConversations.mockResolvedValueOnce({ conversations: [original], attachmentsEnabled: true })
+			.mockResolvedValue({ conversations: [original, enlarged], attachmentsEnabled: true });
+		listMembers.mockResolvedValue(members);
+		directory([{ id: '43', displayName: 'Bob', email: 'bob@example.test' }, otherAlex]);
+		const attempt = Promise.withResolvers<{ channelId: number }>();
+		openDM.mockReturnValueOnce(attempt.promise).mockResolvedValueOnce({ channelId: 9 });
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('Bob'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Add people…' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		const originalMembers = dialog.getByRole('list', { name: 'Already in the conversation' });
+		expect(within(originalMembers).getByText('Me')).toBeVisible();
+		expect(within(originalMembers).getByText('Bob')).toBeVisible();
+		expect(within(originalMembers).queryByRole('button')).toBeNull();
+		expect(dialog.queryByRole('button', { name: /Remove (Me|Bob)/ })).toBeNull();
+
+		await search(dialog, 'example.test');
+		expect(dialog.getAllByText('Already in the conversation').length).toBeGreaterThan(0);
+		expect(dialog.queryByRole('button', { name: /Add Bob/ })).toBeNull();
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex\.two@example\.test/ }));
+		expect(dialog.getByRole('button', { name: /Remove Alex.*alex\.two@example\.test/ })).toBeVisible();
+		const submit = dialog.getByRole('button', { name: 'Start conversation' });
+		await Promise.all([fireEvent.click(submit), fireEvent.click(submit)]);
+		expect(openDM).toHaveBeenCalledTimes(1);
+		expect(openDM).toHaveBeenCalledWith([42, 43, 44], expect.any(Function));
+
+		attempt.reject(refusal(403));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('You do not have permission for this action.');
+		expect(dialog.getByRole('button', { name: /Remove Alex.*alex\.two@example\.test/ })).toBeVisible();
+		expect(dialog.getByRole('searchbox', { name: 'Search by name or email' })).toHaveValue('example.test');
+		expect(within(dialog.getByRole('list', { name: 'Already in the conversation' })).getByText('Bob')).toBeVisible();
+
+		await fireEvent.click(dialog.getByRole('button', { name: 'Start conversation' }));
+		await waitFor(() => expect(openDM).toHaveBeenCalledTimes(2));
+		expect(openDM).toHaveBeenLastCalledWith([42, 43, 44], expect.any(Function));
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(9));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(original.memberIds).toEqual([42, 43]);
+	});
+
+	it('checks conversations instead of replaying an uncertain Add people receipt', async () => {
+		verified();
+		const original = conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] });
+		const enlarged = conv({ channelId: 9, kind: 'group_dm', name: null, memberIds: [42, 43, 44] });
+		listConversations.mockResolvedValueOnce({ conversations: [original], attachmentsEnabled: true })
+			.mockResolvedValue({ conversations: [original, enlarged], attachmentsEnabled: true });
+		listMembers.mockResolvedValue(members);
+		directory([otherAlex]);
+		openDM.mockRejectedValueOnce(refusal(503));
+		render(ChatApp);
+		await fireEvent.click(await screen.findByText('Bob'));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Add people…' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		await search(dialog, 'Alex');
+		await fireEvent.click(await dialog.findByRole('button', { name: /Add Alex.*alex\.two@example\.test/ }));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Start conversation' }));
+		expect(await dialog.findByRole('alert')).toHaveTextContent('The outcome is unclear');
+		expect(openDM).toHaveBeenCalledTimes(1);
+		expect(dialog.getByRole('button', { name: /Remove Alex.*alex\.two@example\.test/ })).toBeVisible();
+
+		await fireEvent.click(dialog.getByRole('button', { name: 'Check conversations' }));
+		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(openDM).toHaveBeenCalledTimes(1);
+		expect(chatStore.conversations.some((item) => item.channelId === 9)).toBe(true);
+	});
+
 	it.each([
 		['Contacts', { effectiveCapabilities: { apps: { chat: true, contacts: false }, features: {} } }],
 		['an explicit primary mailbox', { primaryAccounts: {} }],
@@ -967,6 +1038,31 @@ describe('ChatApp', () => {
 		expect(await dialog.findByRole('alert')).toHaveTextContent('External messaging is unavailable for this address.');
 		expect(address).toHaveValue(' sample@example.test ');
 		expect(openFederatedDM).toHaveBeenCalledWith('sample@example.test', expect.any(Function));
+	});
+
+	it('submits an external DM once while the request is pending', async () => {
+		verified();
+		const attempt = Promise.withResolvers<{ channelId: number }>();
+		openFederatedDM.mockReturnValueOnce(attempt.promise);
+		await emptyChat();
+		listConversations.mockResolvedValueOnce({
+			conversations: [conv({
+				channelId: 7, name: null, kind: 'dm', memberIds: [42],
+				federatedRemoteId: 'sample@example.test', federatedPeerDomain: 'example.test'
+			})],
+			attachmentsEnabled: true
+		});
+		const dialog = await newDm();
+		await fireEvent.click(dialog.getByRole('button', { name: 'External address' }));
+		await fireEvent.input(dialog.getByLabelText('Address'), { target: { value: 'sample@example.test' } });
+		const submit = dialog.getByRole('button', { name: 'Message externally' });
+		await Promise.all([fireEvent.click(submit), fireEvent.click(submit)]);
+		expect(openFederatedDM).toHaveBeenCalledExactlyOnceWith('sample@example.test', expect.any(Function));
+		expect(openDM).not.toHaveBeenCalled();
+		attempt.resolve({ channelId: 7 });
+		await waitFor(() => expect(chatStore.activeChannelId).toBe(7));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(openFederatedDM).toHaveBeenCalledTimes(1);
 	});
 
 	it('treats an unreadable DM receipt as an unknown outcome', async () => {

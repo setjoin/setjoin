@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { settled } from 'svelte';
+import { get } from 'svelte/store';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tasks, viewMode, searchText, statusFilter } from '$lib/stores/tasks';
+import { reset as resetTaskLists, listTasks } from '$lib/stores/taskLists';
 import { toasts, clearToasts } from '$lib/components/ui';
 import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 import { TasksActionCoordinator } from '$lib/tasks/actionCoordinator.svelte';
@@ -10,8 +12,9 @@ import TasksPage from './tasks/+page.svelte';
 
 function createControlledPromise() {
 	let resolve!: (value: any) => void;
-	const promise = new Promise<any>((res) => { resolve = res; });
-	return { promise, resolve };
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<any>((res, rej) => { resolve = res; reject = rej; });
+	return { promise, resolve, reject };
 }
 
 describe('Tasks Page - Loading States', () => {
@@ -58,7 +61,7 @@ describe('Tasks Page - Loading States', () => {
 				}
 				// Fallback: return success immediately
 				const responses = [['Task/set', { created: {}, updated: {}, destroyed: [] }, '0']];
-				return { ok: true, status: 200, json: async () => ({ methodResponses: responses }), text: async () => '' };
+				return Response.json({ methodResponses: responses });
 			}
 
 			// Build response for known method calls
@@ -82,12 +85,13 @@ describe('Tasks Page - Loading States', () => {
 					responses.push([name, {}, callId]);
 				}
 			}
-			return { ok: true, status: 200, json: async () => ({ methodResponses: responses }), text: async () => '' };
+			return Response.json({ methodResponses: responses });
 		}));
 	}
 
 	beforeEach(() => {
 		resetStores();
+		resetTaskLists();
 		resetCtrls();
 		clearToasts();
 		tasks.set([]);
@@ -295,6 +299,114 @@ describe('Tasks Page - Loading States', () => {
 		await waitFor(() => {
 			expect(toasts.some((t) => t.actionLabel === 'Restore copy')).toBe(true);
 		});
+	});
+
+	it('unlocks another delete after a real store publication removes the uncertain task', async () => {
+		const first = { id: '11', title: 'Task to check', status: 'needs-action' as const, priority: 0 };
+		const second = { id: '12', title: 'Other task', status: 'needs-action' as const, priority: 0 };
+		const rows = [first, second];
+		setupFetch(rows);
+		vi.stubGlobal('confirm', vi.fn(() => { throw new Error('confirm() must not be called'); }));
+		await renderAsUser(TasksPage);
+		await screen.findByText(first.title);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete task — ' + first.title }));
+		const confirm = screen.getByRole('dialog', { name: 'Delete task — ' + first.title });
+		const firstDelete = deleteCtrl;
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(deleteCalls).toBe(1));
+		firstDelete.reject(new Error('synthetic delete response loss'));
+		expect(await within(confirm).findByRole('alert')).toBeVisible();
+		expect(within(confirm).getByRole('button', { name: 'Delete' })).toBeDisabled();
+
+		// The explicit check publishes a real, current list without the task:
+		// the store removes it, the dialog closes, and another task stays deletable.
+		rows.splice(rows.indexOf(first), 1);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await waitFor(() => expect(get(tasks).map((task) => task.id)).toEqual(['12']));
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — ' + first.title })).toBeNull());
+		expect(deleteCalls).toBe(1);
+
+		deleteCtrl = createControlledPromise();
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete task — ' + second.title }));
+		const secondConfirm = screen.getByRole('dialog', { name: 'Delete task — ' + second.title });
+		await fireEvent.click(within(secondConfirm).getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(deleteCalls).toBe(2));
+		deleteCtrl.resolve(Response.json({ methodResponses: [['Task/set', { destroyed: ['12'] }, '0']] }));
+		await waitFor(() => expect(toasts.some((t) => t.actionLabel === 'Restore copy')).toBe(true));
+	});
+
+	it('unlocks another shared-list delete after a real list publication removes the uncertain task', async () => {
+		const list = { id: 'team-901', name: 'Team Board 901', role: 'owner', color: null, openCount: 2, members: [] };
+		const rows = [
+			{ id: '11', title: 'Shared task to check', status: 'needs-action' as const, priority: 0, listId: list.id },
+			{ id: '12', title: 'Other shared task', status: 'needs-action' as const, priority: 0, listId: list.id }
+		];
+		let deleteCalls = 0;
+		const lostDelete = createControlledPromise();
+		vi.stubGlobal('fetch', vi.fn(async (input: any, init?: any) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			if (url.includes('/.well-known/jmap')) {
+				return {
+					ok: true, status: 200,
+					json: async () => ({
+						apiUrl: '/jmap', downloadUrl: '/blobs', uploadUrl: '/blobs', eventSourceUrl: '',
+						username: 'alice@test.local',
+						primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
+						accounts: { a1: { name: 'alice@test.local' } }
+					}),
+					text: async () => ''
+				};
+			}
+			const body = init?.body ? JSON.parse(init.body as string) : {};
+			const responses: any[] = [];
+			for (const [name, args, callId] of body.methodCalls || []) {
+				if (name === 'Task/query') {
+					responses.push([name, { ids: [], total: 0, position: 0 }, callId]);
+				} else if (name === 'Task/get') {
+					responses.push([name, { list: [], state: 's1' }, callId]);
+				} else if (name === 'TaskList/get') {
+					responses.push([name, { lists: [list] }, callId]);
+				} else if (name === 'TaskList/tasks') {
+					responses.push([name, { listId: args.listId, state: 's1', list: rows }, callId]);
+				} else if (name === 'TaskList/taskSet' && args.destroy) {
+					deleteCalls++;
+					if (deleteCalls === 1) return lostDelete.promise;
+					responses.push([name, { listId: args.listId, destroyed: args.destroy }, callId]);
+				} else {
+					responses.push([name, {}, callId]);
+				}
+			}
+			return Response.json({ methodResponses: responses });
+		}));
+		await renderAsUser(TasksPage);
+		const sidebar = document.querySelector<HTMLElement>('[data-pim-shell] aside.pim-sidebar');
+		if (!sidebar) throw new Error('Expected PimShell sidebar');
+		await fireEvent.click(await within(sidebar).findByText(list.name));
+		await screen.findByText(rows[0].title);
+		const firstTitle = rows[0].title;
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete task — ' + firstTitle }));
+		const confirm = screen.getByRole('dialog', { name: 'Delete task — ' + firstTitle });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(deleteCalls).toBe(1));
+		lostDelete.reject(new Error('synthetic shared delete response loss'));
+		expect(await within(confirm).findByRole('alert')).toBeVisible();
+		expect(within(confirm).getByRole('button', { name: 'Delete' })).toBeDisabled();
+
+		// The explicit check publishes a real shared-list read without the task:
+		// the store removes it, the dialog closes, and another task stays deletable.
+		rows.splice(0, 1);
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Refresh list' }));
+		await waitFor(() => expect(get(listTasks).map((task) => task.id)).toEqual(['12']));
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — ' + firstTitle })).toBeNull());
+		expect(deleteCalls).toBe(1);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete task — Other shared task' }));
+		const secondConfirm = screen.getByRole('dialog', { name: 'Delete task — Other shared task' });
+		await fireEvent.click(within(secondConfirm).getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(deleteCalls).toBe(2));
+		await waitFor(() => expect(toasts.some((t) => t.actionLabel === 'Restore copy')).toBe(true));
 	});
 
 	it('prevents double submit on Save button', async () => {

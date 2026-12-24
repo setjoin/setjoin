@@ -26,19 +26,29 @@ const h = vi.hoisted(() => {
 	};
 });
 
-vi.mock('$lib/stores/tasks', () => ({
-	reset: () => { h.tasks.set([]); h.searchText.set(''); h.statusFilter.set(null); },
-	isTaskAccessLoss: (error: { status?: number }) => error.status === 401 || error.status === 403,
-	tasks: h.tasks, viewMode: h.viewMode, searchText: h.searchText, statusFilter: h.statusFilter,
-	loadTasks: h.loadTasks, createTask: h.createTask, updateTask: h.updateTask, deleteTask: h.deleteTask,
-	groupByStatus: (tasks: Array<{ status: string }>) => Object.groupBy(tasks, (task) => task.status),
-	priorityLabel: (priority: number) => priority === 9 ? 'High' : priority === 5 ? 'Medium' : priority === 1 ? 'Low' : 'None',
-	priorityColor: () => 'var(--text-primary)',
-	statusLabel: (status: string) => ({ 'needs-action': 'To Do', 'in-progress': 'In Progress', completed: 'Done', cancelled: 'Cancelled' })[status] ?? status,
-	formatDateShort: (date?: string) => date ? 'Jul 30' : '',
-	isOverdue: () => false,
-	computeReorderSortOrder: (before?: number, after?: number) => ((before ?? 0) + (after ?? 2)) / 2,
-}));
+vi.mock('$lib/stores/tasks', async () => {
+	const { t } = await vi.importActual<typeof import('$lib/i18n')>('$lib/i18n');
+	return {
+		reset: () => { h.tasks.set([]); h.searchText.set(''); h.statusFilter.set(null); },
+		isTaskAccessLoss: (error: { status?: number }) => error.status === 401 || error.status === 403,
+		tasks: h.tasks, viewMode: h.viewMode, searchText: h.searchText, statusFilter: h.statusFilter,
+		loadTasks: h.loadTasks, createTask: h.createTask, updateTask: h.updateTask, deleteTask: h.deleteTask,
+		groupByStatus: (tasks: Array<{ status: string }>) => Object.groupBy(tasks, (task) => task.status),
+		priorityLabel: (priority: number) => priority === 9 ? t('tasks.board.priorityHigh')
+			: priority === 5 ? t('tasks.board.priorityMedium')
+				: priority === 1 ? t('tasks.board.priorityLow') : t('tasks.board.priorityNone'),
+		priorityColor: () => 'var(--text-primary)',
+		statusLabel: (status: string) => ({
+			'needs-action': t('tasks.board.needsAction'),
+			'in-progress': t('tasks.board.inProgress'),
+			completed: t('tasks.board.completed'),
+			cancelled: t('tasks.board.cancelled'),
+		})[status] ?? status,
+		formatDateShort: (date?: string) => date ? 'Jul 30' : '',
+		isOverdue: () => false,
+		computeReorderSortOrder: (before?: number, after?: number) => ((before ?? 0) + (after ?? 2)) / 2,
+	};
+});
 
 vi.mock('$lib/stores/taskLists', () => ({
 	reset: () => {
@@ -548,6 +558,64 @@ describe('TasksApp behavior', () => {
 		await fireEvent.click(start);
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledExactlyOnceWith('11', { status: 'in-progress' }));
 		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it.each([
+		['Done — Prepare launch', '11', 'completed'],
+		['Reopen — Notify support', '12', 'in-progress'],
+	] as const)('activates the board %s control once with Enter and Space without opening detail', async (name, id, status) => {
+		h.viewMode.set('kanban');
+		render(TasksApp);
+		const button = await screen.findByRole('button', { name });
+		for (const key of ['Enter', ' '] as const) {
+			const pending = Promise.withResolvers<void>();
+			h.updateTask.mockReturnValueOnce(pending.promise);
+			button.focus();
+			expect(button).toHaveFocus();
+			const event = new KeyboardEvent('keydown', {
+				key, code: key === ' ' ? 'Space' : key, bubbles: true, cancelable: true,
+			});
+			await fireEvent(button, event);
+			expect(event.defaultPrevented).toBe(false);
+			await settled();
+			expect(screen.queryByRole('dialog')).toBeNull();
+			await fireEvent.keyUp(button, { key });
+			const calls = h.updateTask.mock.calls.length;
+			await Promise.all([fireEvent.click(button), fireEvent.click(button)]);
+			await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledTimes(calls + 1));
+			expect(h.updateTask).toHaveBeenLastCalledWith(id, { status });
+			pending.resolve();
+			await settled();
+			expect(screen.queryByRole('dialog')).toBeNull();
+		}
+		expect(h.deleteTask).not.toHaveBeenCalled();
+	});
+
+	it('surfaces an unconfirmed status write and allows an explicit retry', async () => {
+		h.viewMode.set('kanban');
+		h.updateTask.mockRejectedValueOnce(new Error('Unconfirmed task operation'));
+		render(TasksApp);
+		const done = await screen.findByRole('button', { name: 'Done — Prepare launch' });
+		await fireEvent.click(done);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Unconfirmed task operation');
+		expect(screen.queryByRole('dialog')).toBeNull();
+		h.updateTask.mockResolvedValueOnce(undefined);
+		await fireEvent.click(done);
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledTimes(2));
+	});
+
+	it('keeps the editor and its draft after an unconfirmed update', async () => {
+		render(TasksApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit task — Prepare launch' }));
+		const dialog = within(screen.getByRole('dialog', { name: 'Edit task' }));
+		await fireEvent.input(dialog.getByLabelText('Title'), { target: { value: 'Prepare launch later' } });
+		h.updateTask.mockRejectedValueOnce(new Error('Unconfirmed task operation'));
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		const alert = await dialog.findByRole('alert');
+		expect(alert).toHaveTextContent('Unconfirmed task operation');
+		expect(alert).toHaveFocus();
+		expect(dialog.getByLabelText('Title')).toHaveValue('Prepare launch later');
+		expect(screen.getByRole('dialog', { name: 'Edit task' })).toBeVisible();
 	});
 
 	it('preserves table semantics and identifies each row action by its task and next step', async () => {
@@ -1241,6 +1309,53 @@ describe('TasksApp behavior', () => {
 			await h.showToast.mock.calls[0][1].onAction();
 			expect(h.showToast).toHaveBeenCalledWith(t('tasks.receipt.restored'), { variant: 'success' });
 			expect(h.createTask).toHaveBeenCalledTimes(1);
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
+	it.each(['de', 'zh'] as const)('localizes board status and priority labels in %s', async (language) => {
+		const { switchLocale, t } = await import('$lib/i18n');
+		try {
+			await switchLocale(language);
+			render(TasksApp);
+			await vi.waitFor(() => expect(screen.getByText(parent.title)).toBeVisible());
+			const launch = within(screen.getByRole('row', { name: new RegExp(parent.title) }));
+			expect(launch.getByRole('cell', { name: t('tasks.board.needsAction') })).toBeVisible();
+			expect(launch.getByRole('cell', { name: t('tasks.board.priorityHigh') })).toBeVisible();
+			expect(launch.getByRole('checkbox', {
+				name: t('tasks.board.complete') + ' — ' + parent.title,
+			})).not.toBeChecked();
+			const support = within(screen.getByRole('row', { name: new RegExp(child.title) }));
+			expect(support.getByRole('cell', { name: t('tasks.board.completed') })).toBeVisible();
+			expect(support.getByRole('cell', { name: t('tasks.board.priorityLow') })).toBeVisible();
+			expect(support.getByRole('checkbox', {
+				name: t('tasks.board.reopenTask') + ' — ' + child.title,
+			})).toBeChecked();
+
+			h.viewMode.set('kanban');
+			const todo = within(await screen.findByRole('list', { name: t('tasks.board.needsAction') }));
+			expect(todo.getByText(t('tasks.board.priorityHigh'))).toBeVisible();
+			expect(screen.getByRole('list', { name: t('tasks.board.completed') })).toBeVisible();
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
+	it.each(['de', 'zh'] as const)('localizes filtered miss, empty board copy and clear action in %s', async (language) => {
+		const { switchLocale, t } = await import('$lib/i18n');
+		try {
+			await switchLocale(language);
+			h.tasks.set([]);
+			h.searchText.set('no-such-task-901');
+			render(TasksApp);
+			expect(t('tasks.board.noResults')).not.toBe('No tasks match these filters.');
+			expect(await screen.findByText(t('tasks.board.noResults'))).toBeVisible();
+			expect(screen.queryByText(t('tasks.board.empty'))).toBeNull();
+			await fireEvent.click(screen.getByRole('button', { name: t('tasks.board.clear') }));
+			await vi.waitFor(() => expect(h.searchText.value).toBe(''));
+			expect(await screen.findByText(t('tasks.board.empty'))).toBeVisible();
+			expect(screen.queryByText(t('tasks.board.noResults'))).toBeNull();
 		} finally {
 			await switchLocale('en');
 		}
