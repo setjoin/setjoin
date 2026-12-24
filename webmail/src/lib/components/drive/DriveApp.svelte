@@ -686,6 +686,7 @@
 </script>
 
 <div class="drive-app">
+	<h1 class="sr-only">{t('app.drive')}</h1>
 	<div class="drive-app__banner" aria-live="polite">
 		{#if bannerError}
 			<div class="drive-app__error" role="alert">

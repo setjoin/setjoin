@@ -754,4 +754,36 @@ describe('admin identity workflows', () => {
 		await fireEvent.keyDown(tabs.at(-1)!, { key: 'Home' });
 		expect(tabs[0]).toHaveFocus();
 	});
+
+	it.each(['overview', 'sources', 'people', 'conflicts', 'transitions', 'audit'] as const)(
+		'gives the %s identity section one level-1 heading without skipping heading levels',
+		async (section) => {
+			const { container } = await renderIdentityConsole({ initialSection: section });
+			await waitFor(() => expect(screen.queryByText(/Loading identity data/)).not.toBeInTheDocument());
+			const headings = [...container.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6,[role="heading"]')];
+			const levels = headings.map((el) => {
+				const tagLevel = /^H([1-6])$/.exec(el.tagName)?.[1];
+				return tagLevel ? Number(tagLevel) : Number(el.getAttribute('aria-level') ?? 0);
+			});
+			expect(container.querySelectorAll('h1')).toHaveLength(1);
+			expect(container.querySelector('h1')).toHaveTextContent('Identity continuity');
+			expect(container.querySelectorAll('h3,h4,h5,h6')).toHaveLength(0);
+			expect(levels[0]).toBe(1);
+			expect(Math.max(...levels)).toBe(2);
+			for (let i = 1; i < levels.length; i++) {
+				expect(levels[i] - levels[i - 1], `heading jump before index ${i}`).toBeLessThanOrEqual(1);
+			}
+		}
+	);
+
+	it('keeps one level-1 heading on the identity root page when its overview tab mounts the console', async () => {
+		await renderPage();
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.getByRole('heading', { level: 1, name: 'Identity' })).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('tab', { name: 'Identity model' }));
+		await waitFor(() => expect(screen.queryByText(/Loading identity data/)).not.toBeInTheDocument());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.getByRole('heading', { level: 2, name: 'Identity continuity' })).toBeInTheDocument();
+	});
 });

@@ -1,0 +1,18 @@
+[package]
+name = "setjoin-presentation-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate2 = "=1.1.9"
+roxmltree = "=0.21.1"
+sha2 = "=0.10.9"
+zip = { version = "=9.2.2", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
