@@ -249,7 +249,7 @@
 				const detail = await errorDetail(res);
 				const message = actionErrorMessage(target.email, res.status, detail);
 				actionError = message;
-				if (res.status >= 500) {
+				if (!(res.status >= 400 && res.status < 500)) {
 					mutationNeedsRefresh = true;
 					mutationUnconfirmed = true;
 					readError = message;
