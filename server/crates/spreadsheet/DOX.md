@@ -1,4 +1,4 @@
-# Spreadsheet engine slice (C01, #994)
+# Spreadsheet engine slice (C01 #994, C02 #1028)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -7,7 +7,10 @@ it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
 authentication, database, migration, network or runtime-switch dependencies and
 is **not wired into any binary, route or flag**. Its only authority is its
-caller; Drive/version authority and conflict handling remain outside it.
+caller; Drive/version authority and conflict handling remain outside it. C02
+adds the pure in-memory expression parser/evaluator, dependency graph,
+dirty-propagation incremental recalculation, full recalculation, defined-name
+API and relative copy shifting under the same library-only boundary.
 
 The direction is ARCH-043: own the core workbook/reference semantics, use a
 general ZIP/XML primitive (`zip`, `roxmltree`), promise only the explicit
@@ -45,19 +48,24 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   refused). Sheet qualifiers may be unquoted or quoted (with `''` escaping);
   quoted names may contain `!`. 3D (`Sheet1:Sheet3!A1`), external
   (`[Book]Sheet!A1`), structured (`Table1[Col]`) and references to missing
-  sheets are refused. String literals and error literals are skipped. A
-  row/column insert or delete translates cell, range, whole-row and
-  whole-column references (anchors preserved) as described under
-  [Row and column edits and reference semantics](#row-and-column-edits-and-reference-semantics).
-  Formulas are **not evaluated**.
+  sheets are refused. String literals and error literals are skipped by the
+  reference scanner. A row/column insert or delete translates cell, range,
+  whole-row and whole-column references (anchors preserved) as described under
+  [Row and column edits and reference semantics](#row-and-column-edits-and-reference-semantics);
+  copy-paste offsets use [Relative copy shifting](#relative-copy-shifting).
+  C02 parses and evaluates the supported expression profile described under
+  [Formula evaluation and recalculation](#formula-evaluation-and-recalculation-c02-1028);
+  cached `<v>` values from a file are never authoritative calculation inputs.
 - Workbook-scoped `definedNames` are preserved verbatim (raw XML) for
-  non-grid edits. A row/column edit rewrites explicitly sheet-qualified cell
-  and range references inside them (element/attribute order and other names
-  stay; rewritten text is re-escaped), while constants, string literals and
-  names without cell references are untouched. A defined name with an
-  unqualified cell/range reference is sheet-relative in Excel and refuses
-  grid edits (`Unsupported`). Sheet-scoped names (`localSheetId`) are refused
-  at open; names are never copied or evaluated.
+  non-grid edits unless the explicit defined-name API rewrites them. A
+  row/column edit rewrites explicitly sheet-qualified cell and range
+  references inside them (element/attribute order and other names stay;
+  rewritten text is re-escaped), while constants, string literals and names
+  without cell references are untouched. A defined name with an unqualified
+  cell/range reference is sheet-relative in Excel and refuses grid edits
+  (`Unsupported`); evaluation resolves such references against the sheet of
+  the formula that uses the name. Sheet-scoped names (`localSheetId`) are
+  refused at open and by the name API; names are never copied between sheets.
 - Preserved worksheet layout/row details: `sheetPr`, `dimension` (regenerated
   from explicit cells), `sheetViews`, `sheetFormatPr`, `cols`, `mergeCells`,
   `printOptions`, `pageMargins`, `pageSetup`, `headerFooter`, row attributes
@@ -120,6 +128,27 @@ the style table. `Sheet::name()`, `sheet_id()`, `cells()`, `cell(addr)` and
   edits (1-based row/column positions) and translate every formula, merged
   range, column group and defined-name reference they affect. See the
   dedicated section below.
+- `evaluate_cell(sheet, addr) -> Result<CellValue>` computes one cell without
+  trusting `Cell.cached` (literal cells return their stored value; formula
+  cells are evaluated by a full calculation of a clone).
+- `recalculate() -> Result<RecalcReport>` is the explicit full recalculation
+  mode; `recalculate_incremental() -> Result<RecalcReport>` recalculates the
+  dirty closure since the previous calculation (falling back to full on a
+  workbook that has not been calculated yet, including every workbook opened
+  from XLSX). `RecalcReport` reports `total_formulas`, `recalculated`, `dirty`,
+  `cycle_cells: Vec<CellLocation>` and `has_cycles()`; `CellLocation` carries
+  `sheet_index` and `address`.
+- `defined_names() -> Result<Vec<DefinedName>>`, `defined_name(name) ->
+  Result<Option<String>>`, `set_defined_name(name, formula) ->
+  Result<()>` and `remove_defined_name(name) -> Result<bool>` expose the
+  workbook-scoped defined-name table; `validate_defined_name(name)` validates
+  Excel naming rules. These APIs and `Workbook::copy_cells` mark dirty seeds
+  for incremental recalculation.
+- `copy_cells(source_sheet, source_first, source_last, dest_sheet,
+  dest_first) -> Result<()>` atomically copies a rectangular cell range,
+  including literal values, styles and formulas shifted by the destination
+  offset (blank source cells clear destination cells). `shift_formula_references`
+  is the public formula-text half of the copy-offset rewrite.
 
 Names are validated against Excel's rules (1–31 characters, forbidden
 `:\/?*[]`, no leading/trailing apostrophe, non-control). Auto copy names use
@@ -232,6 +261,150 @@ the model, source file or existing destinations.
   recalculate/merge/outline behaviour for these edits is not cross-checked
   against a native build here.
 
+## Formula evaluation and recalculation (C02, #1028)
+
+The expression parser and evaluator live in `eval.rs`, the defined-name
+fragment/API in `names.rs`, and the dependency graph plus full/incremental
+recalculation engine in `recalc.rs`. They are pure in-memory calculations over
+the supported workbook model; no runtime, network or database boundary is
+added.
+
+### Expression syntax and precedence
+
+Formulas are parsed from the stored text (an optional leading `=` is
+normalized). From highest to lowest precedence the profile supports:
+parentheses, unary `+`/`-`, postfix `%` (chainable, dividing by 100), `^`
+(left-associative; unary binds tighter so `-2^2` is `4` and `2^3^2` is `64`),
+`*`/`/`, `+`/`-`, `&` text concatenation and comparisons `= <> < <= > >=`
+(left-associative). Numeric literals must be finite decimal/exponent values;
+text literals use doubled `""` escaping; error literals come from
+`ERROR_LITERALS`; `TRUE`/`FALSE` literals and zero-argument `TRUE()`/`FALSE()`
+are supported. Function calls accept omitted arguments between commas
+(evaluated as empty). Parser and evaluator recursion is bounded to 256
+expression levels; a formula over the bound or with invalid syntax evaluates
+to `#VALUE!` instead of overflowing the stack.
+
+### References, ranges and defined names
+
+Cell references accept relative, absolute and mixed `$` anchors (`A1`, `$A$1`,
+`$A1`, `A$1`), ranges (`A1:B5`), whole-row (`2:4`, `$2:$4`) and whole-column
+(`B:D`, `$B:D`) ranges, unquoted or quoted sheet qualifiers (with `''`
+escaping), and workbook-scoped defined names. A qualifier on the first range
+endpoint applies to the whole range; a range whose endpoints name different
+sheets evaluates to `#REF!`, as does a reference to a missing sheet or a
+shifted out-of-grid target. Named expressions are case-insensitive; unknown
+names and functions produce `#NAME?`. Literal date cells take part in formulas
+as their numeric 1900-system serial.
+
+An unqualified reference inside a defined name resolves against the sheet of
+the formula using the name (the same deterministic caller-sheet context used
+by dependency extraction), while qualified references keep their sheet target.
+Defined-name recursion is detected and yields `#CYCLE!`; it never recurses
+without bound.
+
+### Value typing, coercion and errors
+
+A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
+`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
+level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
+because dynamic arrays, spill and implicit intersection are outside the
+profile. Errors propagate left to right for binary operators and in argument
+order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
+the selected/failed arguments as needed.
+
+- Arithmetic (`+ - * / ^` and unary `+/-`, `%`) coerces empty to 0, booleans to
+  1/0, and text to a trimmed finite decimal/exponent number (including an
+  optional trailing `%`); non-numeric text yields `#VALUE!`. Division by zero
+  and `0` raised to a negative exponent yield `#DIV/0!`; negative bases with
+  fractional exponents and non-finite results yield `#NUM!`.
+- Concatenation (`&`) coerces empty to `""`, numbers to their shortest Rust
+  decimal display, and booleans to `TRUE`/`FALSE`; errors propagate.
+- Comparisons rank types Number < Text < Boolean; text compares
+  case-insensitively; empty is coerced to the other operand's type (0, `""`,
+  `FALSE`) for comparison; errors propagate. `#NULL!` is supported as a literal
+  error value (no intersection operator is parsed).
+- Canonical errors are the literals in `value.rs`: `#NULL!`, `#DIV/0!`,
+  `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A`, the other supported error
+  literals, and the engine's synthetic `#CYCLE!` for circular dependencies.
+  `#CYCLE!` is written as a supported cached error literal for deterministic
+  round trips; it is not a native Excel error code.
+
+Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+`COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
+`MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
+`LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
+`ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges ignores empty, text and
+boolean items; direct scalar arguments use the coercion rules above (`COUNT`
+counts direct booleans and numeric text while ignoring text/boolean items
+inside ranges, and direct errors propagate). This is a small core set for
+workbook-behaviour tests; the X series owns full
+per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+
+### Defined-name API
+
+`Workbook::{defined_names, defined_name, set_defined_name,
+remove_defined_name}` expose workbook-scoped defined names; sheet-scoped
+(`localSheetId`) names remain refused. `validate_defined_name` enforces Excel's
+naming shape (1–255 characters; starts with a letter, `_` or `\`; remaining
+letters/digits/`_`/`.`/`\`; not `TRUE`/`FALSE`; not an A1 cell reference;
+XML-safe) and `set_defined_name` validates the formula length, XML safety and
+sheet qualifiers before mutation. Lookups and updates are case-insensitive and
+keep the authored entry spelling and unrelated unqualified attributes in
+original order. Updating an existing name changes only its formula text;
+adding/removing entries serializes a canonical `<definedNames>` fragment
+(comments/processing instructions and namespaced attributes are refused rather
+than dropped, and removing the last name removes the element). Failed name
+edits leave the workbook unchanged.
+
+### Relative copy shifting
+
+`shift_formula_references(formula, row_offset, column_offset)` shifts relative
+reference axes while preserving `$` anchors, sheet qualifiers, string/error
+literals, function names and defined-name identifiers. If either endpoint of a
+range or the referenced cell leaves the worksheet grid, the whole qualified
+token becomes `#REF!`. Whole-row ranges shift only on the row axis and
+whole-column ranges only on the column axis, honoring each endpoint's anchor.
+A zero offset returns the validated formula unchanged. Spill references
+(`A1#`), R1C1-shaped identifiers and ranges whose endpoints name different
+sheets return `Error::Unsupported`.
+
+`Workbook::copy_cells` snapshots the source rectangle before writing, copies
+literal values, cell styles and formulas (with formula caches cleared and
+relative references shifted by the destination offset), clears destination
+cells corresponding to blank source cells, and validates reversed source
+ranges, grid overflow and the formula length limit atomically. It copies cells
+only; merges, column definitions, rows' layout attributes and other objects
+are not duplicated into the destination. Copies mark destination cells dirty
+for incremental recalculation; sheet copy remains governed by its existing
+qualifier-rewrite contract.
+
+### Dependency graph and incremental recalculation
+
+Every formula cell is a graph node whose dependencies are extracted from its
+parsed AST: single cells, cell ranges, whole-row/whole-column ranges,
+cross-sheet references and defined names expanded transitively in the caller
+sheet context. Reverse maps track single-cell dependencies, range containment
+and case-folded name use. Mutations add dirty seeds: `set_cell_value`,
+`set_formula`, `clear_cell`, changed/removed defined names, destination cells
+of `copy_cells`, copied formula cells of `copy_sheet`, and translated formula
+cells plus changed defined names on grid edits. Pending dirty seeds are moved
+or dropped with row/column edits, shifted on worksheet insert and remapped on
+worksheet move; if a pending seed cannot fit after a grid edit the engine
+falls back to a full recalculation.
+
+`recalculate_incremental` propagates seeds forward through formula dependents
+and evaluates only the dirty closure in Kahn topological order; clean formula
+cells keep their previously computed results. A workbook that has not yet
+been calculated (including every workbook opened from XLSX) treats every
+formula as dirty on the first run, so stale file caches can never satisfy a
+dependency. `recalculate` always marks every formula cell dirty. Nodes that
+cannot be ordered (self-reference, multi-cell cycle, cross-sheet cycle,
+defined-name cycle) and their affected downstream nodes deterministically
+receive `#CYCLE!`; `RecalcReport::cycle_cells` lists them in workbook order.
+Breaking a cycle seeds the changed cell/name and the same topological run
+recomputes the recovered chain. Each recalculation overwrites `Cell.cached`
+with the real result and retains computed caches on the next save.
+
 ## Values, dates and formats
 
 Dates use the Excel 1900 system: serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
@@ -256,8 +429,14 @@ are not represented by `cell_format` and are not set by `CellFormat`.
 
 ## Formula caches and recalculation handoff
 
-`Cell.value` is a literal (or `Empty` on a formula cell). `Cell.cached` is the
-file's cached formula result and is never treated as a calculated value.
+`Cell.value` is a literal (or `Empty` on a formula cell). `Cell.cached` carries
+the file's cached formula result until the engine calculates the cell, and the
+engine's computed result afterwards. A `<v>` cache read from XLSX is never
+treated as authoritative: `evaluate_cell` and both recalculation modes ignore
+it as an input, and `recalculate`/`recalculate_incremental` overwrite it with
+the true result. Only a workbook's first calculation is always full (its
+`has_calculated` state starts false on open), so stale file caches cannot
+satisfy dependencies during incremental work either.
 
 - Clean save (no value/formula edit): caches and `calcPr` are preserved.
 - Formatting or active-sheet edits: caches and `calcPr` are preserved.
@@ -272,9 +451,17 @@ file's cached formula result and is never treated as a calculated value.
   attributes) instead of silently dropping it, so a reopen followed by save
   cannot lose a pending recalculation while caches are absent. It still keeps
   existing caches when no value/formula/grid edit happened.
-- The engine never calculates. A consumer that needs values must recalculate;
-  `cached` is absent after an edit-induced save. This is the C01 slice's
-  explicit boundary, not a calculation result.
+- `recalculate` / `recalculate_incremental` compute results in memory, replace
+  `Cell.cached` for the evaluated cells, and clear the pending cache-drop flag
+  so a subsequent save writes the computed caches (with `fullCalcOnLoad`
+  preserved if a prior edit had requested it). An edit followed by save
+  without a recalculation still omits formula caches and requests
+  recalculation, matching C01.
+- Deliberately stale or wrong XLSX `<v>` values must never override a
+  recalculation result. Tests poison caches in independent fixtures and in
+  saved packages, verify `evaluate_cell` ignores them, and compare incremental,
+  full and save-reopen recalculation cell by cell (formula text, value/type,
+  cached result and error).
 
 On write, literal `Date` cells require a date format and literal `Number`
 cells require a non-date format (the setters maintain this invariant). Formula
@@ -334,24 +521,32 @@ cargo fmt -p setjoin-spreadsheet -- --check
 ```
 
 The suite has unit tests (addresses, 1900 dates, format classification,
-formula scanner/rewriter/translator, grid range arithmetic, defined-name/
-merge/column-group fragment rewriting, styles, XML helpers), integration tests
-(`tests/roundtrip.rs`, `tests/grid_edits.rs`, `tests/safety.rs`) and
-deterministic `proptest` properties in `src/proptest_test.rs` (256 cases,
-fixed seed, `failure_persistence: None`; `check-proptest-admission.sh`
-requires this crate). The current suite is 37 unit tests (including 8 proptest
-properties), 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 80 passed, 0
-failed, 0 ignored; doc-tests 0. Round-trip tests assert values/types, formats,
-active sheet, formula caches and full snapshots across save/reopen, and inspect
-raw parts for layout, defined names and recalculation flags. `grid_edits` uses
-the independent `grid_edit_workbook.xlsx` fixture to assert row/column
-insert/delete translation for single references, ranges, anchors, whole-row/
-column ranges, cross-sheet and quoted qualifiers, literals, functions,
-defined names, merges, column groups and row attributes, plus refusal/
-atomicity/overflow/no-clobber cases. Safety tests assert refusal and unchanged
-originals. The independent `openpyxl` read of saved output is a workstream
-evidence step, not a checked-in test; it does not establish native Excel
-reopen.
+formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
+coercion, defined-name parsing/validation, dependency graph dirty transforms,
+grid range arithmetic, merge/column-group fragment rewriting, styles, XML
+helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
+`tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
+properties in `src/proptest_test.rs` (256 cases, fixed seed,
+`failure_persistence: None`; `check-proptest-admission.sh` requires this
+crate). The current suite is 97 unit tests (including 11 proptest properties),
+9 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 149
+passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+values/types, formats, active sheet, formula caches and full snapshots across
+save/reopen, and inspect raw parts for layout, defined names and recalculation
+flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
+assert row/column insert/delete translation for single references, ranges,
+anchors, whole-row/column ranges, cross-sheet and quoted qualifiers, literals,
+functions, defined names, merges, column groups and row attributes, plus
+refusal/atomicity/overflow/no-clobber cases. `formula_recalc` covers operator
+precedence, absolute/relative/mixed/cross-sheet/named references, strict
+coercion and error propagation, deliberately stale/poisoned `<v>` caches,
+incremental vs full vs save-reopen cell-by-cell comparison (formula text,
+value/type, cached result and error), cross-sheet row insertion and
+row/column deletion with `#REF!`, copy-paste offsets, defined-name updates and
+deterministic single/cross-sheet/named cycles. Safety tests assert refusal and
+unchanged originals. The independent `openpyxl` read of saved output is a
+workstream evidence step, not a checked-in test; it does not establish native
+Excel reopen.
 
 Run from the repository root (WSL bash):
 
@@ -370,40 +565,53 @@ bash scripts/guards/check-agent-docs.sh
   that. Excel's exact reference/merge/column-group adjustment for row/column
   insert/delete is implemented from the documented rules here and is not
   cross-checked against a native build.
-- **Formula calculation, dynamic arrays, recalculation parity and date locale
-  behavior** are out of scope (C01 only carries references). Cached values are
-  deliberately absent after value or grid edits; do not report them as
-  recalculated.
+- **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
+  C02's evaluator is a synthetic-tested profile, not a full Excel engine.
+  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
+  range in scalar context is `#VALUE!`); the built-in function set is a small
+  core subset and the X series owns full per-function semantics; volatile
+  functions, locale/date formatting parity, Excel's General-format text
+  rendering for numbers, complex-currency/accounting rounding and array
+  results are not implemented. `#CYCLE!` is the engine's deterministic
+  synthetic cycle error rather than native Excel circular-reference behaviour.
+  Row/column edit, copy offset and dependency rules are implemented from the
+  documented profile and are not cross-checked against a native build.
 - Refused outside this slice: shared/array formulas, sheet rename/delete,
-  defined-name copying (sheet copy) and creation, rich text, comments,
-  charts/drawings, tables/pivots, autofilters, data validation/conditional
-  formatting, protection, macros, external links, `calcChain`, 1904 dates,
-  custom XML/metadata parts, hidden sheets, templates and non-canonical package
-  layouts. Grid edits additionally refuse spill (`A1#`) and R1C1-shaped
-  references, ranges spanning different sheets on an edited sheet, defined
-  names with unqualified cell/range references, `mergeCell` attributes beyond
-  `ref`, and `<col>` definitions without valid `min`/`max`; each refusal leaves
-  the model and original untouched. Real Excel-authored files usually contain
-  some of the refused objects and are therefore refused until a later slice
-  explicitly adds them; the caller keeps the original.
+  defined-name copying (sheet copy), sheet-scoped defined names, rich text,
+  comments, charts/drawings, tables/pivots, autofilters, data
+  validation/conditional formatting, protection, macros, external links,
+  `calcChain`, 1904 dates, custom XML/metadata parts, hidden sheets, templates
+  and non-canonical package layouts. Grid edits additionally refuse spill
+  (`A1#`) and R1C1-shaped references, ranges spanning different sheets on an
+  edited sheet, defined names with unqualified cell/range references,
+  `mergeCell` attributes beyond `ref`, and `<col>` definitions without valid
+  `min`/`max`; copy shifting refuses spill/R1C1 and mixed-sheet ranges. Each
+  refusal leaves the model and original untouched. Real Excel-authored files
+  usually contain some of the refused objects and are therefore refused until
+  a later slice explicitly adds them; the caller keeps the original.
 - ZIP metadata/compression, `docProps`/theme bytes (except app stale-title
   guard) and unused shared strings are not preserved as authored; shared
   strings and `dimension` are regenerated, `spans` is dropped, and inline
   strings become shared strings. On grid edits, rewritten merged-range and
   column-group fragments are rebuilt with their supported attributes (the
   original is kept verbatim when nothing in that fragment changes) and
-  rewritten defined-name text is re-escaped. These are documented
+  rewritten defined-name text is re-escaped. Adding/removing a defined name
+  through the name API serializes a canonical `<definedNames>` fragment
+  (comments/processing instructions and namespaced attributes are refused
+  instead of silently dropped). `copy_cells` duplicates cell values, styles
+  and shifted formulas only; worksheet layout, merges, column groups and
+  row-layout attributes are not copied. These are documented
   content-preserving normalizations, not byte-identical round trips.
 - No runtime wiring, HTTP/Drive version handoff, P01 read-only triage UX,
   persistence, concurrency or authentication is included; those need their
   owning owners' approval. The pure crate has no I/O beyond explicit
   `open`/`save_new` paths.
 
-Next owner actions: (1) review the profile and semantics against C01/Excel
-LTSC 2024 on the approved isolated reference environment; (2) decide whether to
+Next owner actions: (1) review the C01/C02 profile and formulas against
+Excel LTSC 2024 on the approved isolated reference environment with poisoned
+caches, row insertion, cross-sheet names and copy-paste; (2) decide whether to
 keep the append-only style table and cache-handoff contract; (3) wire a Drive
 version writer around `save_new` only in a separately approved slice; (4) add
-the next explicit unsupported object families based on real qualification
-evidence; (5) qualify the grid-edit reference rules against native Excel and
-decide whether sheet rename/delete, defined-name creation or formula evaluation
-comes next.
+the next explicit unsupported object families (and the X-series function
+library) based on real qualification evidence; (5) qualify grid-edit/copy
+reference rules and dynamic-array/spill behaviour against native Excel.

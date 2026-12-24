@@ -4,6 +4,10 @@ use crate::date::ExcelDate;
 use crate::error::{Error, Result};
 
 /// Error literals this slice is willing to carry, copy and write back.
+///
+/// `#CYCLE!` is the calculation engine's canonical deterministic error for
+/// circular formula or defined-name dependencies; it is not a native Excel
+/// error literal.
 pub(crate) const ERROR_LITERALS: &[&str] = &[
     "#NULL!",
     "#DIV/0!",
@@ -19,6 +23,7 @@ pub(crate) const ERROR_LITERALS: &[&str] = &[
     "#UNKNOWN!",
     "#CONNECT!",
     "#BUSY!",
+    "#CYCLE!",
 ];
 
 /// Maximum cell text length in UTF-16 code units (the Excel cell limit).

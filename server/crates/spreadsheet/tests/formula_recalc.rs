@@ -1,0 +1,1359 @@
+//! C02 formula evaluation, dependency-driven incremental recalculation,
+//! stale-cache override and cross-sheet round-trip integration tests.
+//!
+//! Synthetic fixtures and small workbooks built through the public API only.
+
+mod support;
+
+use setjoin_spreadsheet::{CellLocation, CellValue, Error, ExcelDate, Workbook};
+use support::{a1, fixture, replace_part_text, xlsx_entries};
+
+#[derive(Clone, Debug, PartialEq)]
+struct CellSnapshot {
+    sheet_index: usize,
+    address: String,
+    formula: Option<String>,
+    value: CellValue,
+    cached: Option<CellValue>,
+    style: Option<u32>,
+}
+
+fn workbook_snapshot(workbook: &Workbook) -> Vec<CellSnapshot> {
+    let mut snapshot = Vec::new();
+    for (sheet_index, sheet) in workbook.sheets().iter().enumerate() {
+        for (address, cell) in sheet.cells() {
+            snapshot.push(CellSnapshot {
+                sheet_index,
+                address: address.to_a1(),
+                formula: cell.formula.clone(),
+                value: cell.value.clone(),
+                cached: cell.cached.clone(),
+                style: cell.style,
+            });
+        }
+    }
+    snapshot
+}
+
+fn assert_cells_equal(left: &Workbook, right: &Workbook, label: &str) {
+    let left_snapshot = workbook_snapshot(left);
+    let right_snapshot = workbook_snapshot(right);
+    assert_eq!(
+        left_snapshot.len(),
+        right_snapshot.len(),
+        "{label}: cell count differs"
+    );
+    for (actual, expected) in left_snapshot.iter().zip(right_snapshot.iter()) {
+        assert_eq!(
+            actual, expected,
+            "{label}: mismatch at sheet {} {}",
+            actual.sheet_index, actual.address
+        );
+    }
+    // After recalculation, every formula cell's stored cache must equal a
+    // fresh cache-free evaluation of the same cell.
+    for (sheet_index, sheet) in left.sheets().iter().enumerate() {
+        for (address, cell) in sheet.cells() {
+            if cell.formula.is_some() {
+                let computed = left
+                    .evaluate_cell(sheet_index, address)
+                    .expect("cell evaluation must succeed");
+                assert_eq!(
+                    cell.cached.as_ref(),
+                    Some(&computed),
+                    "{label}: cached result differs from fresh evaluation at sheet \
+                     {sheet_index} {address}"
+                );
+            }
+        }
+    }
+}
+
+fn cached(workbook: &Workbook, sheet_index: usize, address: &str) -> Option<CellValue> {
+    workbook
+        .cell(sheet_index, a1(address))
+        .and_then(|cell| cell.cached.clone())
+}
+
+fn cached_number(workbook: &Workbook, sheet_index: usize, address: &str, expected: f64) {
+    assert_eq!(
+        cached(workbook, sheet_index, address),
+        Some(CellValue::Number(expected)),
+        "cached number at sheet {sheet_index} {address}"
+    );
+}
+
+fn cached_text(workbook: &Workbook, sheet_index: usize, address: &str, expected: &str) {
+    assert_eq!(
+        cached(workbook, sheet_index, address),
+        Some(CellValue::Text(expected.to_owned())),
+        "cached text at sheet {sheet_index} {address}"
+    );
+}
+
+fn cached_error(workbook: &Workbook, sheet_index: usize, address: &str, expected: &str) {
+    assert_eq!(
+        cached(workbook, sheet_index, address),
+        Some(CellValue::Error(expected.to_owned())),
+        "cached error at sheet {sheet_index} {address}"
+    );
+}
+
+#[test]
+fn formula_precedence_and_coercion_round_trip_through_recalculation() {
+    let mut workbook = Workbook::with_sheet_name("Calc").expect("workbook");
+    let set_value = |workbook: &mut Workbook, address: &str, value: CellValue| {
+        workbook
+            .set_cell_value(0, a1(address), value)
+            .unwrap_or_else(|error| panic!("set {address}: {error}"));
+    };
+    set_value(&mut workbook, "A1", CellValue::Number(2.0));
+    set_value(&mut workbook, "A2", CellValue::Number(3.0));
+    set_value(&mut workbook, "A3", CellValue::Text("4".into()));
+    set_value(&mut workbook, "A5", CellValue::Boolean(true));
+    set_value(
+        &mut workbook,
+        "A6",
+        CellValue::Date(ExcelDate::from_ymd(2026, 12, 23).expect("date")),
+    );
+    let formulas = [
+        ("B1", "=1+2*3", CellValue::Number(7.0)),
+        ("B2", "=(1+2)*3", CellValue::Number(9.0)),
+        ("B3", "=-2^2", CellValue::Number(4.0)),
+        ("B4", "=2^3^2", CellValue::Number(64.0)),
+        ("B5", "=50%", CellValue::Number(0.5)),
+        ("B6", "=1+2&3", CellValue::Text("33".into())),
+        ("B7", "=1<2", CellValue::Boolean(true)),
+        ("B8", "=A3+1", CellValue::Number(5.0)),
+        ("B9", "=A1/A2", CellValue::Number(2.0 / 3.0)),
+        ("B10", "=A4+1", CellValue::Number(1.0)),
+        ("B11", "=A5+1", CellValue::Number(2.0)),
+        ("B12", "=1/0", CellValue::Error("#DIV/0!".into())),
+        ("B13", "=#N/A", CellValue::Error("#N/A".into())),
+        ("B14", "=UNKNOWNFRAME", CellValue::Error("#NAME?".into())),
+        ("B15", "=1&TRUE", CellValue::Text("1TRUE".into())),
+        ("B16", "=SUM(A1:A3)", CellValue::Number(5.0)),
+        ("B17", "=IF(A1>0,10,1/0)", CellValue::Number(10.0)),
+        ("B18", "=A6+1", CellValue::Number(46_380.0)),
+        ("B19", "=1+", CellValue::Error("#VALUE!".into())),
+    ];
+    for (address, formula, _) in &formulas {
+        workbook
+            .set_formula(0, a1(address), formula)
+            .unwrap_or_else(|error| panic!("set formula {address}: {error}"));
+    }
+    // Before recalculation formula cells have no trusted computed result.
+    assert_eq!(cached(&workbook, 0, "B1"), None);
+    assert_eq!(
+        workbook.evaluate_cell(0, a1("B1")).expect("evaluate"),
+        CellValue::Number(7.0)
+    );
+    assert!(
+        workbook.evaluate_cell(99, a1("A1")).is_err(),
+        "invalid sheet index must be an error"
+    );
+    let report = workbook.recalculate().expect("recalculate");
+    assert_eq!(report.total_formulas, formulas.len());
+    assert_eq!(report.recalculated, formulas.len());
+    assert_eq!(report.dirty, formulas.len());
+    assert!(!report.has_cycles());
+    for (address, _, expected) in &formulas {
+        assert_eq!(
+            cached(&workbook, 0, address),
+            Some(expected.clone()),
+            "{address}"
+        );
+    }
+
+    let bytes = workbook
+        .to_bytes()
+        .expect("serialize recalculated workbook");
+    let entries = xlsx_entries(&bytes);
+    let sheet = std::str::from_utf8(&entries["xl/worksheets/sheet1.xml"]).expect("utf8");
+    assert!(sheet.contains("<c r=\"B1\"><f>1+2*3</f><v>7</v></c>"));
+    assert!(sheet.contains("<c r=\"B12\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>"));
+
+    let reopened = Workbook::from_bytes(&bytes).expect("reopen recalculated workbook");
+    assert_eq!(
+        cached(&reopened, 0, "B1"),
+        Some(CellValue::Number(7.0)),
+        "computed caches are persisted by save"
+    );
+    let mut reopened_recalc = Workbook::from_bytes(&bytes).expect("reopen for full recalculation");
+    let report = reopened_recalc
+        .recalculate()
+        .expect("full recalc after reopen");
+    assert_eq!(report.total_formulas, formulas.len());
+    assert_eq!(report.recalculated, formulas.len());
+    assert_cells_equal(
+        &workbook,
+        &reopened_recalc,
+        "precedence full vs reopen recalc",
+    );
+}
+
+#[test]
+fn stale_caches_in_grid_fixture_are_ignored_and_incremental_matches_full_and_reopen() {
+    let mut workbook =
+        Workbook::open(fixture("grid_edit_workbook.xlsx")).expect("open grid fixture");
+
+    // The independent fixture deliberately carries wrong cached results.
+    assert_eq!(
+        cached(&workbook, 0, "C2"),
+        Some(CellValue::Number(40.0)),
+        "fixture cache for C2 is deliberately stale (true value is 100)"
+    );
+    assert_eq!(
+        cached(&workbook, 0, "D3"),
+        Some(CellValue::Number(14.0)),
+        "fixture cache for D3 is deliberately stale (true value is 40)"
+    );
+    assert_eq!(
+        cached(&workbook, 1, "A3"),
+        Some(CellValue::Number(40.0)),
+        "fixture cache for Data!A3 is deliberately stale (true value is 100)"
+    );
+
+    // Evaluation and recalculation ignore the file caches.
+    assert_eq!(
+        workbook.evaluate_cell(0, a1("C2")).expect("evaluate C2"),
+        CellValue::Number(100.0)
+    );
+    assert_eq!(
+        workbook.evaluate_cell(0, a1("D3")).expect("evaluate D3"),
+        CellValue::Number(40.0)
+    );
+    assert_eq!(
+        cached(&workbook, 0, "C2"),
+        Some(CellValue::Number(40.0)),
+        "evaluate_cell must not mutate the cache"
+    );
+
+    // The first incremental call on an opened workbook must perform a full
+    // calculation (no stale cache may satisfy any formula).
+    let first_report = workbook
+        .recalculate_incremental()
+        .expect("initial incremental recalculation");
+    assert_eq!(first_report.total_formulas, 29);
+    assert_eq!(first_report.dirty, 29);
+    assert_eq!(first_report.recalculated, 29);
+    assert!(!first_report.has_cycles());
+    cached_number(&workbook, 0, "C2", 100.0);
+    cached_number(&workbook, 0, "D3", 40.0);
+    cached_number(&workbook, 1, "A3", 100.0);
+    cached_number(&workbook, 1, "C1", 210.0);
+    cached_text(&workbook, 0, "D4", "Alpha!");
+    cached_text(&workbook, 1, "B4", "Grid!A1");
+
+    // Compare incremental vs explicit full recalculation cell by cell.
+    let mut full = workbook.clone();
+    let full_report = full.recalculate().expect("full recalculation");
+    assert_eq!(full_report.total_formulas, 29);
+    assert_eq!(full_report.recalculated, 29);
+    assert_eq!(full_report.dirty, 29);
+    assert!(!full_report.has_cycles());
+    assert_cells_equal(&workbook, &full, "grid incremental vs full");
+
+    // Save -> reopen -> recalculate must produce the same cell results.
+    let bytes = workbook.to_bytes().expect("serialize recalculated grid");
+    let entries = xlsx_entries(&bytes);
+    let sheet1 = std::str::from_utf8(&entries["xl/worksheets/sheet1.xml"]).expect("utf8");
+    assert!(sheet1.contains("<c r=\"C2\"><f>SUM(B2:B5)</f><v>100</v></c>"));
+    assert!(sheet1.contains("<c r=\"D3\"><f>'Data'!B2*2</f><v>40</v></c>"));
+    let reopened = Workbook::from_bytes(&bytes).expect("reopen computed grid");
+    assert_eq!(cached(&reopened, 0, "C2"), Some(CellValue::Number(100.0)));
+    assert_cells_equal(&workbook, &reopened, "grid saved vs reopened");
+    let mut reopened_recalc = Workbook::from_bytes(&bytes).expect("reopen for recalculation");
+    let reopen_report = reopened_recalc
+        .recalculate()
+        .expect("reopen full recalculation");
+    assert_eq!(reopen_report.total_formulas, 29);
+    assert_cells_equal(
+        &workbook,
+        &reopened_recalc,
+        "grid incremental vs reopen recalc",
+    );
+
+    // Edit one input; incremental recalculation must only evaluate the dirty
+    // closure (14 of 29 formulas) while all descendants update.
+    workbook
+        .set_cell_value(0, a1("B3"), CellValue::Number(200.0))
+        .expect("edit B3");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental recalculation after edit");
+    assert_eq!(report.total_formulas, 29);
+    assert_eq!(report.dirty, 14);
+    assert_eq!(report.recalculated, 14);
+    assert!(!report.has_cycles());
+    cached_number(&workbook, 0, "C2", 280.0);
+    cached_number(&workbook, 0, "C3", 210.0);
+    cached_number(&workbook, 0, "C4", 240.0);
+    cached_number(&workbook, 0, "C6", 280.0);
+    cached_number(&workbook, 0, "D3", 400.0);
+    cached_number(&workbook, 0, "D5", 240.0);
+    cached_number(&workbook, 0, "D7", 240.0);
+    assert_eq!(
+        cached(&workbook, 0, "E3"),
+        Some(CellValue::Text("A1".to_owned())),
+        "E3 is a text branch"
+    );
+    cached_number(&workbook, 1, "A2", 280.0);
+    // `Data!B1` is the bare formula `Total`; a multi-cell range in scalar
+    // context is outside the dynamic-array profile and yields #VALUE!.
+    cached_error(&workbook, 1, "B1", "#VALUE!");
+    cached_number(&workbook, 1, "B2", 200.0);
+    cached_number(&workbook, 1, "C1", 390.0);
+    cached_number(&workbook, 1, "A3", 280.0);
+    cached_error(&workbook, 1, "A6", "#VALUE!");
+    // Untouched clean formula formulas keep their computed caches.
+    cached_number(&workbook, 0, "E2", 1.0);
+    cached_number(&workbook, 0, "E1", 0.0);
+
+    let mut full_after_edit = workbook.clone();
+    let full_after_edit_report = full_after_edit.recalculate().expect("full after edit");
+    assert_eq!(full_after_edit_report.total_formulas, 29);
+    assert_eq!(full_after_edit_report.recalculated, 29);
+    assert_cells_equal(
+        &workbook,
+        &full_after_edit,
+        "grid after edit incremental vs full",
+    );
+    let bytes_after_edit = workbook.to_bytes().expect("serialize after edit");
+    let mut reopened_after_edit =
+        Workbook::from_bytes(&bytes_after_edit).expect("reopen after edit");
+    let reopen_after_edit_report = reopened_after_edit
+        .recalculate()
+        .expect("reopen recalc after edit");
+    assert_eq!(reopen_after_edit_report.total_formulas, 29);
+    assert_cells_equal(
+        &workbook,
+        &reopened_after_edit,
+        "grid after edit incremental vs reopen recalc",
+    );
+
+    // A second incremental run with no pending edits recalculates nothing.
+    let noop = workbook
+        .recalculate_incremental()
+        .expect("no-op incremental recalculation");
+    assert_eq!(noop.total_formulas, 29);
+    assert_eq!(noop.dirty, 0);
+    assert_eq!(noop.recalculated, 0);
+    assert!(!noop.has_cycles());
+}
+
+#[test]
+fn poisoned_xlsx_stale_caches_never_override_recalculation_results() {
+    let fixture_workbook =
+        Workbook::open(fixture("grid_edit_workbook.xlsx")).expect("open grid fixture");
+    let mut baseline = fixture_workbook.clone();
+    baseline.recalculate().expect("baseline full recalculation");
+    let bytes = baseline.to_bytes().expect("baseline bytes");
+
+    let poisoned = replace_part_text(&bytes, "xl/worksheets/sheet1.xml", |xml| {
+        xml.replace(
+            "<c r=\"C2\"><f>SUM(B2:B5)</f><v>100</v></c>",
+            "<c r=\"C2\"><f>SUM(B2:B5)</f><v>999</v></c>",
+        )
+        .replace(
+            "<c r=\"D3\"><f>'Data'!B2*2</f><v>40</v></c>",
+            "<c r=\"D3\"><f>'Data'!B2*2</f><v>-7</v></c>",
+        )
+    });
+    let poisoned = replace_part_text(&poisoned, "xl/worksheets/sheet2.xml", |xml| {
+        xml.replace(
+            "<c r=\"A3\"><f>Grid!C2</f><v>100</v></c>",
+            "<c r=\"A3\"><f>Grid!C2</f><v>-5</v></c>",
+        )
+    });
+    assert_ne!(poisoned, bytes, "poisoning must change the package");
+
+    let mut reopened = Workbook::from_bytes(&poisoned).expect("open poisoned package");
+    assert_eq!(cached(&reopened, 0, "C2"), Some(CellValue::Number(999.0)));
+    assert_eq!(cached(&reopened, 0, "D3"), Some(CellValue::Number(-7.0)));
+    assert_eq!(cached(&reopened, 1, "A3"), Some(CellValue::Number(-5.0)));
+    assert_eq!(
+        reopened.evaluate_cell(0, a1("C2")).expect("evaluate C2"),
+        CellValue::Number(100.0)
+    );
+    assert_eq!(
+        reopened.evaluate_cell(0, a1("D3")).expect("evaluate D3"),
+        CellValue::Number(40.0)
+    );
+    assert_eq!(
+        reopened
+            .evaluate_cell(1, a1("A3"))
+            .expect("evaluate Data!A3"),
+        CellValue::Number(100.0)
+    );
+    // The stale caches are still in place until recalculation overwrites them.
+    assert_eq!(cached(&reopened, 0, "C2"), Some(CellValue::Number(999.0)));
+
+    let report = reopened
+        .recalculate_incremental()
+        .expect("incremental recalculation over poisoned caches");
+    assert_eq!(report.total_formulas, 29);
+    assert_eq!(report.dirty, 29);
+    assert_eq!(report.recalculated, 29);
+    assert!(!report.has_cycles());
+    cached_number(&reopened, 0, "C2", 100.0);
+    cached_number(&reopened, 0, "D3", 40.0);
+    cached_number(&reopened, 1, "A3", 100.0);
+    assert_cells_equal(&baseline, &reopened, "poisoned vs baseline after recalc");
+
+    let repaired_bytes = reopened.to_bytes().expect("serialize repaired package");
+    let entries = xlsx_entries(&repaired_bytes);
+    let sheet1 = std::str::from_utf8(&entries["xl/worksheets/sheet1.xml"]).expect("utf8");
+    assert!(sheet1.contains("<c r=\"C2\"><f>SUM(B2:B5)</f><v>100</v></c>"));
+    assert!(!sheet1.contains("<v>999</v>"));
+    let sheet2 = std::str::from_utf8(&entries["xl/worksheets/sheet2.xml"]).expect("utf8");
+    assert!(sheet2.contains("<c r=\"A3\"><f>Grid!C2</f><v>100</v></c>"));
+    assert!(!sheet2.contains("<v>-5</v>"));
+
+    let mut reopened_again =
+        Workbook::from_bytes(&repaired_bytes).expect("reopen repaired package");
+    let full = reopened_again
+        .recalculate()
+        .expect("full recalculation of repaired package");
+    assert_eq!(full.total_formulas, 29);
+    assert_cells_equal(&baseline, &reopened_again, "repaired reopen vs baseline");
+
+    // A clean incremental run after repair has no dirty formulas.
+    let noop = reopened_again
+        .recalculate_incremental()
+        .expect("no-op incremental after repair");
+    assert_eq!(noop.recalculated, 0);
+    assert_eq!(noop.dirty, 0);
+}
+
+#[test]
+fn monthly_report_insert_rows_compares_incremental_full_and_reopen() {
+    let mut workbook = Workbook::with_sheet_name("Summary").expect("workbook");
+    workbook.add_sheet("Data Set").expect("Data Set");
+    workbook.add_sheet("Notes").expect("Notes");
+    workbook
+        .set_cell_value(1, a1("A1"), CellValue::Text("Item".into()))
+        .expect("A1");
+    workbook
+        .set_cell_value(1, a1("B1"), CellValue::Text("Amount".into()))
+        .expect("B1");
+    for (address, amount) in [("B2", 100.0), ("B3", 200.0), ("B4", 300.0)] {
+        workbook
+            .set_cell_value(1, a1(address), CellValue::Number(amount))
+            .expect("amount");
+    }
+    let summary_formulas = [
+        ("A2", "=SUM('Data Set'!$B$2:$B$4)"),
+        ("A3", "=ROUND(SUM('Data Set'!$B$2:$B$4)*0.1,2)"),
+        ("A4", "=COUNT('Data Set'!$B$2:$B$4)"),
+        ("A5", "='Data Set'!$B$2+'Data Set'!$B$3"),
+        ("A6", "=IF(A2>0,\"ok\",\"bad\")"),
+        ("A7", "=SUM(Revenue)*2"),
+    ];
+    for (address, formula) in summary_formulas {
+        workbook
+            .set_formula(0, a1(address), formula)
+            .expect("summary formula");
+    }
+    workbook
+        .set_defined_name("Revenue", "'Data Set'!$B$2:$B$4")
+        .expect("Revenue name");
+    workbook
+        .set_formula(2, a1("A1"), "=1+1")
+        .expect("Notes formula");
+    workbook.recalculate().expect("initial calculation");
+    cached_number(&workbook, 0, "A2", 600.0);
+    cached_number(&workbook, 0, "A3", 60.0);
+    cached_number(&workbook, 0, "A4", 3.0);
+    cached_number(&workbook, 0, "A5", 300.0);
+    cached_text(&workbook, 0, "A6", "ok");
+    cached_number(&workbook, 0, "A7", 1200.0);
+    cached_number(&workbook, 2, "A1", 2.0);
+
+    let bytes = workbook.to_bytes().expect("monthly bytes");
+    let poisoned = replace_part_text(&bytes, "xl/worksheets/sheet1.xml", |xml| {
+        xml.replace(
+            "<c r=\"A2\"><f>SUM('Data Set'!$B$2:$B$4)</f><v>600</v></c>",
+            "<c r=\"A2\"><f>SUM('Data Set'!$B$2:$B$4)</f><v>99999</v></c>",
+        )
+        .replace(
+            "<c r=\"A3\"><f>ROUND(SUM('Data Set'!$B$2:$B$4)*0.1,2)</f><v>60</v></c>",
+            "<c r=\"A3\"><f>ROUND(SUM('Data Set'!$B$2:$B$4)*0.1,2)</f><v>-1</v></c>",
+        )
+    });
+    let poisoned = replace_part_text(&poisoned, "xl/worksheets/sheet3.xml", |xml| {
+        xml.replace(
+            "<c r=\"A1\"><f>1+1</f><v>2</v></c>",
+            "<c r=\"A1\"><f>1+1</f><v>777</v></c>",
+        )
+    });
+    assert_ne!(poisoned, bytes);
+
+    let mut reopened = Workbook::from_bytes(&poisoned).expect("open poisoned monthly report");
+    assert_eq!(
+        cached(&reopened, 0, "A2"),
+        Some(CellValue::Number(99999.0)),
+        "stale report cache is loaded"
+    );
+    assert_eq!(cached(&reopened, 0, "A3"), Some(CellValue::Number(-1.0)));
+    assert_eq!(cached(&reopened, 2, "A1"), Some(CellValue::Number(777.0)));
+    assert_eq!(
+        reopened.evaluate_cell(0, a1("A2")).expect("evaluate A2"),
+        CellValue::Number(600.0)
+    );
+    assert_eq!(
+        reopened.evaluate_cell(0, a1("A7")).expect("evaluate A7"),
+        CellValue::Number(1200.0)
+    );
+    assert_eq!(
+        reopened.evaluate_cell(2, a1("A1")).expect("evaluate Notes"),
+        CellValue::Number(2.0)
+    );
+
+    // Change a source cell and insert a row across sheets; formulas are
+    // translated and the stale caches must be overwritten by real results.
+    reopened
+        .set_cell_value(1, a1("B3"), CellValue::Number(300.0))
+        .expect("edit Data Set B3");
+    reopened
+        .insert_rows(1, 3, 1)
+        .expect("insert a row into Data Set");
+    reopened
+        .set_cell_value(1, a1("B3"), CellValue::Number(100.0))
+        .expect("new row value");
+    assert_eq!(
+        reopened
+            .cell(0, a1("A2"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("SUM('Data Set'!$B$2:$B$5)")
+    );
+    assert_eq!(
+        reopened
+            .cell(0, a1("A3"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("ROUND(SUM('Data Set'!$B$2:$B$5)*0.1,2)")
+    );
+    assert_eq!(
+        reopened
+            .cell(0, a1("A4"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("COUNT('Data Set'!$B$2:$B$5)")
+    );
+    assert_eq!(
+        reopened
+            .cell(0, a1("A5"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("'Data Set'!$B$2+'Data Set'!$B$4")
+    );
+    assert_eq!(
+        reopened.defined_name("Revenue").expect("Revenue lookup"),
+        Some("'Data Set'!$B$2:$B$5".to_owned())
+    );
+
+    let report = reopened
+        .recalculate_incremental()
+        .expect("incremental recalculation after insert");
+    assert_eq!(report.total_formulas, 7);
+    assert_eq!(report.dirty, 7);
+    assert_eq!(report.recalculated, 7);
+    assert!(!report.has_cycles());
+    cached_number(&reopened, 0, "A2", 800.0);
+    cached_number(&reopened, 0, "A3", 80.0);
+    cached_number(&reopened, 0, "A4", 4.0);
+    cached_number(&reopened, 0, "A5", 400.0);
+    cached_text(&reopened, 0, "A6", "ok");
+    cached_number(&reopened, 0, "A7", 1600.0);
+    cached_number(&reopened, 2, "A1", 2.0);
+
+    let mut full = reopened.clone();
+    let full_report = full.recalculate().expect("full recalculation after insert");
+    assert_eq!(full_report.total_formulas, 7);
+    assert_eq!(full_report.recalculated, 7);
+    assert!(!full_report.has_cycles());
+    assert_cells_equal(&reopened, &full, "monthly incremental vs full");
+
+    let bytes = reopened.to_bytes().expect("serialize monthly after insert");
+    let entries = xlsx_entries(&bytes);
+    let summary_xml = std::str::from_utf8(&entries["xl/worksheets/sheet1.xml"]).expect("utf8");
+    assert!(summary_xml.contains("<v>800</v>"));
+    assert!(!summary_xml.contains("<v>99999</v>"));
+    assert!(!summary_xml.contains("<v>-1</v>"));
+    let reopened_clean = Workbook::from_bytes(&bytes).expect("reopen monthly after insert");
+    assert_cells_equal(&reopened, &reopened_clean, "monthly saved vs reopened");
+    let mut reopened_recalc = Workbook::from_bytes(&bytes).expect("reopen monthly recalc");
+    let reopen_report = reopened_recalc
+        .recalculate()
+        .expect("reopen full recalculation");
+    assert_eq!(reopen_report.total_formulas, 7);
+    assert_cells_equal(
+        &reopened,
+        &reopened_recalc,
+        "monthly incremental vs reopen recalc",
+    );
+
+    // A second edit only dirties the six Summary formulas; the independent
+    // Notes formula stays clean and keeps its computed result.
+    reopened
+        .set_cell_value(1, a1("B2"), CellValue::Number(150.0))
+        .expect("edit B2");
+    let incremental = reopened
+        .recalculate_incremental()
+        .expect("incremental second edit");
+    assert_eq!(incremental.total_formulas, 7);
+    assert_eq!(incremental.dirty, 6);
+    assert_eq!(incremental.recalculated, 6);
+    assert!(!incremental.has_cycles());
+    cached_number(&reopened, 0, "A2", 850.0);
+    cached_number(&reopened, 0, "A3", 85.0);
+    cached_number(&reopened, 0, "A4", 4.0);
+    cached_number(&reopened, 0, "A5", 450.0);
+    cached_text(&reopened, 0, "A6", "ok");
+    cached_number(&reopened, 0, "A7", 1700.0);
+    cached_number(&reopened, 2, "A1", 2.0);
+
+    let mut full_second = reopened.clone();
+    full_second.recalculate().expect("full second");
+    assert_cells_equal(
+        &reopened,
+        &full_second,
+        "monthly second incremental vs full",
+    );
+    let bytes_second = reopened.to_bytes().expect("serialize second");
+    let mut reopened_second = Workbook::from_bytes(&bytes_second).expect("reopen second");
+    reopened_second.recalculate().expect("reopen second recalc");
+    assert_cells_equal(&reopened, &reopened_second, "monthly second reopen");
+
+    // Inserting a row while the workbook already has computed results dirties
+    // the translated formula cells and their transitive dependents, while an
+    // unrelated sheet's formula stays clean.
+    reopened
+        .insert_rows(1, 3, 1)
+        .expect("second row insert on Data Set");
+    let inserted = reopened
+        .recalculate_incremental()
+        .expect("incremental after row insert");
+    assert_eq!(inserted.total_formulas, 7);
+    assert_eq!(inserted.dirty, 6);
+    assert_eq!(inserted.recalculated, 6);
+    assert!(!inserted.has_cycles());
+    assert_eq!(
+        reopened
+            .cell(0, a1("A2"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("SUM('Data Set'!$B$2:$B$6)")
+    );
+    assert_eq!(
+        reopened
+            .cell(0, a1("A5"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("'Data Set'!$B$2+'Data Set'!$B$5")
+    );
+    assert_eq!(
+        reopened.defined_name("Revenue").expect("Revenue lookup"),
+        Some("'Data Set'!$B$2:$B$6".to_owned())
+    );
+    cached_number(&reopened, 0, "A2", 850.0);
+    cached_number(&reopened, 0, "A3", 85.0);
+    cached_number(&reopened, 0, "A4", 4.0);
+    cached_number(&reopened, 0, "A5", 450.0);
+    cached_text(&reopened, 0, "A6", "ok");
+    cached_number(&reopened, 0, "A7", 1700.0);
+    cached_number(&reopened, 2, "A1", 2.0);
+    let mut full_third = reopened.clone();
+    full_third.recalculate().expect("full third");
+    assert_cells_equal(&reopened, &full_third, "monthly third insert vs full");
+    let bytes_third = reopened.to_bytes().expect("serialize third");
+    let mut reopened_third = Workbook::from_bytes(&bytes_third).expect("reopen third");
+    reopened_third.recalculate().expect("reopen third recalc");
+    assert_cells_equal(&reopened, &reopened_third, "monthly third insert reopen");
+}
+
+#[test]
+fn row_and_column_deletions_recalculate_incrementally_with_ref_errors() {
+    let mut workbook = Workbook::with_sheet_name("Rows").expect("Rows");
+    workbook.add_sheet("Calc").expect("Calc");
+    for (address, number) in [("A1", 1.0), ("A2", 2.0), ("A3", 3.0), ("A4", 4.0)] {
+        workbook
+            .set_cell_value(0, a1(address), CellValue::Number(number))
+            .expect("Rows value");
+    }
+    workbook.set_formula(1, a1("C1"), "=Rows!A3").expect("C1");
+    workbook
+        .set_formula(1, a1("C2"), "=SUM(Rows!A1:A4)")
+        .expect("C2");
+    workbook.set_formula(1, a1("C3"), "=Rows!A4").expect("C3");
+    workbook.set_formula(1, a1("D1"), "=Calc!C2*2").expect("D1");
+    workbook.set_formula(1, a1("E1"), "=1+1").expect("E1");
+    workbook.recalculate().expect("initial row recalc");
+    cached_number(&workbook, 1, "C1", 3.0);
+    cached_number(&workbook, 1, "C2", 10.0);
+    cached_number(&workbook, 1, "C3", 4.0);
+    cached_number(&workbook, 1, "D1", 20.0);
+    cached_number(&workbook, 1, "E1", 2.0);
+
+    // A pending edit seed must move with the deleted-row band before the
+    // incremental run.
+    workbook
+        .set_cell_value(0, a1("A4"), CellValue::Number(40.0))
+        .expect("edit A4");
+    workbook.delete_rows(0, 3, 1).expect("delete row 3");
+    assert_eq!(
+        workbook
+            .cell(1, a1("C1"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("#REF!")
+    );
+    assert_eq!(
+        workbook
+            .cell(1, a1("C2"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("SUM(Rows!A1:A3)")
+    );
+    assert_eq!(
+        workbook
+            .cell(1, a1("C3"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("Rows!A3")
+    );
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after row delete");
+    assert_eq!(report.total_formulas, 5);
+    assert_eq!(report.dirty, 4);
+    assert_eq!(report.recalculated, 4);
+    assert!(!report.has_cycles());
+    cached_error(&workbook, 1, "C1", "#REF!");
+    cached_number(&workbook, 1, "C2", 43.0);
+    cached_number(&workbook, 1, "C3", 40.0);
+    cached_number(&workbook, 1, "D1", 86.0);
+    cached_number(&workbook, 1, "E1", 2.0);
+    let mut full = workbook.clone();
+    full.recalculate().expect("full after row delete");
+    assert_cells_equal(&workbook, &full, "row delete incremental vs full");
+    let bytes = workbook.to_bytes().expect("serialize row delete");
+    let mut reopened = Workbook::from_bytes(&bytes).expect("reopen row delete");
+    reopened.recalculate().expect("reopen row delete");
+    assert_cells_equal(&workbook, &reopened, "row delete reopen");
+
+    // Column deletion follows the same translation, #REF! and dirty rules.
+    let mut columns = Workbook::with_sheet_name("Cols").expect("Cols");
+    columns.add_sheet("Calc").expect("Calc");
+    columns
+        .set_cell_value(0, a1("A1"), CellValue::Number(1.0))
+        .expect("A1");
+    columns
+        .set_cell_value(0, a1("B1"), CellValue::Number(2.0))
+        .expect("B1");
+    columns
+        .set_cell_value(0, a1("C1"), CellValue::Number(3.0))
+        .expect("C1");
+    columns
+        .set_formula(1, a1("A1"), "=Cols!B1")
+        .expect("Calc A1");
+    columns
+        .set_formula(1, a1("A2"), "=SUM(Cols!A1:C1)")
+        .expect("Calc A2");
+    columns
+        .set_formula(1, a1("A3"), "=Cols!C1")
+        .expect("Calc A3");
+    columns.set_formula(1, a1("A4"), "=1+1").expect("Calc A4");
+    columns.recalculate().expect("initial column recalc");
+    cached_number(&columns, 1, "A1", 2.0);
+    cached_number(&columns, 1, "A2", 6.0);
+    cached_number(&columns, 1, "A3", 3.0);
+    cached_number(&columns, 1, "A4", 2.0);
+    columns
+        .set_cell_value(0, a1("C1"), CellValue::Number(30.0))
+        .expect("edit C1");
+    columns.delete_columns(0, 2, 1).expect("delete column B");
+    assert_eq!(
+        columns
+            .cell(1, a1("A1"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("#REF!")
+    );
+    assert_eq!(
+        columns
+            .cell(1, a1("A2"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("SUM(Cols!A1:B1)")
+    );
+    assert_eq!(
+        columns
+            .cell(1, a1("A3"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("Cols!B1")
+    );
+    let report = columns
+        .recalculate_incremental()
+        .expect("incremental after column delete");
+    assert_eq!(report.total_formulas, 4);
+    assert_eq!(report.dirty, 3);
+    assert_eq!(report.recalculated, 3);
+    cached_error(&columns, 1, "A1", "#REF!");
+    cached_number(&columns, 1, "A2", 31.0);
+    cached_number(&columns, 1, "A3", 30.0);
+    cached_number(&columns, 1, "A4", 2.0);
+    let mut full = columns.clone();
+    full.recalculate().expect("full after column delete");
+    assert_cells_equal(&columns, &full, "column delete incremental vs full");
+    let bytes = columns.to_bytes().expect("serialize column delete");
+    let mut reopened = Workbook::from_bytes(&bytes).expect("reopen column delete");
+    reopened.recalculate().expect("reopen column delete");
+    assert_cells_equal(&columns, &reopened, "column delete reopen");
+}
+
+#[test]
+fn defined_names_evaluate_update_incrementally_and_validate() {
+    let mut workbook = Workbook::with_sheet_name("Names").expect("workbook");
+    workbook.add_sheet("Other").expect("Other");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Number(10.0))
+        .expect("A1");
+    workbook
+        .set_cell_value(0, a1("A2"), CellValue::Number(20.0))
+        .expect("A2");
+    workbook
+        .set_cell_value(1, a1("A1"), CellValue::Number(1.0))
+        .expect("Other A1");
+    workbook
+        .set_cell_value(1, a1("A2"), CellValue::Number(2.0))
+        .expect("Other A2");
+    workbook
+        .set_formula(0, a1("B1"), "=Total")
+        .expect("B1 formula");
+    let report = workbook.recalculate().expect("initial names recalc");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_error(&workbook, 0, "B1", "#NAME?");
+
+    workbook
+        .set_defined_name("Total", "SUM(A1:A2)")
+        .expect("set Total");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after adding name");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.dirty, 1);
+    assert_eq!(report.recalculated, 1);
+    assert!(!report.has_cycles());
+    cached_number(&workbook, 0, "B1", 30.0);
+
+    workbook
+        .set_defined_name("TOTAL", "SUM(Other!A1:A2)+5")
+        .expect("replace Total case-insensitively");
+    assert_eq!(
+        workbook.defined_names().expect("names"),
+        vec![setjoin_spreadsheet::DefinedName {
+            name: "Total".to_owned(),
+            formula: "SUM(Other!A1:A2)+5".to_owned(),
+        }]
+    );
+    assert_eq!(
+        workbook.defined_name("total").expect("lookup"),
+        Some("SUM(Other!A1:A2)+5".to_owned())
+    );
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after name update");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_number(&workbook, 0, "B1", 8.0);
+
+    // Add an independent formula: only that formula is dirty on the next run.
+    workbook
+        .set_formula(0, a1("C1"), "=1+2")
+        .expect("C1 formula");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental for new formula");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.dirty, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_number(&workbook, 0, "B1", 8.0);
+    cached_number(&workbook, 0, "C1", 3.0);
+
+    assert!(workbook.remove_defined_name("TOTAL").expect("remove Total"));
+    assert!(!workbook
+        .remove_defined_name("Total")
+        .expect("remove missing name"));
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after removing name");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.dirty, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_error(&workbook, 0, "B1", "#NAME?");
+    cached_number(&workbook, 0, "C1", 3.0);
+
+    let before = workbook.to_bytes().expect("bytes before failed name edits");
+    for (name, formula) in [
+        ("A1", "1"),
+        ("TRUE", "1"),
+        ("1bad", "1"),
+        ("bad name", "1"),
+        ("Ok", "Missing!A1"),
+        ("Ok", ""),
+        ("Ok", "   "),
+    ] {
+        let error = workbook
+            .set_defined_name(name, formula)
+            .expect_err("invalid name edit must be refused");
+        assert!(
+            error.is_invalid() || error.is_unsupported(),
+            "{name:?}/{formula:?}: {error:?}"
+        );
+    }
+    assert_eq!(
+        workbook.to_bytes().expect("bytes after failed name edits"),
+        before,
+        "failed name edits must not mutate the workbook"
+    );
+    assert!(setjoin_spreadsheet::validate_defined_name("Valid_Name").is_ok());
+    workbook
+        .set_defined_name("Answer", "42")
+        .expect("set Answer");
+    assert_eq!(
+        workbook.defined_name("ANSWER").expect("Answer lookup"),
+        Some("42".to_owned())
+    );
+    let named_bytes = workbook.to_bytes().expect("serialize defined names");
+    let reopened_named = Workbook::from_bytes(&named_bytes).expect("reopen defined names");
+    assert_eq!(
+        reopened_named
+            .defined_name("answer")
+            .expect("reopened Answer"),
+        Some("42".to_owned())
+    );
+
+    // Named ranges from the independent fixtures evaluate without caches.
+    let grid = Workbook::open(fixture("grid_edit_workbook.xlsx")).expect("grid fixture");
+    assert_eq!(
+        grid.defined_name("total").expect("grid Total"),
+        Some("'Grid'!$B$2:$B$5".to_owned())
+    );
+    assert_eq!(
+        grid.evaluate_cell(1, a1("B1")).expect("Data B1 bare Total"),
+        CellValue::Error("#VALUE!".to_owned()),
+        "a multi-cell range in scalar context is not a dynamic-array spill"
+    );
+    assert_eq!(
+        grid.evaluate_cell(1, a1("B2")).expect("Data B2 Single"),
+        CellValue::Number(20.0)
+    );
+    assert_eq!(
+        grid.evaluate_cell(1, a1("B3")).expect("Data B3 Answer"),
+        CellValue::Number(42.0)
+    );
+    assert_eq!(
+        grid.evaluate_cell(1, a1("B4")).expect("Data B4 Label"),
+        CellValue::Text("Grid!A1".to_owned())
+    );
+    let mut named_range = Workbook::with_sheet_name("NamedRange").expect("NamedRange");
+    named_range
+        .set_cell_value(0, a1("A1"), CellValue::Number(10.0))
+        .expect("A1");
+    named_range
+        .set_cell_value(0, a1("A2"), CellValue::Number(20.0))
+        .expect("A2");
+    named_range
+        .set_defined_name("Range", "A1:A2")
+        .expect("Range name");
+    named_range
+        .set_formula(0, a1("B1"), "=SUM(Range)")
+        .expect("SUM Range");
+    named_range
+        .set_formula(0, a1("B2"), "=Range")
+        .expect("bare Range");
+    named_range.recalculate().expect("named range recalc");
+    cached_number(&named_range, 0, "B1", 30.0);
+    cached_error(&named_range, 0, "B2", "#VALUE!");
+    let openpyxl = Workbook::open(fixture("openpyxl_workbook.xlsx")).expect("openpyxl fixture");
+    assert_eq!(
+        openpyxl.defined_name("Rate").expect("Rate"),
+        Some("'Data Set'!$B$2".to_owned())
+    );
+    assert_eq!(
+        openpyxl.evaluate_cell(0, a1("A5")).expect("Rate*2"),
+        CellValue::Number(21.0)
+    );
+    assert_eq!(
+        openpyxl.evaluate_cell(0, a1("B5")).expect("cross-sheet"),
+        CellValue::Number(21.0)
+    );
+    assert_eq!(
+        openpyxl.evaluate_cell(0, a1("C5")).expect("range sum"),
+        CellValue::Number(1234.5)
+    );
+    assert_eq!(
+        openpyxl
+            .evaluate_cell(0, a1("D5"))
+            .expect("quoted sheet lookup"),
+        CellValue::Text("x".to_owned())
+    );
+    assert_eq!(
+        openpyxl
+            .evaluate_cell(1, a1("C2"))
+            .expect("cross-sheet formula"),
+        CellValue::Number(1235.5)
+    );
+    assert_eq!(
+        openpyxl
+            .evaluate_cell(2, a1("A2"))
+            .expect("cross-sheet formula"),
+        CellValue::Number(1234.5)
+    );
+}
+
+#[test]
+fn cycle_detection_is_deterministic_cross_sheet_and_breakable() {
+    let mut workbook = Workbook::with_sheet_name("Cycles").expect("workbook");
+    workbook.set_formula(0, a1("A1"), "=B1+1").expect("A1");
+    workbook.set_formula(0, a1("B1"), "=A1+1").expect("B1");
+    workbook.set_formula(0, a1("C1"), "=A1*2").expect("C1");
+    workbook.set_formula(0, a1("E1"), "=C1").expect("E1");
+    workbook
+        .set_cell_value(0, a1("D1"), CellValue::Number(5.0))
+        .expect("D1 literal");
+    let report = workbook.recalculate().expect("cycle recalculation");
+    assert_eq!(report.total_formulas, 4);
+    assert_eq!(report.dirty, 4);
+    assert_eq!(report.recalculated, 4);
+    assert!(report.has_cycles());
+    assert_eq!(
+        report.cycle_cells,
+        vec![
+            CellLocation {
+                sheet_index: 0,
+                address: a1("A1")
+            },
+            CellLocation {
+                sheet_index: 0,
+                address: a1("B1")
+            },
+            CellLocation {
+                sheet_index: 0,
+                address: a1("C1")
+            },
+            CellLocation {
+                sheet_index: 0,
+                address: a1("E1")
+            },
+        ]
+    );
+    for address in ["A1", "B1", "C1", "E1"] {
+        cached_error(&workbook, 0, address, "#CYCLE!");
+    }
+    assert_eq!(
+        workbook.cell(0, a1("D1")).map(|cell| cell.value.clone()),
+        Some(CellValue::Number(5.0))
+    );
+    let snapshot = workbook_snapshot(&workbook);
+    let second = workbook.recalculate().expect("second recalculation");
+    assert_eq!(second.cycle_cells, report.cycle_cells);
+    assert_eq!(workbook_snapshot(&workbook), snapshot);
+    assert_eq!(
+        workbook.evaluate_cell(0, a1("A1")).expect("evaluate cycle"),
+        CellValue::Error("#CYCLE!".to_owned())
+    );
+
+    // Cycles round-trip through XLSX as deterministic cached error states.
+    let bytes = workbook.to_bytes().expect("serialize cycles");
+    let reopened_cycle = Workbook::from_bytes(&bytes).expect("reopen cycles");
+    assert_eq!(workbook_snapshot(&reopened_cycle), snapshot);
+    let mut reopened_cycle_recalc = Workbook::from_bytes(&bytes).expect("reopen cycles recalc");
+    let reopened_report = reopened_cycle_recalc
+        .recalculate()
+        .expect("reopen cycle recalc");
+    assert!(reopened_report.has_cycles());
+    assert_eq!(reopened_report.cycle_cells, report.cycle_cells);
+
+    // Break the cycle: dirty propagation recomputes the full dependency chain.
+    workbook
+        .set_formula(0, a1("B1"), "=2")
+        .expect("break cycle");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after breaking cycle");
+    assert_eq!(report.total_formulas, 4);
+    assert_eq!(report.dirty, 4);
+    assert_eq!(report.recalculated, 4);
+    assert!(!report.has_cycles());
+    cached_number(&workbook, 0, "B1", 2.0);
+    cached_number(&workbook, 0, "A1", 3.0);
+    cached_number(&workbook, 0, "C1", 6.0);
+    cached_number(&workbook, 0, "E1", 6.0);
+
+    // A self-reference added afterwards only dirties its own cell.
+    workbook
+        .set_formula(0, a1("F1"), "=F1+1")
+        .expect("self cycle");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental self cycle");
+    assert_eq!(report.total_formulas, 5);
+    assert_eq!(report.dirty, 1);
+    assert_eq!(report.recalculated, 1);
+    assert_eq!(
+        report.cycle_cells,
+        vec![CellLocation {
+            sheet_index: 0,
+            address: a1("F1")
+        }]
+    );
+    cached_error(&workbook, 0, "F1", "#CYCLE!");
+
+    // Cross-sheet cycles are detected too.
+    let mut cross = Workbook::with_sheet_name("One").expect("One");
+    cross.add_sheet("Two").expect("Two");
+    cross.set_formula(0, a1("A1"), "=Two!A1+1").expect("One A1");
+    cross.set_formula(1, a1("A1"), "=One!A1+1").expect("Two A1");
+    let report = cross.recalculate().expect("cross-sheet cycle");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.cycle_cells.len(), 2);
+    assert_cells_cycle(&cross, &report.cycle_cells);
+
+    // A cycle through a defined name resolves to #CYCLE! and can be broken.
+    let mut named_cycle = Workbook::with_sheet_name("NameCycle").expect("NameCycle");
+    named_cycle
+        .set_defined_name("Loop", "Loop+1")
+        .expect("Loop name");
+    named_cycle
+        .set_formula(0, a1("A1"), "=Loop")
+        .expect("Loop formula");
+    let report = named_cycle.recalculate().expect("named cycle recalc");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(
+        report.cycle_cells,
+        vec![CellLocation {
+            sheet_index: 0,
+            address: a1("A1")
+        }]
+    );
+    cached_error(&named_cycle, 0, "A1", "#CYCLE!");
+    named_cycle
+        .set_defined_name("Loop", "5")
+        .expect("break Loop");
+    let report = named_cycle
+        .recalculate_incremental()
+        .expect("named cycle broken");
+    assert_eq!(report.dirty, 1);
+    assert!(!report.has_cycles());
+    cached_number(&named_cycle, 0, "A1", 5.0);
+}
+
+fn assert_cells_cycle(workbook: &Workbook, cycle_cells: &[CellLocation]) {
+    for location in cycle_cells {
+        assert_eq!(
+            cached(workbook, location.sheet_index, &location.address.to_a1()),
+            Some(CellValue::Error("#CYCLE!".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn copy_paste_relative_offsets_handle_anchors_ref_errors_and_sheets() {
+    let mut workbook = Workbook::with_sheet_name("Copy").expect("workbook");
+    workbook.add_sheet("Quoted Sheet").expect("Quoted Sheet");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Number(1.0))
+        .expect("A1");
+    workbook
+        .set_cell_value(0, a1("B1"), CellValue::Number(2.0))
+        .expect("B1");
+    workbook
+        .set_formula(0, a1("C1"), "=A1+$A$1+$A1+A$1")
+        .expect("C1 formula");
+    workbook.recalculate().expect("initial copy recalc");
+    cached_number(&workbook, 0, "C1", 4.0);
+
+    workbook
+        .copy_cells(0, a1("C1"), a1("C1"), 0, a1("D2"))
+        .expect("copy C1 to D2");
+    assert_eq!(
+        workbook
+            .cell(0, a1("D2"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("B2+$A$1+$A2+B$1")
+    );
+    assert_eq!(
+        cached(&workbook, 0, "D2"),
+        None,
+        "copied formula cache is cleared"
+    );
+    assert_eq!(
+        workbook
+            .cell(0, a1("C1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(4.0)),
+        "source formula cache is untouched"
+    );
+    workbook
+        .set_cell_value(0, a1("B2"), CellValue::Number(10.0))
+        .expect("B2");
+    workbook
+        .recalculate_incremental()
+        .expect("recalc after copy");
+    cached_number(&workbook, 0, "D2", 13.0);
+    cached_number(&workbook, 0, "C1", 4.0);
+
+    // Shift a relative reference above row 1: it becomes #REF! while the
+    // absolute anchor is preserved.
+    workbook
+        .set_formula(0, a1("C2"), "=A1+$A$1")
+        .expect("C2 formula");
+    workbook
+        .copy_cells(0, a1("C2"), a1("C2"), 0, a1("C1"))
+        .expect("copy C2 upward");
+    assert_eq!(
+        workbook
+            .cell(0, a1("C1"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("#REF!+$A$1")
+    );
+    workbook
+        .recalculate_incremental()
+        .expect("recalc after #REF! copy");
+    cached_error(&workbook, 0, "C1", "#REF!");
+
+    // Cross-sheet copy preserves a quoted sheet qualifier while shifting
+    // relative coordinates and keeps the destination sheet's unqualified
+    // reference context.
+    workbook
+        .set_formula(0, a1("C3"), "='Quoted Sheet'!A1")
+        .expect("C3 formula");
+    workbook
+        .set_cell_value(1, a1("A2"), CellValue::Number(42.0))
+        .expect("Quoted Sheet A2");
+    workbook
+        .copy_cells(0, a1("C3"), a1("C3"), 1, a1("C4"))
+        .expect("cross-sheet copy");
+    assert_eq!(
+        workbook
+            .cell(1, a1("C4"))
+            .and_then(|cell| cell.formula.as_deref()),
+        Some("'Quoted Sheet'!A2")
+    );
+    workbook
+        .recalculate_incremental()
+        .expect("recalc after cross-sheet copy");
+    cached_number(&workbook, 1, "C4", 42.0);
+
+    // Copying a blank source cell clears the destination cell.
+    workbook
+        .copy_cells(0, a1("Z9"), a1("Z9"), 0, a1("D2"))
+        .expect("clear via blank copy");
+    assert_eq!(workbook.cell(0, a1("D2")), None);
+    workbook
+        .recalculate_incremental()
+        .expect("recalc after blank copy");
+
+    // Invalid copies are atomic and preserve the model.
+    let before = workbook.to_bytes().expect("bytes before rejected copies");
+    let reversed = workbook
+        .copy_cells(0, a1("B2"), a1("A1"), 0, a1("A1"))
+        .expect_err("reversed source range");
+    assert!(matches!(reversed, Error::Conflict(_)), "{reversed:?}");
+    let overflowing = workbook
+        .copy_cells(0, a1("A1"), a1("B2"), 0, a1("XFD1048576"))
+        .expect_err("destination past grid");
+    assert!(matches!(overflowing, Error::Conflict(_)), "{overflowing:?}");
+    assert_eq!(
+        workbook.to_bytes().expect("bytes after rejected copies"),
+        before
+    );
+
+    // Incremental, full and save/reopen results agree after all copies.
+    let mut full = workbook.clone();
+    full.recalculate().expect("full after copies");
+    assert_cells_equal(&workbook, &full, "copy incremental vs full");
+    let bytes = workbook.to_bytes().expect("serialize copies");
+    let mut reopened = Workbook::from_bytes(&bytes).expect("reopen copies");
+    reopened.recalculate().expect("reopen recalc after copies");
+    assert_cells_equal(&workbook, &reopened, "copy incremental vs reopen");
+}
+
+#[test]
+fn sheet_structure_edits_keep_dirty_seeds_and_copy_recalculation_aligned() {
+    let mut workbook = Workbook::with_sheet_name("Base").expect("Base");
+    workbook.add_sheet("Other").expect("Other");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Number(5.0))
+        .expect("Base A1");
+    workbook.set_formula(0, a1("B1"), "=A1+1").expect("Base B1");
+    workbook
+        .set_formula(1, a1("A1"), "=Base!A1*2")
+        .expect("Other A1");
+    let report = workbook.recalculate().expect("initial structure recalc");
+    assert_eq!(report.total_formulas, 2);
+    cached_number(&workbook, 0, "B1", 6.0);
+    cached_number(&workbook, 1, "A1", 10.0);
+
+    // Pending dirty seeds follow their sheet when a sheet is inserted before it.
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Number(7.0))
+        .expect("edit Base A1 before insert");
+    workbook.insert_sheet(0, "Intro").expect("insert Intro");
+    assert_eq!(workbook.sheet_index("Base"), Some(1));
+    assert_eq!(workbook.sheet_index("Other"), Some(2));
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after sheet insert");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.dirty, 2);
+    assert_eq!(report.recalculated, 2);
+    cached_number(&workbook, 1, "B1", 8.0);
+    cached_number(&workbook, 2, "A1", 14.0);
+
+    // Pending dirty seeds are remapped when their sheet is moved.
+    workbook.move_sheet(2, 0).expect("move Other to front");
+    assert_eq!(workbook.sheet_index("Other"), Some(0));
+    assert_eq!(workbook.sheet_index("Base"), Some(2));
+    workbook
+        .set_cell_value(2, a1("A1"), CellValue::Number(11.0))
+        .expect("edit Base A1 before move");
+    workbook.move_sheet(2, 0).expect("move Base to front");
+    assert_eq!(workbook.sheet_index("Base"), Some(0));
+    assert_eq!(workbook.sheet_index("Other"), Some(1));
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after sheet move");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.dirty, 2);
+    assert_eq!(report.recalculated, 2);
+    cached_number(&workbook, 0, "B1", 12.0);
+    cached_number(&workbook, 1, "A1", 22.0);
+
+    // Copying a sheet seeds its copied formula cells so their caches are
+    // recomputed in the copy's own context.
+    let copy_index = workbook.copy_sheet(0, None).expect("copy Base");
+    assert_eq!(workbook.sheet_index("Base (2)"), Some(copy_index));
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after sheet copy");
+    assert_eq!(report.total_formulas, 3);
+    assert_eq!(report.dirty, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_number(&workbook, copy_index, "B1", 12.0);
+    cached_number(&workbook, 0, "B1", 12.0);
+    cached_number(&workbook, 2, "A1", 22.0);
+    workbook
+        .set_cell_value(copy_index, a1("A1"), CellValue::Number(20.0))
+        .expect("edit copy A1");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental after copy edit");
+    assert_eq!(report.total_formulas, 3);
+    assert_eq!(report.dirty, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_number(&workbook, copy_index, "B1", 21.0);
+    cached_number(&workbook, 2, "A1", 22.0);
+
+    let mut full = workbook.clone();
+    full.recalculate().expect("full structure recalc");
+    assert_cells_equal(&workbook, &full, "structure incremental vs full");
+    let bytes = workbook.to_bytes().expect("serialize structure edits");
+    let mut reopened = Workbook::from_bytes(&bytes).expect("reopen structure edits");
+    reopened.recalculate().expect("reopen structure recalc");
+    assert_cells_equal(&workbook, &reopened, "structure incremental vs reopen");
+}

@@ -1,4 +1,5 @@
-//! Setjoin's pure spreadsheet-engine seam: the first XLSX slice for C01 (#994).
+//! Setjoin's pure spreadsheet-engine seam: the XLSX slice for C01 (#994) plus
+//! formula evaluation and dependency-driven recalculation for C02 (#1028).
 //!
 //! The crate owns workbook structure, sheet identity, sheet-reference
 //! rewriting, value/format classification and safe XLSX serialization. It has
@@ -21,13 +22,16 @@
 //! - normal (non-shared, non-array, non-dataTable) formulas whose sheet
 //!   qualifiers are plain or quoted single-sheet references; row/column
 //!   insert/delete edits translate cell, range, whole-row and whole-column
-//!   references (anchors preserved, deleted targets become `#REF!`);
+//!   references (anchors preserved, deleted targets become `#REF!`), and
+//!   copy-paste offsets shift relative references while preserving `$` anchors;
 //! - cell formats preserved by style index; append-only settable formats cover
 //!   number formats, bold/italic/underline font attributes, font name/size/colour,
 //!   solid RGB fills, horizontal/vertical alignment and wrap text;
 //! - workbook-scoped defined names, preserved verbatim except that grid edits
-//!   translate their explicitly sheet-qualified references; unqualified
-//!   (sheet-relative) defined-name references refuse grid edits;
+//!   translate their explicitly sheet-qualified references and the explicit
+//!   name API rewrites the fragment; unqualified (sheet-relative) defined-name
+//!   references refuse grid edits and resolve against the calling sheet during
+//!   evaluation; sheet-scoped names remain outside the profile;
 //! - layout elements (`sheetPr`, `sheetViews`, `sheetFormatPr`, `cols`,
 //!   `mergeCells`, `printOptions`, `pageMargins`, `pageSetup`, `headerFooter`)
 //!   and row attributes, preserved verbatim except that grid edits translate
@@ -41,12 +45,19 @@
 //! structured formula references, shared/array formulas, ISO `t="d"` cells,
 //! the 1904 date system and sheet-scoped defined names are refused.
 //!
-//! Formulas are never evaluated. Editing a literal value or formula, or
+//! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
+//! with [`Workbook::recalculate`] (full) or
+//! [`Workbook::recalculate_incremental`] (dirty closure in topological order
+//! over parsed single-cell, range, cross-sheet and defined-name dependencies).
+//! Cached `<v>` values read from an XLSX package are never used as inputs to a
+//! calculation and are overwritten with real results; cycles resolve
+//! deterministically to `#CYCLE!`. Editing a literal value or formula, or
 //! inserting/deleting rows or columns, discards every cached formula result on
 //! save and sets `fullCalcOnLoad`; sheet copies clear only rewritten formulas'
-//! caches and also request recalculation. A clean save preserves a source
-//! `fullCalcOnLoad` request. Native Excel/LibreOffice reopen is not proven by
-//! this crate's tests and remains an external verification step.
+//! caches and also request recalculation. After a recalculation, save writes
+//! the computed caches. A clean save preserves a source `fullCalcOnLoad`
+//! request. Native Excel/LibreOffice reopen and formula parity are not proven
+//! by this crate's tests and remain external verification steps.
 //!
 //! # Safe save
 //!
@@ -60,11 +71,14 @@
 mod address;
 mod date;
 mod error;
+mod eval;
 mod format;
 mod formula;
 mod grid;
 mod limits;
 mod model;
+mod names;
+mod recalc;
 mod styles;
 mod value;
 mod xlsx;
@@ -78,8 +92,11 @@ pub use date::ExcelDate;
 pub use error::{Error, Result};
 pub use format::{is_date_format_code, CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
 pub use formula::{
-    quote_sheet_name, rewrite_sheet_references, scan_sheet_references, SheetReference,
+    quote_sheet_name, rewrite_sheet_references, scan_sheet_references, shift_formula_references,
+    SheetReference,
 };
 pub use limits::Limits;
 pub use model::{validate_sheet_name, Cell, Sheet, Workbook, DEFAULT_DATE_FORMAT};
+pub use names::{validate_defined_name, DefinedName};
+pub use recalc::{CellLocation, RecalcReport};
 pub use value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
