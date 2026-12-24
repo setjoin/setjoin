@@ -182,7 +182,7 @@
                 <div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.table.assign_users')}>
                 <table class="sj-table">
                     <thead>
-                        <tr><th>User</th><th>Current department</th><th>Assign to</th></tr>
+                        <tr><th>User</th><th>Current department</th><th>{t('admin.table.assign_to')}</th></tr>
                     </thead>
                     <tbody>
                         {#each users as u (u.id)}

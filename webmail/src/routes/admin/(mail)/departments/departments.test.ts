@@ -68,10 +68,10 @@ describe('admin department workflows', () => {
 	});
 
 	it.each([
-		['en', 'Departments', 'Assign users', 'Actions'],
-		['zh', '部门', '分配用户', '操作'],
-		['de', 'Abteilungen', 'Benutzer zuweisen', 'Aktionen'],
-	] as const)('localizes table regions and the actions column in %s', async (lang, departments, assignUsers, actions) => {
+		['en', 'Departments', 'Assign users', 'Actions', 'Assign to'],
+		['zh', '部门', '分配用户', '操作', '分配至'],
+		['de', 'Abteilungen', 'Benutzer zuweisen', 'Aktionen', 'Zuweisen an'],
+	] as const)('localizes table regions and the actions column in %s', async (lang, departments, assignUsers, actions, assignTo) => {
 		setLocale(lang);
 		try {
 			await renderAsUser(Page, {}, { isAdmin: true });
@@ -79,6 +79,7 @@ describe('admin department workflows', () => {
 			expect(screen.getByRole('region', { name: departments })).toBeInTheDocument();
 			expect(screen.getByRole('region', { name: assignUsers })).toBeInTheDocument();
 			expect(screen.getByRole('columnheader', { name: actions })).toBeInTheDocument();
+			expect(screen.getByRole('columnheader', { name: assignTo })).toBeInTheDocument();
 		} finally {
 			setLocale('en');
 		}
