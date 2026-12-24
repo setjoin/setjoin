@@ -5853,7 +5853,9 @@ const zh: Record<string, string> = {
   "admin.sharing.deleted_reread":
     "规则已移除。已重新读取权威列表（剩余 {count} 条匹配默认规则）。",
   "admin.sharing.deleted_reread_none":
-    "规则已移除。已重新读取权威列表（无剩余匹配默认规则；除非存在显式授权，否则服务端解析为无）。",
+    "规则已移除。已重新读取权威列表（该范围内无剩余匹配默认规则；更低优先级默认规则或显式授权仍可能生效）。",
+  "admin.sharing.deleted_reread_failed":
+    "规则已移除，但重新读取权威列表失败。在刷新确认前请勿假定当前有效权限。",
   "admin.sharing.audit.clear_filter": "清除身份筛选",
   "admin.sharing.audit.active_filter": "已按 {email} 筛选",
   "admin.sharing.audit.candidates": "按邮箱选择用户",

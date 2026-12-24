@@ -6137,7 +6137,9 @@ const en: Record<string, string> = {
   "admin.sharing.deleted_reread":
     "Rule removed. Refreshed authoritative list ({count} remaining matching defaults).",
   "admin.sharing.deleted_reread_none":
-    "Rule removed. Refreshed authoritative list (no matching defaults remain; server resolves to none unless an explicit grant applies).",
+    "Rule removed. Refreshed authoritative list (no matching defaults remain at this scope; lower-precedence defaults or explicit grants may still apply).",
+  "admin.sharing.deleted_reread_failed":
+    "Rule removed, but refreshing the authoritative list failed. Reload before assuming effective access.",
   "admin.sharing.audit.clear_filter": "Clear identity filter",
   "admin.sharing.audit.active_filter": "Filtered by {email}",
   "admin.sharing.audit.candidates": "Select a user by email",

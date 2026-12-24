@@ -5,7 +5,7 @@
 	// per-access rows (§9.3 — grouping is UI-only, drive_audit_query always
 	// returns the raw list, see auditSessions.ts), a raw-table toggle, CSV
 	// export, alarm-rule CRUD, and live "DriveAlarm" popups for admins.
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import * as api from '$lib/drive/api';
 	import { type DriveAuditRow, type DriveAuditAlarm, type AuditQueryParams } from '$lib/drive/api';
 	import { formatDateTime } from '$lib/i18n';
@@ -103,28 +103,30 @@
 	}
 
 	$effect(() => {
-		void spaceId; // re-run on space switch
-		auditRequestSeq += 1;
-		alarmsRequestSeq += 1;
-		feedRequestSeq += 1;
-		filterActor = '';
-		filterAction = '';
-		filterFrom = '';
-		filterTo = '';
-		filterQ = '';
-		rawView = false;
-		items = [];
-		hasMore = false;
-		error = '';
-		expanded = new Set();
-		alarms = [];
-		firedFeed = [];
-		showAlarmDialog = false;
-		alarmSaving = false;
-		deleteTarget = null;
-		void loadAudit(true);
-		void loadAlarms();
-		void loadFiredFeed();
+		void spaceId; // re-run only on space switch
+		untrack(() => {
+			auditRequestSeq += 1;
+			alarmsRequestSeq += 1;
+			feedRequestSeq += 1;
+			filterActor = '';
+			filterAction = '';
+			filterFrom = '';
+			filterTo = '';
+			filterQ = '';
+			rawView = false;
+			items = [];
+			hasMore = false;
+			error = '';
+			expanded = new Set();
+			alarms = [];
+			firedFeed = [];
+			showAlarmDialog = false;
+			alarmSaving = false;
+			deleteTarget = null;
+			void loadAudit(true);
+			void loadAlarms();
+			void loadFiredFeed();
+		});
 	});
 
 	const sessions = $derived(rawView ? [] : groupSessions(items));
@@ -276,8 +278,8 @@
 	$effect(() => {
 		if (!canManage) return;
 		const targetSpaceId = spaceId;
-		const unsubscribe = subscribeEvent<{ ruleId?: number; spaceId?: number; pattern?: string; hits?: number }>('DriveAlarm', (event) => {
-			if (event.spaceId !== undefined && event.spaceId !== targetSpaceId) return;
+		const unsubscribe = subscribeEvent<{ ruleId?: number; spaceId?: number | null; pattern?: string; hits?: number }>('DriveAlarm', (event) => {
+			if (event.spaceId !== undefined && event.spaceId !== null && event.spaceId !== targetSpaceId) return;
 			const text = t('drive.audit.alarmToast', { pattern: event.pattern ?? '', hits: String(event.hits ?? '') });
 			liveAnnouncement = text;
 			showToast(text, {

@@ -142,4 +142,16 @@ describe('AdminAuditPanel', () => {
 		await vi.waitFor(() => expect(mocks.listAuditAlarms).toHaveBeenCalledTimes(2));
 		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('timed out'));
 	});
+
+	it('preserves filter values when changing a filter (does not re-run space-switch reset)', async () => {
+		mocks.queryAudit.mockResolvedValue({ items: [], hasMore: false });
+		render(AdminAuditPanel, { spaceId: 1, canManage: true });
+		await vi.waitFor(() => expect(screen.getByRole('option', { name: 'node.read' })).toBeTruthy());
+
+		const actionSelect = screen.getByLabelText(/action/i) as HTMLSelectElement;
+		await fireEvent.change(actionSelect, { target: { value: 'node.read' } });
+		// Wait a microtask/tick to confirm the space-switch $effect does NOT wipe filters
+		await Promise.resolve();
+		expect(actionSelect.value).toBe('node.read');
+	});
 });

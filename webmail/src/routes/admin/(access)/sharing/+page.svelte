@@ -177,17 +177,21 @@
 					oversight = refreshedOversight;
 				}
 			}
-			const remaining =
-				target.context === 'user' && refreshedOversight
-					? refreshedOversight.defaults.length
-					: refreshedDefaults
-						? countRemainingMatching(refreshedDefaults, target.row)
-						: 0;
-			showToast(
-				remaining > 0
-					? t('admin.sharing.deleted_reread', { count: String(remaining) })
-					: t('admin.sharing.deleted_reread_none')
-			);
+			const rereadOk =
+				target.context === 'user' ? refreshedOversight !== null : refreshedDefaults !== null;
+			if (!rereadOk) {
+				showToast(t('admin.sharing.deleted_reread_failed'));
+			} else {
+				const remaining =
+					target.context === 'user' && refreshedOversight
+						? refreshedOversight.defaults.length
+						: countRemainingMatching(refreshedDefaults!, target.row);
+				showToast(
+					remaining > 0
+						? t('admin.sharing.deleted_reread', { count: String(remaining) })
+						: t('admin.sharing.deleted_reread_none')
+				);
+			}
 			deleteTarget = null;
 		} catch (e) {
 			if (isUnknownOutcomeError(e)) {

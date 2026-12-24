@@ -149,12 +149,18 @@
 		driveSearch.clear();
 		if (selectedSpaceId !== item.spaceId) {
 			selectedSpaceId = item.spaceId;
+			listing = [];
+			currentFolderId = null;
+			currentFolderCapabilities = [];
+			sinceSeq = 0;
 			confirmedFolderTrail = [];
 			pendingFolderTarget = null;
 			folderNavError = '';
 			destroyTarget = null;
 			destroyError = '';
 		}
+		listingGen += 1;
+		const navListingGen = listingGen;
 		fileVersionGen += 1;
 		selectedFile = null;
 		versions = [];
@@ -170,7 +176,7 @@
 					? (spaces.find((s) => s.id === targetSpaceId)?.rootCapabilities ?? [])
 					: (await api.getNodeAccess(item.parentId)).capabilities;
 				const nextListing = await api.tree(targetSpaceId, { parent: item.parentId, deleted: false });
-				if (selectedSpaceId !== targetSpaceId) return;
+				if (selectedSpaceId !== targetSpaceId || listingGen !== navListingGen) return;
 				currentFolderId = item.parentId;
 				currentFolderCapabilities = nextCaps;
 				confirmedFolderTrail = item.parentId === null ? [] : [{ id: item.parentId, name: String(item.parentId) }];

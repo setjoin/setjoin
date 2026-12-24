@@ -6306,7 +6306,9 @@ const de: Record<string, string> = {
   "admin.sharing.deleted_reread":
     "Regel entfernt. Autoritative Liste aktualisiert ({count} verbleibende passende Standards).",
   "admin.sharing.deleted_reread_none":
-    "Regel entfernt. Autoritative Liste aktualisiert (keine passenden Standards übrig; der Server wertet als kein Zugriff aus, sofern keine explizite Freigabe besteht).",
+    "Regel entfernt. Autoritative Liste aktualisiert (in diesem Bereich keine passenden Standards mehr; niedrigere Standards oder explizite Freigaben können weiterhin gelten).",
+  "admin.sharing.deleted_reread_failed":
+    "Regel entfernt, aber das Aktualisieren der autoritativen Liste ist fehlgeschlagen. Vor Annahmen zum effektiven Zugriff neu laden.",
   "admin.sharing.audit.clear_filter": "Identitätsfilter entfernen",
   "admin.sharing.audit.active_filter": "Gefiltert nach {email}",
   "admin.sharing.audit.candidates": "Benutzer per E-Mail auswählen",
