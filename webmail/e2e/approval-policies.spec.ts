@@ -66,7 +66,11 @@ test.describe('Approval policies console @admin', () => {
     await expect(dialog).toBeHidden();
 
     const target = `${policies}/${createdId}`;
-    await page.getByRole('row').filter({ hasText: name }).getByRole('button', { name: 'Edit' }).click();
+    await page
+      .getByRole('row')
+      .filter({ hasText: name })
+      .getByRole('button', { name: `Edit — ${name}` })
+      .click();
     await expect(dialog).toHaveAccessibleName('Edit policy');
     await expect(enabled).not.toBeChecked();
     const revised = `${name} revised`;
@@ -86,7 +90,7 @@ test.describe('Approval policies console @admin', () => {
     const saved = await selectConsumer(page, 'Guest invitation', 'guest.invite');
     expect(saved).toContainEqual(expect.objectContaining({ ...changes, id: createdId, name: revised }));
 
-    await row.getByRole('button', { name: 'Delete' }).click();
+    await row.getByRole('button', { name: `Delete — ${revised}` }).click();
     const confirm = page.getByRole('dialog', { name: 'Confirm delete' });
     const remove = ack(page, 'DELETE', target);
     await confirm.getByRole('button', { name: 'Delete' }).click();

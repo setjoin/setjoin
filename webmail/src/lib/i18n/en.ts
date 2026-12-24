@@ -37,6 +37,8 @@ const en: Record<string, string> = {
     "You must change your password before continuing",
   "login.session_expired_notice":
     "Your session expired. Sign in again to continue.",
+  "login.return_to_invalid":
+    "This link cannot be reopened automatically. Sign in, then reopen the original link from your agent.",
 
   // ── Guest invitation acceptance ──
   "guest_accept.page_title": "Accept guest invitation · setjoin",
@@ -1557,6 +1559,7 @@ const en: Record<string, string> = {
   "admin.agent_access.feature.reason_placeholder": "e.g. Enable vetted agent workflows",
   "admin.agent_access.feature.toggle_on": "Enable Agent Access",
   "admin.agent_access.feature.toggle_off": "Disable Agent Access",
+  "admin.agent_access.feature.toggle_label": "Agent Access",
   "admin.agent_access.feature.saved": "Agent Access feature toggle updated.",
   "admin.agent_access.feature.cancelled_notice":
     "{count} open confirmation action(s) cancelled immediately.",
@@ -1657,6 +1660,9 @@ const en: Record<string, string> = {
   "admin.agent_access.common.refresh": "Refresh",
   "admin.agent_access.common.loading": "Loading…",
   "admin.agent_access.common.cancel": "Cancel",
+  "admin.agent_access.common.showing_range": "Showing {start}–{end} of {total}",
+  "admin.agent_access.common.previous": "Previous",
+  "admin.agent_access.common.next": "Next",
   "admin.sidebar.content_search": "Content Search",
   "admin.sidebar.mam_devices": "MAM Devices",
   "admin.sidebar.mam_policies": "MAM Policies",
@@ -4889,6 +4895,7 @@ const en: Record<string, string> = {
   "admin.approvals.order_announce": "Policy moved to position {pos} of {total}",
   "admin.approvals.edit": "Edit",
   "admin.approvals.delete": "Delete",
+  "admin.approvals.delete_title": "Confirm delete",
   "admin.approvals.delete_confirm": 'Delete policy "{name}"?',
   "admin.approvals.deleted": "Policy deleted",
   "admin.approvals.saved": "Policy saved",
@@ -5126,6 +5133,10 @@ const en: Record<string, string> = {
   "sharing.default_banner":
     "{audience} can see your calendar ({level}) by default — change this in Calendar sharing",
   "sharing.my_default_row": "My default — {audience}",
+  "sharing.default_revoke_title": "Remove default calendar sharing?",
+  "sharing.default_revoke_body":
+    "This removes your default calendar sharing rule for {audience} at {level}. Anyone who relied on this default will lose that calendar access. You can set a new default later in Calendar sharing.",
+  "sharing.default_revoke_confirm": "Remove default access",
   "sharing.delegate_access": "Delegate access",
   "sharing.delegate_title": "Delegate mailbox access",
   "sharing.delegate_intro":
@@ -7369,7 +7380,12 @@ const en: Record<string, string> = {
   "agent.confirm.not_found_body":
     "This confirmation request does not exist or belongs to another account.",
   "agent.confirm.auth_required": "Please sign in to confirm or reject this agent action.",
+  "agent.sign_in": "Sign In",
   "agent.confirm.load_error": "Unable to load confirmation details.",
+  "agent.confirm.outcome_unknown_title": "Result unknown",
+  "agent.confirm.outcome_unknown_body":
+    "We could not confirm whether this action was executed. Refresh the status before trying again; do not approve or reject it a second time.",
+  "agent.confirm.refresh_status": "Refresh status",
   "agent.confirm.status.pending": "Pending confirmation",
   "agent.confirm.status.executed": "Executed",
   "agent.confirm.status.rejected": "Rejected",
@@ -7378,6 +7394,7 @@ const en: Record<string, string> = {
   "agent.confirm.status.failed": "Failed",
   "agent.confirm.status.awaiting_org_approval": "Awaiting org approval",
   "agent.confirm.status.executing": "Executing",
+  "agent.confirm.status.unknown": "Result unknown",
   "agent.confirm.result_title": "Execution Result",
   "agent.confirm.error_title": "Error Details",
 
@@ -7390,11 +7407,13 @@ const en: Record<string, string> = {
   "agent.consent_review.scope_drive_read": "Read files",
   "agent.consent_review.scope_chat_read": "Read messages",
   "agent.consent_review.scope_mail_write_local": "Edit drafts and organize mail",
-  "agent.consent_review.scope_calendar_write_local": "Edit own calendar without invitations",
-  "agent.consent_review.scope_drive_write_local": "Edit local file organization",
+  "agent.consent_review.scope_calendar_write_local":
+    "Create or edit events on your own calendar without attendees; shared or delegated calendars need calendar:act",
+  "agent.consent_review.scope_drive_write_local": "Create or write file content (draft files)",
   "agent.consent_review.scope_mail_act": "Request to send mail or move messages to Trash",
-  "agent.consent_review.scope_calendar_act": "Request changes to invitations and events",
-  "agent.consent_review.scope_drive_act": "Request to share or delete files",
+  "agent.consent_review.scope_calendar_act":
+    "Request invitations, shared or delegated calendar changes, and event deletion/cancellation",
+  "agent.consent_review.scope_drive_act": "Request to share spaces or folders, or delete files",
   "agent.consent_review.scope_chat_act": "Request to post, edit or delete messages",
   "agent.oauth.title": "Authorize AI Agent Access",
   "agent.oauth.subtitle":
@@ -7419,6 +7438,9 @@ const en: Record<string, string> = {
   "agent.oauth.invalid_body": "Missing or invalid OAuth 2.1 authorization parameters.",
   "agent.oauth.load_error": "Unable to validate OAuth authorization request.",
   "agent.oauth.approve_error": "Unable to complete OAuth authorization.",
+  "agent.oauth.outcome_unknown_title": "Authorization result unknown",
+  "agent.oauth.outcome_unknown_body":
+    "We could not confirm whether this authorization was granted. Check Connected Agents in Settings or reopen the original link from your agent before trying again.",
 
   // ── Connected Agents Settings (#726) ──
   "agent.settings.title": "Connected Agents",
@@ -7458,6 +7480,8 @@ const en: Record<string, string> = {
     "Copy this bearer token now. You will not be able to see it again after leaving or refreshing this page.",
   "agent.settings.token_copy": "Copy token",
   "agent.settings.token_copied": "Agent token copied to clipboard.",
+  "agent.settings.token_copy_failed":
+    "Could not copy the token. Select the token above and copy it manually.",
   "agent.settings.token_dismiss": "Done",
   "agent.settings.grants_title": "Agent Grants",
   "agent.settings.grants_empty": "No agent grants yet.",
@@ -7486,6 +7510,8 @@ const en: Record<string, string> = {
   "agent.settings.audit_readonly_note":
     "Read-only metadata log. Message and file contents are never stored here.",
   "agent.settings.audit_empty": "No recent agent activity recorded.",
+  "agent.settings.audit_load_error": "Unable to load agent activity.",
+  "agent.settings.audit_last_success": "Showing the last successful read from {time}.",
   "agent.settings.audit_time": "Time",
   "agent.settings.audit_surface": "Surface",
   "agent.settings.audit_action": "Tool / Action",

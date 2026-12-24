@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import type { AuthUser } from '$lib/stores/auth';
+import { setLocale } from '$lib/i18n';
 
 const mocks = await vi.hoisted(async () => {
 	const { writable } = await import('svelte/store');
@@ -15,6 +16,7 @@ const mocks = await vi.hoisted(async () => {
 		possessionTOTPProof: vi.fn(),
 		provePossessionWebAuthn: vi.fn(),
 		fetchPasskeyCredentials: vi.fn(),
+		clearLocalAuthSession: vi.fn(),
 		page: { url: pageUrl },
 		user: writable<AuthUser | null>({
 			userId: 101,
@@ -52,6 +54,7 @@ vi.mock('$lib/stores/auth', async (importOriginal) => {
 		authInitializing: mocks.authInitializing,
 		authGeneration: mocks.authGeneration,
 		authIdentity: mocks.authIdentity,
+		clearLocalAuthSession: mocks.clearLocalAuthSession,
 		beginMFAReauth: mocks.beginMFAReauth,
 		possessionTOTPProof: mocks.possessionTOTPProof,
 		provePossessionWebAuthn: mocks.provePossessionWebAuthn,
@@ -71,12 +74,64 @@ const PREVIEW_OK = {
 	codeChallengeMethod: 'S256',
 };
 
+type RequestOptions = {
+	method?: string;
+	signal?: AbortSignal;
+	allowStatuses?: number[];
+	body?: string;
+};
+type HttpRequestMock = (path: string, opts?: RequestOptions) => Promise<Response>;
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (reason: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
+function json(body: unknown, status = 200): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { 'Content-Type': 'application/json' },
+	});
+}
+
+function problem(status: number, detail: string): Response {
+	return new Response(
+		JSON.stringify({ type: 'about:blank', title: 'Request failed', status, detail }),
+		{
+			status,
+			headers: { 'Content-Type': 'application/problem+json' },
+		},
+	);
+}
+
+function isGet(opts: RequestOptions | undefined): boolean {
+	return !opts?.method || opts.method.toUpperCase() === 'GET';
+}
+
+/**
+ * Mirrors `httpRequest`: a 401 is only returned as data when the caller allows
+ * it; otherwise it is thrown as an auth failure.
+ */
+function edgeResponse(opts: RequestOptions | undefined, status: number, response: Response): Response {
+	const allowed = opts?.allowStatuses ?? [];
+	if (status === 401 && !allowed.includes(401)) {
+		throw new Error('Unauthorized');
+	}
+	return response;
+}
+
 describe('/agent/oauth/authorize consent page', () => {
 	let assignSpy: ReturnType<typeof vi.fn>;
 
 	beforeEach(() => {
 		localStorage.setItem('locale', 'en');
 		mocks.goto.mockReset();
+		mocks.clearLocalAuthSession.mockReset();
 		mocks.beginMFAReauth.mockReset();
 		mocks.fetchPasskeyCredentials.mockReset().mockResolvedValue([]);
 		mocks.authenticated.set(true);
@@ -207,6 +262,7 @@ describe('/agent/oauth/authorize consent page', () => {
 		await waitFor(() => {
 			expect(screen.getByTestId('agent-oauth-error')).toBeInTheDocument();
 		});
+		expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
 
 		mocks.authenticated.set(false);
 		await waitFor(() => {
@@ -277,5 +333,298 @@ describe('/agent/oauth/authorize consent page', () => {
 		expect(
 			screen.getAllByText(/^(?:modif(?:y|ying|ication)|write|writing)\b/i)[0],
 		).toBeVisible();
+	});
+
+	it('keeps unknown scopes as raw identifiers only and localizes capacity differences in zh and de', async () => {
+		const scopes = [
+			'mail:read', 'calendar:read', 'drive:read', 'chat:read',
+			'mail:write_local', 'calendar:write_local', 'drive:write_local',
+			'mail:act', 'calendar:act', 'drive:act', 'chat:act',
+			'zeta:unknown_cap',
+		];
+		mocks.httpRequest.mockImplementation(async (path: string, opts?: { method?: string }) => {
+			if (path.startsWith('/api/v1/agent/oauth/authorize') && (!opts?.method || opts.method === 'GET')) {
+				return json({ ...PREVIEW_OK, scopes });
+			}
+			throw new Error(`unexpected request: ${path}`);
+		});
+
+		setLocale('zh');
+		const zhRender = render(OAuthAuthorizePage);
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-unknown-scopes')).toBeVisible();
+		});
+		expect(screen.getByTestId('agent-oauth-unknown-scopes')).toHaveTextContent('zeta:unknown_cap');
+		expect(screen.getByText(/创建或写入文件内容/)).toBeVisible();
+		expect(screen.getByText(/共享或委派日历需要 calendar:act/)).toBeVisible();
+		expect(screen.getByText(/请求共享空间或文件夹/)).toBeVisible();
+		expect(screen.getByText(/请求发送邀请、更改共享或委派日历/)).toBeVisible();
+		zhRender.unmount();
+
+		setLocale('de');
+		render(OAuthAuthorizePage);
+		await waitFor(() => {
+			expect(screen.getByText(/Dateiinhalte erstellen oder schreiben/)).toBeVisible();
+		});
+		expect(screen.getByText(/freigegebene oder delegierte Kalender erfordern calendar:act/)).toBeVisible();
+		expect(screen.getByText(/Teilen von Bereichen oder Ordnern/)).toBeVisible();
+		expect(screen.getByTestId('agent-oauth-unknown-scopes')).toHaveTextContent('zeta:unknown_cap');
+		setLocale('en');
+	});
+
+	it('retries only the authorize preview from the load-error state without navigating away', async () => {
+		let getCount = 0;
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (!isGet(opts)) throw new Error('unexpected POST');
+			getCount += 1;
+			if (getCount === 1) return problem(503, 'temporary authorize failure');
+			return json(PREVIEW_OK);
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-error')).toBeInTheDocument();
+		});
+		expect(mocks.goto).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-client-id')).toHaveTextContent('test-mcp-cli');
+		});
+		expect(getCount).toBe(2);
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it('navigates away from the load-error state without refetching when Back to Inbox is chosen', async () => {
+		let getCount = 0;
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (!isGet(opts)) throw new Error('unexpected POST');
+			getCount += 1;
+			return problem(503, 'temporary authorize failure');
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-error')).toBeInTheDocument();
+		});
+		expect(getCount).toBe(1);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Back to Inbox' }));
+
+		expect(mocks.goto).toHaveBeenCalledWith('/');
+		expect(getCount).toBe(1);
+	});
+
+	it('shows the sign-in requirement for an unauthorized preview instead of a generic load failure', async () => {
+		const http: HttpRequestMock = async (_path, opts) => {
+			return edgeResponse(opts, 401, problem(401, 'sign in required'));
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-auth-required')).toBeInTheDocument();
+		});
+		expect(screen.queryByTestId('agent-oauth-error')).not.toBeInTheDocument();
+	});
+
+	it('offers a sign-in action that preserves the complete authorization request', async () => {
+		const http: HttpRequestMock = async (_path, opts) => {
+			return edgeResponse(opts, 401, problem(401, 'sign in required'));
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-auth-required')).toBeInTheDocument();
+		});
+		await fireEvent.click(screen.getByTestId('agent-oauth-sign-in-btn'));
+
+		expect(mocks.clearLocalAuthSession).toHaveBeenCalledTimes(1);
+		expect(mocks.clearLocalAuthSession.mock.invocationCallOrder[0]).toBeLessThan(
+			mocks.goto.mock.invocationCallOrder[0],
+		);
+		expect(mocks.goto).toHaveBeenCalledWith(
+			'/?returnTo=' +
+				encodeURIComponent(`/agent/oauth/authorize${mocks.validSearch}`),
+		);
+	});
+
+	it('aborts the old preview request on identity change and ignores its late response', async () => {
+		const first = deferred<Response>();
+		const second = deferred<Response>();
+		const signals: Array<AbortSignal | undefined> = [];
+		let getCount = 0;
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (!isGet(opts)) throw new Error('unexpected POST');
+			getCount += 1;
+			signals.push(opts?.signal);
+			return getCount === 1 ? first.promise : second.promise;
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(getCount).toBe(1);
+		});
+
+		mocks.user.set({
+			userId: 202,
+			email: 'bob@example.com',
+			isAdmin: false,
+			hasMailbox: true,
+			totp_enabled: false,
+		});
+		mocks.authGeneration.set(2);
+
+		await waitFor(() => {
+			expect(getCount).toBe(2);
+		});
+		expect(signals[0]?.aborted).toBe(true);
+
+		second.resolve(json({ ...PREVIEW_OK, clientId: 'bob-client', clientName: 'Bob Client' }));
+		await waitFor(() => {
+			expect(screen.getAllByText('Bob Client')[0]).toBeVisible();
+		});
+
+		first.resolve(json({ ...PREVIEW_OK, clientId: 'alice-client', clientName: 'Alice Stale Client' }));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(screen.getAllByText('Bob Client')[0]).toBeVisible();
+		expect(screen.queryByText('Alice Stale Client')).not.toBeInTheDocument();
+	});
+
+	it('ignores an approval redirect that resolves after the signed-in identity changed', async () => {
+		const post = deferred<Response>();
+		let getCount = 0;
+		let postCount = 0;
+		let postSignal: AbortSignal | undefined;
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (isGet(opts)) {
+				getCount += 1;
+				return json(
+					getCount === 1
+						? { ...PREVIEW_OK, clientId: 'alice-client', clientName: 'Alice Client' }
+						: { ...PREVIEW_OK, clientId: 'bob-client', clientName: 'Bob Client' },
+				);
+			}
+			postCount += 1;
+			postSignal = opts?.signal;
+			return post.promise;
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(screen.getAllByText('Alice Client')[0]).toBeVisible();
+		});
+		await fireEvent.click(screen.getByTestId('agent-oauth-approve-btn'));
+		await waitFor(() => {
+			expect(postCount).toBe(1);
+		});
+
+		mocks.user.set({
+			userId: 202,
+			email: 'bob@example.com',
+			isAdmin: false,
+			hasMailbox: true,
+			totp_enabled: false,
+		});
+		mocks.authGeneration.set(2);
+
+		await waitFor(() => {
+			expect(getCount).toBe(2);
+		});
+		await waitFor(() => {
+			expect(screen.getAllByText('Bob Client')[0]).toBeVisible();
+		});
+		expect(postSignal?.aborted).toBe(true);
+
+		post.resolve(
+			json({
+				code: 'sjc_stale',
+				redirectUri: 'http://127.0.0.1:4199/callback',
+				redirectTo: 'http://127.0.0.1:4199/callback?code=sjc_stale&state=st-ui-1',
+				state: 'st-ui-1',
+				scopes: ['mail:read', 'calendar:read'],
+			}),
+		);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(assignSpy).not.toHaveBeenCalled();
+		expect(screen.getAllByText('Bob Client')[0]).toBeVisible();
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeEnabled();
+	});
+
+	it('returns an expired session during approval to the sign-in requirement instead of a generic approve error', async () => {
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (isGet(opts)) return json(PREVIEW_OK);
+			return edgeResponse(opts, 401, problem(401, 'sign in required'));
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-approve-btn')).toBeEnabled();
+		});
+		await fireEvent.click(screen.getByTestId('agent-oauth-approve-btn'));
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-auth-required')).toBeInTheDocument();
+		});
+		expect(screen.queryByTestId('agent-oauth-submit-error')).not.toBeInTheDocument();
+		expect(assignSpy).not.toHaveBeenCalled();
+	});
+
+	it('renders a clear unknown-outcome receipt when approval returns 503 operation outcome unknown', async () => {
+		const http: HttpRequestMock = async (_path, opts) => {
+			if (isGet(opts)) return json(PREVIEW_OK);
+			return new Response(
+				JSON.stringify({
+					type: 'about:blank',
+					title: 'Service Unavailable',
+					status: 503,
+					detail: 'operation outcome unknown',
+				}),
+				{
+					status: 503,
+					headers: {
+						'Content-Type': 'application/problem+json',
+						'x-operation-id': 'op-oauth-896',
+					},
+				},
+			);
+		};
+		mocks.httpRequest.mockImplementation(http);
+
+		render(OAuthAuthorizePage);
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-approve-btn')).toBeEnabled();
+		});
+		await fireEvent.click(screen.getByTestId('agent-oauth-approve-btn'));
+
+		await waitFor(() => {
+			expect(screen.getByTestId('agent-oauth-outcome-unknown')).toBeInTheDocument();
+		});
+		const receipt = screen.getByTestId('agent-oauth-outcome-unknown');
+		expect(receipt).toHaveTextContent(/result unknown/i);
+		expect(receipt).toHaveTextContent(/could not confirm/i);
+		expect(receipt).toHaveTextContent(/connected agents|settings|reopen/i);
+		expect(screen.getByTestId('agent-oauth-outcome-unknown-detail')).toHaveTextContent(
+			'operation outcome unknown',
+		);
+		expect(screen.getByTestId('agent-oauth-approve-btn')).toBeDisabled();
+		expect(screen.queryByTestId('agent-oauth-submit-error')).not.toBeInTheDocument();
+		expect(assignSpy).not.toHaveBeenCalled();
 	});
 });

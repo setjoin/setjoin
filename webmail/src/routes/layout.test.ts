@@ -86,6 +86,7 @@ function setGuestAuthenticated() {
 
 beforeEach(() => {
 	resetStores();
+	sessionStorage.clear();
 	localStorage.removeItem('locale');
 	localStorage.removeItem('sj-theme');
 	localStorage.removeItem('theme-mode');
@@ -99,6 +100,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	sessionStorage.clear();
 	// Restore pathname to default
 	setPathname('/inbox');
 	setSearch();
@@ -215,6 +217,226 @@ describe('Post-login redirect', () => {
 		await vi.runAllTimersAsync().catch(() => {});
 		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
 	});
+
+	it('resumes a safe agent confirmation return target after login', async () => {
+		const actionId = '11111111-1111-4111-8111-111111111111';
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent(`/agent/confirm/${actionId}`));
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(`/agent/confirm/${actionId}`, {
+			replaceState: true,
+		});
+	});
+
+	it('resumes a safe agent OAuth authorization return target with its query after login', async () => {
+		const search =
+			'client_id=test-mcp-cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A4199%2Fcallback&response_type=code&scope=mail%3Aread&state=st-1';
+		const target = `/agent/oauth/authorize?${search}`;
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent(target));
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(target, { replaceState: true });
+	});
+
+	it('rejects an external or unrelated returnTo after login instead of navigating to it', async () => {
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent('https://evil.example/agent/confirm/x'));
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith('https://evil.example/agent/confirm/x', expect.anything());
+	});
+
+	it('consumes a remembered safe agent task after an external SSO round-trip', async () => {
+		const expected = '/agent/oauth/authorize?client_id=test-mcp-cli&state=st-sso';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: expected, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/apps');
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(expected, { replaceState: true });
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('ignores an unsafe remembered SSO return target', async () => {
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({
+				returnTo: 'https://evil.example/agent/confirm/x',
+				expiresAt: Date.now() + 60_000,
+			}),
+		);
+		setPathname('/apps');
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).not.toHaveBeenCalledWith('https://evil.example/agent/confirm/x', expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('prefers an OIDC OP continuation over a stale SSO pending returnTo and clears it', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('continue=' + encodeURIComponent('/auth/oidc/op/complete?id=request-sso-priority'));
+		const assign = vi.fn();
+		Object.defineProperty(window, 'location', {
+			value: { ...window.location, assign },
+			writable: true,
+		});
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(assign).toHaveBeenCalledWith('/auth/oidc/op/complete?id=request-sso-priority');
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('prefers an explicit returnTo over a stale SSO pending returnTo and clears it', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		const explicit = '/agent/confirm/11111111-1111-4111-8111-111111111111';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent(explicit));
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(explicit, { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('does not fall back to a stale SSO pending returnTo when an explicit returnTo is unsafe', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent('https://evil.example/agent/confirm/x'));
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('does not follow a stale SSO pending returnTo for a guest session and clears it', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/chat');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'guest',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'pat@partner.example',
+			capabilities: {},
+			isGuest: true,
+			effectiveCapabilities: {
+				apps: { chat: true, meet: false },
+				features: {},
+			},
+		} as never);
+		setGuestAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it.each(['/blocked', '/security-event'])(
+		'does not follow a stale SSO pending returnTo on %s and clears it',
+		async (pathname) => {
+			const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname(pathname);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
+
+	it.each([
+		['continue', 'continue=' + encodeURIComponent('/auth/oidc/op/complete?id=request-nonroot')],
+		['returnTo', 'returnTo=' + encodeURIComponent('/agent/confirm/11111111-1111-4111-8111-111111111111')],
+	])(
+		'does not consume a stale SSO pending returnTo on a route carrying %s and clears it',
+		async (_param, search) => {
+			const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname('/apps');
+			setSearch(search);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
 });
 
 // ── Auth guard ───────────────────────────────────────────────────────────────
@@ -254,6 +476,34 @@ describe('Auth guard', () => {
 
 		await vi.runAllTimersAsync().catch(() => {});
 		expect(mockGoto).toHaveBeenCalledWith('/');
+	});
+
+	it('preserves an anonymous agent confirmation task in the sign-in returnTo', async () => {
+		const actionId = '11111111-1111-4111-8111-111111111111';
+		setPathname(`/agent/confirm/${actionId}`);
+		setUnauthenticated();
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(
+			'/?returnTo=' + encodeURIComponent(`/agent/confirm/${actionId}`),
+			{ replaceState: true },
+		);
+	});
+
+	it('preserves the complete anonymous agent OAuth authorization query in the sign-in returnTo', async () => {
+		const search =
+			'client_id=test-mcp-cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A4199%2Fcallback&response_type=code&resource=https%3A%2F%2Fmail.example%2Fmcp&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mail%3Aread&state=st-ui-1';
+		setPathname('/agent/oauth/authorize');
+		setSearch(search);
+		setUnauthenticated();
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(
+			'/?returnTo=' + encodeURIComponent(`/agent/oauth/authorize?${search}`),
+			{ replaceState: true },
+		);
 	});
 
 	it('does NOT redirect when unauthenticated and pathname is "/setup"', async () => {

@@ -40,6 +40,23 @@ describe('Switch', () => {
 		).toBeInTheDocument();
 	});
 
+	it('links an external description via aria-describedby on the switch input', () => {
+		render(Switch, {
+			props: { label: 'Agent Access', 'aria-describedby': 'feature-description' }
+		});
+		const input = screen.getByRole('switch', { name: 'Agent Access' });
+		expect(input).toHaveAttribute('aria-describedby', 'feature-description');
+	});
+
+	it('keeps the accessible name stable across checked states', async () => {
+		render(Switch, { props: { label: 'Agent Access' } });
+		const input = screen.getByRole('switch', { name: 'Agent Access' });
+		expect(input).toHaveAttribute('aria-checked', 'false');
+		await fireEvent.click(input);
+		expect(input).toHaveAttribute('aria-checked', 'true');
+		expect(screen.getByRole('switch', { name: 'Agent Access' })).toBe(input);
+	});
+
 	it('applies the on class to the root when checked', async () => {
 		const { container } = render(Switch, { props: { label: 'IMAP', checked: true } });
 		expect(container.querySelector('label.sj-switch--on')).not.toBeNull();

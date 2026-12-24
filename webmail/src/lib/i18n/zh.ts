@@ -32,6 +32,7 @@ const zh: Record<string, string> = {
   "login.error.invalid_credentials": "邮箱或密码错误",
   "login.error.must_change_password": "请先修改密码再继续",
   "login.session_expired_notice": "您的会话已过期，请重新登录以继续。",
+  "login.return_to_invalid": "无法自动重新打开此链接。请登录后重新打开代理提供的原始链接。",
 
   // ── 来宾邀请接受 ──
   "guest_accept.page_title": "接受来宾邀请 · setjoin",
@@ -1453,6 +1454,7 @@ const zh: Record<string, string> = {
   "admin.agent_access.feature.reason_placeholder": "例如：启用已审批的代理工作流",
   "admin.agent_access.feature.toggle_on": "启用代理访问",
   "admin.agent_access.feature.toggle_off": "禁用代理访问",
+  "admin.agent_access.feature.toggle_label": "代理访问",
   "admin.agent_access.feature.saved": "代理访问功能开关已更新。",
   "admin.agent_access.feature.cancelled_notice": "已立即取消 {count} 个待确认操作。",
   "admin.agent_access.policy.title": "组织策略上限",
@@ -1546,6 +1548,9 @@ const zh: Record<string, string> = {
   "admin.agent_access.common.refresh": "刷新",
   "admin.agent_access.common.loading": "加载中…",
   "admin.agent_access.common.cancel": "取消",
+  "admin.agent_access.common.showing_range": "显示第 {start}–{end} 条，共 {total} 条",
+  "admin.agent_access.common.previous": "上一页",
+  "admin.agent_access.common.next": "下一页",
   "admin.sidebar.content_search": "内容搜索",
   "admin.sidebar.mam_devices": "MAM 设备",
   "admin.sidebar.mam_policies": "MAM 策略",
@@ -4626,6 +4631,7 @@ const zh: Record<string, string> = {
   "admin.approvals.order_announce": "策略已移至第 {pos} 位（共 {total} 个）",
   "admin.approvals.edit": "编辑",
   "admin.approvals.delete": "删除",
+  "admin.approvals.delete_title": "确认删除",
   "admin.approvals.delete_confirm": "删除策略「{name}」？",
   "admin.approvals.deleted": "策略已删除",
   "admin.approvals.saved": "策略已保存",
@@ -4862,6 +4868,10 @@ const zh: Record<string, string> = {
   "sharing.default_banner":
     "{audience}默认可以查看您的日历（{level}）— 可在日历共享中更改",
   "sharing.my_default_row": "我的默认设置 — {audience}",
+  "sharing.default_revoke_title": "移除默认日历共享？",
+  "sharing.default_revoke_body":
+    "此操作将移除您为 {audience} 设置的默认日历共享规则（级别：{level}）。依赖此默认规则的人将失去该日历访问权限。您之后可以在日历共享中重新设置默认规则。",
+  "sharing.default_revoke_confirm": "移除默认访问权限",
   "sharing.delegate_access": "委派访问",
   "sharing.delegate_title": "委派邮箱访问",
   "sharing.delegate_intro":
@@ -6994,7 +7004,12 @@ const zh: Record<string, string> = {
   "agent.confirm.not_found_title": "未找到待确认操作",
   "agent.confirm.not_found_body": "该确认请求不存在或属于其他账户。",
   "agent.confirm.auth_required": "请先登录再确认或拒绝此代理操作。",
+  "agent.sign_in": "登录",
   "agent.confirm.load_error": "无法加载确认详情。",
+  "agent.confirm.outcome_unknown_title": "结果未知",
+  "agent.confirm.outcome_unknown_body":
+    "无法确认此操作是否已执行。请先刷新状态再决定是否重试，不要再次批准或拒绝。",
+  "agent.confirm.refresh_status": "刷新状态",
   "agent.confirm.status.pending": "待确认",
   "agent.confirm.status.executed": "已执行",
   "agent.confirm.status.rejected": "已拒绝",
@@ -7003,6 +7018,7 @@ const zh: Record<string, string> = {
   "agent.confirm.status.failed": "执行失败",
   "agent.confirm.status.awaiting_org_approval": "等待组织审批",
   "agent.confirm.status.executing": "执行中",
+  "agent.confirm.status.unknown": "结果未知",
   "agent.confirm.result_title": "执行结果",
   "agent.confirm.error_title": "错误详情",
 
@@ -7015,11 +7031,13 @@ const zh: Record<string, string> = {
   "agent.consent_review.scope_drive_read": "读取文件",
   "agent.consent_review.scope_chat_read": "读取消息",
   "agent.consent_review.scope_mail_write_local": "编辑草稿并整理邮件",
-  "agent.consent_review.scope_calendar_write_local": "编辑自己的日历（不含邀请）",
-  "agent.consent_review.scope_drive_write_local": "编辑本地文件整理",
+  "agent.consent_review.scope_calendar_write_local":
+    "在个人日历中创建或修改不含受邀人的日程；共享或委派日历需要 calendar:act",
+  "agent.consent_review.scope_drive_write_local": "创建或写入文件内容（草稿文件）",
   "agent.consent_review.scope_mail_act": "请求发送邮件或移到垃圾箱",
-  "agent.consent_review.scope_calendar_act": "请求更改邀请和事件",
-  "agent.consent_review.scope_drive_act": "请求共享或删除文件",
+  "agent.consent_review.scope_calendar_act":
+    "请求发送邀请、更改共享或委派日历以及删除/取消日程",
+  "agent.consent_review.scope_drive_act": "请求共享空间或文件夹，或删除文件",
   "agent.consent_review.scope_chat_act": "请求发布、编辑或删除消息",
   "agent.oauth.title": "授权 AI 代理访问",
   "agent.oauth.subtitle": "在为此客户端授予 OAuth 2.1 委托权限前，请核对请求的权限范围。",
@@ -7042,6 +7060,9 @@ const zh: Record<string, string> = {
   "agent.oauth.invalid_body": "缺少或无效的 OAuth 2.1 授权参数。",
   "agent.oauth.load_error": "无法验证 OAuth 授权请求。",
   "agent.oauth.approve_error": "无法完成 OAuth 授权。",
+  "agent.oauth.outcome_unknown_title": "授权结果未知",
+  "agent.oauth.outcome_unknown_body":
+    "我们无法确认此授权是否已授予。请先在设置的已连接代理中检查，或重新打开代理提供的原始链接后再试。",
 
   // ── 已连接代理设置 (#726) ──
   "agent.settings.title": "已连接的代理",
@@ -7078,6 +7099,7 @@ const zh: Record<string, string> = {
   "agent.settings.token_reveal_body": "请立即复制此令牌。离开或刷新此页面后将无法再次查看。",
   "agent.settings.token_copy": "复制令牌",
   "agent.settings.token_copied": "代理令牌已复制到剪贴板。",
+  "agent.settings.token_copy_failed": "无法复制令牌。请选中上方令牌并手动复制。",
   "agent.settings.token_dismiss": "完成",
   "agent.settings.grants_title": "代理授权",
   "agent.settings.grants_empty": "尚无代理授权。",
@@ -7104,6 +7126,8 @@ const zh: Record<string, string> = {
   "agent.settings.audit_title": "个人代理审计日志",
   "agent.settings.audit_readonly_note": "只读元数据日志，不存储任何邮件或文件正文内容。",
   "agent.settings.audit_empty": "暂无近期代理活动记录。",
+  "agent.settings.audit_load_error": "无法加载代理活动记录。",
+  "agent.settings.audit_last_success": "当前显示的是上次成功读取的记录（{time}）。",
   "agent.settings.audit_time": "时间",
   "agent.settings.audit_surface": "接口面",
   "agent.settings.audit_action": "工具 / 操作",

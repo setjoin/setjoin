@@ -4,6 +4,12 @@
   import '../app.css';
   import { goto } from '$app/navigation';
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
+  import {
+    buildLoginHrefWithReturnTo,
+    clearPendingLoginReturnTo,
+    consumePendingLoginReturnTo,
+    parseLoginReturnTo,
+  } from '$lib/auth/returnTo';
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
   import { onMount, setContext, untrack } from 'svelte';
@@ -275,6 +281,18 @@
     page.url.pathname.startsWith('/meet/join')
   );
 
+  function currentUrlForReturnTo(): string {
+    const rawSearch = (page.url as { search?: unknown }).search;
+    const search =
+      typeof rawSearch === 'string'
+        ? rawSearch
+        : page.url.searchParams?.toString()
+          ? `?${page.url.searchParams.toString()}`
+          : '';
+    const hash = page.url.hash ?? '';
+    return `${page.url.pathname}${search}${hash}`;
+  }
+
   // Public booking is a standalone unauthenticated app. Start the one auth
   // bootstrap only when this persistent layout first enters a protected route.
   $effect(() => {
@@ -367,19 +385,64 @@
       // second: the guest lobby page — an authenticated visitor who lands
       // there is redirected into the app by the page itself (/meet?slug=…),
       // not by this guard.
-      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
+      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) {
+        const loginHref = buildLoginHrefWithReturnTo(currentUrlForReturnTo());
+        if (loginHref !== '/') goto(loginHref, { replaceState: true });
+        else goto('/');
+      }
     }
   });
 
   // Post-login redirect to first enabled app
   $effect(() => {
     if ($authenticated && page.url.pathname === '/') {
-      const oidcContinuation = parseOIDCOPContinuation(page.url.searchParams.get('continue'));
+      const continueRaw = page.url.searchParams?.get('continue') ?? null;
+      const returnToRaw = page.url.searchParams?.get('returnTo') ?? null;
+      const oidcContinuation = parseOIDCOPContinuation(continueRaw);
+      const returnTo = parseLoginReturnTo(returnToRaw);
       if (oidcContinuation) {
+        clearPendingLoginReturnTo();
         window.location.assign(oidcContinuation);
-      } else if ($sessionResolved || $jmapSession !== null) {
-        goto($firstEnabledApp, { replaceState: true });
+      } else if (returnTo) {
+        clearPendingLoginReturnTo();
+        goto(returnTo, { replaceState: true });
+      } else if (continueRaw !== null || returnToRaw !== null || guestSession) {
+        // An explicit (even unsafe) route target or a guest session outranks
+        // any task remembered for a previous SSO round-trip.
+        clearPendingLoginReturnTo();
+        if ($sessionResolved || $jmapSession !== null) {
+          goto($firstEnabledApp, { replaceState: true });
+        }
+      } else {
+        const pending = consumePendingLoginReturnTo();
+        if (pending) {
+          goto(pending, { replaceState: true });
+        } else if ($sessionResolved || $jmapSession !== null) {
+          goto($firstEnabledApp, { replaceState: true });
+        }
       }
+    }
+  });
+
+  // Consume a validated agent task remembered before an external SSO round-trip.
+  $effect(() => {
+    if (!$authenticated || $authInitializing) return;
+    const p = page.url.pathname;
+    if (p === '/') return;
+    const params = page.url.searchParams;
+    const hasExplicitTarget = params?.has('continue') || params?.has('returnTo');
+    if (
+      guestSession ||
+      p.startsWith('/blocked') ||
+      p.startsWith('/security-event') ||
+      hasExplicitTarget
+    ) {
+      clearPendingLoginReturnTo();
+      return;
+    }
+    const pending = consumePendingLoginReturnTo();
+    if (pending && currentUrlForReturnTo() !== pending) {
+      goto(pending, { replaceState: true });
     }
   });
 

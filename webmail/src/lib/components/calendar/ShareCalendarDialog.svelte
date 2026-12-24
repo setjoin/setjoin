@@ -143,14 +143,19 @@
 	}
 
 	const levelOptions = $derived([
-		{ value: 'freebusy', label: t('calendar.share.level.freebusy') },
-		{ value: 'read', label: t('calendar.share.level.read') },
-		{ value: 'write', label: t('calendar.share.level.write') },
-		{ value: 'admin', label: t('calendar.share.level.admin') }
+		{ value: 'freebusy', label: `${levelLabel('freebusy')} (freebusy)` },
+		{ value: 'read', label: `${levelLabel('read')} (read)` },
+		{ value: 'write', label: `${levelLabel('write')} (write)` },
+		{ value: 'admin', label: `${levelLabel('admin')} (admin)` }
 	]);
 
 	function levelLabel(level: string): string {
-		return t(`calendar.share.level.${level}`);
+		return localizedOrRaw(`calendar.share.level.${level}`, level);
+	}
+
+	function localizedOrRaw(key: string, fallback: string): string {
+		const translated = t(key);
+		return translated === key ? fallback : translated;
 	}
 
 	async function add() {
@@ -231,9 +236,17 @@
 					<li class="sd-row">
 						<div class="sd-person">
 							<span class="sd-email">{grant.userEmail}</span>
-							<span class="sd-level">{levelLabel(grant.level)}</span>
+							<span class="sd-level">{levelLabel(grant.level)} <code>{grant.level}</code></span>
 						</div>
-						<Button variant="ghost" size="sm" onclick={() => revoke(grant.userEmail)}>
+						<Button
+							variant="ghost"
+							size="sm"
+							disabled={busy}
+							aria-label={[t('calendar.share.revoke'), grant.userEmail, calendarName]
+								.filter(Boolean)
+								.join(' — ')}
+							onclick={() => revoke(grant.userEmail)}
+						>
 							{t('calendar.share.revoke')}
 						</Button>
 					</li>

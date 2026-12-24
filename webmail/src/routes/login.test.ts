@@ -953,4 +953,37 @@ describe('Login Page — 401 session_expired notice & OIDC continuation guard (A
 			expect(link?.getAttribute('href')).toContain('return_to=%2Fauth%2Foidc%2Fop%2Fcomplete%3Fid%3Dreq-42');
 		});
 	});
+
+	it('explains how to reopen the original link when returnTo is unsafe instead of trusting it', () => {
+		mockPage.url.searchParams = new URLSearchParams(
+			'returnTo=' + encodeURIComponent('https://evil.example/agent/confirm/x'),
+		);
+		render(LoginPage);
+
+		const notice = screen.getByTestId('login-return-to-invalid');
+		expect(notice).toHaveTextContent(/reopen the original link/i);
+		expect(document.body.textContent).not.toContain('evil.example');
+	});
+
+	it('keeps the OIDC return_to continuation bounded when a safe agent returnTo is present', async () => {
+		mockPage.url.searchParams = new URLSearchParams(
+			'returnTo=' + encodeURIComponent('/agent/confirm/11111111-1111-4111-8111-111111111111'),
+		);
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+			if (String(url).includes('/auth/oidc/providers')) {
+				return { ok: true, status: 200, json: async () => ({ providers: [{ name: 'okta' }] }), text: async () => '' };
+			}
+			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+		}));
+
+		render(LoginPage);
+		await waitFor(() => {
+			const link = document.querySelector('a[href^="/auth/oidc/login?provider=okta"]');
+			expect(link?.getAttribute('href')).toContain(
+				'return_to=%2Fagent%2Fconfirm%2F11111111-1111-4111-8111-111111111111',
+			);
+		});
+		expect(screen.queryByTestId('login-return-to-invalid')).toBeNull();
+	});
 });

@@ -76,6 +76,26 @@ describe('ShareMailboxDialog', () => {
 		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledWith(2));
 	});
 
+	it('names each revoke control for the delegate it removes', async () => {
+		getSharingOverview.mockResolvedValue({
+			...OVERVIEW,
+			delegates: [
+				...OVERVIEW.delegates,
+				{ userId: 3, email: 'dave@test.local', name: 'Dave', permission: 'read', grantedAt: '2026-07-02' }
+			]
+		});
+		render(ShareMailboxDialog, { open: true, onClose: () => {} });
+		await waitFor(() => expect(screen.getByText('dave@test.local')).toBeTruthy());
+
+		expect(
+			screen.getByRole('button', { name: /remove access — bob@test[.]local — send on behalf/i })
+		).toBeTruthy();
+		expect(
+			screen.getByRole('button', { name: /remove access — dave@test[.]local — read/i })
+		).toBeTruthy();
+		expect(revokeDelegate).not.toHaveBeenCalled();
+	});
+
 	it('renders a rejected grant inline as role=alert (BZ115 detail)', async () => {
 		grantDelegate.mockRejectedValueOnce(new Error('Invalid delegate permission level'));
 		render(ShareMailboxDialog, { open: true, onClose: () => {} });
@@ -90,5 +110,27 @@ describe('ShareMailboxDialog', () => {
 			const alert = screen.getByRole('alert');
 			expect(alert.textContent).toContain('Invalid delegate permission level');
 		});
+	});
+
+	it('shows the raw permission id beside the localized label and helper, without inventing unknown permissions', async () => {
+		getSharingOverview.mockResolvedValue({
+			...OVERVIEW,
+			delegates: [
+				...OVERVIEW.delegates,
+				{ userId: 4, email: 'eve@test.local', name: 'Eve', permission: 'custom_level', grantedAt: '2026-07-03' }
+			]
+		});
+		render(ShareMailboxDialog, { open: true, onClose: () => {} });
+		await waitFor(() => expect(screen.getByText('eve@test.local')).toBeTruthy());
+
+		const bobRow = screen.getByText('bob@test.local').closest('li')!;
+		expect(bobRow.textContent).toContain('send_on_behalf');
+		const eveRow = screen.getByText('eve@test.local').closest('li')!;
+		expect(eveRow.textContent).toContain('custom_level');
+		expect(eveRow.textContent).not.toContain('sharing.perm.custom_level');
+
+		const helper = screen.getByTestId('smd-permission-helper');
+		expect(helper.textContent).toContain('Can read mail in your mailbox');
+		expect(helper.textContent).toContain('read');
 	});
 });

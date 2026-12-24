@@ -80,6 +80,35 @@ describe('ShareCalendarDialog', () => {
 		});
 	});
 
+	it('names each revoke control for its recipient and calendar', async () => {
+		loadShares.mockResolvedValueOnce([
+			{ userEmail: 'bob@x.test', name: 'Bob', level: 'read' },
+			{ userEmail: 'carol@x.test', name: 'Carol', level: 'freebusy' }
+		]);
+		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', calendarName: 'Work', onClose: () => {} });
+		await waitFor(() => expect(screen.getByText('carol@x.test')).toBeTruthy());
+
+		expect(screen.getByRole('button', { name: /remove — bob@x[.]test — work/i })).toBeTruthy();
+		expect(screen.getByRole('button', { name: /remove — carol@x[.]test — work/i })).toBeTruthy();
+		expect(revokeShare).not.toHaveBeenCalled();
+	});
+
+	it('shows raw level identifiers beside localized labels and does not invent unknown levels', async () => {
+		loadShares.mockResolvedValueOnce([
+			{ userEmail: 'bob@x.test', name: 'Bob', level: 'read' },
+			{ userEmail: 'eve@x.test', name: 'Eve', level: 'custom_level' }
+		]);
+		render(ShareCalendarDialog, { open: true, calendarId: 'cal1', calendarName: 'Work', onClose: () => {} });
+		await waitFor(() => expect(screen.getByText('eve@x.test')).toBeTruthy());
+
+		const bobRow = screen.getByText('bob@x.test').closest('li')!;
+		expect(bobRow.textContent).toContain('Can view details');
+		expect(bobRow.textContent).toContain('read');
+		const eveRow = screen.getByText('eve@x.test').closest('li')!;
+		expect(eveRow.textContent).toContain('custom_level');
+		expect(eveRow.textContent).not.toContain('calendar.share.level.custom_level');
+	});
+
 	// ── Default visibility section (§6-A) ──
 
 	it('hides the default-visibility section when sharing.defaults is OFF', async () => {

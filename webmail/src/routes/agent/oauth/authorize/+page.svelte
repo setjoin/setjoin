@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
@@ -9,11 +10,18 @@
 		toEdgeProblemError,
 		type components,
 	} from '$lib/edge/client';
+	import { buildLoginHrefWithReturnTo } from '$lib/auth/returnTo';
+	import {
+		AGENT_SCOPE_GROUPS,
+		AGENT_SCOPE_LABEL_KEYS,
+		isAgentScope,
+	} from '$lib/agent/scopes';
 	import {
 		authenticated,
 		authGeneration,
 		authIdentity,
 		authInitializing,
+		clearLocalAuthSession,
 		fetchPasskeyCredentials,
 		user,
 	} from '$lib/stores/auth';
@@ -26,7 +34,9 @@
 
 	const oauthEdge = createEdgeClient({
 		loginRedirect: null,
-		allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 403],
+		// Handle an expired session as page data (sign-in requirement) instead of
+		// letting the transport turn it into a generic validation failure.
+		allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 401, 403],
 	});
 
 	let loading = $state(true);
@@ -36,11 +46,19 @@
 	let allowDelegatedMailboxes = $state(false);
 	let submitting = $state<'approve' | 'deny' | null>(null);
 	let submitError = $state('');
+	let outcomeUnknown = $state(false);
+	let outcomeUnknownDetail = $state('');
 	let uvPasskeyEnrolled = $state(false);
 	let reauthOpen = $state(false);
-	let lastLoadedSearch = '';
+	let lastIdentityKey = '';
+	let lastLoadedKey = '';
+	let reauthGeneration = 0;
+	let viewGeneration = 0;
+	let activeAbort: AbortController | null = null;
+	let submitAbort: AbortController | null = null;
 
 	const accountIdentity = $derived($user ? authIdentity($user) : null);
+	const identityKey = $derived(`${$authGeneration}:${accountIdentity ?? ''}`);
 
 	const reauthMethods = $derived.by((): ReauthProofMethod[] => {
 		const methods: ReauthProofMethod[] = [];
@@ -49,67 +67,9 @@
 		if (methods.length === 0) methods.push('password');
 		return methods;
 	});
-	const CONSENT_SCOPE_ORDER = [
-		'mail:read',
-		'calendar:read',
-		'drive:read',
-		'chat:read',
-		'mail:write_local',
-		'calendar:write_local',
-		'drive:write_local',
-		'mail:act',
-		'calendar:act',
-		'drive:act',
-		'chat:act',
-	] as const;
-
-	type ConsentScope = (typeof CONSENT_SCOPE_ORDER)[number];
-
-	const CONSENT_SCOPE_LABEL_KEYS: Record<ConsentScope, string> = {
-		'mail:read': 'agent.consent_review.scope_mail_read',
-		'calendar:read': 'agent.consent_review.scope_calendar_read',
-		'drive:read': 'agent.consent_review.scope_drive_read',
-		'chat:read': 'agent.consent_review.scope_chat_read',
-		'mail:write_local': 'agent.consent_review.scope_mail_write_local',
-		'calendar:write_local': 'agent.consent_review.scope_calendar_write_local',
-		'drive:write_local': 'agent.consent_review.scope_drive_write_local',
-		'mail:act': 'agent.consent_review.scope_mail_act',
-		'calendar:act': 'agent.consent_review.scope_calendar_act',
-		'drive:act': 'agent.consent_review.scope_drive_act',
-		'chat:act': 'agent.consent_review.scope_chat_act',
-	};
-
-	type ConsentScopeGroupDef = {
-		id: 'read' | 'write_local' | 'act';
-		titleKey: string;
-		scopes: readonly ConsentScope[];
-	};
-
-	const CONSENT_SCOPE_GROUP_DEFS: readonly ConsentScopeGroupDef[] = [
-		{
-			id: 'read',
-			titleKey: 'agent.consent_review.group_read',
-			scopes: ['mail:read', 'calendar:read', 'drive:read', 'chat:read'],
-		},
-		{
-			id: 'write_local',
-			titleKey: 'agent.consent_review.group_write_local',
-			scopes: ['mail:write_local', 'calendar:write_local', 'drive:write_local'],
-		},
-		{
-			id: 'act',
-			titleKey: 'agent.consent_review.group_act',
-			scopes: ['mail:act', 'calendar:act', 'drive:act', 'chat:act'],
-		},
-	];
-
-	function isConsentScope(scope: string): scope is ConsentScope {
-		return CONSENT_SCOPE_ORDER.some((supported) => supported === scope);
-	}
-
 	const consentScopeGroups = $derived.by(() => {
 		const requestedScopes = preview?.scopes ?? [];
-		return CONSENT_SCOPE_GROUP_DEFS.map((group) => ({
+		return AGENT_SCOPE_GROUPS.map((group) => ({
 			id: group.id,
 			titleKey: group.titleKey,
 			scopes: group.scopes.filter((scope) => requestedScopes.includes(scope)),
@@ -117,7 +77,7 @@
 	});
 
 	const unclassifiedScopes = $derived.by(() =>
-		(preview?.scopes ?? []).filter((scope) => !isConsentScope(scope)),
+		(preview?.scopes ?? []).filter((scope) => !isAgentScope(scope)),
 	);
 
 	function readOAuthParams() {
@@ -136,20 +96,66 @@
 		};
 	}
 
-	// Auth-generation fencing: clear in-flight reauth state when account changes.
-	$effect(() => {
-		void accountIdentity;
-		void $authGeneration;
-		reauthOpen = false;
-		submitError = '';
-		lastLoadedSearch = '';
+	function isAbortError(error: unknown): boolean {
+		return (
+			error !== null &&
+			typeof error === 'object' &&
+			'name' in error &&
+			(error as { name?: unknown }).name === 'AbortError'
+		);
+	}
+
+	function isUnknownOutcomeProblem(
+		response: Response,
+		problem: Record<string, unknown> | undefined
+	): boolean {
+		if (response.status !== 503) return false;
+		const detail = typeof problem?.detail === 'string' ? problem.detail : '';
+		const title = typeof problem?.title === 'string' ? problem.title : '';
+		const code = typeof problem?.code === 'string' ? problem.code : '';
+		const type = typeof problem?.type === 'string' ? problem.type : '';
+		if (/outcome unknown/i.test(detail) || /outcome unknown/i.test(title)) return true;
+		if (/unknown[_-]?(?:outcome|effect|execution)/i.test(`${code} ${type}`)) return true;
+		return Boolean(response.headers.get('x-operation-id'));
+	}
+
+	function signInHref(): string {
+		const url = page.url;
+		const rawSearch = (url as { search?: unknown }).search;
+		const search =
+			typeof rawSearch === 'string'
+				? rawSearch
+				: url.searchParams?.toString()
+					? `?${url.searchParams.toString()}`
+					: '';
+		const hash = url.hash ?? '';
+		return buildLoginHrefWithReturnTo(`${url.pathname}${search}${hash}`);
+	}
+
+	function goToSignIn() {
+		clearLocalAuthSession();
+		void goto(signInHref());
+	}
+
+	onDestroy(() => {
+		viewGeneration += 1;
+		activeAbort?.abort();
+		activeAbort = null;
+		submitAbort?.abort();
+		submitAbort = null;
 	});
 
-	async function loadConsentPreview(searchKey: string): Promise<void> {
+	async function loadConsentPreview(): Promise<void> {
+		const generation = ++viewGeneration;
+		activeAbort?.abort();
+		const controller = new AbortController();
+		activeAbort = controller;
 		loading = true;
 		errorState = 'none';
 		errorMessage = '';
 		submitError = '';
+		outcomeUnknown = false;
+		outcomeUnknownDetail = '';
 		reauthOpen = false;
 		preview = null;
 
@@ -165,6 +171,7 @@
 			loading = false;
 			errorState = 'invalid';
 			errorMessage = t('agent.oauth.invalid_body');
+			if (activeAbort === controller) activeAbort = null;
 			return;
 		}
 
@@ -172,9 +179,11 @@
 			const [previewRes, passkeys] = await Promise.all([
 				oauthEdge.GET('/api/v1/agent/oauth/authorize', {
 					params: { query },
+					signal: controller.signal,
 				}),
 				fetchPasskeyCredentials().catch(() => []),
 			]);
+			if (generation !== viewGeneration || controller.signal.aborted) return;
 
 			uvPasskeyEnrolled = Array.isArray(passkeys)
 				? passkeys.some((cred) => Boolean((cred as { uv_capable?: boolean }).uv_capable))
@@ -182,7 +191,6 @@
 
 			if (previewRes.data) {
 				preview = previewRes.data;
-				lastLoadedSearch = searchKey;
 				return;
 			}
 
@@ -200,59 +208,126 @@
 				errorState = 'auth_required';
 			} else if (status === 403 && oauthErr === 'access_denied') {
 				errorState = 'disabled';
-			} else if (status === 400 || status === 401 || status === 403) {
+			} else if (status === 400 || status === 403) {
 				errorState = 'invalid';
 				errorMessage = oauthDesc || t('agent.oauth.invalid_body');
 			} else {
 				errorState = 'error';
 				errorMessage = oauthDesc || t('agent.oauth.load_error');
 			}
-		} catch {
+		} catch (error) {
+			if (generation !== viewGeneration || controller.signal.aborted || isAbortError(error)) {
+				return;
+			}
 			errorState = 'error';
 			errorMessage = t('agent.oauth.load_error');
 		} finally {
-			loading = false;
+			if (generation === viewGeneration) {
+				loading = false;
+				if (activeAbort === controller) activeAbort = null;
+			}
 		}
 	}
 
 	$effect(() => {
+		const currentIdentity = identityKey;
+		if (currentIdentity !== lastIdentityKey) {
+			lastIdentityKey = currentIdentity;
+			// A new account/session must never inherit an old consent preview,
+			// in-flight authorization, or pending step-up from the previous identity.
+			viewGeneration += 1;
+			activeAbort?.abort();
+			activeAbort = null;
+			submitAbort?.abort();
+			submitAbort = null;
+			errorState = 'none';
+			errorMessage = '';
+			preview = null;
+			reauthOpen = false;
+			submitError = '';
+			outcomeUnknown = false;
+			outcomeUnknownDetail = '';
+			submitting = null;
+			allowDelegatedMailboxes = false;
+			uvPasskeyEnrolled = false;
+			reauthGeneration = 0;
+			lastLoadedKey = '';
+		}
 		if ($authInitializing) return;
 		if (!$authenticated) {
+			viewGeneration += 1;
+			activeAbort?.abort();
+			activeAbort = null;
+			submitAbort?.abort();
+			submitAbort = null;
 			loading = false;
 			errorState = 'auth_required';
+			preview = null;
+			reauthOpen = false;
+			submitError = '';
+			submitting = null;
+			lastLoadedKey = '';
 			return;
 		}
 		const searchKey = page.url.search;
-		if (searchKey !== lastLoadedSearch) {
-			lastLoadedSearch = searchKey;
-			void loadConsentPreview(searchKey);
+		const key = `${searchKey}|${currentIdentity}`;
+		if (key !== lastLoadedKey) {
+			lastLoadedKey = key;
+			void loadConsentPreview();
 		}
 	});
 
 	async function submitApprove(reauthToken?: string): Promise<void> {
-		if (!preview || submitting !== null) return;
+		if (!preview || submitting !== null || outcomeUnknown) return;
+		// Guard against a store update that has not flushed into the effect yet.
+		if (identityKey !== lastIdentityKey) return;
+		const submittedPreview = preview;
+		const requestGeneration = viewGeneration;
+		const requestIdentity = identityKey;
+		const controller = new AbortController();
+		submitAbort = controller;
 		submitError = '';
+		outcomeUnknown = false;
+		outcomeUnknownDetail = '';
+		reauthOpen = false;
 		submitting = 'approve';
 		const q = readOAuthParams();
 		try {
 			const { data, error, response } = await oauthEdge.POST('/api/v1/agent/oauth/authorize', {
 				headers: reauthToken ? { 'X-Reauth-Token': reauthToken } : undefined,
 				body: {
-					clientId: preview.clientId,
-					redirectUri: preview.redirectUri,
+					clientId: submittedPreview.clientId,
+					redirectUri: submittedPreview.redirectUri,
 					responseType: 'code',
-					resource: preview.resource,
+					resource: submittedPreview.resource,
 					codeChallenge: q.code_challenge,
 					codeChallengeMethod: 'S256',
 					...(q.scope ? { scope: q.scope } : {}),
-					...(preview.state ? { state: preview.state } : {}),
+					...(submittedPreview.state ? { state: submittedPreview.state } : {}),
 					allowDelegatedMailboxes,
 				},
+				signal: controller.signal,
 			});
+
+			// The account changed (or the page was left) while the authorization
+			// was in flight: the old redirect must never run for the new identity.
+			if (
+				requestGeneration !== viewGeneration ||
+				requestIdentity !== identityKey ||
+				controller.signal.aborted
+			) {
+				return;
+			}
 
 			if (data?.redirectTo) {
 				reauthOpen = false;
 				window.location.assign(data.redirectTo);
+				return;
+			}
+			if (response.status === 401) {
+				errorState = 'auth_required';
+				preview = null;
+				reauthOpen = false;
 				return;
 			}
 
@@ -260,11 +335,13 @@
 				const problem = toEdgeProblemError(error, response);
 				if (problem.type === 'reauth_required') {
 					reauthOpen = true;
+					reauthGeneration = requestGeneration;
 					return;
 				}
 				const errObj = error as Record<string, unknown> | undefined;
 				if (errObj?.error === 'access_denied' || problem.type === 'agent_access_disabled') {
 					errorState = 'disabled';
+					preview = null;
 					return;
 				}
 				submitError = problem.detail || t('agent.oauth.approve_error');
@@ -272,16 +349,30 @@
 			}
 
 			const errObj = error as Record<string, unknown> | undefined;
+			if (isUnknownOutcomeProblem(response, errObj)) {
+				outcomeUnknown = true;
+				outcomeUnknownDetail = typeof errObj?.detail === 'string' ? errObj.detail : '';
+				return;
+			}
 			submitError =
 				typeof errObj?.error_description === 'string'
 					? errObj.error_description
 					: typeof errObj?.detail === 'string'
 						? errObj.detail
 						: t('agent.oauth.approve_error');
-		} catch {
+		} catch (error) {
+			if (
+				requestGeneration !== viewGeneration ||
+				requestIdentity !== identityKey ||
+				controller.signal.aborted ||
+				isAbortError(error)
+			) {
+				return;
+			}
 			submitError = t('agent.oauth.approve_error');
 		} finally {
-			submitting = null;
+			if (submitAbort === controller) submitAbort = null;
+			if (requestGeneration === viewGeneration) submitting = null;
 		}
 	}
 
@@ -289,12 +380,16 @@
 		method: ReauthProofMethod;
 		token: string;
 	}): Promise<void> {
+		if (reauthGeneration !== viewGeneration || identityKey !== lastIdentityKey) {
+			reauthOpen = false;
+			return;
+		}
 		reauthOpen = false;
 		await submitApprove(proof.token);
 	}
 
 	function handleDeny(): void {
-		if (!preview || submitting !== null) return;
+		if (!preview || submitting !== null || outcomeUnknown || identityKey !== lastIdentityKey) return;
 		submitting = 'deny';
 		try {
 			const target = new URL(preview.redirectUri);
@@ -327,8 +422,12 @@
 						icon="Lock"
 					>
 						{#snippet action()}
-							<Button variant="primary" onclick={() => goto('/')}>
-								{t('agent.confirm.back_to_inbox')}
+							<Button
+								variant="primary"
+								onclick={goToSignIn}
+								data-testid="agent-oauth-sign-in-btn"
+							>
+								{t('agent.sign_in')}
 							</Button>
 						{/snippet}
 					</EmptyState>
@@ -354,14 +453,23 @@
 			<Card>
 				<div data-testid="agent-oauth-error">
 					<EmptyState
-						title={t('agent.oauth.invalid_title')}
+						title={errorState === 'invalid'
+							? t('agent.oauth.invalid_title')
+							: t('agent.oauth.load_error')}
 						description={errorMessage || t('agent.oauth.load_error')}
 						icon="AlertTriangle"
 					>
 						{#snippet action()}
-							<Button variant="secondary" onclick={() => goto('/')}>
-								{t('agent.confirm.back_to_inbox')}
-							</Button>
+							<div class="oauth-error-actions">
+								{#if errorState === 'error'}
+									<Button variant="primary" onclick={() => loadConsentPreview()}>
+										{t('common.retry')}
+									</Button>
+								{/if}
+								<Button variant="secondary" onclick={() => goto('/')}>
+									{t('agent.confirm.back_to_inbox')}
+								</Button>
+							</div>
 						{/snippet}
 					</EmptyState>
 				</div>
@@ -417,7 +525,7 @@
 								<ul class="oauth-scope-list">
 									{#each group.scopes as scope (scope)}
 										<li class="oauth-scope-item">
-											<span class="oauth-scope-term">{t(CONSENT_SCOPE_LABEL_KEYS[scope])}</span>
+											<span class="oauth-scope-term">{t(AGENT_SCOPE_LABEL_KEYS[scope])}</span>
 											<Badge variant="neutral" label={scope} />
 										</li>
 									{/each}
@@ -425,9 +533,11 @@
 							</section>
 						{/each}
 						{#if unclassifiedScopes.length > 0}
-							<div class="oauth-scopes-list">
+							<div class="oauth-scopes-list" data-testid="agent-oauth-unknown-scopes">
 								{#each unclassifiedScopes as scope, idx (scope + "-" + idx)}
-									<Badge variant="neutral" label={scope} />
+									<span class="oauth-scope-unknown">
+										<Badge variant="neutral" label={scope} />
+									</span>
 								{/each}
 							</div>
 						{/if}
@@ -439,7 +549,7 @@
 						id="agent-oauth-delegated-toggle"
 						label={t('agent.oauth.delegated_label')}
 						bind:checked={allowDelegatedMailboxes}
-						disabled={submitting !== null}
+						disabled={submitting !== null || outcomeUnknown}
 					/>
 				</div>
 			</Card>
@@ -447,6 +557,28 @@
 			<Card>
 				<div class="oauth-actions">
 					<p class="oauth-hint">{t('agent.oauth.stepup_hint')}</p>
+
+					{#if outcomeUnknown}
+						<div
+							class="oauth-alert oauth-alert--warning"
+							role="alert"
+							data-testid="agent-oauth-outcome-unknown"
+						>
+							<Icon name="AlertTriangle" size={16} strokeWidth={1.75} />
+							<div class="oauth-alert__body">
+								<p class="oauth-alert__title">{t('agent.oauth.outcome_unknown_title')}</p>
+								<p class="oauth-alert__text">{t('agent.oauth.outcome_unknown_body')}</p>
+								{#if outcomeUnknownDetail}
+									<p
+										class="oauth-alert__detail mono"
+										data-testid="agent-oauth-outcome-unknown-detail"
+									>
+										{outcomeUnknownDetail}
+									</p>
+								{/if}
+							</div>
+						</div>
+					{/if}
 
 					{#if reauthOpen}
 						<MfaReauthHandoff
@@ -462,7 +594,7 @@
 					<div class="oauth-actions__buttons">
 						<Button
 							variant="primary"
-							disabled={submitting !== null}
+							disabled={submitting !== null || outcomeUnknown}
 							onclick={() => void submitApprove()}
 							data-testid="agent-oauth-approve-btn"
 						>
@@ -470,7 +602,7 @@
 						</Button>
 						<Button
 							variant="danger"
-							disabled={submitting !== null}
+							disabled={submitting !== null || outcomeUnknown}
 							onclick={handleDeny}
 							data-testid="agent-oauth-deny-btn"
 						>
@@ -516,6 +648,13 @@
 		justify-content: center;
 		padding: var(--space-8);
 	}
+	.oauth-error-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-3);
+	}
 	.oauth-alert {
 		display: flex;
 		align-items: center;
@@ -528,6 +667,28 @@
 	.oauth-alert--danger {
 		background: var(--danger-bg);
 		color: var(--danger-fg);
+	}
+	.oauth-alert--warning {
+		background: var(--warning-bg);
+		color: var(--warning-fg);
+	}
+	.oauth-alert__body {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		min-width: 0;
+	}
+	.oauth-alert__title {
+		margin: 0;
+		font-weight: var(--weight-semibold);
+	}
+	.oauth-alert__text {
+		margin: 0;
+	}
+	.oauth-alert__detail {
+		margin: var(--space-2) 0 0;
+		font-size: var(--text-xs);
+		overflow-wrap: anywhere;
 	}
 	.oauth-meta {
 		display: flex;
@@ -604,6 +765,18 @@
 		color: var(--text-primary);
 		overflow-wrap: anywhere;
 	}
+	.oauth-scope-unknown {
+		max-width: 100%;
+		min-width: 0;
+	}
+	.oauth-scope-unknown :global(.badge) {
+		height: auto;
+		min-height: var(--space-5);
+		max-width: 100%;
+		padding: var(--space-1) var(--badge-padding-x);
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
 	.oauth-delegated {
 		margin-top: var(--space-4);
 		padding-top: var(--space-3);
@@ -627,5 +800,21 @@
 	}
 	.mono {
 		font-family: var(--font-mono);
+	}
+
+	@media (max-width: 480px) {
+		.oauth-page {
+			padding: var(--space-4) var(--space-3);
+		}
+		.oauth-header {
+			flex-direction: column;
+		}
+		.oauth-meta__row {
+			grid-template-columns: minmax(0, 1fr);
+			gap: var(--space-1);
+		}
+		.oauth-actions__buttons > :global(button) {
+			flex: 1 1 auto;
+		}
 	}
 </style>

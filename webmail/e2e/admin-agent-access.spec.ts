@@ -302,11 +302,11 @@ test.describe('@admin Admin Portal -> Agent Access Governance', () => {
 		await expect(page.locator('[data-agent-admin-page]')).toBeVisible();
 
 		// 1. Toggle feature ON
-		await page.getByRole('switch', { name: /Enable Agent Access/i }).click();
+		await page.getByRole('switch', { name: 'Agent Access' }).click();
 		await expect(page.getByText('Enabled')).toBeVisible();
 
 		// 2. Uncheck mail:act scope ceiling and save policy
-		await page.locator('[data-agent-scope="mail:act"]').click();
+		await page.getByRole('checkbox', { name: /mail:act/ }).click();
 		await page.locator('[data-agent-policy-save]').click();
 		expect(policy.maxScopes).not.toContain('mail:act');
 
