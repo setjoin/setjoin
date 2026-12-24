@@ -143,8 +143,9 @@
 									data-testid="sharing-default-revoke-{d.id}"
 									aria-label={[
 										t('sharing.revoke'),
+										t('sharing.calendar_section'),
 										t('sharing.my_default_row', { audience: localizedOrRaw('sharing.audience', d.audience) }),
-										d.level
+										localizedOrRaw('sharing.level', d.level)
 									].join(' — ')}
 									onclick={() => (defaultRevokeTarget = d)}
 								>
@@ -189,7 +190,11 @@
 									variant="ghost"
 									size="sm"
 									disabled={busy}
-									aria-label={[t('sharing.revoke'), d.email].join(' — ')}
+									aria-label={t('sharing.revoke_aria', {
+										delegate: d.email,
+										permission: localizedOrRaw('sharing.perm', d.permission),
+										mailbox: t('sharing.my_mailbox')
+									})}
 									onclick={() => revoked(() => revokeDelegate(d.userId))}
 								>
 									{t('sharing.revoke')}

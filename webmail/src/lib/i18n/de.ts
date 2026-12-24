@@ -8192,7 +8192,7 @@ const de: Record<string, string> = {
   "agent.confirm.load_error": "Bestätigungsdetails konnten nicht geladen werden.",
   "agent.confirm.outcome_unknown_title": "Ergebnis unbekannt",
   "agent.confirm.outcome_unknown_body":
-    "Es konnte nicht bestätigt werden, ob diese Aktion ausgeführt wurde. Aktualisieren Sie den Status, bevor Sie es erneut versuchen; genehmigen oder lehnen Sie die Aktion nicht ein zweites Mal ab.",
+    "Es konnte nicht bestätigt werden, ob diese Aktion ausgeführt wurde. Aktualisieren Sie den Status, bevor Sie es erneut versuchen; genehmigen Sie die Aktion nicht erneut und lehnen Sie sie nicht ein zweites Mal ab.",
   "agent.confirm.refresh_status": "Status aktualisieren",
   "agent.confirm.status.pending": "Bestätigung ausstehend",
   "agent.confirm.status.executed": "Ausgeführt",

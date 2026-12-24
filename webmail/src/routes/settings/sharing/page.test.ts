@@ -165,7 +165,7 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 
 		const defaultButton = screen.getByTestId('sharing-default-revoke-77');
 		expect(defaultButton.getAttribute('aria-label')).toMatch(
-			/remove access.*my default.*everyone in my org.*freebusy/i,
+			/remove access.*who can see my calendar.*my default.*everyone in my org.*free-busy/i,
 		);
 		expect(clearMyDefault).not.toHaveBeenCalled();
 
