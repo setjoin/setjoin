@@ -85,9 +85,9 @@
 	};
 	type SourcePlanError = SourceValidationDescriptor | { message: string };
 	type SourceActionError =
-		| { kind: 'retire_refresh_failed'; message: string }
-		| { kind: 'action_refresh_failed'; action: 'dry-run' | 'activate' | 'pause' | 'resume'; message: string }
-		| { kind: 'secret_refresh_failed'; rotate: boolean; message: string }
+		| { kind: 'retire_refresh_failed'; message: string; mismatch?: boolean }
+		| { kind: 'action_refresh_failed'; action: 'dry-run' | 'activate' | 'pause' | 'resume'; message: string; mismatch?: boolean }
+		| { kind: 'secret_refresh_failed'; rotate: boolean; message: string; mismatch?: boolean }
 		| { kind: 'mismatch' }
 		| { message: string };
 	type LocalizedError =
@@ -843,18 +843,19 @@
 	function sourceActionErrorText(err: SourceActionError): string {
 		if (!('kind' in err)) return err.message;
 		if (err.kind === 'mismatch') return t('identity.console.sourceDetailMismatch');
+		const message = err.mismatch ? t('identity.console.sourceDetailMismatch') : err.message;
 		if (err.kind === 'retire_refresh_failed') {
-			return t('identity.console.retirementAcceptedRefreshFailed', { message: err.message });
+			return t('identity.console.retirementAcceptedRefreshFailed', { message });
 		}
 		if (err.kind === 'action_refresh_failed') {
 			return t('identity.console.sourceActionAcceptedRefreshFailed', {
 				action: sourceActionLabel(err.action),
-				message: err.message,
+				message,
 			});
 		}
 		return t('identity.console.secretAcceptedRefreshFailed', {
 			kind: err.rotate ? t('identity.console.secretRotation') : t('identity.console.secretSetup'),
-			message: err.message,
+			message,
 		});
 	}
 
@@ -882,7 +883,7 @@
 			if (!current()) return;
 			if (refreshed.sourceKey !== target.sourceKey) {
 				sourceDetailStale = true;
-				sourceActionError = { kind: 'mismatch' };
+				sourceActionError = { kind: 'retire_refresh_failed', message: '', mismatch: true };
 				return;
 			}
 			sourceDetail = refreshed;
@@ -943,7 +944,7 @@
 			if (!current()) return;
 			if (refreshed.sourceKey !== detail.sourceKey) {
 				sourceDetailStale = true;
-				sourceActionError = { kind: 'mismatch' };
+				sourceActionError = { kind: 'action_refresh_failed', action, message: '', mismatch: true };
 				return;
 			}
 			sourceDetail = refreshed;
@@ -990,7 +991,7 @@
 			if (!current()) return;
 			if (refreshed.sourceKey !== detail.sourceKey) {
 				sourceDetailStale = true;
-				sourceActionError = { kind: 'mismatch' };
+				sourceActionError = { kind: 'secret_refresh_failed', rotate, message: '', mismatch: true };
 				return;
 			}
 			sourceDetail = refreshed;
