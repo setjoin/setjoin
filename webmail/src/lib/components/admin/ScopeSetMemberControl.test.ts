@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render } from '@testing-library/svelte/svelte5';
 import { fireEvent } from '@testing-library/svelte';
 import { toasts, clearToasts } from '$lib/components/ui';
@@ -111,6 +114,25 @@ describe('ScopeSetMemberControl', () => {
 		) as HTMLButtonElement | undefined;
 		expect(saveBtn).toBeDefined();
 		expect(saveBtn!.disabled).toBe(false);
+		vi.unstubAllGlobals();
+	});
+
+	it('keeps all three scope-set source tabs inside a locally wrapping tab strip', async () => {
+		vi.stubGlobal('fetch', mockFetch());
+		const { default: ScopeSetMemberControl } = await import('./ScopeSetMemberControl.svelte');
+		const { container } = render(ScopeSetMemberControl);
+		await new Promise((r) => setTimeout(r, 20));
+
+		const strip = container.querySelector('.ssm-tabs');
+		expect(strip).not.toBeNull();
+		expect(strip!.querySelector('[role="tablist"]')).not.toBeNull();
+		expect(strip!.querySelectorAll('[role="tab"]')).toHaveLength(3);
+
+		// jsdom cannot measure layout; pin the page-local wrap override so the
+		// scope-set dialog does not depend on changing the shared Tabs primitive.
+		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'ScopeSetMemberControl.svelte'), 'utf-8');
+		expect(src).toMatch(/\.ssm-tabs\s*:global\(\.tabs\)\s*\{[^}]*flex-wrap:\s*wrap/s);
+		expect(src).toMatch(/\.ssm-tabs\s*:global\(\.tabs\)\s*\{[^}]*row-gap:/s);
 		vi.unstubAllGlobals();
 	});
 });

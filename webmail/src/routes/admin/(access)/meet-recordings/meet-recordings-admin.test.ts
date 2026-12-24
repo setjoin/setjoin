@@ -130,4 +130,18 @@ describe('Admin Meet recordings page (whole-pipeline review UX #11)', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 		expect(screen.queryByText(t('admin.meetRecordings.empty'))).not.toBeInTheDocument();
 	});
+
+	it('shows the empty state when a retry succeeds with no recordings', async () => {
+		adminListMeetRecordings
+			.mockRejectedValueOnce(new Error('Could not list recordings'))
+			.mockResolvedValueOnce([]);
+		await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Could not list recordings'));
+
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+
+		await waitFor(() => expect(screen.getByText(t('admin.meetRecordings.empty'))).toBeInTheDocument());
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(adminListMeetRecordings).toHaveBeenCalledTimes(2);
+	});
 });

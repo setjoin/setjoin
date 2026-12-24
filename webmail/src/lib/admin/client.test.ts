@@ -39,6 +39,14 @@ import {
   adminUserSetQuota,
   adminRuleList,
   adminDeptTree,
+  adminDeptCreate,
+  adminDeptUpdate,
+  adminDeptDelete,
+  adminCreateEAPolicy,
+  adminUpdateEAPolicy,
+  adminDeleteEAPolicy,
+  adminReorderEAPolicies,
+  adminPreviewEAPolicy,
   adminUpdateGroupMappings,
   adminIdentitySources,
   adminIdentityPeople,
@@ -460,6 +468,52 @@ describe("admin client", () => {
     await adminUserResetPassword(7, "newpass88");
     const opts = mockFetch.mock.calls[0][1];
     expect(JSON.parse(opts.body).mustChange).toBe(true);
+  });
+
+  it("adminUserResetPassword surfaces the server's password policy rejection", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        title: "Bad Request",
+        detail: "Password must be at least 12 characters",
+      }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(adminUserResetPassword(7, "short")).rejects.toThrow(
+      "Password must be at least 12 characters",
+    );
+  });
+
+  it("adminUserResetPassword never leaks 500/503 detail and ignores blank 400 detail", async () => {
+    for (const [status, detail] of [
+      [500, "database error"],
+      [503, "password hashing failed"],
+    ] as const) {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status,
+        json: async () => ({ detail }),
+      });
+      vi.stubGlobal("fetch", mockFetch);
+      let message = "";
+      try {
+        await adminUserResetPassword(7, "newpass88");
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toBe("Request failed");
+      expect(message).not.toContain(detail);
+    }
+
+    const blankDetail = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({ detail: "   " }),
+    });
+    vi.stubGlobal("fetch", blankDetail);
+    await expect(adminUserResetPassword(7, "newpass88")).rejects.toThrow("Request failed");
   });
 
   it("identity v2 list clients preserve bounded items and normalize missing items", async () => {
@@ -1124,6 +1178,111 @@ describe("admin client", () => {
     const opts = mockFetch.mock.calls[0][1];
     expect(opts.signal).toBeInstanceOf(AbortSignal);
   });
+});
+
+describe("admin 4xx-only problem detail on directory and EAP mutations", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", { location: { href: "" } });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const scenarios = [
+    {
+      name: "adminUserAddAlias",
+      method: "POST",
+      path: "/api/admin/users/3/aliases",
+      invoke: () => adminUserAddAlias(3, "alias@example.com"),
+    },
+    {
+      name: "adminDeptCreate",
+      method: "POST",
+      path: "/api/admin/departments",
+      invoke: () => adminDeptCreate({ name: "Engineering" }),
+    },
+    {
+      name: "adminDeptUpdate",
+      method: "PUT",
+      path: "/api/admin/departments/4",
+      invoke: () => adminDeptUpdate(4, { name: "Platform" }),
+    },
+    {
+      name: "adminDeptDelete",
+      method: "DELETE",
+      path: "/api/admin/departments/4",
+      invoke: () => adminDeptDelete(4),
+    },
+    {
+      name: "adminCreateEAPolicy",
+      method: "POST",
+      path: "/api/admin/email-address-policies",
+      invoke: () =>
+        adminCreateEAPolicy({ name: "Engineering", primaryTemplate: "{user_name}@{domain}" }),
+    },
+    {
+      name: "adminUpdateEAPolicy",
+      method: "PUT",
+      path: "/api/admin/email-address-policies/7",
+      invoke: () =>
+        adminUpdateEAPolicy(7, { name: "Engineering", primaryTemplate: "{user_name}@{domain}" }),
+    },
+    {
+      name: "adminDeleteEAPolicy",
+      method: "DELETE",
+      path: "/api/admin/email-address-policies/7",
+      invoke: () => adminDeleteEAPolicy(7),
+    },
+    {
+      name: "adminReorderEAPolicies",
+      method: "POST",
+      path: "/api/admin/email-address-policies/reorder",
+      invoke: () => adminReorderEAPolicies([2, 1]),
+    },
+    {
+      name: "adminPreviewEAPolicy",
+      method: "POST",
+      path: "/api/admin/email-address-policies/7/preview",
+      invoke: () => adminPreviewEAPolicy(7, 5, 9),
+    },
+  ] as const;
+
+  for (const scenario of scenarios) {
+    it(`${scenario.name} surfaces trimmed 4xx detail and suppresses 5xx detail`, async () => {
+      const detail = "  Actionable validation failure  ";
+      const badRequest = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        json: async () => ({ detail }),
+      });
+      vi.stubGlobal("fetch", badRequest);
+      await expect(scenario.invoke()).rejects.toThrow("Actionable validation failure");
+      expect(badRequest).toHaveBeenCalledTimes(1);
+      expect(badRequest.mock.calls[0][0]).toBe(scenario.path);
+      expect(badRequest.mock.calls[0][1].method).toBe(scenario.method);
+
+      for (const [status, secret] of [
+        [500, "database error"],
+        [503, "password hashing failed"],
+      ] as const) {
+        const serverError = vi.fn().mockResolvedValue({
+          ok: false,
+          status,
+          json: async () => ({ detail: secret }),
+        });
+        vi.stubGlobal("fetch", serverError);
+        let message = "";
+        try {
+          await scenario.invoke();
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        expect(message).toBe("Request failed");
+        expect(message).not.toContain(secret);
+        expect(serverError).toHaveBeenCalledTimes(1);
+      }
+    });
+  }
 });
 
 // ── adminUpdateGroupMappings — X-Audit-Reason header (identity area) ─────────

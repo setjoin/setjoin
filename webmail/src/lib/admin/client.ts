@@ -240,6 +240,9 @@ export async function adminUserResetPassword(
   await adminFetch(`/admin/users/${id}/password`, {
     method: "PUT",
     body: JSON.stringify({ password, mustChange }),
+    // Surface the server's actionable password-policy rejection in the reset
+    // dialog instead of a generic status string; never echo raw 5xx bodies.
+    onError: problemDetail,
   });
 }
 
@@ -261,6 +264,7 @@ export async function adminUserAddAlias(
   const res = await adminFetch(`/admin/users/${id}/aliases`, {
     method: "POST",
     body: JSON.stringify({ email }),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
@@ -731,6 +735,7 @@ export async function adminDeptCreate(data: {
   const res = await adminFetch("/admin/departments", {
     method: "POST",
     body: JSON.stringify(data),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
@@ -747,11 +752,15 @@ export async function adminDeptUpdate(
   await adminFetch(`/admin/departments/${id}`, {
     method: "PUT",
     body: JSON.stringify(data),
+    onError: problemDetail,
   });
 }
 
 export async function adminDeptDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/departments/${id}`, { method: "DELETE" });
+  await adminFetch(`/admin/departments/${id}`, {
+    method: "DELETE",
+    onError: problemDetail,
+  });
 }
 
 export async function adminDeptAssignUser(
@@ -2607,6 +2616,7 @@ export async function adminCreateEAPolicy(
   const res = await adminFetch("/admin/email-address-policies", {
     method: "POST",
     body: emailAddressPolicyBody(data),
+    onError: problemDetail,
   });
   return (await res.json()) as EmailAddressPolicy;
 }
@@ -2618,18 +2628,23 @@ export async function adminUpdateEAPolicy(
   const res = await adminFetch(`/admin/email-address-policies/${id}`, {
     method: "PUT",
     body: emailAddressPolicyBody(data),
+    onError: problemDetail,
   });
   return (await res.json()) as EmailAddressPolicy;
 }
 
 export async function adminDeleteEAPolicy(id: number): Promise<void> {
-  await adminFetch(`/admin/email-address-policies/${id}`, { method: "DELETE" });
+  await adminFetch(`/admin/email-address-policies/${id}`, {
+    method: "DELETE",
+    onError: problemDetail,
+  });
 }
 
 export async function adminReorderEAPolicies(ids: number[]): Promise<void> {
   await adminFetch("/admin/email-address-policies/reorder", {
     method: "POST",
     body: JSON.stringify({ order: ids }),
+    onError: problemDetail,
   });
 }
 
@@ -2648,6 +2663,7 @@ export async function adminPreviewEAPolicy(
     {
       method: "POST",
       body: JSON.stringify({ policyId, userId, mailboxId }),
+      onError: problemDetail,
     },
   );
   return (await res.json()) as {

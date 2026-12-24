@@ -41,6 +41,7 @@
     let userOffset = $state(0);
     let hasMoreUsers = $state(false);
     let usersRequestId = 0;
+    let treeRequestId = 0;
     let assignmentRequestId = 0;
     let lastAttemptQuery = '';
     let lastAttemptOffset = 0;
@@ -50,27 +51,44 @@
     let createParentId = $state<number | null>(null);
     let createName = $state('');
     let createLdapOu = $state('');
+    let createNameError = $state('');
+    let createError = $state('');
+    let creating = $state(false);
 
     let editingId = $state<number | null>(null);
     let editName = $state('');
     let editLdapOu = $state('');
+    let editError = $state('');
+    let savingEdit = $state(false);
 
     let showDeleteConfirm = $state(false);
     let deleteTargetId = $state<number | null>(null);
+    let deleteError = $state('');
+    let deleting = $state(false);
 
     onMount(() => {
         void refreshTree();
         void loadUsers('', 0);
         return () => {
             usersRequestId += 1;
+            treeRequestId += 1;
             assignmentStates = {};
         };
     });
 
     async function refreshTree() {
-        try { tree = await adminDeptTree(); }
-        catch (e) { error = parseError(e).message; }
-        finally { loading = false; }
+        const requestId = ++treeRequestId;
+        error = '';
+        try {
+            const next = await adminDeptTree();
+            if (requestId !== treeRequestId) return;
+            tree = next;
+        } catch (e) {
+            if (requestId !== treeRequestId) return;
+            error = parseError(e).message;
+        } finally {
+            if (requestId === treeRequestId) loading = false;
+        }
     }
 
     async function loadUsers(query: string, offset: number, mode: UserLoadMode = 'replace') {
@@ -138,41 +156,105 @@
         return `${userOffset + 1}–${userOffset + users.length}`;
     });
 
+    function openCreate(parentId: number | null = null) {
+        createParentId = parentId;
+        createName = '';
+        createLdapOu = '';
+        createNameError = '';
+        createError = '';
+        showCreate = true;
+    }
+
+    function closeCreate() {
+        if (creating) return;
+        showCreate = false;
+        createNameError = '';
+        createError = '';
+    }
+
     async function createDept() {
-        if (!createName.trim()) return;
+        if (!canWrite || creating) return;
+        const name = createName.trim();
+        if (!name) {
+            createNameError = t('admin.membership_review.department_name_required');
+            createError = '';
+            return;
+        }
+        createNameError = '';
+        createError = '';
+        creating = true;
         try {
-            await adminDeptCreate({ name: createName.trim(), parentId: createParentId, ldapOu: createLdapOu.trim() || createName.trim() });
+            await adminDeptCreate({ name, parentId: createParentId, ldapOu: createLdapOu.trim() || name });
             showCreate = false; createName = ''; createLdapOu = ''; createParentId = null;
             await refreshTree();
             showToast('Department created');
-        } catch (e) { error = parseError(e).message; }
+        } catch (e) {
+            createError = parseError(e).message;
+        } finally {
+            creating = false;
+        }
+    }
+
+    function startEdit(node: TreeNode) {
+        editingId = node.id;
+        editName = node.name;
+        editLdapOu = node.ldapOu;
+        editError = '';
+    }
+
+    function cancelEdit() {
+        if (savingEdit) return;
+        editingId = null;
+        editError = '';
     }
 
     async function saveEdit() {
-        if (!editingId || !editName.trim()) return;
+        if (!canWrite || !editingId || savingEdit) return;
+        const name = editName.trim();
+        if (!name) {
+            editError = t('admin.membership_review.department_name_required');
+            return;
+        }
+        editError = '';
+        savingEdit = true;
         try {
-            await adminDeptUpdate(editingId, { name: editName.trim(), ldapOu: editLdapOu.trim() });
+            await adminDeptUpdate(editingId, { name, ldapOu: editLdapOu.trim() });
             editingId = null;
             await refreshTree();
             showToast('Department saved');
-        } catch (e) { error = parseError(e).message; }
+        } catch (e) {
+            editError = parseError(e).message;
+        } finally {
+            savingEdit = false;
+        }
     }
 
-    async function removeDept(id: number) {
+    function removeDept(id: number) {
         deleteTargetId = id;
+        deleteError = '';
         showDeleteConfirm = true;
     }
 
+    function closeDelete() {
+        if (deleting) return;
+        showDeleteConfirm = false;
+        deleteTargetId = null;
+        deleteError = '';
+    }
+
     async function doDeleteDept() {
-        if (!deleteTargetId) return;
+        if (!canWrite || !deleteTargetId || deleting) return;
+        deleting = true;
+        deleteError = '';
         try {
             await adminDeptDelete(deleteTargetId);
             showDeleteConfirm = false; deleteTargetId = null;
             await refreshTree();
             showToast('Department deleted');
         } catch (e) {
-            error = parseError(e).message;
-            showDeleteConfirm = false; deleteTargetId = null;
+            deleteError = parseError(e).message;
+        } finally {
+            deleting = false;
         }
     }
 
@@ -186,13 +268,20 @@
         return u.departmentId == null ? '' : u.departmentId;
     }
 
-    function departmentName(id: number | null | undefined): string {
+    function departmentPath(id: number | null | undefined): string {
         if (id == null) return t('admin.membership_review.unassigned');
-        return flatList.find((f) => f.node.id === id)?.node.name ?? t('admin.membership_review.unknown');
+        return flatList.find((f) => f.node.id === id)?.node.path ?? t('admin.membership_review.unknown');
+    }
+
+    function memberIdentity(u: AdminUser): string {
+        if (u.displayName && u.email && u.displayName !== u.email) {
+            return `${u.displayName} (${u.email})`;
+        }
+        return u.displayName || u.email;
     }
 
     function assignmentLabel(u: AdminUser): string {
-        return `${t('admin.membership_review.assign_member_label')}: ${u.displayName || u.email} (${departmentName(u.departmentId)})`;
+        return `${t('admin.membership_review.assign_member_label')}: ${memberIdentity(u)} — ${departmentPath(u.departmentId)}`;
     }
 
     function clearStaleAssignment(userId: number, requestId: number) {
@@ -247,6 +336,10 @@
     }
 
     const flatList = $derived(flatDepts(tree));
+    const deleteTargetPath = $derived.by(() => {
+        if (deleteTargetId == null) return '';
+        return flatList.find((f) => f.node.id === deleteTargetId)?.node.path ?? '';
+    });
 </script>
 
 <div class="sj-page">
@@ -255,11 +348,18 @@
             <h1>Departments</h1>
         </div>
         <div class="sj-page-head-right">
-            <Button variant="primary" size="sm" disabled={!canWrite} onclick={() => { showCreate = true; createParentId = null; }}>New department</Button>
+            <Button variant="primary" size="sm" disabled={!canWrite} onclick={() => openCreate(null)}>New department</Button>
         </div>
     </header>
 
-    {#if error}<div class="sj-alert-danger">{error}</div>{/if}
+    {#if error}
+        <div class="sj-tree-error">
+            <div class="sj-alert-danger" role="alert">{error}</div>
+            <div class="sj-directory-actions">
+                <Button variant="ghost" size="sm" onclick={() => refreshTree()}>{t('admin.membership_review.retry')}</Button>
+            </div>
+        </div>
+    {/if}
 
     {#if loading}
         <EmptyState title="Loading…" />
@@ -280,15 +380,20 @@
                                 <td>
                                     {#if editingId === node.id}
                                         <div class="sj-inline-edit">
-                                            <input class="sj-inline-input" bind:value={editName} placeholder="Name" maxlength="128" />
-                                            <input class="sj-inline-input" bind:value={editLdapOu} placeholder="LDAP OU" />
-                                            <Button variant="primary" size="sm" disabled={!canWrite} onclick={saveEdit}>Save</Button>
-                                            <Button variant="ghost" size="sm" onclick={() => editingId = null}>Cancel</Button>
+                                            <input class="sj-inline-input" bind:value={editName} placeholder="Name" maxlength="128"
+                                                aria-label="Department name" required oninput={() => editError = ''} />
+                                            <span class="sj-required-hint">{t('admin.membership_review.required')}</span>
+                                            <input class="sj-inline-input" bind:value={editLdapOu} placeholder="LDAP OU" aria-label="LDAP OU" />
+                                            <Button variant="primary" size="sm" disabled={!canWrite || savingEdit} onclick={saveEdit}>Save</Button>
+                                            <Button variant="ghost" size="sm" disabled={savingEdit} onclick={cancelEdit}>Cancel</Button>
+                                            {#if editError}
+                                                <span class="sj-assignment-status sj-assignment-error" role="alert">{editError}</span>
+                                            {/if}
                                         </div>
                                     {:else}
                                         <div class="sj-actions">
-                                            <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => { editingId = node.id; editName = node.name; editLdapOu = node.ldapOu; }}>Edit</Button>
-                                            <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => { showCreate = true; createParentId = node.id; }}>Add sub</Button>
+                                            <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => startEdit(node)}>Edit</Button>
+                                            <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => openCreate(node.id)}>Add sub</Button>
                                             <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => removeDept(node.id)}>Delete</Button>
                                         </div>
                                     {/if}
@@ -357,21 +462,26 @@
                                 {@const receipt = assignmentStates[u.id]}
                                 {@const pending = receipt?.phase === 'pending'}
                                 <tr>
-                                    <td class="sj-user-name">{u.displayName || u.email}</td>
-                                    <td>{departmentName(u.departmentId)}</td>
+                                    <td class="sj-user-name">
+                                        <span>{u.displayName || u.email}</span>
+                                        {#if u.displayName && u.email && u.displayName !== u.email}
+                                            <span class="sj-user-email">{u.email}</span>
+                                        {/if}
+                                    </td>
+                                    <td class="sj-current-dept">{departmentPath(u.departmentId)}</td>
                                     <td>
                                         <select class="sj-select" value={assignmentSelectValue(u)}
                                             disabled={!canWrite || usersLoading || !!usersLoadError || !!usersRefreshError || assigning}
                                             aria-label={assignmentLabel(u)}
                                             aria-busy={pending}
                                             onchange={(e) => assignUser(u, e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
-                                            <option value="">— None —</option>
+                                            <option value="">{t('admin.membership_review.unassigned')}</option>
                                             {#each flatList as { node } (node.id)}
                                                 <option value={node.id}>{node.path}</option>
                                             {/each}
                                         </select>
                                         {#if receipt && receipt.phase !== 'idle'}
-                                            <span class="sj-assignment-status" class:sj-assignment-error={receipt.phase === 'error'} role="status" aria-live="polite">
+                                            <span class="sj-assignment-status" class:sj-assignment-error={receipt.phase === 'error'} role={receipt.phase === 'error' ? 'alert' : 'status'} aria-live={receipt.phase === 'error' ? 'assertive' : 'polite'}>
                                                 {receipt.phase === 'pending' ? t('admin.membership_review.assigning') : receipt.message}
                                             </span>
                                         {/if}
@@ -387,12 +497,14 @@
     {/if}
 
     {#if showCreate}
-    <Dialog open={showCreate} title="Create department" onClose={() => showCreate = false}>
+    <Dialog open={showCreate} title="Create department" onClose={closeCreate}>
         {#snippet children()}
             <div class="sj-form">
                 <Input label="Department name" value={createName}
-                    oninput={(e) => createName = (e.target as HTMLInputElement).value}
-                    placeholder="Name" maxlength={128} required={true} />
+                    oninput={(e) => { createName = (e.target as HTMLInputElement).value; createNameError = ''; createError = ''; }}
+                    placeholder="Name" maxlength={128} required={true}
+                    hint={t('admin.membership_review.required')}
+                    error={createNameError} />
                 <Input label="LDAP OU" value={createLdapOu}
                     oninput={(e) => createLdapOu = (e.target as HTMLInputElement).value}
                     placeholder="LDAP OU (optional)" />
@@ -405,23 +517,29 @@
                         {/each}
                     </select>
                 </div>
+                {#if createError}
+                    <p class="sj-field-error" role="alert">{createError}</p>
+                {/if}
             </div>
         {/snippet}
         {#snippet footer()}
-            <Button variant="primary" disabled={!canWrite} onclick={createDept}>Create</Button>
-            <Button variant="ghost" onclick={() => showCreate = false}>Cancel</Button>
+            <Button variant="primary" disabled={!canWrite || creating} onclick={createDept}>Create</Button>
+            <Button variant="ghost" disabled={creating} onclick={closeCreate}>Cancel</Button>
         {/snippet}
     </Dialog>
     {/if}
 
     {#if showDeleteConfirm}
-    <Dialog open={showDeleteConfirm} title="Delete department" onClose={() => { showDeleteConfirm = false; deleteTargetId = null; }}>
+    <Dialog open={showDeleteConfirm} title="Delete department" onClose={closeDelete}>
         {#snippet children()}
-            <p>Delete this department? It must be empty.</p>
+            <p>Delete {deleteTargetPath}? It must be empty.</p>
+            {#if deleteError}
+                <p class="sj-field-error" role="alert">{deleteError}</p>
+            {/if}
         {/snippet}
         {#snippet footer()}
-            <Button variant="danger" disabled={!canWrite} onclick={doDeleteDept}>Delete</Button>
-            <Button variant="ghost" onclick={() => { showDeleteConfirm = false; deleteTargetId = null; }}>Cancel</Button>
+            <Button variant="danger" disabled={!canWrite || deleting} onclick={doDeleteDept}>Delete</Button>
+            <Button variant="ghost" disabled={deleting} onclick={closeDelete}>Cancel</Button>
         {/snippet}
     </Dialog>
     {/if}
@@ -439,10 +557,12 @@
     .sj-table td { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); }
     .sj-mono { font-family: var(--font-mono); font-size: var(--text-xs); }
     .sj-actions { display: flex; gap: 2px; }
-    .sj-inline-edit { display: flex; gap: 4px; align-items: center; }
+    .sj-inline-edit { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
     .sj-inline-input { width: 110px; height: var(--control-height-sm); padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font-size: var(--text-xs); }
     .sj-inline-input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
     .sj-user-name { font-weight: 500; }
+    .sj-user-email { display: block; margin-top: var(--space-0-5); color: var(--text-caption); font-size: var(--text-xs); font-weight: 400; overflow-wrap: anywhere; }
+    .sj-required-hint { color: var(--text-caption); font-size: var(--text-xs); }
     .sj-members-table td, .sj-directory-meta { overflow-wrap: anywhere; }
     .sj-members-table .sj-select { max-width: 100%; }
     .sj-form { display: flex; flex-direction: column; gap: 12px; }
@@ -450,7 +570,7 @@
     .sj-select { width: 100%; height: var(--control-height); padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-sm); background: var(--surface-card); color: var(--text-primary); font: var(--font-sans); font-size: var(--text-sm); }
     .sj-select:focus-visible { outline: none; box-shadow: var(--focus-ring); }
     .form-group label { display: block; font-size: var(--text-sm); font-weight: 500; margin-bottom: 4px; color: var(--text-primary); }
-    .sj-directory-toolbar { display: flex; align-items: flex-end; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-3); border-bottom: 1px solid var(--border); }
+    .sj-directory-toolbar { display: flex; align-items: flex-end; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-3); border-bottom: 1px solid var(--border-subtle); }
     .sj-directory-search { flex: 1 1 12rem; min-width: 0; }
     .sj-directory-actions { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
     .sj-directory-meta { display: flex; gap: var(--space-2); flex-wrap: wrap; padding: var(--space-2) var(--space-3); color: var(--text-secondary); font-size: var(--text-xs); }
@@ -460,7 +580,7 @@
     @media (max-width: 480px) {
         .sj-members-table thead { display: none; }
         .sj-members-table, .sj-members-table tbody, .sj-members-table tr, .sj-members-table td { display: block; width: 100%; }
-        .sj-members-table tr { padding: var(--space-2); border-bottom: 1px solid var(--border); }
+        .sj-members-table tr { padding: var(--space-2); border-bottom: 1px solid var(--border-subtle); }
         .sj-members-table td { padding: var(--space-1) 0; border-bottom: none; }
     }
 </style>

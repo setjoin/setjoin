@@ -64,13 +64,15 @@
 		const generation = ++loadGeneration;
 		loading = true;
 		error = '';
-		composition.clear();
-		compositionErrors.clear();
 		compositionRetrying.clear();
 		try {
 			const listed = await adminListScopeSets();
 			if (generation !== loadGeneration) return;
 			sets = listed;
+			// Only replace composition after the list read succeeds. A failed
+			// reload keeps the last confirmed rows and their reach values.
+			composition.clear();
+			compositionErrors.clear();
 			// The list endpoint carries no member composition; resolve it per set so
 			// the list shows reach at a glance (sets are few — admin surface).
 			await Promise.all(sets.map((s) => readComposition(s.id, generation, false)));
@@ -156,29 +158,47 @@
 		{/if}
 	</header>
 
-	{#if error}<div class="sj-alert-danger" role="alert">{error}</div>{/if}
-
 	<Card flush={true}>
 		{#if loading}
 			<div class="sj-loading"><ListSkeleton rows={5} variant="table" label={t('common.loading')} /></div>
 		{:else if sets.length === 0}
-			<div class="sj-empty-teach">
-				<p class="sj-empty-title">{t('admin.scope_sets.none_title')}</p>
-				<p class="sj-empty-body">{t('admin.scope_sets.none_body')}</p>
-				{#if canManage}
-					<Button variant="primary" onclick={openCreate}>{t('admin.scope_sets.create')}</Button>
-				{/if}
-			</div>
+			{#if error}
+				<div class="sj-empty-teach sj-load-error">
+					<div class="sj-alert-danger" role="alert">{error}</div>
+					<Button variant="secondary" onclick={() => void load()}>{t('common.retry')}</Button>
+				</div>
+			{:else}
+				<div class="sj-empty-teach">
+					<p class="sj-empty-title">{t('admin.scope_sets.none_title')}</p>
+					<p class="sj-empty-body">{t('admin.scope_sets.none_body')}</p>
+					{#if canManage}
+						<Button variant="primary" onclick={openCreate}>{t('admin.scope_sets.create')}</Button>
+					{/if}
+				</div>
+			{/if}
 		{:else}
+			{#if error}
+				<div class="sj-list-error">
+					<div class="sj-alert-danger" role="alert">{error}</div>
+					<Button variant="secondary" size="sm" onclick={() => void load()}>{t('common.retry')}</Button>
+				</div>
+			{/if}
 			{@const rows = sets as unknown as Record<string, unknown>[]}
 			<Table columns={COLUMNS} {rows}>
 				{#snippet cell(row, col)}
 					{@const s = row as unknown as ScopeSet}
 					{#if col.key === 'name'}
-						<button type="button" class="sj-set-name" onclick={() => canManage && openEdit(s)}>
-							<Icon name="Boxes" size={15} strokeWidth={1.75} aria-hidden={true} />
-							<span>{s.name}</span>
-						</button>
+						{#if canManage}
+							<button type="button" class="sj-set-name sj-set-name--action" onclick={() => openEdit(s)}>
+								<Icon name="Boxes" size={15} strokeWidth={1.75} aria-hidden={true} />
+								<span>{s.name}</span>
+							</button>
+						{:else}
+							<span class="sj-set-name">
+								<Icon name="Boxes" size={15} strokeWidth={1.75} aria-hidden={true} />
+								<span>{s.name}</span>
+							</span>
+						{/if}
 						{#if s.description}<div class="sj-sub">{s.description}</div>{/if}
 					{:else if col.key === 'reach'}
 						{#if compositionErrors.has(s.id)}
@@ -268,21 +288,38 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-2);
-		background: none;
-		border: none;
-		padding: 0;
-		cursor: pointer;
 		font: inherit;
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
 	}
-	.sj-set-name:hover {
+	.sj-set-name--action {
+		background: none;
+		border: none;
+		padding: 0;
+		cursor: pointer;
+	}
+	.sj-set-name--action:hover {
 		color: var(--text-accent);
 	}
-	.sj-set-name:focus-visible {
+	.sj-set-name--action:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
 		border-radius: var(--radius-xs);
+	}
+	.sj-list-error {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+		flex-wrap: wrap;
+		padding: var(--space-3);
+		border-bottom: 1px solid var(--border-subtle);
+	}
+	.sj-load-error {
+		width: 100%;
+	}
+	.sj-load-error .sj-alert-danger {
+		width: 100%;
 	}
 	.sj-reach {
 		font-size: var(--text-sm);
