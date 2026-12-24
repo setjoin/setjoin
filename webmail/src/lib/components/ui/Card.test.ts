@@ -38,6 +38,18 @@ describe('Card', () => {
 		expect(screen.getByText('Manage')).toBeTruthy();
 	});
 
+	it('renders actions without an empty heading when title is absent', () => {
+		const { container } = render(Card, {
+			headingLevel: 1,
+			actions: snippet('Manage'),
+			children: snippet('body'),
+		});
+		expect(screen.getByText('Manage')).toBeTruthy();
+		expect(container.querySelector('.card__header')).not.toBeNull();
+		expect(container.querySelector('[role="heading"]')).toBeNull();
+		expect(screen.queryByRole('heading')).toBeNull();
+	});
+
 	it('removes body padding in flush mode', () => {
 		const { container } = render(Card, { flush: true, children: snippet('rows') });
 		expect(container.querySelector('.card__body--flush')).not.toBeNull();

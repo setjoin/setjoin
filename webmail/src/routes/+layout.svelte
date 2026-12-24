@@ -41,6 +41,7 @@
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
+  import RouteBoundaryTitle from '$lib/components/RouteBoundaryTitle.svelte';
   import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/tour.svelte';
   import {
     TOUR_HOST_CONTEXT,
@@ -543,6 +544,13 @@
     return pageTitle(page.url.pathname, page.error ? page.status : 0);
   });
 
+  // The booking receipt owns its changing confirmation/cancellation title while
+  // rendered. A component boundary failure replaces the receipt without setting
+  // page.error, so the failed snippet re-emits the route title in that case.
+  const routeOwnsDocumentTitle = $derived(
+    !page.error && /^\/book\/confirm\/?$/.test(page.url.pathname)
+  );
+
   const recoveryPath = $derived(
     guestSession
       ? (shellEnabledApps.includes('chat') ? '/chat' : shellEnabledApps.includes('meet') ? '/meet' : '/apps')
@@ -552,6 +560,12 @@
   const recoveryLabel = $derived.by(() => {
     void $locale;
     return homeLabelFor(recoveryPath);
+  });
+
+  const publicRecoveryHref = $derived($authenticated ? recoveryPath : '/');
+  const publicRecoveryLabel = $derived.by(() => {
+    void $locale;
+    return $authenticated ? recoveryLabel : t('errors.back_to_sign_in');
   });
 
   function appTitle(): string {
@@ -673,7 +687,7 @@
 
 <svelte:head>
   <!-- The booking receipt owns its changing confirmation and cancellation title. -->
-  {#if page.error || !/^\/book\/confirm\/?$/.test(page.url.pathname)}
+  {#if !routeOwnsDocumentTitle}
     <title>{tabTitle}</title>
   {/if}
 </svelte:head>
@@ -811,6 +825,9 @@
                 {@render children?.()}
               {/if}
               {#snippet failed(error, reset)}
+                {#if routeOwnsDocumentTitle}
+                  <RouteBoundaryTitle title={tabTitle} />
+                {/if}
                 <ErrorFallback
                   {error}
                   onRetry={reset}
@@ -890,6 +907,9 @@
     <svelte:boundary>
       {@render children?.()}
       {#snippet failed(error, reset)}
+        {#if routeOwnsDocumentTitle}
+          <RouteBoundaryTitle title={tabTitle} />
+        {/if}
         <svelte:element
           this={pageOwnsPublicMain ? 'main' : 'div'}
           tabindex={pageOwnsPublicMain ? -1 : undefined}
@@ -899,8 +919,8 @@
             onRetry={() => void retryPublicBoundary(reset)}
             showInboxLink={true}
             headingLevel={1}
-            inboxHref="/"
-            inboxLabel={t('errors.back_to_sign_in')}
+            inboxHref={publicRecoveryHref}
+            inboxLabel={publicRecoveryLabel}
           />
         </svelte:element>
       {/snippet}

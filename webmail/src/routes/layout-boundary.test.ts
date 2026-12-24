@@ -31,6 +31,24 @@ import Layout from './+layout.svelte';
 
 const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
 
+function makeSession(apps: Record<string, boolean>) {
+	return {
+		apiUrl: '/jmap',
+		downloadUrl: '/blobs/{blobId}',
+		uploadUrl: '/upload',
+		eventSourceUrl: '/events',
+		state: 's1',
+		accounts: {},
+		primaryAccounts: {},
+		username: 'alice@test.local',
+		capabilities: {},
+		effectiveCapabilities: {
+			apps,
+			features: {},
+		},
+	} as never;
+}
+
 beforeEach(() => {
 	setLocale('en');
 	composeCrashState.crashId = null;
@@ -95,6 +113,76 @@ describe('+layout.svelte <svelte:boundary>', () => {
 		expect(screen.getByText('Something went wrong in this view')).toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
 	});
+
+	it('renders a localized task-specific title when the booking receipt boundary fails on /book/confirm', async () => {
+		mockPage.url.pathname = '/book/confirm';
+		authenticated.set(false);
+		user.set(null);
+		authInitializing.set(false);
+		authResolution.set({ state: 'anonymous', attempt: 1, status: 401 });
+		document.title = '';
+
+		const children = createRawSnippet(() => {
+			throw new Error('Receipt render crash');
+		});
+
+		render(Layout, { children });
+
+		expect(screen.getByText('Something went wrong in this view')).toBeInTheDocument();
+		await waitFor(() => expect(document.title).toBe('Confirm appointment · Setjoin'));
+
+		setLocale('zh');
+		await waitFor(() => expect(document.title).toBe('确认预约 · Setjoin'));
+	});
+
+	it.each(['/blocked', '/security-event'])(
+		'uses the capability-aware recovery link for an authenticated user on %s when the public boundary fails',
+		async (path) => {
+			mockPage.url.pathname = path;
+			jmapSession.set(makeSession({ calendar: true }));
+			const nextUser = { email: 'alice@test.local', isAdmin: false, hasMailbox: true };
+			authenticated.set(true);
+			user.set(nextUser);
+			authInitializing.set(false);
+			authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+
+			const children = createRawSnippet(() => {
+				throw new Error('Public route crash');
+			});
+
+			render(Layout, { children });
+
+			expect(screen.getByText('Something went wrong in this view')).toBeInTheDocument();
+			expect(screen.getByRole('link', { name: 'Go to Calendar' })).toHaveAttribute('href', '/calendar');
+			expect(screen.queryByRole('link', { name: 'Back to sign in' })).toBeNull();
+
+			setLocale('zh');
+			await waitFor(() => {
+				expect(screen.getByRole('link', { name: '转到日历' })).toHaveAttribute('href', '/calendar');
+			});
+		}
+	);
+
+	it.each(['/blocked', '/security-event'])(
+		'keeps the sign-in recovery link for an unauthenticated user on %s when the public boundary fails',
+		(path) => {
+			mockPage.url.pathname = path;
+			jmapSession.set(makeSession({ calendar: true }));
+			authenticated.set(false);
+			user.set(null);
+			authInitializing.set(false);
+			authResolution.set({ state: 'anonymous', attempt: 1, status: 401 });
+
+			const children = createRawSnippet(() => {
+				throw new Error('Public route crash');
+			});
+
+			render(Layout, { children });
+
+			expect(screen.getByText('Something went wrong in this view')).toBeInTheDocument();
+			expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
+		}
+	);
 
 	it('moves focus from the public boundary Retry button to the replacement main after reset', async () => {
 		mockPage.url.pathname = '/setup';

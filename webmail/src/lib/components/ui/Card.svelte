@@ -16,7 +16,9 @@
 <div class="card">
 	{#if title || actions}
 		<div class="card__header">
-			<span class="card__title" role="heading" aria-level={headingLevel}>{title}</span>
+			{#if title}
+				<span class="card__title" role="heading" aria-level={headingLevel}>{title}</span>
+			{/if}
 			{#if actions}<span class="card__actions">{@render actions()}</span>{/if}
 		</div>
 	{/if}
