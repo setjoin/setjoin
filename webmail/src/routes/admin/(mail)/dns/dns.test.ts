@@ -272,6 +272,41 @@ describe('DNS and outbound TLS policy page', () => {
 		expect(screen.getByRole('button', { name: 'Verify DNS' })).toBeEnabled();
 	});
 
+	it('clears a stale generate error when verify succeeds and vice versa', async () => {
+		api.adminDNSGenerate
+			.mockRejectedValueOnce(new Error('Generate failed: resolver unavailable'))
+			.mockResolvedValueOnce({
+				domain: 'example.test',
+				recommendedA: 'mail.example.test A 192.0.2.10',
+				mx: '10 mail.example.test',
+				spf: 'v=spf1 mx -all',
+				dkim: [{ selector: 'sj', record: 'sj._domainkey TXT key' }],
+				dmarc: 'v=DMARC1; p=reject',
+			});
+		api.adminDNSVerify
+			.mockResolvedValueOnce({
+				domain: 'example.test',
+				allPass: true,
+				checks: [{ type: 'MX', name: 'mx', status: 'pass', value: 'mail.example.test' }],
+			})
+			.mockRejectedValueOnce(new Error('Verify failed: timeout'));
+		render(DNSPage);
+		await waitFor(() => expect(api.adminGetTLSPolicy).toHaveBeenCalledOnce());
+		await fireEvent.input(screen.getByPlaceholderText('example.com'), { target: { value: 'example.test' } });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
+		expect(await screen.findByText('Generate failed: resolver unavailable')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Verify DNS' }));
+		expect(await screen.findByText('DNS Health Check')).toBeInTheDocument();
+		expect(screen.queryByText('Generate failed: resolver unavailable')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Verify DNS' }));
+		expect(await screen.findByText('Verify failed: timeout')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
+		expect(await screen.findByText(/Generated records for/)).toBeInTheDocument();
+		expect(screen.queryByText('Verify failed: timeout')).not.toBeInTheDocument();
+	});
+
 	it('clears generated records after the domain input changes', async () => {
 		api.adminDNSGenerate.mockResolvedValueOnce({
 			domain: 'alpha.example.test',

@@ -70,6 +70,7 @@
 			if (epoch !== domainEpoch || requestId !== generateRequest) return;
 			records = res;
 			recordsDomain = res.domain || submitted;
+			verifyError = '';
 		} catch (e) {
 			if (epoch !== domainEpoch || requestId !== generateRequest) return;
 			generateError = parseError(e).message;
@@ -92,6 +93,7 @@
 			if (epoch !== domainEpoch || requestId !== verifyRequest) return;
 			health = res;
 			healthDomain = res.domain || submitted;
+			generateError = '';
 		} catch (e) {
 			if (epoch !== domainEpoch || requestId !== verifyRequest) return;
 			verifyError = parseError(e).message;
