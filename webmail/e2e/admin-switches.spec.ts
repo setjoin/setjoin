@@ -11,7 +11,13 @@ test.describe('Admin switch governance @admin', () => {
 		expect(response.status()).toBe(404);
 		await page.goto('/admin/features');
 		await expect(page.getByRole('switch', { name: 'Drive', exact: true })).toBeVisible();
-		await expect(page.getByRole('switch', { name: new RegExp(key) })).toHaveCount(0);
+		// Switches are named by their localized display label, not the technical
+		// key. Assert against the rendered label and the key-addressed action
+		// container so a present switch for this key cannot hide from the check.
+		await expect(page.getByRole('switch', { name: 'Unknown W1 Switch', exact: true })).toHaveCount(0);
+		await expect(
+			page.locator(`[id="feature-actions-${key}"]`).getByRole('switch')
+		).toHaveCount(0);
 	});
 	test('changing Drive updates the current Webmail rail and Drive API admission', async ({ page }) => {
 		const list = await page.request.get('/api/admin/switches');

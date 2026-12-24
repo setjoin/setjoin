@@ -829,6 +829,58 @@ describe('admin feature registry UI', () => {
 		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
 	});
 
+	it('falls back to a live control when the originating switch is disabled after permission loss', async () => {
+		await renderConfigured();
+		const imap = screen.getByRole('switch', { name: 'IMAP' });
+		imap.focus();
+		await fireEvent.click(imap);
+		const dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
+		jmapSession.set(configSession(false));
+		await waitFor(() => expect(screen.getByRole('switch', { name: 'IMAP' })).toBeDisabled());
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Change feature setting?' })).not.toBeInTheDocument());
+
+		await waitFor(() => {
+			const active = document.activeElement as HTMLElement | null;
+			expect(active).toBeInstanceOf(HTMLElement);
+			expect(active).not.toBe(document.body);
+			expect(active).not.toBe(document.documentElement);
+			expect(active?.isConnected).toBe(true);
+			expect(active).not.toBe(screen.getByRole('switch', { name: 'IMAP' }));
+		});
+		const active = document.activeElement as HTMLElement;
+		expect(active.matches(':disabled')).toBe(false);
+		expect(active.getAttribute('aria-disabled')).not.toBe('true');
+		expect(active.closest('.sj-feature-actions, .sj-review-toolbar, .sj-presets, .sj-registry-mode')).not.toBeNull();
+	});
+
+	it('falls back to a live control when the originating switch is unmounted before the dialog closes', async () => {
+		await renderConfigured();
+		const imap = screen.getByRole('switch', { name: 'IMAP' });
+		imap.focus();
+		await fireEvent.click(imap);
+		const dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
+		await fireEvent.input(screen.getByLabelText('Search features by name or key'), {
+			target: { value: 'SPF' },
+		});
+		await waitFor(() => expect(screen.queryByRole('switch', { name: 'IMAP' })).not.toBeInTheDocument());
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Change feature setting?' })).not.toBeInTheDocument());
+
+		await waitFor(() => {
+			const active = document.activeElement as HTMLElement | null;
+			expect(active).toBeInstanceOf(HTMLElement);
+			expect(active).not.toBe(document.body);
+			expect(active).not.toBe(document.documentElement);
+			expect(active?.isConnected).toBe(true);
+			expect(active?.matches('button, input, [role="switch"]')).toBe(true);
+		});
+		const active = document.activeElement as HTMLElement;
+		expect(active.matches(':disabled')).toBe(false);
+		expect(active.getAttribute('aria-disabled')).not.toBe('true');
+		expect(active.closest('.sj-feature-actions, .sj-review-toolbar, .sj-presets, .sj-registry-mode')).not.toBeNull();
+	});
+
 	it('stays readable but read-only after an initial failure when the operator has no config permission', async () => {
 		api.list.mockRejectedValueOnce(new Error('feature backend unavailable'));
 		await renderAsUser(Page, {}, { isAdmin: true });

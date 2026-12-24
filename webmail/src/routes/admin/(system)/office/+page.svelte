@@ -50,6 +50,38 @@
 		{ key: 'feature.office_editing', label: t('admin.office.web_editing'), on: officeState?.features.officeEditing ?? false },
 		{ key: 'feature.office_local_open', label: t('admin.office.local_open'), on: officeState?.features.officeLocalOpen ?? false }
 	]);
+	const ACTIVATION_SCOPE = { type: 'all' } as const;
+	const MAX_TIMER_DELAY_MS = 2_147_483_647;
+	let nowMs = $state(Date.now());
+	let nextQualificationExpiry = $derived.by(() => {
+		let earliest: number | null = null;
+		for (const qualification of officeState?.qualifications ?? []) {
+			const expiresAt = Date.parse(qualification.expiresAt);
+			if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) continue;
+			if (earliest === null || expiresAt < earliest) earliest = expiresAt;
+		}
+		return earliest;
+	});
+
+	$effect(() => {
+		const expiresAt = nextQualificationExpiry;
+		if (expiresAt === null) return;
+		const delay = Math.max(0, Math.min(expiresAt - Date.now(), MAX_TIMER_DELAY_MS));
+		const timer = setTimeout(() => {
+			nowMs = Date.now();
+		}, delay);
+		return () => clearTimeout(timer);
+	});
+
+	function currentTime(): number {
+		return Math.max(nowMs, Date.now());
+	}
+
+	function isAllSessionScope(scope: unknown): boolean {
+		if (typeof scope !== 'object' || scope === null || Array.isArray(scope)) return false;
+		const entries = Object.entries(scope as Record<string, unknown>);
+		return entries.length === 1 && entries[0][0] === 'type' && entries[0][1] === ACTIVATION_SCOPE.type;
+	}
 
 	function message(value: unknown, fallback: string): string {
 		return value instanceof Error ? value.message : fallback;
@@ -187,24 +219,30 @@
 				{
 					expectedGeneration: target.provider.generation,
 					qualificationId: target.qualification.qualificationId,
-					scope: { type: 'all' }
+					scope: { ...ACTIVATION_SCOPE }
 				},
 				reason.trim()
 			);
+			const scopeConfirmed = isAllSessionScope(activated.scope);
 			activating = null;
 			const refreshed = await load();
 			if (!refreshed) {
 				// A superseded or failed read cannot confirm routing; keep the
 				// honest error visible instead of claiming completion.
-				if (!error) error = t('admin.office.activate_unconfirmed');
+				if (!error) {
+					error = t(scopeConfirmed ? 'admin.office.activate_unconfirmed' : 'admin.office.activate_scope_mismatch');
+				}
 				return;
 			}
 			// A server-accepted activation is only reported as success when the
-			// reloaded state shows the same provider routing at the generation and
-			// configuration digest that were activated. A failed, superseded or
-			// mismatched read keeps an honest error instead of a success receipt.
+			// returned scope confirms all sessions and the reloaded state shows the
+			// same provider routing at the generation and configuration digest that
+			// were activated. A failed, superseded, mismatched or differently scoped
+			// activation keeps an honest partial-outcome error instead of a full
+			// success receipt.
 			const expectedGeneration = target.provider.generation + 1;
 			const accepted =
+				scopeConfirmed &&
 				activated.providerId === target.provider.providerId &&
 				activated.qualificationId === target.qualification.qualificationId &&
 				activated.routeState === 'active_for_scope' &&
@@ -218,6 +256,7 @@
 					candidate.configSha256 === target.provider.configSha256
 				);
 			if (active) showToast(t('admin.office.activated'));
+			else if (!scopeConfirmed) error = t('admin.office.activate_scope_mismatch');
 			else if (!error) error = t('admin.office.activate_unconfirmed');
 		} catch (activateError) {
 			mutationError = message(activateError, t('admin.office.activate_failed'));
@@ -283,7 +322,7 @@
 		if (active) {
 			if (active.status === 'failed') return { state: 'failed' };
 			const expiresAt = Date.parse(active.expiresAt);
-			if (active.status === 'expired' || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+			if (active.status === 'expired' || !Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
 				return { state: 'expired' };
 			}
 			// Mirrors office_provider_activate: only the provider's active qualification,
@@ -294,7 +333,7 @@
 		if (!latest) return { state: 'none' };
 		if (latest.status === 'failed') return { state: 'failed' };
 		const expiresAt = Date.parse(latest.expiresAt);
-		if (latest.status === 'expired' || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+		if (latest.status === 'expired' || !Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
 			return { state: 'expired' };
 		}
 		// A passed record that is not the provider's active qualification must not
@@ -335,10 +374,10 @@
 			current.configSha256 === target.provider.configSha256 &&
 			qualification.status === 'passed' &&
 			Number.isFinite(expiresAt) &&
-			expiresAt > Date.now();
+			expiresAt > currentTime();
 		if (stillEligible) return '';
 		if (qualification.status !== 'passed') return t('admin.office.qualification_failed');
-		if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+		if (!Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
 			return t('admin.office.qualification_expired');
 		}
 		return t('admin.office.qualification_stale');

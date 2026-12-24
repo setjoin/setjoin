@@ -308,26 +308,35 @@
 		);
 	}
 
+	function isDisabledFocusTarget(element: HTMLElement): boolean {
+		return (
+			element.matches(':disabled') ||
+			element.getAttribute('aria-disabled') === 'true'
+		);
+	}
+
+	function focusTarget(element: HTMLElement | null): boolean {
+		if (!isUsableFocusTarget(element) || isDisabledFocusTarget(element)) return false;
+		element.focus();
+		return document.activeElement === element;
+	}
+
 	async function restoreFocus(toggleKey = '') {
 		await tick();
 		if (toggleTarget || presetTarget || removeTarget || modeTarget) return;
 		if (toggleKey) {
 			const container = document.getElementById(`feature-actions-${toggleKey}`);
 			const control = container?.querySelector<HTMLElement>('[role="switch"]');
-			if (control) {
+			if (focusTarget(control ?? null)) {
 				lastFocusedElement = null;
 				lastFocusedToggleKey = null;
-				control.focus();
 				return;
 			}
 		}
-		if (isUsableFocusTarget(lastFocusedElement)) {
-			lastFocusedElement.focus();
-			if (document.activeElement === lastFocusedElement) {
-				lastFocusedElement = null;
-				lastFocusedToggleKey = null;
-				return;
-			}
+		if (focusTarget(lastFocusedElement)) {
+			lastFocusedElement = null;
+			lastFocusedToggleKey = null;
+			return;
 		}
 		focusLiveFallback();
 		lastFocusedElement = null;
@@ -345,9 +354,7 @@
 			].join(', ')
 		);
 		for (const candidate of candidates) {
-			if (!candidate.isConnected) continue;
-			candidate.focus();
-			if (document.activeElement === candidate) return;
+			if (focusTarget(candidate)) return;
 		}
 		const heading = document.querySelector<HTMLElement>('.sj-page-head h1');
 		if (heading) {

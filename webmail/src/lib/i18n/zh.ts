@@ -7206,6 +7206,7 @@ const zh: Record<string, string> = {
   "admin.office.scope_all": "所有 Office 会话",
   "admin.office.activation_conditions": "生效条件：当前活动资格必须已通过、未过期，且绑定当前代次与配置。若取消或被拒绝，路由保持不变。",
   "admin.office.activate_unconfirmed": "启用请求已受理，但重新读取尚未确认路由已生效。请重新加载后再试。",
+  "admin.office.activate_scope_mismatch": "启用请求已受理，但返回的适用范围与所有 Office 会话不一致。路由尚未确认覆盖所有会话；请在依赖前检查提供方状态。",
   "admin.office.qualify_unconfirmed": "重新读取的状态无法确认新的资格验证结果。请重新加载后继续。",
   "admin.office.config_digest": "配置摘要",
   "admin.office.activate": "启用路由",

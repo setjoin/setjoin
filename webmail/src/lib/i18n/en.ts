@@ -7565,6 +7565,7 @@ const en: Record<string, string> = {
   "admin.office.scope_all": "All Office sessions",
   "admin.office.activation_conditions": "Eligibility: the active qualification must be passed, unexpired and bound to the current generation and configuration. If this activation is cancelled or rejected, routing stays unchanged.",
   "admin.office.activate_unconfirmed": "Activation was accepted, but routing is not confirmed as active. Reload before trying again.",
+  "admin.office.activate_scope_mismatch": "Activation was accepted, but the reported scope does not match all Office sessions. Routing is not confirmed for every session; review the provider state before relying on it.",
   "admin.office.qualify_unconfirmed": "The new qualification could not be confirmed from the reloaded state. Reload before continuing.",
   "admin.office.config_digest": "Configuration digest",
   "admin.office.activate": "Activate routing",

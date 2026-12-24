@@ -747,6 +747,77 @@ describe("Office provider qualification UI", () => {
     expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
   });
 
+  it.each([
+    { label: "a different scope", scope: { type: "team", teamId: "team-1" } },
+    { label: "an unexpected extra scope field", scope: { type: "all", extra: true } },
+    { label: "an unexpected scope type", scope: { type: "selected" } },
+    { label: "a missing scope", scope: undefined },
+    { label: "a non-object scope", scope: "all" },
+  ])("does not claim all-session activation when the server returns $label", async ({ scope }) => {
+    const eligibleState = {
+      ...structuredClone(state),
+      providers: [{ ...provider, activeQualificationId: qualificationId }],
+      qualifications: [validQualification],
+    };
+    api.get
+      .mockResolvedValueOnce(structuredClone(eligibleState))
+      .mockResolvedValueOnce(structuredClone(activeState));
+    const activation: Record<string, unknown> = {
+      providerId: "collabora",
+      generation: 4,
+      routeState: "active_for_scope",
+      qualificationId,
+    };
+    if (scope !== undefined) activation.scope = scope;
+    api.activate.mockResolvedValueOnce(activation);
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Activate routing" }));
+    const dialog = screen.getByRole("dialog", { name: "Activate Office routing" });
+    await fireEvent.input(within(dialog).getByLabelText("Audit reason"), {
+      target: { value: "activate qualified provider" },
+    });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Activate routing" }));
+    await waitFor(() => expect(api.activate).toHaveBeenCalled());
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Activation was accepted, but the reported scope does not match all Office sessions.",
+    );
+    expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
+  });
+
+  it("transitions out of Passed and removes activation when the qualification expires while idle", async () => {
+    const qualification = {
+      ...validQualification,
+      expiresAt: "2026-08-24T12:05:00Z",
+    };
+    api.get.mockResolvedValue({
+      ...structuredClone(state),
+      providers: [{ ...provider, activeQualificationId: qualificationId }],
+      qualifications: [qualification],
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date("2026-08-24T12:00:00Z"));
+    try {
+      const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
+      grant(["office.manage"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.getByText("Passed")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Activate routing" })).toBeInTheDocument();
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      expect(screen.queryByText("Passed")).not.toBeInTheDocument();
+      expect(screen.getByText("Expired")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Activate routing" })).not.toBeInTheDocument();
+
+      unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not show qualification complete when the qualification request fails", async () => {
     api.get
       .mockResolvedValueOnce(structuredClone(state))

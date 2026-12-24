@@ -7762,6 +7762,7 @@ const de: Record<string, string> = {
   "admin.office.scope_all": "Alle Office-Sitzungen",
   "admin.office.activation_conditions": "Voraussetzung: Die aktive Qualifizierung muss bestanden, nicht abgelaufen und an die aktuelle Generation und Konfiguration gebunden sein. Wird diese Aktivierung abgebrochen oder abgelehnt, bleibt das Routing unverändert.",
   "admin.office.activate_unconfirmed": "Die Aktivierung wurde angenommen, das Routing ist aber nicht als aktiv bestätigt. Vor einem neuen Versuch neu laden.",
+  "admin.office.activate_scope_mismatch": "Die Aktivierung wurde angenommen, aber der gemeldete Geltungsbereich entspricht nicht allen Office-Sitzungen. Das Routing ist nicht für alle Sitzungen bestätigt; prüfen Sie den Anbieterstatus, bevor Sie sich darauf verlassen.",
   "admin.office.qualify_unconfirmed": "Die neue Qualifizierung konnte aus dem neu geladenen Zustand nicht bestätigt werden. Vor dem Fortfahren neu laden.",
   "admin.office.config_digest": "Konfigurations-Digest",
   "admin.office.activate": "Routing aktivieren",
