@@ -405,6 +405,7 @@
     if ($authenticated && page.url.pathname === '/') {
       const continueRaw = page.url.searchParams?.get('continue') ?? null;
       const returnToRaw = page.url.searchParams?.get('returnTo') ?? null;
+      const returnInvalid = page.url.searchParams?.get('returnInvalid') === '1';
       const oidcContinuation = parseOIDCOPContinuation(continueRaw);
       const returnTo = parseLoginReturnTo(returnToRaw);
       if (oidcContinuation) {
@@ -413,10 +414,13 @@
       } else if (returnTo) {
         clearPendingLoginReturnTo();
         goto(returnTo, { replaceState: true });
-      } else if (continueRaw !== null || returnToRaw !== null || guestSession) {
-        // An explicit (even unsafe) route target or a guest session outranks
-        // any task remembered for a previous SSO round-trip.
+      } else if (continueRaw !== null || returnToRaw !== null || returnInvalid || guestSession) {
+        // An explicit (even unsafe) route target, returnInvalid=1, or a guest
+        // session outranks any task remembered for a previous SSO round-trip.
         clearPendingLoginReturnTo();
+        if (returnInvalid || (returnToRaw !== null && !returnTo)) {
+          untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
+        }
         if ($sessionResolved || $jmapSession !== null) {
           goto($firstEnabledApp, { replaceState: true });
         }
@@ -426,7 +430,7 @@
           goto(pending.returnTo, { replaceState: true });
         } else {
           if (pending.status === 'invalid') {
-            showToast(t('login.return_to_invalid'), { variant: 'danger' });
+            untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
           }
           if ($sessionResolved || $jmapSession !== null) {
             goto($firstEnabledApp, { replaceState: true });
@@ -472,7 +476,7 @@
         goto(pending.returnTo, { replaceState: true });
       }
     } else if (pending.status === 'invalid') {
-      showToast(t('login.return_to_invalid'), { variant: 'danger' });
+      untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
     }
   });
 

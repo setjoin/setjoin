@@ -358,9 +358,38 @@ describe('Post-login redirect', () => {
 		} as never);
 		setAuthenticated();
 
-		render(Layout);
+		const { container } = render(Layout);
 
-		await vi.runAllTimersAsync().catch(() => {});
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('clears a stale SSO pending returnTo and surfaces login.return_to_invalid on /?returnInvalid=1', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('returnInvalid=1');
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
 		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
 		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
 		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();

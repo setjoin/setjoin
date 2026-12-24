@@ -40,7 +40,7 @@ const en: Record<string, string> = {
   "login.return_to_invalid":
     "This link cannot be reopened automatically. Sign in, then reopen the original link from your agent.",
   "login.sso_return_unavailable":
-    "Browser storage is unavailable, so single sign-on cannot preserve this return link. Sign in with your password instead, or reopen the original link from your agent.",
+    "Browser storage is unavailable, so single sign-on cannot preserve this return link. Click the same SSO option again to continue without the return link (or sign in with your password), then reopen the original link from your agent.",
 
   // ── Guest invitation acceptance ──
   "guest_accept.page_title": "Accept guest invitation · setjoin",

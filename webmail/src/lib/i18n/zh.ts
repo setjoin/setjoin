@@ -33,7 +33,7 @@ const zh: Record<string, string> = {
   "login.error.must_change_password": "请先修改密码再继续",
   "login.session_expired_notice": "您的会话已过期，请重新登录以继续。",
   "login.return_to_invalid": "无法自动重新打开此链接。请登录后重新打开代理提供的原始链接。",
-  "login.sso_return_unavailable": "浏览器存储不可用，因此单点登录无法保留此返回链接。请改用密码登录，或完成登录后重新打开代理提供的原始链接。",
+  "login.sso_return_unavailable": "浏览器存储不可用，因此单点登录无法保留此返回链接。再次点击同一单点登录选项即可不带返回链接继续登录（或改用密码登录），完成后请重新打开代理提供的原始链接。",
 
   // ── 来宾邀请接受 ──
   "guest_accept.page_title": "接受来宾邀请 · setjoin",
