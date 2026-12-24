@@ -1054,7 +1054,7 @@ describe('T55 continuation: edge cases, permissions, localization and a11y', () 
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Details for job 4' })).toBeInTheDocument());
 		expect(container.querySelectorAll('label label')).toHaveLength(0);
 		expect(screen.getByRole('checkbox', { name: 'Auto-refresh' })).toBeInTheDocument();
-		expect(screen.getByRole('checkbox', { name: 'Use SSL' })).toBeInTheDocument();
+		expect(screen.getByRole('combobox', { name: 'TLS Mode' })).toBeInTheDocument();
 		const details = screen.getByRole('button', { name: 'Details for job 4' });
 		expect(details).not.toHaveAttribute('aria-controls');
 		expect(document.getElementById('job-detail-4')).toBeNull();

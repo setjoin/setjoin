@@ -10,6 +10,7 @@ import { createResponseStatusError, getUnavailableStatus, isUnavailableError } f
 
 export type SourceKey = 'imap' | 'ews' | 'm365';
 export type AuthMode = 'impersonation' | 'per_user';
+export type ImapTlsMode = 'tls' | 'starttls' | 'none';
 
 export interface JobRow {
 	id: number;
@@ -33,7 +34,25 @@ export interface TargetEntry {
 export interface ImapDraft {
 	host: string;
 	port: number;
-	ssl: boolean;
+	tlsMode: string;
+}
+
+/**
+ * The backend normalizes legacy "ssl" to "tls" and empty to "tls". Keep any
+ * other non-empty value verbatim so an unknown future mode fails closed instead
+ * of silently becoming plaintext "none".
+ */
+export function normalizeImapTlsMode(value: unknown): string {
+	if (typeof value === 'string') {
+		if (value === '') return 'tls';
+		return value === 'ssl' ? 'tls' : value;
+	}
+	if (value === null || value === undefined) return 'tls';
+	return String(value);
+}
+
+export function isSupportedImapTlsMode(value: unknown): value is ImapTlsMode {
+	return value === 'tls' || value === 'starttls' || value === 'none';
 }
 
 export interface EwsDraft {
@@ -239,7 +258,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	let sourceEpoch = 0;
 	const forms = $state({
 		authMode: 'impersonation' as AuthMode,
-		imap: { host: '', port: 993, ssl: true } as ImapDraft,
+		imap: { host: '', port: 993, tlsMode: 'tls' } as ImapDraft,
 		ews: { url: '', domain: '', user: '', password: '' } as EwsDraft,
 		m365: { cloud: 'global' as 'global' | 'china', clientId: '', clientSecret: '', tenantId: '' } as M365Draft,
 	});
@@ -292,8 +311,12 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		return {
 			host: forms.imap.host,
 			port: Number.isFinite(port) ? port : 0,
-			tls_mode: forms.imap.ssl ? 'ssl' : 'none',
+			tls_mode: forms.imap.tlsMode,
 		};
+	}
+
+	function imapTlsModeValid(): boolean {
+		return isSupportedImapTlsMode(forms.imap.tlsMode);
 	}
 
 	function ewsPayload() {
@@ -321,7 +344,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 	}
 
 	function draftFor(key: SourceKey): Record<string, unknown> {
-		if (key === 'imap') return { host: forms.imap.host, port: Number(forms.imap.port), ssl: forms.imap.ssl };
+		if (key === 'imap') return { host: forms.imap.host, port: Number(forms.imap.port), tlsMode: forms.imap.tlsMode };
 		if (key === 'ews') {
 			return {
 				url: forms.ews.url,
@@ -338,10 +361,9 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		if (key === 'imap') {
 			forms.imap.host = typeof raw.host === 'string' ? raw.host : '';
 			forms.imap.port = typeof raw.port === 'number' && Number.isFinite(raw.port) ? raw.port : 993;
-			// The backend normalizes legacy "ssl" to "tls" before persisting and
-			// returns "tls"; accept both so loading a saved config never downgrades
-			// it to plaintext on the next save/start.
-			forms.imap.ssl = raw.tls_mode === 'tls' || raw.tls_mode === 'ssl';
+			// Preserve the real mode (including "starttls"); legacy "ssl" maps to
+			// "tls", while an unknown non-empty mode is kept and fails closed.
+			forms.imap.tlsMode = normalizeImapTlsMode(raw.tls_mode);
 		} else if (key === 'ews') {
 			forms.ews.url = typeof raw.serverURL === 'string' ? raw.serverURL : '';
 			const username = typeof raw.username === 'string' ? raw.username : '';
@@ -449,6 +471,18 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			}
 			payload = ewsPayload();
 		} else if (key === 'imap') {
+			if (!imapTlsModeValid()) {
+				// Fail closed: never turn an unsupported saved mode into plaintext.
+				// Supersede any in-flight save for an older revision.
+				saveSeq[key] += 1;
+				saveReceipts[key] = {
+					phase: 'rejected',
+					revision: digest(imapPayload()),
+					errorKey: 'source.imap_tls_mode_unsupported',
+					status: null,
+				};
+				return;
+			}
 			payload = imapPayload();
 		} else {
 			payload = m365Payload();
@@ -701,7 +735,10 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		if (key === 'imap') {
 			payload.imap_host = forms.imap.host;
 			payload.imap_port = forms.imap.port;
-			payload.imap_ssl = forms.imap.ssl;
+			// StartBody's legacy boolean only distinguishes "none" from encrypted
+			// transport; send the exact mode too so starttls is preserved.
+			payload.imap_ssl = forms.imap.tlsMode !== 'none';
+			payload.tls_mode = forms.imap.tlsMode;
 		} else if (key === 'ews') {
 			payload.ews_url = forms.ews.url;
 			payload.ews_username = `${forms.ews.domain}\\${forms.ews.user}`;
@@ -733,6 +770,18 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		if (disposed || targets.length === 0 || start.phase === 'submitting') return;
 		if (retryGate !== 'none' && !retryArmed) return;
 		const key = sourceKey;
+		if (key === 'imap' && !imapTlsModeValid()) {
+			start = {
+				...idleStart(),
+				phase: 'rejected',
+				expected: targets.length,
+				status: null,
+				errorKey: 'start.imap_tls_mode_unsupported',
+			};
+			retryGate = 'none';
+			retryArmed = false;
+			return;
+		}
 		const snapshot = copyTargets(targets);
 		const contextDigest = startContextDigest();
 		const payload = startPayload(key, snapshot);
@@ -867,6 +916,9 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		get forms() {
 			return forms;
 		},
+		get imapTlsModeValid() {
+			return imapTlsModeValid();
+		},
 		get sourceRead() {
 			return readStates[sourceKey];
 		},
@@ -924,7 +976,12 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			return checkingTasks;
 		},
 		get canStart() {
-			return targets.length > 0 && start.phase !== 'submitting' && (retryGate === 'none' || retryArmed);
+			return (
+				targets.length > 0 &&
+				start.phase !== 'submitting' &&
+				(retryGate === 'none' || retryArmed) &&
+				(sourceKey !== 'imap' || imapTlsModeValid())
+			);
 		},
 		init,
 		destroy,

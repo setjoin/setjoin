@@ -65,7 +65,7 @@ describe('admin migration workflows', () => {
 		await fireEvent.input(screen.getByLabelText('IMAP Host'), { target: { value: 'imap.changed.test' } });
 		await fireEvent.input(screen.getByLabelText('Port'), { target: { value: '143' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save IMAP Config' }));
-		await waitFor(() => expect(api.saveIMAP).toHaveBeenCalledWith({ host: 'imap.changed.test', port: 143, tls_mode: 'ssl' }));
+		await waitFor(() => expect(api.saveIMAP).toHaveBeenCalledWith({ host: 'imap.changed.test', port: 143, tls_mode: 'tls' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
 		await waitFor(() => expect(screen.getByText(/Connected: Connection successful/)).toBeInTheDocument());
 		await fireEvent.click(screen.getByRole('button', { name: 'Show Setup Guide' }));
@@ -476,7 +476,7 @@ describe('T54 migration source configuration and start result visibility', () =>
 		expect(screen.getByText('Accepted 1 of 2 job(s). IDs: 101')).toBeInTheDocument();
 	});
 
-	it('loads backend tls_mode tls as checked Use SSL and saves/starts with SSL instead of downgrading to plaintext', async () => {
+	it('loads backend tls_mode tls as the TLS Mode control and saves/starts with tls instead of downgrading to plaintext', async () => {
 		api.getConfig.mockImplementation(async (type: string) => {
 			if (type === 'imap') return { host: 'imap.source.test', port: 993, tls_mode: 'tls' };
 			if (type === 'ews') return { serverURL: 'https://exchange.test/EWS/Exchange.asmx', username: 'CORP\\svc', password: '', authMode: 'impersonation' };
@@ -484,15 +484,15 @@ describe('T54 migration source configuration and start result visibility', () =>
 		});
 		await renderPage();
 		await waitFor(() => expect(screen.getByDisplayValue('imap.source.test')).toBeInTheDocument());
-		const useSsl = screen.getByRole('checkbox', { name: 'Use SSL' }) as HTMLInputElement;
-		expect(useSsl.checked).toBe(true);
+		const tlsMode = screen.getByRole('combobox', { name: 'TLS Mode' }) as HTMLSelectElement;
+		expect(tlsMode.value).toBe('tls');
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Save IMAP Config' }));
 		await waitFor(() =>
 			expect(api.saveIMAP).toHaveBeenCalledWith({
 				host: 'imap.source.test',
 				port: 993,
-				tls_mode: 'ssl',
+				tls_mode: 'tls',
 			}),
 		);
 
@@ -500,7 +500,94 @@ describe('T54 migration source configuration and start result visibility', () =>
 		await fireEvent.click(screen.getByRole('button', { name: 'Start Migration (1 user)' }));
 		await waitFor(() => {
 			const call = (fetch as ReturnType<typeof vi.fn>).mock.calls.find(([url]) => String(url) === '/api/admin/migration/start');
-			expect(JSON.parse(String(call?.[1]?.body))).toEqual(expect.objectContaining({ imap_ssl: true }));
+			expect(JSON.parse(String(call?.[1]?.body))).toEqual(
+				expect.objectContaining({ imap_ssl: true, tls_mode: 'tls' }),
+			);
+		});
+	});
+
+	it('loads starttls and saves/starts with starttls instead of downgrading to plaintext', async () => {
+		api.getConfig.mockImplementation(async (type: string) => {
+			if (type === 'imap') return { host: 'imap.source.test', port: 143, tls_mode: 'starttls' };
+			if (type === 'ews') return { serverURL: 'https://exchange.test/EWS/Exchange.asmx', username: 'CORP\\svc', password: '', authMode: 'impersonation' };
+			return { client_id: 'client-id', client_secret: '', tenant_id: 'tenant-id', cloud: 'global' };
+		});
+		await renderPage();
+		await waitFor(() => expect(screen.getByDisplayValue('imap.source.test')).toBeInTheDocument());
+		expect(screen.getByRole('combobox', { name: 'TLS Mode' })).toHaveValue('starttls');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Save IMAP Config' }));
+		await waitFor(() =>
+			expect(api.saveIMAP).toHaveBeenCalledWith({
+				host: 'imap.source.test',
+				port: 143,
+				tls_mode: 'starttls',
+			}),
+		);
+
+		await addTargetRow('source1@test', 'target1@test');
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Migration (1 user)' }));
+		await waitFor(() => {
+			const call = (fetch as ReturnType<typeof vi.fn>).mock.calls.find(([url]) => String(url) === '/api/admin/migration/start');
+			expect(JSON.parse(String(call?.[1]?.body))).toEqual(
+				expect.objectContaining({ imap_ssl: true, tls_mode: 'starttls' }),
+			);
+		});
+	});
+
+	it('fails closed on an unknown saved tls_mode: shows an inline error and never saves plaintext', async () => {
+		api.getConfig.mockImplementation(async (type: string) => {
+			if (type === 'imap') return { host: 'imap.future.test', port: 143, tls_mode: 'future_tls' };
+			if (type === 'ews') return { serverURL: 'https://exchange.test/EWS/Exchange.asmx', username: 'CORP\\svc', password: '', authMode: 'impersonation' };
+			return { client_id: 'client-id', client_secret: '', tenant_id: 'tenant-id', cloud: 'global' };
+		});
+		await renderPage();
+		await waitFor(() => expect(screen.getByDisplayValue('imap.future.test')).toBeInTheDocument());
+
+		expect(screen.getByRole('button', { name: 'Save IMAP Config' })).toBeDisabled();
+		expect(screen.getByRole('alert')).toHaveTextContent('future_tls');
+		expect(api.saveIMAP).not.toHaveBeenCalled();
+		await addTargetRow('source1@test', 'target1@test');
+		expect(screen.getByRole('button', { name: 'Start Migration (1 user)' })).toBeDisabled();
+		const startCalls = (fetch as ReturnType<typeof vi.fn>).mock.calls.filter(([url]) => String(url) === '/api/admin/migration/start');
+		expect(startCalls).toHaveLength(0);
+	});
+
+	it('loads legacy ssl as tls and only sends none after an explicit none selection', async () => {
+		api.getConfig.mockImplementation(async (type: string) => {
+			if (type === 'imap') return { host: 'imap.legacy.test', port: 993, tls_mode: 'ssl' };
+			if (type === 'ews') return { serverURL: 'https://exchange.test/EWS/Exchange.asmx', username: 'CORP\\svc', password: '', authMode: 'impersonation' };
+			return { client_id: 'client-id', client_secret: '', tenant_id: 'tenant-id', cloud: 'global' };
+		});
+		await renderPage();
+		await waitFor(() => expect(screen.getByDisplayValue('imap.legacy.test')).toBeInTheDocument());
+		const tlsMode = screen.getByRole('combobox', { name: 'TLS Mode' }) as HTMLSelectElement;
+		expect(tlsMode.value).toBe('tls');
+		await fireEvent.click(screen.getByRole('button', { name: 'Save IMAP Config' }));
+		await waitFor(() =>
+			expect(api.saveIMAP).toHaveBeenCalledWith({
+				host: 'imap.legacy.test',
+				port: 993,
+				tls_mode: 'tls',
+			}),
+		);
+
+		await fireEvent.change(tlsMode, { target: { value: 'none' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save IMAP Config' }));
+		await waitFor(() =>
+			expect(api.saveIMAP).toHaveBeenLastCalledWith({
+				host: 'imap.legacy.test',
+				port: 993,
+				tls_mode: 'none',
+			}),
+		);
+		await addTargetRow('source1@test', 'target1@test');
+		await fireEvent.click(screen.getByRole('button', { name: 'Start Migration (1 user)' }));
+		await waitFor(() => {
+			const call = (fetch as ReturnType<typeof vi.fn>).mock.calls.find(([url]) => String(url) === '/api/admin/migration/start');
+			expect(JSON.parse(String(call?.[1]?.body))).toEqual(
+				expect.objectContaining({ imap_ssl: false, tls_mode: 'none' }),
+			);
 		});
 	});
 

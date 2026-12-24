@@ -189,6 +189,7 @@ struct StartBody {
     imap_host: String,
     imap_port: i64,
     imap_ssl: Option<bool>,
+    tls_mode: String,
     ews_url: String,
     ews_username: String,
     ews_password: String,
@@ -201,6 +202,7 @@ struct TestBody {
     host: String,
     port: i64,
     ssl: Option<bool>,
+    tls_mode: String,
     url: String,
     username: String,
     password: String,
@@ -665,16 +667,30 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                             if body.host.is_empty() {
                                 return problem(400, "host is required");
                             }
+                            let mut tls = if !body.tls_mode.is_empty() {
+                                body.tls_mode.clone()
+                            } else if body.ssl == Some(false) {
+                                "none".to_owned()
+                            } else {
+                                "tls".to_owned()
+                            };
+                            if tls == "ssl" {
+                                tls = "tls".to_owned();
+                            }
+                            if !matches!(tls.as_str(), "tls" | "starttls" | "none") {
+                                return problem(
+                                    400,
+                                    &format!(
+                                        "unsupported tls_mode {} (must be tls, starttls, or none)",
+                                        private_policy::quote(&tls)
+                                    ),
+                                );
+                            }
                             let connector = crate::migration_runner::ImapConnector::new(
                                 crate::migration_runner::ImapConfig {
                                     host: body.host.clone(),
                                     port: default_port(body.port),
-                                    tls_mode: if body.ssl == Some(false) {
-                                        "none"
-                                    } else {
-                                        "tls"
-                                    }
-                                    .into(),
+                                    tls_mode: tls,
                                     username: body.username.clone(),
                                     password: body.password.clone(),
                                     ..Default::default()
@@ -937,11 +953,31 @@ async fn start(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    match body.source_type.as_str() {
+    let imap_tls = match body.source_type.as_str() {
         "imap" => {
             if body.imap_host.is_empty() {
                 return problem(400, "imap_host is required");
             }
+            let mut tls = if !body.tls_mode.is_empty() {
+                body.tls_mode.clone()
+            } else if body.imap_ssl == Some(false) {
+                "none".to_owned()
+            } else {
+                "tls".to_owned()
+            };
+            if tls == "ssl" {
+                tls = "tls".to_owned();
+            }
+            if !matches!(tls.as_str(), "tls" | "starttls" | "none") {
+                return problem(
+                    400,
+                    &format!(
+                        "unsupported tls_mode {} (must be tls, starttls, or none)",
+                        private_policy::quote(&tls)
+                    ),
+                );
+            }
+            tls
         }
         "ews" => {
             if body.ews_url.is_empty() {
@@ -950,10 +986,11 @@ async fn start(
             if let Err(e) = private_policy::validate_ews_url(&body.ews_url, &[]) {
                 return problem(400, e);
             }
+            String::new()
         }
-        "m365" => {}
+        "m365" => String::new(),
         _ => return problem(400, "source_type must be one of imap, ews, m365"),
-    }
+    };
     if body.targets.is_empty() {
         return problem(
             400,
@@ -990,7 +1027,7 @@ async fn start(
                 config["imap"] = serde_json::json!({
                     "host": body.imap_host,
                     "port": default_port(body.imap_port),
-                    "tls_mode": if body.imap_ssl == Some(false) { "none" } else { "tls" },
+                    "tls_mode": imap_tls.as_str(),
                     "credentials": {"username": target.source_email, "password": target.password},
                 });
             }

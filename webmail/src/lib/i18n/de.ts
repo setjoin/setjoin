@@ -2605,6 +2605,8 @@ const de: Record<string, string> = {
   "admin.migration_admin.source.ews_password_required": "Abgelehnt — geben Sie das Dienstkontopasswort ein, um zu speichern. Speichern ohne Passwort würde die gespeicherten Zugangsdaten löschen.",
   "admin.migration_admin.source.test_connected": "Verbunden: Verbindung erfolgreich",
   "admin.migration_admin.source.test_failed": "Fehlgeschlagen: Verbindung fehlgeschlagen — prüfen Sie die Einstellungen und versuchen Sie es erneut.",
+  "admin.migration_admin.imap.tls_mode": "TLS-Modus",
+  "admin.migration_admin.imap.tls_mode_unsupported": "Nicht unterstützter IMAP-TLS-Modus „{mode}“. Wählen Sie vor dem Speichern oder Starten TLS/SSL, STARTTLS oder Keine.",
   "admin.migration_admin.disconnect.working": "Verbindung wird getrennt…",
   "admin.migration_admin.disconnect.rejected": "Trennen fehlgeschlagen — die zuletzt bestätigte Verbindung bleibt erhalten.",
   "admin.migration_admin.disconnect.unconfirmed": "Trennung nicht bestätigt — die zuletzt bestätigte Verbindung bleibt erhalten. Prüfen oder wiederholen Sie den Vorgang.",

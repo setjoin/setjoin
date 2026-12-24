@@ -224,7 +224,8 @@
             if (key === 'imap') {
                 payload.host = admin.forms.imap.host;
                 payload.port = admin.forms.imap.port;
-                payload.ssl = admin.forms.imap.ssl;
+                payload.ssl = admin.forms.imap.tlsMode !== 'none';
+                payload.tls_mode = admin.forms.imap.tlsMode;
             } else if (key === 'ews') {
                 payload.url = admin.forms.ews.url;
                 payload.username = `${admin.forms.ews.domain}\\${admin.forms.ews.user}`;
@@ -468,6 +469,9 @@
         if (receipt.errorKey === 'source.ews_password_required') {
             return t('admin.migration_admin.source.ews_password_required');
         }
+        if (receipt.errorKey === 'source.imap_tls_mode_unsupported') {
+            return t('admin.migration_admin.imap.tls_mode_unsupported', { mode: admin.forms.imap.tlsMode });
+        }
         if (receipt.phase === 'unconfirmed') return t('admin.migration_admin.source.unconfirmed');
         return t('admin.migration_admin.source.rejected');
     }
@@ -475,6 +479,9 @@
     function startAlertText(): string {
         if (admin.start.errorKey === 'start.receipt_invalid') {
             return t('admin.migration_admin.start.receipt_invalid');
+        }
+        if (admin.start.errorKey === 'start.imap_tls_mode_unsupported') {
+            return t('admin.migration_admin.imap.tls_mode_unsupported', { mode: admin.forms.imap.tlsMode });
         }
         if (admin.start.phase === 'rejected') return t('admin.migration_admin.start.rejected');
         return t('admin.migration_admin.start.unconfirmed');
@@ -629,20 +636,36 @@
                     <label for="imap-port">Port</label>
                     <input id="imap-port" class="input" type="number" value={admin.forms.imap.port} oninput={(e) => { admin.forms.imap.port = Number(e.currentTarget.value); }} />
                 </div>
-                <div class="form-group" style="flex:0 0 auto;justify-content:flex-end">
-                    <span aria-hidden="true" style="font:var(--weight-medium) var(--text-xs)/1 var(--font-sans);color:var(--text-secondary);text-transform:uppercase;letter-spacing:var(--tracking-caps)">&nbsp;</span>
-                    <div style="display:flex;align-items:center;gap:var(--space-1);height:32px;font-weight:var(--weight-regular);text-transform:none;letter-spacing:0">
-                        <Checkbox checked={admin.forms.imap.ssl} onchange={(e) => { admin.forms.imap.ssl = e.currentTarget.checked; }} label="Use SSL" />
-                    </div>
+                <div class="form-group" style="flex:0 0 160px">
+                    <label for="imap-tls-mode">{t('admin.migration_admin.imap.tls_mode')}</label>
+                    <select
+                        id="imap-tls-mode"
+                        class="input"
+                        value={admin.forms.imap.tlsMode}
+                        aria-invalid={!admin.imapTlsModeValid ? 'true' : undefined}
+                        aria-describedby={!admin.imapTlsModeValid ? 'imap-tls-mode-error' : undefined}
+                        onchange={(e) => { admin.forms.imap.tlsMode = e.currentTarget.value; }}>
+                        {#if !admin.imapTlsModeValid}
+                            <option value={admin.forms.imap.tlsMode} disabled>{admin.forms.imap.tlsMode}</option>
+                        {/if}
+                        <option value="tls">{t('settings.migration.security.tls')}</option>
+                        <option value="starttls">{t('settings.migration.security.starttls')}</option>
+                        <option value="none">{t('settings.migration.security.none')}</option>
+                    </select>
                 </div>
             </div>
+            {#if !admin.imapTlsModeValid}
+                <p id="imap-tls-mode-error" role="alert" class="tls-mode-error small">
+                    {t('admin.migration_admin.imap.tls_mode_unsupported', { mode: admin.forms.imap.tlsMode })}
+                </p>
+            {/if}
 
             <!-- Action bar -->
             <div style="display:flex;gap:var(--space-2);align-items:center;margin-bottom:var(--space-3);flex-wrap:wrap">
-                <button class="btn btn--secondary" onclick={() => admin.saveSource('imap')} disabled={imapReceipt.phase === 'saving' || !hasPermission($adminPermissions, 'mail.pipeline')} aria-describedby={imapReceipt.phase === 'rejected' || imapReceipt.phase === 'unconfirmed' ? 'source-save-receipt-imap' : undefined}>
+                <button class="btn btn--secondary" onclick={() => admin.saveSource('imap')} disabled={imapReceipt.phase === 'saving' || !hasPermission($adminPermissions, 'mail.pipeline') || !admin.imapTlsModeValid} aria-describedby={!admin.imapTlsModeValid ? 'imap-tls-mode-error' : imapReceipt.phase === 'rejected' || imapReceipt.phase === 'unconfirmed' ? 'source-save-receipt-imap' : undefined}>
                     {imapReceipt.phase === 'saving' ? 'Saving...' : 'Save IMAP Config'}
                 </button>
-                <button class="btn btn--primary" onclick={testConnection} disabled={testingConnection}>
+                <button class="btn btn--primary" onclick={testConnection} disabled={testingConnection || !admin.imapTlsModeValid}>
                     {testingConnection ? 'Testing...' : 'Test Connection'}
                 </button>
                 <button class="btn btn--ghost btn--sm" onclick={() => showPermGuide = !showPermGuide}>
@@ -1094,7 +1117,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{admin.forms.m3
                 </table>
             </div>
 
-            <button class="btn btn--primary" onclick={() => admin.startMigration()} disabled={!admin.canStart || !hasPermission($adminPermissions, 'mail.pipeline')}>
+            <button class="btn btn--primary" onclick={() => admin.startMigration()} disabled={!admin.canStart || !hasPermission($adminPermissions, 'mail.pipeline')} aria-describedby={admin.sourceKey === 'imap' && !admin.imapTlsModeValid ? 'imap-tls-mode-error' : undefined}>
                 {#if admin.start.phase === 'submitting'}
                     {t('admin.migration_admin.start.starting')}
                 {:else}
@@ -1483,6 +1506,15 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{admin.forms.m3
     .source-save-receipt--failed {
         color: var(--danger-fg);
         background: var(--danger-bg);
+    }
+    .tls-mode-error {
+        margin: 0 0 var(--space-3);
+        padding: var(--space-2) var(--space-3);
+        border: 1px solid var(--danger-solid);
+        border-radius: var(--radius-md);
+        background: var(--danger-bg);
+        color: var(--danger-fg);
+        overflow-wrap: anywhere;
     }
     .disconnect-status {
         display: flex;

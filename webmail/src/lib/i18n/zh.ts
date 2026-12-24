@@ -2460,6 +2460,8 @@ const zh: Record<string, string> = {
   "admin.migration_admin.source.ews_password_required": "已拒绝——请输入服务账户密码后再保存，否则会清空已保存的凭据。",
   "admin.migration_admin.source.test_connected": "已连接：连接成功",
   "admin.migration_admin.source.test_failed": "失败：连接失败——请检查设置后重试。",
+  "admin.migration_admin.imap.tls_mode": "TLS 模式",
+  "admin.migration_admin.imap.tls_mode_unsupported": "不支持的 IMAP TLS 模式“{mode}”。保存或启动前请选择 TLS/SSL、STARTTLS 或 无。",
   "admin.migration_admin.disconnect.working": "正在断开连接…",
   "admin.migration_admin.disconnect.rejected": "断开失败——保留上次确认的连接状态。",
   "admin.migration_admin.disconnect.unconfirmed": "断开结果未确认——保留上次确认的连接状态，请重新检查或重试。",

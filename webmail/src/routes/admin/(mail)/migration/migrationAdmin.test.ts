@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
 	createMigrationAdmin,
+	isSupportedImapTlsMode,
+	normalizeImapTlsMode,
 	parseStartReceipt,
 	validateJobsPayload,
 	type JobRow,
@@ -386,26 +388,137 @@ describe('T54 source reads and save receipts', () => {
 		expect(admin.sourceRead.phase).toBe('loaded');
 		expect(admin.forms.imap.host).toBe('saved.test');
 		expect(admin.forms.imap.port).toBe(143);
-		expect(admin.forms.imap.ssl).toBe(false);
+		expect(admin.forms.imap.tlsMode).toBe('none');
 	});
 
-	it('loads backend-normalized tls_mode tls as SSL, keeps legacy ssl compatibility, and maps none to plaintext', async () => {
+	it('loads tls, legacy ssl, starttls, and none as distinct TLS modes', async () => {
 		const { admin, mocks } = makeHarness();
 		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.tls.test', port: 993, tls_mode: 'tls' });
 		await admin.loadSource('imap');
 		expect(admin.sourceRead.phase).toBe('loaded');
 		expect(admin.forms.imap.host).toBe('imap.tls.test');
-		expect(admin.forms.imap.ssl).toBe(true);
+		expect(admin.forms.imap.tlsMode).toBe('tls');
 
 		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.legacy.test', port: 993, tls_mode: 'ssl' });
 		await admin.loadSource('imap');
 		expect(admin.forms.imap.host).toBe('imap.legacy.test');
-		expect(admin.forms.imap.ssl).toBe(true);
+		expect(admin.forms.imap.tlsMode).toBe('tls');
+
+		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.starttls.test', port: 143, tls_mode: 'starttls' });
+		await admin.loadSource('imap');
+		expect(admin.forms.imap.host).toBe('imap.starttls.test');
+		expect(admin.forms.imap.tlsMode).toBe('starttls');
+		expect(admin.imapTlsModeValid).toBe(true);
 
 		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.plain.test', port: 143, tls_mode: 'none' });
 		await admin.loadSource('imap');
 		expect(admin.forms.imap.host).toBe('imap.plain.test');
-		expect(admin.forms.imap.ssl).toBe(false);
+		expect(admin.forms.imap.tlsMode).toBe('none');
+		expect(admin.imapTlsModeValid).toBe(true);
+	});
+
+	it('normalizes legacy ssl and empty modes while failing closed for unknown non-empty values', () => {
+		expect(normalizeImapTlsMode('tls')).toBe('tls');
+		expect(normalizeImapTlsMode('ssl')).toBe('tls');
+		expect(normalizeImapTlsMode('starttls')).toBe('starttls');
+		expect(normalizeImapTlsMode('none')).toBe('none');
+		expect(normalizeImapTlsMode('')).toBe('tls');
+		expect(normalizeImapTlsMode(undefined)).toBe('tls');
+		expect(normalizeImapTlsMode('future_tls')).toBe('future_tls');
+		expect(isSupportedImapTlsMode('tls')).toBe(true);
+		expect(isSupportedImapTlsMode('starttls')).toBe(true);
+		expect(isSupportedImapTlsMode('none')).toBe(true);
+		expect(isSupportedImapTlsMode('future_tls')).toBe(false);
+	});
+
+	it('preserves starttls on save and start instead of downgrading to plaintext', async () => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.starttls.test', port: 143, tls_mode: 'starttls' });
+		await admin.loadSource('imap');
+		expect(admin.sourceRead.phase).toBe('loaded');
+
+		await admin.saveSource('imap');
+		expect(mocks.saveImap).toHaveBeenCalledWith({
+			host: 'imap.starttls.test',
+			port: 143,
+			tls_mode: 'starttls',
+		});
+
+		addTargets(admin, 1);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledWith(
+			expect.objectContaining({
+				source_type: 'imap',
+				imap_host: 'imap.starttls.test',
+				imap_port: 143,
+				imap_ssl: true,
+				tls_mode: 'starttls',
+			}),
+			expect.any(AbortSignal),
+		);
+	});
+
+	it('starts a loaded starttls source encrypted instead of sending imap_ssl false', async () => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.starttls.test', port: 143, tls_mode: 'starttls' });
+		await admin.loadSource('imap');
+		addTargets(admin, 1);
+		await admin.startMigration();
+		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
+		const payload = mocks.startMigration.mock.calls[0][0];
+		expect(payload.imap_ssl).toBe(true);
+		expect(payload.tls_mode).toBe('starttls');
+	});
+
+	it('fails closed on an unknown saved tls_mode, preserving it and blocking save/start without plaintext', async () => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.future.test', port: 143, tls_mode: 'future_tls' });
+		await admin.loadSource('imap');
+		expect(admin.sourceRead.phase).toBe('loaded');
+
+		addTargets(admin, 1);
+		await admin.saveSource('imap');
+		expect(mocks.saveImap).not.toHaveBeenCalled();
+		expect(admin.receiptFor('imap').phase).toBe('rejected');
+		expect(admin.receiptFor('imap').errorKey).toBe('source.imap_tls_mode_unsupported');
+		expect(admin.forms.imap.tlsMode).toBe('future_tls');
+		expect(admin.imapTlsModeValid).toBe(false);
+		expect(admin.canStart).toBe(false);
+
+		await admin.startMigration();
+		expect(mocks.startMigration).not.toHaveBeenCalled();
+	});
+
+	it('saves and starts tls with canonical tls and only sends none when none is selected', async () => {
+		const { admin, mocks } = makeHarness();
+		mocks.getSourceConfig.mockResolvedValueOnce({ host: 'imap.tls.test', port: 993, tls_mode: 'tls' });
+		await admin.loadSource('imap');
+		await admin.saveSource('imap');
+		expect(mocks.saveImap).toHaveBeenLastCalledWith({
+			host: 'imap.tls.test',
+			port: 993,
+			tls_mode: 'tls',
+		});
+		addTargets(admin, 1);
+		await admin.startMigration();
+		expect(mocks.startMigration.mock.calls[0][0]).toMatchObject({
+			imap_ssl: true,
+			tls_mode: 'tls',
+		});
+
+		admin.forms.imap.tlsMode = 'none';
+		await admin.saveSource('imap');
+		expect(mocks.saveImap).toHaveBeenLastCalledWith({
+			host: 'imap.tls.test',
+			port: 993,
+			tls_mode: 'none',
+		});
+		addTargets(admin, 1);
+		await admin.startMigration();
+		expect(mocks.startMigration.mock.calls[1][0]).toMatchObject({
+			imap_ssl: false,
+			tls_mode: 'none',
+		});
 	});
 
 	it('does not overwrite input edited while a source read was in flight', async () => {
@@ -507,7 +620,7 @@ describe('T54 source reads and save receipts', () => {
 		expect(mocks.saveImap).toHaveBeenLastCalledWith({
 			host: 'imap.fixed.test',
 			port: 993,
-			tls_mode: 'ssl',
+			tls_mode: 'tls',
 		});
 		expect(admin.receiptFor('imap').phase).toBe('saved');
 	});
@@ -646,12 +759,12 @@ describe('T54 source reads and save receipts', () => {
 		expect(mocks.saveImap).toHaveBeenNthCalledWith(1, {
 			host: 'imap.one.test',
 			port: 993,
-			tls_mode: 'ssl',
+			tls_mode: 'tls',
 		});
 		expect(mocks.saveImap).toHaveBeenNthCalledWith(2, {
 			host: 'imap.two.test',
 			port: 993,
-			tls_mode: 'ssl',
+			tls_mode: 'tls',
 		});
 
 		second.resolve();

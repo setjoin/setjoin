@@ -2589,6 +2589,8 @@ const en: Record<string, string> = {
   "admin.migration_admin.source.ews_password_required": "Rejected — enter the service account password to save. Saving without it would clear the stored credential.",
   "admin.migration_admin.source.test_connected": "Connected: Connection successful",
   "admin.migration_admin.source.test_failed": "Failed: Connection failed — check the settings and try again.",
+  "admin.migration_admin.imap.tls_mode": "TLS Mode",
+  "admin.migration_admin.imap.tls_mode_unsupported": "Unsupported IMAP TLS mode \"{mode}\". Choose TLS/SSL, STARTTLS, or None before saving or starting.",
   "admin.migration_admin.disconnect.working": "Disconnecting…",
   "admin.migration_admin.disconnect.rejected": "Disconnect failed — the last confirmed connection is kept.",
   "admin.migration_admin.disconnect.unconfirmed": "Disconnect result unconfirmed — the last confirmed connection is kept. Recheck or retry.",
