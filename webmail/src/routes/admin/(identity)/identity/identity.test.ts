@@ -3383,4 +3383,43 @@ describe('admin identity workflows', () => {
 		await waitFor(() => expect(api.identityDeny).toHaveBeenCalled());
 		expect(api.identityApprove).not.toHaveBeenCalled();
 	});
+
+	it('re-renders unconfirmed person and conflict detail mismatch errors when the locale changes', async () => {
+		setLocale('en');
+		const basePerson = await api.identityPersonDetail('person-1');
+		api.identityPersonDetail.mockResolvedValue({ ...basePerson, userId: 'other-person' });
+		const rendered = await renderIdentityConsole({ initialSection: 'people', selectedId: 'person-1' });
+		await waitFor(() =>
+			expect(screen.getByRole('alert')).toHaveTextContent('The selected person could not be verified.')
+		);
+		setLocale('de');
+		await waitFor(() =>
+			expect(screen.getByRole('alert')).toHaveTextContent(
+				'Die ausgewählte Person konnte nicht bestätigt werden.'
+			)
+		);
+		setLocale('zh');
+		await waitFor(() =>
+			expect(screen.getByRole('alert')).toHaveTextContent('无法核实所选人员。')
+		);
+		rendered.unmount();
+
+		setLocale('en');
+		const baseConflict = await api.identityConflictDetail('conflict-1');
+		api.identityConflictDetail.mockResolvedValue({ ...baseConflict, id: 'other-conflict' });
+		await renderIdentityConsole({ initialSection: 'conflicts', selectedId: 'conflict-1' });
+		await waitFor(() =>
+			expect(screen.getByRole('alert')).toHaveTextContent('The selected conflict could not be verified.')
+		);
+		setLocale('de');
+		await waitFor(() =>
+			expect(screen.getByRole('alert')).toHaveTextContent(
+				'Der ausgewählte Konflikt konnte nicht bestätigt werden.'
+			)
+		);
+		setLocale('zh');
+		await waitFor(() =>
+			expect(screen.getByRole('alert')).toHaveTextContent('无法核实所选冲突。')
+		);
+	});
 });

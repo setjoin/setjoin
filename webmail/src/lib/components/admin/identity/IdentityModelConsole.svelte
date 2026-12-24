@@ -84,6 +84,9 @@
 		location?: { line: number; column: number } | null;
 	};
 	type SourcePlanError = SourceValidationDescriptor | { message: string };
+	type LocalizedError =
+		| { key: 'admin.identity.unconfirmed_person' | 'admin.identity.unconfirmed_conflict' }
+		| { message: string };
 	type TransitionPersonInfo = Pick<IdentityV2Person, 'userId' | 'email' | 'displayName' | 'sourceKey'>;
 
 	let {
@@ -121,10 +124,10 @@
 	let transitionDetail = $state<IdentityTransitionDetail | null>(null);
 	let filter = $state('');
 	let appliedFilter = $state('');
-	let detailError = $state('');
+	let detailError = $state<LocalizedError | null>(null);
 	let detailLoading = $state(false);
-	let decisionError = $state('');
-	let decisionRecheckError = $state('');
+	let decisionError = $state<LocalizedError | null>(null);
+	let decisionRecheckError = $state<LocalizedError | null>(null);
 	let decisionState = $state<ConflictDecisionState>('idle');
 	let busy = $state(false);
 	let reason = $state('');
@@ -300,10 +303,10 @@
 			personDetail = null;
 			conflictDetail = null;
 			transitionDetail = null;
-			detailError = '';
+			detailError = null;
 			detailLoading = false;
-			decisionError = '';
-			decisionRecheckError = '';
+			decisionError = null;
+			decisionRecheckError = null;
 			decisionState = 'idle';
 			appliedFilter = '';
 			appliedAuditFilter = '';
@@ -428,10 +431,10 @@
 		const current = () => generation === readGeneration && section === initialSection && selection === selectedId;
 		loading = true;
 		sectionError = '';
-		detailError = '';
+		detailError = null;
 		detailLoading = false;
-		decisionError = '';
-		decisionRecheckError = '';
+		decisionError = null;
+		decisionRecheckError = null;
 		decisionState = 'idle';
 		await loadStatus();
 		if (!current()) return;
@@ -495,13 +498,17 @@
 		}
 	}
 
+	function localizedErrorText(error: LocalizedError): string {
+		return 'key' in error ? t(error.key) : error.message;
+	}
+
 	async function loadSelectedDetail(
 		section: Section,
 		selection: string,
 		current: () => boolean,
 	) {
 		if (!selection || (section !== 'people' && section !== 'conflicts')) return;
-		detailError = '';
+		detailError = null;
 		detailLoading = true;
 		if (section === 'people') personDetail = null;
 		else conflictDetail = null;
@@ -509,16 +516,22 @@
 			if (section === 'people') {
 				const detail = await adminIdentityPersonDetail(selection);
 				if (!current()) return;
-				if (detail.userId !== selection) throw new Error(t('admin.identity.unconfirmed_person'));
+				if (detail.userId !== selection) {
+					detailError = { key: 'admin.identity.unconfirmed_person' };
+					return;
+				}
 				personDetail = detail;
 			} else if (section === 'conflicts') {
 				const detail = await adminIdentityConflictDetail(selection);
 				if (!current()) return;
-				if (detail.id !== selection) throw new Error(t('admin.identity.unconfirmed_conflict'));
+				if (detail.id !== selection) {
+					detailError = { key: 'admin.identity.unconfirmed_conflict' };
+					return;
+				}
 				conflictDetail = detail;
 			}
 		} catch (error) {
-			if (current()) detailError = parseError(error).message;
+			if (current()) detailError = { message: parseError(error).message };
 		} finally {
 			if (current()) detailLoading = false;
 		}
@@ -1006,8 +1019,8 @@
 		let recorded = false;
 		const token = beginMutation();
 		decisionState = 'deciding';
-		decisionError = '';
-		decisionRecheckError = '';
+		decisionError = null;
+		decisionRecheckError = null;
 		try {
 			await adminIdentityConflictDecide(
 				current,
@@ -1021,11 +1034,15 @@
 			showToast(t('identity.console.conflictDecisionRecorded', { decision: decisionLabel(decision) }));
 			const updated = await adminIdentityConflictDetail(current.id);
 			if (generation !== readGeneration || selectedId !== current.id) return;
-			if (updated.id !== current.id) throw new Error(t('admin.identity.unconfirmed_conflict'));
+			if (updated.id !== current.id) {
+				decisionState = 'refresh_failed';
+				decisionError = { key: 'admin.identity.unconfirmed_conflict' };
+				return;
+			}
 			conflictDetail = updated;
 			decisionState = 'idle';
-			decisionError = '';
-			decisionRecheckError = '';
+			decisionError = null;
+			decisionRecheckError = null;
 		} catch (error) {
 			// A rejected decision or a failed post-decision refresh must not replace
 			// the evidence, reason and history with the top-level section error. A
@@ -1033,7 +1050,7 @@
 			// rechecking the current object clears the block and permits another try.
 			if (generation === readGeneration && selectedId === current.id) {
 				decisionState = recorded ? 'refresh_failed' : 'decision_failed';
-				decisionError = parseError(error).message;
+				decisionError = { message: parseError(error).message };
 			}
 		} finally {
 			endMutation(token);
@@ -1047,19 +1064,23 @@
 		const failureState = decisionState;
 		const generation = readGeneration;
 		const token = beginMutation();
-		decisionRecheckError = '';
+		decisionRecheckError = null;
 		try {
 			const updated = await adminIdentityConflictDetail(current.id);
 			if (generation !== readGeneration || selectedId !== current.id) return;
-			if (updated.id !== current.id) throw new Error(t('admin.identity.unconfirmed_conflict'));
+			if (updated.id !== current.id) {
+				decisionState = failureState;
+				decisionRecheckError = { key: 'admin.identity.unconfirmed_conflict' };
+				return;
+			}
 			conflictDetail = updated;
 			decisionState = 'idle';
-			decisionError = '';
-			decisionRecheckError = '';
+			decisionError = null;
+			decisionRecheckError = null;
 		} catch (error) {
 			if (generation === readGeneration && selectedId === current.id) {
 				decisionState = failureState;
-				decisionRecheckError = parseError(error).message;
+				decisionRecheckError = { message: parseError(error).message };
 			}
 		} finally {
 			endMutation(token);
@@ -2265,7 +2286,7 @@
 			</div>
 			{#if selectedId && detailError}
 				<div class="inline-error" role="alert">
-					<span>{detailError}</span>
+					<span>{localizedErrorText(detailError)}</span>
 					<Button variant="secondary" size="sm" onclick={retryDetail} disabled={detailLoading}>{t('identity.console.retryPersonDetail')}</Button>
 				</div>
 			{/if}
@@ -2312,14 +2333,14 @@
 					{#if decisionError}
 						<span>
 							{#if decisionState === 'refresh_failed'}
-								{t('identity.console.decisionRecordedRefreshFailed', { error: decisionError })}
+								{t('identity.console.decisionRecordedRefreshFailed', { error: localizedErrorText(decisionError) })}
 							{:else}
-								{t('identity.console.decisionNotRecorded', { error: decisionError })}
+								{t('identity.console.decisionNotRecorded', { error: localizedErrorText(decisionError) })}
 							{/if}
 						</span>
 					{/if}
 					{#if decisionRecheckError}
-						<span>{decisionRecheckError}</span>
+						<span>{localizedErrorText(decisionRecheckError)}</span>
 					{/if}
 					<Button variant="secondary" size="sm" onclick={recheckConflict} disabled={busy}>{t('identity.console.recheckConflict')}</Button>
 				</div>
@@ -2361,7 +2382,7 @@
 							<div><a class="text-link" href="/admin/identity/conflicts">{t('admin.identity.back_conflicts')}</a><h3>{t('identity.console.conflictEvidence')}</h3><p>{t('identity.console.conflictIdPrefix')} <code>{selectedId}</code></p></div>
 						</div>
 						<div class="inline-error" role="alert">
-							<span>{detailError}</span>
+							<span>{localizedErrorText(detailError)}</span>
 							<Button variant="secondary" size="sm" onclick={retryDetail} disabled={detailLoading}>{t('identity.console.retryConflictDetail')}</Button>
 						</div>
 					{:else}
