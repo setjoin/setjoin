@@ -943,17 +943,19 @@
 			compose.signature = chosen.signature_text || '';
 			compose.selectedSignatureId = chosen.id;
 			if (compose.useSignature && editorRef) {
-				const text = editorRef.getText();
 				const signatureText = (chosen.signature_text || '').trim();
-				if (!signatureText || !text.includes(signatureText)) {
-					const html = signatureContent(chosen);
-					if (html) {
-						// #947: an auto-selected signature is programmatic body content, not a
-						// user edit — do not bump the draft revision or trigger the dirty-exit
-						// prompt. Manual Insert→Signature (insertSignature) still uses the raw
-						// editorRef.setContent() path and IS recorded as a user edit.
-						programmaticSetEditorContent(editorRef.getHTML() + '<p><br></p>' + html);
-					}
+				const html = signatureContent(chosen);
+				// A signature with HTML but no plain-text fallback must use the HTML
+				// check too; otherwise every From change appends another copy.
+				const alreadyInserted = signatureText
+					? editorRef.getText().includes(signatureText)
+					: !!html && editorRef.getHTML().includes(html);
+				if (html && !alreadyInserted) {
+					// #947: an auto-selected signature is programmatic body content, not a
+					// user edit — do not bump the draft revision or trigger the dirty-exit
+					// prompt. Manual Insert→Signature (insertSignature) still uses the raw
+					// editorRef.setContent() path and IS recorded as a user edit.
+					programmaticSetEditorContent(editorRef.getHTML() + '<p><br></p>' + html);
 				}
 			}
 			return;

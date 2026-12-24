@@ -344,4 +344,47 @@ describe('ComposeScreen — Insert Template (Quick Parts) sanitizes on insert', 
 			expect(pm?.textContent ?? '').toContain('NEW_ONLY_SIGNATURE_905');
 		});
 	});
+
+	it('does not append an HTML-only signature again when From returns to the same alias', async () => {
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url.includes('/api/settings/signatures-list')) {
+				return {
+					ok: true, status: 200, text: async () => '',
+					json: async () => [{
+						id: 9057,
+						alias_email: 'sender-905@example.test',
+						signature_text: '',
+						signature_html: '<p>HTML_ONLY_SIGNATURE_905</p>',
+						default_for: 'both',
+						is_default: false,
+					}],
+				};
+			}
+			return {
+				ok: true, status: 200, text: async () => '',
+				json: async () => ({
+					email: 'sender-905@example.test',
+					delegates: [
+						{ email: 'sender-905@example.test', name: 'Sender' },
+						{ email: 'other-905@example.test', name: 'Other' },
+					],
+				}),
+			};
+		}));
+
+		composeStore.open({ from: 'sender-905@example.test' });
+		render(ComposeScreen);
+		await waitFor(() => screen.getByTestId('compose-screen'));
+		await waitFor(() => {
+			expect(document.querySelector('.ProseMirror')?.textContent ?? '').toContain('CLEAN_SENTINEL');
+		});
+
+		const from = screen.getByLabelText('From') as HTMLSelectElement;
+		await fireEvent.change(from, { target: { value: 'd:other-905@example.test' } });
+		await fireEvent.change(from, { target: { value: 'd:sender-905@example.test' } });
+		await waitFor(() => {
+			const text = document.querySelector('.ProseMirror')?.textContent ?? '';
+			expect((text.match(/CLEAN_SENTINEL/g) ?? []).length).toBe(1);
+		});
+	});
 });
