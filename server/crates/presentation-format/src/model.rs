@@ -1920,3 +1920,22 @@ pub(crate) fn section_id_list_ranges(
     }
     Ok(ranges)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relationship_source_names_reject_empty_or_missing_markers() {
+        assert_eq!(rels_source_part("_rels/.rels").as_deref(), Some(""));
+        assert_eq!(rels_source_part("ppt/_rels/.rels"), None);
+        assert_eq!(rels_source_part("ppt/presentation.xml"), None);
+        assert_eq!(rels_source_part("ppt/_rels/slide1.xml"), None);
+
+        let entries = Entries::new();
+        let reason = parse_relationship_part_by_name(&entries, "ppt/_rels/.rels")
+            .expect_err("unrecognised relationship part name must fail");
+        assert_eq!(reason.code, ReadOnlyCode::UnsupportedPresentation);
+        assert!(reason.detail.contains("not a recognised relationship part"));
+    }
+}

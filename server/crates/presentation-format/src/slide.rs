@@ -1208,3 +1208,62 @@ pub(crate) fn slide_content_type_markup(part: &str) -> String {
         xml_escape_attr(part)
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_seed_labels_and_markup_cover_every_role() {
+        let cases = [
+            (Some(PlaceholderKind::Title), "Title"),
+            (Some(PlaceholderKind::Body), "Content Placeholder"),
+            (Some(PlaceholderKind::CenteredTitle), "Title"),
+            (Some(PlaceholderKind::Subtitle), "Subtitle"),
+            (Some(PlaceholderKind::Date), "Date Placeholder"),
+            (Some(PlaceholderKind::Footer), "Footer Placeholder"),
+            (
+                Some(PlaceholderKind::SlideNumber),
+                "Slide Number Placeholder",
+            ),
+            (Some(PlaceholderKind::Header), "Header Placeholder"),
+            (Some(PlaceholderKind::Object), "Content Placeholder"),
+            (None, "Content Placeholder"),
+        ];
+        for (kind, label) in cases {
+            let seed = LayoutPlaceholderSeed {
+                kind,
+                idx: Some(3),
+                orient: Some("horz".to_owned()),
+                sz: Some("full".to_owned()),
+                has_custom_prompt: Some("1".to_owned()),
+            };
+            assert_eq!(seed.label(), label);
+            let markup = seed.markup();
+            assert!(markup.starts_with("<p:ph"));
+            assert!(markup.ends_with("/>"));
+            assert!(markup.contains("idx=\"3\""));
+            assert!(markup.contains("orient=\"horz\""));
+            assert!(markup.contains("sz=\"full\""));
+            assert!(markup.contains("hasCustomPrompt=\"1\""));
+            if let Some(kind) = kind {
+                assert!(markup.contains(&format!("type=\"{}\"", kind.as_str())));
+            } else {
+                assert!(!markup.contains(" type="));
+            }
+            if kind.is_none() {
+                let without_custom = LayoutPlaceholderSeed {
+                    kind,
+                    idx: None,
+                    orient: None,
+                    sz: None,
+                    has_custom_prompt: None,
+                };
+                assert_eq!(without_custom.markup(), "<p:ph/>");
+            }
+            let xml = new_slide_from_layout_xml(std::slice::from_ref(&seed));
+            assert!(xml.contains(&format!("name=\"{label} 1\"")));
+            assert!(xml.contains(&markup));
+        }
+    }
+}

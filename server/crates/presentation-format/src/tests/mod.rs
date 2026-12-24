@@ -4,6 +4,7 @@ use std::io::Read;
 
 use crate::{open, OpenOutcome, PresentationDocument, PresentationSnapshot};
 
+mod coverage;
 pub(crate) mod fixture;
 mod placeholders;
 mod read_only;

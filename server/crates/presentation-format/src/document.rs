@@ -748,3 +748,234 @@ fn append_content_type(content_types_xml: &str, markup: &str) -> Result<String, 
     append_child_markup(content_types_xml, root, markup)
         .ok_or_else(|| EditError::Integrity("could not append content-type override".to_owned()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ro, SectionState};
+    use crate::ooxml::{P14_NS, PM_NS, R_NS, SECTION_EXT_URI};
+    use crate::tests::fixture::Fixture;
+
+    fn standard_document() -> PresentationDocument {
+        match open(Fixture::standard().bytes()) {
+            OpenOutcome::Editable(document) => document,
+            OpenOutcome::ReadOnly(read_only) => {
+                panic!("fixture must be editable: {:?}", read_only.reasons())
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_history_cursor_falls_back_and_reports_integrity_errors() {
+        let mut document = standard_document();
+        document.cursor = 99;
+        assert_eq!(
+            document.current().err(),
+            Some(EditError::Integrity("history cursor is invalid".to_owned()))
+        );
+        let snapshot = document.snapshot();
+        assert_eq!(snapshot.revision, 99);
+        assert!(snapshot.can_undo);
+        assert!(!snapshot.can_redo);
+        assert!(snapshot.slides.is_empty());
+        assert!(snapshot.sections.is_empty());
+        assert!(snapshot.theme_sha256.is_empty());
+
+        let reason = document.validate().unwrap_err();
+        assert_eq!(reason.code, ReadOnlyCode::InconsistentPresentation);
+        assert!(reason.detail.contains("history cursor is invalid"));
+
+        let save = document.to_bytes().unwrap_err();
+        assert!(
+            matches!(save, SaveError::InvalidState(ref reason) if reason.code == ReadOnlyCode::InconsistentPresentation)
+        );
+        assert_eq!(
+            document.add_slide(),
+            Err(EditError::Integrity("history cursor is invalid".to_owned()))
+        );
+        assert_eq!(
+            document.duplicate_slide(SlideId(256)),
+            Err(EditError::Integrity("history cursor is invalid".to_owned()))
+        );
+        assert_eq!(
+            document.move_slide(0, 1),
+            Err(EditError::Integrity("history cursor is invalid".to_owned()))
+        );
+        assert_eq!(
+            document.set_slide_hidden(SlideId(256), true),
+            Err(EditError::Integrity("history cursor is invalid".to_owned()))
+        );
+        assert_eq!(
+            document.set_paragraph_text(SlideId(256), ObjectId(2), 0, "x"),
+            Err(EditError::Integrity("history cursor is invalid".to_owned()))
+        );
+    }
+
+    #[test]
+    fn integrity_and_text_failure_helpers_map_diagnostics() {
+        let reason = ro(ReadOnlyCode::MissingPart, "missing detail");
+        assert_eq!(
+            to_integrity(reason),
+            EditError::Integrity("missing-part: missing detail".to_owned())
+        );
+        assert_eq!(
+            map_text_failure(
+                SlideId(256),
+                TextEditFailure::Malformed("bad xml".to_owned())
+            ),
+            EditError::Integrity("bad xml".to_owned())
+        );
+    }
+
+    #[test]
+    fn rewrite_helpers_reject_incomplete_order_and_section_lists() {
+        let rids = BTreeMap::new();
+        let empty_list =
+            format!("<p:presentation xmlns:p=\"{PM_NS}\"><p:sldIdLst/></p:presentation>");
+        assert_eq!(
+            rewrite_slide_order(&empty_list, &[SlideId(999)], &rids).unwrap_err(),
+            EditError::Integrity("slide 999 has no relationship id".to_owned())
+        );
+
+        let one_slide = format!(
+            "<p:presentation xmlns:p=\"{PM_NS}\" xmlns:r=\"{R_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+        );
+        assert_eq!(
+            rewrite_slide_order(&one_slide, &[], &rids).unwrap_err(),
+            EditError::Integrity("slide order omitted an existing p:sldId".to_owned())
+        );
+
+        let one_section = format!(
+            "<p:presentation xmlns:p=\"{PM_NS}\" xmlns:p14=\"{P14_NS}\"><p:extLst><p:ext uri=\"{SECTION_EXT_URI}\"><p14:sectionLst><p14:section name=\"S\"><p14:sldIdLst><p14:sldId id=\"256\"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst></p:presentation>"
+        );
+        assert_eq!(
+            rewrite_sections(&one_section, &[]).unwrap_err(),
+            EditError::Integrity("section slide list count changed during edit".to_owned())
+        );
+    }
+
+    #[test]
+    fn duplicate_slide_reports_corrupt_source_part_state() {
+        let mut no_rels_path = standard_document();
+        no_rels_path.history[0].state.slides[0].part = "slide1.xml".to_owned();
+        assert_eq!(
+            no_rels_path.duplicate_slide(SlideId(256)),
+            Err(EditError::Integrity(
+                "source slide has no rels path".to_owned()
+            ))
+        );
+
+        let mut missing_source = standard_document();
+        missing_source.history[0].state.slides[0].part = "ppt/slides/missing.xml".to_owned();
+        assert_eq!(
+            missing_source.duplicate_slide(SlideId(256)),
+            Err(EditError::Integrity(
+                "source slide part is missing".to_owned()
+            ))
+        );
+
+        let mut missing_rels = standard_document();
+        missing_rels.history[0]
+            .entries
+            .remove("ppt/slides/_rels/slide1.xml.rels");
+        assert_eq!(
+            missing_rels.duplicate_slide(SlideId(256)),
+            Err(EditError::Integrity(
+                "source slide rels part is missing".to_owned()
+            ))
+        );
+
+        let mut missing_section = standard_document();
+        missing_section.history[0].state.sections = vec![SectionState {
+            name: "Other".to_owned(),
+            id: None,
+            slide_ids: vec![SlideId(257)],
+        }];
+        assert_eq!(
+            missing_section.duplicate_slide(SlideId(256)),
+            Err(EditError::Integrity(
+                "source slide has no section membership".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn add_and_duplicate_slide_refuse_overridden_candidate_parts() {
+        let mut document = standard_document();
+        document.history[0]
+            .state
+            .overridden_parts
+            .insert("ppt/slides/slide5.xml".to_owned());
+        document.history[0].state.next_slide_number = Some(5);
+        assert_eq!(
+            document.add_slide(),
+            Err(EditError::SlidePartSpaceExhausted)
+        );
+        assert_eq!(
+            document.duplicate_slide(SlideId(256)),
+            Err(EditError::SlidePartSpaceExhausted)
+        );
+    }
+
+    #[test]
+    fn move_slide_reports_corrupt_section_membership() {
+        let mut no_preceding_section = standard_document();
+        no_preceding_section.history[0].state.sections = vec![SectionState {
+            name: "A".to_owned(),
+            id: None,
+            slide_ids: vec![SlideId(256)],
+        }];
+        assert_eq!(
+            no_preceding_section.move_slide(0, 2),
+            Err(EditError::Integrity(
+                "preceding slide has no section".to_owned()
+            ))
+        );
+
+        let mut no_moved_section = standard_document();
+        no_moved_section.history[0].state.sections = vec![SectionState {
+            name: "A".to_owned(),
+            id: None,
+            slide_ids: vec![SlideId(257)],
+        }];
+        assert_eq!(
+            no_moved_section.move_slide(0, 1),
+            Err(EditError::Integrity(
+                "moved slide has no section".to_owned()
+            ))
+        );
+
+        let mut non_contiguous = standard_document();
+        non_contiguous.history[0].state.sections = vec![
+            SectionState {
+                name: "A".to_owned(),
+                id: None,
+                slide_ids: vec![SlideId(256), SlideId(258)],
+            },
+            SectionState {
+                name: "B".to_owned(),
+                id: None,
+                slide_ids: vec![SlideId(257), SlideId(259)],
+            },
+        ];
+        assert_eq!(
+            non_contiguous.move_slide(0, 1),
+            Err(EditError::Integrity(
+                "section membership is not contiguous in display order".to_owned()
+            ))
+        );
+
+        let mut partial_coverage = standard_document();
+        partial_coverage.history[0].state.sections = vec![SectionState {
+            name: "A".to_owned(),
+            id: None,
+            slide_ids: vec![SlideId(256), SlideId(257)],
+        }];
+        assert_eq!(
+            partial_coverage.move_slide(0, 1),
+            Err(EditError::Integrity(
+                "sections do not cover every slide".to_owned()
+            ))
+        );
+    }
+}
