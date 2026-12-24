@@ -285,6 +285,37 @@ describe('client updates page', () => {
 		]);
 	});
 
+	it('keeps Load more enabled when paired summary reports 100 but the live device list has 101', async () => {
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(100));
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			const count = Math.max(0, Math.min(50, 101 - offset));
+			return response({
+				devices: Array.from({ length: count }, (_, index) => device(offset + index + 1)),
+				limit: 50,
+				offset,
+			});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 100')).toBeInTheDocument();
+		const loadMore = screen.getByRole('button', { name: 'Load more' });
+		expect(loadMore).toBeEnabled();
+		await fireEvent.click(loadMore);
+		expect(await screen.findByText('Device 101')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+	});
+
+	it('rejects unsafe integer device IDs instead of deduplicating colliding i64 values', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response(summaryOnly(1))
+			: response({ devices: [{ ...device(1), id: Number.MAX_SAFE_INTEGER + 1 }], limit: 50, offset: 0 }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByRole('alert')).toBeInTheDocument();
+		expect(screen.queryByText('Device 1')).not.toBeInTheDocument();
+	});
+
 	it('treats a malformed devices response as an error rather than an empty fleet', async () => {
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
 			? response(summaryOnly(2))
@@ -723,11 +754,11 @@ describe('client updates page', () => {
 		setLocale('zh');
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
 			? response(summaryOnly(120))
-			: response({ devices: [device(1)], limit: 50, offset: 0 }));
+			: response({ devices: Array.from({ length: 50 }, (_, i) => device(i + 1)), limit: 50, offset: 0 }));
 		await renderAsUser(Page, {}, { isAdmin: true });
 		expect(await screen.findByText('客户端版本')).toBeInTheDocument();
 		expect(await screen.findByRole('button', { name: '加载更多' })).toBeInTheDocument();
 		expect(screen.getByText(/只读/)).toBeInTheDocument();
-		expect(screen.getByText('显示第 1–1 项，共 120 项')).toBeInTheDocument();
+		expect(screen.getByText('显示第 1–50 项，共 120 项')).toBeInTheDocument();
 	});
 });

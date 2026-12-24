@@ -79,7 +79,7 @@
 		for (const item of raw) {
 			if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
 			const device = item as Record<string, unknown>;
-			if (typeof device.id !== 'number' || !Number.isFinite(device.id)) return null;
+			if (!Number.isSafeInteger(device.id)) return null;
 			if (
 				typeof device.name !== 'string' ||
 				typeof device.platform !== 'string' ||
@@ -217,11 +217,9 @@
 		void loadDevices(true);
 	}
 
-	let hasMore = $derived.by(() => {
-		if (!devicesLoaded || devices.length === 0 || devicesExhausted) return false;
-		if (devicesSnapshotTotal !== null) return devices.length < devicesSnapshotTotal;
-		return lastPageSize === PAGE_SIZE;
-	});
+	let hasMore = $derived(
+		devicesLoaded && devices.length > 0 && !devicesExhausted && lastPageSize === PAGE_SIZE,
+	);
 
 	let deviceRange = $derived.by(() => {
 		if (devices.length === 0) return '';
