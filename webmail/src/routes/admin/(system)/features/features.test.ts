@@ -529,9 +529,9 @@ describe('admin feature registry UI', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' }));
 
 		await waitFor(() => expect(api.set).toHaveBeenCalledWith('feature.spf', true, 'approved test change'));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(api.set).toHaveBeenCalledTimes(1);
 		expect(api.set).not.toHaveBeenCalledWith('feature.imap', true, expect.anything());
-		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 	});
 
 	it('keeps the preset dialog open and retains a failed key even when reload shows it applied', async () => {
