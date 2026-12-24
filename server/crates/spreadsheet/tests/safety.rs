@@ -1,0 +1,736 @@
+//! Failure-boundary tests: corrupt or unsupported objects never overwrite the
+//! original, and `save_new` never clobbers an existing destination.
+
+mod support;
+
+use std::fs;
+use std::path::PathBuf;
+
+use setjoin_spreadsheet::{CellAddr, CellFormat, CellValue, Error, ExcelDate, Limits, Workbook};
+use support::{
+    a1, add_part, fixture, flip_stored_byte, forge_uncompressed_size_zero, remove_part,
+    replace_part, replace_part_text, xlsx_entries, zip_bytes,
+};
+
+fn handcrafted() -> Vec<u8> {
+    fs::read(fixture("handcrafted_shared_strings.xlsx")).expect("fixture readable")
+}
+
+fn openpyxl() -> Vec<u8> {
+    fs::read(fixture("openpyxl_workbook.xlsx")).expect("fixture readable")
+}
+
+fn write_input(dir: &tempfile::TempDir, bytes: &[u8]) -> PathBuf {
+    let path = dir.path().join("input.xlsx");
+    fs::write(&path, bytes).expect("write input");
+    path
+}
+
+fn assert_unsupported(bytes: &[u8], expected: &str) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = write_input(&directory, bytes);
+    let output = directory.path().join("output.xlsx");
+
+    match Workbook::open(&input) {
+        Ok(_) => panic!("expected Unsupported for {expected}, but the package opened"),
+        Err(error) => assert!(
+            error.is_unsupported(),
+            "expected Unsupported for {expected}, got {error:?}"
+        ),
+    }
+    assert_eq!(
+        fs::read(&input).expect("input readable"),
+        bytes,
+        "{expected}: input changed"
+    );
+    assert!(!output.exists(), "{expected}: nothing may be written");
+    match Workbook::from_bytes(bytes) {
+        Ok(_) => panic!("expected Unsupported for {expected} from bytes too"),
+        Err(error) => assert!(error.is_unsupported(), "{expected}: {error:?}"),
+    }
+}
+
+fn assert_invalid(bytes: &[u8], expected: &str) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = write_input(&directory, bytes);
+    match Workbook::open(&input) {
+        Ok(_) => panic!("expected Invalid for {expected}, but the package opened"),
+        Err(error) => assert!(
+            error.is_invalid(),
+            "expected Invalid for {expected}, got {error:?}"
+        ),
+    }
+    assert_eq!(
+        fs::read(&input).expect("input readable"),
+        bytes,
+        "{expected}: input changed"
+    );
+    match Workbook::from_bytes(bytes) {
+        Ok(_) => panic!("expected Invalid for {expected} from bytes too"),
+        Err(error) => assert!(error.is_invalid(), "{expected}: {error:?}"),
+    }
+}
+
+fn assert_limit(bytes: &[u8], limits: Limits, expected: &str) {
+    match Workbook::from_bytes_with_limits(bytes, &limits) {
+        Ok(_) => panic!("expected LimitExceeded for {expected}"),
+        Err(Error::LimitExceeded(_)) => {}
+        Err(other) => panic!("expected LimitExceeded for {expected}, got {other:?}"),
+    }
+}
+
+#[test]
+fn corrupt_packages_are_invalid_and_leave_the_original_untouched() {
+    let base = handcrafted();
+
+    // Truncated ZIP container.
+    assert_invalid(&base[..base.len() / 2], "truncated zip");
+    // Missing required parts.
+    assert_invalid(
+        &remove_part(&base, "xl/workbook.xml"),
+        "missing workbook part",
+    );
+    assert_invalid(
+        &remove_part(&base, "[Content_Types].xml"),
+        "missing content types",
+    );
+    assert_invalid(&remove_part(&base, "_rels/.rels"), "missing root rels");
+    assert_invalid(
+        &remove_part(&base, "xl/_rels/workbook.xml.rels"),
+        "missing workbook rels",
+    );
+    // Malformed XML.
+    assert_invalid(
+        &replace_part(&base, "xl/worksheets/sheet1.xml", b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"),
+        "truncated worksheet XML",
+    );
+    assert_invalid(
+        &replace_part(&base, "xl/workbook.xml", b"<workbook"),
+        "truncated workbook XML",
+    );
+    // Structurally invalid references and values.
+    let bad_shared_index = replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+        xml.replace(
+            "<c r=\"E2\" t=\"s\"><v>3</v></c>",
+            "<c r=\"E2\" t=\"s\"><v>99</v></c>",
+        )
+    });
+    assert_invalid(&bad_shared_index, "out-of-range shared string index");
+    assert_invalid(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace(
+                "<c r=\"B1\"><v>42.5</v></c>",
+                "<c r=\"B1\"><v>not-a-number</v></c>",
+            )
+        }),
+        "non-numeric number cell",
+    );
+    assert_invalid(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace("<c r=\"C1\" s=\"1\">", "<c r=\"C1\" s=\"99\">")
+        }),
+        "style index out of range",
+    );
+    assert_invalid(
+        &replace_part_text(&base, "xl/workbook.xml", |xml| {
+            xml.replace("activeTab=\"1\"", "activeTab=\"9\"")
+        }),
+        "activeTab out of range",
+    );
+    assert_invalid(
+        &replace_part_text(&base, "xl/workbook.xml", |xml| {
+            xml.replace("name=\"Second\"", "name=\"first\"")
+        }),
+        "case-insensitive duplicate sheet names",
+    );
+    assert_invalid(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace("<sheetData>", "<sheetPr/><sheetPr/><sheetData>")
+        }),
+        "duplicate singleton worksheet layout element",
+    );
+}
+
+#[test]
+fn crc_mismatch_is_rejected_before_any_edit() {
+    let base = handcrafted();
+    let corrupted = flip_stored_byte(&base, b"Alpha");
+    assert_ne!(corrupted, base);
+    // The flipped byte is still valid shared-string text (`Alph\``); only the
+    // ZIP CRC catches it. Reading must fail rather than return altered text.
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = write_input(&directory, &corrupted);
+    match Workbook::open(&input) {
+        Ok(_) => panic!("CRC-mismatched ZIP must be rejected"),
+        Err(error) => assert!(error.is_invalid(), "expected Invalid, got {error:?}"),
+    }
+    assert_eq!(fs::read(&input).expect("readable"), corrupted);
+    assert!(!directory.path().join("output.xlsx").exists());
+    let base_entries = xlsx_entries(&base);
+    let note = std::str::from_utf8(&base_entries["xl/sharedStrings.xml"]).expect("utf8");
+    assert!(note.contains("Alpha"));
+    // The unflipped package still opens, so the refusal came from corruption.
+    assert!(Workbook::from_bytes(&base).is_ok());
+}
+
+#[test]
+fn reversed_column_merge_cell_ref_is_invalid() {
+    let base = handcrafted();
+    let reversed = replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+        xml.replace(
+            "<mergeCells count=\"1\"><mergeCell ref=\"E1:F1\"/></mergeCells>",
+            "<mergeCells count=\"1\"><mergeCell ref=\"F1:B5\"/></mergeCells>",
+        )
+    });
+    assert_invalid(&reversed, "reversed-column mergeCell ref");
+}
+
+#[test]
+fn xml_dtds_and_external_entities_are_rejected() {
+    let base = handcrafted();
+    let xxe_sheet = b"<?xml version=\"1.0\"?><!DOCTYPE worksheet [<!ENTITY xxe SYSTEM \"file:///C:/Windows/win.ini\">]><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>&xxe;</t></is></c></row></sheetData></worksheet>";
+    assert_invalid(
+        &replace_part(&base, "xl/worksheets/sheet1.xml", xxe_sheet),
+        "external entity worksheet",
+    );
+    let dtd_workbook = replace_part_text(&base, "xl/workbook.xml", |xml| {
+        xml.replacen(
+            "<workbook ",
+            "<!DOCTYPE workbook [<!ENTITY internal \"value\">]><workbook ",
+            1,
+        )
+    });
+    assert_invalid(&dtd_workbook, "workbook DTD");
+}
+
+#[test]
+fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
+    let base = handcrafted();
+
+    // Unknown/unpreservable parts.
+    assert_unsupported(
+        &add_part(&base, "xl/vbaProject.bin", b"macro bytes"),
+        "VBA project part",
+    );
+    assert_unsupported(
+        &add_part(
+            &base,
+            "xl/calcChain.xml",
+            b"<calcChain xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>",
+        ),
+        "calcChain part",
+    );
+    assert_unsupported(
+        &add_part(
+            &base,
+            "xl/charts/chart1.xml",
+            b"<c:chartSpace xmlns:c=\"urn:example\"/>",
+        ),
+        "chart part",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "[Content_Types].xml", |xml| {
+            xml.replace(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+            )
+        }),
+        "macro-enabled workbook content type",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/_rels/workbook.xml.rels", |xml| {
+            xml.replace(
+                "</Relationships>",
+                "<Relationship Id=\"rId99\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"drawings/drawing1.xml\"/></Relationships>",
+            )
+        }),
+        "drawing relationship",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/_rels/workbook.xml.rels", |xml| {
+            xml.replace(
+                "Target=\"worksheets/sheet1.xml\"",
+                "Target=\"worksheets/custom.xml\"",
+            )
+        }),
+        "non-canonical worksheet part name",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/workbook.xml", |xml| {
+            xml.replace(
+                "<calcPr",
+                "<externalReferences><externalReference r:id=\"rId9\"/></externalReferences><calcPr",
+            )
+        }),
+        "external workbook references",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/workbook.xml", |xml| {
+            xml.replace(
+                "<calcPr",
+                "<definedNames><definedName name=\"x\" localSheetId=\"0\">First!$A$1</definedName></definedNames><calcPr",
+            )
+        }),
+        "sheet-scoped defined name",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/workbook.xml", |xml| {
+            xml.replace("<calcPr", "<extLst/><calcPr")
+        }),
+        "workbook extension list",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/workbook.xml", |xml| {
+            xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
+        }),
+        "1904 date system",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/workbook.xml", |xml| {
+            xml.replace("name=\"First\"", "name=\"First\" state=\"hidden\"")
+        }),
+        "hidden worksheet",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace("</sheetData>", "</sheetData><sheetProtection sheet=\"1\"/>")
+        }),
+        "sheet protection",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace(
+                "</sheetData>",
+                "</sheetData><conditionalFormatting sqref=\"A1\"><cfRule type=\"expression\" priority=\"1\"><formula>1</formula></cfRule></conditionalFormatting>",
+            )
+        }),
+        "conditional formatting",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace("<f>B1*2</f>", "<f>SUM(First:Second!B1)</f>")
+        }),
+        "3D sheet reference",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace(
+                "<f>B1*2</f>",
+                "<f t=\"shared\" si=\"0\" ref=\"B2\">B1*2</f>",
+            )
+        }),
+        "shared formula",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace("<f>B1*2</f>", "<f>[Book.xlsx]First!B1*2</f>")
+        }),
+        "external formula reference",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace(
+                "<c r=\"B1\"><v>42.5</v></c>",
+                "<c r=\"B1\" t=\"d\"><v>2026-12-23</v></c>",
+            )
+        }),
+        "ISO date cell type",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/sharedStrings.xml", |xml| {
+            xml.replace("<si><t>Alpha</t></si>", "<si><r><t>Alpha</t></r></si>")
+        }),
+        "rich-text shared string",
+    );
+    assert_unsupported(
+        &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
+            xml.replace(
+                "<c r=\"E2\" t=\"s\"><v>3</v></c>",
+                "<c r=\"E2\" t=\"inlineStr\"><is><r><t>x</t></r></is></c>",
+            )
+        }),
+        "rich-text inline string",
+    );
+}
+
+#[test]
+fn sheet_indexed_app_metadata_blocks_structure_edits_but_allows_content_edits() {
+    let base = openpyxl();
+    let excel_app = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+        "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" ",
+        "xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">",
+        "<Application>Microsoft Excel</Application>",
+        "<HeadingPairs><vt:vector size=\"2\" baseType=\"variant\">",
+        "<vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant>",
+        "<vt:variant><vt:i4>3</vt:i4></vt:variant></vt:vector></HeadingPairs>",
+        "<TitlesOfParts><vt:vector size=\"3\" baseType=\"lpstr\">",
+        "<vt:lpstr>Summary</vt:lpstr><vt:lpstr>Data Set</vt:lpstr><vt:lpstr>Lookup's</vt:lpstr>",
+        "</vt:vector></TitlesOfParts></Properties>",
+    );
+    let bytes = replace_part(&base, "docProps/app.xml", excel_app.as_bytes());
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = write_input(&directory, &bytes);
+    let mut workbook = Workbook::open(&input).expect("Excel-style app metadata is readable");
+
+    // Structural operations would make the preserved titles stale: refuse them.
+    let names_before: Vec<String> = workbook
+        .sheets()
+        .iter()
+        .map(|s| s.name().to_owned())
+        .collect();
+    let error = workbook
+        .insert_sheet(0, "Intro")
+        .expect_err("insert must be refused");
+    assert!(error.is_unsupported(), "{error:?}");
+    let error = workbook
+        .copy_sheet(0, None)
+        .expect_err("copy must be refused");
+    assert!(error.is_unsupported(), "{error:?}");
+    let error = workbook.move_sheet(0, 1).expect_err("move must be refused");
+    assert!(error.is_unsupported(), "{error:?}");
+    assert_eq!(
+        workbook
+            .sheets()
+            .iter()
+            .map(|s| s.name().to_owned())
+            .collect::<Vec<_>>(),
+        names_before
+    );
+    assert_eq!(fs::read(&input).expect("readable"), bytes);
+
+    // Content edits do not invalidate sheet titles and stay allowed.
+    workbook
+        .set_cell_value(0, a1("B2"), CellValue::Number(2000.0))
+        .expect("content edit");
+    workbook.set_active_sheet(0).expect("active-tab change");
+    let output = directory.path().join("output.xlsx");
+    workbook.save_new(&output).expect("save content edit");
+    assert_eq!(
+        fs::read(&input).expect("readable"),
+        bytes,
+        "input untouched"
+    );
+    let saved_entries = xlsx_entries(&fs::read(&output).expect("output readable"));
+    assert_eq!(saved_entries["docProps/app.xml"], excel_app.as_bytes());
+    let reopened = Workbook::open(&output).expect("reopen");
+    assert_eq!(
+        reopened.cell(0, a1("B2")).map(|cell| cell.value.clone()),
+        Some(CellValue::Number(2000.0))
+    );
+    assert_eq!(
+        reopened.active_sheet().map(|sheet| sheet.name()),
+        Some("Summary")
+    );
+}
+
+#[test]
+fn destination_is_never_overwritten_and_no_temp_file_survives() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let destination = directory.path().join("existing.xlsx");
+    fs::write(&destination, b"keep me").expect("seed destination");
+    let before = fs::read(&destination).expect("readable");
+
+    let mut workbook = Workbook::with_sheet_name("Summary").expect("wb");
+    let error = workbook
+        .save_new(&destination)
+        .expect_err("must refuse existing destination");
+    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    assert_eq!(fs::read(&destination).expect("readable"), before);
+    let names: Vec<String> = fs::read_dir(directory.path())
+        .expect("readdir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["existing.xlsx".to_owned()],
+        "no temp files left behind"
+    );
+
+    // An existing file is never clobbered even when the model has since changed.
+    let fresh = directory.path().join("fresh.xlsx");
+    workbook.save_new(&fresh).expect("save_new fresh");
+    let first = fs::read(&fresh).expect("readable");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Text("changed".into()))
+        .expect("edit");
+    let error = workbook
+        .save_new(&fresh)
+        .expect_err("must not clobber previous save");
+    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    assert_eq!(fs::read(&fresh).expect("readable"), first);
+    let names: Vec<String> = fs::read_dir(directory.path())
+        .expect("readdir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(names.contains(&"existing.xlsx".to_owned()));
+    assert!(names.contains(&"fresh.xlsx".to_owned()));
+    assert!(
+        !names.iter().any(|name| name.ends_with(".tmp")),
+        "no temp files left: {names:?}"
+    );
+}
+
+#[test]
+fn a_supported_input_file_is_never_modified_or_overwritten_by_the_engine() {
+    let source = fixture("openpyxl_workbook.xlsx");
+    let original = fs::read(&source).expect("fixture readable");
+
+    // Opening, refusing an unsupported edit, and refusing an in-place save all
+    // leave the fixture untouched.
+    let mut workbook = Workbook::open(&source).expect("open fixture");
+    let error = workbook
+        .set_formula(0, a1("Z9"), "=SUM('Summary:Data Set'!A1)")
+        .expect_err("3D formula");
+    assert!(error.is_unsupported(), "{error:?}");
+    let error = workbook
+        .set_cell_value(0, a1("Z9"), CellValue::Text("bad\u{0}text".into()))
+        .expect_err("XML-unsafe text");
+    assert!(error.is_unsupported(), "{error:?}");
+    assert!(
+        workbook.cell(0, a1("Z9")).is_none(),
+        "failed edits must not create cells"
+    );
+    let error = workbook
+        .save_new(&source)
+        .expect_err("in-place save must be refused");
+    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    assert_eq!(fs::read(&source).expect("fixture readable"), original);
+
+    // A successful save goes to a different, fresh path; the input remains identical.
+    let directory = tempfile::tempdir().expect("tempdir");
+    let output = directory.path().join("copy.xlsx");
+    workbook.save_new(&output).expect("save to a fresh path");
+    assert_eq!(fs::read(&source).expect("fixture readable"), original);
+    assert_eq!(Workbook::open(&output).expect("reopen").sheets().len(), 3);
+}
+
+#[test]
+fn failed_edits_do_not_mutate_the_model_or_the_original() {
+    let source = fixture("openpyxl_workbook.xlsx");
+    let original = fs::read(&source).expect("fixture readable");
+    let mut workbook = Workbook::open(&source).expect("open fixture");
+    let cell = a1("B2");
+    let baseline = workbook.cell(0, cell).cloned().expect("B2 exists");
+
+    let too_long = "x".repeat(32_768);
+    let too_long_formula = "A".repeat(8_193);
+    let cases: Vec<(&str, Result<(), Error>)> = vec![
+        (
+            "NaN number",
+            workbook.set_cell_value(0, cell, CellValue::Number(f64::NAN)),
+        ),
+        (
+            "infinite number",
+            workbook.set_cell_value(0, cell, CellValue::Number(f64::INFINITY)),
+        ),
+        (
+            "unsupported error literal",
+            workbook.set_cell_value(0, cell, CellValue::Error("#NOT_REAL!".into())),
+        ),
+        (
+            "XML-unsafe text",
+            workbook.set_cell_value(0, cell, CellValue::Text("nul\u{0}".into())),
+        ),
+        (
+            "overlong text",
+            workbook.set_cell_value(0, cell, CellValue::Text(too_long)),
+        ),
+        (
+            "unknown sheet reference",
+            workbook.set_formula(0, cell, "=MissingSheet!A1"),
+        ),
+        (
+            "3D reference",
+            workbook.set_formula(0, cell, "=SUM('Summary:Data Set'!A1)"),
+        ),
+        (
+            "external reference",
+            workbook.set_formula(0, cell, "='[Book.xlsx]Summary'!A1"),
+        ),
+        ("empty formula", workbook.set_formula(0, cell, "   ")),
+        (
+            "overlong formula",
+            workbook.set_formula(0, cell, &too_long_formula),
+        ),
+        (
+            "empty number format",
+            workbook.set_number_format(0, cell, ""),
+        ),
+        (
+            "XML-unsafe number format",
+            workbook.set_number_format(0, cell, "0.00\u{0}"),
+        ),
+        (
+            "invalid font size",
+            workbook.set_cell_format(0, cell, &CellFormat::general().with_font_size(-1.0)),
+        ),
+        (
+            "empty format code",
+            workbook.set_cell_format(0, cell, &CellFormat::general().with_number_format("")),
+        ),
+        (
+            "XML-unsafe format code",
+            workbook.set_cell_format(
+                0,
+                cell,
+                &CellFormat::general().with_number_format("0.00\u{0}"),
+            ),
+        ),
+        (
+            "XML-unsafe font name",
+            workbook.set_cell_format(0, cell, &CellFormat::general().with_font_name("Arial\u{0}")),
+        ),
+    ];
+    for (name, result) in cases {
+        assert!(result.is_err(), "{name} must be rejected");
+    }
+    assert_eq!(
+        workbook.cell(0, cell).cloned(),
+        Some(baseline),
+        "failed edits mutated B2"
+    );
+    assert_eq!(fs::read(&source).expect("fixture readable"), original);
+    let directory = tempfile::tempdir().expect("tempdir");
+    let output = directory.path().join("after-failed-edits.xlsx");
+    workbook.save_new(&output).expect("valid state still saves");
+    let reopened = Workbook::open(&output).expect("reopen");
+    assert_eq!(
+        reopened.cell(0, cell).map(|c| c.value.clone()),
+        Some(CellValue::Number(1234.5))
+    );
+}
+
+#[test]
+fn resource_limits_reject_oversized_or_overfull_packages() {
+    let bytes = handcrafted();
+    assert_limit(
+        &bytes,
+        Limits {
+            max_package_bytes: 100,
+            ..Limits::default()
+        },
+        "compressed package bytes",
+    );
+    assert_limit(
+        &bytes,
+        Limits {
+            max_entries: 3,
+            ..Limits::default()
+        },
+        "ZIP entry count",
+    );
+    assert_limit(
+        &bytes,
+        Limits {
+            max_part_bytes: 100,
+            ..Limits::default()
+        },
+        "single part bytes",
+    );
+    assert_limit(
+        &bytes,
+        Limits {
+            max_uncompressed_bytes: 100,
+            ..Limits::default()
+        },
+        "total uncompressed bytes",
+    );
+    assert_limit(
+        &bytes,
+        Limits {
+            max_sheets: 1,
+            ..Limits::default()
+        },
+        "sheet count",
+    );
+    assert_limit(
+        &bytes,
+        Limits {
+            max_cells: 5,
+            ..Limits::default()
+        },
+        "cell count",
+    );
+    // The defaults accept the fixture.
+    assert!(Workbook::from_bytes_with_limits(&bytes, &Limits::default()).is_ok());
+}
+
+#[test]
+fn forged_uncompressed_size_zip_bomb_is_rejected() {
+    let mut entries = xlsx_entries(&handcrafted());
+    let previous = entries.insert(
+        "xl/worksheets/sheet1.xml".to_owned(),
+        vec![b'0'; 1024 * 1024],
+    );
+    assert!(previous.is_some());
+    let zipped = zip_bytes(&entries, false);
+    let forged = forge_uncompressed_size_zero(&zipped, "xl/worksheets/sheet1.xml");
+    assert_ne!(forged, zipped);
+    assert!(
+        forged.len() < 64 * 1024,
+        "the bomb compresses well below the per-part limit"
+    );
+    let limits = Limits {
+        max_part_bytes: 64 * 1024,
+        max_uncompressed_bytes: 128 * 1024,
+        ..Limits::default()
+    };
+    match Workbook::from_bytes_with_limits(&forged, &limits) {
+        Ok(_) => panic!("forged-size DEFLATE bomb must be rejected"),
+        Err(Error::LimitExceeded(_)) => {}
+        Err(other) => panic!("expected LimitExceeded for forged-size bomb, got {other:?}"),
+    }
+}
+
+#[test]
+fn zip_entries_are_never_extracted_to_disk() {
+    let base = handcrafted();
+    let directory = tempfile::tempdir().expect("tempdir");
+    let escape_target = directory.path().join("escape.xml");
+    let malicious = add_part(&base, "../escape.xml", b"<evil/>");
+    let input = write_input(&directory, &malicious);
+    let error = Workbook::open(&input).expect_err("path-traversal part must be refused");
+    assert!(error.is_unsupported(), "{error:?}");
+    assert!(!escape_target.exists(), "no entry may be extracted");
+    let names: Vec<String> = fs::read_dir(directory.path())
+        .expect("readdir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names, vec!["input.xlsx".to_owned()]);
+}
+
+#[test]
+fn public_value_types_validate_dates_errors_and_addresses() {
+    assert!(ExcelDate::from_ymd(1900, 2, 29).is_err());
+    assert!(ExcelDate::from_ymd(2023, 2, 29).is_err());
+    assert!(ExcelDate::from_ymd(2024, 2, 29).is_ok());
+    assert!(ExcelDate::from_serial(f64::NAN).is_err());
+    assert!(setjoin_spreadsheet::is_supported_error("#N/A"));
+    assert!(!setjoin_spreadsheet::is_supported_error("#BOGUS!"));
+    assert!(CellAddr::from_a1("A0").is_err());
+    assert!(CellAddr::from_a1("XFE1").is_err());
+    assert!(setjoin_spreadsheet::validate_sheet_name("bad/name").is_err());
+    assert!(setjoin_spreadsheet::validate_sheet_name("'quoted'").is_err());
+    assert!(setjoin_spreadsheet::validate_sheet_name(&"x".repeat(32)).is_err());
+    assert!(setjoin_spreadsheet::validate_sheet_name("OK name").is_ok());
+    let _ = CellValue::Empty;
+}

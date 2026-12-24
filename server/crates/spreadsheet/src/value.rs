@@ -1,0 +1,112 @@
+//! Cell values in the supported narrow slice.
+
+use crate::date::ExcelDate;
+use crate::error::{Error, Result};
+
+/// Error literals this slice is willing to carry, copy and write back.
+pub(crate) const ERROR_LITERALS: &[&str] = &[
+    "#NULL!",
+    "#DIV/0!",
+    "#VALUE!",
+    "#REF!",
+    "#NAME?",
+    "#NUM!",
+    "#N/A",
+    "#SPILL!",
+    "#CALC!",
+    "#FIELD!",
+    "#BLOCKED!",
+    "#UNKNOWN!",
+    "#CONNECT!",
+    "#BUSY!",
+];
+
+/// Maximum cell text length in UTF-16 code units (the Excel cell limit).
+pub const MAX_TEXT_UNITS: usize = 32_767;
+
+/// True for an error literal that can appear in a cell or formula.
+pub fn is_supported_error(literal: &str) -> bool {
+    ERROR_LITERALS.contains(&literal)
+}
+
+fn is_xml_char(character: char) -> bool {
+    matches!(character, '\u{9}' | '\u{A}' | '\u{D}')
+        || matches!(character, '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+/// True when text can be represented in XML 1.0 without losing characters.
+pub(crate) fn is_xml_safe_text(text: &str) -> bool {
+    text.chars().all(is_xml_char)
+}
+
+/// Validate text for XML and the cell length limit.
+pub(crate) fn validate_text(text: &str) -> Result<()> {
+    if !is_xml_safe_text(text) {
+        return Err(Error::Unsupported(
+            "cell text contains a character that XML 1.0 cannot represent".to_owned(),
+        ));
+    }
+    if text.encode_utf16().count() > MAX_TEXT_UNITS {
+        return Err(Error::Unsupported(format!(
+            "cell text exceeds {MAX_TEXT_UNITS} UTF-16 code units"
+        )));
+    }
+    Ok(())
+}
+
+/// A supported cell value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellValue {
+    /// No value. An explicit blank cell still keeps its style and position.
+    Empty,
+    /// Plain text (including the empty string).
+    Text(String),
+    /// Finite IEEE-754 number.
+    Number(f64),
+    /// Calendar date/time stored as an Excel 1900-system serial.
+    Date(ExcelDate),
+    /// Boolean literal.
+    Boolean(bool),
+    /// Supported Excel error literal.
+    Error(String),
+}
+
+impl CellValue {
+    /// Validate the value before it enters the model.
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Empty | Self::Boolean(_) => Ok(()),
+            Self::Number(number) => {
+                if number.is_finite() {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid(format!(
+                        "number must be finite, got {number}"
+                    )))
+                }
+            }
+            Self::Date(date) => {
+                if date.serial().is_finite() {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid("date serial must be finite".to_owned()))
+                }
+            }
+            Self::Text(text) => validate_text(text),
+            Self::Error(literal) => {
+                if is_supported_error(literal) {
+                    Ok(())
+                } else {
+                    Err(Error::Unsupported(format!(
+                        "error literal {literal:?} is outside the supported set"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// True for an empty (absent) value.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
