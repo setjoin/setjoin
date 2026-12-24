@@ -138,19 +138,20 @@ describe('approval policy admin workflows', () => {
 		expect(reorderPolicies).toHaveBeenLastCalledWith('rbac.jit_activation', [1, 2, 3]);
 	});
 
-	it('surfaces reorder failures and reconciles with the saved server order', async () => {
+	it('surfaces reorder failures and reconciles with the distinct saved server order', async () => {
 		grant('approvals.manage');
 		listPolicies
-			.mockResolvedValueOnce([policy(1), policy(2)])
-			.mockResolvedValueOnce([policy(2), policy(1)]);
+			.mockResolvedValueOnce([policy(1), policy(2), policy(3)])
+			.mockResolvedValueOnce([policy(3), policy(1), policy(2)]);
 		reorderPolicies.mockRejectedValueOnce(new Error('reorder denied'));
 		render(Page);
 		await screen.findByText('Policy 1');
 		await fireEvent.click(screen.getAllByRole('button', { name: /move down/i })[0]);
 		expect(await screen.findByRole('alert')).toHaveTextContent(/reorder denied/i);
 		await waitFor(() => expect(listPolicies).toHaveBeenCalledTimes(2));
-		await waitFor(() => expect(screen.getAllByRole('row')[1]).toHaveTextContent('Policy 2'));
+		await waitFor(() => expect(screen.getAllByRole('row')[1]).toHaveTextContent('Policy 3'));
 		expect(screen.getAllByRole('row')[2]).toHaveTextContent('Policy 1');
+		expect(screen.getAllByRole('row')[3]).toHaveTextContent('Policy 2');
 	});
 
 	it('supports delete cancel, Escape, successful delete, and failed delete recovery', async () => {
