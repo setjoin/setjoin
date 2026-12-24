@@ -208,6 +208,65 @@ describe('Templates settings page', () => {
 		await waitFor(() => expect(trigger).toHaveFocus());
 	});
 
+	it('warns before deleting the edited template with unsaved changes (T34)', async () => {
+		emailTemplateDelete.mockResolvedValueOnce({ deleted: true, id: 'tpl-101' });
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockResolvedValueOnce(cloneTemplates([TEMPLATES[1]]));
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Unsaved subject' },
+		});
+
+		await fireEvent.click(screen.getByTestId('tpl-delete-tpl-101'));
+		const discard = await screen.findByRole('dialog', { name: i18n.t('templates.unsaved_title') });
+		expect(emailTemplateDelete).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog', { name: i18n.t('templates.delete') })).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.subject'))).toHaveValue('Unsaved subject');
+
+		await fireEvent.click(within(discard).getByRole('button', { name: i18n.t('templates.stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.subject'))).toHaveValue('Unsaved subject');
+		expect(emailTemplateDelete).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByTestId('tpl-delete-tpl-101'));
+		const confirmDiscard = await screen.findByRole('dialog', { name: i18n.t('templates.unsaved_title') });
+		await fireEvent.click(within(confirmDiscard).getByRole('button', { name: i18n.t('templates.discard') }));
+		const deleteDialog = await screen.findByRole('dialog', { name: i18n.t('templates.delete') });
+		expect(deleteDialog).toHaveTextContent(TEMPLATES[0].name);
+		expect(emailTemplateDelete).not.toHaveBeenCalled();
+		expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument();
+
+		await fireEvent.click(deleteConfirmButton(deleteDialog));
+		await waitFor(() => expect(emailTemplateDelete).toHaveBeenCalledWith('tpl-101'));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+	});
+
+	it('keeps a dirty template draft when deleting a different template (T34)', async () => {
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockResolvedValueOnce(cloneTemplates([TEMPLATES[0]]));
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-102')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Unsaved subject' },
+		});
+
+		await fireEvent.click(screen.getByTestId('tpl-delete-tpl-102'));
+		const deleteDialog = await screen.findByRole('dialog', { name: i18n.t('templates.delete') });
+		expect(emailTemplateDelete).not.toHaveBeenCalled();
+		await fireEvent.click(deleteConfirmButton(deleteDialog));
+
+		await waitFor(() => expect(emailTemplateDelete).toHaveBeenCalledWith('tpl-102'));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue(TEMPLATES[0].name);
+		expect(screen.getByLabelText(i18n.t('templates.subject'))).toHaveValue('Unsaved subject');
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+	});
+
 	it('deletes only the confirmed template and keeps the chosen record on rejection', async () => {
 		emailTemplateDelete.mockRejectedValueOnce(new Error('delete failed'));
 		render(TemplatesPage);

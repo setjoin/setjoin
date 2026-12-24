@@ -166,6 +166,59 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => expect(screen.getByTestId('qs-new-btn')).toHaveFocus());
 	});
 
+	it('warns before deleting the edited quick step with unsaved changes (T34)', async () => {
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockResolvedValueOnce([{ ...STEPS[0] }]);
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+
+		await fireEvent.click(screen.getByTestId('qs-delete-1'));
+		const discard = await screen.findByRole('dialog', { name: t('quickSteps.discard_title') });
+		expect(discard).toHaveTextContent(t('quickSteps.discard_delete_body'));
+		expect(deleteQuickStep).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog', { name: t('quickSteps.delete_title') })).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+
+		await fireEvent.click(within(discard).getByRole('button', { name: t('quickSteps.stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+		expect(deleteQuickStep).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByTestId('qs-delete-1'));
+		const confirmDiscard = await screen.findByRole('dialog', { name: t('quickSteps.discard_title') });
+		await fireEvent.click(within(confirmDiscard).getByRole('button', { name: t('quickSteps.discard_changes') }));
+		const deleteDialog = await screen.findByRole('dialog', { name: t('quickSteps.delete_title') });
+		expect(deleteDialog).toHaveTextContent('File receipt');
+		expect(deleteQuickStep).not.toHaveBeenCalled();
+		expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+
+		await fireEvent.click(within(deleteDialog).getByRole('button', { name: /delete|remove/i }));
+		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('1'));
+	});
+
+	it('keeps a dirty quick step draft when deleting a different quick step (T34)', async () => {
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockResolvedValueOnce([{ ...STEPS[0] }]);
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+
+		await fireEvent.click(screen.getByTestId('qs-delete-2'));
+		const deleteDialog = await screen.findByRole('dialog', { name: t('quickSteps.delete_title') });
+		expect(deleteQuickStep).not.toHaveBeenCalled();
+		await fireEvent.click(within(deleteDialog).getByRole('button', { name: /delete|remove/i }));
+
+		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
+		await waitFor(() => expect(screen.queryByText('To team')).not.toBeInTheDocument());
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+	});
+
 	it('ignores a stale initial load that resolves after a post-save refresh', async () => {
 		let resolveInitial!: (steps: QuickStep[]) => void;
 		const initialPending = new Promise<QuickStep[]>((resolve) => { resolveInitial = resolve; });

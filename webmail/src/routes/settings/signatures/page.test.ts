@@ -160,6 +160,86 @@ describe('Signatures settings card (Task 3)', () => {
 		expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
 	});
 
+	it('warns before deleting the edited signature with unsaved changes (T34)', async () => {
+		let rows = SIGS.map((s) => ({ ...s }));
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rows, text: async () => '' });
+			if (url === '/api/settings/signatures/1' && method === 'DELETE') {
+				rows = rows.filter((s) => s.id !== 1);
+				return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-delete-1'));
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Draft sig' } });
+
+		const trigger = screen.getByTestId('sig-delete-1');
+		await fireEvent.click(trigger);
+		const discard = await screen.findByRole('dialog', { name: t('settings.signatures.discardTitle') });
+		expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+		expect(
+			screen.queryByRole('dialog', { name: t('settings.signatures.deleteTitle') })
+		).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Signature')).toHaveValue('Draft sig');
+
+		await fireEvent.click(within(discard).getByRole('button', { name: /cancel/i }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await waitFor(() => expect(trigger).toHaveFocus());
+		expect(screen.getByLabelText('Signature')).toHaveValue('Draft sig');
+		expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+
+		await fireEvent.click(trigger);
+		const confirmDiscard = await screen.findByRole('dialog', {
+			name: t('settings.signatures.discardTitle'),
+		});
+		await fireEvent.click(
+			within(confirmDiscard).getByRole('button', { name: t('settings.signatures.discard') })
+		);
+		const deleteDialog = await screen.findByRole('dialog', {
+			name: t('settings.signatures.deleteTitle'),
+		});
+		expect(deleteDialog).toHaveTextContent(SIGS[0].alias_email);
+		expect(screen.queryByLabelText('Signature')).not.toBeInTheDocument();
+		expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+
+		await fireEvent.click(within(deleteDialog).getByRole('button', { name: /delete|remove/i }));
+		await waitFor(() =>
+			expect(
+				fetchMock.mock.calls.some(
+					([u, i]) => u === '/api/settings/signatures/1' && i?.method === 'DELETE'
+				)
+			).toBe(true)
+		);
+	});
+
+	it('keeps a dirty signature draft when deleting a different signature (T34)', async () => {
+		render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-delete-2'));
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Draft sig' } });
+
+		await fireEvent.click(screen.getByTestId('sig-delete-2'));
+		const deleteDialog = await screen.findByRole('dialog', {
+			name: t('settings.signatures.deleteTitle'),
+		});
+		expect(deleteDialog).toHaveTextContent(SIGS[1].alias_email);
+		await fireEvent.click(within(deleteDialog).getByRole('button', { name: /delete|remove/i }));
+
+		await waitFor(() => {
+			const calls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls;
+			expect(calls.some(([u, i]) => u === '/api/settings/signatures/2' && i?.method === 'DELETE')).toBe(
+				true
+			);
+		});
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(screen.getByLabelText('Signature')).toHaveValue('Draft sig');
+	});
+
 	it('DELETEs a signature', async () => {
 		render(SignaturesPage);
 		await waitFor(() => screen.getByTestId('sig-delete-2'));

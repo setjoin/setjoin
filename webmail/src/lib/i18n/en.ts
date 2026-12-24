@@ -5306,6 +5306,7 @@ const en: Record<string, string> = {
   "quickSteps.deleting": "Deleting…",
   "quickSteps.discard_body": "Your edits have not been saved. Keep editing or discard them to open another quick step.",
   "quickSteps.discard_changes": "Discard changes",
+  "quickSteps.discard_delete_body": "Your edits have not been saved. Keep editing or discard them to delete this quick step.",
   "quickSteps.discard_title": "Discard unsaved changes?",
   "quickSteps.icon.Archive": "Archive",
   "quickSteps.icon.CheckSquare": "Checklist",

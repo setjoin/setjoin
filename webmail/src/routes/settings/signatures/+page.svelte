@@ -12,7 +12,7 @@
 		id: number; alias_email: string; signature_html: string;
 		signature_text: string; default_for: Role;
 	};
-	type DraftIntent = { kind: 'new' } | { kind: 'edit'; sig: Sig };
+	type DraftIntent = { kind: 'new' } | { kind: 'edit'; sig: Sig } | { kind: 'delete'; sig: Sig };
 
 	// Load + saves run through the shared settings-resource composable, which
 	// wraps the $lib/http seam (timeout/abort/401 redirect/typed errors) with
@@ -96,11 +96,15 @@
 		originalText = '';
 		editError = '';
 	}
-	function applyDraft(intent: DraftIntent) {
+	function applyDraft(intent: DraftIntent, trigger: HTMLElement | null = null) {
 		pendingDraft = null;
 		draftTrigger = null;
 		if (intent.kind === 'new') startNew();
-		else startEdit(intent.sig);
+		else if (intent.kind === 'edit') startEdit(intent.sig);
+		else {
+			clearDraft();
+			openDeleteDialog(intent.sig, trigger);
+		}
 	}
 	function requestDraft(intent: DraftIntent, trigger: HTMLElement | null = null) {
 		if (sigsRes.saving) return;
@@ -121,7 +125,9 @@
 		if (trigger?.isConnected) trigger.focus();
 	}
 	function discardDraft() {
-		if (pendingDraft) applyDraft(pendingDraft);
+		const intent = pendingDraft;
+		const trigger = draftTrigger;
+		if (intent) applyDraft(intent, trigger);
 	}
 	function cancelEdit() {
 		if (sigsRes.saving) return;
@@ -230,11 +236,20 @@
 		return s.default_for === role || s.default_for === 'both';
 	}
 
-	function askDelete(s: Sig, event: MouseEvent) {
-		if (sigsRes.saving) return;
-		deleteTrigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+	function openDeleteDialog(s: Sig, trigger: HTMLElement | null) {
+		deleteTrigger = trigger;
 		deleteError = '';
 		deleteTarget = s;
+	}
+	function askDelete(s: Sig, event: MouseEvent) {
+		if (sigsRes.saving) return;
+		const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+		if (isDirty() && editing?.id === s.id) {
+			draftTrigger = trigger;
+			pendingDraft = { kind: 'delete', sig: s };
+			return;
+		}
+		openDeleteDialog(s, trigger);
 	}
 	async function restoreDeleteFocus() {
 		const trigger = deleteTrigger;

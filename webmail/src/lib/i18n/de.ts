@@ -5452,6 +5452,7 @@ const de: Record<string, string> = {
   "quickSteps.deleting": "Wird gelöscht…",
   "quickSteps.discard_body": "Deine Änderungen wurden nicht gespeichert. Weiter bearbeiten oder verwerfen, um einen anderen Schnellschritt zu öffnen.",
   "quickSteps.discard_changes": "Änderungen verwerfen",
+  "quickSteps.discard_delete_body": "Deine Änderungen wurden nicht gespeichert. Weiter bearbeiten oder verwerfen, um diesen Schnellschritt zu löschen.",
   "quickSteps.discard_title": "Nicht gespeicherte Änderungen verwerfen?",
   "quickSteps.icon.Archive": "Archiv",
   "quickSteps.icon.CheckSquare": "Checkliste",

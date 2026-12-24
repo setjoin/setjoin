@@ -10,7 +10,7 @@
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	type SavePayload = { name: string; subject: string; bodyHtml: string };
-	type SwitchPrompt = { run: () => void; trigger: HTMLElement | null };
+	type SwitchPrompt = { run: () => void; trigger: HTMLElement | null; restoreFocus?: boolean };
 	type ReplacePrompt = { existing: EmailTemplate; payload: SavePayload; trigger: HTMLElement | null };
 	type DeletePrompt = { template: EmailTemplate; trigger: HTMLElement | null };
 
@@ -182,7 +182,7 @@
 		switchPrompt = null;
 		pending.run();
 		await tick();
-		if (pending.trigger?.isConnected) pending.trigger.focus();
+		if (pending.restoreFocus !== false && pending.trigger?.isConnected) pending.trigger.focus();
 	}
 
 	function requestCancel(event: MouseEvent) {
@@ -253,10 +253,25 @@
 		void restoreFocus(pending.trigger);
 	}
 
-	function startDelete(tpl: EmailTemplate, trigger: HTMLElement | null) {
-		if (saving || deleting || deletePrompt || switchPrompt || replacePrompt) return;
+	function openDeletePrompt(tpl: EmailTemplate, trigger: HTMLElement | null) {
 		deleteError = '';
 		deletePrompt = { template: { ...tpl }, trigger };
+	}
+
+	function startDelete(tpl: EmailTemplate, trigger: HTMLElement | null) {
+		if (saving || deleting || deletePrompt || switchPrompt || replacePrompt) return;
+		if (dirty && editing && editing.id === tpl.id) {
+			switchPrompt = {
+				run: () => {
+					closeEditor();
+					openDeletePrompt(tpl, trigger);
+				},
+				trigger,
+				restoreFocus: false,
+			};
+			return;
+		}
+		openDeletePrompt(tpl, trigger);
 	}
 
 	function cancelDelete() {

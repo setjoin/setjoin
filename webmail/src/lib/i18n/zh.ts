@@ -5045,6 +5045,7 @@ const zh: Record<string, string> = {
   "quickSteps.deleting": "正在删除…",
   "quickSteps.discard_body": "你的编辑尚未保存。继续编辑，或放弃更改以打开另一个快捷步骤。",
   "quickSteps.discard_changes": "放弃更改",
+  "quickSteps.discard_delete_body": "你的编辑尚未保存。继续编辑，或放弃更改以删除此快捷步骤。",
   "quickSteps.discard_title": "放弃未保存的更改？",
   "quickSteps.icon.Archive": "归档",
   "quickSteps.icon.CheckSquare": "清单",

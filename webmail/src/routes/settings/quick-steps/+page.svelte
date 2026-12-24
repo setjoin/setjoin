@@ -23,7 +23,11 @@
 	const ACTION_TYPES: ActionType[] = ['move_to', 'categorize', 'flag', 'mark_read', 'forward_to'];
 	const ICON_CHOICES = ['Zap', 'FileText', 'Archive', 'Flag', 'Forward', 'Folder', 'CheckSquare'];
 
-	type PendingIntent = { kind: 'new' } | { kind: 'edit'; step: QuickStep } | { kind: 'cancel' };
+	type PendingIntent =
+		| { kind: 'new' }
+		| { kind: 'edit'; step: QuickStep }
+		| { kind: 'cancel' }
+		| { kind: 'delete'; step: QuickStep };
 
 	const uid = $props.id();
 
@@ -97,6 +101,7 @@
 		loading = true;
 		loadError = '';
 		reconcileError = '';
+		if (!confirmedNotice) pendingNotice = '';
 		try {
 			const next = await listQuickSteps();
 			if (disposed || seq !== loadSeq) return false;
@@ -175,14 +180,23 @@
 	}
 	async function discardAndContinue() {
 		const intent = pendingIntent;
+		const trigger = pendingTrigger;
 		pendingIntent = null;
-		if (!intent) return;
-		if (intent.kind === 'new') startNew();
-		else if (intent.kind === 'edit') startEdit(intent.step);
-		else clearEditing();
-		await tick();
-		pendingTrigger?.focus();
 		pendingTrigger = null;
+		if (!intent) return;
+		if (intent.kind === 'new') {
+			startNew();
+		} else if (intent.kind === 'edit') {
+			startEdit(intent.step);
+		} else if (intent.kind === 'delete') {
+			clearEditing();
+			openDeleteDialog(intent.step, trigger);
+			return;
+		} else {
+			clearEditing();
+		}
+		await tick();
+		trigger?.focus();
 	}
 	function clearEditing() {
 		editorEpoch += 1;
@@ -330,11 +344,20 @@
 		}
 	}
 
+	function openDeleteDialog(s: QuickStep, trigger: HTMLElement | null) {
+		deleteTarget = s;
+		deleteTrigger = trigger;
+		deleteError = '';
+	}
 	function openDelete(s: QuickStep, e: MouseEvent) {
 		if (saving || deletingId !== null) return;
-		deleteTarget = s;
-		deleteTrigger = e.currentTarget as HTMLElement;
-		deleteError = '';
+		const trigger = e.currentTarget as HTMLElement;
+		if (dirty && editing && editing.id === s.id) {
+			pendingTrigger = trigger;
+			pendingIntent = { kind: 'delete', step: s };
+			return;
+		}
+		openDeleteDialog(s, trigger);
 	}
 	async function cancelDelete() {
 		if (deletingId) return;
@@ -566,7 +589,9 @@
 
 	<Dialog open={pendingIntent !== null} title={t('quickSteps.discard_title')} onClose={cancelPending}>
 		{#snippet children()}
-			<p class="sj-qs-dialog-text">{t('quickSteps.discard_body')}</p>
+			<p class="sj-qs-dialog-text">
+				{pendingIntent?.kind === 'delete' ? t('quickSteps.discard_delete_body') : t('quickSteps.discard_body')}
+			</p>
 		{/snippet}
 		{#snippet footer()}
 			<Button variant="ghost" onclick={cancelPending}>{t('quickSteps.stay')}</Button>
