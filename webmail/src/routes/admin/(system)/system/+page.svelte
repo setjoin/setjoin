@@ -56,6 +56,7 @@
 	let backupTracking = $state(false);
 	let trackedBackupId = $state<number | null>(null);
 	let backupStartError = $state('');
+	let backupStartUnconfirmed = $state(false);
 	let backupPollTimer: ReturnType<typeof setInterval> | null = null;
 	let backupPollGeneration = 0;
 	let backupPollBusy = false;
@@ -342,10 +343,15 @@
 		try {
 			const data = await adminHealth();
 			if (request !== healthRequest) return;
-			if (!data || typeof data.status !== 'string' || !Array.isArray(data.checks)) {
+			if (
+				!data ||
+				typeof data.status !== 'string' ||
+				!Array.isArray(data.checks) ||
+				!data.checks.every(isHealthCheck)
+			) {
 				throw new Error('Malformed health response');
 			}
-			healthChecks = data.checks.filter(isHealthCheck);
+			healthChecks = data.checks;
 			healthOverall = data.status;
 			healthLoaded = true;
 			healthLoadedAt = Date.now();
@@ -611,6 +617,7 @@
 		if (backupSubmitting || backupTracking) return;
 		backupSubmitting = true;
 		backupStartError = '';
+		backupStartUnconfirmed = false;
 		try {
 			const res = await adminFetch('/admin/system/backup', { method: 'POST' });
 			if (!res.ok) {
@@ -632,6 +639,17 @@
 					? receiptRunId
 					: null;
 			stopBackupTracking();
+			if (runId === null) {
+				// A 2xx without a usable run_id is an unconfirmed outcome. Never start
+				// tracking with a null id: that would poll forever and lock "Backup Now".
+				// Refresh the list once and leave manual refresh recovery available.
+				await loadBackups();
+				if (!componentAlive) return;
+				backupStartUnconfirmed = true;
+				backupStartError =
+					'Backup request was accepted, but the run could not be confirmed. Refresh the list to check whether it started.';
+				return;
+			}
 			trackedBackupId = runId;
 			backupTracking = true;
 			const generation = ++backupPollGeneration;
@@ -644,6 +662,12 @@
 		} finally {
 			backupSubmitting = false;
 		}
+	}
+
+	async function refreshUnconfirmedBackup() {
+		backupStartError = '';
+		backupStartUnconfirmed = false;
+		await loadBackups();
 	}
 
 	async function exportConfig() {
@@ -1026,9 +1050,16 @@
 		</Button>
 	</div>
 	{#if backupStartError}
-		<div class="sj-alert-danger" role="alert" data-backups-state="start-failed">
-			<p>{backupStartError}</p>
-		</div>
+		{#if backupStartUnconfirmed}
+			<div class="sj-alert-danger" role="alert" data-backups-state="start-unconfirmed">
+				<p>{backupStartError}</p>
+				<Button variant="secondary" size="sm" onclick={refreshUnconfirmedBackup}>Refresh</Button>
+			</div>
+		{:else}
+			<div class="sj-alert-danger" role="alert" data-backups-state="start-failed">
+				<p>{backupStartError}</p>
+			</div>
+		{/if}
 	{/if}
 	{#if backupsError}
 		<div class="sj-alert-danger" role="alert" data-backups-state="error">

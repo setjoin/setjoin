@@ -333,6 +333,62 @@ describe('admin system operations', () => {
 		expect(screen.getByText('enforced')).toBeInTheDocument();
 	});
 
+	it('fails closed on a malformed health check entry and preserves the last confirmed health state', async () => {
+		const defaultImpl = mocks.fetch.getMockImplementation()!;
+		let malformed = true;
+		mocks.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/health') {
+				if (malformed) {
+					return response({
+						status: 'ok',
+						checks: [
+							{ check_name: 'db_rls_posture', status: 'ok', details: 'enforced', checked_at: '2026-12-23T10:00:00Z' },
+							{ check_name: 'minio_connectivity' },
+						],
+					});
+				}
+				return defaultImpl(path, init);
+			}
+			return defaultImpl(path, init);
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		const error = await waitFor(() => {
+			const node = container.querySelector('[data-health-state="error"]');
+			expect(node).toBeTruthy();
+			return node as HTMLElement;
+		});
+		expect(error).toHaveTextContent('Could not load health checks.');
+		expect(container.querySelector('[data-health-check]')).toBeNull();
+		expect(container.querySelector('[data-health-overall]')).toBeNull();
+		expect(screen.queryByText('enforced')).not.toBeInTheDocument();
+		expect(container.querySelector('[data-health-state="empty"]')).toBeNull();
+
+		malformed = false;
+		await fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('enforced')).toBeInTheDocument();
+		expect(container.querySelector('[data-health-overall]')).toHaveAttribute('data-health-overall', 'warn');
+
+		malformed = true;
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+		const stale = await waitFor(() => {
+			const node = container.querySelector('[data-health-state="stale"]');
+			expect(node).toBeTruthy();
+			return node as HTMLElement;
+		});
+		expect(stale).toHaveTextContent('Could not load health checks.');
+		expect(screen.getByText('enforced')).toBeInTheDocument();
+		expect(screen.getByText('db_rls_posture')).toBeInTheDocument();
+		expect(screen.getByText('minio_connectivity')).toBeInTheDocument();
+		expect(screen.getByText('outbound_queue_depth')).toBeInTheDocument();
+		expect(container.querySelector('[data-health-overall]')).toHaveAttribute('data-health-overall', 'warn');
+		expect(container.querySelector('[data-health-category="database"]')).toHaveAttribute(
+			'data-health-category-state',
+			'ok'
+		);
+		expect(container.querySelector('[data-health-check="minio_connectivity"]')).toBeTruthy();
+		expect(screen.queryByText('No health checks reported.')).not.toBeInTheDocument();
+	});
+
 	it('does not load health checks or show zeros when the admin lacks the Mail console', async () => {
 		jmapSession.set({
 			accounts: {}, primaryAccounts: {},
@@ -684,6 +740,82 @@ describe('admin system operations', () => {
 			await vi.advanceTimersByTimeAsync(2000);
 			await waitFor(() => expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled());
 			expect(screen.getByText('failed')).toBeInTheDocument();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('treats a 2xx backup start without a readable run_id as unconfirmed, never polls forever, and leaves refresh recovery', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		const defaultImpl = mocks.fetch.getMockImplementation()!;
+		const unreadableBody = {
+			ok: true,
+			status: 202,
+			headers: new Headers(),
+			json: async () => { throw new Error('invalid json'); },
+			text: async () => 'not-json',
+			blob: async () => new Blob(['']),
+		};
+		let postResponse: unknown = unreadableBody;
+		let listCalls = 0;
+		let unmount: (() => void) | undefined;
+		try {
+			mocks.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+				if (path === '/admin/system/backup' && init?.method === 'POST') return postResponse;
+				if (path === '/admin/system/backup/list') {
+					listCalls += 1;
+					return response([completedBackup]);
+				}
+				return defaultImpl(path, init);
+			});
+			const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+			unmount = rendered.unmount;
+			allowAll();
+			await screen.findByText('completed');
+
+			// Case 1: 2xx with an unreadable body.
+			const listCallsBeforeFirst = listCalls;
+			await fireEvent.click(screen.getByRole('button', { name: 'Backup Now' }));
+			let unconfirmed = await waitFor(() => {
+				const node = document.querySelector('[data-backups-state="start-unconfirmed"]');
+				expect(node).toBeTruthy();
+				return node as HTMLElement;
+			});
+			expect(unconfirmed).toHaveTextContent('could not be confirmed');
+			expect(listCalls).toBe(listCallsBeforeFirst + 1);
+			expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled();
+			expect(screen.queryByRole('button', { name: 'Backing up...' })).not.toBeInTheDocument();
+
+			// No 2s poll interval was started: advancing time must not read the list again.
+			await vi.advanceTimersByTimeAsync(10000);
+			expect(listCalls).toBe(listCallsBeforeFirst + 1);
+			expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled();
+
+			// The operator can refresh to recover; the unconfirmed alert clears on success.
+			await fireEvent.click(within(unconfirmed).getByRole('button', { name: 'Refresh' }));
+			await waitFor(() =>
+				expect(document.querySelector('[data-backups-state="start-unconfirmed"]')).toBeNull()
+			);
+			expect(listCalls).toBe(listCallsBeforeFirst + 2);
+
+			// Case 2: 2xx with a missing run_id.
+			postResponse = response({ status: 'enqueued' }, true, 202);
+			const listCallsBeforeSecond = listCalls;
+			await fireEvent.click(screen.getByRole('button', { name: 'Backup Now' }));
+			unconfirmed = await waitFor(() => {
+				const node = document.querySelector('[data-backups-state="start-unconfirmed"]');
+				expect(node).toBeTruthy();
+				return node as HTMLElement;
+			});
+			expect(unconfirmed).toHaveTextContent('could not be confirmed');
+			expect(listCalls).toBe(listCallsBeforeSecond + 1);
+			expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled();
+			expect(screen.queryByRole('button', { name: 'Backing up...' })).not.toBeInTheDocument();
+			await vi.advanceTimersByTimeAsync(10000);
+			expect(listCalls).toBe(listCallsBeforeSecond + 1);
+			expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled();
+			expect(document.querySelector('[data-backups-state="start-unconfirmed"]')).toBeTruthy();
 		} finally {
 			unmount?.();
 			vi.useRealTimers();
