@@ -254,6 +254,39 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		expect(h.deleteTask).not.toHaveBeenCalled();
 	});
 
+	it('falls back to the status filter when confirming deletion from a list row unmounts the opener', async () => {
+		h.viewMode.set('list');
+		h.tasks.set([alpha]);
+		h.deleteTask.mockImplementation(async (id: string) => {
+			h.tasks.update((list) => list.filter((item) => item.id !== id));
+		});
+		render(TasksApp);
+		const deleteBtn = await screen.findByRole('button', { name: 'Delete task — Prepare launch' });
+		deleteBtn.focus();
+		await fireEvent.click(deleteBtn);
+		const confirm = await screen.findByRole('dialog', { name: 'Delete task — Prepare launch' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteTask).toHaveBeenCalledWith('11'));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await vi.waitFor(() => expect(within(screen.getByRole('complementary')).getByLabelText('Filter by status')).toHaveFocus());
+	});
+
+	it('falls back to the status filter when confirming deletion from Detail unmounts the opener', async () => {
+		h.tasks.set([alpha]);
+		h.deleteTask.mockImplementation(async (id: string) => {
+			h.tasks.update((list) => list.filter((item) => item.id !== id));
+		});
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const detail = await openDetailFromTrigger('Prepare launch');
+		await fireEvent.click(within(detail).getByRole('button', { name: 'Delete' }));
+		const confirm = await screen.findByRole('dialog', { name: 'Delete task — Prepare launch' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Delete' }));
+		await vi.waitFor(() => expect(h.deleteTask).toHaveBeenCalledWith('11'));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await vi.waitFor(() => expect(within(screen.getByRole('complementary')).getByLabelText('Filter by status')).toHaveFocus());
+	});
+
 	it('falls back to the status filter when completing a task removes its filtered row', async () => {
 		h.statusFilter.set('needs-action');
 		h.tasks.set([alpha]);

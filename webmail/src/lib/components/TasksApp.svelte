@@ -1244,11 +1244,25 @@
 		}
 	}
 
+	function restoreFocusAfterTaskDelete(returnFocus: HTMLElement | null): void {
+		void tick().then(() => {
+			if (!alive) return;
+			const active = document.activeElement;
+			if (active instanceof HTMLElement && active.isConnected && active !== document.body) return;
+			if (returnFocus?.isConnected) {
+				returnFocus.focus();
+				if (document.activeElement === returnFocus) return;
+			}
+			focusStatusFilterFallback();
+		});
+	}
+
 	async function executeTaskDelete() {
 		const pending = pendingDeleteTask;
 		if (!pending || deletingTask || taskDeleteUncertain || checkingTaskDelete) return;
 		if (!taskDeleteScopeIsCurrent(pending) || taskActions.isTaskBusy(pending.target, pending.task.id)) {
 			pendingDeleteTask = null;
+			restoreFocusAfterTaskDelete(pending.returnFocus);
 			return;
 		}
 		deletingTask = true;
@@ -1286,15 +1300,20 @@
 			if (e instanceof TasksActionConflictError) return;
 			if (alive && belongsToTarget()) uncertainDeletes.add(deleteKey(pending));
 		} finally {
-			if (pendingDeleteTask === pending && !uncertainDeletes.has(deleteKey(pending))) pendingDeleteTask = null;
+			const cleared = pendingDeleteTask === pending && !uncertainDeletes.has(deleteKey(pending));
+			if (cleared) pendingDeleteTask = null;
 			deletingTask = false;
+			if (cleared) restoreFocusAfterTaskDelete(pending.returnFocus);
 		}
 	}
 
 	$effect(() => {
 		const pending = pendingDeleteTask;
 		if (!pending || deletingTask) return;
-		if (!taskDeleteScopeIsCurrent(pending)) pendingDeleteTask = null;
+		if (!taskDeleteScopeIsCurrent(pending)) {
+			pendingDeleteTask = null;
+			restoreFocusAfterTaskDelete(pending.returnFocus);
+		}
 	});
 
 	async function moveStatus(task: Task, newStatus: Task['status']) {
