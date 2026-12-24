@@ -328,7 +328,7 @@ describe('admin identity workflows', () => {
 		api.identityRetry.mockResolvedValue({ ...detail, state: 'effects_pending' });
 		api.identityRollbackPreview.mockResolvedValue({
 			...detail,
-			state: 'failed_recoverable',
+			state: 'rollback_previewed',
 			rollback: {
 				boundary: 'effects_pending',
 				previewDigest: 'b'.repeat(64),

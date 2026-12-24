@@ -1251,7 +1251,7 @@
 			if (detail.state === 'failed_recoverable' && !detail.rollback.previewDigest) {
 				actions.push(t('identity.console.previewRollbackBoundary'));
 			}
-			if (detail.rollback.previewDigest) actions.push(t('identity.console.stepUpRollback'));
+			if (detail.state === 'rollback_previewed' && detail.rollback.previewDigest) actions.push(t('identity.console.stepUpRollback'));
 			if (detail.effects.some((effect) => effect.state === 'failed')) actions.push(t('identity.console.retryThisEffect'));
 		}
 		actions.push(t('identity.console.refresh'), t('identity.console.downloadReport'));
@@ -1299,6 +1299,14 @@
 	}
 
 	function invalidateTransitionPreview() {
+		clearTransitionPreview(false);
+	}
+
+	function invalidateTransitionPreviewKeepingDetail() {
+		clearTransitionPreview(true);
+	}
+
+	function clearTransitionPreview(preserveDetail: boolean) {
 		// Preview invalidation cancels only preview lookups. It must not release a
 		// destructive write's busy lock or bump its mutation token, otherwise an
 		// input event would unlock controls and discard an in-flight write result.
@@ -1318,7 +1326,7 @@
 			stepUpContext = null;
 			verificationHint = '';
 		}
-		if (initialSection !== 'transitions' || !selectedId) transitionDetail = null;
+		if (!preserveDetail && (initialSection !== 'transitions' || !selectedId)) transitionDetail = null;
 	}
 
 	function invalidateTransitionPersonLookup() {
@@ -1836,8 +1844,10 @@
 				<ul class="record-list transition-people" aria-label={t('identity.console.peopleAvailableForTransition')}>
 					{#each transitionPeople as person (person.userId)}
 						<li>
-							<strong>{person.displayName ?? person.email}</strong>
-							<span>{person.email} · {t('identity.console.idLabel')} <code>{person.userId}</code> · {person.sourceKey ?? t('identity.console.setjoinLocal')}</span>
+							<div class="transition-person-meta">
+								<strong>{person.displayName ?? person.email}</strong>
+								<span>{person.email} · {t('identity.console.idLabel')} <code>{person.userId}</code> · {person.sourceKey ?? t('identity.console.setjoinLocal')}</span>
+							</div>
 							<Button variant="secondary" size="sm" disabled={busy} onclick={() => selectTransitionPerson(person)}>
 								{t('identity.console.selectPerson', { name: person.displayName ?? person.email })}
 							</Button>
@@ -2501,9 +2511,9 @@
 			</Card>
 			<Card title={t('identity.console.protectedCommands')}>
 				{#snippet children()}
-					<Input label={t('identity.console.auditedReason')} id="transition-detail-reason" bind:value={transitionReason} maxlength={1024} oninput={invalidateTransitionPreview} disabled={!canWrite || busy} />
-					{#if detail.rollback.previewDigest}
-						<Input label={t('identity.console.rollbackApprovalId')} id="rollback-approval-id" bind:value={rollbackApprovalId} oninput={invalidateTransitionPreview} placeholder={detail.rollback.approvalRequestId ?? ''} disabled={!canWrite || busy} />
+					<Input label={t('identity.console.auditedReason')} id="transition-detail-reason" bind:value={transitionReason} maxlength={1024} oninput={invalidateTransitionPreviewKeepingDetail} disabled={!canWrite || busy} />
+					{#if detail.state === 'rollback_previewed' && detail.rollback.previewDigest}
+						<Input label={t('identity.console.rollbackApprovalId')} id="rollback-approval-id" bind:value={rollbackApprovalId} oninput={invalidateTransitionPreviewKeepingDetail} placeholder={detail.rollback.approvalRequestId ?? ''} disabled={!canWrite || busy} />
 					{/if}
 					<div class="action-row">
 						<Button variant="secondary" onclick={refreshTransition} disabled={busy}>{t('identity.console.refresh')}</Button>
@@ -2520,7 +2530,7 @@
 						{#if detail.state === 'failed_recoverable' && !detail.rollback.previewDigest}
 							<Button variant="secondary" onclick={previewRollback} disabled={busy || !transitionReason.trim() || !canWrite}>{t('identity.console.previewRollbackBoundary')}</Button>
 						{/if}
-						{#if detail.rollback.previewDigest}
+						{#if detail.state === 'rollback_previewed' && detail.rollback.previewDigest}
 							<Button variant="danger" onclick={() => beginStepUp('rollback')} disabled={busy || challengeBusy || !transitionReason.trim() || !canWrite}>{t('identity.console.stepUpRollback')}</Button>
 						{/if}
 						<Button variant="secondary" onclick={() => downloadReport(detail.transitionId)} disabled={reportBusy || busy}>{t('identity.console.downloadReport')}</Button>
@@ -2747,7 +2757,9 @@
 	.transition-people-lookup { margin-bottom: var(--space-3); }
 	.lookup-action { display: flex; align-items: end; }
 	.transition-people { margin-top: var(--space-2); }
-	.transition-people li { grid-template-columns: 1fr auto; align-items: center; }
+	.transition-people li { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+	.transition-person-meta { display: grid; gap: var(--space-1); min-width: 0; }
+	.transition-person-meta span { overflow-wrap: anywhere; }
 	.wizard-progress { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); margin-bottom: var(--space-3); }
 	.wizard-progress span { padding: var(--space-2); border-bottom: 2px solid var(--border-default); color: var(--text-caption); }
 	.wizard-progress .current { border-bottom-color: var(--link); color: var(--text-primary); font-weight: var(--weight-medium); }
