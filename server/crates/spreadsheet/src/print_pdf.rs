@@ -1,0 +1,3369 @@
+//! C08 detail import and print-area PDF export (`#1029`).
+//!
+//! This module is a pure, deterministic companion to the C01 XLSX slice:
+//!
+//! - [`parse_csv`] is a strict RFC 4180 CSV/detail importer with UTF-8/UTF-16
+//!   BOM handling, an explicit delimiter, bounded rows/columns/fields, clear
+//!   row/column diagnostics, leading-zero preservation, explicit column typing
+//!   and safe treatment of formula-injection prefixes. A leading `=` becomes a
+//!   literal text cell unless formula import is explicitly enabled.
+//! - [`export_workbook_pdf`] lays out an explicit print-area range (or the
+//!   sheet's used range) with portrait/landscape orientation, paper size,
+//!   margins, percent or fit-to-pages scaling, manual row/column page breaks,
+//!   repeated header rows/columns, custom header/footer templates and page
+//!   numbering. Hidden rows and columns preserved from XLSX input are skipped.
+//! - The PDF writer is pure Rust with no new dependencies. It emits a
+//!   `%PDF-1.4` document with an exact cross-reference table, standard-14
+//!   Helvetica family text and embedded width metrics. Text that does not fit
+//!   a cell is clipped in the PDF but still emitted in full and reported in
+//!   structured [`OverflowDiagnostic`] entries, so cells are never silently
+//!   dropped.
+//!
+//! # Font and encoding boundary
+//!
+//! The writer uses the standard PDF Helvetica fonts with WinAnsi (CP1252)
+//! encoding. It has no TrueType/OpenType parser or font bytes, so it cannot
+//! embed a CJK font. Any character outside WinAnsi (for example Chinese,
+//! Japanese or Korean text) fails [`export_workbook_pdf`] with a structured
+//! [`PrintPdfError::UnsupportedText`] naming the sheet, cell and code point;
+//! it never emits a corrupt PDF and never silently replaces or removes the
+//! character. Cells outside the print area or in hidden rows/columns do not
+//! trigger this error because they are not printed.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::address::CellAddr;
+use crate::date::ExcelDate;
+use crate::format::HorizontalAlignment;
+use crate::model::{Sheet, Workbook};
+use crate::value::CellValue;
+
+/// Charset used to decode CSV bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceEncoding {
+    /// UTF-8 without a byte-order mark.
+    Utf8,
+    /// UTF-8 with a stripped `EF BB BF` byte-order mark.
+    Utf8Bom,
+    /// UTF-16 little-endian with a stripped BOM.
+    Utf16Le,
+    /// UTF-16 big-endian with a stripped BOM.
+    Utf16Be,
+}
+
+/// Classification of one CSV diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsvDiagnosticKind {
+    /// Malformed CSV syntax other than the specific variants below.
+    Syntax,
+    /// A quoted field reached end of input without its closing quote.
+    UnterminatedQuote,
+    /// A quote appeared inside an unquoted field.
+    QuoteInUnquotedField,
+    /// Text followed a closing quote before a delimiter or record end.
+    UnexpectedCharacter,
+    /// Input bytes could not be decoded with the detected encoding.
+    Encoding,
+    /// A record has a different field count from the first record.
+    RaggedRow,
+    /// A record exceeded the configured column bound.
+    ColumnLimit,
+    /// The input exceeded the configured row bound.
+    RowLimit,
+    /// A field exceeded the configured character bound.
+    FieldLimit,
+    /// The input bytes exceeded the configured byte bound.
+    InputTooLarge,
+    /// A declared column type could not parse a field.
+    TypeConversion,
+    /// A field contained a character XML 1.0 cannot represent.
+    InvalidCharacter,
+}
+
+/// Structured CSV error/diagnostic with 1-based row and column (0 means the
+/// input as a whole).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvDiagnostic {
+    /// 1-based physical row (record) number, or 0 for whole-input errors.
+    pub row: usize,
+    /// 1-based field number within the row, or 0 for whole-input errors.
+    pub column: usize,
+    /// Machine-readable diagnostic class.
+    pub kind: CsvDiagnosticKind,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+impl fmt::Display for CsvDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.row == 0 && self.column == 0 {
+            write!(f, "CSV input: {}", self.message)
+        } else {
+            write!(
+                f,
+                "CSV row {}, column {}: {}",
+                self.row, self.column, self.message
+            )
+        }
+    }
+}
+
+/// Error returned by the C08 import and PDF functions.
+#[derive(Debug)]
+pub enum PrintPdfError {
+    /// Structured CSV syntax, limit or type diagnostic.
+    Csv(CsvDiagnostic),
+    /// Invalid option, range or workbook input.
+    Invalid(String),
+    /// Well-formed input outside this module's supported profile.
+    Unsupported(String),
+    /// The input contains a character the pure-crate PDF font cannot encode.
+    UnsupportedText {
+        /// Worksheet being printed.
+        sheet: String,
+        /// Cell containing the character; `None` for header/footer text.
+        cell: Option<CellAddr>,
+        /// The first unsupported character.
+        character: char,
+    },
+    /// A configured row/column/page/cell bound was exceeded.
+    LimitExceeded(String),
+    /// A print layout configuration is internally inconsistent.
+    Layout(String),
+    /// The PDF object writer detected an internal inconsistency.
+    Pdf(String),
+    /// The destination already exists or conflicts with current state.
+    Conflict(String),
+    /// Filesystem failure while saving a PDF.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for PrintPdfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Csv(diagnostic) => write!(f, "{diagnostic}"),
+            Self::Invalid(message) => write!(f, "invalid print/import input: {message}"),
+            Self::Unsupported(message) => {
+                write!(
+                    f,
+                    "unsupported print/import content (keep the original): {message}"
+                )
+            }
+            Self::UnsupportedText {
+                sheet,
+                cell,
+                character,
+            } => {
+                let location = match cell {
+                    Some(address) => format!("cell {address}"),
+                    None => "header/footer text".to_owned(),
+                };
+                write!(
+                    f,
+                    "unsupported PDF text: character U+{:04X} ({character:?}) in sheet {sheet:?}, {location}: \
+                     the pure-crate PDF writer uses standard Helvetica WinAnsi encoding and does not embed \
+                     CJK or other non-WinAnsi fonts",
+                    u32::from(*character)
+                )
+            }
+            Self::LimitExceeded(message) => write!(f, "print/import limit exceeded: {message}"),
+            Self::Layout(message) => write!(f, "print layout error: {message}"),
+            Self::Pdf(message) => write!(f, "PDF writer error: {message}"),
+            Self::Conflict(message) => write!(f, "PDF save conflict: {message}"),
+            Self::Io(error) => write!(f, "PDF I/O error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PrintPdfError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for PrintPdfError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<crate::error::Error> for PrintPdfError {
+    fn from(error: crate::error::Error) -> Self {
+        match error {
+            crate::error::Error::Invalid(message) => Self::Invalid(message),
+            crate::error::Error::Unsupported(message) => Self::Unsupported(message),
+            crate::error::Error::LimitExceeded(message) => Self::LimitExceeded(message),
+            crate::error::Error::Conflict(message) => Self::Conflict(message),
+            crate::error::Error::Io(error) => Self::Io(error),
+        }
+    }
+}
+
+fn csv_diagnostic(
+    row: usize,
+    column: usize,
+    kind: CsvDiagnosticKind,
+    message: impl Into<String>,
+) -> PrintPdfError {
+    PrintPdfError::Csv(CsvDiagnostic {
+        row,
+        column,
+        kind,
+        message: message.into(),
+    })
+}
+
+/// Explicit column type for CSV import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnType {
+    /// Infer per cell (numbers, strict ISO dates, otherwise text).
+    Auto,
+    /// Always keep the field as literal text, including leading zeros.
+    Text,
+    /// Parse a finite decimal number; leading zeros are numeric here.
+    Number,
+    /// Parse an exact-safe integer (`|n| <= 2^53 - 1`).
+    Integer,
+    /// Parse `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS` / `T` datetime.
+    Date,
+    /// Parse ASCII `true`/`false` case-insensitively.
+    Boolean,
+}
+
+/// Per-cell classification produced by CSV import.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CellKind {
+    /// Empty field.
+    Empty,
+    /// Literal text.
+    Text,
+    /// Integer number.
+    Integer,
+    /// Non-integer decimal number or exponent form.
+    Decimal,
+    /// ISO date/datetime converted to an Excel 1900 serial.
+    Date,
+    /// Boolean literal.
+    Boolean,
+    /// Formula (only when formula import was explicitly enabled).
+    Formula,
+}
+
+impl CellKind {
+    fn into_column_kind(self) -> ColumnKind {
+        match self {
+            Self::Empty => ColumnKind::Empty,
+            Self::Text => ColumnKind::Text,
+            Self::Integer => ColumnKind::Integer,
+            Self::Decimal => ColumnKind::Decimal,
+            Self::Date => ColumnKind::Date,
+            Self::Boolean => ColumnKind::Boolean,
+            Self::Formula => ColumnKind::Formula,
+        }
+    }
+}
+
+/// Inferred summary type of a whole column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// No non-empty cells.
+    Empty,
+    /// All non-empty cells are text.
+    Text,
+    /// All non-empty cells are integers.
+    Integer,
+    /// Numeric mix of integers and decimals.
+    Decimal,
+    /// All non-empty cells are dates.
+    Date,
+    /// All non-empty cells are booleans.
+    Boolean,
+    /// All non-empty cells are formulas.
+    Formula,
+    /// More than one non-numeric category is present.
+    Mixed,
+}
+
+/// One imported CSV cell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedCell {
+    /// Exact field text after CSV unquoting and line-ending normalization.
+    pub raw: String,
+    /// Literal value; `Empty` for formula cells.
+    pub value: CellValue,
+    /// Full formula including the leading `=` when formula import is enabled.
+    pub formula: Option<String>,
+    /// Cell classification.
+    pub kind: CellKind,
+}
+
+/// One imported CSV data row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedRow {
+    /// 1-based physical CSV row number (header row included in the count).
+    pub source_row: usize,
+    /// Cells in column order.
+    pub cells: Vec<ImportedCell>,
+}
+
+/// Per-column preview for the import UI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnPreview {
+    /// Zero-based column index.
+    pub index: usize,
+    /// Header text (or generated `Column N` when there is no header row).
+    pub header: String,
+    /// Declared import type for this column.
+    pub declared_type: ColumnType,
+    /// Inferred summary type over data rows.
+    pub inferred: ColumnKind,
+    /// Number of non-empty data cells.
+    pub non_empty: usize,
+    /// Number of cells whose numeric-looking leading zeros were preserved as text.
+    pub leading_zeros_preserved: usize,
+    /// Number of cells kept as literal text despite a formula-like prefix.
+    pub formula_text_cells: usize,
+    /// Up to three raw sample values from data rows.
+    pub samples: Vec<String>,
+}
+
+/// Kind of non-fatal import warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportWarningKind {
+    /// A leading `=` was kept as literal text because formulas are disabled.
+    FormulaInjectionDisabled,
+    /// A formula-injection-like prefix (`+`, `-`, `@`, whitespace/tab tricks)
+    /// was kept as literal text.
+    FormulaInjectionRisk,
+    /// A canonical integer was too large for exact spreadsheet precision and
+    /// was preserved as text instead of being rounded.
+    NumberKeptAsText,
+}
+
+/// Non-fatal import warning with physical row and 1-based column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportWarning {
+    /// 1-based physical CSV row number.
+    pub row: usize,
+    /// 1-based column number.
+    pub column: usize,
+    /// Machine-readable warning class.
+    pub kind: ImportWarningKind,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+/// Result of parsing and typing a CSV/detail input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsvImport {
+    /// Delimiter byte used to parse the input.
+    pub delimiter: u8,
+    /// Detected input encoding.
+    pub encoding: SourceEncoding,
+    /// Whether the first record was treated as a header row.
+    pub has_header: bool,
+    /// Header labels (generated `Column N` when `has_header` is false).
+    pub headers: Vec<String>,
+    /// Data rows.
+    pub rows: Vec<ImportedRow>,
+    /// Per-column preview.
+    pub columns: Vec<ColumnPreview>,
+    /// Non-fatal warnings in row-major order.
+    pub warnings: Vec<ImportWarning>,
+}
+
+impl CsvImport {
+    /// Number of data columns.
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Number of data rows (header excluded).
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Convert the import into a single-sheet workbook positioned at A1.
+    ///
+    /// Header cells (when present) are plain text on row 1; data starts on row
+    /// 2 when a header exists and row 1 otherwise. Formula cells are stored
+    /// through [`Workbook::set_formula`] only when formula import was enabled.
+    pub fn to_workbook(&self, sheet_name: &str) -> Result<Workbook, PrintPdfError> {
+        let mut workbook = Workbook::with_sheet_name(sheet_name)?;
+        let header_rows = if self.has_header { 1u32 } else { 0u32 };
+        if self.has_header {
+            for (index, header) in self.headers.iter().enumerate() {
+                if header.is_empty() {
+                    continue;
+                }
+                let column = u32::try_from(index + 1)
+                    .map_err(|_| PrintPdfError::LimitExceeded("column overflow".to_owned()))?;
+                let address = CellAddr::new(1, column)?;
+                workbook.set_cell_value(0, address, CellValue::Text(header.clone()))?;
+            }
+        }
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let raw_row = u32::try_from(row_index + 1)
+                .map_err(|_| PrintPdfError::LimitExceeded("row overflow".to_owned()))?;
+            let row_number = raw_row
+                .checked_add(header_rows)
+                .ok_or_else(|| PrintPdfError::LimitExceeded("row overflow".to_owned()))?;
+            if row_number > CellAddr::MAX_ROW {
+                return Err(PrintPdfError::LimitExceeded(format!(
+                    "row {row_number} is outside the Excel grid"
+                )));
+            }
+            for (column_index, cell) in row.cells.iter().enumerate() {
+                let column = u32::try_from(column_index + 1)
+                    .map_err(|_| PrintPdfError::LimitExceeded("column overflow".to_owned()))?;
+                if column > CellAddr::MAX_COLUMN {
+                    return Err(PrintPdfError::LimitExceeded(format!(
+                        "column {column} is outside the Excel grid"
+                    )));
+                }
+                if cell.value.is_empty() && cell.formula.is_none() {
+                    continue;
+                }
+                let address = CellAddr::new(row_number, column)?;
+                if let Some(formula) = &cell.formula {
+                    workbook.set_formula(0, address, formula)?;
+                } else {
+                    workbook.set_cell_value(0, address, cell.value.clone())?;
+                }
+            }
+        }
+        Ok(workbook)
+    }
+}
+
+/// Options for [`parse_csv`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsvOptions {
+    /// Single-byte delimiter (for example `,`, `;` or tab).
+    pub delimiter: u8,
+    /// Treat the first record as header labels.
+    pub has_header: bool,
+    /// Allow records with differing field counts; missing fields become empty
+    /// cells and extra fields create generated columns.
+    pub allow_ragged: bool,
+    /// Convert fields starting with `=` into formulas. When false (default)
+    /// they stay literal text and a warning is recorded.
+    pub allow_formulas: bool,
+    /// Maximum number of data rows (header excluded).
+    pub max_rows: usize,
+    /// Maximum number of columns in any record.
+    pub max_columns: usize,
+    /// Maximum number of Unicode scalar values in one field.
+    pub max_field_chars: usize,
+    /// Maximum input size in bytes before decoding.
+    pub max_input_bytes: usize,
+    /// Explicit per-column types; columns beyond the list use
+    /// [`ColumnType::Auto`].
+    pub column_types: Vec<ColumnType>,
+}
+
+impl CsvOptions {
+    /// Build options with an explicit delimiter and conservative defaults.
+    pub fn new(delimiter: u8) -> Result<Self, PrintPdfError> {
+        let options = Self {
+            delimiter,
+            has_header: true,
+            allow_ragged: false,
+            allow_formulas: false,
+            max_rows: 10_000,
+            max_columns: 1_000,
+            max_field_chars: 32_767,
+            max_input_bytes: 64 * 1024 * 1024,
+            column_types: Vec::new(),
+        };
+        validate_csv_options(&options)?;
+        Ok(options)
+    }
+
+    /// Comma-delimited options.
+    pub fn comma() -> Self {
+        Self::new(b',').unwrap_or_else(|_| Self::fallback(b','))
+    }
+
+    /// Semicolon-delimited options.
+    pub fn semicolon() -> Self {
+        Self::new(b';').unwrap_or_else(|_| Self::fallback(b';'))
+    }
+
+    /// Tab-delimited options.
+    pub fn tab() -> Self {
+        Self::new(b'\t').unwrap_or_else(|_| Self::fallback(b'\t'))
+    }
+
+    fn fallback(delimiter: u8) -> Self {
+        Self {
+            delimiter,
+            has_header: true,
+            allow_ragged: false,
+            allow_formulas: false,
+            max_rows: 10_000,
+            max_columns: 1_000,
+            max_field_chars: 32_767,
+            max_input_bytes: 64 * 1024 * 1024,
+            column_types: Vec::new(),
+        }
+    }
+
+    /// Set whether the first record is a header row.
+    pub fn with_header(mut self, has_header: bool) -> Self {
+        self.has_header = has_header;
+        self
+    }
+
+    /// Set whether ragged records are accepted.
+    pub fn with_allow_ragged(mut self, allow_ragged: bool) -> Self {
+        self.allow_ragged = allow_ragged;
+        self
+    }
+
+    /// Set whether leading `=` fields import as formulas.
+    pub fn with_allow_formulas(mut self, allow_formulas: bool) -> Self {
+        self.allow_formulas = allow_formulas;
+        self
+    }
+
+    /// Set explicit per-column types.
+    pub fn with_column_types(mut self, column_types: Vec<ColumnType>) -> Self {
+        self.column_types = column_types;
+        self
+    }
+}
+
+fn validate_csv_options(options: &CsvOptions) -> Result<(), PrintPdfError> {
+    let delimiter = options.delimiter;
+    let ascii_printable = (0x21..=0x7E).contains(&delimiter) && delimiter != b'"';
+    let allowed_tab = delimiter == b'\t';
+    if !ascii_printable && !allowed_tab {
+        return Err(PrintPdfError::Invalid(format!(
+            "CSV delimiter 0x{delimiter:02X} must be a visible ASCII byte (not a double quote) or tab"
+        )));
+    }
+    if options.max_rows == 0 {
+        return Err(PrintPdfError::Invalid(
+            "max_rows must be at least 1".to_owned(),
+        ));
+    }
+    if options.max_columns == 0 {
+        return Err(PrintPdfError::Invalid(
+            "max_columns must be at least 1".to_owned(),
+        ));
+    }
+    if options.max_field_chars == 0 {
+        return Err(PrintPdfError::Invalid(
+            "max_field_chars must be at least 1".to_owned(),
+        ));
+    }
+    if options.max_input_bytes == 0 {
+        return Err(PrintPdfError::Invalid(
+            "max_input_bytes must be at least 1".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn line_column_from_prefix(text: &str) -> (usize, usize) {
+    let row = text.matches('\n').count() + 1;
+    let column = text
+        .rsplit('\n')
+        .next()
+        .map(|tail| tail.chars().count() + 1)
+        .unwrap_or(1);
+    (row, column)
+}
+
+fn decode_input(
+    bytes: &[u8],
+    max_input_bytes: usize,
+) -> Result<(String, SourceEncoding), PrintPdfError> {
+    if bytes.len() > max_input_bytes {
+        return Err(csv_diagnostic(
+            0,
+            0,
+            CsvDiagnosticKind::InputTooLarge,
+            format!(
+                "input is {} bytes; limit is {max_input_bytes} bytes",
+                bytes.len()
+            ),
+        ));
+    }
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+    {
+        return Err(csv_diagnostic(
+            0,
+            0,
+            CsvDiagnosticKind::Encoding,
+            "UTF-32 input is not supported; use UTF-8 or UTF-16 with a BOM",
+        ));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        let text = decode_utf8(rest)?;
+        return Ok((text, SourceEncoding::Utf8Bom));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let text = decode_utf16(rest, true)?;
+        return Ok((text, SourceEncoding::Utf16Le));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let text = decode_utf16(rest, false)?;
+        return Ok((text, SourceEncoding::Utf16Be));
+    }
+    let text = decode_utf8(bytes)?;
+    Ok((text, SourceEncoding::Utf8))
+}
+
+fn decode_utf8(bytes: &[u8]) -> Result<String, PrintPdfError> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(error) => {
+            let valid = bytes
+                .get(..error.valid_up_to())
+                .and_then(|prefix| std::str::from_utf8(prefix).ok())
+                .unwrap_or("");
+            let (row, column) = line_column_from_prefix(valid);
+            Err(csv_diagnostic(
+                row,
+                column,
+                CsvDiagnosticKind::Encoding,
+                format!(
+                    "invalid UTF-8 at byte {}; provide UTF-8 or a UTF-16 BOM input",
+                    error.valid_up_to()
+                ),
+            ))
+        }
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, PrintPdfError> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(csv_diagnostic(
+            0,
+            0,
+            CsvDiagnosticKind::Encoding,
+            format!(
+                "UTF-16 input has an odd byte length ({}) after its BOM",
+                bytes.len()
+            ),
+        ));
+    }
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let unit = if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        };
+        units.push(unit);
+    }
+    let mut text = String::new();
+    for decoded in char::decode_utf16(units) {
+        match decoded {
+            Ok(character) => text.push(character),
+            Err(error) => {
+                let (row, column) = line_column_from_prefix(&text);
+                return Err(csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::Encoding,
+                    format!(
+                        "unpaired UTF-16 surrogate 0x{:04X}",
+                        error.unpaired_surrogate()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Terminator {
+    Delimiter,
+    Newline,
+    Eof,
+}
+
+fn validate_field_text(
+    text: &str,
+    row: usize,
+    column: usize,
+    options: &CsvOptions,
+) -> Result<(), PrintPdfError> {
+    if text.chars().count() > options.max_field_chars {
+        return Err(csv_diagnostic(
+            row,
+            column,
+            CsvDiagnosticKind::FieldLimit,
+            format!(
+                "field has {} characters; limit is {}",
+                text.chars().count(),
+                options.max_field_chars
+            ),
+        ));
+    }
+    for character in text.chars() {
+        let code = u32::from(character);
+        let xml_safe = matches!(character, '\t' | '\n' | '\r')
+            || matches!(code, 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+        if !xml_safe {
+            return Err(csv_diagnostic(
+                row,
+                column,
+                CsvDiagnosticKind::InvalidCharacter,
+                format!("field contains unsupported character U+{code:04X}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_field(
+    bytes: &[u8],
+    index: &mut usize,
+    options: &CsvOptions,
+    row: usize,
+    column: usize,
+) -> Result<(String, Terminator), PrintPdfError> {
+    let delimiter = options.delimiter;
+    let mut out: Vec<u8> = Vec::new();
+    let terminator;
+    if *index >= bytes.len() {
+        terminator = Terminator::Eof;
+    } else if bytes[*index] == b'"' {
+        *index += 1;
+        loop {
+            if *index >= bytes.len() {
+                return Err(csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::UnterminatedQuote,
+                    "quoted field is missing its closing quote",
+                ));
+            }
+            let byte = bytes[*index];
+            match byte {
+                b'"' => {
+                    if bytes.get(*index + 1).copied() == Some(b'"') {
+                        out.push(b'"');
+                        *index += 2;
+                    } else {
+                        *index += 1;
+                        break;
+                    }
+                }
+                b'\r' => {
+                    *index += 1;
+                    if bytes.get(*index).copied() == Some(b'\n') {
+                        *index += 1;
+                    }
+                    out.push(b'\n');
+                }
+                b'\n' => {
+                    out.push(b'\n');
+                    *index += 1;
+                }
+                other => {
+                    out.push(other);
+                    *index += 1;
+                }
+            }
+        }
+        if *index >= bytes.len() {
+            terminator = Terminator::Eof;
+        } else {
+            match bytes[*index] {
+                byte if byte == delimiter => {
+                    *index += 1;
+                    terminator = Terminator::Delimiter;
+                }
+                b'\r' => {
+                    *index += 1;
+                    if bytes.get(*index).copied() == Some(b'\n') {
+                        *index += 1;
+                    }
+                    terminator = Terminator::Newline;
+                }
+                b'\n' => {
+                    *index += 1;
+                    terminator = Terminator::Newline;
+                }
+                other => {
+                    return Err(csv_diagnostic(
+                        row,
+                        column,
+                        CsvDiagnosticKind::UnexpectedCharacter,
+                        format!(
+                            "unexpected character {:?} after closing quote",
+                            char::from(other)
+                        ),
+                    ));
+                }
+            }
+        }
+    } else {
+        loop {
+            if *index >= bytes.len() {
+                terminator = Terminator::Eof;
+                break;
+            }
+            let byte = bytes[*index];
+            if byte == delimiter {
+                *index += 1;
+                terminator = Terminator::Delimiter;
+                break;
+            }
+            if byte == b'\r' {
+                *index += 1;
+                if bytes.get(*index).copied() == Some(b'\n') {
+                    *index += 1;
+                }
+                terminator = Terminator::Newline;
+                break;
+            }
+            if byte == b'\n' {
+                *index += 1;
+                terminator = Terminator::Newline;
+                break;
+            }
+            if byte == b'"' {
+                return Err(csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::QuoteInUnquotedField,
+                    "quote character inside an unquoted field; quote the field and double internal quotes",
+                ));
+            }
+            out.push(byte);
+            *index += 1;
+        }
+    }
+    let text = String::from_utf8(out).map_err(|_| {
+        csv_diagnostic(
+            row,
+            column,
+            CsvDiagnosticKind::Encoding,
+            "field bytes are not valid UTF-8",
+        )
+    })?;
+    validate_field_text(&text, row, column, options)?;
+    Ok((text, terminator))
+}
+
+fn parse_csv_records(
+    text: &str,
+    options: &CsvOptions,
+    max_records: usize,
+) -> Result<Vec<Vec<String>>, PrintPdfError> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut records: Vec<Vec<String>> = Vec::new();
+    while index < bytes.len() {
+        let row = records.len() + 1;
+        let mut fields: Vec<String> = Vec::new();
+        loop {
+            let column = fields.len() + 1;
+            if column > options.max_columns {
+                return Err(csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::ColumnLimit,
+                    format!("record has more than {} columns", options.max_columns),
+                ));
+            }
+            let (field, terminator) = parse_field(bytes, &mut index, options, row, column)?;
+            fields.push(field);
+            match terminator {
+                Terminator::Delimiter => continue,
+                Terminator::Newline => break,
+                Terminator::Eof => break,
+            }
+        }
+        records.push(fields);
+        if records.len() > max_records {
+            return Err(csv_diagnostic(
+                row,
+                1,
+                CsvDiagnosticKind::RowLimit,
+                format!("data row limit of {} exceeded", options.max_rows),
+            ));
+        }
+        // A trailing newline is not followed by an extra empty record.
+        if index >= bytes.len() {
+            break;
+        }
+    }
+    Ok(records)
+}
+
+fn is_leading_zero_number(raw: &str) -> bool {
+    matches!(parse_numeric_text(raw), NumericText::LeadingZero)
+}
+
+fn parse_numeric_text(raw: &str) -> NumericText {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return NumericText::NotNumber;
+    }
+    let mut index = 0usize;
+    if bytes[0] == b'-' {
+        index = 1;
+    }
+    let digit_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digit_start {
+        return NumericText::NotNumber;
+    }
+    let integer_digits = &bytes[digit_start..index];
+    let has_fraction = index < bytes.len() && bytes[index] == b'.';
+    if has_fraction {
+        index += 1;
+        let fraction_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == fraction_start {
+            return NumericText::NotNumber;
+        }
+    }
+    let mut has_exponent = false;
+    if index < bytes.len() && (bytes[index] == b'e' || bytes[index] == b'E') {
+        has_exponent = true;
+        index += 1;
+        if index < bytes.len() && (bytes[index] == b'+' || bytes[index] == b'-') {
+            index += 1;
+        }
+        let exponent_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == exponent_start {
+            return NumericText::NotNumber;
+        }
+    }
+    if index != bytes.len() {
+        return NumericText::NotNumber;
+    }
+    if integer_digits.len() > 1 && integer_digits[0] == b'0' {
+        return NumericText::LeadingZero;
+    }
+    if !has_fraction && !has_exponent {
+        let parsed = match raw.parse::<i64>() {
+            Ok(value) => value,
+            Err(_) => return NumericText::PrecisionLost,
+        };
+        if parsed.unsigned_abs() > SAFE_INTEGER_LIMIT {
+            return NumericText::PrecisionLost;
+        }
+        return NumericText::Integer(parsed);
+    }
+    match raw.parse::<f64>() {
+        Ok(value) if value.is_finite() => NumericText::Decimal(value),
+        _ => NumericText::PrecisionLost,
+    }
+}
+
+const SAFE_INTEGER_LIMIT: u64 = 9_007_199_254_740_991;
+const MAX_FORMULA_CHARS: usize = 8_192;
+
+enum NumericText {
+    NotNumber,
+    LeadingZero,
+    PrecisionLost,
+    Integer(i64),
+    Decimal(f64),
+}
+
+fn parse_iso_date(raw: &str) -> Option<ExcelDate> {
+    let bytes = raw.as_bytes();
+    let parse_digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = bytes.get(range)?;
+        if !slice.iter().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let text = std::str::from_utf8(slice).ok()?;
+        text.parse::<u32>().ok()
+    };
+    if bytes.len() < 10 {
+        return None;
+    }
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year = parse_digits(0..4)?;
+    let month = parse_digits(5..7)?;
+    let day = parse_digits(8..10)?;
+    let year = i32::try_from(year).ok()?;
+    if bytes.len() == 10 {
+        return ExcelDate::from_ymd(year, month, day).ok();
+    }
+    if bytes.len() == 19 {
+        let separator = bytes.get(10).copied()?;
+        if separator != b' ' && separator != b'T' {
+            return None;
+        }
+        if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
+            return None;
+        }
+        let hour = parse_digits(11..13)?;
+        let minute = parse_digits(14..16)?;
+        let second = parse_digits(17..19)?;
+        return ExcelDate::from_ymd_hms(year, month, day, hour, minute, second).ok();
+    }
+    None
+}
+
+fn is_suspicious_literal(raw: &str) -> bool {
+    if raw.starts_with('\t') {
+        return true;
+    }
+    let trimmed = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+    matches!(trimmed.chars().next(), Some('=' | '+' | '-' | '@'))
+}
+
+fn literal_text_warning(raw: &str, allow_formulas: bool) -> Option<(ImportWarningKind, String)> {
+    if raw.starts_with('=') && !allow_formulas {
+        return Some((
+            ImportWarningKind::FormulaInjectionDisabled,
+            "leading '=' kept as literal text because formula import is not enabled".to_owned(),
+        ));
+    }
+    if is_suspicious_literal(raw) {
+        return Some((
+            ImportWarningKind::FormulaInjectionRisk,
+            "formula-injection-like prefix kept as literal text".to_owned(),
+        ));
+    }
+    None
+}
+
+fn classify_cell(
+    raw: &str,
+    column_type: ColumnType,
+    allow_formulas: bool,
+    row: usize,
+    column: usize,
+) -> Result<(ImportedCell, Option<(ImportWarningKind, String)>), PrintPdfError> {
+    if raw.is_empty() {
+        return Ok((
+            ImportedCell {
+                raw: String::new(),
+                value: CellValue::Empty,
+                formula: None,
+                kind: CellKind::Empty,
+            },
+            None,
+        ));
+    }
+    let text_cell = |warning: Option<(ImportWarningKind, String)>| {
+        Ok((
+            ImportedCell {
+                raw: raw.to_owned(),
+                value: CellValue::Text(raw.to_owned()),
+                formula: None,
+                kind: CellKind::Text,
+            },
+            warning,
+        ))
+    };
+    match column_type {
+        ColumnType::Text => {
+            return text_cell(literal_text_warning(raw, allow_formulas));
+        }
+        ColumnType::Number => {
+            let trimmed = raw.trim();
+            let value = match trimmed.parse::<f64>() {
+                Ok(value) if value.is_finite() => value,
+                _ => {
+                    return Err(csv_diagnostic(
+                        row,
+                        column,
+                        CsvDiagnosticKind::TypeConversion,
+                        format!("cannot parse {raw:?} as a finite number"),
+                    ));
+                }
+            };
+            let kind = if trimmed.contains(['.', 'e', 'E']) {
+                CellKind::Decimal
+            } else {
+                CellKind::Integer
+            };
+            return Ok((
+                ImportedCell {
+                    raw: raw.to_owned(),
+                    value: CellValue::Number(value),
+                    formula: None,
+                    kind,
+                },
+                None,
+            ));
+        }
+        ColumnType::Integer => {
+            let trimmed = raw.trim();
+            let parsed = match trimmed.parse::<i64>() {
+                Ok(value) => value,
+                Err(_) => {
+                    return Err(csv_diagnostic(
+                        row,
+                        column,
+                        CsvDiagnosticKind::TypeConversion,
+                        format!("cannot parse {raw:?} as an integer"),
+                    ));
+                }
+            };
+            if parsed.unsigned_abs() > SAFE_INTEGER_LIMIT {
+                return Err(csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::TypeConversion,
+                    format!(
+                        "integer {parsed} exceeds exact spreadsheet integer precision (2^53 - 1)"
+                    ),
+                ));
+            }
+            return Ok((
+                ImportedCell {
+                    raw: raw.to_owned(),
+                    value: CellValue::Number(parsed as f64),
+                    formula: None,
+                    kind: CellKind::Integer,
+                },
+                None,
+            ));
+        }
+        ColumnType::Date => {
+            let date = parse_iso_date(raw.trim()).ok_or_else(|| {
+                csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::TypeConversion,
+                    format!(
+                        "cannot parse {raw:?} as an ISO date (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)"
+                    ),
+                )
+            })?;
+            return Ok((
+                ImportedCell {
+                    raw: raw.to_owned(),
+                    value: CellValue::Date(date),
+                    formula: None,
+                    kind: CellKind::Date,
+                },
+                None,
+            ));
+        }
+        ColumnType::Boolean => {
+            let trimmed = raw.trim();
+            let value = if trimmed.eq_ignore_ascii_case("true") {
+                true
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                false
+            } else {
+                return Err(csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::TypeConversion,
+                    format!("cannot parse {raw:?} as a boolean (true/false)"),
+                ));
+            };
+            return Ok((
+                ImportedCell {
+                    raw: raw.to_owned(),
+                    value: CellValue::Boolean(value),
+                    formula: None,
+                    kind: CellKind::Boolean,
+                },
+                None,
+            ));
+        }
+        ColumnType::Auto => {}
+    }
+
+    if allow_formulas && raw.starts_with('=') {
+        if raw[1..].trim().is_empty() {
+            return Err(csv_diagnostic(
+                row,
+                column,
+                CsvDiagnosticKind::TypeConversion,
+                "formula is empty after the leading '='",
+            ));
+        }
+        if raw.chars().count() > MAX_FORMULA_CHARS {
+            return Err(csv_diagnostic(
+                row,
+                column,
+                CsvDiagnosticKind::TypeConversion,
+                format!("formula exceeds {MAX_FORMULA_CHARS} characters"),
+            ));
+        }
+        return Ok((
+            ImportedCell {
+                raw: raw.to_owned(),
+                value: CellValue::Empty,
+                formula: Some(raw.to_owned()),
+                kind: CellKind::Formula,
+            },
+            None,
+        ));
+    }
+    if let Some(date) = parse_iso_date(raw) {
+        return Ok((
+            ImportedCell {
+                raw: raw.to_owned(),
+                value: CellValue::Date(date),
+                formula: None,
+                kind: CellKind::Date,
+            },
+            None,
+        ));
+    }
+    match parse_numeric_text(raw) {
+        NumericText::Integer(value) => {
+            return Ok((
+                ImportedCell {
+                    raw: raw.to_owned(),
+                    value: CellValue::Number(value as f64),
+                    formula: None,
+                    kind: CellKind::Integer,
+                },
+                None,
+            ));
+        }
+        NumericText::Decimal(value) => {
+            return Ok((
+                ImportedCell {
+                    raw: raw.to_owned(),
+                    value: CellValue::Number(value),
+                    formula: None,
+                    kind: CellKind::Decimal,
+                },
+                None,
+            ));
+        }
+        NumericText::LeadingZero => {
+            return text_cell(literal_text_warning(raw, allow_formulas));
+        }
+        NumericText::PrecisionLost => {
+            return Ok((
+                ImportedCell {
+                    raw: raw.to_owned(),
+                    value: CellValue::Text(raw.to_owned()),
+                    formula: None,
+                    kind: CellKind::Text,
+                },
+                Some((
+                    ImportWarningKind::NumberKeptAsText,
+                    "numeric text exceeds exact spreadsheet precision and is kept as text"
+                        .to_owned(),
+                )),
+            ));
+        }
+        NumericText::NotNumber => {}
+    }
+    text_cell(literal_text_warning(raw, allow_formulas))
+}
+
+/// Parse CSV/detail bytes into a typed, previewable [`CsvImport`].
+pub fn parse_csv(bytes: &[u8], options: &CsvOptions) -> Result<CsvImport, PrintPdfError> {
+    validate_csv_options(options)?;
+    let (text, encoding) = decode_input(bytes, options.max_input_bytes)?;
+    let header_extra = usize::from(options.has_header);
+    let max_records = options
+        .max_rows
+        .checked_add(header_extra)
+        .ok_or_else(|| PrintPdfError::LimitExceeded("CSV row limit overflow".to_owned()))?;
+    let records = parse_csv_records(&text, options, max_records)?;
+
+    if !options.allow_ragged {
+        let expected = records.first().map(Vec::len).unwrap_or(0);
+        for (index, record) in records.iter().enumerate() {
+            if record.len() != expected {
+                let row = index + 1;
+                let column = if record.len() > expected {
+                    expected + 1
+                } else {
+                    record.len() + 1
+                };
+                return Err(csv_diagnostic(
+                    row,
+                    column,
+                    CsvDiagnosticKind::RaggedRow,
+                    format!(
+                        "record has {} fields; expected {expected} fields (enable allow_ragged to pad)",
+                        record.len()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let column_count = records.iter().map(Vec::len).max().unwrap_or(0);
+    let header_record: Vec<String> = if options.has_header {
+        records.first().cloned().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let data_records: &[Vec<String>] = if options.has_header {
+        records.get(1..).unwrap_or(&[])
+    } else {
+        &records
+    };
+    let mut headers = Vec::with_capacity(column_count);
+    for index in 0..column_count {
+        if options.has_header {
+            headers.push(header_record.get(index).cloned().unwrap_or_default());
+        } else {
+            headers.push(format!("Column {}", index + 1));
+        }
+    }
+
+    let mut warnings: Vec<ImportWarning> = Vec::new();
+    let mut rows: Vec<ImportedRow> = Vec::with_capacity(data_records.len());
+    for (data_index, record) in data_records.iter().enumerate() {
+        let physical_row = data_index + 1 + header_extra;
+        let mut cells = Vec::with_capacity(column_count);
+        for column_index in 0..column_count {
+            let raw = record.get(column_index).cloned().unwrap_or_default();
+            let column_type = options
+                .column_types
+                .get(column_index)
+                .copied()
+                .unwrap_or(ColumnType::Auto);
+            let (cell, warning) = classify_cell(
+                &raw,
+                column_type,
+                options.allow_formulas,
+                physical_row,
+                column_index + 1,
+            )?;
+            if let Some((kind, message)) = warning {
+                warnings.push(ImportWarning {
+                    row: physical_row,
+                    column: column_index + 1,
+                    kind,
+                    message,
+                });
+            }
+            cells.push(cell);
+        }
+        rows.push(ImportedRow {
+            source_row: physical_row,
+            cells,
+        });
+    }
+
+    let mut columns = Vec::with_capacity(column_count);
+    for (column_index, header) in headers.iter().enumerate() {
+        let declared_type = options
+            .column_types
+            .get(column_index)
+            .copied()
+            .unwrap_or(ColumnType::Auto);
+        let mut non_empty = 0usize;
+        let mut leading_zeros_preserved = 0usize;
+        let mut formula_text_cells = 0usize;
+        let mut samples: Vec<String> = Vec::new();
+        let mut kinds: BTreeSet<CellKind> = BTreeSet::new();
+        for row in &rows {
+            let Some(cell) = row.cells.get(column_index) else {
+                continue;
+            };
+            if cell.kind != CellKind::Empty {
+                non_empty += 1;
+                kinds.insert(cell.kind);
+                if samples.len() < 3 {
+                    samples.push(cell.raw.clone());
+                }
+            }
+            if cell.kind == CellKind::Text && is_leading_zero_number(&cell.raw) {
+                leading_zeros_preserved += 1;
+            }
+            if cell.kind == CellKind::Text && is_suspicious_literal(&cell.raw) {
+                formula_text_cells += 1;
+            }
+        }
+        let inferred = infer_column_kind(&kinds);
+        columns.push(ColumnPreview {
+            index: column_index,
+            header: if header.is_empty() {
+                format!("Column {}", column_index + 1)
+            } else {
+                header.clone()
+            },
+            declared_type,
+            inferred,
+            non_empty,
+            leading_zeros_preserved,
+            formula_text_cells,
+            samples,
+        });
+    }
+
+    Ok(CsvImport {
+        delimiter: options.delimiter,
+        encoding,
+        has_header: options.has_header,
+        headers,
+        rows,
+        columns,
+        warnings,
+    })
+}
+
+fn infer_column_kind(kinds: &BTreeSet<CellKind>) -> ColumnKind {
+    let mut iter = kinds.iter();
+    let Some(first) = iter.next().copied() else {
+        return ColumnKind::Empty;
+    };
+    let rest: Vec<CellKind> = iter.copied().collect();
+    if rest.is_empty() {
+        return first.into_column_kind();
+    }
+    if matches!(first, CellKind::Integer | CellKind::Decimal)
+        && rest
+            .iter()
+            .all(|kind| matches!(kind, CellKind::Integer | CellKind::Decimal))
+    {
+        return ColumnKind::Decimal;
+    }
+    ColumnKind::Mixed
+}
+
+/// Convenience: parse CSV bytes and convert them into a new workbook sheet.
+pub fn import_csv_to_workbook(
+    bytes: &[u8],
+    options: &CsvOptions,
+    sheet_name: &str,
+) -> Result<Workbook, PrintPdfError> {
+    let imported = parse_csv(bytes, options)?;
+    imported.to_workbook(sheet_name)
+}
+
+/// Inclusive rectangular A1 range used as a print area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRange {
+    start: CellAddr,
+    end: CellAddr,
+}
+
+impl CellRange {
+    /// Build a normalized range from two corners (reversed corners are swapped).
+    pub fn new(start: CellAddr, end: CellAddr) -> Self {
+        let start_row = start.row().min(end.row());
+        let end_row = start.row().max(end.row());
+        let start_column = start.column().min(end.column());
+        let end_column = start.column().max(end.column());
+        Self {
+            start: CellAddr::new(start_row, start_column).unwrap_or(start),
+            end: CellAddr::new(end_row, end_column).unwrap_or(end),
+        }
+    }
+
+    /// Parse `A1:D10` or a single-cell address such as `B2`.
+    pub fn parse(text: &str) -> Result<Self, PrintPdfError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(PrintPdfError::Invalid(
+                "print range must not be empty".to_owned(),
+            ));
+        }
+        let mut parts = trimmed.split(':');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
+        if parts.next().is_some() {
+            return Err(PrintPdfError::Invalid(format!("invalid A1 range {text:?}")));
+        }
+        let start = CellAddr::from_a1(first.trim())
+            .map_err(|_| PrintPdfError::Invalid(format!("invalid A1 range {text:?}")))?;
+        let end = match second {
+            Some(second) => CellAddr::from_a1(second.trim())
+                .map_err(|_| PrintPdfError::Invalid(format!("invalid A1 range {text:?}")))?,
+            None => start,
+        };
+        Ok(Self::new(start, end))
+    }
+
+    /// First corner (top-left after normalization).
+    pub fn start(&self) -> CellAddr {
+        self.start
+    }
+
+    /// Last corner (bottom-right after normalization).
+    pub fn end(&self) -> CellAddr {
+        self.end
+    }
+
+    /// Number of rows in the range.
+    pub fn row_count(&self) -> u64 {
+        u64::from(self.end.row()) - u64::from(self.start.row()) + 1
+    }
+
+    /// Number of columns in the range.
+    pub fn column_count(&self) -> u64 {
+        u64::from(self.end.column()) - u64::from(self.start.column()) + 1
+    }
+
+    /// True when `address` lies inside the range.
+    pub fn contains(&self, address: CellAddr) -> bool {
+        address.row() >= self.start.row()
+            && address.row() <= self.end.row()
+            && address.column() >= self.start.column()
+            && address.column() <= self.end.column()
+    }
+}
+
+/// Paper size for PDF pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaperSize {
+    /// ISO A4 (595.28 x 841.89 pt portrait).
+    A4,
+    /// US Letter (612 x 792 pt portrait).
+    Letter,
+}
+
+impl PaperSize {
+    /// Portrait width and height in PDF points.
+    pub fn dimensions(self) -> (f64, f64) {
+        match self {
+            Self::A4 => (595.28, 841.89),
+            Self::Letter => (612.0, 792.0),
+        }
+    }
+}
+
+/// Page orientation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Orientation {
+    /// Taller than wide.
+    Portrait,
+    /// Wider than tall.
+    Landscape,
+}
+
+/// Page margins in PDF points. `header`/`footer` are the distances from the
+/// page edge to the header/footer baseline and must not exceed `top`/`bottom`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Margins {
+    /// Top content margin.
+    pub top: f64,
+    /// Right content margin.
+    pub right: f64,
+    /// Bottom content margin.
+    pub bottom: f64,
+    /// Left content margin.
+    pub left: f64,
+    /// Distance from the top edge to the header baseline.
+    pub header: f64,
+    /// Distance from the bottom edge to the footer baseline.
+    pub footer: f64,
+}
+
+impl Default for Margins {
+    fn default() -> Self {
+        Self {
+            top: 36.0,
+            right: 36.0,
+            bottom: 36.0,
+            left: 36.0,
+            header: 18.0,
+            footer: 18.0,
+        }
+    }
+}
+
+/// Print scaling mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scaling {
+    /// Fixed percentage (`100.0` = unmodified size).
+    Percent(f64),
+    /// Shrink to at most the given number of pages wide and/or tall.
+    FitToPages {
+        /// Maximum pages across; `None` leaves width unscaled.
+        wide: Option<u32>,
+        /// Maximum pages down; `None` leaves height unscaled.
+        tall: Option<u32>,
+    },
+}
+
+impl Scaling {
+    /// Shrink to at most `wide` pages across.
+    pub fn fit_to_width(wide: u32) -> Self {
+        Self::FitToPages {
+            wide: Some(wide),
+            tall: None,
+        }
+    }
+
+    /// Shrink to at most `tall` pages down.
+    pub fn fit_to_height(tall: u32) -> Self {
+        Self::FitToPages {
+            wide: None,
+            tall: Some(tall),
+        }
+    }
+
+    /// Shrink to at most `wide` pages across and `tall` pages down.
+    pub fn fit_to_pages(wide: u32, tall: u32) -> Self {
+        Self::FitToPages {
+            wide: Some(wide),
+            tall: Some(tall),
+        }
+    }
+}
+
+/// Placement of the `Page X of Y` numbering string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageNumbering {
+    /// No page numbering string.
+    None,
+    /// Right-aligned in the top margin.
+    Header,
+    /// Right-aligned in the bottom margin.
+    Footer,
+}
+
+/// Configuration for [`export_workbook_pdf`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintSettings {
+    /// Sheet name to print (case-insensitive); `None` uses the active sheet.
+    pub sheet_name: Option<String>,
+    /// Paper size.
+    pub paper: PaperSize,
+    /// Portrait or landscape.
+    pub orientation: Orientation,
+    /// Page margins and header/footer baselines in PDF points.
+    pub margins: Margins,
+    /// Explicit print-area rectangle; `None` uses the sheet's used range.
+    pub area: Option<CellRange>,
+    /// Scaling mode.
+    pub scaling: Scaling,
+    /// Rows before which a manual page break occurs (1-based body rows).
+    pub row_breaks: Vec<u32>,
+    /// Columns before which a manual page break occurs (1-based body columns).
+    pub column_breaks: Vec<u32>,
+    /// Inclusive repeated header row range `(first, last)`.
+    pub repeat_rows: Option<(u32, u32)>,
+    /// Inclusive repeated header column range `(first, last)`.
+    pub repeat_columns: Option<(u32, u32)>,
+    /// Page numbering placement.
+    pub page_numbering: PageNumbering,
+    /// Optional top-margin text; supports `{page}`, `{pages}` and `{sheet}`.
+    pub header_template: Option<String>,
+    /// Optional bottom-margin text; supports `{page}`, `{pages}` and `{sheet}`.
+    pub footer_template: Option<String>,
+    /// Draw light cell grid lines.
+    pub show_grid_lines: bool,
+    /// Unscaled column width in points (all columns share this width).
+    pub column_width: f64,
+    /// Unscaled row height in points.
+    pub row_height: f64,
+    /// Unscaled cell font size in points.
+    pub font_size: f64,
+    /// Maximum pages allowed before returning a limit error.
+    pub max_pages: usize,
+    /// Maximum grid cell positions rendered across all pages.
+    pub max_printed_cells: usize,
+}
+
+impl Default for PrintSettings {
+    fn default() -> Self {
+        Self {
+            sheet_name: None,
+            paper: PaperSize::A4,
+            orientation: Orientation::Portrait,
+            margins: Margins::default(),
+            area: None,
+            scaling: Scaling::Percent(100.0),
+            row_breaks: Vec::new(),
+            column_breaks: Vec::new(),
+            repeat_rows: None,
+            repeat_columns: None,
+            page_numbering: PageNumbering::Footer,
+            header_template: None,
+            footer_template: None,
+            show_grid_lines: true,
+            column_width: 72.0,
+            row_height: 20.0,
+            font_size: 10.0,
+            max_pages: 10_000,
+            max_printed_cells: 1_000_000,
+        }
+    }
+}
+
+/// Kind of clipped/overflowing text recorded in the diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverflowKind {
+    /// A cell's text exceeded its cell rectangle.
+    CellText,
+    /// Header template text exceeded the content width.
+    Header,
+    /// Footer or page-numbering text exceeded the content width.
+    Footer,
+}
+
+/// Structured clipping/overflow diagnostic for one rendered text item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverflowDiagnostic {
+    /// What overflowed.
+    pub kind: OverflowKind,
+    /// Worksheet name.
+    pub sheet: String,
+    /// Cell address, or `None` for header/footer text.
+    pub cell: Option<CellAddr>,
+    /// 1-based page number where the overflow occurred.
+    pub page: usize,
+    /// Full text that was emitted (clipped visually in the PDF).
+    pub text: String,
+    /// Available cell/content width in points.
+    pub available_width: f64,
+    /// Measured required width in points.
+    pub required_width: f64,
+    /// Available cell/content height in points.
+    pub available_height: f64,
+    /// Measured required height in points.
+    pub required_height: f64,
+    /// Text width exceeded the available width.
+    pub clipped_horizontal: bool,
+    /// Text height exceeded the available height.
+    pub clipped_vertical: bool,
+    /// The cell rectangle extended outside the page content box and was
+    /// clipped by the page edge (for example an oversized column).
+    pub clipped_by_page_edge: bool,
+}
+
+/// Diagnostics produced alongside (or instead of, on error) a PDF export.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintDiagnostics {
+    /// Printed worksheet name.
+    pub sheet_name: String,
+    /// Number of PDF pages.
+    pub page_count: usize,
+    /// Page width in PDF points after orientation.
+    pub page_width: f64,
+    /// Page height in PDF points after orientation.
+    pub page_height: f64,
+    /// Effective scale factor applied to widths, heights and font size.
+    pub effective_scale: f64,
+    /// Effective print area (requested area or used range; A1 for an empty
+    /// implicit sheet).
+    pub print_area: CellRange,
+    /// Number of rendered non-empty cell occurrences across all pages
+    /// (repeated headers counted once per page).
+    pub printed_cells: usize,
+    /// Number of non-empty cells omitted because they were outside the print
+    /// area/repeat bands or in hidden rows/columns.
+    pub excluded_cells: usize,
+    /// Hidden rows intersecting the print area or repeated row range.
+    pub hidden_rows: Vec<u32>,
+    /// Hidden columns intersecting the print area or repeated column range.
+    pub hidden_columns: Vec<u32>,
+    /// Rendered formula cells (formula text is printed; cached values are
+    /// never used as calculated results).
+    pub formula_cells: Vec<CellAddr>,
+    /// Cell and header/footer clipping/overflow diagnostics in render order.
+    pub overflows: Vec<OverflowDiagnostic>,
+}
+
+/// Successful PDF export: deterministic bytes plus structured diagnostics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfExport {
+    /// Complete `%PDF-1.4` document bytes.
+    pub bytes: Vec<u8>,
+    /// Layout, clipping and overflow diagnostics.
+    pub diagnostics: PrintDiagnostics,
+}
+
+impl PdfExport {
+    /// Number of pages in the exported PDF.
+    pub fn page_count(&self) -> usize {
+        self.diagnostics.page_count
+    }
+
+    /// Write the PDF to a path that must not already exist.
+    ///
+    /// Mirrors the XLSX no-clobber contract: the complete document is built
+    /// before any file operation, an existing destination is refused, a
+    /// same-directory temp file is written and synced, then published no-clobber
+    /// and removed on failure.
+    pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), PrintPdfError> {
+        let destination = path.as_ref();
+        if destination.exists() {
+            return Err(PrintPdfError::Conflict(format!(
+                "destination already exists and is never overwritten: {}",
+                destination.display()
+            )));
+        }
+        let file_name = destination.file_name().ok_or_else(|| {
+            PrintPdfError::Conflict("destination path has no file name".to_owned())
+        })?;
+        let parent = match destination.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if !parent.is_dir() {
+            return Err(PrintPdfError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("destination directory does not exist: {}", parent.display()),
+            )));
+        }
+        let mut temp_path: Option<PathBuf> = None;
+        let mut file: Option<std::fs::File> = None;
+        for attempt in 0..64u32 {
+            let candidate = parent.join(format!(
+                ".{}.{}.{}.tmp",
+                file_name.to_string_lossy(),
+                std::process::id(),
+                attempt
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(handle) => {
+                    temp_path = Some(candidate);
+                    file = Some(handle);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(PrintPdfError::Io(error)),
+            }
+        }
+        let (temp_path, mut handle) = match (temp_path, file) {
+            (Some(temp_path), Some(handle)) => (temp_path, handle),
+            _ => {
+                return Err(PrintPdfError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not allocate a temporary output file name",
+                )));
+            }
+        };
+        let write_result = handle
+            .write_all(&self.bytes)
+            .and_then(|_| handle.sync_all());
+        drop(handle);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(PrintPdfError::Io(error));
+        }
+        match std::fs::hard_link(&temp_path, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temp_path);
+                Ok(())
+            }
+            Err(_) => {
+                if destination.exists() {
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(PrintPdfError::Conflict(format!(
+                        "destination already exists and is never overwritten: {}",
+                        destination.display()
+                    )));
+                }
+                match std::fs::rename(&temp_path, destination) {
+                    Ok(()) => Ok(()),
+                    Err(rename_error) => {
+                        let _ = std::fs::remove_file(&temp_path);
+                        if destination.exists() {
+                            Err(PrintPdfError::Conflict(format!(
+                                "destination already exists and is never overwritten: {}",
+                                destination.display()
+                            )))
+                        } else {
+                            Err(PrintPdfError::Io(rename_error))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const MIN_EFFECTIVE_SCALE: f64 = 0.001;
+const CHROME_FONT_SIZE: f64 = 9.0;
+
+fn validate_settings(settings: &PrintSettings) -> Result<(), PrintPdfError> {
+    let (portrait_w, portrait_h) = settings.paper.dimensions();
+    let (page_w, page_h) = match settings.orientation {
+        Orientation::Portrait => (portrait_w, portrait_h),
+        Orientation::Landscape => (portrait_h, portrait_w),
+    };
+    let margins = settings.margins;
+    let edges = [
+        ("top", margins.top),
+        ("right", margins.right),
+        ("bottom", margins.bottom),
+        ("left", margins.left),
+        ("header", margins.header),
+        ("footer", margins.footer),
+    ];
+    for (name, value) in edges {
+        if !value.is_finite() || value < 0.0 {
+            return Err(PrintPdfError::Layout(format!(
+                "margin {name} must be a finite non-negative number, got {value}"
+            )));
+        }
+    }
+    if margins.left + margins.right >= page_w {
+        return Err(PrintPdfError::Layout(
+            "left and right margins leave no horizontal content area".to_owned(),
+        ));
+    }
+    if margins.top + margins.bottom >= page_h {
+        return Err(PrintPdfError::Layout(
+            "top and bottom margins leave no vertical content area".to_owned(),
+        ));
+    }
+    if margins.header > margins.top {
+        return Err(PrintPdfError::Layout(format!(
+            "header baseline {} is below the top content margin {}",
+            margins.header, margins.top
+        )));
+    }
+    if margins.footer > margins.bottom {
+        return Err(PrintPdfError::Layout(format!(
+            "footer baseline {} is above the bottom content margin {}",
+            margins.footer, margins.bottom
+        )));
+    }
+    let uses_header =
+        settings.header_template.is_some() || settings.page_numbering == PageNumbering::Header;
+    let uses_footer =
+        settings.footer_template.is_some() || settings.page_numbering == PageNumbering::Footer;
+    if uses_header && margins.header <= 0.0 {
+        return Err(PrintPdfError::Layout(
+            "header content requires a positive header margin".to_owned(),
+        ));
+    }
+    if uses_footer && margins.footer <= 0.0 {
+        return Err(PrintPdfError::Layout(
+            "footer content requires a positive footer margin".to_owned(),
+        ));
+    }
+    for (name, text) in [
+        ("header_template", settings.header_template.as_deref()),
+        ("footer_template", settings.footer_template.as_deref()),
+    ] {
+        if let Some(text) = text {
+            if text.contains('\n') || text.contains('\r') {
+                return Err(PrintPdfError::Layout(format!(
+                    "{name} must be a single line"
+                )));
+            }
+        }
+    }
+    match settings.scaling {
+        Scaling::Percent(percent) => {
+            if !percent.is_finite() || percent <= 0.0 || percent > 1_000.0 {
+                return Err(PrintPdfError::Layout(format!(
+                    "scale percent must be finite in (0, 1000], got {percent}"
+                )));
+            }
+        }
+        Scaling::FitToPages { wide, tall } => {
+            if wide.is_none() && tall.is_none() {
+                return Err(PrintPdfError::Layout(
+                    "fit-to-pages requires at least one of wide or tall".to_owned(),
+                ));
+            }
+            if matches!(wide, Some(0)) || matches!(tall, Some(0)) {
+                return Err(PrintPdfError::Layout(
+                    "fit-to-pages targets must be at least 1 page".to_owned(),
+                ));
+            }
+        }
+    }
+    if !settings.column_width.is_finite() || settings.column_width <= 0.0 {
+        return Err(PrintPdfError::Layout(format!(
+            "column_width must be finite and positive, got {}",
+            settings.column_width
+        )));
+    }
+    if !settings.row_height.is_finite() || settings.row_height <= 0.0 {
+        return Err(PrintPdfError::Layout(format!(
+            "row_height must be finite and positive, got {}",
+            settings.row_height
+        )));
+    }
+    if !settings.font_size.is_finite() || settings.font_size <= 0.0 {
+        return Err(PrintPdfError::Layout(format!(
+            "font_size must be finite and positive, got {}",
+            settings.font_size
+        )));
+    }
+    if settings.max_pages == 0 {
+        return Err(PrintPdfError::Layout(
+            "max_pages must be at least 1".to_owned(),
+        ));
+    }
+    if settings.max_printed_cells == 0 {
+        return Err(PrintPdfError::Layout(
+            "max_printed_cells must be at least 1".to_owned(),
+        ));
+    }
+    for &row in &settings.row_breaks {
+        if row == 0 || row > CellAddr::MAX_ROW {
+            return Err(PrintPdfError::Layout(format!(
+                "row break {row} is outside 1..={}",
+                CellAddr::MAX_ROW
+            )));
+        }
+    }
+    for &column in &settings.column_breaks {
+        if column == 0 || column > CellAddr::MAX_COLUMN {
+            return Err(PrintPdfError::Layout(format!(
+                "column break {column} is outside 1..={}",
+                CellAddr::MAX_COLUMN
+            )));
+        }
+    }
+    if let Some((first, last)) = settings.repeat_rows {
+        if first == 0 || last > CellAddr::MAX_ROW || first > last {
+            return Err(PrintPdfError::Layout(format!(
+                "repeat_rows range ({first}, {last}) is invalid for rows 1..={}",
+                CellAddr::MAX_ROW
+            )));
+        }
+    }
+    if let Some((first, last)) = settings.repeat_columns {
+        if first == 0 || last > CellAddr::MAX_COLUMN || first > last {
+            return Err(PrintPdfError::Layout(format!(
+                "repeat_columns range ({first}, {last}) is invalid for columns 1..={}",
+                CellAddr::MAX_COLUMN
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_xlsx_true(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+fn raw_attribute(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
+    }
+    let mut index = 1usize;
+    while index < bytes.len()
+        && !bytes[index].is_ascii_whitespace()
+        && bytes[index] != b'>'
+        && bytes[index] != b'/'
+    {
+        index += 1;
+    }
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] == b'>' {
+            return None;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'>') {
+            return None;
+        }
+        let name_start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && bytes[index] != b'='
+            && bytes[index] != b'>'
+            && bytes[index] != b'/'
+        {
+            index += 1;
+        }
+        let attribute_name = tag.get(name_start..index)?;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if bytes.get(index) != Some(&b'=') {
+            return None;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let quote = *bytes.get(index)?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        index += 1;
+        let value_start = index;
+        while index < bytes.len() && bytes[index] != quote {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return None;
+        }
+        let value = tag.get(value_start..index)?;
+        index += 1;
+        if attribute_name == name {
+            return Some(value.to_owned());
+        }
+    }
+}
+
+fn sheet_hidden_rows(sheet: &Sheet) -> BTreeSet<u32> {
+    let mut hidden = BTreeSet::new();
+    for (&row_index, row) in &sheet.rows {
+        if raw_attribute(&row.open, "hidden")
+            .as_deref()
+            .is_some_and(is_xlsx_true)
+        {
+            hidden.insert(row_index);
+        }
+    }
+    hidden
+}
+
+fn sheet_hidden_columns(sheet: &Sheet) -> BTreeSet<u32> {
+    let mut hidden = BTreeSet::new();
+    for (name, xml) in &sheet.layout.before_data {
+        if name != "cols" {
+            continue;
+        }
+        let bytes = xml.as_bytes();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if bytes[index] == b'<'
+                && bytes
+                    .get(index + 1..)
+                    .is_some_and(|rest| rest.starts_with(b"col"))
+                && bytes
+                    .get(index + 4)
+                    .is_some_and(|next| matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'))
+            {
+                let Some(tag) = crate::xml::start_tag_slice(xml, index) else {
+                    index += 1;
+                    continue;
+                };
+                if raw_attribute(tag, "hidden")
+                    .as_deref()
+                    .is_some_and(is_xlsx_true)
+                {
+                    let min = raw_attribute(tag, "min").and_then(|value| value.parse::<u32>().ok());
+                    let max = raw_attribute(tag, "max").and_then(|value| value.parse::<u32>().ok());
+                    if let (Some(min), Some(max)) = (min, max) {
+                        let low = min.clamp(1, CellAddr::MAX_COLUMN);
+                        let high = max.max(low).min(CellAddr::MAX_COLUMN);
+                        for column in low..=high {
+                            hidden.insert(column);
+                        }
+                    }
+                }
+                index += tag.len();
+                continue;
+            }
+            index += 1;
+        }
+    }
+    hidden
+}
+
+fn count_visible(low: u32, high: u32, hidden: &BTreeSet<u32>) -> usize {
+    if low > high {
+        return 0;
+    }
+    let total = (u64::from(high) - u64::from(low) + 1) as usize;
+    let hidden_count = hidden.range(low..=high).count();
+    total.saturating_sub(hidden_count)
+}
+
+fn fit_scale(
+    target_pages: u32,
+    content_extent: f64,
+    body_count: usize,
+    repeat_count: usize,
+    item_size: f64,
+) -> f64 {
+    let pages = f64::from(target_pages);
+    let used = body_count as f64 * item_size + pages * repeat_count as f64 * item_size;
+    if used <= 0.0 {
+        1.0
+    } else {
+        (pages * content_extent / used).min(1.0)
+    }
+}
+
+fn chunk_items(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> Vec<Vec<u32>> {
+    let capacity = capacity.max(1);
+    let mut chunks: Vec<Vec<u32>> = Vec::new();
+    let mut current: Vec<u32> = Vec::new();
+    for &item in items {
+        if breaks.contains(&item) && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push(item);
+        if current.len() >= capacity {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(Vec::new());
+    }
+    chunks
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum HorizontalCellAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+fn cell_alignment(
+    horizontal: Option<HorizontalAlignment>,
+    numeric_like: bool,
+) -> HorizontalCellAlignment {
+    match horizontal {
+        Some(HorizontalAlignment::Left | HorizontalAlignment::Justify) => {
+            HorizontalCellAlignment::Left
+        }
+        Some(HorizontalAlignment::Right) => HorizontalCellAlignment::Right,
+        Some(
+            HorizontalAlignment::Center
+            | HorizontalAlignment::CenterContinuous
+            | HorizontalAlignment::Distributed
+            | HorizontalAlignment::Fill,
+        ) => HorizontalCellAlignment::Center,
+        None => {
+            if numeric_like {
+                HorizontalCellAlignment::Right
+            } else {
+                HorizontalCellAlignment::Left
+            }
+        }
+    }
+}
+
+fn format_number(number: f64) -> String {
+    if number == 0.0 {
+        "0".to_owned()
+    } else {
+        number.to_string()
+    }
+}
+
+fn format_date(date: ExcelDate) -> String {
+    if let Some((year, month, day, hour, minute, second)) = date.to_ymd_hms() {
+        if date.has_time() {
+            return format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+        }
+        return format!("{year:04}-{month:02}-{day:02}");
+    }
+    if let Some((year, month, day)) = date.to_ymd() {
+        return format!("{year:04}-{month:02}-{day:02}");
+    }
+    format_number(date.serial())
+}
+
+fn display_cell(cell: &crate::model::Cell) -> Option<(String, bool)> {
+    if let Some(formula) = &cell.formula {
+        return Some((format!("={formula}"), false));
+    }
+    match &cell.value {
+        CellValue::Empty => None,
+        CellValue::Text(text) => {
+            if text.is_empty() {
+                None
+            } else {
+                Some((text.clone(), false))
+            }
+        }
+        CellValue::Number(number) => Some((format_number(*number), true)),
+        CellValue::Date(date) => Some((format_date(*date), true)),
+        CellValue::Boolean(value) => {
+            Some((if *value { "TRUE" } else { "FALSE" }.to_owned(), false))
+        }
+        CellValue::Error(literal) => Some((literal.clone(), false)),
+    }
+}
+
+fn expand_template(
+    template: &str,
+    page_number: usize,
+    page_count: usize,
+    sheet_name: &str,
+) -> String {
+    template
+        .replace("{page}", &page_number.to_string())
+        .replace("{pages}", &page_count.to_string())
+        .replace("{sheet}", sheet_name)
+}
+
+fn winansi_byte(character: char) -> Option<u8> {
+    let code = u32::from(character);
+    if (0x20..=0x7E).contains(&code) || (0xA0..=0xFF).contains(&code) {
+        return u8::try_from(code).ok();
+    }
+    let mapped = match character {
+        '€' => 0x80,
+        '‚' => 0x82,
+        'ƒ' => 0x83,
+        '„' => 0x84,
+        '…' => 0x85,
+        '†' => 0x86,
+        '‡' => 0x87,
+        'ˆ' => 0x88,
+        '‰' => 0x89,
+        'Š' => 0x8A,
+        '‹' => 0x8B,
+        'Œ' => 0x8C,
+        'Ž' => 0x8E,
+        '‘' => 0x91,
+        '’' => 0x92,
+        '“' => 0x93,
+        '”' => 0x94,
+        '•' => 0x95,
+        '–' => 0x96,
+        '—' => 0x97,
+        '˜' => 0x98,
+        '™' => 0x99,
+        'š' => 0x9A,
+        '›' => 0x9B,
+        'œ' => 0x9C,
+        'ž' => 0x9E,
+        'Ÿ' => 0x9F,
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+const HELVETICA_ASCII_WIDTHS: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+const HELVETICA_BOLD_ASCII_WIDTHS: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
+    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
+    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+];
+
+fn ascii_width(character: char, bold: bool) -> u16 {
+    let code = u32::from(character);
+    if !(0x20..=0x7E).contains(&code) {
+        return 556;
+    }
+    let index = (code - 0x20) as usize;
+    if bold {
+        HELVETICA_BOLD_ASCII_WIDTHS[index]
+    } else {
+        HELVETICA_ASCII_WIDTHS[index]
+    }
+}
+
+fn width_units(byte: u8, bold: bool) -> u16 {
+    if (0x20..=0x7E).contains(&byte) {
+        return ascii_width(char::from(byte), bold);
+    }
+    if (0x80..=0x9F).contains(&byte) {
+        return match byte {
+            0x80 => 556,
+            0x82 | 0x91 | 0x92 => 222,
+            0x84 | 0x93 | 0x94 | 0x98 => 333,
+            0x85 | 0x89 | 0x99 => 1000,
+            0x86 | 0x87 => 556,
+            0x88 => 333,
+            0x8A | 0x8E | 0x9A | 0x9E => 667,
+            0x8B | 0x9B => 333,
+            0x8C | 0x9C => 1000,
+            0x95 => 350,
+            0x96 => 556,
+            0x97 => 1000,
+            0x9F => 667,
+            _ => 556,
+        };
+    }
+    let Some(latin) = char::from_u32(u32::from(byte)) else {
+        return 556;
+    };
+    match latin {
+        '\u{00A0}' => ascii_width(' ', bold),
+        '¡' => 333,
+        '¢' | '£' | '¤' | '¥' => 556,
+        '¦' => 260,
+        '§' => 556,
+        '¨' => 333,
+        '©' | '®' => 737,
+        'ª' => 370,
+        '«' => 556,
+        '¬' => 584,
+        '\u{00AD}' => 333,
+        '¯' => 333,
+        '°' => 400,
+        '±' => 584,
+        '²' | '³' | '´' => 333,
+        'µ' | '¶' => 556,
+        '·' => 278,
+        '¸' => 333,
+        '¹' => 333,
+        'º' => 365,
+        '»' => 556,
+        '¼' | '½' | '¾' => 834,
+        '¿' => 611,
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => ascii_width('A', bold),
+        'Æ' => 1000,
+        'Ç' => ascii_width('C', bold),
+        'È' | 'É' | 'Ê' | 'Ë' => ascii_width('E', bold),
+        'Ì' | 'Í' | 'Î' | 'Ï' => ascii_width('I', bold),
+        'Ð' => 722,
+        'Ñ' => ascii_width('N', bold),
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => ascii_width('O', bold),
+        'Ù' | 'Ú' | 'Û' | 'Ü' => ascii_width('U', bold),
+        'Ý' => ascii_width('Y', bold),
+        'Þ' => 667,
+        'ß' => 611,
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => ascii_width('a', bold),
+        'æ' => 889,
+        'ç' => ascii_width('c', bold),
+        'è' | 'é' | 'ê' | 'ë' => ascii_width('e', bold),
+        'ì' | 'í' | 'î' | 'ï' => 278,
+        'ð' => 556,
+        'ñ' => ascii_width('n', bold),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => ascii_width('o', bold),
+        'ù' | 'ú' | 'û' | 'ü' => ascii_width('u', bold),
+        'ý' => ascii_width('y', bold),
+        'þ' => 556,
+        'ÿ' => ascii_width('y', bold),
+        _ => 556,
+    }
+}
+
+fn encode_text_line(text: &str, bold: bool, font_size: f64) -> Result<(Vec<u8>, f64), char> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut units: u32 = 0;
+    for character in text.chars() {
+        let Some(byte) = winansi_byte(character) else {
+            return Err(character);
+        };
+        units = units.saturating_add(u32::from(width_units(byte, bold)));
+        bytes.push(byte);
+    }
+    let width = f64::from(units) / 1000.0 * font_size;
+    Ok((bytes, width))
+}
+
+fn push_num(out: &mut Vec<u8>, value: f64) {
+    let normalized = if value.abs() < 0.0005 { 0.0 } else { value };
+    out.extend_from_slice(format!("{normalized:.3}").as_bytes());
+}
+
+fn push_clip_rect(out: &mut Vec<u8>, x: f64, y: f64, width: f64, height: f64) {
+    push_num(out, x);
+    out.push(b' ');
+    push_num(out, y);
+    out.push(b' ');
+    push_num(out, width);
+    out.push(b' ');
+    push_num(out, height);
+    out.extend_from_slice(b" re W n\n");
+}
+
+fn push_pdf_literal(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &byte in bytes {
+        match byte {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'(' => out.extend_from_slice(b"\\("),
+            b')' => out.extend_from_slice(b"\\)"),
+            0x20..=0x7E => out.push(byte),
+            _ => out.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+}
+
+fn font_object(base_font: &str, bold: bool) -> Vec<u8> {
+    let widths: Vec<String> = (32u16..=255)
+        .map(|byte| width_units(byte as u8, bold).to_string())
+        .collect();
+    format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} /Encoding /WinAnsiEncoding \
+         /FirstChar 32 /LastChar 255 /Widths [{}] >>",
+        widths.join(" ")
+    )
+    .into_bytes()
+}
+
+fn build_pdf(
+    page_contents: &[Vec<u8>],
+    page_width: f64,
+    page_height: f64,
+) -> Result<Vec<u8>, PrintPdfError> {
+    if page_contents.is_empty() {
+        return Err(PrintPdfError::Pdf(
+            "a PDF document requires at least one page".to_owned(),
+        ));
+    }
+    const FIRST_PAGE_OBJECT: usize = 7;
+    let mut objects: Vec<Vec<u8>> = Vec::with_capacity(6 + page_contents.len() * 2);
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let kids: Vec<String> = (0..page_contents.len())
+        .map(|index| format!("{} 0 R", FIRST_PAGE_OBJECT + index * 2))
+        .collect();
+    objects.push(
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            page_contents.len()
+        )
+        .into_bytes(),
+    );
+    objects.push(font_object("Helvetica", false));
+    objects.push(font_object("Helvetica-Bold", true));
+    objects.push(font_object("Helvetica-Oblique", false));
+    objects.push(font_object("Helvetica-BoldOblique", true));
+    for (index, content) in page_contents.iter().enumerate() {
+        let page_object = FIRST_PAGE_OBJECT + index * 2;
+        let content_object = page_object + 1;
+        let page_dict = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width:.3} {page_height:.3}] \
+             /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> \
+             /Contents {content_object} 0 R >>"
+        );
+        objects.push(page_dict.into_bytes());
+        let mut stream = Vec::with_capacity(content.len() + 64);
+        stream.extend_from_slice(format!("<< /Length {} >>\nstream\n", content.len()).as_bytes());
+        stream.extend_from_slice(content);
+        stream.extend_from_slice(b"\nendstream");
+        objects.push(stream);
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets: Vec<usize> = Vec::with_capacity(objects.len() + 1);
+    offsets.push(0);
+    for (index, object) in objects.iter().enumerate() {
+        let object_number = index + 1;
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{object_number} 0 obj\n").as_bytes());
+        out.extend_from_slice(object);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_offset = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        if *offset > 9_999_999_999 {
+            return Err(PrintPdfError::Pdf(
+                "PDF file exceeds the 10-digit xref offset range".to_owned(),
+            ));
+        }
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    Ok(out)
+}
+
+struct LayoutContext<'a> {
+    workbook: &'a Workbook,
+    sheet: &'a Sheet,
+    sheet_index: usize,
+    settings: &'a PrintSettings,
+    page_height: f64,
+    content_left: f64,
+    content_right: f64,
+    content_top: f64,
+    content_bottom: f64,
+    col_width: f64,
+    row_height: f64,
+    font_size: f64,
+    padding: f64,
+}
+
+struct PageBuild {
+    content: Vec<u8>,
+    printed_cells: usize,
+    overflows: Vec<OverflowDiagnostic>,
+    formula_cells: BTreeSet<CellAddr>,
+}
+
+struct ChromeSink<'a> {
+    content: &'a mut Vec<u8>,
+    overflows: &'a mut Vec<OverflowDiagnostic>,
+    page_number: usize,
+}
+
+impl LayoutContext<'_> {
+    fn build_page(
+        &self,
+        page_number: usize,
+        page_count: usize,
+        columns: &[u32],
+        rows: &[u32],
+    ) -> Result<PageBuild, PrintPdfError> {
+        let mut content: Vec<u8> = Vec::new();
+        let mut printed_cells = 0usize;
+        let mut overflows: Vec<OverflowDiagnostic> = Vec::new();
+        let mut formula_cells: BTreeSet<CellAddr> = BTreeSet::new();
+
+        if self.settings.show_grid_lines {
+            self.draw_grid(&mut content, columns.len(), rows.len());
+        }
+
+        let line_height = self.font_size * 1.2;
+        for (row_position, &row_number) in rows.iter().enumerate() {
+            let cell_top = self.content_top - row_position as f64 * self.row_height;
+            let cell_bottom = cell_top - self.row_height;
+            for (column_position, &column_number) in columns.iter().enumerate() {
+                let cell_left = self.content_left + column_position as f64 * self.col_width;
+                let cell_right = cell_left + self.col_width;
+                let address = CellAddr::new(row_number, column_number)?;
+                let Some(cell) = self.sheet.cell(address) else {
+                    continue;
+                };
+                let Some((raw_text, numeric_like)) = display_cell(cell) else {
+                    continue;
+                };
+                let format = self.workbook.cell_format(self.sheet_index, address);
+                let bold = format.as_ref().is_some_and(|value| value.bold);
+                let italic = format.as_ref().is_some_and(|value| value.italic);
+                let alignment = cell_alignment(
+                    format.as_ref().and_then(|value| value.horizontal),
+                    numeric_like,
+                );
+                let expanded = raw_text
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\t', "    ");
+                let lines: Vec<&str> = expanded.split('\n').collect();
+                let mut encoded: Vec<(Vec<u8>, f64)> = Vec::with_capacity(lines.len());
+                let mut required_width = 0.0f64;
+                for line in &lines {
+                    let (bytes, width) =
+                        encode_text_line(line, bold, self.font_size).map_err(|character| {
+                            PrintPdfError::UnsupportedText {
+                                sheet: self.sheet.name().to_owned(),
+                                cell: Some(address),
+                                character,
+                            }
+                        })?;
+                    required_width = required_width.max(width);
+                    encoded.push((bytes, width));
+                }
+                let required_height = lines.len() as f64 * line_height;
+
+                let clip_left = cell_left.max(self.content_left);
+                let clip_right = cell_right.min(self.content_right);
+                let clip_top = cell_top.min(self.content_top);
+                let clip_bottom = cell_bottom.max(self.content_bottom);
+                let clipped_width = (clip_right - clip_left).max(0.0);
+                let clipped_height = (clip_top - clip_bottom).max(0.0);
+                let clipped_by_page_edge = (clip_left - cell_left).abs() > 1e-9
+                    || (cell_right - clip_right).abs() > 1e-9
+                    || (cell_top - clip_top).abs() > 1e-9
+                    || (cell_bottom - clip_bottom).abs() > 1e-9;
+                let available_width = (clipped_width - 2.0 * self.padding).max(0.0);
+                let available_height = (clipped_height - 2.0 * self.padding).max(0.0);
+                let clipped_horizontal = required_width > available_width + 1e-6;
+                let clipped_vertical = required_height > available_height + 1e-6;
+                if clipped_horizontal || clipped_vertical || clipped_by_page_edge {
+                    overflows.push(OverflowDiagnostic {
+                        kind: OverflowKind::CellText,
+                        sheet: self.sheet.name().to_owned(),
+                        cell: Some(address),
+                        page: page_number,
+                        text: raw_text,
+                        available_width,
+                        required_width,
+                        available_height,
+                        required_height,
+                        clipped_horizontal,
+                        clipped_vertical,
+                        clipped_by_page_edge,
+                    });
+                }
+                printed_cells += 1;
+                if cell.formula.is_some() {
+                    formula_cells.insert(address);
+                }
+                if clipped_width <= 1e-9 || clipped_height <= 1e-9 {
+                    continue;
+                }
+                content.extend_from_slice(b"q\n");
+                push_clip_rect(
+                    &mut content,
+                    clip_left,
+                    clip_bottom,
+                    clipped_width,
+                    clipped_height,
+                );
+                content.extend_from_slice(b"0 g\n");
+                let font = match (bold, italic) {
+                    (false, false) => "F1",
+                    (true, false) => "F2",
+                    (false, true) => "F3",
+                    (true, true) => "F4",
+                };
+                content.extend_from_slice(b"BT\n/");
+                content.extend_from_slice(font.as_bytes());
+                content.push(b' ');
+                push_num(&mut content, self.font_size);
+                content.extend_from_slice(b" Tf\n");
+                for (line_index, (bytes, width)) in encoded.iter().enumerate() {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let align = match alignment {
+                        HorizontalCellAlignment::Left => Align::Left,
+                        HorizontalCellAlignment::Center => Align::Center,
+                        HorizontalCellAlignment::Right => Align::Right,
+                    };
+                    let x = match align {
+                        Align::Left => cell_left + self.padding,
+                        Align::Right => cell_left + self.col_width - self.padding - width,
+                        Align::Center => cell_left + (self.col_width - width) / 2.0,
+                    };
+                    let baseline = cell_top
+                        - self.padding
+                        - self.font_size * 0.75
+                        - line_index as f64 * line_height;
+                    content.extend_from_slice(b"1 0 0 1 ");
+                    push_num(&mut content, x);
+                    content.push(b' ');
+                    push_num(&mut content, baseline);
+                    content.extend_from_slice(b" Tm (");
+                    push_pdf_literal(&mut content, bytes);
+                    content.extend_from_slice(b") Tj\n");
+                }
+                content.extend_from_slice(b"ET\nQ\n");
+            }
+        }
+
+        self.render_chrome(page_number, page_count, &mut content, &mut overflows)?;
+
+        Ok(PageBuild {
+            content,
+            printed_cells,
+            overflows,
+            formula_cells,
+        })
+    }
+
+    fn draw_grid(&self, content: &mut Vec<u8>, column_count: usize, row_count: usize) {
+        let total_width = column_count as f64 * self.col_width;
+        let total_height = row_count as f64 * self.row_height;
+        let grid_right = self.content_left + total_width;
+        let grid_bottom = self.content_top - total_height;
+        content.extend_from_slice(b"q\n");
+        push_clip_rect(
+            content,
+            self.content_left,
+            self.content_bottom,
+            self.content_right - self.content_left,
+            self.content_top - self.content_bottom,
+        );
+        content.extend_from_slice(b"0.5 w\n0.75 0.75 0.75 RG\n");
+        for index in 0..=row_count {
+            let y = self.content_top - index as f64 * self.row_height;
+            push_num(content, self.content_left);
+            content.push(b' ');
+            push_num(content, y);
+            content.extend_from_slice(b" m ");
+            push_num(content, grid_right);
+            content.push(b' ');
+            push_num(content, y);
+            content.extend_from_slice(b" l S\n");
+        }
+        for index in 0..=column_count {
+            let x = self.content_left + index as f64 * self.col_width;
+            push_num(content, x);
+            content.push(b' ');
+            push_num(content, self.content_top);
+            content.extend_from_slice(b" m ");
+            push_num(content, x);
+            content.push(b' ');
+            push_num(content, grid_bottom);
+            content.extend_from_slice(b" l S\n");
+        }
+        content.extend_from_slice(b"Q\n");
+    }
+
+    fn chrome_piece(
+        &self,
+        text: &str,
+        right_aligned: bool,
+        baseline: f64,
+        kind: OverflowKind,
+        sink: &mut ChromeSink<'_>,
+    ) -> Result<(), PrintPdfError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let (bytes, width) =
+            encode_text_line(text, false, CHROME_FONT_SIZE).map_err(|character| {
+                PrintPdfError::UnsupportedText {
+                    sheet: self.sheet.name().to_owned(),
+                    cell: None,
+                    character,
+                }
+            })?;
+        let available = self.content_right - self.content_left;
+        let line_height = CHROME_FONT_SIZE * 1.2;
+        if width > available + 1e-6 {
+            sink.overflows.push(OverflowDiagnostic {
+                kind,
+                sheet: self.sheet.name().to_owned(),
+                cell: None,
+                page: sink.page_number,
+                text: text.to_owned(),
+                available_width: available,
+                required_width: width,
+                available_height: line_height,
+                required_height: line_height,
+                clipped_horizontal: true,
+                clipped_vertical: false,
+                clipped_by_page_edge: false,
+            });
+        }
+        let x = if right_aligned {
+            self.content_right - width
+        } else {
+            self.content_left
+        };
+        sink.content.extend_from_slice(b"q\n");
+        push_clip_rect(
+            sink.content,
+            self.content_left,
+            0.0,
+            available,
+            self.page_height,
+        );
+        sink.content.extend_from_slice(b"0 g\nBT\n/F1 ");
+        push_num(sink.content, CHROME_FONT_SIZE);
+        sink.content.extend_from_slice(b" Tf\n1 0 0 1 ");
+        push_num(sink.content, x);
+        sink.content.push(b' ');
+        push_num(sink.content, baseline);
+        sink.content.extend_from_slice(b" Tm (");
+        push_pdf_literal(sink.content, &bytes);
+        sink.content.extend_from_slice(b") Tj\nET\nQ\n");
+        Ok(())
+    }
+
+    fn render_chrome(
+        &self,
+        page_number: usize,
+        page_count: usize,
+        content: &mut Vec<u8>,
+        overflows: &mut Vec<OverflowDiagnostic>,
+    ) -> Result<(), PrintPdfError> {
+        let sheet_name = self.sheet.name();
+        let header_baseline = self.page_height - self.settings.margins.header;
+        let footer_baseline = self.settings.margins.footer;
+        let mut sink = ChromeSink {
+            content,
+            overflows,
+            page_number,
+        };
+        if let Some(template) = &self.settings.header_template {
+            let text = expand_template(template, page_number, page_count, sheet_name);
+            self.chrome_piece(
+                &text,
+                false,
+                header_baseline,
+                OverflowKind::Header,
+                &mut sink,
+            )?;
+        }
+        if let Some(template) = &self.settings.footer_template {
+            let text = expand_template(template, page_number, page_count, sheet_name);
+            self.chrome_piece(
+                &text,
+                false,
+                footer_baseline,
+                OverflowKind::Footer,
+                &mut sink,
+            )?;
+        }
+        let numbering = format!("Page {page_number} of {page_count}");
+        match self.settings.page_numbering {
+            PageNumbering::None => {}
+            PageNumbering::Header => {
+                self.chrome_piece(
+                    &numbering,
+                    true,
+                    header_baseline,
+                    OverflowKind::Header,
+                    &mut sink,
+                )?;
+            }
+            PageNumbering::Footer => {
+                self.chrome_piece(
+                    &numbering,
+                    true,
+                    footer_baseline,
+                    OverflowKind::Footer,
+                    &mut sink,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn resolve_sheet<'a>(
+    workbook: &'a Workbook,
+    settings: &PrintSettings,
+) -> Result<(usize, &'a Sheet), PrintPdfError> {
+    match &settings.sheet_name {
+        Some(name) => {
+            let index = workbook.sheet_index(name).ok_or_else(|| {
+                PrintPdfError::Layout(format!("worksheet {name:?} does not exist"))
+            })?;
+            let sheet = workbook.sheet(index).ok_or_else(|| {
+                PrintPdfError::Layout(format!("worksheet {name:?} does not exist"))
+            })?;
+            Ok((index, sheet))
+        }
+        None => {
+            let index = workbook.active_sheet_index();
+            let sheet = workbook.active_sheet().ok_or_else(|| {
+                PrintPdfError::Layout("workbook has no active worksheet".to_owned())
+            })?;
+            Ok((index, sheet))
+        }
+    }
+}
+
+fn repeat_and_body_rows(
+    print_area: CellRange,
+    repeat_rows: Option<(u32, u32)>,
+    hidden_rows: &BTreeSet<u32>,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let area_rows: Vec<u32> = (print_area.start().row()..=print_area.end().row())
+        .filter(|row| !hidden_rows.contains(row))
+        .collect();
+    let repeat_vec: Vec<u32> = match repeat_rows {
+        Some((first, last)) => (first..=last)
+            .filter(|row| !hidden_rows.contains(row))
+            .collect(),
+        None => Vec::new(),
+    };
+    let repeat_set: BTreeSet<u32> = repeat_vec.iter().copied().collect();
+    let body: Vec<u32> = area_rows
+        .iter()
+        .copied()
+        .filter(|row| !repeat_set.contains(row))
+        .collect();
+    (area_rows, repeat_vec, body)
+}
+
+fn repeat_and_body_columns(
+    print_area: CellRange,
+    repeat_columns: Option<(u32, u32)>,
+    hidden_columns: &BTreeSet<u32>,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let area_columns: Vec<u32> = (print_area.start().column()..=print_area.end().column())
+        .filter(|column| !hidden_columns.contains(column))
+        .collect();
+    let repeat_vec: Vec<u32> = match repeat_columns {
+        Some((first, last)) => (first..=last)
+            .filter(|column| !hidden_columns.contains(column))
+            .collect(),
+        None => Vec::new(),
+    };
+    let repeat_set: BTreeSet<u32> = repeat_vec.iter().copied().collect();
+    let body: Vec<u32> = area_columns
+        .iter()
+        .copied()
+        .filter(|column| !repeat_set.contains(column))
+        .collect();
+    (area_columns, repeat_vec, body)
+}
+
+/// Lay out and render a workbook worksheet to deterministic `%PDF-1.4` bytes.
+///
+/// Everything is computed and validated in memory before any bytes are
+/// returned; `save_new` on the result never overwrites an existing file.
+pub fn export_workbook_pdf(
+    workbook: &Workbook,
+    settings: &PrintSettings,
+) -> Result<PdfExport, PrintPdfError> {
+    validate_settings(settings)?;
+    let (sheet_index, sheet) = resolve_sheet(workbook, settings)?;
+    let hidden_rows = sheet_hidden_rows(sheet);
+    let hidden_columns = sheet_hidden_columns(sheet);
+
+    let used_range = sheet
+        .used_range()
+        .map(|(start, end)| CellRange::new(start, end));
+    let print_area = match settings.area {
+        Some(area) => area,
+        None => match used_range {
+            Some(range) => range,
+            None => CellRange::parse("A1")?,
+        },
+    };
+
+    let area_rows_total = usize::try_from(print_area.row_count())
+        .map_err(|_| PrintPdfError::LimitExceeded("print area rows overflow".to_owned()))?;
+    let area_columns_total = usize::try_from(print_area.column_count())
+        .map_err(|_| PrintPdfError::LimitExceeded("print area columns overflow".to_owned()))?;
+    let area_cells = area_rows_total
+        .checked_mul(area_columns_total)
+        .ok_or_else(|| PrintPdfError::LimitExceeded("print area cell count overflow".to_owned()))?;
+    if area_cells > settings.max_printed_cells {
+        return Err(PrintPdfError::LimitExceeded(format!(
+            "print area {}x{} = {area_cells} cells exceeds the limit of {}",
+            area_rows_total, area_columns_total, settings.max_printed_cells
+        )));
+    }
+    if let Some((first, last)) = settings.repeat_rows {
+        let span = u64::from(last) - u64::from(first) + 1;
+        if span > settings.max_printed_cells as u64 {
+            return Err(PrintPdfError::LimitExceeded(format!(
+                "repeat_rows span {span} exceeds the limit of {}",
+                settings.max_printed_cells
+            )));
+        }
+    }
+    if let Some((first, last)) = settings.repeat_columns {
+        let span = u64::from(last) - u64::from(first) + 1;
+        if span > settings.max_printed_cells as u64 {
+            return Err(PrintPdfError::LimitExceeded(format!(
+                "repeat_columns span {span} exceeds the limit of {}",
+                settings.max_printed_cells
+            )));
+        }
+    }
+
+    let repeat_visible_rows = match settings.repeat_rows {
+        Some((first, last)) => count_visible(first, last, &hidden_rows),
+        None => 0,
+    };
+    let repeat_visible_columns = match settings.repeat_columns {
+        Some((first, last)) => count_visible(first, last, &hidden_columns),
+        None => 0,
+    };
+    let area_visible_rows = count_visible(
+        print_area.start().row(),
+        print_area.end().row(),
+        &hidden_rows,
+    );
+    let area_visible_columns = count_visible(
+        print_area.start().column(),
+        print_area.end().column(),
+        &hidden_columns,
+    );
+    let repeat_in_area_rows = match settings.repeat_rows {
+        Some((first, last)) => {
+            let low = first.max(print_area.start().row());
+            let high = last.min(print_area.end().row());
+            count_visible(low, high, &hidden_rows)
+        }
+        None => 0,
+    };
+    let repeat_in_area_columns = match settings.repeat_columns {
+        Some((first, last)) => {
+            let low = first.max(print_area.start().column());
+            let high = last.min(print_area.end().column());
+            count_visible(low, high, &hidden_columns)
+        }
+        None => 0,
+    };
+    let body_rows_count = area_visible_rows.saturating_sub(repeat_in_area_rows);
+    let body_columns_count = area_visible_columns.saturating_sub(repeat_in_area_columns);
+
+    let (portrait_w, portrait_h) = settings.paper.dimensions();
+    let (page_width, page_height) = match settings.orientation {
+        Orientation::Portrait => (portrait_w, portrait_h),
+        Orientation::Landscape => (portrait_h, portrait_w),
+    };
+    let margins = settings.margins;
+    let content_width = page_width - margins.left - margins.right;
+    let content_height = page_height - margins.top - margins.bottom;
+
+    let scale = match settings.scaling {
+        Scaling::Percent(percent) => percent / 100.0,
+        Scaling::FitToPages { wide, tall } => {
+            let mut candidate = 1.0f64;
+            if let Some(wide) = wide {
+                candidate = candidate.min(fit_scale(
+                    wide,
+                    content_width,
+                    body_columns_count,
+                    repeat_visible_columns,
+                    settings.column_width,
+                ));
+            }
+            if let Some(tall) = tall {
+                candidate = candidate.min(fit_scale(
+                    tall,
+                    content_height,
+                    body_rows_count,
+                    repeat_visible_rows,
+                    settings.row_height,
+                ));
+            }
+            candidate
+        }
+    };
+    if !scale.is_finite() || scale < MIN_EFFECTIVE_SCALE || scale > 1_000.0 {
+        return Err(PrintPdfError::Layout(format!(
+            "effective scale {scale} is outside the supported range {MIN_EFFECTIVE_SCALE}..=1000"
+        )));
+    }
+    let col_width = settings.column_width * scale;
+    let row_height = settings.row_height * scale;
+    let font_size = settings.font_size * scale;
+    let padding = 2.0 * scale;
+    if !col_width.is_finite()
+        || !row_height.is_finite()
+        || !font_size.is_finite()
+        || col_width <= 0.0
+        || row_height <= 0.0
+        || font_size <= 0.0
+    {
+        return Err(PrintPdfError::Layout(
+            "scaled metrics must be finite and positive".to_owned(),
+        ));
+    }
+
+    let repeat_columns_width = repeat_visible_columns as f64 * col_width;
+    let repeat_rows_height = repeat_visible_rows as f64 * row_height;
+    let body_available_width = content_width - repeat_columns_width;
+    let body_available_height = content_height - repeat_rows_height;
+    let capacity_columns = if body_columns_count == 0 {
+        1
+    } else if body_available_width <= 0.0 {
+        return Err(PrintPdfError::Layout(
+            "repeated columns occupy the full page width; no room for body columns".to_owned(),
+        ));
+    } else {
+        let raw = (body_available_width + 1e-9) / col_width;
+        if raw >= body_columns_count as f64 {
+            body_columns_count
+        } else {
+            raw.floor().max(1.0) as usize
+        }
+    };
+    let capacity_rows = if body_rows_count == 0 {
+        1
+    } else if body_available_height <= 0.0 {
+        return Err(PrintPdfError::Layout(
+            "repeated rows occupy the full page height; no room for body rows".to_owned(),
+        ));
+    } else {
+        let raw = (body_available_height + 1e-9) / row_height;
+        if raw >= body_rows_count as f64 {
+            body_rows_count
+        } else {
+            raw.floor().max(1.0) as usize
+        }
+    };
+
+    let row_breaks: BTreeSet<u32> = settings
+        .row_breaks
+        .iter()
+        .copied()
+        .filter(|row| {
+            *row >= print_area.start().row()
+                && *row <= print_area.end().row()
+                && !hidden_rows.contains(row)
+                && !settings
+                    .repeat_rows
+                    .is_some_and(|(first, last)| *row >= first && *row <= last)
+        })
+        .collect();
+    let column_breaks: BTreeSet<u32> = settings
+        .column_breaks
+        .iter()
+        .copied()
+        .filter(|column| {
+            *column >= print_area.start().column()
+                && *column <= print_area.end().column()
+                && !hidden_columns.contains(column)
+                && !settings
+                    .repeat_columns
+                    .is_some_and(|(first, last)| *column >= first && *column <= last)
+        })
+        .collect();
+
+    let auto_row_chunks = if body_rows_count == 0 {
+        1
+    } else {
+        body_rows_count.div_ceil(capacity_rows)
+    };
+    let auto_column_chunks = if body_columns_count == 0 {
+        1
+    } else {
+        body_columns_count.div_ceil(capacity_columns)
+    };
+    let max_row_chunks = auto_row_chunks.saturating_add(row_breaks.len());
+    let max_column_chunks = auto_column_chunks.saturating_add(column_breaks.len());
+    let max_pages_upper = max_row_chunks.saturating_mul(max_column_chunks);
+    if max_pages_upper > settings.max_pages {
+        return Err(PrintPdfError::LimitExceeded(format!(
+            "layout may require up to {max_pages_upper} pages; limit is {}",
+            settings.max_pages
+        )));
+    }
+    let max_page_rows =
+        repeat_visible_rows.saturating_add(capacity_rows.min(body_rows_count.max(1)));
+    let max_page_columns =
+        repeat_visible_columns.saturating_add(capacity_columns.min(body_columns_count.max(1)));
+    let max_grid_cells = max_pages_upper
+        .saturating_mul(max_page_rows)
+        .saturating_mul(max_page_columns);
+    if max_grid_cells > settings.max_printed_cells {
+        return Err(PrintPdfError::LimitExceeded(format!(
+            "layout may render up to {max_grid_cells} cells; limit is {}",
+            settings.max_printed_cells
+        )));
+    }
+
+    let (area_rows, repeat_rows_vec, body_rows) =
+        repeat_and_body_rows(print_area, settings.repeat_rows, &hidden_rows);
+    let (area_columns, repeat_columns_vec, body_columns) =
+        repeat_and_body_columns(print_area, settings.repeat_columns, &hidden_columns);
+    let row_chunks = chunk_items(&body_rows, capacity_rows, &row_breaks);
+    let column_chunks = chunk_items(&body_columns, capacity_columns, &column_breaks);
+    let page_count = row_chunks.len().saturating_mul(column_chunks.len());
+    if page_count == 0 || page_count > settings.max_pages {
+        return Err(PrintPdfError::LimitExceeded(format!(
+            "layout requires {page_count} pages; limit is {}",
+            settings.max_pages
+        )));
+    }
+
+    let context = LayoutContext {
+        workbook,
+        sheet,
+        sheet_index,
+        settings,
+        page_height,
+        content_left: margins.left,
+        content_right: page_width - margins.right,
+        content_top: page_height - margins.top,
+        content_bottom: margins.bottom,
+        col_width,
+        row_height,
+        font_size,
+        padding,
+    };
+
+    let mut page_contents: Vec<Vec<u8>> = Vec::with_capacity(page_count);
+    let mut overflows: Vec<OverflowDiagnostic> = Vec::new();
+    let mut formula_cells: BTreeSet<CellAddr> = BTreeSet::new();
+    let mut printed_cells = 0usize;
+    let mut total_grid_cells = 0usize;
+    for column_chunk in &column_chunks {
+        let mut page_columns: Vec<u32> =
+            Vec::with_capacity(repeat_columns_vec.len().saturating_add(column_chunk.len()));
+        page_columns.extend(repeat_columns_vec.iter().copied());
+        page_columns.extend(column_chunk.iter().copied());
+        for row_chunk in &row_chunks {
+            let page_number = page_contents.len() + 1;
+            let mut page_rows: Vec<u32> =
+                Vec::with_capacity(repeat_rows_vec.len().saturating_add(row_chunk.len()));
+            page_rows.extend(repeat_rows_vec.iter().copied());
+            page_rows.extend(row_chunk.iter().copied());
+            let grid_cells = page_rows.len().saturating_mul(page_columns.len());
+            total_grid_cells = total_grid_cells.saturating_add(grid_cells);
+            if total_grid_cells > settings.max_printed_cells {
+                return Err(PrintPdfError::LimitExceeded(format!(
+                    "rendered grid cells {total_grid_cells} exceed the limit of {}",
+                    settings.max_printed_cells
+                )));
+            }
+            let build = context.build_page(page_number, page_count, &page_columns, &page_rows)?;
+            printed_cells = printed_cells.saturating_add(build.printed_cells);
+            overflows.extend(build.overflows);
+            formula_cells.extend(build.formula_cells);
+            page_contents.push(build.content);
+        }
+    }
+
+    let rendered_rows: BTreeSet<u32> = area_rows
+        .iter()
+        .copied()
+        .chain(repeat_rows_vec.iter().copied())
+        .collect();
+    let rendered_columns: BTreeSet<u32> = area_columns
+        .iter()
+        .copied()
+        .chain(repeat_columns_vec.iter().copied())
+        .collect();
+    let mut excluded_cells = 0usize;
+    for (address, cell) in sheet.cells() {
+        if cell.value.is_empty() && cell.formula.is_none() {
+            continue;
+        }
+        if !rendered_rows.contains(&address.row()) || !rendered_columns.contains(&address.column())
+        {
+            excluded_cells += 1;
+        }
+    }
+
+    let relevant_hidden_rows = |row: &u32| {
+        (*row >= print_area.start().row() && *row <= print_area.end().row())
+            || settings
+                .repeat_rows
+                .is_some_and(|(first, last)| *row >= first && *row <= last)
+    };
+    let relevant_hidden_columns = |column: &u32| {
+        (*column >= print_area.start().column() && *column <= print_area.end().column())
+            || settings
+                .repeat_columns
+                .is_some_and(|(first, last)| *column >= first && *column <= last)
+    };
+    let hidden_rows_vec: Vec<u32> = hidden_rows
+        .iter()
+        .copied()
+        .filter(relevant_hidden_rows)
+        .collect();
+    let hidden_columns_vec: Vec<u32> = hidden_columns
+        .iter()
+        .copied()
+        .filter(relevant_hidden_columns)
+        .collect();
+
+    let bytes = build_pdf(&page_contents, page_width, page_height)?;
+    let diagnostics = PrintDiagnostics {
+        sheet_name: sheet.name().to_owned(),
+        page_count: page_contents.len(),
+        page_width,
+        page_height,
+        effective_scale: scale,
+        print_area,
+        printed_cells,
+        excluded_cells,
+        hidden_rows: hidden_rows_vec,
+        hidden_columns: hidden_columns_vec,
+        formula_cells: formula_cells.into_iter().collect(),
+        overflows,
+    };
+    Ok(PdfExport { bytes, diagnostics })
+}

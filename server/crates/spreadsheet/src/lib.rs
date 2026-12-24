@@ -65,6 +65,7 @@ mod formula;
 mod grid;
 mod limits;
 mod model;
+pub mod print_pdf;
 mod styles;
 mod value;
 mod xlsx;

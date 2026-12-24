@@ -361,6 +361,46 @@ bash scripts/guards/check-rust-unwrap-ratchet.sh
 bash scripts/guards/check-agent-docs.sh
 ```
 
+## C08 detail import and print-area PDF (`print_pdf`, #1029)
+
+`src/print_pdf.rs` (pure library, no new dependencies, no runtime wiring) adds
+two deterministic C08 capabilities:
+
+- **Strict CSV/detail import** (`parse_csv`, `CsvOptions`, `CsvImport`):
+  RFC 4180 quoting, UTF-8/UTF-16 BOM decoding, explicit delimiter, bounded
+  input/rows/columns/fields, row/column diagnostics, leading-zero preservation,
+  explicit column types (`Text`, `Number`, `Integer`, `Date`, `Boolean`) and
+  per-column previews. A leading `=` stays literal text with a warning unless
+  `allow_formulas` is explicitly enabled; `+`/`-`/`@`/whitespace injection-like
+  prefixes also stay literal text. `to_workbook` writes header/data cells and
+  only creates formulas on explicit opt-in; cached formula values are never
+  treated as calculated results.
+- **Print-area layout and PDF export** (`export_workbook_pdf`,
+  `PrintSettings`, `PdfExport`): explicit `CellRange` print area (or used
+  range), A4/Letter portrait/landscape, margins, percent or fit-to-pages
+  scaling, manual row/column breaks, repeated header rows/columns, header/
+  footer templates with `{page}`/`{pages}`/`{sheet}`, page numbering, and
+  hidden-row/hidden-column omission from preserved XLSX layout. The writer
+  emits deterministic `%PDF-1.4` bytes with an exact xref table and standard
+  Helvetica family fonts (embedded ASCII/WinAnsi width metrics). Text that
+  overflows or is clipped by a page edge is still emitted in full and reported
+  in structured `OverflowDiagnostic` entries; cells are never silently dropped.
+  `PdfExport::save_new` publishes no-clobber like `Workbook::save_new`.
+
+**Font boundary:** the pure-crate writer has no TrueType/OpenType parser or
+font bytes, so CJK text (and any other character outside WinAnsi/CP1252)
+returns a structured `PrintPdfError::UnsupportedText` naming the sheet, cell
+and code point instead of emitting a corrupt PDF or silently replacing text.
+Cells outside the print area or in hidden rows/columns do not trigger this
+error because they are not printed. Real CJK support needs an approved font
+embedding dependency/profile in a later slice.
+
+Regression tests live in `tests/print_pdf_c08.rs` (40 tests: CSV quoting/BOM/
+formula safety/typing/bounds, print-area clipping, hidden row/column omission,
+repeat headers, scaling/fit-to-width, page breaks, numbering, overflow
+diagnostics, CJK refusal, valid PDF structure/xref, deterministic bytes and
+no-clobber save). Run the same crate commands listed under Verification.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
