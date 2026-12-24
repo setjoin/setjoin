@@ -140,7 +140,7 @@ function tableRow(dialog: HTMLElement, text: string): HTMLElement {
 describe('T48 account administration review', () => {
 	beforeEach(() => {
 		resetStores();
-		vi.clearAllMocks();
+		vi.resetAllMocks();
 		api.list.mockImplementation(() => Promise.resolve(defaultUsers()));
 		api.depts.mockResolvedValue([]);
 		api.retained.mockResolvedValue([]);
@@ -169,11 +169,20 @@ describe('T48 account administration review', () => {
 	});
 
 	it('groups row actions by risk with the user identity and returns focus to the invoking action', async () => {
+		api.list.mockResolvedValueOnce([cloneUser(alice), { ...cloneUser(bob), enabled: false }]);
 		await renderPage();
-		const expectGroups = (name: string, email: string) => {
+		const expectGroups = (name: string, email: string, enabled: boolean) => {
 			const profile = screen.getByRole('group', { name: `Profile: ${name} (${email})` });
 			const access = screen.getByRole('group', { name: `Access: ${name} (${email})` });
 			const high = screen.getByRole('group', { name: `High impact: ${name} (${email})` });
+			const row = profile.closest('tr');
+			expect(row).not.toBeNull();
+			const rowEntry = row as HTMLElement;
+			expect(within(rowEntry).getByText(name)).toHaveClass('sj-user-name');
+			expect(within(rowEntry).getByText(email)).toHaveClass('sj-user-email');
+			const status = within(rowEntry).getByRole('switch', { name: `Account enabled for ${email}` });
+			if (enabled) expect(status).toBeChecked();
+			else expect(status).not.toBeChecked();
 			expect(within(profile).getAllByRole('button').map((b) => b.textContent?.trim())).toEqual(['Edit', 'Aliases', 'Quota']);
 			expect(within(access).getAllByRole('button').map((b) => b.textContent?.trim())).toEqual(['Password', 'Keys', 'App access', 'Preview access']);
 			expect(within(high).getAllByRole('button').map((b) => b.textContent?.trim())).toEqual(['View as user', 'Mailbox lifecycle']);
@@ -185,9 +194,9 @@ describe('T48 account administration review', () => {
 			expect(within(high).getByText('High impact')).toHaveAttribute('aria-hidden', 'true');
 			return { profile, access, high };
 		};
-		const aliceGroups = expectGroups('Alice', 'alice@example.test');
+		const aliceGroups = expectGroups('Alice', 'alice@example.test', true);
 		expect(screen.getByRole('switch', { name: 'Local administrator access for alice@example.test' })).toBeInTheDocument();
-		expectGroups('Bob', 'bob@example.test');
+		expectGroups('Bob', 'bob@example.test', false);
 
 		const edit = within(aliceGroups.profile).getByRole('button', { name: 'Edit' });
 		edit.focus();
@@ -408,6 +417,39 @@ describe('T48 account administration review', () => {
 		expect(within(dialog).getByText('bob-alias@example.test')).toBeInTheDocument();
 		expect(within(dialog).queryByText('alice alias failure after close')).not.toBeInTheDocument();
 		expect(within(dialog).getByRole('button', { name: 'Add' })).toBeEnabled();
+	});
+
+	it('ignores an earlier user’s late alias success after the newly selected user’s alias request fails', async () => {
+		const aliceLoad = deferred<Array<{ id: number; email: string; isPrimary: boolean }>>();
+		const bobLoad = deferred<Array<{ id: number; email: string; isPrimary: boolean }>>();
+		api.aliases.mockImplementation((id: number) => id === 5 ? aliceLoad.promise : bobLoad.promise);
+		await renderPage();
+		let dialog = await openAliases(0);
+		expect(dialog).toHaveAccessibleName('Aliases — alice@example.test');
+		expect(await within(dialog).findByText('Loading aliases…')).toBeInTheDocument();
+		await closeFooter(dialog);
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+		dialog = await openAliases(1);
+		expect(dialog).toHaveAccessibleName('Aliases — bob@example.test');
+		expect(await within(dialog).findByText('Loading aliases…')).toBeInTheDocument();
+		bobLoad.reject(new Error('bob alias directory offline'));
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent('bob alias directory offline');
+		expect(within(dialog).queryByText('Loading aliases…')).not.toBeInTheDocument();
+		expect(within(dialog).getByRole('button', { name: 'Retry' })).toBeEnabled();
+		expect(within(dialog).getByPlaceholderText('new@domain.com')).toBeDisabled();
+		expect(within(dialog).getByRole('button', { name: 'Add' })).toBeDisabled();
+
+		aliceLoad.resolve([{ id: 11, email: 'alice-old@example.test', isPrimary: false }]);
+		await flushPromises();
+		expect(dialog).toHaveAccessibleName('Aliases — bob@example.test');
+		expect(within(dialog).getByRole('alert')).toHaveTextContent('bob alias directory offline');
+		expect(within(dialog).queryByText('alice-old@example.test')).not.toBeInTheDocument();
+		expect(within(dialog).queryByText('No aliases.')).not.toBeInTheDocument();
+		expect(within(dialog).getByRole('button', { name: 'Retry' })).toBeEnabled();
+		expect(within(dialog).getByPlaceholderText('new@domain.com')).toBeDisabled();
+		expect(within(dialog).getByRole('button', { name: 'Add' })).toBeDisabled();
 	});
 
 	it('ends alias loading on failure, keeps the dialog open and retries the same user', async () => {
