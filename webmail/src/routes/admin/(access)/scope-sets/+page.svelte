@@ -105,7 +105,7 @@
 	}
 
 	async function retryComposition(id: number) {
-		if (!canManage || !compositionErrors.has(id) || compositionRetrying.has(id)) return;
+		if (!compositionErrors.has(id) || compositionRetrying.has(id)) return;
 		await readComposition(id, loadGeneration, true);
 	}
 
@@ -204,19 +204,17 @@
 						{#if compositionErrors.has(s.id)}
 							<span class="sj-reach">
 								<span role="status">{t('admin.scope_sets.reach_unavailable')}</span>
-								{#if canManage}
-									<Button
-										variant="ghost"
-										size="sm"
-										disabled={compositionRetrying.has(s.id)}
-										onclick={() => void retryComposition(s.id)}
-									>
-										{#if compositionRetrying.has(s.id)}
-											<Spinner size={16} label={t('common.loading')} />
-										{/if}
-										{t('common.retry')}
-									</Button>
-								{/if}
+								<Button
+									variant="ghost"
+									size="sm"
+									disabled={compositionRetrying.has(s.id)}
+									onclick={() => void retryComposition(s.id)}
+								>
+									{#if compositionRetrying.has(s.id)}
+										<Spinner size={16} label={t('common.loading')} />
+									{/if}
+									{t('common.retry')}
+								</Button>
 							</span>
 						{:else}
 							<span class="sj-reach">{reachText(s.id)}</span>

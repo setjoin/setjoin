@@ -485,7 +485,7 @@
                                     <td class="sj-current-dept">{departmentPath(u.departmentId)}</td>
                                     <td>
                                         <select class="sj-select" value={assignmentSelectValue(u)}
-                                            disabled={!canWrite || usersLoading || !!usersLoadError || !!usersRefreshError || assigning}
+                                            disabled={!canWrite || usersLoading || !!usersLoadError || !!usersRefreshError || (!!error && flatList.length === 0) || assigning}
                                             aria-label={assignmentLabel(u)}
                                             aria-busy={pending}
                                             onchange={(e) => assignUser(u, e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
