@@ -513,6 +513,14 @@ Apply V010 with the direct schema runner and the standard V009 ledger. On upgrad
 
 [Isolation tests](tests/jmap_all_mail_rls.pg) cover the real scoped read. [Upgrade rehearsals](../server/bins/mailctl/DOX.md#all-mail-rehearsal) cover rollback and retry.
 
+### Rule audit metadata (V011)
+
+[The forward migration](dbschema/V011__rule_audit_metadata.sql) delivers the 7 modified rule and rule-template reducers (`rule_config_create/10`, `rule_config_delete/2`, `rule_config_template_create/5`, `rule_config_update/11`, `rule_template_create/9`, `rule_template_update/11`, `rule_template_delete/2`) in place with byte-for-byte bodies matching `sql/reducers/`. Admin audit projections drop rule/template `name` and `category` and keep only structural metadata (`mailbox_id`, `is_transport_rule`, `enabled`, `priority`, `sort_order`, `source`). Denied rule/template/replay console routes record only `{actor_id, surface, operation}` via the accompanying `setjoind` binary changes.
+
+Apply V011 through the direct schema runner on the standard V010 ledger (`[1..10]`). Preflight validates all 7 functions without `RETURN`-skip control flow: owner upgrades fail closed on missing routines, overloads, attribute/ACL drift, or mismatched SHA-256 hashes (accepting each function's pinned V010 or V011 `prosrc` hash); fresh bootstraps require absent target routines and six empty owned tables (`users`, `mailboxes`, `messages`, `rules`, `rule_templates`, `admin_audit_log`) under the same unrestricted bootstrap role assumption as V010. Top-level `REVOKE ALL ... FROM PUBLIC` and `GRANT EXECUTE ... TO setjoin_app, setjoin_worker` enforce ACLs idempotently on both paths, postcondition verifies OID invariance on owner upgrades, and a single top-level `INSERT INTO public.schema_migrations (version) VALUES (11)` commits with the runner transaction. Leave V001 through V010 and historical audit rows unchanged.
+
+[Upgrade rehearsals](../server/bins/mailctl/DOX.md#rule-audit-rehearsal) cover predecessor rollback, retry, and negative admission checks.
+
 ### JMAP Email (RFC 8621 §4)
 
 - **`jmap_email_get()`** — full Email object with body, keywords, tags, attachments.

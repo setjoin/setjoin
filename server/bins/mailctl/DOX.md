@@ -355,3 +355,14 @@ pre-ledger failure, rollback, successful apply and subsequent no-op.
 [Admission probes](tests/all_mail_admission.py) use a disposable database and
 roll back each case. Each negative case must reach the migration and match
 its expected refusal. A failed setup or changed catalog fails the test.
+
+### Rule audit rehearsal
+
+The V010 preimage checks [V011 rule audit metadata](../../../sql/DOX.md#rule-audit-metadata-v011)
+against both the [pinned predecessor](tests/v010_rule_audit_predecessor.sql) and
+the current reducer bodies. [The upgrade fixture](tests/rule_audit_upgrade.py)
+verifies OID invariance, descriptors, and grants across all 7 routines, runs
+[synthetic canary probes](tests/v011_rule_audit_probes.sql) inside a rolled-back
+transaction, and tests pre-ledger failure, rollback, apply, and replay no-op.
+[Admission probes](tests/rule_audit_admission.py) exercise fresh-bootstrap and
+installed-owner negative refusals on a disposable database.
