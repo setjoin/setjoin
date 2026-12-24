@@ -138,13 +138,23 @@
 	}
 
 	function mxHostForDane(mx: string | undefined, domain: string): string {
-		const base = domain.trim().replace(/\.+$/, '');
+		const base = normalizePolicyDomain(domain);
 		const fallback = base ? `mail.${base}` : 'mail';
 		const tokens = (mx ?? '').trim().split(/\s+/).filter(Boolean);
 		if (tokens.length === 0) return fallback;
+		// The backend emits a full zone record: "{domain} IN MX 10 {host}."
+		// Accept an optional TTL before the case-insensitive "IN MX".
+		const inMx = tokens.findIndex(
+			(token, i) => token.toLowerCase() === 'in' && tokens[i + 1]?.toLowerCase() === 'mx',
+		);
+		if (inMx >= 0) {
+			const host = tokens[inMx + 3];
+			const normalized = host ? normalizePolicyDomain(host) : '';
+			return normalized && isValidDomainName(normalized) ? normalized : fallback;
+		}
 		const host = /^\d+$/.test(tokens[0]) ? tokens[1] : tokens[0];
 		if (!host) return fallback;
-		const normalized = host.replace(/\.+$/, '').toLowerCase();
+		const normalized = normalizePolicyDomain(host);
 		return normalized && isValidDomainName(normalized) ? normalized : fallback;
 	}
 

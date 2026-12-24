@@ -86,6 +86,9 @@ describe('DNS and outbound TLS policy page', () => {
 		['10 mail.example.test.', 'mail.example.test'],
 		['mail.example.test', 'mail.example.test'],
 		['10 MX.Example.Test.', 'mx.example.test'],
+		['example.test IN MX 10 mail.example.test.', 'mail.example.test'],
+		['example.test 3600 IN MX 10 mail.example.test.', 'mail.example.test'],
+		['EXAMPLE.TEST in mx 10 Mail.Example.Test.', 'mail.example.test'],
 		['', 'mail.example.test'],
 		['10', 'mail.example.test'],
 		['10 invalid', 'mail.example.test'],
@@ -105,7 +108,28 @@ describe('DNS and outbound TLS policy page', () => {
 		await fireEvent.input(screen.getByPlaceholderText('example.com'), { target: { value: 'example.test' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
 		expect(await screen.findByText(`dig +dnssec _25._tcp.${expectedHost} TLSA`)).toBeInTheDocument();
-		expect(screen.queryByText(/dig \+dnssec _25\._tcp\.10\b/)).not.toBeInTheDocument();
+		for (const wrong of ['10', 'IN', 'MX', 'example.test']) {
+			expect(screen.queryByText(`dig +dnssec _25._tcp.${wrong} TLSA`)).not.toBeInTheDocument();
+		}
+	});
+
+	it('lowercases the fallback DANE host from the records domain', async () => {
+		api.adminDNSGenerate.mockResolvedValueOnce({
+			domain: 'EXAMPLE.TEST.',
+			recommendedA: 'mail.example.test A 192.0.2.10',
+			mx: '',
+			spf: 'v=spf1 mx -all',
+			dkim: [{ selector: 'sj', record: 'sj._domainkey TXT key' }],
+			dmarc: 'v=DMARC1; p=reject',
+			mtasts: '_mta-sts TXT v=STSv1',
+			tlsa: '_25._tcp TLSA 3 1 1 abc',
+		});
+		render(DNSPage);
+		await waitFor(() => expect(api.adminGetTLSPolicy).toHaveBeenCalledOnce());
+		await fireEvent.input(screen.getByPlaceholderText('example.com'), { target: { value: 'EXAMPLE.TEST.' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
+		expect(await screen.findByText('dig +dnssec _25._tcp.mail.example.test TLSA')).toBeInTheDocument();
+		expect(screen.queryByText(/dig \+dnssec _25\._tcp\.mail\.EXAMPLE\.TEST TLSA/)).not.toBeInTheDocument();
 	});
 
 	it('edits disjoint enforce/skip lists, changes mode, and saves the exact policy', async () => {

@@ -565,6 +565,35 @@ describe('admin DMARC monitor page', () => {
 		expect(screen.queryByText('No recent failures')).not.toBeInTheDocument();
 	});
 
+	it('rejects a fractional count in a live refresh while preserving confirmed data and lastSuccessAt', async () => {
+		const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(41 as never);
+		vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+		let now = 1_700_000_000_000;
+		vi.spyOn(Date, 'now').mockImplementation(() => now);
+		const { container } = render(DmarcPage);
+		await screen.findByText('example.com');
+		const liveScope = () => within(section(container, 'live'));
+		const before = liveScope().getByText(/Last successful read/).textContent;
+
+		now += 60_000;
+		api.adminFetch.mockImplementation(
+			dispatcher(res({ ...statsPayload, pass: 1.5 }), res(failuresPayload), res(trendPayload)),
+		);
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
+		const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
+		tick();
+
+		await waitFor(() =>
+			expect(within(section(container, 'live')).getByRole('alert')).toHaveTextContent(
+				'Unexpected DMARC response from the server.',
+			),
+		);
+		expect(liveScope().getByText('12')).toBeInTheDocument();
+		expect(liveScope().getByText('example.com')).toBeInTheDocument();
+		expect(liveScope().getByText(/Last successful read/).textContent).toBe(before);
+		expect(liveScope().queryByText('1.5')).not.toBeInTheDocument();
+	});
+
 	it('exposes trend dates and per-day counts in an accessible data list', async () => {
 		render(DmarcPage);
 		await screen.findByTitle('2026-09-14: Pass 5, Fail 2, None 1');

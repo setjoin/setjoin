@@ -26,6 +26,7 @@
 		spf: string;
 		dkim: string;
 		dmarc: string;
+		details?: string;
 	}
 	interface DmarcTrendDay {
 		date: string;
@@ -96,7 +97,7 @@
 		return typeof value === 'object' && value !== null && !Array.isArray(value);
 	}
 	function isCount(value: unknown): value is number {
-		return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+		return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 	}
 	function isString(value: unknown): value is string {
 		return typeof value === 'string';
@@ -144,17 +145,20 @@
 		const items: DmarcFailure[] = [];
 		for (const entry of failures) {
 			if (!isRecord(entry)) throw malformedResponse();
-			const { time, from, spf, dkim, dmarc } = entry;
+			const { time, from, spf, dkim, dmarc, details } = entry;
 			if (
 				!isString(time) ||
 				!isString(from) ||
 				!isString(spf) ||
 				!isString(dkim) ||
-				!isString(dmarc)
+				!isString(dmarc) ||
+				(details !== undefined && !isString(details))
 			) {
 				throw malformedResponse();
 			}
-			items.push({ time, from, spf, dkim, dmarc });
+			const item: DmarcFailure = { time, from, spf, dkim, dmarc };
+			if (details !== undefined) item.details = details;
+			items.push(item);
 		}
 		return items;
 	}
