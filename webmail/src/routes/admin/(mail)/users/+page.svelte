@@ -78,6 +78,7 @@
 	let error = $state('');
 	let deptsLoadError = $state('');
 	let usersSeq = 0;
+	let deptsSeq = 0;
 	let search = $state('');
 	let searchDebounce: ReturnType<typeof setTimeout> | undefined;
 
@@ -124,7 +125,7 @@
 			untrack(() => {
 				resetAuthScopedState(true);
 				if (nextActor) {
-					void Promise.all([refreshUsers(), refreshRetainedMailboxes()]);
+					void Promise.all([refreshUsers(), refreshRetainedMailboxes(), loadDepts()]);
 				}
 			});
 		}
@@ -523,9 +524,12 @@
 	function resetAuthScopedState(clearLists = false) {
 		usersSeq += 1;
 		retainedSeq += 1;
+		deptsSeq += 1;
 		if (clearLists) {
 			users = [];
 			retainedMailboxes = [];
+			depts = [];
+			deptsLoadError = '';
 			retainedLoaded = false;
 			loading = false;
 			retainedLoading = false;
@@ -639,6 +643,7 @@
 		reconnectCandidateQuery = value;
 		reconnectCandidateSeq += 1;
 		reconnectCandidateLoading = false;
+		reconnectCandidates = reconnectSelected ? [reconnectSelected] : [];
 		clearTimeout(reconnectCandidateTimer);
 		reconnectCandidateTimer = setTimeout(() => void loadReconnectCandidates(reconnectCandidateQuery), 300);
 	}
@@ -681,6 +686,7 @@
 		approverCandidateQuery = value;
 		approverCandidateSeq += 1;
 		approverCandidateLoading = false;
+		approverCandidates = approverSelected ? [approverSelected] : [];
 		clearTimeout(approverCandidateTimer);
 		approverCandidateTimer = setTimeout(() => void loadApproverCandidates(approverCandidateQuery), 300);
 	}
@@ -696,9 +702,14 @@
 	}
 
 	async function loadDepts() {
+		const seq = ++deptsSeq;
 		deptsLoadError = '';
-		try { depts = await adminDeptTree(); }
-		catch (e) {
+		try {
+			const tree = await adminDeptTree();
+			if (seq !== deptsSeq) return;
+			depts = tree;
+		} catch (e) {
+			if (seq !== deptsSeq) return;
 			deptsLoadError = parseError(e).message;
 			console.error('Failed to load departments', e);
 		}

@@ -194,7 +194,7 @@ describe('federation administration', () => {
 		expect(screen.getByText(bravo.peerDomain)).toBeInTheDocument();
 	});
 
-	it('cycles focus forward and backward inside the delete dialog and ignores repeated Enter on the safe focus target', async () => {
+	it('cycles focus forward and backward inside the delete dialog and restores focus on safe cancel', async () => {
 		const alpha = {
 			peerDomain: 'alpha-peer.test',
 			scope: 'room' as const,
