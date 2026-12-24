@@ -146,6 +146,26 @@ cargo test --locked -p setjoin-presentation-format
 cargo clippy --locked -p setjoin-presentation-format --all-targets -- -D warnings -D clippy::disallowed_methods
 ```
 
+## Master, theme and layout inheritance (#1032)
+
+`src/master_theme.rs` adds the pure D02 seam: a theme model (twelve-slot color
+scheme with ordered tint/shade/alpha transforms and major/minor Latin/EA/CS
+font scheme), slide master → layout → slide-element inheritance, and a
+deterministic resolver for effective color, font, background, placeholder
+geometry and visibility. Updating a theme, replacing a master's theme or
+editing a master/layout property propagates to inheriting slides while
+explicit slide-level overrides remain intact. Broken theme/master/layout
+references, unresolved placeholder bindings, kind mismatches, missing
+geometry and duplicate placeholder IDs produce explicit `Diagnostic` codes
+instead of silent fallbacks. The engine is in-memory only (no package write
+path, runtime wiring or native PowerPoint verification) and is covered by
+unit tests in the module plus `tests/master_d02.rs`:
+
+```powershell
+cd server
+cargo test --locked -p setjoin-presentation-format --test master_d02
+```
+
 `src/tests/` builds a synthetic four-slide deck (two sections, one hidden
 slide, theme, stable shape IDs, one rich paragraph) and a synthetic three-slide
 placeholder deck (two sections, one hidden slide, a "Title and Content" layout

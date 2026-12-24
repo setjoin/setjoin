@@ -76,6 +76,7 @@
 
 mod archive;
 mod document;
+pub mod master_theme;
 mod model;
 mod ooxml;
 mod slide;
