@@ -220,6 +220,7 @@
 	function lostRead(e: unknown) {
 		const code = (e as { status?: number } | null)?.status;
 		if (code !== 401 && code !== 403) return false;
+		pendingTrackedScanId = null;
 		leaveScope();
 		persistTrackedScanId(null);
 		denied = true;
@@ -243,7 +244,12 @@
 		).subscribe(({ owner }) => {
 			const recovering = denied && owner !== '';
 			if (owner === accessOwner && !recovering) return;
+			const switchingOwner = accessOwner !== null && accessOwner !== '' && owner !== accessOwner;
 			accessOwner = owner;
+			if (switchingOwner) {
+				pendingTrackedScanId = null;
+				persistTrackedScanId(null);
+			}
 			leaveScope();
 			canView = Boolean(owner);
 			denied = !canView;
@@ -266,13 +272,13 @@
 		detailsError = '';
 	}
 
-	async function showHistory(scan: DRScan) {
+	async function showHistory(scan: DRScan, forceRefresh = false) {
 		if (!canView || scan.status === 'running') return;
 		const request = ++selectedRequest;
 		const owner = scope;
 		selectedScan = scan;
 		detailsError = '';
-		detailsLoading = !Array.isArray(scan.details);
+		detailsLoading = forceRefresh || !Array.isArray(scan.details);
 		if (!detailsLoading) return;
 		try {
 			const result = await adminStorageDRScanGet(scan.id);
@@ -598,11 +604,12 @@
 			const res = await adminStorageDRScanReconcile(scan.id);
 			if (!mounted || owner !== scope || !hasPermission($adminPermissions, 'system.config')) return;
 			pendingReconcileScan = null;
+			confirmedTerminalScans.delete(scan.id);
 			await loadScans();
 			if (!mounted || owner !== scope) return;
 			if (selectedScan?.id === scan.id) {
 				const refreshed = scans.find((s) => s.id === scan.id);
-				if (refreshed) await showHistory(refreshed);
+				if (refreshed) await showHistory(refreshed, true);
 				if (!mounted || owner !== scope) return;
 			}
 			showToast(`Re-imported ${res.reimported} objects.`);
