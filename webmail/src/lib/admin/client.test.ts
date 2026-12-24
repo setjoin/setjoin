@@ -559,6 +559,16 @@ describe("admin client", () => {
     });
     await expect(adminIdentitySourcesPage()).resolves.toEqual({ items: [] });
 
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [], nextCursor: "a".repeat(4095) + "\u{1F600}" }),
+    });
+    await expect(adminIdentitySourcesPage()).resolves.toEqual({
+      items: [],
+      nextCursor: "a".repeat(4095) + "\u{1F600}",
+    });
+
     for (const invalid of [
       null,
       [],

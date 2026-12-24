@@ -2014,7 +2014,7 @@ async function identityV2ListPage<T>(
     nextCursor !== undefined &&
     (typeof nextCursor !== "string" ||
       nextCursor.length === 0 ||
-      nextCursor.length > 4096)
+      Array.from(nextCursor).length > 4096)
   ) {
     throw new Error("Invalid identity list response");
   }
