@@ -29,6 +29,7 @@
 	let deleteTargetName = $state('');
 	let deleting = $state(false);
 	let deleteError = $state('');
+	let deleteOutcome = $state<'' | 'not_deleted' | 'unconfirmed'>('');
 
 	let showForm = $state(false);
 	let editing: Domain | null = $state(null);
@@ -122,6 +123,7 @@
 		deleteTargetId = d.id;
 		deleteTargetName = d.name;
 		deleteError = '';
+		deleteOutcome = '';
 		showDeleteConfirm = true;
 	}
 
@@ -131,12 +133,14 @@
 		deleteTargetId = 0;
 		deleteTargetName = '';
 		deleteError = '';
+		deleteOutcome = '';
 	}
 
 	async function doDeleteDomain() {
 		if (deleting || !deleteTargetId || !canWrite) return;
 		deleting = true;
 		deleteError = '';
+		deleteOutcome = '';
 		try {
 			await adminDomainDelete(deleteTargetId);
 			showDeleteConfirm = false;
@@ -144,7 +148,17 @@
 			deleteTargetName = '';
 			await load();
 		} catch (e) {
-			deleteError = parseError(e).message;
+			const status = errorStatus(e);
+			deleteError = parseError(e).message || t('errors.request_failed');
+			if (status !== undefined && status >= 400 && status < 500) {
+				deleteOutcome = 'not_deleted';
+			} else {
+				// 5xx, network failures, timeouts, and missing status leave the
+				// outcome unknown: the server may have committed the delete. Do not
+				// claim the domain survived; re-read the authoritative list instead.
+				deleteOutcome = 'unconfirmed';
+				await load();
+			}
 		} finally {
 			deleting = false;
 		}
@@ -343,7 +357,11 @@
 		{#snippet children()}
 			<p>Delete {deleteTargetName}? All users and mail under this domain will be affected.</p>
 			{#if deleteError}
-				<div class="alert alert-danger" role="alert">Could not delete {deleteTargetName}: {deleteError}. The domain was not deleted.</div>
+				{#if deleteOutcome === 'unconfirmed'}
+					<div class="alert alert-danger" role="alert">Could not confirm whether {deleteTargetName} was deleted: {deleteError}. The outcome is unconfirmed — check the current domain list before trying again.</div>
+				{:else}
+					<div class="alert alert-danger" role="alert">Could not delete {deleteTargetName}: {deleteError}. The domain was not deleted.</div>
+				{/if}
 			{/if}
 		{/snippet}
 		{#snippet footer()}
@@ -481,5 +499,9 @@
 		.sj-domain-table th,
 		.sj-domain-table td,
 		.sj-domain-table tbody tr { border-color: ButtonBorder; }
+		.sj-domain-scroll:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 </style>

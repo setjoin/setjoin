@@ -251,6 +251,8 @@ describe('admin domains workflows', () => {
 		const alert = within(dialog).getByRole('alert');
 		expect(alert).toHaveTextContent('example.test');
 		expect(alert).toHaveTextContent('Cannot delete the last primary domain');
+		expect(alert).toHaveTextContent('The domain was not deleted.');
+		expect(alert).not.toHaveTextContent(/unconfirmed/i);
 		expect(api.list).toHaveBeenCalledTimes(1);
 		expect(screen.getByRole('button', { name: 'Delete example.test' })).toBeInTheDocument();
 		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
@@ -266,6 +268,50 @@ describe('admin domains workflows', () => {
 		await waitFor(() => expect(api.remove).toHaveBeenCalledTimes(3));
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+	});
+
+	it('reports an unconfirmed delete outcome after a 500 and re-reads the domain list', async () => {
+		api.list.mockResolvedValueOnce([domain]).mockResolvedValueOnce([]);
+		api.remove.mockRejectedValueOnce(typedError('domain delete failed', 500));
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('example.test')).toBeInTheDocument());
+		expect(api.list).toHaveBeenCalledTimes(1);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete example.test' }));
+		let dialog = currentDialog();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(7));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		dialog = currentDialog();
+		const alert = within(dialog).getByRole('alert');
+		expect(alert).toHaveTextContent('example.test');
+		expect(alert).toHaveTextContent('domain delete failed');
+		expect(alert).toHaveTextContent(/outcome is unconfirmed/i);
+		expect(alert).toHaveTextContent(/check the current domain list/i);
+		expect(alert).not.toHaveTextContent(/was not deleted/i);
+		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+		expect(await screen.findByText('No domains configured.')).toBeInTheDocument();
+	});
+
+	it('reports an unconfirmed delete outcome after a network failure and re-reads the domain list', async () => {
+		api.list.mockResolvedValueOnce([domain]).mockResolvedValueOnce([]);
+		api.remove.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('example.test')).toBeInTheDocument());
+		expect(api.list).toHaveBeenCalledTimes(1);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete example.test' }));
+		let dialog = currentDialog();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(api.remove).toHaveBeenCalledWith(7));
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		dialog = currentDialog();
+		const alert = within(dialog).getByRole('alert');
+		expect(alert).toHaveTextContent('example.test');
+		expect(alert).toHaveTextContent(/Network error/i);
+		expect(alert).toHaveTextContent(/outcome is unconfirmed/i);
+		expect(alert).toHaveTextContent(/check the current domain list/i);
+		expect(alert).not.toHaveTextContent(/was not deleted/i);
+		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+		expect(await screen.findByText('No domains configured.')).toBeInTheDocument();
 	});
 
 	it('distinguishes a failed list read from a confirmed empty list and retries in place', async () => {
@@ -359,5 +405,12 @@ describe('admin domains workflows', () => {
 		expect(source).toMatch(/@media \(max-width: 767px\) \{[\s\S]*?\.sj-domain-table thead[\s\S]*?display:\s*none/);
 		expect(source).toContain('content: attr(data-label)');
 		expect(source).toMatch(/@media \(forced-colors: active\)/);
+	});
+
+	it('defines a forced-colors focus outline for the scrollable domain table region', () => {
+		const source = readFileSync('src/routes/admin/(mail)/domains/+page.svelte', 'utf8');
+		expect(source).toMatch(
+			/@media \(forced-colors: active\) \{[\s\S]*?\.sj-domain-scroll:focus-visible \{[\s\S]*?outline:\s*2px solid Highlight;[\s\S]*?outline-offset:\s*2px/,
+		);
 	});
 });
