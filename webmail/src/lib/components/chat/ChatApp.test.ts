@@ -514,6 +514,7 @@ describe('ChatApp', () => {
 			expect(await dialog.findByRole('alert')).toHaveTextContent('could not be confirmed');
 			await fireEvent.click(dialog.getByRole('button', { name: /Check membership/ }));
 			expect(await dialog.findByText('Joined')).toBeVisible();
+			expect(dialog.getByText('Joined')).not.toHaveAttribute('role', 'status');
 			expect(joinChannel.mock.calls).toEqual([[5, expect.any(Function)]]);
 			expect(browseChannels).toHaveBeenCalledTimes(2);
 		});
@@ -525,7 +526,9 @@ describe('ChatApp', () => {
 			render(ChatApp);
 			await screen.findByText('eng');
 			await browse();
-			expect((await channel(first.name)).getByText('Joined')).toBeVisible();
+			const joinedBadge = (await channel(first.name)).getByText('Joined');
+			expect(joinedBadge).toBeVisible();
+			expect(joinedBadge).not.toHaveAttribute('role', 'status');
 			expect(joinChannel).not.toHaveBeenCalled();
 		});
 	});
@@ -673,6 +676,7 @@ describe('ChatApp', () => {
 		pending.reject(refusal(401));
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 		expect(screen.queryByRole('button', { name: 'Start a direct message' })).toBeNull();
+		expect(listMembers).not.toHaveBeenCalled();
 		endLogin();
 		expect(stillCurrent()).toBe(false);
 		verified();

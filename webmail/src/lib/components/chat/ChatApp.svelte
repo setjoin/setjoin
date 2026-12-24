@@ -534,7 +534,7 @@
 		} catch (error) {
 			if (intent.member !== member) return;
 			const status = statusOf(error);
-			if (status === 401) return retireActions();
+			if (status === 401) return expireSession();
 			const result = outcome(status, intent.mode === 'external');
 			if (result === 'unknown') recheck = { intent };
 			else if (currentDialog(intent)) problem = result;
@@ -583,11 +583,15 @@
 	let conversationsRead: AbortController | null = null;
 	let refreshFailed = $state(false);
 
+	function expireSession() {
+		retireActions();
+		chatStore.reset();
+	}
+
 	function withdrawDeniedRead(error: unknown) {
 		const status = statusOf(error);
 		if (status !== 401 && status !== 403) return false;
-		retireActions();
-		chatStore.reset();
+		expireSession();
 		return true;
 	}
 
@@ -643,7 +647,7 @@
 			browseList = rows;
 		} catch (error) {
 			if (!current()) return;
-			if (statusOf(error) === 401) return retireActions();
+			if (statusOf(error) === 401) return expireSession();
 			if (statusOf(error) === 403) joins = {};
 			browseError = true;
 		} finally {
@@ -687,7 +691,7 @@
 		} catch (error) {
 			if (!current()) return;
 			const status = statusOf(error);
-			if (status === 401) return retireActions();
+			if (status === 401) return expireSession();
 			joins[id] = { phase: outcome(status) === 'unknown' ? 'unknown' : 'failed', revision: ++revision };
 			return;
 		}
@@ -1012,7 +1016,7 @@
 				<ChatParticipants self={intent.member.self} accountId={intent.member.directory}
 					{known} existing={intent.mode === 'add' ? known.map((p) => p.id) : []}
 					disabled={busy || !!recheck} current={() => currentDialog(intent)}
-					onExpired={retireActions} onReview={(people) => void submitDm(intent, people)} />
+					onExpired={expireSession} onReview={(people) => void submitDm(intent, people)} />
 			{/if}
 			{#if busy}
 				<p role="status">{t('common.loading')}</p>
@@ -1070,7 +1074,7 @@
 							{t('chat.browse.joining')}
 						</Button>
 					{:else if joined(channel)}
-						<span role="status">{t('chat.browse.joined')}</span>
+						<span role={phase === 'confirmed' ? 'status' : undefined}>{t('chat.browse.joined')}</span>
 					{:else if phase === 'unknown'}
 						<Button variant="secondary" aria-label={t('chat.browse.check_named', { name: channel.name })} onclick={loadBrowse}>
 							{t('chat.browse.check')}
