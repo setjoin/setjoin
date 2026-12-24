@@ -1648,3 +1648,84 @@ fn sheet_structure_edits_keep_dirty_seeds_and_copy_recalculation_aligned() {
     reopened.recalculate().expect("reopen structure recalc");
     assert_cells_equal(&workbook, &reopened, "structure incremental vs reopen");
 }
+
+#[test]
+fn percent_text_coercion_and_concatenation_text_limit_return_value_errors() {
+    let mut workbook = Workbook::with_sheet_name("Limits").expect("workbook");
+    let long_percent = format!("1{}", "%".repeat(32_766));
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Text(long_percent))
+        .expect("A1");
+    workbook
+        .set_cell_value(0, a1("A2"), CellValue::Text("50%%".to_owned()))
+        .expect("A2");
+    workbook
+        .set_cell_value(0, a1("A3"), CellValue::Text("50%".to_owned()))
+        .expect("A3");
+    let half = "x".repeat(16_384);
+    workbook
+        .set_cell_value(0, a1("A4"), CellValue::Text(half.clone()))
+        .expect("A4");
+    let smaller = "y".repeat(16_383);
+    workbook
+        .set_cell_value(0, a1("A5"), CellValue::Text(smaller.clone()))
+        .expect("A5");
+    let emoji = "😀".repeat(16_383);
+    workbook
+        .set_cell_value(0, a1("A6"), CellValue::Text(emoji.clone()))
+        .expect("A6");
+
+    let expected_smaller = CellValue::Text(smaller.repeat(2));
+    let formulas = [
+        ("B1", "=A1+1", CellValue::Error("#VALUE!".into())),
+        ("B2", "=VALUE(A1)", CellValue::Error("#VALUE!".into())),
+        ("B3", "=A2+1", CellValue::Error("#VALUE!".into())),
+        ("B4", "=VALUE(A2)", CellValue::Error("#VALUE!".into())),
+        ("B5", "=A3+1", CellValue::Number(1.5)),
+        ("B6", "=VALUE(A3)", CellValue::Number(0.5)),
+        ("C1", "=A4&A4", CellValue::Error("#VALUE!".into())),
+        ("C2", "=CONCAT(A4,A4)", CellValue::Error("#VALUE!".into())),
+        (
+            "C3",
+            "=CONCATENATE(A4,A4)",
+            CellValue::Error("#VALUE!".into()),
+        ),
+        ("C4", "=A5&A5", expected_smaller.clone()),
+        ("C5", "=CONCAT(A5,A5)", expected_smaller.clone()),
+        ("C6", "=CONCATENATE(A5,A5)", expected_smaller),
+        ("E1", "=A6&\"x\"", CellValue::Text(format!("{emoji}x"))),
+        ("E2", "=A6&\"xx\"", CellValue::Error("#VALUE!".into())),
+    ];
+    for (address, formula, _) in &formulas {
+        workbook
+            .set_formula(0, a1(address), formula)
+            .unwrap_or_else(|error| panic!("set formula {address}: {error}"));
+    }
+    // A doubling chain must fail once it crosses the limit instead of
+    // allocating exponentially larger strings.
+    workbook.set_formula(0, a1("D1"), "=A4").expect("D1");
+    for row in 2..=30 {
+        let formula = format!("=D{}&D{}", row - 1, row - 1);
+        workbook
+            .set_formula(0, a1(&format!("D{row}")), &formula)
+            .unwrap_or_else(|error| panic!("set formula D{row}: {error}"));
+    }
+    let report = workbook.recalculate().expect("recalculate limits");
+    assert_eq!(report.total_formulas, formulas.len() + 30);
+    assert!(!report.has_cycles());
+    for (address, _, expected) in &formulas {
+        assert_eq!(
+            cached(&workbook, 0, address),
+            Some(expected.clone()),
+            "{address}"
+        );
+    }
+    assert_eq!(
+        cached(&workbook, 0, "D1"),
+        Some(CellValue::Text(half)),
+        "D1"
+    );
+    for row in 2..=30 {
+        cached_error(&workbook, 0, &format!("D{row}"), "#VALUE!");
+    }
+}

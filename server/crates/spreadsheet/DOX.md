@@ -281,8 +281,9 @@ text literals use doubled `""` escaping; error literals come from
 `ERROR_LITERALS`; `TRUE`/`FALSE` literals and zero-argument `TRUE()`/`FALSE()`
 are supported. Function calls accept omitted arguments between commas
 (evaluated as empty). Parser and evaluator recursion is bounded to 256
-expression levels; a formula over the bound or with invalid syntax evaluates
-to `#VALUE!` instead of overflowing the stack.
+expression levels, including iterative binary/postfix chains counted while
+wrapping AST nodes, and AST drops are iterative; a formula over the bound or
+with invalid syntax evaluates to `#VALUE!` instead of overflowing the stack.
 
 ### References, ranges and defined names
 
@@ -314,11 +315,14 @@ the selected/failed arguments as needed.
 
 - Arithmetic (`+ - * / ^` and unary `+/-`, `%`) coerces empty to 0, booleans to
   1/0, and text to a trimmed finite decimal/exponent number (including an
-  optional trailing `%`); non-numeric text yields `#VALUE!`. Division by zero
+  optional single trailing `%`; repeated `%` suffixes are rejected);
+  non-numeric text yields `#VALUE!`. Division by zero
   and `0` raised to a negative exponent yield `#DIV/0!`; negative bases with
   fractional exponents and non-finite results yield `#NUM!`.
 - Concatenation (`&`) coerces empty to `""`, numbers to their shortest Rust
-  decimal display, and booleans to `TRUE`/`FALSE`; errors propagate.
+  decimal display, and booleans to `TRUE`/`FALSE`; results over the 32,767
+  UTF-16 code unit cell text limit (including `CONCAT`/`CONCATENATE`) yield
+  `#VALUE!`; errors propagate.
 - Comparisons rank types Number < Text < Boolean; text compares
   case-insensitively; empty is coerced to the other operand's type (0, `""`,
   `FALSE`) for comparison; errors propagate. `#NULL!` is supported as a literal
@@ -538,8 +542,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 97 unit tests (including 11 proptest properties),
-12 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 152
+crate). The current suite is 98 unit tests (including 11 proptest properties),
+13 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 154
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation

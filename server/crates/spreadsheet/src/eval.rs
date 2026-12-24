@@ -22,7 +22,7 @@ use crate::formula::{
     parse_quoted_qualifier, parse_whole_column_range, parse_whole_row_range,
 };
 use crate::model::Workbook;
-use crate::value::{is_supported_error, CellValue};
+use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -98,6 +98,39 @@ pub(crate) enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        detach_expr_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            detach_expr_children(&mut node, &mut stack);
+        }
+    }
+}
+
+fn detach_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
+    match expr {
+        Expr::Unary { operand, .. } => {
+            stack.push(std::mem::replace(operand.as_mut(), Expr::Missing));
+        }
+        Expr::Percent(operand) => {
+            stack.push(std::mem::replace(operand.as_mut(), Expr::Missing));
+        }
+        Expr::Binary { left, right, .. } => {
+            stack.push(std::mem::replace(left.as_mut(), Expr::Missing));
+            stack.push(std::mem::replace(right.as_mut(), Expr::Missing));
+        }
+        Expr::Call { args, .. } => stack.append(args),
+        Expr::Number(_)
+        | Expr::Text(_)
+        | Expr::Bool(_)
+        | Expr::Error(_)
+        | Expr::Missing
+        | Expr::Reference(_)
+        | Expr::Name(_) => {}
+    }
 }
 
 /// Parse a formula (with or without its leading `=`) into an AST.
@@ -196,6 +229,7 @@ impl<'a> Parser<'a> {
 
     fn parse_comparison(&mut self) -> std::result::Result<Expr, String> {
         let mut left = self.parse_concat()?;
+        let mut wraps = 0usize;
         loop {
             self.skip_whitespace();
             let rest = &self.formula[self.pos..];
@@ -215,6 +249,8 @@ impl<'a> Parser<'a> {
                 break;
             };
             self.pos += length;
+            self.enter()?;
+            wraps += 1;
             let right = self.parse_concat()?;
             left = Expr::Binary {
                 op,
@@ -222,17 +258,23 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
             };
         }
+        for _ in 0..wraps {
+            self.leave();
+        }
         Ok(left)
     }
 
     fn parse_concat(&mut self) -> std::result::Result<Expr, String> {
         let mut left = self.parse_additive()?;
+        let mut wraps = 0usize;
         loop {
             self.skip_whitespace();
             if self.peek() != Some('&') {
                 break;
             }
             self.pos += 1;
+            self.enter()?;
+            wraps += 1;
             let right = self.parse_additive()?;
             left = Expr::Binary {
                 op: BinaryOp::Concat,
@@ -240,11 +282,15 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
             };
         }
+        for _ in 0..wraps {
+            self.leave();
+        }
         Ok(left)
     }
 
     fn parse_additive(&mut self) -> std::result::Result<Expr, String> {
         let mut left = self.parse_multiplicative()?;
+        let mut wraps = 0usize;
         loop {
             self.skip_whitespace();
             let op = match self.peek() {
@@ -253,6 +299,8 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.pos += 1;
+            self.enter()?;
+            wraps += 1;
             let right = self.parse_multiplicative()?;
             left = Expr::Binary {
                 op,
@@ -260,11 +308,15 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
             };
         }
+        for _ in 0..wraps {
+            self.leave();
+        }
         Ok(left)
     }
 
     fn parse_multiplicative(&mut self) -> std::result::Result<Expr, String> {
         let mut left = self.parse_power()?;
+        let mut wraps = 0usize;
         loop {
             self.skip_whitespace();
             let op = match self.peek() {
@@ -273,6 +325,8 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.pos += 1;
+            self.enter()?;
+            wraps += 1;
             let right = self.parse_power()?;
             left = Expr::Binary {
                 op,
@@ -280,23 +334,32 @@ impl<'a> Parser<'a> {
                 right: Box::new(right),
             };
         }
+        for _ in 0..wraps {
+            self.leave();
+        }
         Ok(left)
     }
 
     fn parse_power(&mut self) -> std::result::Result<Expr, String> {
         let mut left = self.parse_unary()?;
+        let mut wraps = 0usize;
         loop {
             self.skip_whitespace();
             if self.peek() != Some('^') {
                 break;
             }
             self.pos += 1;
+            self.enter()?;
+            wraps += 1;
             let right = self.parse_unary()?;
             left = Expr::Binary {
                 op: BinaryOp::Power,
                 left: Box::new(left),
                 right: Box::new(right),
             };
+        }
+        for _ in 0..wraps {
+            self.leave();
         }
         Ok(left)
     }
@@ -324,13 +387,19 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> std::result::Result<Expr, String> {
         let mut value = self.parse_primary()?;
+        let mut wraps = 0usize;
         loop {
             self.skip_whitespace();
             if self.peek() != Some('%') {
                 break;
             }
             self.pos += 1;
+            self.enter()?;
+            wraps += 1;
             value = Expr::Percent(Box::new(value));
+        }
+        for _ in 0..wraps {
+            self.leave();
         }
         Ok(value)
     }
@@ -727,13 +796,19 @@ fn parse_number_text(text: &str) -> Option<f64> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(percent) = trimmed.strip_suffix('%') {
-        let value = parse_number_text(percent.trim())?;
-        let scaled = value / 100.0;
-        return scaled.is_finite().then_some(scaled);
+    let (number_text, is_percent) = match trimmed.strip_suffix('%') {
+        Some(rest) => (rest.trim(), true),
+        None => (trimmed, false),
+    };
+    if number_text.is_empty() || number_text.ends_with('%') {
+        return None;
     }
-    let value: f64 = trimmed.parse().ok()?;
-    value.is_finite().then_some(value)
+    let value: f64 = number_text.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let scaled = if is_percent { value / 100.0 } else { value };
+    scaled.is_finite().then_some(scaled)
 }
 
 fn compare_values(left: Value, right: Value) -> std::result::Result<Ordering, String> {
@@ -973,7 +1048,12 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value) -> Value {
                 Ok(text) => text,
                 Err(literal) => return Value::Error(literal),
             };
-            Value::Text(format!("{left_text}{right_text}"))
+            let mut output = left_text;
+            let mut units = output.encode_utf16().count();
+            if !append_within_text_limit(&mut output, &mut units, &right_text) {
+                return Value::error(ERR_VALUE);
+            }
+            Value::Text(output)
         }
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             match compare_values(left, right) {
@@ -1486,10 +1566,14 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
         }
         "CONCAT" | "CONCATENATE" => {
             let mut output = String::new();
+            let mut units = 0usize;
             for arg in args {
-                match flatten_text(arg) {
-                    Ok(text) => output.push_str(&text),
+                let text = match flatten_text(arg) {
+                    Ok(text) => text,
                     Err(value) => return value,
+                };
+                if !append_within_text_limit(&mut output, &mut units, &text) {
+                    return Value::error(ERR_VALUE);
                 }
             }
             Value::Text(output)
@@ -1761,8 +1845,12 @@ fn flatten_text(value: Value) -> std::result::Result<String, Value> {
     match value {
         Value::Range(items) => {
             let mut output = String::new();
+            let mut units = 0usize;
             for item in items {
-                output.push_str(&flatten_text(item)?);
+                let text = flatten_text(item)?;
+                if !append_within_text_limit(&mut output, &mut units, &text) {
+                    return Err(Value::error(ERR_VALUE));
+                }
             }
             Ok(output)
         }
@@ -1770,6 +1858,16 @@ fn flatten_text(value: Value) -> std::result::Result<String, Value> {
         Value::Error(literal) => Err(Value::Error(literal)),
         other => other.coerce_text().map_err(Value::Error),
     }
+}
+
+fn append_within_text_limit(output: &mut String, units: &mut usize, text: &str) -> bool {
+    let total = units.saturating_add(text.encode_utf16().count());
+    if total > MAX_TEXT_UNITS {
+        return false;
+    }
+    *units = total;
+    output.push_str(text);
+    true
 }
 
 /// Convert a final expression value into the scalar cell result stored in a
@@ -2103,5 +2201,34 @@ mod tests {
             eval(&workbook(), 0, "A1:Sheet2!B2"),
             CellValue::Error("#REF!".to_owned())
         );
+    }
+
+    #[test]
+    fn deeply_chained_postfix_and_binary_formulas_are_rejected_without_overflow() {
+        let postfix = format!("1{}", "%".repeat(20_000));
+        assert!(parse_formula(&postfix).is_err());
+        let binary = format!("1{}", "+1".repeat(5_000));
+        assert!(parse_formula(&binary).is_err());
+
+        let workbook = workbook();
+        assert_eq!(
+            eval(&workbook, 0, &postfix),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(
+            eval(&workbook, 0, &binary),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+
+        // Dropping an arbitrarily nested expression must be iterative.
+        let mut nested = Expr::Number(1.0);
+        for _ in 0..20_000 {
+            nested = Expr::Binary {
+                op: BinaryOp::Add,
+                left: Box::new(nested),
+                right: Box::new(Expr::Number(1.0)),
+            };
+        }
+        drop(nested);
     }
 }
