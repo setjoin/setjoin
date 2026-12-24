@@ -77,8 +77,8 @@
 	// same browser tab. Nothing here is authority data; invalid or incomplete
 	// storage falls back to safe defaults (overview tab, no filters, offset 0).
 	function loadPersistedUiState(): PersistedUiState {
-		if (typeof sessionStorage === 'undefined') return { ...DEFAULT_UI_STATE };
 		try {
+			if (typeof sessionStorage === 'undefined') return { ...DEFAULT_UI_STATE };
 			const raw = sessionStorage.getItem(UI_STATE_KEY);
 			if (!raw) return { ...DEFAULT_UI_STATE };
 			const parsed: unknown = JSON.parse(raw);
@@ -232,8 +232,11 @@
 	let grantsQuery = $state('');
 	let grantsStatus = $state<GrantsStatus>('active');
 	let grantsOffset = $state(0);
-	let lastGrantsQuery = '';
-	let lastGrantsStatus: GrantsStatus = 'active';
+	// Applied filters produce the currently displayed page; live draft inputs
+	// only take effect on Refresh/Apply so Prev/Next never mix filters with an
+	// offset from the previous query.
+	let appliedGrantsQuery = '';
+	let appliedGrantsStatus: GrantsStatus = 'active';
 	let grantsRequestGeneration = 0;
 	let revokeGrantTarget = $state<AdminAgentGrantItem | null>(null);
 	let revokeGrantBusy = $state(false);
@@ -247,8 +250,8 @@
 	let auditQueryText = $state('');
 	let auditOutcome = $state('');
 	let auditOffset = $state(0);
-	let lastAuditQuery = '';
-	let lastAuditOutcome = '';
+	let appliedAuditQuery = '';
+	let appliedAuditOutcome = '';
 	let auditRequestGeneration = 0;
 	let auditExportReason = $state('');
 	let auditExportError = $state('');
@@ -539,14 +542,18 @@
 		return Math.min(offset, maxOffset);
 	}
 
-	async function loadGrants(nextOffset: number = grantsOffset, allowClampRetry = true) {
+	async function loadGrants(
+		nextOffset: number = grantsOffset,
+		allowClampRetry = true,
+		query: string = appliedGrantsQuery,
+		status: GrantsStatus = appliedGrantsStatus,
+	) {
 		if (!canViewGrants) return;
 		const generation = ++grantsRequestGeneration;
 		const requestOffset = Math.max(0, Math.floor(nextOffset));
 		grantsLoading = true;
 		error = '';
-		const cleanQuery = grantsQuery.trim();
-		const status = grantsStatus;
+		const cleanQuery = query.trim();
 		try {
 			const res = await adminListAgentGrants({
 				q: cleanQuery || undefined,
@@ -558,15 +565,15 @@
 			if (res.grants.length === 0 && res.total > 0 && requestOffset > 0) {
 				const clampedOffset = clampedPageOffset(requestOffset, res.total, GRANTS_PAGE_SIZE);
 				if (allowClampRetry && clampedOffset !== requestOffset) {
-					await loadGrants(clampedOffset, false);
+					await loadGrants(clampedOffset, false, query, status);
 					return;
 				}
 			}
 			grants = res.grants;
 			grantsTotal = res.total;
 			grantsOffset = requestOffset;
-			lastGrantsQuery = cleanQuery;
-			lastGrantsStatus = status;
+			appliedGrantsQuery = cleanQuery;
+			appliedGrantsStatus = status;
 		} catch (e) {
 			if (generation !== grantsRequestGeneration) return;
 			if (isUnavailableError(e)) {
@@ -582,8 +589,10 @@
 	function handleRefreshGrants() {
 		const cleanQuery = grantsQuery.trim();
 		const nextOffset =
-			cleanQuery !== lastGrantsQuery || grantsStatus !== lastGrantsStatus ? 0 : grantsOffset;
-		void loadGrants(nextOffset);
+			cleanQuery !== appliedGrantsQuery || grantsStatus !== appliedGrantsStatus
+				? 0
+				: grantsOffset;
+		void loadGrants(nextOffset, true, cleanQuery, grantsStatus);
 	}
 
 	function handleGrantsPrev() {
@@ -614,14 +623,18 @@
 		}
 	}
 
-	async function loadAudit(nextOffset: number = auditOffset, allowClampRetry = true) {
+	async function loadAudit(
+		nextOffset: number = auditOffset,
+		allowClampRetry = true,
+		query: string = appliedAuditQuery,
+		outcome: string = appliedAuditOutcome,
+	) {
 		if (!canViewAudit) return;
 		const generation = ++auditRequestGeneration;
 		const requestOffset = Math.max(0, Math.floor(nextOffset));
 		auditLoading = true;
 		error = '';
-		const cleanQuery = auditQueryText.trim();
-		const outcome = auditOutcome;
+		const cleanQuery = query.trim();
 		try {
 			const res = await adminQueryAgentAudit({
 				q: cleanQuery || undefined,
@@ -633,7 +646,7 @@
 			if (res.entries.length === 0 && res.total > 0 && requestOffset > 0) {
 				const clampedOffset = clampedPageOffset(requestOffset, res.total, AUDIT_PAGE_SIZE);
 				if (allowClampRetry && clampedOffset !== requestOffset) {
-					await loadAudit(clampedOffset, false);
+					await loadAudit(clampedOffset, false, query, outcome);
 					return;
 				}
 			}
@@ -641,8 +654,8 @@
 			auditTotal = res.total;
 			auditPolicyState = res.auditPolicy;
 			auditOffset = requestOffset;
-			lastAuditQuery = cleanQuery;
-			lastAuditOutcome = outcome;
+			appliedAuditQuery = cleanQuery;
+			appliedAuditOutcome = outcome;
 		} catch (e) {
 			if (generation !== auditRequestGeneration) return;
 			if (isUnavailableError(e)) {
@@ -658,8 +671,10 @@
 	function handleRefreshAudit() {
 		const cleanQuery = auditQueryText.trim();
 		const nextOffset =
-			cleanQuery !== lastAuditQuery || auditOutcome !== lastAuditOutcome ? 0 : auditOffset;
-		void loadAudit(nextOffset);
+			cleanQuery !== appliedAuditQuery || auditOutcome !== appliedAuditOutcome
+				? 0
+				: auditOffset;
+		void loadAudit(nextOffset, true, cleanQuery, auditOutcome);
 	}
 
 	function handleAuditPrev() {
@@ -750,10 +765,10 @@
 		auditQueryText = restored.auditQueryText;
 		auditOutcome = restored.auditOutcome;
 		auditOffset = restored.auditOffset;
-		lastGrantsQuery = restored.grantsQuery.trim();
-		lastGrantsStatus = restored.grantsStatus;
-		lastAuditQuery = restored.auditQueryText.trim();
-		lastAuditOutcome = restored.auditOutcome;
+		appliedGrantsQuery = restored.grantsQuery.trim();
+		appliedGrantsStatus = restored.grantsStatus;
+		appliedAuditQuery = restored.auditQueryText.trim();
+		appliedAuditOutcome = restored.auditOutcome;
 		if (activeTab === 'grants' && !canViewGrants) activeTab = 'overview';
 		if (activeTab === 'audit' && !canViewAudit) activeTab = 'overview';
 		if (!canViewOverview) activeTab = 'overview';

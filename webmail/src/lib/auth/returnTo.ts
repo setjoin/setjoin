@@ -1,5 +1,6 @@
 const RETURN_TO_ORIGIN = 'https://setjoin.invalid';
 const MAX_RETURN_TO_LENGTH = 4096;
+const utf8Encoder = new TextEncoder();
 // The server's OIDC return_to cookie (`setjoin_identity::rp::safe_return_to`)
 // accepts at most 512 printable ASCII bytes.
 const MAX_OIDC_RETURN_TO_LENGTH = 512;
@@ -28,6 +29,7 @@ function containsEncodedControl(value: string): boolean {
  */
 export function parseLoginReturnTo(raw: string | null | undefined): string | null {
 	if (!raw || typeof raw !== 'string') return null;
+	// Bound the raw input before parsing so oversized candidates never reach URL.
 	if (raw.length > MAX_RETURN_TO_LENGTH) return null;
 	if (!raw.startsWith('/') || raw.startsWith('//')) return null;
 	if (raw.includes('\\') || containsEncodedControl(raw)) return null;
@@ -49,7 +51,12 @@ export function parseLoginReturnTo(raw: string | null | undefined): string | nul
 	if (parsed.username || parsed.password) return null;
 	if (parsed.pathname !== rawPath) return null;
 	if (!isAllowedTaskPath(parsed.pathname)) return null;
-	return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+	const serialized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+	// URL serialization percent-encodes some printable query characters (for
+	// example `'` becomes `%27`), so enforce the byte bound on the serialized
+	// target that downstream login and resume steps will actually receive.
+	if (utf8Encoder.encode(serialized).length > MAX_RETURN_TO_LENGTH) return null;
+	return serialized;
 }
 
 /** Build the login URL that preserves a safe agent task for after sign-in. */

@@ -73,6 +73,26 @@ describe('parseLoginReturnTo', () => {
 		expect(parseLoginReturnTo('/agent/confirm/1?user=alice@example.test')).not.toBeNull();
 		expect(parseLoginReturnTo('/agent/oauth/authorize?x=1')).toBe('/agent/oauth/authorize?x=1');
 	});
+
+	it('bounds the serialized return target in UTF-8 bytes after URL percent-encoding', () => {
+		const prefix = '/agent/oauth/authorize?x=';
+		const exactRaw = `${prefix}${'a'.repeat(4096 - prefix.length)}`;
+		expect(exactRaw.length).toBe(4096);
+		expect(parseLoginReturnTo(exactRaw)).toBe(exactRaw);
+
+		// Apostrophes in a query expand to %27 during URL serialization.
+		const expandingAccepted = `${prefix}${"'".repeat(1357)}`;
+		expect(expandingAccepted.length).toBeLessThan(4096);
+		const accepted = parseLoginReturnTo(expandingAccepted);
+		expect(accepted).toBe(`${prefix}${'%27'.repeat(1357)}`);
+		expect(accepted?.length).toBe(4096);
+
+		const expandingRejected = `${prefix}${"'".repeat(1358)}`;
+		expect(expandingRejected.length).toBeLessThan(4096);
+		expect(parseLoginReturnTo(expandingRejected)).toBeNull();
+
+		expect(parseLoginReturnTo(`${prefix}${'a'.repeat(4097 - prefix.length)}`)).toBeNull();
+	});
 });
 
 describe('buildLoginHrefWithReturnTo', () => {

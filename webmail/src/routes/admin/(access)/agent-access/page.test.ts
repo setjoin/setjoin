@@ -935,6 +935,132 @@ describe('/admin/agent-access governance page', () => {
 		);
 	});
 
+	it('paginates grants with the applied filters when draft filters change before refresh', async () => {
+		mockPagedGrants();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'User Grants' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'User Grants' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
+		});
+		mocks.adminListAgentGrants.mockClear();
+
+		const queryInput = container.querySelector('[data-agent-grants-query]') as HTMLInputElement;
+		const statusSelect = container.querySelector('[data-agent-grants-status]') as HTMLSelectElement;
+		await fireEvent.input(queryInput, { target: { value: 'alice' } });
+		await fireEvent.change(statusSelect, { target: { value: 'revoked' } });
+
+		// Next keeps paginating the displayed (applied) dataset instead of mixing
+		// the edited draft filters with page 2's offset.
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+			q: undefined,
+			status: 'active',
+			limit: GRANTS_PAGE_SIZE,
+			offset: 50,
+		});
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 51–100 of 120',
+		);
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-101"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+			q: undefined,
+			status: 'active',
+			limit: GRANTS_PAGE_SIZE,
+			offset: 100,
+		});
+
+		await fireEvent.click(container.querySelector('[data-agent-grants-prev]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+			q: undefined,
+			status: 'active',
+			limit: GRANTS_PAGE_SIZE,
+			offset: 50,
+		});
+
+		// Applying the drafts starts at page 1 with the edited filters.
+		await fireEvent.click(container.querySelector('[data-agent-grants-refresh]') as HTMLElement);
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith({
+				q: 'alice',
+				status: 'revoked',
+				limit: GRANTS_PAGE_SIZE,
+				offset: 0,
+			});
+		});
+		expect(container.querySelector('[data-agent-grants-range]')).toHaveTextContent(
+			'Showing 1–50 of 120',
+		);
+	});
+
+	it('paginates audit entries with the applied filters when draft filters change before refresh', async () => {
+		mockPagedAudit();
+		const { container } = render(AgentAccessAdminPage);
+		await waitFor(() => {
+			expect(screen.getByRole('tab', { name: 'Audit & Export' })).toBeTruthy();
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit & Export' }));
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		mocks.adminQueryAgentAudit.mockClear();
+
+		const queryInput = container.querySelector('[data-agent-audit-query]') as HTMLInputElement;
+		const outcomeSelect = container.querySelector('[data-agent-audit-outcome]') as HTMLSelectElement;
+		await fireEvent.input(queryInput, { target: { value: 'mail' } });
+		await fireEvent.change(outcomeSelect, { target: { value: 'denied' } });
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-next]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith({
+			q: undefined,
+			outcome: undefined,
+			limit: AUDIT_PAGE_SIZE,
+			offset: 100,
+		});
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 101–200 of 250',
+		);
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-prev]') as HTMLElement);
+		await waitFor(() => {
+			expect(container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
+		});
+		expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith({
+			q: undefined,
+			outcome: undefined,
+			limit: AUDIT_PAGE_SIZE,
+			offset: 0,
+		});
+
+		await fireEvent.click(container.querySelector('[data-agent-audit-refresh]') as HTMLElement);
+		await waitFor(() => {
+			expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith({
+				q: 'mail',
+				outcome: 'denied',
+				limit: AUDIT_PAGE_SIZE,
+				offset: 0,
+			});
+		});
+		expect(container.querySelector('[data-agent-audit-range]')).toHaveTextContent(
+			'Showing 1–100 of 250',
+		);
+	});
+
 	it('persists tab, filters, and offsets in sessionStorage and restores the saved slice on remount', async () => {
 		mockPagedGrants();
 		mockPagedAudit();
@@ -1094,6 +1220,33 @@ describe('/admin/agent-access governance page', () => {
 			'true',
 		);
 		expect(mocks.adminListAgentGrants).not.toHaveBeenCalled();
+	});
+
+	it('falls back to defaults and still loads the overview when sessionStorage access throws SecurityError', async () => {
+		const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			configurable: true,
+			get() {
+				throw new DOMException('Storage access denied', 'SecurityError');
+			},
+		});
+		try {
+			const { container } = render(AgentAccessAdminPage);
+			await waitFor(() => {
+				expect(container.querySelector('[data-agent-feature-toggle]')).toBeTruthy();
+			});
+			expect(mocks.adminGetAgentOverview).toHaveBeenCalledTimes(1);
+			expect(screen.getByRole('tab', { name: 'Feature & Policy' })).toHaveAttribute(
+				'aria-selected',
+				'true',
+			);
+		} finally {
+			if (originalDescriptor) {
+				Object.defineProperty(globalThis, 'sessionStorage', originalDescriptor);
+			} else {
+				delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
+			}
+		}
 	});
 
 	it('names each grant and client revoke button with its target object while keeping data attributes', async () => {
