@@ -321,6 +321,9 @@
 			</Card>
 		{/if}
 	{:else}
+		{#if loading}
+			<p class="sj-meta sj-hint" role="status" aria-live="polite" data-spam-refreshing>{t('loading.admin')}</p>
+		{/if}
 		<Card>
 			{#snippet children()}
 				<div class="sj-stat-grid">

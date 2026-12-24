@@ -815,9 +815,31 @@ describe('admin DMARC monitor page', () => {
 		for (const selector of ['.sj-trend-legend', '.sj-dot', '.sj-dot--pass', '.sj-dot--fail', '.sj-dot--none']) {
 			expect(source, `missing selector ${selector}`).toContain(selector);
 		}
-		const passBg = source.match(/\.sj-bar--pass,\s*\.sj-dot--pass\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
-		const failBg = source.match(/\.sj-bar--fail,\s*\.sj-dot--fail\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
-		const noneBg = source.match(/\.sj-bar--none,\s*\.sj-dot--none\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
+		const mediaMarker = '@media (forced-colors: active)';
+		const blocks: string[] = [];
+		let searchFrom = 0;
+		while (true) {
+			const mediaStart = source.indexOf(mediaMarker, searchFrom);
+			if (mediaStart < 0) break;
+			const blockStart = source.indexOf('{', mediaStart);
+			let depth = 0;
+			let blockEnd = -1;
+			for (let i = blockStart; i < source.length; i++) {
+				if (source[i] === '{') depth++;
+				else if (source[i] === '}' && --depth === 0) {
+					blockEnd = i;
+					break;
+				}
+			}
+			expect(blockEnd, 'unterminated @media (forced-colors: active) block').toBeGreaterThan(blockStart);
+			blocks.push(source.slice(blockStart + 1, blockEnd));
+			searchFrom = blockEnd + 1;
+		}
+		expect(blocks.length, 'missing @media (forced-colors: active) block').toBeGreaterThan(0);
+		const forcedColorsBlock = blocks.join('\n');
+		const passBg = forcedColorsBlock.match(/\.sj-bar--pass,\s*\.sj-dot--pass\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
+		const failBg = forcedColorsBlock.match(/\.sj-bar--fail,\s*\.sj-dot--fail\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
+		const noneBg = forcedColorsBlock.match(/\.sj-bar--none,\s*\.sj-dot--none\s*\{\s*background:\s*([^;]+);/)?.[1]?.trim();
 		expect(passBg).toMatch(/repeating-linear-gradient\(45deg,/);
 		expect(failBg).toMatch(/repeating-linear-gradient\(135deg,/);
 		expect(noneBg).toBe('CanvasText');
