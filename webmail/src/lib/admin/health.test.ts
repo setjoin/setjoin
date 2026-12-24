@@ -87,7 +87,7 @@ describe('adminHealth client', () => {
 			.mockResolvedValue(jsonResponse({ status: 'ok', checks: 'not-an-array' }));
 		vi.stubGlobal('fetch', fetchMock);
 
-		await expect(adminHealth()).rejects.toThrow('Malformed health response');
+		await expect(adminHealth()).rejects.toThrow('Invalid health response');
 	});
 
 	it('rejects a health payload with malformed check entries', async () => {
@@ -96,6 +96,6 @@ describe('adminHealth client', () => {
 		);
 		vi.stubGlobal('fetch', fetchMock);
 
-		await expect(adminHealth()).rejects.toThrow('Malformed health response');
+		await expect(adminHealth()).rejects.toThrow('Invalid health response');
 	});
 });

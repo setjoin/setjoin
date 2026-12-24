@@ -270,7 +270,7 @@ describe('admin system operations', () => {
 		mocks.fetch.mockImplementation(async (path: string) => {
 			if (path === '/admin/health') {
 				return response({ status: 'ok', checks: [
-					{ check_name: 'db_rls_posture', status: 'mystery', details: 'unexpected value' },
+					{ check_name: 'db_rls_posture', status: 'mystery', details: 'unexpected value', checked_at: '2026-12-23T10:00:00Z' },
 				] });
 			}
 			return defaultImpl(path);
