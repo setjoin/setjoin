@@ -644,6 +644,12 @@ describe('admin feature registry UI', () => {
 		expect(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' })).toBeEnabled();
 		expect(within(dialog).queryByText('DLP')).not.toBeInTheDocument();
 		expect(within(dialog).queryByText('feature.dlp')).not.toBeInTheDocument();
+
+		api.set.mockResolvedValueOnce(undefined);
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' }));
+		await waitFor(() => expect(api.set).toHaveBeenCalledTimes(2));
+		expect(api.set).toHaveBeenLastCalledWith('feature.spf', true, 'approved test change');
+		expect(api.set.mock.calls.some(([key]) => key === 'feature.dlp')).toBe(false);
 	});
 
 	it('drops confirmed keys from a stale preset preview so retry submits only the mismatched key', async () => {
@@ -874,6 +880,15 @@ describe('admin feature registry UI', () => {
 				storedEnabled: true,
 				defaultEnabled: true,
 				gatewayEffective: true
+			}),
+			toggle({
+				key: 'feature.mta_sts',
+				category: 'protocol',
+				description: 'Enforce transport security policy',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true
 			})
 		];
 		await renderConfigured();
@@ -884,10 +899,11 @@ describe('admin feature registry UI', () => {
 		expect(screen.queryByText(IMAP_DESC_EN)).not.toBeInTheDocument();
 		expect(screen.queryByText(SPF_DESC_EN)).not.toBeInTheDocument();
 
-		// Display-name-only query: "SMTP Submission" matches the rendered display
-		// label, not the key ("feature.smtp_submission") or description.
-		await fireEvent.input(search, { target: { value: 'SMTP Submission' } });
-		expect(screen.getByText(SMTP_SUBMISSION_DESC_EN)).toBeVisible();
+		// Display-name-only query: "MTA-STS" matches ONLY featureDisplayName('feature.mta_sts'),
+		// NOT key ("feature.mta_sts"), baseLabel ("mta_sts"), or raw description.
+		await fireEvent.input(search, { target: { value: 'MTA-STS' } });
+		expect(screen.getByText('MTA-STS')).toBeVisible();
+		expect(screen.queryByText(SMTP_SUBMISSION_DESC_EN)).not.toBeInTheDocument();
 		expect(screen.queryByText(IMAP_DESC_EN)).not.toBeInTheDocument();
 		expect(screen.queryByText(SPF_DESC_EN)).not.toBeInTheDocument();
 
