@@ -9,6 +9,7 @@
 	import { effectiveCaps, firstEnabledApp, jmapSession } from '$lib/stores/session';
 	import { t, locale } from '$lib/i18n';
 	import { homeLabelFor } from '$lib/nav/pageTitle';
+	import { focusRecoveredMain } from '$lib/utils/focusMain';
 
 	const isNotFound = $derived(page.status === 404);
 	const isAdminSurface = $derived(page.url.pathname.startsWith('/admin'));
@@ -37,10 +38,7 @@
 			await invalidateAll();
 			await tick();
 			if (typeof document !== 'undefined') {
-				const target = document.querySelector<HTMLElement>(
-					'#main-content, #main, main, [role="main"]'
-				);
-				target?.focus({ preventScroll: true });
+				focusRecoveredMain();
 			}
 		} catch {
 			if (typeof window !== 'undefined') {

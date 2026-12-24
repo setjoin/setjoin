@@ -67,6 +67,7 @@
   import { GUEST_APPS, appForPath, type AdminConsoleId } from '$lib/nav/navConfig';
   import { applyTheme } from '$lib/theme/apply';
   import { showToast, TOAST_HOST_CONTEXT } from '$lib/components/ui';
+  import { findMainLandmark, focusMainLandmark, focusRecoveredMain } from '$lib/utils/focusMain';
 
   let { children } = $props();
 
@@ -595,24 +596,23 @@
     (main?.querySelector<HTMLElement>('.admin-content') ?? main)?.focus();
   }
 
-  // Public boundary retry re-renders route content in place, removing the focused
-  // Retry button. Move focus to the replacement main landmark or first visible
-  // heading, matching the +error.svelte retry handoff.
-  async function retryPublicBoundary(reset: () => void) {
+  // Boundary retry re-renders route content in place, removing the focused Retry
+  // button. Move focus to the replacement main landmark, or to the first visible
+  // heading for the public boundary, matching the +error.svelte retry handoff.
+  async function retryBoundary(reset: () => void) {
     reset();
     await tick();
     if (typeof document === 'undefined') return;
     const host = document.querySelector<HTMLElement>('.sj-unauthenticated-content');
-    if (!host) return;
-    const main = host.matches('main, [role="main"]')
-      ? host
-      : host.querySelector<HTMLElement>('main, [role="main"]');
+    if (!host) {
+      focusRecoveredMain(document);
+      return;
+    }
+    const main = findMainLandmark(host);
     const heading = Array.from(host.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).find(
       (el) => !el.closest('[hidden], [aria-hidden="true"]')
     );
-    const target = main ?? heading ?? host;
-    if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
-    target.focus({ preventScroll: true });
+    focusMainLandmark(main ?? heading ?? host);
   }
 
   const isOwnedPublicMainRoute = $derived(/^\/(?:blocked|security-event)\/?$/.test(page.url.pathname));
@@ -830,7 +830,7 @@
                 {/if}
                 <ErrorFallback
                   {error}
-                  onRetry={reset}
+                  onRetry={() => void retryBoundary(reset)}
                   showInboxLink={true}
                   headingLevel={1}
                   inboxHref={recoveryPath}
@@ -916,7 +916,7 @@
         >
           <ErrorFallback
             {error}
-            onRetry={() => void retryPublicBoundary(reset)}
+            onRetry={() => void retryBoundary(reset)}
             showInboxLink={true}
             headingLevel={1}
             inboxHref={publicRecoveryHref}

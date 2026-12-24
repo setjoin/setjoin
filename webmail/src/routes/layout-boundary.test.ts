@@ -97,6 +97,33 @@ describe('+layout.svelte <svelte:boundary>', () => {
 		expect(screen.getByTestId('recovered-route')).toBeInTheDocument();
 	});
 
+	it('moves focus from the authenticated main-pane boundary Retry button to #main-content after reset', async () => {
+		let shouldThrow = true;
+		const children = createRawSnippet(() => {
+			if (shouldThrow) {
+				throw new Error('Authenticated route crash');
+			}
+			return {
+				render: () => '<section data-testid="recovered-inbox"><h1>Recovered inbox</h1></section>',
+			};
+		});
+
+		render(Layout, { children });
+		const retry = screen.getByRole('button', { name: 'Retry' });
+		retry.focus();
+		expect(retry).toHaveFocus();
+
+		shouldThrow = false;
+		await fireEvent.click(retry);
+
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		expect(screen.getByTestId('recovered-inbox')).toBeInTheDocument();
+		const main = document.getElementById('main-content');
+		expect(main).not.toBeNull();
+		expect(main).toHaveAttribute('tabindex', '-1');
+		await waitFor(() => expect(main).toHaveFocus());
+	});
+
 	it('contains an unauthenticated route render error and offers Back to sign in', async () => {
 		mockPage.url.pathname = '/setup';
 		authenticated.set(false);

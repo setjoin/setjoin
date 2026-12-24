@@ -340,6 +340,25 @@ describe('+error.svelte', () => {
 		}
 	});
 
+	it('adds tabindex="-1" to an unfocusable recovered main before moving focus after Retry', async () => {
+		setEnabledApps({ mail: true });
+		mockPage.status = 503;
+		const main = document.createElement('main');
+		main.textContent = 'Recovered route content';
+		document.body.append(main);
+
+		const { unmount } = render(ErrorPage);
+		try {
+			expect(main).not.toHaveAttribute('tabindex');
+			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			await waitFor(() => expect(main).toHaveFocus());
+			expect(main).toHaveAttribute('tabindex', '-1');
+		} finally {
+			unmount();
+			main.remove();
+		}
+	});
+
 	it('reloads the current page when Retry invalidation fails and allows another retry', async () => {
 		setEnabledApps({ mail: true });
 		mockPage.status = 503;
