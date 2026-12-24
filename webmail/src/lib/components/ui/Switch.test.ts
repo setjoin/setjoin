@@ -12,6 +12,20 @@ describe('Switch', () => {
 		expect(screen.queryByText('Account enabled for Robin')).toBeNull();
 	});
 
+	it('forwards an external aria-describedby to the switch input', () => {
+		render(Switch, {
+			props: {
+				'aria-label': 'Forward invoices',
+				'aria-describedby': 'rule-readonly-reason-41',
+				disabled: true
+			}
+		});
+		expect(screen.getByRole('switch', { name: 'Forward invoices' })).toHaveAttribute(
+			'aria-describedby',
+			'rule-readonly-reason-41'
+		);
+	});
+
 	it('exposes role switch with aria-checked in sync', async () => {
 		render(Switch, { props: { label: 'IMAP' } });
 		const input = screen.getByRole('switch');

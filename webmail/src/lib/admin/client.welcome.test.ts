@@ -51,4 +51,47 @@ describe('welcome-email admin client', () => {
 		expect(String(opts.body)).toContain('"locale":"en"');
 		expect(String(opts.body)).toContain('"subject":"s"');
 	});
+
+	const putFixture = {
+		enabled: false,
+		default_locale: 'en-x-receipt905',
+		locales: {
+			'en-x-receipt905': {
+				subject: 'Synthetic receipt 905 PUT fixture',
+				body_text: 'Synthetic receipt 905 PUT body',
+				body_html: '<p>Synthetic receipt 905 PUT body</p>'
+			}
+		}
+	};
+
+	const testSendFixture = {
+		locale: 'en-x-receipt905',
+		subject: 'Synthetic receipt 905 test-send fixture',
+		body_text: 'Synthetic receipt 905 test-send body',
+		body_html: '<p>Synthetic receipt 905 test-send body</p>'
+	};
+
+	it('PUT rejects a 200 instead of the documented 204 without retrying', async () => {
+		mockFetch.mockResolvedValue(new Response(null, { status: 200 }));
+		await expect(adminPutWelcomeEmail(putFixture)).rejects.toThrow();
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('PUT rejects the swapped test-send 202 instead of the documented 204 without retrying', async () => {
+		mockFetch.mockResolvedValue(new Response(null, { status: 202 }));
+		await expect(adminPutWelcomeEmail(putFixture)).rejects.toThrow();
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('test-send rejects a 200 instead of the documented 202 without retrying', async () => {
+		mockFetch.mockResolvedValue(new Response(null, { status: 200 }));
+		await expect(adminTestSendWelcomeEmail(testSendFixture)).rejects.toThrow();
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it('test-send rejects the swapped PUT 204 instead of the documented 202 without retrying', async () => {
+		mockFetch.mockResolvedValue(new Response(null, { status: 204 }));
+		await expect(adminTestSendWelcomeEmail(testSendFixture)).rejects.toThrow();
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+	});
 });

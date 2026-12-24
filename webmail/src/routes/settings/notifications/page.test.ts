@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { readFileSync } from 'node:fs';
 import NotificationsPage from './+page.svelte';
 
 describe('Notifications Page — Task 12 restyle', () => {
@@ -86,6 +87,21 @@ describe('Notifications Page — Task 12 restyle', () => {
 			expect(screen.getByText('Do not disturb')).toBeTruthy();
 		});
 	});
+
+	it('exposes pressed state and a named group for DND weekday toggles', async () => {
+		render(NotificationsPage);
+		await waitFor(() => {
+			expect(screen.getByText('Do not disturb')).toBeTruthy();
+		});
+		const monday = screen.getByRole('button', { name: /^Mon/i });
+		expect(monday.getAttribute('aria-pressed')).toBe('true');
+		const groups = screen.getAllByRole('group', { name: /.+/ });
+		expect(groups.some((group) => group.contains(monday))).toBe(true);
+		monday.click();
+		await waitFor(() => {
+			expect(screen.getByRole('button', { name: /^Mon/i }).getAttribute('aria-pressed')).toBe('false');
+		});
+	});
 });
 
 describe('Notifications Page — push subscribe (QoL #9)', () => {
@@ -129,14 +145,45 @@ describe('Notifications Page — push subscribe (QoL #9)', () => {
 		expect(requestPermission).not.toHaveBeenCalled();
 	});
 
-	it('shows the granted state when permission is already granted', async () => {
+	it('shows the granted state only when permission is granted and a subscription exists', async () => {
 		vi.stubGlobal('Notification', { permission: 'granted', requestPermission: vi.fn() });
 		vi.stubGlobal('PushManager', class {});
-		vi.stubGlobal('navigator', { ...navigator, serviceWorker: {} });
+		vi.stubGlobal('navigator', {
+			...navigator,
+			serviceWorker: {
+				getRegistration: async () => ({
+					pushManager: { getSubscription: async () => ({ endpoint: 'https://push.example/sub' }) }
+				})
+			}
+		});
 		render(NotificationsPage);
 		await waitFor(() => {
 			expect(screen.getByText('Notifications are enabled on this device.')).toBeTruthy();
 		});
+		expect(screen.getByText('This device can receive mail notifications.')).toBeTruthy();
+		expect(screen.queryByText('Enable mail notifications')).toBeNull();
+	});
+
+	it('does not claim notifications are enabled when permission is granted but no subscription exists', async () => {
+		vi.stubGlobal('Notification', { permission: 'granted', requestPermission: vi.fn() });
+		vi.stubGlobal('PushManager', class {});
+		vi.stubGlobal('navigator', {
+			...navigator,
+			serviceWorker: {
+				getRegistration: async () => ({
+					pushManager: { getSubscription: async () => null }
+				})
+			}
+		});
+		render(NotificationsPage);
+		await waitFor(() => {
+			expect(
+				screen.getByText("This browser allows notifications, but this device isn't subscribed yet.")
+			).toBeTruthy();
+		});
+		expect(screen.queryByText('Notifications are enabled on this device.')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Enable mail notifications' })).toBeTruthy();
+		expect(screen.getByText("This device can't receive mail notifications.")).toBeTruthy();
 	});
 
 	it('shows the quiet denied instruction when permission is denied', async () => {
@@ -147,5 +194,20 @@ describe('Notifications Page — push subscribe (QoL #9)', () => {
 		await waitFor(() => {
 			expect(screen.getByText(/Notifications are blocked/)).toBeTruthy();
 		});
+		expect(screen.getByText("Account notifications are on.")).toBeTruthy();
+		expect(screen.getByText("This device can't receive mail notifications.")).toBeTruthy();
+	});
+});
+
+describe('Notifications Page — forced-colors focus ring', () => {
+	it('maps DND weekday chip focus-visible to a system Highlight outline', () => {
+		const src = readFileSync('src/routes/settings/notifications/+page.svelte', 'utf8');
+		const style = src.slice(src.indexOf('<style>'));
+		expect(style).toMatch(/@media\s*\(forced-colors:\s*active\)/);
+		const block = style.slice(style.indexOf('@media (forced-colors: active)'));
+		expect(block).toMatch(
+			/\.sj-chip:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+Highlight/
+		);
+		expect(block).toMatch(/\.sj-chip:focus-visible\s*\{[^}]*outline-offset:\s*2px/);
 	});
 });

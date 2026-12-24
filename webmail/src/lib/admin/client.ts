@@ -3050,10 +3050,13 @@ export async function adminGetWelcomeEmail(): Promise<WelcomeEmailConfig> {
 export async function adminPutWelcomeEmail(
   cfg: WelcomeEmailConfig,
 ): Promise<void> {
-  await adminFetch("/admin/system/welcome-email", {
+  const res = await adminFetch("/admin/system/welcome-email", {
     method: "PUT",
     body: JSON.stringify(cfg),
   });
+  if (res.status !== 204) {
+    throw new Error("unconfirmed_receipt");
+  }
 }
 
 /** POST a test-send of the given locale's content to the signed-in admin's mailbox. */
@@ -3063,10 +3066,13 @@ export async function adminTestSendWelcomeEmail(req: {
   body_text: string;
   body_html: string;
 }): Promise<void> {
-  await adminFetch("/admin/system/welcome-email/test", {
+  const res = await adminFetch("/admin/system/welcome-email/test", {
     method: "POST",
     body: JSON.stringify(req),
   });
+  if (res.status !== 202) {
+    throw new Error("unconfirmed_receipt");
+  }
 }
 
 // ── Per-user sign-in activity (Task 13 / admin_signin.go) ──

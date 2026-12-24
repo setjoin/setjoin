@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { Toast, toasts, clearToasts } from '$lib/components/ui';
+import { EdgeProblemError } from '$lib/edge/client';
+import { t } from '$lib/i18n';
+import { user } from '$lib/stores/auth';
 
 const api = vi.hoisted(() => ({
 	listRules: vi.fn(),
@@ -57,6 +60,7 @@ describe('/settings/rules', () => {
 
 	afterEach(() => {
 		clearToasts();
+		user.set(null);
 		vi.useRealTimers();
 		vi.unstubAllGlobals();
 	});
@@ -86,17 +90,48 @@ describe('/settings/rules', () => {
 		unmount();
 	});
 
-	it('lets the owner stop and delete an advanced forward without reauthoring it', async () => {
-		api.listRules.mockResolvedValue([{ ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'discard' }] }]);
+	it('confirms before deleting an advanced forward without reauthoring it', async () => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'discard' }] };
+		api.listRules
+			.mockResolvedValueOnce([forwardRule])
+			.mockResolvedValueOnce([forwardRule])
+			.mockResolvedValueOnce([]);
 		render(RulesPage);
 		await screen.findByText(sampleRule.name);
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).not.toBeInTheDocument();
+		const forwardSwitch = screen.getByRole('switch', { name: sampleRule.name });
+		const enabledReason = document.getElementById(forwardSwitch.getAttribute('aria-describedby') ?? '');
+		expect(enabledReason).not.toBeNull();
+		expect(enabledReason).toHaveTextContent(t('rules.readOnlyReasonDelivery'));
 		await fireEvent.click(screen.getByRole('switch'));
 		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));
-		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+
+		const trigger = screen.getByTestId('rule-delete-7');
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(t('rules.deleteConfirm', { name: sampleRule.name }));
+		expect(dialog).toHaveTextContent(sampleRule.name);
+		expect(dialog).toHaveTextContent(t('rules.deleteReasonDelivery'));
+		expect(dialog).toHaveTextContent(t('rules.deleteImpact'));
+		expect(dialog).toHaveTextContent(/cannot be undone/i);
+		expect(api.deleteRule).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: /cancel/i }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.deleteRule).not.toHaveBeenCalled();
+		expect(screen.getByText(sampleRule.name)).toBeInTheDocument();
+		await waitFor(() => expect(trigger).toHaveFocus());
+
+		await fireEvent.click(trigger);
+		const confirmDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirmDialog).getByRole('button', { name: t('rules.delete') }));
 		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+		await waitFor(() => expect(screen.queryByText(sampleRule.name)).not.toBeInTheDocument());
 		expect(toasts.find(item => item.message === 'Rule deleted')?.actionLabel).toBeUndefined();
+		expect(api.createRule).not.toHaveBeenCalled();
+		await waitFor(() => expect(screen.getByTestId('rules-new-btn')).toHaveFocus());
 	});
 
 	it('previews and sweeps only organizer actions without editing a mixed rule', async () => {
@@ -205,14 +240,164 @@ describe('/settings/rules', () => {
 		{ conditions: Array(21).fill({ field: 'subject', op: 'equals', value: 'draft' }) },
 		{ conditions: [{ field: 'subject', op: 'equals', value: '界'.repeat(5500) }] },
 		{ name: '界'.repeat(67) },
-	])('omits Undo for stored programs over the personal write limits', async (fields) => {
+	])('requires confirmation and offers no Undo for stored programs over the personal write limits', async (fields) => {
 		const rule = { ...sampleRule, ...fields };
-		api.listRules.mockResolvedValue([rule]);
+		api.listRules.mockResolvedValueOnce([rule]).mockResolvedValueOnce([]);
 		render(RulesPage);
 		await screen.findByText(rule.name);
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent(rule.name);
+		expect(dialog).toHaveTextContent(t('rules.deleteReasonLimits'));
+		expect(api.deleteRule).not.toHaveBeenCalled();
+		expect(toasts.find(item => item.message === 'Rule deleted')).toBeUndefined();
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('rules.delete') }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
 		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')).toBeDefined());
 		expect(toasts.find(item => item.message === 'Rule deleted')!.onAction).toBeUndefined();
+	});
+
+	it('explains when a stored program cannot be recreated and keeps it until confirmed', async () => {
+		const fallback = t('rules.unnamed_fallback', { id: String(sampleRule.id) });
+		api.listRules.mockResolvedValue([{ ...sampleRule, name: '   ' }]);
+		render(RulesPage);
+		const ruleSwitch = await screen.findByRole('switch', { name: fallback });
+		expect(ruleSwitch).toBeInTheDocument();
+		expect(screen.getByText(fallback)).toBeInTheDocument();
+		await screen.findByTestId('rule-delete-7');
+		await fireEvent.click(screen.getByTestId('rule-delete-7'));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(t('rules.deleteConfirm', { name: fallback }));
+		expect(dialog).toHaveTextContent(fallback);
+		expect(dialog).toHaveTextContent(t('rules.deleteReasonStored'));
+		expect(dialog).toHaveTextContent(t('rules.deleteImpact'));
+		expect(api.deleteRule).not.toHaveBeenCalled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: /cancel/i }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(api.deleteRule).not.toHaveBeenCalled();
+		expect(screen.getByTestId('rule-delete-7')).toBeInTheDocument();
+	});
+
+	it('keeps an irreversible rule and reports the error when deletion fails, then deletes on retry', async () => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		api.listRules.mockResolvedValueOnce([forwardRule]).mockResolvedValueOnce([]);
+		api.deleteRule
+			.mockRejectedValueOnce(new EdgeProblemError({ status: 409, title: 'Conflict', detail: 'Rule changed; reload and try again.' }))
+			.mockResolvedValueOnce(undefined);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledTimes(1));
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent('Rule changed; reload and try again.');
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		expect(screen.getByText(sampleRule.name)).toBeInTheDocument();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(screen.queryByText(sampleRule.name)).not.toBeInTheDocument();
+		expect(api.createRule).not.toHaveBeenCalled();
+	});
+
+	it('bails out of an in-flight confirmed delete after an account switch without clearing the new account dialog or stealing focus', async () => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		const nextAccountRule = { ...sampleRule, id: 9, name: 'Next account rule', actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		let resolveDelete!: () => void;
+		api.deleteRule.mockReturnValueOnce(new Promise<void>((resolve) => { resolveDelete = resolve; }));
+		api.listRules
+			.mockResolvedValueOnce([forwardRule])
+			.mockResolvedValueOnce([nextAccountRule]);
+		api.updateRule.mockRejectedValueOnce(new Error('503'));
+		render(RulesPage);
+		await screen.findByText(forwardRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const firstDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(firstDialog).getByRole('button', { name: t('rules.delete') }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+
+		user.set({ email: 'bob@example.test', userId: 2, isAdmin: false, hasMailbox: true });
+		await screen.findByText(nextAccountRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const nextDialog = await screen.findByRole('dialog');
+		await fireEvent.click(screen.getByRole('switch', { name: nextAccountRule.name }));
+		await screen.findByTestId('rules-retry-btn');
+		expect(nextDialog).toBeInTheDocument();
+		const cancel = within(nextDialog).getByTestId('rule-delete-cancel-btn');
+		cancel.focus();
+		expect(cancel).toHaveFocus();
+
+		resolveDelete();
+		await new Promise((r) => setTimeout(r, 0));
+		expect(screen.getByRole('dialog')).toBe(nextDialog);
+		expect(cancel).toHaveFocus();
+	});
+
+	it('preserves the new account delete error when an old account delete settles after switching', async () => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		const nextAccountRule = { ...sampleRule, id: 9, name: 'Next account rule', actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		let resolveDelete!: () => void;
+		api.deleteRule
+			.mockReturnValueOnce(new Promise<void>((resolve) => { resolveDelete = resolve; }))
+			.mockRejectedValueOnce(new EdgeProblemError({ status: 409, title: 'Conflict', detail: 'Rule changed; reload and try again.' }));
+		api.listRules
+			.mockResolvedValueOnce([forwardRule])
+			.mockResolvedValueOnce([nextAccountRule])
+			.mockResolvedValueOnce([nextAccountRule]);
+		render(RulesPage);
+		await screen.findByText(forwardRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const firstDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(firstDialog).getByRole('button', { name: t('rules.delete') }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+
+		user.set({ email: 'bob@example.test', userId: 2, isAdmin: false, hasMailbox: true });
+		await screen.findByText(nextAccountRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const nextDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(nextDialog).getByRole('button', { name: t('rules.delete') }));
+		const nextError = await within(nextDialog).findByRole('alert');
+		expect(nextError).toHaveTextContent('Rule changed; reload and try again.');
+		await fireEvent.click(screen.getByRole('switch', { name: nextAccountRule.name }));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(9, { enabled: false }));
+		await waitFor(() => expect(screen.getByText(nextAccountRule.name)).toBeInTheDocument());
+		const cancel = within(nextDialog).getByTestId('rule-delete-cancel-btn');
+		cancel.focus();
+		expect(cancel).toHaveFocus();
+
+		resolveDelete();
+		await new Promise((r) => setTimeout(r, 0));
+		expect(screen.getByRole('dialog')).toBe(nextDialog);
+		expect(within(nextDialog).getByRole('alert')).toHaveTextContent('Rule changed; reload and try again.');
+		expect(cancel).toHaveFocus();
+	});
+
+	it.each([
+		{ label: '5xx', failure: new EdgeProblemError({ status: 503, title: 'Unavailable', detail: 'Try later.' }) },
+		{ label: 'network', failure: new TypeError('Failed to fetch') },
+	])('closes the delete dialog and keeps the error alert with retry after a $label delete failure', async ({ failure }) => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		api.listRules.mockResolvedValue([forwardRule]);
+		api.deleteRule.mockRejectedValueOnce(failure);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('rules.delete') }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledTimes(1));
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		const alert = screen.getByRole('alert');
+		expect(alert).toHaveTextContent(t('rules.readFailed'));
+		const retry = screen.getByRole('button', { name: t('common.retry') });
+		expect(retry).toBeVisible();
+		await waitFor(() => expect(retry).toHaveFocus());
+
+		await fireEvent.click(retry);
+		await waitFor(() => expect(api.listRules).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(await screen.findByText(sampleRule.name)).toBeInTheDocument();
 	});
 
 	it('restores raw condition arrays the flat editor cannot edit', async () => {
@@ -403,5 +588,145 @@ describe('/settings/rules', () => {
 				exception,
 			],
 		})));
+	});
+	it('keeps action order and unrelated details stable when one action changes type', async () => {
+		const exception = { operator: 'NOT', conditions: [{ field: 'protected', op: 'is_true' }] };
+		const conditions = [
+			{ field: 'list_id', op: 'equals', value: '  digest@example.test  ' },
+			{ field: 'has_attachments', op: 'is_true' },
+			exception,
+		];
+		const rule = {
+			id: 71,
+			name: 'Route audit mail',
+			enabled: false,
+			priority: 42,
+			runOn: 'both' as const,
+			conditions,
+			actions: [
+				{ type: 'move_to', params: { folder: 'Archive' } },
+				{ type: 'categorize', params: { category: 'Receipts' } },
+				{ type: 'archive' },
+				{ type: 'move_to', params: { folder: '  Keep  ' } },
+			],
+			stopProcessing: true,
+		};
+		const savedActions = [
+			{ type: 'categorize', params: { category: 'Triaged' } },
+			{ type: 'categorize', params: { category: 'Receipts' } },
+			{ type: 'archive' },
+			{ type: 'move_to', params: { folder: '  Keep  ' } },
+		];
+		api.listRules.mockResolvedValueOnce([rule]).mockResolvedValueOnce([{ ...rule, actions: savedActions }]);
+		render(RulesPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit rule' }));
+
+		await fireEvent.change(screen.getAllByLabelText('Action')[0], { target: { value: 'categorize' } });
+		expect((screen.getAllByLabelText('Action') as HTMLSelectElement[]).map((select) => select.value)).toEqual([
+			'categorize', 'categorize', 'archive', 'move_to'
+		]);
+		const categories = screen.getAllByLabelText('Label') as HTMLInputElement[];
+		expect(categories).toHaveLength(2);
+		expect(categories[0]).toHaveValue('');
+		expect(categories[1]).toHaveValue('Receipts');
+		expect(screen.getByLabelText('Folder or tag name')).toHaveValue('  Keep  ');
+
+		await fireEvent.input(categories[0], { target: { value: 'Triaged' } });
+		const expectedProgram = { conditions, actions: savedActions };
+		await waitFor(() => expect(api.replayRule).toHaveBeenCalledWith(expectedProgram, expect.any(AbortSignal)));
+		const save = screen.getByRole('button', { name: 'Save rule' });
+		await waitFor(() => expect(save).toBeEnabled());
+		await fireEvent.click(save);
+		const expectedInput = {
+			name: rule.name,
+			enabled: false,
+			priority: 42,
+			runOn: 'both' as const,
+			stopProcessing: true,
+			conditions,
+			actions: savedActions,
+		};
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledExactlyOnceWith(71, expectedInput));
+		await waitFor(() => expect(toasts.find((item) => item.message === 'Rule saved')).toBeDefined());
+	});
+
+	// ── T35-2: rule switches name their rule + state; read-only rules explain why ──
+
+	it('names each rule switch by its rule and exposes the current enabled state (T35-2)', async () => {
+		api.listRules.mockResolvedValue([
+			{ ...sampleRule, id: 7, name: 'Archive receipts', enabled: true },
+			{ ...sampleRule, id: 8, name: 'Flag invoices', enabled: false, actions: [{ type: 'flag' }] },
+		]);
+		render(RulesPage);
+
+		const archive = await screen.findByRole('switch', { name: 'Archive receipts' });
+		const flag = screen.getByRole('switch', { name: 'Flag invoices' });
+		expect(archive).not.toBe(flag);
+		expect(archive).toHaveAttribute('aria-checked', 'true');
+		expect(flag).toHaveAttribute('aria-checked', 'false');
+		expect(archive).toBeEnabled();
+		expect(flag).toBeEnabled();
+	});
+
+	it('explains why a disabled forwarding rule cannot be enabled and keeps its raw program readable (T35-2)', async () => {
+		const forwardRule = {
+			...sampleRule,
+			id: 41,
+			name: 'Forward invoices',
+			enabled: false,
+			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }],
+		};
+		api.listRules.mockResolvedValue([forwardRule]);
+		render(RulesPage);
+
+		const sw = await screen.findByRole('switch', { name: 'Forward invoices' });
+		expect(sw).toBeDisabled();
+		expect(sw).toHaveAttribute('aria-checked', 'false');
+		const describedBy = sw.getAttribute('aria-describedby');
+		expect(describedBy).toBeTruthy();
+		const reason = document.getElementById(describedBy!);
+		expect(reason).not.toBeNull();
+		expect(reason).toBeVisible();
+		expect(reason).toHaveTextContent(t('rules.readOnlyReasonDeliveryOff'));
+		expect(reason).toHaveTextContent(/turned on/i);
+		expect(reason).toHaveTextContent(/delivery actions/i);
+		expect(reason).toHaveTextContent(/administrator/i);
+		// User-facing copy must not leak internal action/condition classification.
+		expect(reason).not.toHaveTextContent(/forward_to|add_header|redirect|bcc|canAuthorActions/);
+
+		// The stored program stays inspectable as raw read-only text.
+		const details = screen.getByText(t('rules.readOnlyDetails')).closest('details');
+		expect(details).not.toBeNull();
+		expect(details).not.toHaveAttribute('open');
+		expect(details).toHaveTextContent('"type": "forward_to"');
+		expect(details).toHaveTextContent('"address": "desk@internal"');
+		expect(details?.querySelector('pre')).not.toBeNull();
+
+		// Clicking the permanently disabled switch must not attempt an update.
+		await fireEvent.click(sw);
+		expect(api.updateRule).not.toHaveBeenCalled();
+	});
+
+	it('explains why a nested rule is read-only while keeping its stored program inspectable (T35-2)', async () => {
+		const conditions = [{ operator: 'OR', conditions: sampleRule.conditions }];
+		api.listRules.mockResolvedValue([{ ...sampleRule, id: 42, name: 'Nested rule', conditions }]);
+		render(RulesPage);
+
+		const sw = await screen.findByRole('switch', { name: 'Nested rule' });
+		expect(sw).toBeEnabled();
+		const describedBy = sw.getAttribute('aria-describedby');
+		expect(describedBy).toBeTruthy();
+		const reason = document.getElementById(describedBy!);
+		expect(reason).not.toBeNull();
+		expect(reason).toBeVisible();
+		expect(reason).toHaveTextContent(t('rules.readOnlyReasonComplex'));
+		expect(reason).not.toHaveTextContent(/operator|canEdit|unknown/i);
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+
+		const details = screen.getByText(t('rules.readOnlyDetails')).closest('details');
+		expect(details).not.toBeNull();
+		expect(details).toHaveTextContent('"operator": "OR"');
+		expect(details).toHaveTextContent('"field": "subject"');
+		expect(details?.querySelector('pre')).not.toBeNull();
 	});
 });

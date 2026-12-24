@@ -89,7 +89,6 @@
 	}
 </script>
 
-<svelte:head><title>{t('sharing.title')} · setjoin</title></svelte:head>
 
 <div class="sj-sharing-page">
 	<div class="sj-sharing-inner">

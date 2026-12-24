@@ -7,7 +7,11 @@
 // back as strings from the reducer; we re-String() defensively.
 
 import { jmapCall, getAccountId } from './client';
-import type { JmapMethodResponse, EmailTemplate } from '$lib/types/jmap';
+import type {
+	JmapMethodResponse,
+	EmailTemplate,
+	EmailTemplateDeleteReceipt
+} from '$lib/types/jmap';
 
 /** Throw if the gateway returned a method-level error envelope (name "error"). */
 function assertOk(resp: JmapMethodResponse): JmapMethodResponse {
@@ -50,9 +54,26 @@ export async function emailTemplateSet(
 	return normalize(resp.created as unknown as EmailTemplate);
 }
 
-/** Delete a template by id. */
-export async function emailTemplateDelete(id: string): Promise<void> {
+/**
+ * Delete a template by id. EmailTemplate/delete returns a per-record
+ * `result: { deleted, id }`; surface it so the caller only removes a row after
+ * the gateway actually confirms that exact record was deleted.
+ */
+export async function emailTemplateDelete(id: string): Promise<EmailTemplateDeleteReceipt> {
 	const accountId = await getAccountId();
 	const data = await jmapCall([['EmailTemplate/delete', { accountId, id: String(id) }, '0']]);
-	assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+	const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
+	const result = resp.result;
+	if (!result || typeof result !== 'object') {
+		throw new Error('EmailTemplate/delete returned no deletion receipt');
+	}
+	const receipt = result as Record<string, unknown>;
+	if (
+		typeof receipt.deleted !== 'boolean' ||
+		(typeof receipt.id !== 'string' && typeof receipt.id !== 'number') ||
+		String(receipt.id).trim() === ''
+	) {
+		throw new Error('EmailTemplate/delete returned an incomplete deletion receipt');
+	}
+	return { deleted: receipt.deleted, id: String(receipt.id) };
 }

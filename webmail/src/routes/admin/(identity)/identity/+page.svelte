@@ -296,7 +296,7 @@
 	{#if loading}
 		<EmptyState title="Loading…" />
 	{:else if activeTab === 'overview'}
-		<IdentityModelConsole />
+		<IdentityModelConsole headingLevel={2} />
 	{:else if activeTab === 'auth'}
 		<Card title="Authentication methods" flush={true}>
 			{@const rows = authMethods as unknown as Record<string, unknown>[]}

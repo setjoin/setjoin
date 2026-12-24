@@ -468,8 +468,19 @@ export class InboxStore {
 				const mailboxStateRead = anchor ? this.#readMailboxState(signal, guarded) : null;
 				const result = await emailQuery(filter, sort, 50, reset ? undefined : offset, signal, options);
 				if (!current()) return;
-				if (allMail && !reset && (
-					result.total !== this.totalEmails || result.queryState !== this.#pageState ||
+				// Every online list view pages by offset. A concurrent move can shift the
+				// window between two pages, so verify the next page still belongs to the
+				// population the loaded pages came from. All Mail treats a missing state
+				// as a moved one (its guarded read requires an explicit primary account);
+				// ordinary views enable the check only when both pages reported the
+				// server's query state, preserving the old append path for state-less
+				// legacy responses (client.emailQuery now returns that state).
+				const stateComparable = result.queryState !== undefined && this.#pageState !== undefined;
+				const stateMoved = allMail
+					? result.queryState !== this.#pageState
+					: stateComparable && result.queryState !== this.#pageState;
+				if (!reset && (allMail || stateComparable) && (
+					result.total !== this.totalEmails || stateMoved ||
 					result.ids.some(id => this.#pageIds.has(id))
 				)) {
 					// The positions now describe another population. Re-anchor once at
@@ -514,10 +525,8 @@ export class InboxStore {
 					this.#emailState = emailState;
 					this.#mailboxState = mailboxAnchor;
 				}
-				if (allMail) {
-					this.#pageState = result.queryState;
-					for (const id of result.ids) this.#pageIds.add(id);
-				}
+				this.#pageState = result.queryState;
+				for (const id of result.ids) this.#pageIds.add(id);
 				this.emails = reset ? fetched : [...this.emails, ...fetched];
 				// Query positions count consumed IDs, even if an individual
 				// message disappeared before Email/get returned.

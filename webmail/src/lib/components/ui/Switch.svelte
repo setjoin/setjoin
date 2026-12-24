@@ -11,7 +11,7 @@
 		label?: string;
 		/** Accessible name when the visible context is provided by a table row. */
 		'aria-label'?: string;
-		/** IDs of external description elements (e.g. a consequence paragraph). */
+		/** External description IDs wired to the switch input (e.g. a visible reason or consequence paragraph). */
 		'aria-describedby'?: string;
 		/** Secondary line under the label (e.g. resource impact). */
 		description?: string;

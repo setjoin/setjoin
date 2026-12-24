@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
+import { t } from '$lib/i18n';
 import Table from './Table.svelte';
 import type { TableColumn } from './table';
 
@@ -361,5 +362,28 @@ describe('Table', () => {
 		const src = readFileSync(join(uiDir, 'Table.svelte'), 'utf-8');
 		expect(src).toMatch(/@media\s*\(\s*forced-colors:\s*active\s*\)/);
 		expect(src).toContain('var(--table-toolbar-height)');
+	});
+	it.each(['actions', 'manage'])('names selection and empty %s headers without replacing explicit labels', async (key) => {
+		const actionColumns: TableColumn[] = [
+			...columns,
+			{ key, label: '' },
+		];
+		const { rerender } = render(Table, {
+			columns: actionColumns,
+			rows,
+			selectable: true,
+		});
+
+		expect(screen.getByRole('columnheader', { name: t('table.selectAllPage') })).toBeTruthy();
+		expect(screen.getByRole('columnheader', { name: t('admin.common.actions') })).toBeTruthy();
+
+		await rerender({
+			columns: [...columns, { key, label: 'Row actions' }],
+			rows,
+			selectable: true,
+		});
+
+		expect(screen.getByRole('columnheader', { name: 'Row actions' })).toBeTruthy();
+		expect(screen.queryByRole('columnheader', { name: t('admin.common.actions') })).toBeNull();
 	});
 });

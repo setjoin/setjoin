@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { authGeneration, bumpAuthGeneration, user } from '$lib/stores/auth';
+import { clearToasts, toasts } from '$lib/components/ui';
+import { endMailLogin, startFreshMailLogin } from '$lib/offline/personalSession';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), send: vi.fn() }));
 const nav = vi.hoisted(() => ({
@@ -46,12 +49,21 @@ describe('admin welcome email page', () => {
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
+		clearToasts();
+		authGeneration.set(0);
+		startFreshMailLogin();
 		nav.callbacks.length = 0;
 		api.get.mockResolvedValue(structuredClone(config));
 		api.put.mockResolvedValue(undefined);
 		api.send.mockResolvedValue(undefined);
 	});
-	afterEach(() => { vi.unstubAllGlobals(); resetStores(); });
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		clearToasts();
+		authGeneration.set(0);
+		endMailLogin();
+		resetStores();
+	});
 
 	it('edits locales, inserts placeholders, discards, and keyboard-navigates tabs', async () => {
 		await renderPage();
@@ -75,6 +87,53 @@ describe('admin welcome email page', () => {
 		const dialog = screen.getByRole('dialog');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Discard changes' }));
 		expect(screen.getByLabelText('Subject')).toHaveValue('');
+	});
+
+	// #905 T65: moving to the chip toolbar must preserve the field and its
+	// selection, including when editing a non-default language.
+	it.each([
+		['Subject', 'Hello ', '!'],
+		['Body (plain text)', 'Hello\n', ' from the team'],
+		['Body (HTML, optional)', '<p>Hello ', '!</p>'],
+	])('replaces only the selected text in %s and restores the caret', async (label, before, after) => {
+		await renderPage();
+		const german = screen.getByRole('tab', { name: /^German/ });
+		await fireEvent.click(german);
+		const field = screen.getByLabelText(label) as HTMLInputElement | HTMLTextAreaElement;
+		field.focus();
+		await fireEvent.input(field, { target: { value: before + 'guest' + after } });
+		field.setSelectionRange(before.length, before.length + 5);
+
+		const chip = screen.getByRole('button', { name: /\{\{Email\}\}/ });
+		chip.focus();
+		await fireEvent.click(chip);
+		expect(field).toHaveValue(before + '{{Email}}' + after);
+		expect(field).toHaveFocus();
+		const caret = before.length + '{{Email}}'.length;
+		expect(field.selectionStart).toBe(caret);
+		expect(field.selectionEnd).toBe(caret);
+
+		await fireEvent.click(screen.getByRole('button', { name: /\{\{OrgName\}\}/ }));
+		const updated = before + '{{Email}}{{OrgName}}' + after;
+		expect(field).toHaveValue(updated);
+		expect(field).toHaveFocus();
+		expect(field.selectionStart).toBe(caret + '{{OrgName}}'.length);
+		expect(field.selectionEnd).toBe(field.selectionStart);
+
+		await fireEvent.click(screen.getByRole('tab', { name: /^English/ }));
+		expect(screen.getByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(config.locales.en.body_text);
+		expect(screen.getByLabelText('Body (HTML, optional)')).toHaveValue(config.locales.en.body_html);
+		await fireEvent.click(german);
+		expect(screen.getByLabelText('Subject')).toHaveValue(label === 'Subject' ? updated : 'Willkommen');
+		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(
+			label === 'Body (plain text)' ? updated : 'Hallo'
+		);
+		expect(screen.getByLabelText('Body (HTML, optional)')).toHaveValue(
+			label === 'Body (HTML, optional)' ? updated : ''
+		);
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
 	});
 
 	it('validates, saves with Ctrl+S, sends a test, and confirms disablement', async () => {
@@ -104,10 +163,34 @@ describe('admin welcome email page', () => {
 		expect(enabled).toBeChecked();
 	});
 
-	it('shows load and action failures without escaping the page', async () => {
-		api.get.mockRejectedValueOnce(new Error('welcome unavailable'));
+	it('shows exact localized safe feedback on load failure and recovers through retry', async () => {
+		const raw = 'welcome unavailable';
+		api.get.mockRejectedValueOnce(new Error(raw));
 		await renderPage();
-		expect(screen.getByRole('alert')).toHaveTextContent('welcome unavailable');
+
+		const expected = 'Could not load welcome email settings. Try again.';
+		const alert = screen.getByRole('alert');
+		expect(alert).toHaveTextContent(expected);
+		expect(alert).not.toHaveTextContent(raw);
+		expect(document.body.textContent ?? '').not.toContain(raw);
+		expect(api.get).toHaveBeenCalledTimes(1);
+
+		const transient = 'synthetic-welcome-retry-failure-9d4e';
+		api.get.mockRejectedValueOnce(new Error(transient));
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+		await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+		const retryAlert = await screen.findByRole('alert');
+		expect(retryAlert).toHaveTextContent(expected);
+		expect(retryAlert).not.toHaveTextContent(transient);
+		expect(document.body.textContent ?? '').not.toContain(transient);
+
+		api.get.mockResolvedValueOnce(structuredClone(config));
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+		expect(await screen.findByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('tab', { name: /^English/ })).toHaveAttribute('aria-selected', 'true');
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
 	});
 
 	it('guards dirty navigation with useUnsavedGuard Dialog instead of native confirm', async () => {
@@ -170,5 +253,298 @@ describe('admin welcome email page', () => {
 		const subject = screen.getByLabelText('Subject');
 		await fireEvent.input(subject, { target: { value: 'Hi {{DisplayName' } });
 		expect(screen.getByText('Unclosed placeholder — check your {{ }} braces.')).toBeInTheDocument();
+	});
+
+	it('shows bounded safe load feedback and recovers through retry', async () => {
+		const raw = 'synthetic-welcome-load-failure-4c1f-transport-detail';
+		api.get.mockRejectedValueOnce(new Error(raw));
+		await renderPage();
+
+		const alert = screen.getByRole('alert');
+		expect(alert.textContent?.trim()).not.toBe('');
+		expect((alert.textContent ?? '').length).toBeLessThanOrEqual(200);
+		expect(alert).not.toHaveTextContent(raw);
+		expect(document.body.textContent ?? '').not.toContain(raw);
+
+		api.get.mockResolvedValueOnce(structuredClone(config));
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+
+		expect(await screen.findByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('tab', { name: /^English/ })).toHaveAttribute('aria-selected', 'true');
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+	});
+
+	it('preserves dirty edits and retries on the same tab after a failed save', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: /^German/ }));
+		const subject = screen.getByLabelText('Subject');
+		await fireEvent.input(subject, { target: { value: 'Synthetic German subject 4f2a' } });
+		const body = screen.getByLabelText('Body (plain text)');
+		await fireEvent.input(body, { target: { value: 'Synthetic German body 4f2a' } });
+		const raw = 'synthetic-welcome-save-failure-9b2d-transport-detail';
+		api.put.mockRejectedValueOnce(new Error(raw));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+		const noticePattern = /could not|unable|fail|error|try again|not saved|couldn't/i;
+		await waitFor(() => {
+			const notices = screen.getAllByText(noticePattern).filter((el) => {
+				const text = el.textContent?.trim() ?? '';
+				return text.length > 0 && text.length <= 200;
+			});
+			expect(notices.length).toBeGreaterThan(0);
+		});
+		expect(document.body.textContent ?? '').not.toContain(raw);
+		expect(subject).toHaveValue('Synthetic German subject 4f2a');
+		expect(body).toHaveValue('Synthetic German body 4f2a');
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+
+		api.put.mockResolvedValueOnce(undefined);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled());
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+		expect(subject).toHaveValue('Synthetic German subject 4f2a');
+		expect(api.send).not.toHaveBeenCalled();
+	});
+
+	it('preserves edits and retries a failed test send on the same locale without saving', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: /^German/ }));
+		const subject = screen.getByLabelText('Subject');
+		await fireEvent.input(subject, { target: { value: 'Synthetic German test subject 7a3e' } });
+		const raw = 'synthetic-welcome-send-failure-7a3e-transport-detail';
+		api.send.mockRejectedValueOnce(new Error(raw));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+		await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
+		const noticePattern = /could not|unable|fail|error|try again|not sent|couldn't/i;
+		await waitFor(() => {
+			const notices = screen.getAllByText(noticePattern).filter((el) => {
+				const text = el.textContent?.trim() ?? '';
+				return text.length > 0 && text.length <= 200;
+			});
+			expect(notices.length).toBeGreaterThan(0);
+		});
+		expect(document.body.textContent ?? '').not.toContain(raw);
+		expect(subject).toHaveValue('Synthetic German test subject 7a3e');
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Send test to me' })).toBeEnabled());
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		expect(api.put).not.toHaveBeenCalled();
+
+		api.send.mockResolvedValueOnce(undefined);
+		await fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+		await waitFor(() => expect(api.send).toHaveBeenCalledTimes(2));
+		const first = api.send.mock.calls[0][0] as { locale: string; subject: string; body_text: string };
+		const second = api.send.mock.calls[1][0] as { locale: string; subject: string; body_text: string };
+		expect(first.locale).toBe('de');
+		expect(second).toEqual(first);
+		expect(screen.getByRole('tab', { name: /^German/ })).toHaveAttribute('aria-selected', 'true');
+		expect(subject).toHaveValue('Synthetic German test subject 7a3e');
+		expect(api.put).not.toHaveBeenCalled();
+	});
+
+	it('keeps the local preview read-only and preserves dirty edits without a request', async () => {
+		await renderPage();
+		const readsBefore = api.get.mock.calls.length;
+		const subject = screen.getByLabelText('Subject');
+		const draft = 'Synthetic preview subject 5d8a';
+		await fireEvent.input(subject, { target: { value: draft } });
+		const previewLabels = await screen.findAllByText(/preview/i);
+		expect(previewLabels.length).toBeGreaterThan(0);
+		expect(subject).toHaveValue(draft);
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		expect(api.get).toHaveBeenCalledTimes(readsBefore);
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+	});
+
+	it('substitutes only supported placeholders and keeps preview HTML source inert', async () => {
+		await renderPage();
+		const readsBefore = api.get.mock.calls.length;
+		const fetchSpy = vi.fn();
+		vi.stubGlobal('fetch', fetchSpy);
+		const hrefBefore = window.location.href;
+
+		const subject = screen.getByLabelText('Subject');
+		const body = screen.getByLabelText('Body (plain text)');
+		const html = screen.getByLabelText('Body (HTML, optional)');
+		await fireEvent.input(subject, {
+			target: {
+				value:
+					'Hi {{DisplayName}}, {{Email}}, {{Username}}, {{OrgName}}, {{WebmailURL}} ' +
+					'{{Unknown}} {{email}} {{Email }}'
+			}
+		});
+		await fireEvent.input(body, {
+			target: { value: 'Plain {{Email}} then {{Broken' }
+		});
+		await fireEvent.input(html, {
+			target: {
+				value:
+					'<p>HTML {{DisplayName}} <img src="https://example.test/tracker.png" alt="tracker">' +
+					'<a href="https://example.test/next">next</a> {{Displayname}} {{Broken</p>'
+			}
+		});
+
+		const preview = await screen.findByRole('region', { name: /preview/i });
+		await waitFor(() => expect(preview.textContent ?? '').not.toContain('{{DisplayName}}'));
+		const text = preview.textContent ?? '';
+		for (const token of ['{{Email}}', '{{Username}}', '{{OrgName}}', '{{WebmailURL}}']) {
+			expect(text).not.toContain(token);
+		}
+		expect(text).toContain('{{Unknown}}');
+		expect(text).toContain('{{email}}');
+		expect(text).toContain('{{Email }}');
+		expect(text).toContain('{{Displayname}}');
+		expect(text).toContain('{{Broken');
+		expect(text).toContain('HTML source');
+		expect(text).toContain('<img src="https://example.test/tracker.png" alt="tracker">');
+		expect(text).toContain('<a href="https://example.test/next">next</a>');
+		expect(within(preview).queryByRole('img')).toBeNull();
+		expect(within(preview).queryByRole('link')).toBeNull();
+
+		expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+		expect(api.get).toHaveBeenCalledTimes(readsBefore);
+		expect(api.put).not.toHaveBeenCalled();
+		expect(api.send).not.toHaveBeenCalled();
+		expect(fetchSpy).not.toHaveBeenCalled();
+		expect(nav.goto).not.toHaveBeenCalled();
+		expect(window.location.href).toBe(hrefBefore);
+	});
+
+	// ── #905 P1: DPoP replay token rotation must not drop successful results ──
+	it('renders loaded config when only the access token rotates mid-load', async () => {
+		let resolveGet!: (value: unknown) => void;
+		api.get.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveGet = resolve;
+			})
+		);
+		await renderAsUser(Page, {}, { userId: 1, email: 'admin@example.test', isAdmin: true });
+		grant();
+		await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1));
+
+		bumpAuthGeneration();
+		resolveGet(structuredClone(config));
+
+		expect(await screen.findByLabelText('Subject')).toHaveValue(config.locales.en.subject);
+		expect(screen.getByLabelText('Body (plain text)')).toHaveValue(config.locales.en.body_text);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText('Could not load welcome email settings. Try again.')).toBeNull();
+	});
+
+	it('shows the saved toast when only the access token rotates mid-save', async () => {
+		await renderPage();
+		await fireEvent.input(screen.getByLabelText('Subject'), {
+			target: { value: 'Rotation-safe welcome' }
+		});
+		await fireEvent.input(screen.getByLabelText('Body (plain text)'), {
+			target: { value: 'Rotation-safe body' }
+		});
+
+		let resolvePut!: () => void;
+		api.put.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolvePut = resolve;
+			})
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+
+		bumpAuthGeneration();
+		resolvePut();
+
+		await waitFor(() =>
+			expect(toasts.some((item) => item.message === 'Welcome email saved')).toBe(true)
+		);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled());
+	});
+
+	it('shows the test-accepted toast when only the access token rotates mid-send', async () => {
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: /^German/ }));
+		await fireEvent.input(screen.getByLabelText('Subject'), {
+			target: { value: 'Willkommen Test' }
+		});
+		await fireEvent.input(screen.getByLabelText('Body (plain text)'), {
+			target: { value: 'Hallo Test' }
+		});
+
+		let resolveSend!: () => void;
+		api.send.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolveSend = resolve;
+			})
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+		await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
+
+		bumpAuthGeneration();
+		resolveSend();
+
+		await waitFor(() =>
+			expect(
+				toasts.some(
+					(item) =>
+						item.message === 'Test email in German accepted for admin@example.test.'
+				)
+			).toBe(true)
+		);
+	});
+
+	it('reports an explicit load error instead of an empty form when the login changes mid-load', async () => {
+		let resolveGet!: (value: unknown) => void;
+		api.get.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveGet = resolve;
+			})
+		);
+		await renderAsUser(Page, {}, { userId: 1, email: 'admin@example.test', isAdmin: true });
+		grant();
+		await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1));
+
+		endMailLogin();
+		user.set(null);
+		resolveGet(structuredClone(config));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Could not load welcome email settings. Try again.');
+		expect(screen.queryByLabelText('Subject')).toBeNull();
+	});
+
+	it('discards an in-flight save without a toast or saved snapshot after a real logout', async () => {
+		await renderPage();
+		await fireEvent.input(screen.getByLabelText('Subject'), {
+			target: { value: 'Logout draft subject' }
+		});
+		await fireEvent.input(screen.getByLabelText('Body (plain text)'), {
+			target: { value: 'Logout draft body' }
+		});
+
+		let resolvePut!: () => void;
+		api.put.mockReturnValueOnce(
+			new Promise<void>((resolve) => {
+				resolvePut = resolve;
+			})
+		);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+		expect(screen.getByRole('button', { name: 'Saving…' })).toHaveAttribute('aria-busy', 'true');
+
+		endMailLogin();
+		user.set(null);
+		resolvePut();
+
+		await waitFor(() =>
+			expect(screen.getByRole('button', { name: 'Save' })).toHaveAttribute('aria-busy', 'false')
+		);
+		expect(toasts.some((item) => item.message === 'Welcome email saved')).toBe(false);
+		expect(screen.getByLabelText('Subject')).toHaveValue('Logout draft subject');
+		expect(screen.getByText('Unsaved changes')).toBeInTheDocument();
 	});
 });

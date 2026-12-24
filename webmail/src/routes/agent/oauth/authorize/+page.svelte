@@ -409,7 +409,7 @@
 	}
 </script>
 
-<main class="oauth-page" data-testid="agent-oauth-page">
+<div class="oauth-page" data-testid="agent-oauth-page">
 	<div class="oauth-shell">
 		{#if loading}
 			<Card>
@@ -620,7 +620,7 @@
 			</Card>
 		{/if}
 	</div>
-</main>
+</div>
 
 <style>
 	.oauth-page {
