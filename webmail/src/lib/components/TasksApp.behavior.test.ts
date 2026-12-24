@@ -92,7 +92,7 @@ describe('TasksApp behavior', () => {
 	it('edits, completes, deletes, and offers a behavioral undo', async () => {
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());
-		await fireEvent.click(screen.getAllByLabelText('Mark task done')[0]);
+		await fireEvent.click(screen.getByLabelText('Mark task done — Prepare launch'));
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
 
 		const editButton = screen.getAllByRole('button', { name: 'Edit task' })[0];
