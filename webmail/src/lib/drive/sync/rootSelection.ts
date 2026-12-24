@@ -363,6 +363,13 @@ export function canonicalStableId(value: string | number | null | undefined): st
 export function normalizeServerOrigin(value: string): string | null {
 	if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null;
 	if (value !== value.trim()) return null;
+	// Reject raw delimiters and ASCII control characters before WHATWG URL
+	// parsing: the parser silently strips trailing `?`/`#`, empty userinfo `@`
+	// and embedded tabs/newlines, which would let invalid text canonicalize to
+	// a different origin instead of being refused.
+	if (value.includes('?') || value.includes('#') || value.includes('@') || hasControlCharacter(value)) {
+		return null;
+	}
 	let parsed: URL;
 	try {
 		parsed = new URL(value);
@@ -709,7 +716,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 
 	const origin = normalizeServerOrigin(request.serverOrigin);
 	if (origin === null) {
-		addBlocker('invalid-server-origin', `server origin is not a bare http(s) origin: ${JSON.stringify(request.serverOrigin)}`);
+		addBlocker('invalid-server-origin', `server origin is not a bare http(s) origin: ${formatUntrustedValue(request.serverOrigin)}`);
 	}
 	const accountId = canonicalStableId(request.accountId);
 	const spaceId = canonicalStableId(request.space?.id);
@@ -720,7 +727,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 	if (request.space?.classification !== 'regular') {
 		addBlocker(
 			'space-not-regular',
-			`only regular (plaintext) internal spaces can be mirrored; got ${JSON.stringify(request.space?.classification)}`,
+			`only regular (plaintext) internal spaces can be mirrored; got ${formatUntrustedValue(request.space?.classification)}`,
 		);
 	}
 	const rootCaps = request.space?.rootCapabilities;
@@ -797,14 +804,14 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			}
 		}
 		if (canonicalSelected === null) {
-			addBlocker('target-path-invalid', `selected target is not an absolute Windows path: ${JSON.stringify(request.target.path)}`);
+			addBlocker('target-path-invalid', `selected target is not an absolute Windows path: ${formatUntrustedValue(request.target.path)}`);
 		}
 		if (canonicalTargetRaw === null || canonicalTargetRaw === undefined) {
 			addBlocker('target-path-unresolved', 'the native probe did not resolve the target to a canonical path');
 		} else {
 			targetPath = normalizeWindowsPath(canonicalTargetRaw);
 			if (targetPath === null) {
-				addBlocker('target-path-invalid', `resolved target is not an absolute Windows path: ${JSON.stringify(canonicalTargetRaw)}`);
+				addBlocker('target-path-invalid', `resolved target is not an absolute Windows path: ${formatUntrustedValue(canonicalTargetRaw)}`);
 			}
 		}
 	} else {
@@ -856,7 +863,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			continue;
 		}
 		if (node.kind !== 'file' && node.kind !== 'folder') {
-			addBlocker('snapshot-integrity', `node ${node.nodeId} has invalid kind ${JSON.stringify(node.kind)}`, {
+			addBlocker('snapshot-integrity', `node ${node.nodeId} has invalid kind ${formatUntrustedValue(node.kind)}`, {
 				nodeIds: [node.nodeId],
 			});
 			continue;
@@ -868,7 +875,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 		if (canonicalStableId(node.spaceId) !== spaceId) {
 			addBlocker(
 				'snapshot-integrity',
-				`node ${node.nodeId} belongs to space ${JSON.stringify(node.spaceId)}, not selected space ${spaceId}`,
+				`node ${node.nodeId} belongs to space ${formatUntrustedValue(node.spaceId)}, not selected space ${spaceId}`,
 				{ nodeIds: [node.nodeId] },
 			);
 			continue;
@@ -964,7 +971,24 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 		const headVersionId = node.headVersionId;
 		const contentSha256 = node.contentSha256;
 		if (headVersionId === null || headVersionId === undefined || contentSha256 === null || contentSha256 === undefined) {
-			exclude('no-content');
+			if (
+				(headVersionId === null || headVersionId === undefined) &&
+				(contentSha256 === null || contentSha256 === undefined) &&
+				node.sizeBytes === 0
+			) {
+				// Only a zero-byte file with no version/hash at all is genuinely
+				// contentless. Missing metadata on a non-empty file, or partial
+				// version/hash metadata, must fail closed instead of silently
+				// dropping the file from the allowlist and byte requirement.
+				exclude('no-content');
+				continue;
+			}
+			exclude('content-unconfirmed');
+			addBlocker(
+				'snapshot-integrity',
+				`file ${relPath} has incomplete or contradictory content identity: headVersionId=${formatUntrustedValue(headVersionId)} contentSha256=${formatUntrustedValue(contentSha256)} sizeBytes=${formatUntrustedValue(node.sizeBytes)}`,
+				{ nodeIds: [node.nodeId], relPath },
+			);
 			continue;
 		}
 		if (
@@ -1174,7 +1198,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 		for (const protectedRaw of protectedPathsInput) {
 			const protectedPath = normalizeWindowsPath(protectedRaw);
 			if (protectedPath === null) {
-				addBlocker('root-registry-invalid', `protected path is not a valid Windows path: ${JSON.stringify(protectedRaw)}`);
+				addBlocker('root-registry-invalid', `protected path is not a valid Windows path: ${formatUntrustedValue(protectedRaw)}`);
 				continue;
 			}
 			const relation = windowsPathRelation(targetPath, protectedPath);
@@ -1258,7 +1282,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			const knownBinding = canonicalizeBindingValue(known?.binding);
 			const knownManager = typeof known?.managerId === 'string' ? canonicalStableId(known.managerId) : null;
 			if (knownPath === null || knownBinding === null || knownManager === null) {
-				addBlocker('root-registry-invalid', `known root entry is malformed: ${JSON.stringify(known?.path)}`);
+				addBlocker('root-registry-invalid', `known root entry is malformed: ${formatUntrustedValue(known?.path)}`);
 				continue;
 			}
 			const relation = windowsPathRelation(targetPath, knownPath);
@@ -1291,7 +1315,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 		for (const otherRaw of otherSyncRootsInput) {
 			const otherPath = normalizeWindowsPath(otherRaw);
 			if (otherPath === null) {
-				addBlocker('root-registry-invalid', `other sync root is not a valid Windows path: ${JSON.stringify(otherRaw)}`);
+				addBlocker('root-registry-invalid', `other sync root is not a valid Windows path: ${formatUntrustedValue(otherRaw)}`);
 				continue;
 			}
 			const relation = windowsPathRelation(targetPath, otherPath);

@@ -153,6 +153,15 @@ describe('root identity binding', () => {
 		expect(normalizeServerOrigin('ftp://drive.example.test')).toBeNull();
 		expect(normalizeServerOrigin('drive.example.test')).toBeNull();
 		expect(normalizeServerOrigin(' https://drive.example.test')).toBeNull();
+		// WHATWG URL silently strips these raw delimiters/control characters;
+		// reject them before parsing so invalid text cannot canonicalize.
+		expect(normalizeServerOrigin('https://host?')).toBeNull();
+		expect(normalizeServerOrigin('https://host#')).toBeNull();
+		expect(normalizeServerOrigin('https://@host')).toBeNull();
+		expect(normalizeServerOrigin('https://ho\tst')).toBeNull();
+		for (const control of ['\t', '\n', '\r', '\u0000', '\u001f', '\u007f']) {
+			expect(normalizeServerOrigin(`https://ho${control}st`), `control ${control.charCodeAt(0)}`).toBeNull();
+		}
 	});
 
 	it('canonicalizes stable ids without accepting ambiguous forms', () => {
@@ -412,6 +421,166 @@ describe('preflight — approved scope and disk requirement', () => {
 		expect(codes(missingSize)).toContain('size-unconfirmed');
 		expect(missingSize.excluded.map((e) => [e.nodeId, e.reason])).toEqual([[1, 'size-unconfirmed']]);
 		expect(missingSize.downloads).toEqual([]);
+	});
+
+	it('treats only null/omitted version and hash with zero sizeBytes as no-content', () => {
+		const omitted = file(6, 'empty.txt', null, { sizeBytes: 0 });
+		delete omitted.headVersionId;
+		delete omitted.contentSha256;
+		const cases: Array<{ label: string; node: NodeSnapshot }> = [
+			{
+				label: 'null version and hash',
+				node: file(6, 'empty.txt', null, { sizeBytes: 0, headVersionId: null, contentSha256: null }),
+			},
+			{
+				label: 'undefined version and hash',
+				node: file(6, 'empty.txt', null, { sizeBytes: 0, headVersionId: undefined, contentSha256: undefined }),
+			},
+			{ label: 'omitted version and hash', node: omitted },
+		];
+		for (const { label, node } of cases) {
+			const decision = preflightRootSelection(makeRequest({ nodes: [node] }));
+			expect(decision.ok, label).toBe(true);
+			expect(decision.blockers, label).toEqual([]);
+			expect(decision.downloads, label).toEqual([]);
+			expect(decision.marker, label).not.toBeNull();
+			expect(decision.storage, label).toMatchObject({ requiredBytes: 0, fileCount: 0 });
+			expect(decision.excluded, label).toEqual([
+				{ nodeId: 6, name: 'empty.txt', relPath: 'empty.txt', bytes: 0, reason: 'no-content' },
+			]);
+		}
+	});
+
+	it('fails closed on partial, contradictory or malformed content identity', () => {
+		const omitted = (fields: Array<keyof NodeSnapshot>, overrides: Partial<NodeSnapshot> = {}): NodeSnapshot => {
+			const node = file(1, 'case.txt', null, overrides);
+			for (const field of fields) delete node[field];
+			return node;
+		};
+		const cases: Array<{ label: string; node: NodeSnapshot }> = [
+			// Partial identity: one of version/hash present while the other is missing.
+			{
+				label: 'version present, hash null',
+				node: file(1, 'case.txt', null, { headVersionId: 5, contentSha256: null, sizeBytes: 10 }),
+			},
+			{
+				label: 'version present, hash omitted',
+				node: omitted(['contentSha256'], { headVersionId: 5, sizeBytes: 10 }),
+			},
+			{
+				label: 'version null, hash present',
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: 'aa', sizeBytes: 10 }),
+			},
+			{
+				label: 'version omitted, hash present',
+				node: omitted(['headVersionId'], { contentSha256: 'aa', sizeBytes: 0 }),
+			},
+			{
+				label: 'version present, hash null, zero size',
+				node: file(1, 'case.txt', null, { headVersionId: 5, contentSha256: null, sizeBytes: 0 }),
+			},
+			{
+				label: 'version null, hash present, zero size',
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: 'aa', sizeBytes: 0 }),
+			},
+			// Contradictory: no version/hash metadata but bytes are claimed or size is unknown.
+			{
+				label: 'null version/hash, positive size',
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: null, sizeBytes: 10 }),
+			},
+			{
+				label: 'omitted version/hash, positive size',
+				node: omitted(['headVersionId', 'contentSha256'], { sizeBytes: 10 }),
+			},
+			{
+				label: 'null version/hash, null size',
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: null, sizeBytes: null }),
+			},
+			{
+				label: 'null version/hash, omitted size',
+				node: omitted(['sizeBytes'], { headVersionId: null, contentSha256: null }),
+			},
+			{
+				label: 'null version/hash, negative size',
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: null, sizeBytes: -1 }),
+			},
+			{
+				label: 'null version/hash, wrong-type size',
+				node: file(1, 'case.txt', null, {
+					headVersionId: null,
+					contentSha256: null,
+					sizeBytes: '0' as unknown as number,
+				}),
+			},
+			// Malformed values alongside a missing field (previously fail-open no-content).
+			{
+				label: 'invalid version, null hash',
+				node: file(1, 'case.txt', null, { headVersionId: 0, contentSha256: null, sizeBytes: 10 }),
+			},
+			{
+				label: 'wrong-type version, null hash',
+				node: file(1, 'case.txt', null, {
+					headVersionId: '5' as unknown as number,
+					contentSha256: null,
+					sizeBytes: 10,
+				}),
+			},
+			{
+				label: 'invalid version, omitted hash',
+				node: omitted(['contentSha256'], { headVersionId: 0, sizeBytes: 10 }),
+			},
+			{
+				label: 'wrong-type version, omitted hash',
+				node: omitted(['contentSha256'], {
+					headVersionId: {} as unknown as number,
+					sizeBytes: 10,
+				}),
+			},
+			{
+				label: 'wrong-type hash, null version',
+				node: file(1, 'case.txt', null, {
+					headVersionId: null,
+					contentSha256: 42 as unknown as string,
+					sizeBytes: 10,
+				}),
+			},
+			{
+				label: 'wrong-type hash, omitted version',
+				node: omitted(['headVersionId'], {
+					contentSha256: 42 as unknown as string,
+					sizeBytes: 10,
+				}),
+			},
+			{
+				label: 'empty hash, null version',
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: '', sizeBytes: 10 }),
+			},
+			// Malformed values with both fields present.
+			{
+				label: 'invalid version, valid hash',
+				node: file(1, 'case.txt', null, { headVersionId: 1.5, contentSha256: 'aa', sizeBytes: 10 }),
+			},
+			{
+				label: 'valid version, empty hash',
+				node: file(1, 'case.txt', null, { headVersionId: 5, contentSha256: '', sizeBytes: 10 }),
+			},
+			{
+				label: 'valid version, wrong-type hash',
+				node: file(1, 'case.txt', null, {
+					headVersionId: 5,
+					contentSha256: {} as unknown as string,
+					sizeBytes: 10,
+				}),
+			},
+		];
+		for (const { label, node } of cases) {
+			const decision = preflightRootSelection(makeRequest({ nodes: [node] }));
+			expect(decision.ok, label).toBe(false);
+			expect(codes(decision), label).toEqual(['snapshot-integrity']);
+			expect(decision.downloads, label).toEqual([]);
+			expect(decision.marker, label).toBeNull();
+			expect(decision.excluded.map((e) => [e.nodeId, e.reason]), label).toEqual([[1, 'content-unconfirmed']]);
+		}
 	});
 });
 
@@ -1324,6 +1493,79 @@ describe('failure boundaries and policy composition', () => {
 		expect(codes(wrongArrays)).toEqual(
 			expect.arrayContaining(['snapshot-integrity', 'root-registry-invalid']),
 		);
+	});
+
+	it('never invokes JSON.stringify hooks when formatting untrusted blocker diagnostics', () => {
+		const circular: Record<string, unknown> = {};
+		circular.self = circular;
+		const throwingToJSON = {
+			toJSON(): never {
+				throw new Error('toJSON must not be invoked');
+			},
+			toString(): never {
+				throw new Error('toString must not be invoked');
+			},
+		};
+
+		const invalidIdentity = preflightRootSelection(
+			makeRequest({
+				serverOrigin: circular as unknown as string,
+				space: makeSpace({ classification: throwingToJSON as unknown as string }),
+			}),
+		);
+		expect(invalidIdentity.ok).toBe(false);
+		expect(invalidIdentity.downloads).toEqual([]);
+		expect(invalidIdentity.marker).toBeNull();
+		const identityDetails = invalidIdentity.blockers.map((b) => b.detail).join('\n');
+		expect(identityDetails).toContain('server origin is not a bare http(s) origin: <object>');
+		expect(identityDetails).toContain(
+			'only regular (plaintext) internal spaces can be mirrored; got <object>',
+		);
+
+		const invalidTarget = preflightRootSelection(
+			makeRequest({
+				target: makeTarget({
+					path: 1n as unknown as string,
+					canonicalPath: circular as unknown as string,
+				}),
+			}),
+		);
+		expect(invalidTarget.ok).toBe(false);
+		const targetDetails = invalidTarget.blockers.map((b) => b.detail).join('\n');
+		expect(targetDetails).toContain('selected target is not an absolute Windows path: 1');
+		expect(targetDetails).toContain('resolved target is not an absolute Windows path: <object>');
+
+		const invalidRegistry = preflightRootSelection(
+			makeRequest({
+				nodes: [
+					{ ...file(1, 'kind.txt'), kind: circular as unknown as 'file' },
+					{ ...file(2, 'space.txt'), spaceId: throwingToJSON as unknown as string },
+					{
+						...file(3, 'content.txt'),
+						headVersionId: circular as unknown as number,
+						contentSha256: null,
+						sizeBytes: 10,
+					},
+				] as unknown as NodeSnapshot[],
+				protectedPaths: [throwingToJSON] as unknown as string[],
+				knownRoots: [
+					{ managerId: MANAGER, binding: makeBinding(), path: circular } as unknown as KnownRoot,
+				],
+				otherSyncRoots: [2n] as unknown as string[],
+			}),
+		);
+		expect(invalidRegistry.ok).toBe(false);
+		expect(invalidRegistry.downloads).toEqual([]);
+		expect(invalidRegistry.marker).toBeNull();
+		const registryDetails = invalidRegistry.blockers.map((b) => b.detail).join('\n');
+		expect(registryDetails).toContain('has invalid kind <object>');
+		expect(registryDetails).toContain('belongs to space <object>');
+		expect(registryDetails).toContain(
+			'has incomplete or contradictory content identity: headVersionId=<object> contentSha256=null sizeBytes=10',
+		);
+		expect(registryDetails).toContain('protected path is not a valid Windows path: <object>');
+		expect(registryDetails).toContain('known root entry is malformed: <object>');
+		expect(registryDetails).toContain('other sync root is not a valid Windows path: 2');
 	});
 });
 
