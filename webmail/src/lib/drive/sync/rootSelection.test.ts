@@ -1262,7 +1262,7 @@ describe('failure boundaries and policy composition', () => {
 		}
 	});
 
-	it('never materializes Setjoin or foreign sync control names at the root from remote content', () => {
+	it('never materializes Setjoin or foreign sync control names at any path depth from remote content', () => {
 		expect(isReservedRootEntryName(ROOT_MARKER_FILE_NAME.toUpperCase())).toBe(true);
 		expect(isReservedRootEntryName('.OneDrive')).toBe(true);
 		expect(isReservedRootEntryName('constructor')).toBe(false);
@@ -1274,13 +1274,18 @@ describe('failure boundaries and policy composition', () => {
 			file(3, ROOT_MARKER_FILE_NAME, null, { sizeBytes: 30 }),
 			folder(10, 'Docs'),
 			file(11, '.stfolder', 10, { sizeBytes: 40 }),
-			file(12, 'inner.txt', 10, { sizeBytes: 50 }),
+			folder(12, '.stfolder', 10),
+			file(13, 'x.txt', 12, { sizeBytes: 45 }),
+			folder(14, '.dropbox', 10),
+			file(15, 'y.txt', 14, { sizeBytes: 55 }),
+			file(16, '.dropbox', 10, { sizeBytes: 41 }),
+			file(17, 'inner.txt', 10, { sizeBytes: 50 }),
 			file(4, 'ok.txt', null, { sizeBytes: 60 }),
 		];
 		const decision = preflightRootSelection(makeRequest({ nodes }));
 		expect(decision.ok).toBe(true);
-		expect(decision.downloads.map((d) => d.relPath)).toEqual(['Docs/.stfolder', 'Docs/inner.txt', 'ok.txt']);
-		expect(decision.storage).toMatchObject({ requiredBytes: 150, fileCount: 3, shortfallBytes: 0 });
+		expect(decision.downloads.map((d) => d.relPath)).toEqual(['Docs/inner.txt', 'ok.txt']);
+		expect(decision.storage).toMatchObject({ requiredBytes: 110, fileCount: 2, shortfallBytes: 0 });
 		expect(decision.excluded).toEqual([
 			{ nodeId: 2, name: '.ONEDRIVE', relPath: '.ONEDRIVE', bytes: 20, reason: 'reserved-local-name' },
 			{ nodeId: 1, name: '.dropbox', relPath: '.dropbox', bytes: 10, reason: 'reserved-local-name' },
@@ -1291,6 +1296,10 @@ describe('failure boundaries and policy composition', () => {
 				bytes: 30,
 				reason: 'reserved-local-name',
 			},
+			{ nodeId: 16, name: '.dropbox', relPath: 'Docs/.dropbox', bytes: 41, reason: 'reserved-local-name' },
+			{ nodeId: 15, name: 'y.txt', relPath: 'Docs/.dropbox/y.txt', bytes: 55, reason: 'reserved-local-name' },
+			{ nodeId: 11, name: '.stfolder', relPath: 'Docs/.stfolder', bytes: 40, reason: 'reserved-local-name' },
+			{ nodeId: 13, name: 'x.txt', relPath: 'Docs/.stfolder/x.txt', bytes: 45, reason: 'reserved-local-name' },
 		]);
 
 		// Applying the decision (marker + allowed top-level entries) must leave a

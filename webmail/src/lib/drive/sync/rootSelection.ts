@@ -45,9 +45,11 @@
 // unverified). `otherSyncRoots` lets the probe supply those roots.
 //
 // Remote content is never allowed to write into the local control namespace
-// at the root: a snapshot file whose root segment is the marker name or a
-// foreign sync-manager marker is excluded with `reserved-local-name`, so
-// applying the allowlist cannot overwrite the marker or make the next
+// at any path depth: a snapshot file with the marker name or a foreign
+// sync-manager marker as ANY path segment (root or nested, e.g.
+// `Docs/.stfolder` or `Docs/.dropbox/x.txt`) is excluded with
+// `reserved-local-name`, so applying the allowlist cannot overwrite the
+// marker, materialize a nested sync-control marker, or make the next
 // preflight mistake the root for another provider's. Observations that
 // contradict themselves (unknown marker state, a "missing" target that lists
 // entries, a present marker omitted from the entry list, non-boolean
@@ -73,10 +75,11 @@ export const FOREIGN_SYNC_MARKER_NAMES: Readonly<Record<string, string>> = Objec
 	'.onedrive': 'OneDrive',
 });
 
-/** Root-level entry names owned by Setjoin's local mirror. Remote content
- *  with one of these names must never be materialized: the root marker proves
- *  this directory's identity, and foreign sync markers are what the target
- *  scan later refuses. Matching is case-insensitive (Windows semantics). */
+/** Entry names owned by Setjoin's local mirror or foreign sync managers.
+ *  Remote content with one of these names at ANY path segment (root or
+ *  nested) must never be materialized: the root marker proves this
+ *  directory's identity, and foreign sync markers are what the target scan
+ *  later refuses. Matching is case-insensitive (Windows semantics). */
 export const RESERVED_ROOT_ENTRY_NAMES: readonly string[] = Object.freeze([
 	ROOT_MARKER_FILE_NAME,
 	...Object.keys(FOREIGN_SYNC_MARKER_NAMES),
@@ -1054,10 +1057,11 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 		}
 
 		// A remote file that would land on the root marker or on a foreign
-		// sync marker at the root would overwrite this root's proof of identity
-		// (or make the next preflight refuse the root). It is never part of the
-		// materializable allowlist; nested occurrences are ordinary names.
-		if (isReservedRootEntryName(names[0])) {
+		// sync marker at any path depth (root or nested) would overwrite this
+		// root's proof of identity, materialize a nested sync-control marker,
+		// or make the next preflight refuse the root. It is never part of the
+		// materializable allowlist.
+		if (names.some((segment) => isReservedRootEntryName(segment))) {
 			exclude('reserved-local-name');
 			continue;
 		}
