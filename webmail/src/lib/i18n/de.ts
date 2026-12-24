@@ -2716,6 +2716,10 @@ const de: Record<string, string> = {
   "admin.spam.http_status": "HTTP {status}",
   "admin.spam.http_error": "HTTP {status}: {error}",
   "admin.spam.load_failed": "Spam-Statistiken konnten nicht geladen werden",
+  "admin.spam.invalid_response": "Der Server hat ungültige Spam-Statistiken zurückgegeben.",
+  "admin.spam.stale": "Veraltete Spam-Statistiken von {time} werden angezeigt: {error}. Modellaktionen sind deaktiviert, bis aktuelle Statistiken geladen wurden.",
+  "admin.spam.mutation_stale": "Die Modelländerung war erfolgreich, aber aktuelle Spam-Statistiken konnten nicht geladen werden. Veraltete Statistiken von {time} werden angezeigt: {error}. Modellaktionen sind deaktiviert, bis die Aktualisierung erfolgreich ist.",
+  "admin.spam.permission_lost": "Die Berechtigung security.write wurde entzogen. Diese Aktion ist nicht mehr verfügbar.",
 
   // admin.alerts
   "admin.alerts": "Alarme",

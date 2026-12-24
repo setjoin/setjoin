@@ -22,28 +22,123 @@
 	};
 
 	type SpamStats = {
-		enabled?: boolean;
-		total_models?: number;
-		total_samples?: number;
-		active_week?: number;
-		total_classified?: number;
-		total_fp?: number;
-		fp_rate?: number;
-		feature_size?: number;
-		min_samples?: number;
-		top_users?: SpamModel[];
+		enabled: boolean;
+		total_models: number;
+		total_samples: number;
+		active_week: number;
+		total_classified: number;
+		total_fp: number;
+		fp_rate: number;
+		feature_size: number;
+		min_samples: number;
+		top_users: SpamModel[];
 	};
 
-	let d = $state<SpamStats>({});
+	// Placeholder only: nothing renders from `d` until a validated response sets
+	// `loaded` to true, so these zero values are never shown as real statistics.
+	let d = $state<SpamStats>({
+		enabled: false,
+		total_models: 0,
+		total_samples: 0,
+		active_week: 0,
+		total_classified: 0,
+		total_fp: 0,
+		fp_rate: 0,
+		feature_size: 0,
+		min_samples: 0,
+		top_users: [],
+	});
 	let loaded = $state(false);
 	let loading = $state(true);
 	let readError = $state('');
+	let lastSuccessAt = $state<number | null>(null);
+	let mutationNeedsRefresh = $state(false);
 	let pendingAction = $state<PendingSpamAction | null>(null);
 	let actionError = $state('');
 	let actionBusy = $state(false);
 	let loadSeq = 0;
 
 	const canWrite = $derived(hasPermission($adminPermissions, 'security.write'));
+	const statsStale = $derived(loaded && Boolean(readError));
+
+	function isPlainObject(value: unknown): value is Record<string, unknown> {
+		if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+		const proto: unknown = Object.getPrototypeOf(value);
+		return proto === Object.prototype || proto === null;
+	}
+
+	function isNonNegativeSafeInteger(value: unknown): value is number {
+		return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+	}
+
+	function isFiniteNonNegativeNumber(value: unknown): value is number {
+		return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+	}
+
+	function parseSpamModel(entry: unknown): SpamModel | null {
+		if (!isPlainObject(entry)) return null;
+		const { user_id, email, sample_count, model_size_kb, trained_at, disabled } = entry;
+		if (typeof user_id !== 'number' || !Number.isSafeInteger(user_id) || user_id < 1) return null;
+		if (typeof email !== 'string' || email.trim().length === 0) return null;
+		if (!isNonNegativeSafeInteger(sample_count)) return null;
+		if (!isFiniteNonNegativeNumber(model_size_kb)) return null;
+		if (typeof trained_at !== 'string') return null;
+		if (typeof disabled !== 'boolean') return null;
+		return { user_id, email, sample_count, model_size_kb, trained_at, disabled };
+	}
+
+	function pickSpamStats(body: unknown): SpamStats {
+		const invalid = () => new Error(t('admin.spam.invalid_response'));
+		if (!isPlainObject(body)) throw invalid();
+		const {
+			enabled,
+			total_models,
+			total_samples,
+			active_week,
+			total_classified,
+			total_fp,
+			fp_rate,
+			feature_size,
+			min_samples,
+			top_users,
+		} = body;
+		if (typeof enabled !== 'boolean') throw invalid();
+		if (
+			!isNonNegativeSafeInteger(total_models) ||
+			!isNonNegativeSafeInteger(total_samples) ||
+			!isNonNegativeSafeInteger(active_week) ||
+			!isNonNegativeSafeInteger(total_classified) ||
+			!isNonNegativeSafeInteger(total_fp) ||
+			!isFiniteNonNegativeNumber(fp_rate) ||
+			!isNonNegativeSafeInteger(feature_size) ||
+			!isNonNegativeSafeInteger(min_samples)
+		) {
+			throw invalid();
+		}
+		if (!Array.isArray(top_users)) throw invalid();
+		const models: SpamModel[] = [];
+		for (const entry of top_users) {
+			const model = parseSpamModel(entry);
+			if (!model) throw invalid();
+			models.push(model);
+		}
+		return {
+			enabled,
+			total_models,
+			total_samples,
+			active_week,
+			total_classified,
+			total_fp,
+			fp_rate,
+			feature_size,
+			min_samples,
+			top_users: models,
+		};
+	}
+
+	function formatTime(ts: number): string {
+		return new Date(ts).toLocaleTimeString();
+	}
 
 	async function errorDetail(res: Response): Promise<string> {
 		try {
@@ -72,10 +167,12 @@
 				const status = res.status ? ` (${res.status})` : '';
 				throw new Error(detail || `${t('errors.request_failed')}${status}`);
 			}
-			const body = (await res.json()) as SpamStats;
+			const body = pickSpamStats(await res.json());
 			if (seq !== loadSeq) return;
 			d = body;
 			loaded = true;
+			lastSuccessAt = Date.now();
+			mutationNeedsRefresh = false;
 		} catch (error) {
 			if (seq !== loadSeq) return;
 			readError = error instanceof Error && error.message ? error.message : t('errors.request_failed');
@@ -89,13 +186,13 @@
 	});
 
 	function resetModel(userId: number, email: string) {
-		if (!canWrite) return;
+		if (!canWrite || statsStale) return;
 		actionError = '';
 		pendingAction = { kind: 'reset', userId, email };
 	}
 
 	function toggleModel(userId: number, email: string, disabled: boolean) {
-		if (!canWrite) return;
+		if (!canWrite || statsStale) return;
 		actionError = '';
 		pendingAction = { kind: 'toggle', userId, email, disabled };
 	}
@@ -124,7 +221,11 @@
 	}
 
 	async function confirmAction() {
-		if (!pendingAction || actionBusy || !canWrite) return;
+		if (!pendingAction || actionBusy) return;
+		if (!canWrite) {
+			actionError = t('admin.spam.permission_lost');
+			return;
+		}
 		const target = pendingAction;
 		actionBusy = true;
 		actionError = '';
@@ -144,6 +245,7 @@
 			pendingAction = null;
 			actionError = '';
 			await loadStats();
+			if (readError) mutationNeedsRefresh = true;
 		} catch (err) {
 			actionError = actionErrorMessage(target.email, errorStatus(err), parseError(err).message);
 		} finally {
@@ -170,7 +272,16 @@
 
 	{#if readError}
 		<div class="alert alert-danger sj-section-error" role="alert">
-			<span>{t('admin.spam.load_failed')}: {readError}</span>
+			{#if statsStale}
+				<span>
+					{t(mutationNeedsRefresh ? 'admin.spam.mutation_stale' : 'admin.spam.stale', {
+						time: lastSuccessAt !== null ? formatTime(lastSuccessAt) : '',
+						error: readError,
+					})}
+				</span>
+			{:else}
+				<span>{t('admin.spam.load_failed')}: {readError}</span>
+			{/if}
 			<Button variant="secondary" size="sm" onclick={() => void loadStats()}>
 				{t('common.retry')}
 			</Button>
@@ -203,7 +314,7 @@
 						{#snippet children()}
 							<div class="sj-stat">
 								<span class="sj-stat-label">{t('admin.spam.trained_users')}</span>
-								<span class="sj-stat-value">{d.total_models ?? 0}</span>
+								<span class="sj-stat-value">{d.total_models}</span>
 							</div>
 						{/snippet}
 					</Card>
@@ -211,7 +322,7 @@
 						{#snippet children()}
 							<div class="sj-stat">
 								<span class="sj-stat-label">{t('admin.spam.total_training_samples')}</span>
-								<span class="sj-stat-value">{d.total_samples ?? 0}</span>
+								<span class="sj-stat-value">{d.total_samples}</span>
 							</div>
 						{/snippet}
 					</Card>
@@ -219,7 +330,7 @@
 						{#snippet children()}
 							<div class="sj-stat">
 								<span class="sj-stat-label">{t('admin.spam.active_this_week')}</span>
-								<span class="sj-stat-value">{d.active_week ?? 0}</span>
+								<span class="sj-stat-value">{d.active_week}</span>
 							</div>
 						{/snippet}
 					</Card>
@@ -227,7 +338,7 @@
 						{#snippet children()}
 							<div class="sj-stat">
 								<span class="sj-stat-label">{t('admin.spam.feature_space')}</span>
-								<span class="sj-stat-value">{(d.feature_size ?? 0).toLocaleString()}</span>
+								<span class="sj-stat-value">{d.feature_size.toLocaleString()}</span>
 							</div>
 						{/snippet}
 					</Card>
@@ -235,21 +346,21 @@
 						{#snippet children()}
 							<div class="sj-stat">
 								<span class="sj-stat-label">{t('admin.spam.min_samples')}</span>
-								<span class="sj-stat-value">{d.min_samples ?? 0}</span>
+								<span class="sj-stat-value">{d.min_samples}</span>
 							</div>
 						{/snippet}
 					</Card>
-					{#if (d.total_classified ?? 0) > 0}
+					{#if d.total_classified > 0}
 						<Card>
 							{#snippet children()}
 								<div class="sj-stat">
 									<span class="sj-stat-label">
 										{t('admin.spam.false_positive_rate', {
-											rescues: String(d.total_fp ?? 0),
-											classified: String(d.total_classified ?? 0),
+											rescues: String(d.total_fp),
+											classified: String(d.total_classified),
 										})}
 									</span>
-									<span class="sj-stat-value">{((d.fp_rate ?? 0) * 100).toFixed(2)}%</span>
+									<span class="sj-stat-value">{(d.fp_rate * 100).toFixed(2)}%</span>
 								</div>
 							{/snippet}
 						</Card>
@@ -285,7 +396,7 @@
 														<Button
 															variant="ghost"
 															size="sm"
-															disabled={!canWrite || actionBusy}
+															disabled={!canWrite || actionBusy || statsStale}
 															aria-label={u.disabled
 																? t('admin.spam.enable_action', { email: u.email })
 																: t('admin.spam.disable_action', { email: u.email })}
@@ -296,7 +407,7 @@
 														<Button
 															variant="danger"
 															size="sm"
-															disabled={!canWrite || actionBusy}
+															disabled={!canWrite || actionBusy || statsStale}
 															aria-label={t('admin.spam.reset_action', { email: u.email })}
 															onclick={() => resetModel(u.user_id, u.email)}
 														>
@@ -340,7 +451,9 @@
 						? t('admin.spam.enable_body', { email: actionTarget.email })
 						: t('admin.spam.disable_body', { email: actionTarget.email })}
 			</p>
-			{#if actionError}
+			{#if !canWrite}
+				<div class="alert alert-danger sj-action-error" role="alert">{t('admin.spam.permission_lost')}</div>
+			{:else if actionError}
 				<div class="alert alert-danger sj-action-error" role="alert">{actionError}</div>
 			{/if}
 		{/snippet}
@@ -348,7 +461,7 @@
 			<Button variant="ghost" disabled={actionBusy} onclick={closeAction}>
 				{t('common.cancel')}
 			</Button>
-			<Button variant={isReset || !isEnable ? 'danger' : 'primary'} disabled={actionBusy} onclick={confirmAction}>
+			<Button variant={isReset || !isEnable ? 'danger' : 'primary'} disabled={actionBusy || !canWrite} onclick={confirmAction}>
 				{#if actionError}
 					{isReset
 						? t('admin.spam.retry_reset')

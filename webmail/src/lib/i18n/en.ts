@@ -2697,6 +2697,10 @@ const en: Record<string, string> = {
   "admin.spam.http_status": "HTTP {status}",
   "admin.spam.http_error": "HTTP {status}: {error}",
   "admin.spam.load_failed": "Could not load spam statistics",
+  "admin.spam.invalid_response": "The server returned invalid spam statistics.",
+  "admin.spam.stale": "Showing stale spam statistics from {time}: {error}. Model actions are disabled until fresh statistics load.",
+  "admin.spam.mutation_stale": "The model change succeeded, but fresh spam statistics could not be loaded. Showing stale statistics from {time}: {error}. Model actions are disabled until refresh succeeds.",
+  "admin.spam.permission_lost": "The security.write permission was lost. This action is no longer available.",
 
   // admin.alerts
   "admin.alerts": "Alerts",

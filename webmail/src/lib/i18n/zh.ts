@@ -2574,6 +2574,10 @@ const zh: Record<string, string> = {
   "admin.spam.http_status": "HTTP {status}",
   "admin.spam.http_error": "HTTP {status}：{error}",
   "admin.spam.load_failed": "无法加载垃圾邮件统计信息",
+  "admin.spam.invalid_response": "服务器返回了无效的垃圾邮件统计信息。",
+  "admin.spam.stale": "正在显示来自 {time} 的过期垃圾邮件统计信息：{error}。在加载最新统计信息之前，模型操作已停用。",
+  "admin.spam.mutation_stale": "模型更改已成功，但无法加载最新的垃圾邮件统计信息。正在显示来自 {time} 的过期统计信息：{error}。在刷新成功之前，模型操作已停用。",
+  "admin.spam.permission_lost": "已失去 security.write 权限，此操作不再可用。",
 
   // admin.alerts
   "admin.alerts": "告警",
