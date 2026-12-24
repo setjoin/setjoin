@@ -31,12 +31,12 @@
 	type ReconcilePhase = 'idle' | 'submitting' | 'reconciling' | 'still-present' | 'reconcile-failed';
 	type StateRelation = 'match' | 'different' | 'unknown';
 	type SwitchRow = AdminSwitch | (FeatureToggle & { category: 'unknown' });
-	type PresetChange = { row: SwitchRow; enabled: boolean };
+	type PresetChange = { row: AdminSwitch; enabled: boolean };
 	type PresetPlan = {
 		changes: PresetChange[];
-		enable: SwitchRow[];
-		disable: SwitchRow[];
-		unchanged: SwitchRow[];
+		enable: AdminSwitch[];
+		disable: AdminSwitch[];
+		unchanged: AdminSwitch[];
 	};
 
 	type Registry = { rows: SwitchRow[]; mode: RegistryMode };
@@ -74,6 +74,7 @@
 	let presetReasonError = $state('');
 	let presetError = $state('');
 	let presetBusy = $state(false);
+	let presetPreview = $state<PresetPlan | null>(null);
 
 	let removeTarget = $state<FeatureToggle | null>(null);
 	let removeExactKey = $state('');
@@ -159,6 +160,7 @@
 	const SOD_MODE_KEY = 'dengbao.sod_mode';
 
 	const FEATURE_ACRONYMS: Record<string, string> = {
+		ad: 'AD',
 		imap: 'IMAP',
 		smtp: 'SMTP',
 		ldap: 'LDAP',
@@ -177,7 +179,15 @@
 		rbl: 'RBL',
 		dlp: 'DLP',
 		clamav: 'ClamAV',
-		sod: 'SoD'
+		sod: 'SoD',
+		dnssec: 'DNSSEC',
+		saml: 'SAML',
+		oidc: 'OIDC',
+		mdm: 'MDM',
+		mfa: 'MFA',
+		sso: 'SSO',
+		smime: 'S/MIME',
+		ml: 'ML'
 	};
 
 	function message(e: unknown, fallback: string): string {
@@ -189,7 +199,12 @@
 	}
 
 	function featureDisplayName(key: string): string {
-		return groupLabel(key).replace(/[A-Za-z0-9]+/g, token => FEATURE_ACRONYMS[token.toLowerCase()] ?? token);
+		const label = groupLabel(key).replace(/\./g, ' ').replace(/[A-Za-z0-9]+/g, (token) => {
+			const acronym = FEATURE_ACRONYMS[token.toLowerCase()];
+			if (acronym) return acronym;
+			return token.charAt(0).toUpperCase() + token.slice(1).toLowerCase();
+		});
+		return label.replace(/\bMTA\s+STS\b/g, 'MTA-STS').replace(/\bTLS\s+RPT\b/g, 'TLS-RPT');
 	}
 
 	function stateRelation(row: SwitchRow): StateRelation {
@@ -227,16 +242,46 @@
 		for (const [key, enabled] of Object.entries(PRESETS[name] ?? {})) {
 			const row = toggles.find(candidate => candidate.key === key);
 			if (!row || row.category === 'unknown') continue;
-			const current = row.storedEnabled ?? row.defaultEnabled;
+			const known = row as AdminSwitch;
+			const current = known.storedEnabled ?? known.defaultEnabled;
 			if (current === enabled) {
-				plan.unchanged.push(row);
+				plan.unchanged.push(known);
 				continue;
 			}
-			plan.changes.push({ row, enabled });
-			if (enabled) plan.enable.push(row);
-			else plan.disable.push(row);
+			plan.changes.push({ row: known, enabled });
+			if (enabled) plan.enable.push(known);
+			else plan.disable.push(known);
 		}
 		return plan;
+	}
+
+	function presetProjectedRows(plan: PresetPlan): SwitchRow[] {
+		const targets = new Map(plan.changes.map((change) => [change.row.key, change.enabled]));
+		return toggles.map((row) => {
+			const enabled = targets.get(row.key);
+			return enabled === undefined ? row : { ...row, storedEnabled: enabled };
+		});
+	}
+
+	function presetActionSummary(plan: PresetPlan): string {
+		const actions = plan.changes.map((change) =>
+			t(change.enabled ? 'admin.features_review.action_enable' : 'admin.features_review.action_disable', {
+				name: featureDisplayName(change.row.key)
+			})
+		);
+		if (actions.length === 0) return t('admin.features_review.preset_no_changes');
+		return t('admin.features_review.preset_actions', { actions: actions.join('; ') });
+	}
+
+	function presetCurrentPlan(): PresetPlan {
+		return presetPreview ?? presetPlan(presetTarget);
+	}
+
+	function presetDirectionLabel(plan: PresetPlan): string {
+		return t('admin.features_review.preset_confirm_direction', {
+			enable: String(plan.enable.length),
+			disable: String(plan.disable.length)
+		});
 	}
 
 	function toggleActionLabel(): string {
@@ -244,16 +289,6 @@
 		return t(toggleDesired ? 'admin.features_review.action_enable' : 'admin.features_review.action_disable', {
 			name: featureDisplayName(toggleTarget.key)
 		});
-	}
-
-	function presetActionSummary(name: string): string {
-		const actions = presetPlan(name).changes.map(change =>
-			t(change.enabled ? 'admin.features_review.action_enable' : 'admin.features_review.action_disable', {
-				name: featureDisplayName(change.row.key)
-			})
-		);
-		if (actions.length === 0) return t('admin.features_review.preset_no_changes');
-		return t('admin.features_review.preset_actions', { actions: actions.join('; ') });
 	}
 
 	function captureFocus() {
@@ -399,6 +434,7 @@
 		if (!canEdit) return;
 		captureFocus();
 		presetTarget = name;
+		presetPreview = presetPlan(name);
 		presetReason = '';
 		presetReasonError = '';
 		presetError = '';
@@ -407,6 +443,7 @@
 	async function closePreset() {
 		if (presetBusy) return;
 		presetTarget = '';
+		presetPreview = null;
 		await restoreFocus();
 	}
 
@@ -425,7 +462,7 @@
 		presetError = '';
 		presetBusy = true;
 		const name = presetTarget;
-		const changed = presetPlan(name).changes;
+		const changed = (presetPreview ?? presetPlan(name)).changes;
 		try {
 			const results = await Promise.allSettled(
 				changed.map((change) => adminSwitchSet(change.row.key, change.enabled, reason))
@@ -442,7 +479,19 @@
 				presetError = t('admin.features.preset_partial', { name, keys: failed.join(', ') });
 				return;
 			}
+			const stale = changed.filter((change) => {
+				const row = fresh.rows.find((candidate) => candidate.key === change.row.key);
+				return !row || (row.storedEnabled ?? row.defaultEnabled) !== change.enabled;
+			});
+			if (stale.length > 0) {
+				presetError = t('admin.features_review.preset_verify_failed', {
+					name,
+					keys: stale.map((change) => change.row.key).join(', ')
+				});
+				return;
+			}
 			presetTarget = '';
+			presetPreview = null;
 			showToast(t('admin.features.preset_success', { name }));
 			void restoreFocus();
 		} catch (e) {
@@ -594,14 +643,6 @@
 		return value ? t('admin.features.state_on') : t('admin.features.state_off');
 	}
 
-	function switchLabel(tg: AdminSwitch): string {
-		const enabled = tg.storedEnabled ?? tg.defaultEnabled;
-		return t(enabled ? 'admin.features.switch_disable' : 'admin.features.switch_enable', {
-			label: groupLabel(tg.key),
-			key: tg.key
-		});
-	}
-
 	$effect(() => {
 		void loadToggles();
 	});
@@ -719,7 +760,9 @@
 										{/if}
 									</div>
 									{#if tg.description}<span class="sj-feature-desc">{tg.description}</span>{/if}
-									<code class="sj-feature-key">{tg.key}</code>
+									{#if tg.category === 'unknown'}
+										<code class="sj-feature-key">{tg.key}</code>
+									{/if}
 									<span class="sj-feature-state">
 										{t('admin.features.stored_state', {
 											state: tg.storedEnabled === null
@@ -795,7 +838,7 @@
 										{#key `${tg.key}:${switchRevision}`}
 											<Switch
 												checked={tg.storedEnabled ?? tg.defaultEnabled}
-												label={switchLabel(tg)}
+												aria-label={featureDisplayName(tg.key)}
 												onchange={() => openToggle(tg)}
 												disabled={!canEdit}
 											/>
@@ -844,7 +887,7 @@
 		<Button variant="secondary" onclick={closeToggle} disabled={toggleBusy}>{t('common.cancel')}</Button>
 		<Button onclick={confirmToggle} disabled={toggleBusy || !canEdit}>
 			{#if toggleBusy}<Spinner size={16} label={t('admin.features.saving')} />{/if}
-			{t('common.confirm')}
+			{toggleActionLabel()}
 		</Button>
 	{/snippet}
 </Dialog>
@@ -852,9 +895,10 @@
 <Dialog open={!!presetTarget} title={t('admin.features.preset_title', { name: presetTarget })} onClose={presetBusy ? undefined : closePreset}>
 	{#snippet children()}
 		{#if presetTarget}
-			{@const plan = presetPlan(presetTarget)}
+			{@const plan = presetPreview ?? presetPlan(presetTarget)}
+			{@const projected = presetProjectedRows(plan)}
 			<p>{t('admin.features.preset_body', { name: presetTarget })}</p>
-			<p class="sj-review-action">{presetActionSummary(presetTarget)}</p>
+			<p class="sj-review-action">{presetActionSummary(plan)}</p>
 			<div class="sj-preset-preview">
 				<div>
 					<strong>{t('admin.features_review.preset_will_enable', { count: String(plan.enable.length) })}</strong>
@@ -862,8 +906,23 @@
 						<ul>
 							{#each plan.enable as row (row.key)}
 								<li>
-									{featureDisplayName(row.key)}
+									<span class="sj-preset-name">{featureDisplayName(row.key)}</span>
 									<code class="sj-feature-key">{row.key}</code>
+									{#if row.impact}<span class="sj-preset-impact">{row.impact}</span>{/if}
+									{#if row.storedEnabled === null}
+										<span class="sj-preset-note">{t('admin.features_review.saved_unknown', { state: stateLabel(row.defaultEnabled) })}</span>
+									{/if}
+									{#each featureOperatorWarnings(row, true, projected) as warning (warning.kind)}
+										{#if warning.kind === 'disconnect'}
+											<div class="dialog-warning">{t('admin.features.listener_warning')}</div>
+										{:else if warning.kind === 'drain'}
+											<div class="dialog-warning">{t('admin.features.drain_warning')}</div>
+										{:else if warning.kind === 'dependencies'}
+											<div class="dialog-warning">{t('admin.features.dependencies_warning', { keys: warning.keys.join(', ') })}</div>
+										{:else if warning.kind === 'confirmation'}
+											<div class="dialog-warning">{t('admin.features.security_confirmation_warning')}</div>
+										{/if}
+									{/each}
 								</li>
 							{/each}
 						</ul>
@@ -877,8 +936,23 @@
 						<ul>
 							{#each plan.disable as row (row.key)}
 								<li>
-									{featureDisplayName(row.key)}
+									<span class="sj-preset-name">{featureDisplayName(row.key)}</span>
 									<code class="sj-feature-key">{row.key}</code>
+									{#if row.impact}<span class="sj-preset-impact">{row.impact}</span>{/if}
+									{#if row.storedEnabled === null}
+										<span class="sj-preset-note">{t('admin.features_review.saved_unknown', { state: stateLabel(row.defaultEnabled) })}</span>
+									{/if}
+									{#each featureOperatorWarnings(row, false, projected) as warning (warning.kind)}
+										{#if warning.kind === 'disconnect'}
+											<div class="dialog-warning">{t('admin.features.listener_warning')}</div>
+										{:else if warning.kind === 'drain'}
+											<div class="dialog-warning">{t('admin.features.drain_warning')}</div>
+										{:else if warning.kind === 'dependencies'}
+											<div class="dialog-warning">{t('admin.features.dependencies_warning', { keys: warning.keys.join(', ') })}</div>
+										{:else if warning.kind === 'confirmation'}
+											<div class="dialog-warning">{t('admin.features.security_confirmation_warning')}</div>
+										{/if}
+									{/each}
 								</li>
 							{/each}
 						</ul>
@@ -892,8 +966,11 @@
 						<ul>
 							{#each plan.unchanged as row (row.key)}
 								<li>
-									{featureDisplayName(row.key)}
+									<span class="sj-preset-name">{featureDisplayName(row.key)}</span>
 									<code class="sj-feature-key">{row.key}</code>
+									{#if row.storedEnabled === null}
+										<span class="sj-preset-note">{t('admin.features_review.saved_unknown', { state: stateLabel(row.defaultEnabled) })}</span>
+									{/if}
 								</li>
 							{/each}
 						</ul>
@@ -916,7 +993,7 @@
 		<Button variant="secondary" onclick={closePreset} disabled={presetBusy}>{t('common.cancel')}</Button>
 		<Button onclick={confirmPreset} disabled={presetBusy || !canEdit}>
 			{#if presetBusy}<Spinner size={16} label={t('admin.features.saving')} />{/if}
-			{t('admin.features.apply_preset')}
+			{presetDirectionLabel(presetCurrentPlan())}
 		</Button>
 	{/snippet}
 </Dialog>
@@ -1050,6 +1127,7 @@
 	.sj-feature-actions :global([role='switch']),
 	.sj-feature-actions :global(label) {
 		min-height: var(--touch-target-min);
+		min-width: var(--touch-target-min);
 	}
 	.sj-feature-diff {
 		display: flex;
@@ -1096,6 +1174,25 @@
 		gap: var(--space-1);
 	}
 	.sj-preset-preview li {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		min-width: 0;
+		overflow-wrap: break-word;
+		word-break: normal;
+		hyphens: auto;
+	}
+	.sj-preset-preview .dialog-warning {
+		margin-top: 0;
+	}
+	.sj-preset-name {
+		font-weight: var(--weight-medium);
+		color: var(--text-primary);
+	}
+	.sj-preset-impact,
+	.sj-preset-note {
+		font-size: var(--text-sm);
+		color: var(--text-caption);
 		overflow-wrap: break-word;
 		word-break: normal;
 		hyphens: auto;
@@ -1152,13 +1249,16 @@
 	.sj-feature-heading {
 		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: var(--space-2);
+		min-width: 0;
 	}
 	.sj-feature-label {
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
 		text-transform: capitalize;
+		overflow-wrap: anywhere;
 	}
 	.sj-feature-desc,
 	.sj-feature-state {
@@ -1175,8 +1275,10 @@
 		display: flex;
 		align-items: center;
 		justify-content: flex-end;
+		flex-wrap: wrap;
 		gap: var(--space-2);
 		flex: 0 0 auto;
+		min-width: 0;
 	}
 	.alert,
 	.dialog-warning,
@@ -1215,7 +1317,7 @@
 		margin-top: var(--space-3);
 	}
 
-	@media (max-width: 640px) {
+	@media (max-width: 768px) {
 		.sj-feature-row {
 			align-items: stretch;
 			flex-direction: column;

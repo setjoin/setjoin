@@ -123,9 +123,9 @@ function configSession(authorized = true) {
 	};
 }
 
-function allowConfig() {
+function allowConfig(authorized = true) {
 	// A verified refresh returns the discovery document, not a methodResponses envelope.
-	const session = configSession();
+	const session = configSession(authorized);
 	jmapSession.set(session);
 	vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
 		if (String(input) !== '/.well-known/jmap') throw new Error('Unexpected fixture request');
@@ -205,18 +205,18 @@ describe('admin feature registry UI', () => {
 
 	it('uses a reasoned dialog for listener shutdown and verifies reloaded state', async () => {
 		await renderConfigured();
-		await fireEvent.click(screen.getByRole('switch', { name: 'Disable imap (feature.imap)' }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'IMAP' }));
 
 		const dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
 		expect(within(dialog).getByText('Disabling this listener disconnects active clients.')).toBeInTheDocument();
 		expect(api.set).not.toHaveBeenCalled();
-		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Disable IMAP' }));
 		expect(within(dialog).getByText('Enter an audit reason.')).toHaveAttribute('id');
 
 		await fillAuditReason();
-		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Disable IMAP' }));
 		await waitFor(() => expect(api.set).toHaveBeenCalledWith('feature.imap', false, 'approved test change'));
-		await waitFor(() => expect(screen.getByRole('switch', { name: 'Enable imap (feature.imap)' })).not.toBeChecked());
+		await waitFor(() => expect(screen.getByRole('switch', { name: 'IMAP' })).not.toBeChecked());
 	});
 
 	it('routes SoD changes through the dedicated conflict-checking endpoint', async () => {
@@ -225,14 +225,14 @@ describe('admin feature registry UI', () => {
 			toggle({ key: 'dengbao.sod_mode', description: 'Separation of duties' })
 		];
 		await renderConfigured();
-		await fireEvent.click(screen.getByRole('switch', { name: 'Enable dengbao.sod mode (dengbao.sod_mode)' }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'Dengbao SoD Mode' }));
 		await fillAuditReason('validate SoD assignments');
-		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Enable Dengbao SoD Mode' }));
 
 		await waitFor(() => expect(api.setSodMode).toHaveBeenCalledWith(true, 'validate SoD assignments'));
 		expect(api.set).not.toHaveBeenCalledWith('dengbao.sod_mode', true, expect.anything());
 		await waitFor(() =>
-			expect(screen.getByRole('switch', { name: 'Disable dengbao.sod mode (dengbao.sod_mode)' })).toBeChecked()
+			expect(screen.getByRole('switch', { name: 'Dengbao SoD Mode' })).toBeChecked()
 		);
 	});
 
@@ -250,14 +250,14 @@ describe('admin feature registry UI', () => {
 			}))
 		});
 		await renderConfigured();
-		await fireEvent.click(screen.getByRole('switch', { name: 'Enable dengbao.sod mode (dengbao.sod_mode)' }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'Dengbao SoD Mode' }));
 		await fillAuditReason('validate SoD assignments');
-		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Enable Dengbao SoD Mode' }));
 
 		expect(await screen.findByRole('alert')).toHaveTextContent('Resolve 9 conflicts before enabling.');
 		expect(api.setSodMode).not.toHaveBeenCalled();
 		expect(screen.getByRole('dialog', { name: 'Change feature setting?' })).toBeInTheDocument();
-		expect(screen.getByRole('switch', { name: 'Enable dengbao.sod mode (dengbao.sod_mode)' })).not.toBeChecked();
+		expect(screen.getByRole('switch', { name: 'Dengbao SoD Mode' })).not.toBeChecked();
 	});
 
 	it('renders dependency, drain, and security warnings from API metadata', async () => {
@@ -284,13 +284,13 @@ describe('admin feature registry UI', () => {
 		];
 		await renderConfigured();
 
-		await fireEvent.click(screen.getByRole('switch', { name: 'Enable meet recording (feature.meet_recording)' }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'Meet Recording' }));
 		let dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
 		expect(within(dialog).getByText('Enable required settings first: feature.meet.')).toBeInTheDocument();
 		expect(within(dialog).getByText('This change affects the organization security posture and requires explicit confirmation.')).toBeInTheDocument();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 
-		await fireEvent.click(screen.getByRole('switch', { name: 'Disable federation (feature.federation)' }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'Federation' }));
 		dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
 		expect(within(dialog).getByText('Disabling stops new admissions; already accepted work continues draining.')).toBeInTheDocument();
 	});
@@ -302,8 +302,10 @@ describe('admin feature registry UI', () => {
 		expect(screen.getByText('1 unrecognized setting needs review before registry enforcement.')).toBeInTheDocument();
 		expect(screen.getByText('Unregistered (report only)')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeDisabled();
-		const keys = screen.getAllByText(/^(legacy\.custom_flag|feature\.imap|feature\.spf)$/);
-		expect(keys[0]).toHaveTextContent(unknown.key);
+		expect(screen.getAllByText(unknown.key)).toHaveLength(1);
+		const imapRow = screen.getByText('IMAP listener').closest('.sj-feature-row');
+		expect(within(imapRow as HTMLElement).getByText('Technical key: feature.imap')).toBeInTheDocument();
+		expect(within(imapRow as HTMLElement).queryByText('feature.imap', { exact: true })).not.toBeInTheDocument();
 
 		await openRemoval();
 		await fireEvent.click(screen.getByRole('button', { name: 'Remove setting' }));
@@ -402,14 +404,14 @@ describe('admin feature registry UI', () => {
 		await renderConfigured();
 		const refresh = vi.fn(async () => Response.json(configSession(false)));
 		vi.stubGlobal('fetch', refresh);
-		await fireEvent.click(screen.getByRole('switch', { name: /feature\.imap/i }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'IMAP' }));
 		await fillAuditReason();
-		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Disable IMAP' }));
 		const notice = await screen.findByText(/configuration permission is no longer available/i);
 		expect(notice).not.toHaveTextContent(/no changes were applied/i);
 		expect(api.set).toHaveBeenCalledOnce();
 		expect(refresh).toHaveBeenCalledOnce();
-		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Disable IMAP' }));
 		expect(api.set).toHaveBeenCalledOnce();
 	});
 
@@ -421,7 +423,7 @@ describe('admin feature registry UI', () => {
 		await renderConfigured();
 		await fireEvent.click(screen.getByRole('button', { name: 'Enterprise' }));
 		await fillAuditReason();
-		await fireEvent.click(screen.getByRole('button', { name: 'Apply preset' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply (1 on, 0 off)' }));
 
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/partially applied.*feature\.spf/));
 		expect(screen.getByRole('dialog', { name: 'Apply Enterprise preset?' })).toBeInTheDocument();
@@ -466,11 +468,326 @@ describe('admin feature registry UI', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
 
-		const switchControl = await screen.findByRole('switch', { name: 'Disable imap (feature.imap)' });
+		const switchControl = await screen.findByRole('switch', { name: 'IMAP' });
 		expect(switchControl).toBeChecked();
 		expect(screen.getByText(/\(environment\)/)).toBeVisible();
 		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeEnabled();
 		expect(screen.getByRole('button', { name: 'Minimal' })).toBeEnabled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('uses stable localized feature names for switches and folds known keys into details', async () => {
+		const acronymCases: [string, string][] = [
+			['feature.ad_sync', 'AD Sync'],
+			['feature.dnssec', 'DNSSEC'],
+			['feature.saml', 'SAML'],
+			['feature.oidc', 'OIDC'],
+			['feature.mdm', 'MDM'],
+			['feature.require_mfa', 'Require MFA'],
+			['feature.windows_sso_unlock', 'Windows SSO Unlock'],
+			['feature.smime_verify', 'S/MIME Verify'],
+			['feature.spam_ml_detectors', 'Spam ML Detectors'],
+			['feature.mta_sts', 'MTA-STS'],
+			['feature.tls_rpt', 'TLS-RPT'],
+			['feature.smtp_submission', 'SMTP Submission']
+		];
+		rows = acronymCases.map(([key]) => toggle({ key, description: `${key} description` }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowConfig();
+		await screen.findByText('feature.ad_sync description');
+
+		for (const [key, label] of acronymCases) {
+			expect(screen.getByRole('switch', { name: label })).toBeInTheDocument();
+			expect(screen.getByText(label)).toBeVisible();
+			const row = screen.getByText(`${key} description`).closest('.sj-feature-row') as HTMLElement;
+			expect(within(row).getByText(`Technical key: ${key}`)).toBeInTheDocument();
+			expect(within(row).queryByText(key, { exact: true })).not.toBeInTheDocument();
+			expect(within(row).queryByText(new RegExp(key.replace('.', '\\.') + '\\)'))).not.toBeInTheDocument();
+		}
+		expect(screen.queryByRole('switch', { name: /feature\./ })).not.toBeInTheDocument();
+	});
+
+	it('presents stored, effective and unknown states separately with an explicit difference reason', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: false,
+				gatewaySource: 'environment'
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				storedEnabled: null,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				gatewaySource: 'default'
+			})
+		];
+		await renderConfigured();
+
+		expect(screen.getByText('Stored: on')).toBeVisible();
+		expect(screen.getByText('Stored: default (on)')).toBeVisible();
+		expect(screen.getByText('Saved intent unknown; default fallback is on.')).toBeVisible();
+		expect(screen.getByText('Gateway override: off (environment)')).toBeVisible();
+		expect(screen.getByText('Effective source: Environment override')).toBeVisible();
+		expect(screen.getByText('Saved and effective differ')).toBeVisible();
+		expect(screen.getByText('Saved intent and effective state differ because the gateway source is Environment override.')).toBeVisible();
+	});
+
+	it('searches by name or key, filters differences, and exposes technical details on demand', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				storedEnabled: false,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				gatewaySource: 'environment'
+			}),
+			toggle({
+				key: 'feature.smtp_submission',
+				category: 'protocol',
+				description: 'SMTP submission listener',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true
+			})
+		];
+		await renderConfigured();
+		const search = screen.getByLabelText('Search features by name or key');
+
+		await fireEvent.input(search, { target: { value: 'SMTP' } });
+		expect(screen.getByText('SMTP submission listener')).toBeVisible();
+		expect(screen.queryByText('IMAP listener')).not.toBeInTheDocument();
+		expect(screen.queryByText('Sender policy checks')).not.toBeInTheDocument();
+
+		await fireEvent.input(search, { target: { value: 'feature.imap' } });
+		expect(screen.getByText('IMAP listener')).toBeVisible();
+		expect(screen.queryByText('SMTP submission listener')).not.toBeInTheDocument();
+
+		await fireEvent.input(search, { target: { value: 'no-such-feature' } });
+		expect(screen.getByText('No features match the current filters.')).toBeVisible();
+
+		await fireEvent.input(search, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('switch', { name: 'Only show saved/effective differences' }));
+		expect(screen.getByText('Sender policy checks')).toBeVisible();
+		expect(screen.queryByText('IMAP listener')).not.toBeInTheDocument();
+		expect(screen.queryByText('SMTP submission listener')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('switch', { name: 'Only show saved/effective differences' }));
+		const imapRow = screen.getByText('IMAP listener').closest('.sj-feature-row') as HTMLElement;
+		expect(within(imapRow).getByText('Technical details')).toBeInTheDocument();
+		expect(within(imapRow).getByText('Technical key: feature.imap')).toBeInTheDocument();
+		expect(within(imapRow).getByText('Default intent: on')).toBeInTheDocument();
+		expect(within(imapRow).queryByText('feature.imap', { exact: true })).not.toBeInTheDocument();
+	});
+
+	it('previews preset direction, item impact, warnings and unknown intent; cancel writes nothing', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				impact: 'Disabling IMAP disconnects active mail clients.',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				changeMode: 'disconnect-live-clients',
+				disableBehavior: 'immediate'
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				impact: 'Sender policy checks are enforced.',
+				storedEnabled: false,
+				defaultEnabled: true,
+				gatewayEffective: false
+			}),
+			toggle({
+				key: 'feature.dmarc',
+				description: 'DMARC policy',
+				impact: 'DMARC aggregate reports are generated.',
+				storedEnabled: null,
+				defaultEnabled: false,
+				gatewayEffective: false,
+				gatewaySource: 'default'
+			})
+		];
+		await renderConfigured();
+
+		const minimal = screen.getByRole('button', { name: 'Minimal' });
+		minimal.focus();
+		await fireEvent.click(minimal);
+		let dialog = screen.getByRole('dialog', { name: 'Apply Minimal preset?' });
+		expect(within(dialog).getByText('Will disable (1)')).toBeVisible();
+		expect(within(dialog).getByText('Will enable (0)')).toBeVisible();
+		expect(within(dialog).getByText('IMAP')).toBeVisible();
+		expect(within(dialog).getByText('feature.imap')).toBeVisible();
+		expect(within(dialog).getByText('Disabling IMAP disconnects active mail clients.')).toBeVisible();
+		expect(within(dialog).getByText('Disabling this listener disconnects active clients.')).toBeVisible();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(api.set).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		await waitFor(() => expect(minimal).toHaveFocus());
+
+		const enterprise = screen.getByRole('button', { name: 'Enterprise' });
+		await fireEvent.click(enterprise);
+		dialog = screen.getByRole('dialog', { name: 'Apply Enterprise preset?' });
+		expect(within(dialog).getByText('Will enable (2)')).toBeVisible();
+		expect(within(dialog).getByText('Will disable (0)')).toBeVisible();
+		expect(within(dialog).getByText('SPF')).toBeVisible();
+		expect(within(dialog).getByText('Sender policy checks are enforced.')).toBeVisible();
+		expect(within(dialog).getByText('DMARC')).toBeVisible();
+		expect(within(dialog).getByText('DMARC aggregate reports are generated.')).toBeVisible();
+		expect(within(dialog).getByText('Saved intent unknown; default fallback is off.')).toBeVisible();
+		expect(within(dialog).getByRole('button', { name: 'Apply (2 on, 0 off)' })).toBeEnabled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(api.set).not.toHaveBeenCalled();
+	});
+
+	it('submits the frozen preview changes even when the registry changes after opening', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				changeMode: 'disconnect-live-clients',
+				disableBehavior: 'immediate'
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				storedEnabled: false,
+				defaultEnabled: false,
+				gatewayEffective: false
+			})
+		];
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('button', { name: 'Minimal' }));
+		const dialog = screen.getByRole('dialog', { name: 'Apply Minimal preset?' });
+		expect(within(dialog).getByRole('button', { name: 'Apply (0 on, 1 off)' })).toBeInTheDocument();
+		// Change the authoritative rows and drive a real registry reload into the
+		// mounted component while the preview dialog is open.
+		rows = rows.map(row =>
+			row.key === 'feature.imap'
+				? { ...row, enabled: false, storedEnabled: false, gatewayEffective: false }
+				: row
+		);
+		await fireEvent.click(screen.getByRole('switch', { name: 'SPF' }));
+		const toggleDialog = await screen.findByRole('dialog', { name: 'Change feature setting?' });
+		await fireEvent.input(within(toggleDialog).getByLabelText('Audit reason'), {
+			target: { value: 'reload registry while preview is open' }
+		});
+		await fireEvent.click(within(toggleDialog).getByRole('button', { name: 'Enable SPF' }));
+		await waitFor(() =>
+			expect(screen.queryByRole('dialog', { name: 'Change feature setting?' })).not.toBeInTheDocument()
+		);
+		expect(screen.getByRole('switch', { name: 'SPF' })).toBeChecked();
+		expect(screen.getByRole('switch', { name: 'IMAP' })).not.toBeChecked();
+
+		// The preview remains frozen at the plan captured before the reload.
+		const frozenSubmit = within(dialog).getByRole('button', { name: 'Apply (0 on, 1 off)' });
+		await fireEvent.input(within(dialog).getByLabelText('Audit reason'), {
+			target: { value: 'approved test change' }
+		});
+		await fireEvent.click(frozenSubmit);
+
+		await waitFor(() => expect(api.set).toHaveBeenCalledWith('feature.imap', false, 'approved test change'));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+	});
+
+	it('keeps the preset dialog open when the reloaded state does not match the submitted plan', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true
+			})
+		];
+		api.set.mockResolvedValue(undefined);
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('button', { name: 'Minimal' }));
+		const dialog = screen.getByRole('dialog', { name: 'Apply Minimal preset?' });
+		await fillAuditReason();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (0 on, 1 off)' }));
+
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'The reloaded server state does not match the preset for: feature.imap.'
+		);
+		expect(screen.getByRole('dialog', { name: 'Apply Minimal preset?' })).toBeInTheDocument();
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
+	});
+
+	it('keeps the toggle dialog open when the reloaded state does not confirm the change', async () => {
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('switch', { name: 'IMAP' }));
+		const dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
+		api.set.mockResolvedValue(undefined);
+		await fillAuditReason();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Disable IMAP' }));
+
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'The server response could not be verified. The displayed setting was not changed.'
+		);
+		expect(screen.getByRole('dialog', { name: 'Change feature setting?' })).toBeInTheDocument();
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
+	});
+
+	it('does not toggle on Tab focus and restores focus to the originating switch after cancel', async () => {
+		await renderConfigured();
+		const imap = screen.getByRole('switch', { name: 'IMAP' });
+		imap.focus();
+		expect(imap).toHaveFocus();
+		await fireEvent.keyDown(imap, { key: 'Tab' });
+		expect(api.set).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(imap).toBeChecked();
+
+		await fireEvent.click(imap);
+		const dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.getByRole('switch', { name: 'IMAP' })).toHaveFocus());
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
+	});
+
+	it('stays readable but read-only after an initial failure when the operator has no config permission', async () => {
+		api.list.mockRejectedValueOnce(new Error('feature backend unavailable'));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowConfig(false);
+
+		expect(await screen.findByRole('alert')).toHaveTextContent('feature backend unavailable');
+		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+
+		await screen.findByText('IMAP listener');
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Minimal' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Enterprise' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeDisabled();
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 });
