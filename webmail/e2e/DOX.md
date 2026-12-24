@@ -257,6 +257,10 @@ event creation or invitation is needed.
 
 ## Migration receipts
 
+Include the viewport in each parameterized test title. The complete browser
+check identifies a case by project, source location and test title. A parent
+suite name alone does not distinguish the six setup sizes.
+
 [Personal migration](migration-receipts.spec.ts) uses a mocked member on the
 static PR build. Only reads of the latest receipt are expected. Cover calendar
 counts, recovery after a failed read, a paused job after reload, keyboard
@@ -316,6 +320,65 @@ The two `@admin` cases in `admin-mail-forwarding.spec.ts` save a checked or unch
 
 The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted.
 
+## Single task submit (#945)
+
+The slow-network case in [network-resilience.spec.ts](network-resilience.spec.ts)
+holds the real create while Enter exercises the duplicate-submit guard. Keep
+the route installed through the receipt and board refresh. Verify one create
+both before and after the matching card appears. Record the created ID before
+checking the UI so teardown can remove the synthetic task on failure. When
+isolating this case, count the selected user scenario separately from setup
+and teardown and require all three project reports to pass on the first attempt.
+
+## Inbox and draft checks (#902)
+
+The Webmail team owns these checks before release. Use isolated GitHub-hosted
+Ubuntu 24.04 Chromium, the pinned production build and synthetic mail only.
+Keep the source SHA, selected cases, first-attempt Playwright JSON, measured
+rectangles and screenshots. Missing, skipped or flaky cases keep the affected
+release on hold.
+
+- Run `npm run test:e2e:pr` with the static server. The inbox group in
+  [design-system-patterns.spec.ts](design-system-patterns.spec.ts) opens
+  `/inbox` with local JMAP responses and a read-only delegated account.
+  At 320, 360, 390, 768 and 1279 pixels use the mail drawer. At 1280 use
+  the fixed sidebar. Select Drafts, a tag, a saved search and the allowed
+  shared mailbox. Check the current location, empty results, filter reset,
+  scrollable work choices, sort direction, view and attached selector arrow.
+  Check 44 × 44 CSS pixel targets without overlap for quick filters and Skip.
+  Resize during every tour step and confirm that the active ring, pointer
+  and keyboard description follow the visible menu, Compose, search or
+  message subject.
+- Edit two synthetic messages before autosave. Escape and Close must preserve
+  edits until explicit discard or confirmed save. Minimize and restore one,
+  discard the other, save and read the confirmed draft from Drafts. Check
+  the original From address, subject and text after Undo in the mounted
+  `ComposeScreen.test.ts` suite. Use the existing JMAP test doubles for
+  quota rejection, unknown receipts, late responses and missing grants.
+  Never send mail or invoke a real push service for this check.
+- On the ordinary disposable browser stack run `welcome-tour.spec.ts` and
+  `welcome-tour.visual.spec.ts`. Retain all four steps, the 360, 768, 1024
+  and 1440 pixel English and Chinese matrix, both themes and the approved
+  screenshots. Inspect any differences before changing a reference. Confirm
+  keyboard focus and a visible forced-colors outline. Check required search
+  help against its painted surface in both themes at 4.5 to 1 or better,
+  including after typing. Verify navigation and labels in German as well.
+
+## All Mail (#924)
+
+[all-mail.spec.ts](all-mail.spec.ts) runs under `@user-parallel` against the real
+disposable stack (PostgreSQL, `setjoind`, gateway and Webmail) for one worker
+mailbox. It arranges messages through the product `deliver()` reducer and the
+JMAP `Email/set`/`Mailbox/set` endpoints, then drives the browser: All Mail
+contains a tagless archive and a two-label archive once, text and ordinary
+label searches stay in All Mail with the filtered total and page two, Trash and
+Spam stay excluded, archiving from the reading pane keeps the row and count,
+and choosing Trash replaces the cleared query and restores `/recover`. Two
+non-marker Inbox controls keep unfiltered All Mail at 53 against 51 for the
+marker search and label-only at 3 against 2 for label plus text, so each
+narrowing must remove rows. Teardown destroys only IDs still live before each
+pass, so the initially-Trash row is tombstoned once.
+
 ## Browser coverage details
 
 - `conditional-access-why-simulate.spec.ts` runs in the PR browser project with empty storage, a mocked admin session and local fixtures. It covers the why-lookup trace (real `evaluated` fields, report-only and old oracle shapes, default allow, unknown decisions, 30-day limit, Clear and late responses), the simulate request/response contract (numeric-only user ID, report-only would-hit versus `would_allow`, incomplete evidence, HTTP 503 retry, stale responses, `from_signin` seeding and drop-on-edit), and keyboard/narrow-screen axe checks at 390/320 pixels. It does not prove the live conditional-access backend or real sign-in data.
@@ -326,10 +389,22 @@ The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the 
 The contact photo journey checks both a confirmed edit and a rejected edit after concurrent deletion. The draft must remain visible on rejection. Forced-colors checks cover thread headers, composer fields and reveal buttons, and Drive folder rows and controls under keyboard focus.
 
 - The CA phase registers a fresh desktop for the dedicated device member. The test administrator enrolls and approves that device through the console API, then revokes it in teardown. The member sends one authenticated Core/echo. Plain-browser rejection, report-only success and the visible banner remain separate checks. This exercises the server contract using a test client. Packaged native client qualification is separate.
+- [admin-logs-review.spec.ts](admin-logs-review.spec.ts) runs in the PR static browser gate under `@admin` with empty storage and intercepted admin envelopes (no database). It covers dashboard live metrics at 390/768 and the 320 jump to `#health-problems`; the real `auth_event_log` provider/event vocabulary, touch Details and 320 layout; audit read-only export disclosure, 403 verify list preservation/retry and complete-invalid classification; restricted alerts; `summary.total` vs the 100-row jobs page and touch error disclosure; trace seconds, labels, keyboard/touch timeline at 320/390/768 and no page overflow; a Chinese trace pass for shared Pagination, sending status and nested OutboundTimeline recipient copy; threats 320 summary, real outcome risk filters and zoned time; and touch acknowledge. Computed styles assert caption/primary tokens in light and dark and 44px coarse targets; targeted axe-core WCAG scans cover each reviewed page/state. It does not prove live gateway/data authorization.
 - With no external Assist provider, the summary test requires the specific unconfigured-provider response and the visible failure message in the Summary panel.
 - The admin route matrix derives the list from the console catalog. DMARC, MAM, Terms, Drive and System require successful initial reads and matching rendered content after loading.
 - The parallel contact journey checks the local photo preview, the save response and the decoded photo after reload. It removes the created contact with `ContactCard/set`. The 401 recovery case starts in a separate browser session and expires only that context. A slow mutation stays intercepted through its response.
 - The inline-image spec checks the uploaded path, authenticated download, exact PNG bytes and decoded width in both copies of a self-send. The inline-image and trusted-sender specs use the real service worker. Both assert an empty iframe sandbox. When tracing, only Chromium's exact refusal to execute the Playwright DOM snapshot in that opaque frame is expected. A local PNG responds at the test sender's image URL. The test counts requests before consent, after consent, after reload and after removal.
+
+## Device selection
+
+The offline policy scenarios use the system console and a synthetic
+policy list. Check the exact target ID, separate policy and preview
+labels, blocked writes after access loss and keyboard recovery after
+a failed reload. A simulated HTTP rejection must match the exact call
+and console report. At compact widths check row labels and distinct
+touch targets without clipping or overlap.
+
+[The static registry fixtures](mam-selection.spec.ts) run with empty browser storage and blocked service workers. Check equal-size filter changes, one named link per registry entry, read-only users, keyboard selection and cancellation. Also verify clearing a global value keeps the key, and that an approval names the pending device and reloads the correct queue. Both cases inspect the acknowledgement and the next read. No device command leaves the test. Keep the [real registry smoke](mam-devices.spec.ts) for authorized wire data and navigation in the disposable stack. The Webmail owner also checks narrow and landscape layouts, mixed simulated receipts and interrupted reads before release. Keep the fixture source, revision, screenshots, recorded actions and focus observations.
 
 ## Helpers (helpers.ts)
 

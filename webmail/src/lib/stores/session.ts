@@ -49,6 +49,10 @@ export const jmapSession: Writable<JmapSession | null> = {
 	update: updater => replaceSession(updater(get(uiSession)))
 };
 
+// Read-only generation for consumers whose permissions can remain identical
+// across a session replacement. Do not copy discovery data into an access key.
+export const discoveryRevision = derived(jmapSession, () => sessionRevision);
+
 // Strict fail-closed app entitlements (ARCH-041): only apps explicitly
 // asserted true by the server's effectiveCapabilities.apps map are enabled.
 export const appsCapsStrict = writable<boolean>(true);

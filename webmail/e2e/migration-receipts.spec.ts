@@ -269,7 +269,7 @@ for (const [width, height, touch] of sizes) {
 	test.describe(`Migration latest receipt @user ${width}x${height}`, () => {
 		test.use({ viewport: { width, height }, hasTouch: touch, locale: 'en-US', serviceWorkers: 'block', storageState: { cookies: [], origins: [] } });
 
-		test('migration setup is keyboard-accessible and issues only safe GETs', async ({ page }) => {
+		test(`migration setup at ${width}x${height} is keyboard-accessible and issues only safe GETs`, async ({ page }) => {
 			if (width === 1440) await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
 			const calls = await installSyntheticSession(page, () => ({ body: none }));
 			await page.goto('/settings/migration');

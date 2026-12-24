@@ -11,7 +11,7 @@
 // reaches it through the small `ActionHost` interface so the two stores stay
 // decoupled and the action store is unit-testable against a plain host object.
 
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { Email, Mailbox } from '$lib/types/jmap';
 import { httpRequest } from '$lib/http';
 import { captureMailLogin } from '$lib/offline/personalSession';
@@ -110,6 +110,21 @@ export type DispatchResult =
 	| { recall: RecallResult }
 	| { reply: ReplyResult }
 	| null;
+export type TrashReviewReason =
+	| 'already_in_trash'
+	| 'destination_missing'
+	| 'destination_ambiguous'
+	| 'invalid_target';
+
+export class TrashReviewError extends Error {
+	readonly reason: TrashReviewReason;
+
+	constructor(reason: TrashReviewReason) {
+		super(`Trash review rejected: ${reason}`);
+		this.name = 'TrashReviewError';
+		this.reason = reason;
+	}
+}
 
 export function sharedWriteDenied(error: unknown) {
 	const reason = isJmapMethodError(error) ? error.jmapType : error instanceof MailWriteIssue ? error.code : undefined;
@@ -292,13 +307,32 @@ export class EmailActionStore {
 	}
 
 	private async trash(scope: Scope, email: Email): Promise<Snapshot | PendingEdit> {
-		const trashMb = this.host.mailboxes.find((m) => m.role === 'trash');
 		const prevMailboxIds = { ...(email.mailboxIds ?? {}) };
+		const trashMailboxes = this.host.mailboxes.filter((m) => m.role === 'trash');
+		if (trashMailboxes.some((m) => prevMailboxIds[m.id] === true)) {
+			throw new TrashReviewError('already_in_trash');
+		}
+		if (trashMailboxes.length === 0) throw new TrashReviewError('destination_missing');
+		if (trashMailboxes.length > 1) throw new TrashReviewError('destination_ambiguous');
+		const trashMb = trashMailboxes[0];
+		if (!trashMb || !email.id?.trim() || !trashMb.id?.trim() ||
+				this.host.mailboxes.filter((m) => m.id === trashMb.id).length !== 1) {
+			throw new TrashReviewError('invalid_target');
+		}
 		await loadSession();
 		requireCurrent(scope.current);
-		if (trashMb) {
-			if (await edit(scope, { [email.id]: { mailboxIds: { [trashMb.id]: true } } })) return pendingEdit;
+		const currentMailboxes = this.host.mailboxes;
+		const currentMailboxIds = currentMailboxes.map((m) => m.id);
+		if (new SvelteSet(currentMailboxIds).size !== currentMailboxIds.length) {
+			throw new TrashReviewError('invalid_target');
 		}
+		const currentTrash = currentMailboxes.filter((m) => m.role === 'trash');
+		if (currentTrash.length === 0) throw new TrashReviewError('destination_missing');
+		if (currentTrash.length !== 1 || currentTrash[0].id !== trashMb.id) {
+			throw new TrashReviewError('destination_ambiguous');
+		}
+		const mailboxIds = { ...stripLocationTags(prevMailboxIds, currentMailboxes), [trashMb.id]: true };
+		if (await edit(scope, { [email.id]: { mailboxIds } })) return pendingEdit;
 		requireCurrent(scope.current);
 		this.clearIfSelected(email.id);
 		await this.host.loadEmails();

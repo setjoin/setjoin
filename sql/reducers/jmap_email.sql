@@ -99,7 +99,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- jmap_email_query: search/filter emails.
--- Supported filters: inMailbox, inArchive, focus, text, from, to, cc, bcc,
+-- Supported filters: inMailbox, inArchive, inAllMail, focus, text, from, to, cc, bcc,
 --                subject, body, hasAttachment, hasKeyword, before, after, minSize, maxSize
 CREATE OR REPLACE FUNCTION jmap_email_query(
   p_mailbox_id  BIGINT,
@@ -132,6 +132,34 @@ BEGIN
 
   -- Parse filter
   IF p_filter IS NOT NULL THEN
+    IF p_filter ? 'inAllMail' THEN
+      IF jsonb_typeof(p_filter->'inAllMail') IS DISTINCT FROM 'boolean' THEN
+        RAISE EXCEPTION 'Invalid mail query filter'
+          USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
+      END IF;
+
+      -- Start from the mailbox's live messages so tagless archives qualify
+      -- and multiple labels never multiply rows in either count or page.
+      -- The quarantine ledger has no receipt timestamp. An active decision
+      -- covers every partition with that message ID in this mailbox.
+      IF p_filter->'inAllMail' = 'true'::JSONB THEN
+        v_where := v_where || $all_mail$
+          AND NOT EXISTS (
+            SELECT 1 FROM public.message_tags mt
+            JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = m.mailbox_id
+            WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+              AND (t.exclusive_group = 'quarantine'
+                   OR (t.tag_type = 'system' AND t.name IN ('Trash', 'Spam', 'Quarantined')))
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.quarantined_messages q
+            WHERE q.mailbox_id = m.mailbox_id AND q.message_id = m.id
+              AND q.released_at IS NULL AND q.rejected_at IS NULL
+          )
+        $all_mail$;
+      END IF;
+    END IF;
+
     IF p_filter ? 'inMailbox' THEN
       -- The webmail sends the '__no_match__' sentinel when a `tag:`/`in:`/`label:`
       -- search names a tag that doesn't exist; a non-numeric id must return ZERO
