@@ -38,7 +38,7 @@ BEGIN
 
     -- Validate all 7 target functions and record pre-image OIDs in transaction-local settings.
     -- Owner branch fails closed on any missing routine, overload, attribute, ACL, or hash drift.
-    -- Fresh branch validates absent routines and six empty owned tables before top-level DDL runs.
+    -- Fresh branch validates absent routines, five empty owned tables, and no non-system rule_templates (V001 pre-seeds built-in is_system = true templates) before top-level DDL runs.
     IF current_user <> 'setjoin_owner' THEN
         IF (SELECT count(*) FROM pg_catalog.pg_class
             WHERE oid IN (
@@ -61,7 +61,7 @@ BEGIN
            OR EXISTS (SELECT 1 FROM public.mailboxes)
            OR EXISTS (SELECT 1 FROM public.messages)
            OR EXISTS (SELECT 1 FROM public.rules)
-           OR EXISTS (SELECT 1 FROM public.rule_templates)
+           OR EXISTS (SELECT 1 FROM public.rule_templates WHERE is_system IS NOT TRUE)
            OR EXISTS (SELECT 1 FROM public.admin_audit_log) THEN
             RAISE EXCEPTION 'V011 empty bootstrap required';
         END IF;

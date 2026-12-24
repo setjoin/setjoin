@@ -91,7 +91,7 @@ def _verify_new_sql():
 def bootstrap(dsn):
     """Called only on the V010 catalog before reducer replay under the direct loader."""
     exercise(dsn, "", checks=_verify_new_sql())
-    for relation in ("users", "mailboxes", "messages", "rules", "rule_templates", "admin_audit_log"):
+    for relation in ("users", "mailboxes", "messages", "rules", "admin_audit_log"):
         exercise(
             dsn,
             f"""ALTER TABLE public.{relation} RENAME TO v011_original;
@@ -99,6 +99,13 @@ def bootstrap(dsn):
                 INSERT INTO public.{relation} VALUES (1);""",
             "empty bootstrap required",
         )
+    exercise(
+        dsn,
+        """ALTER TABLE public.rule_templates RENAME TO v011_original;
+            CREATE TABLE public.rule_templates(id bigint, is_system boolean NOT NULL);
+            INSERT INTO public.rule_templates VALUES (1, false);""",
+        "empty bootstrap required",
+    )
     exercise(
         dsn,
         f"CREATE FUNCTION {ROUTINES[0][2]} RETURNS {ROUTINES[0][5]} LANGUAGE sql AS 'SELECT 1::bigint';",
