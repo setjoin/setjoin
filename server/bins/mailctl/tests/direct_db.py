@@ -16,6 +16,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+import all_mail_upgrade as all_mail
 import calendar_schedule_upgrade as scheduling
 from backup_support import clean_dsn, pg_env, reset_public_fixture
 from db_snapshot import diff, snapshot
@@ -71,6 +72,8 @@ def prepare_schema(case):
         if version == 7:
             # V007 replaces the sweep in place. Its OID must survive both paths.
             after_drop = before_ledger(case["retention_oid"])
+        if version == 10:
+            after_drop = all_mail.before_ledger(case["all_mail_query_oid"])
         if version in (8, 9):
             after_drop = scheduling.before_ledger(
                 version, case["calendar_find_oid"], case["calendar_avail_oid"]

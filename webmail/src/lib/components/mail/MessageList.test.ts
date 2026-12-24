@@ -805,6 +805,157 @@ describe('MessageList virtualization, keyboard nav & accessibility (#625)', () =
 		expect(tabbableRows.length).toBe(1);
 	});
 
+	function installResizeObserverStub() {
+		const observed = new Map<Element, ResizeObserverCallback>();
+		class MockResizeObserver {
+			cb: ResizeObserverCallback;
+			constructor(cb: ResizeObserverCallback) {
+				this.cb = cb;
+			}
+			observe(el: Element) {
+				observed.set(el, this.cb);
+			}
+			unobserve(el: Element) {
+				observed.delete(el);
+			}
+			disconnect() {
+				observed.clear();
+			}
+		}
+		vi.stubGlobal('ResizeObserver', MockResizeObserver);
+		return observed;
+	}
+
+	async function setListViewport(
+		container: HTMLElement,
+		observed: Map<Element, ResizeObserverCallback>,
+		height: number,
+		scrollTop: number,
+	) {
+		const grid = container.querySelector('.sj-msglist__scroll') as HTMLDivElement;
+		Object.defineProperty(grid, 'clientHeight', { value: height, configurable: true });
+		observed.get(grid)?.([], {} as ResizeObserver);
+		grid.scrollTop = scrollTop;
+		await fireEvent.scroll(grid);
+		await tick();
+	}
+
+	it('keeps the only tab stop in the viewport instead of an overscan row after scrolling to the final rows', async () => {
+		const observed = installResizeObserverStub();
+		const rowHeight = 84;
+		const viewportHeight = 500;
+		const overscan = 4;
+		const totalRows = 52;
+		const scrollTop = totalRows * rowHeight - viewportHeight;
+		const firstVisibleIndex = Math.floor(scrollTop / rowHeight);
+		const selectedIndex = firstVisibleIndex - 1;
+		const threads = makeLargeList(totalRows);
+		const { container } = render(MessageList, {
+			...baseProps,
+			threads,
+			selectedId: `e-${selectedIndex}`,
+			overscan, density: 'comfortable',
+		});
+		await setListViewport(container, observed, viewportHeight, scrollTop);
+
+		// The selected row is fully above the viewport but mounted by overscan; the next row is partially visible at the top.
+		const selectedRow = container.querySelector(`[data-vindex="${selectedIndex}"]`);
+		const partialTopRow = container.querySelector(`[data-vindex="${firstVisibleIndex}"]`);
+		expect(selectedRow).not.toBeNull();
+		expect(partialTopRow).not.toBeNull();
+		expect(firstVisibleIndex * rowHeight).toBeLessThan(scrollTop);
+		expect((firstVisibleIndex + 1) * rowHeight).toBeGreaterThan(scrollTop);
+		expect((selectedIndex + 1) * rowHeight).toBeLessThanOrEqual(scrollTop);
+
+		const tabbables = container.querySelectorAll('.sj-mailrow__subject[tabindex="0"]');
+		expect(tabbables.length).toBe(1);
+		const tabbableRow = tabbables[0].closest('[role="row"]') as HTMLElement;
+		const tabbableIndex = Number(tabbableRow.getAttribute('data-vindex'));
+		const tabbableTop = tabbableIndex * rowHeight;
+		const tabbableBottom = tabbableTop + rowHeight;
+		expect(tabbableIndex).toBe(firstVisibleIndex + 1);
+		expect(tabbableTop).toBeLessThan(scrollTop + viewportHeight);
+		expect(tabbableBottom).toBeGreaterThan(scrollTop);
+		expect(
+			container.querySelector(`[data-vindex="${selectedIndex}"] .sj-mailrow__subject`)?.getAttribute('tabindex'),
+		).toBe('-1');
+	});
+
+	it('keeps overscan PersonCard triggers and hover actions out of the Tab order while exposing fully visible mail controls', async () => {
+		const observed = installResizeObserverStub();
+		const threads = makeLargeList(20);
+		const { container, getByRole } = render(MessageList, {
+			...baseProps,
+			threads,
+			overscan: 2, density: 'comfortable',
+		});
+		await setListViewport(container, observed, 420, 5 * 84);
+
+		const topOverscan = container.querySelector('[data-vindex="3"]');
+		expect(topOverscan).not.toBeNull();
+
+		const mountedRows = Array.from(container.querySelectorAll<HTMLElement>('[role="row"][data-vindex]'));
+		const overscanRows = mountedRows.filter((row) => {
+			const index = Number(row.getAttribute('data-vindex'));
+			return index < 5 || index > 9;
+		});
+		expect(overscanRows.length).toBeGreaterThan(0);
+		for (const row of overscanRows) {
+			const trigger = row.querySelector('.sj-person-card__trigger');
+			expect(trigger).not.toBeNull();
+			expect(trigger?.getAttribute('tabindex')).toBe('-1');
+			const actions = row.querySelectorAll('.sj-mailrow__cluster button');
+			expect(actions.length).toBeGreaterThan(0);
+			actions.forEach((action) => {
+				expect(action.getAttribute('tabindex')).toBe('-1');
+			});
+		}
+
+		const visibleRows = mountedRows.filter((row) => {
+			const index = Number(row.getAttribute('data-vindex'));
+			return index >= 5 && index <= 9;
+		});
+		expect(visibleRows.length).toBe(5);
+		for (const row of visibleRows) {
+			const index = Number(row.getAttribute('data-vindex'));
+			const trigger = row.querySelector('.sj-person-card__trigger');
+			expect(trigger).not.toBeNull();
+			expect(trigger?.tagName).toBe('BUTTON');
+			expect(trigger?.getAttribute('aria-haspopup')).toBe('dialog');
+			expect(trigger?.getAttribute('tabindex')).toBe('0');
+			expect(getByRole('button', { name: `Sender ${index}` })).toBe(trigger);
+
+			const actions = Array.from(row.querySelectorAll<HTMLButtonElement>('.sj-mailrow__cluster button'));
+			expect(actions.length).toBeGreaterThan(0);
+			actions.forEach((action) => {
+				expect(action.getAttribute('tabindex')).toBe('0');
+			});
+		}
+	});
+
+	it('scopes both thread controls to the visible headers', async () => {
+		const observed = installResizeObserverStub();
+		const threads = Array.from({ length: 16 }, (_, i) => makeThread({
+			id: 'conversation-' + i, expanded: false,
+			emails: [0, 1].map((n) => makeEmail({
+				id: i + '-' + n, threadId: 'conversation-' + i, subject: 'Thread ' + i
+			})),
+		}));
+		const { container } = render(MessageList, {
+			...baseProps, threads, viewMode: 'threaded', density: 'comfortable', overscan: 2
+		});
+		// A collapsed comfortable thread header is 42px. Rows 5 through 9 fit.
+		await setListViewport(container, observed, 5 * 42, 5 * 42);
+		for (const [index, tab] of [[4, -1], [5, 0], [9, 0], [10, -1]]) {
+			const cell = container.querySelector('[data-vindex="' + index + '"] .sj-msglist__thread-bar');
+			if (!cell) throw new Error('Expected mounted header ' + index);
+			const buttons = Array.from(cell.querySelectorAll('button'));
+			expect(buttons).toHaveLength(3);
+			expect(buttons[1].tabIndex).toBe(tab);
+			expect(buttons[2].tabIndex).toBe(tab);
+		}
+	});
+
 	it('does not re-fire onOpen on boundary keypresses when the target email is already selected', async () => {
 		const onOpen = vi.fn();
 		const threads = makeLargeList(5);

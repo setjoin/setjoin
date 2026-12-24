@@ -1,0 +1,193 @@
+-- #924. Exercise the deployed invoker boundary with the actual application
+-- grants. Fixture setup is confined to this disposable pgTAP transaction.
+BEGIN;
+SELECT plan(35);
+SELECT mk_account('all-mail-owner-a') AS box_a \gset
+SELECT mk_account('all-mail-owner-b') AS box_b \gset
+SELECT user_id AS actor_a FROM mailboxes WHERE id=:box_a \gset
+SELECT user_id AS actor_b FROM mailboxes WHERE id=:box_b \gset
+SELECT ok(:actor_a <> :box_a AND :actor_b <> :box_b AND :actor_a <> :actor_b AND :box_a <> :box_b,
+          'independent mailbox and user identities');
+INSERT INTO tags(mailbox_id,name) VALUES (:box_a,'Harbor'),(:box_a,'Blue');
+SELECT get_tag_id('Harbor',:box_a) AS harbor \gset
+
+-- All five A rows have equal text and receipt times. B has a quarantined
+-- message with the same numeric ID as A's ordinary, untagged archive.
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,body_text,from_addr,thread_id,raw_ref,received_at)
+SELECT i,box,get_tag_id('Inbox',box),name,'Harbor compass','Harbor compass',
+       'sender@all-mail.invalid',name,'ref-'||name,stamp
+FROM (VALUES
+    (924101,:box_a,'a-archive',  timestamptz '2026-06-14 10:00:00+00'),
+    (924102,:box_a,'a-active',   timestamptz '2026-06-14 10:00:00+00'),
+    (924103,:box_a,'a-labels',   timestamptz '2026-06-14 10:00:00+00'),
+    (924104,:box_a,'a-tag-only', timestamptz '2026-06-14 10:00:00+00'),
+    (924105,:box_a,'a-released', timestamptz '2026-06-14 10:00:00+00'),
+    (924101,:box_b,'b-active',   timestamptz '2026-07-14 10:00:00+00'),
+    (924106,:box_b,'b-visible',  timestamptz '2026-07-14 10:00:00+00')
+) AS fixtures(i,box,name,stamp);
+
+SELECT tag_message(id,received_at,'Inbox',mailbox_id,'deliver',true)
+FROM messages WHERE mailbox_id IN (:box_a,:box_b) AND id <> 924104;
+SELECT tag_message(id,received_at,'Harbor',mailbox_id,'user',false)
+FROM messages WHERE mailbox_id=:box_a AND id IN (924103,924104);
+SELECT tag_message(id,received_at,'Blue',mailbox_id,'user',false)
+FROM messages WHERE mailbox_id=:box_a AND id=924103;
+SELECT quarantine_message(924102,:box_a,'A active verdict','virus',NULL,false);
+SELECT quarantine_message(924105,:box_a,'A release control','virus',NULL,false);
+SELECT quarantine_message(924101,:box_b,'B active verdict','virus',NULL,false);
+SELECT tag_message(id,received_at,'Quarantined',mailbox_id,'system',true)
+FROM messages WHERE mailbox_id=:box_a AND id=924104;
+SELECT ok(rust_mailsec_quarantine_release(:actor_a,
+          (SELECT id FROM quarantined_messages WHERE mailbox_id=:box_a AND message_id=924105),false),
+          'the real release restores the original location and marks history resolved');
+
+-- Whole-map label changes can remove both the ordinary location and a
+-- quarantine marker without terminating the quarantine decision.
+SELECT jmap_email_set_update(:box_a,'{"924101":{"mailboxIds":{}},"924102":{"mailboxIds":{}}}');
+SELECT is((SELECT count(*)::int FROM messages m
+           WHERE m.mailbox_id=:box_a AND m.id IN (924101,924102) AND NOT m.is_deleted
+             AND NOT EXISTS (SELECT FROM message_tags mt
+                             WHERE mt.message_id=m.id AND mt.received_at=m.received_at)),
+          2,'ordinary and active-quarantine controls both lack every tag');
+SELECT is((SELECT count(*)::int FROM quarantined_messages
+           WHERE mailbox_id=:box_a AND message_id=924104),0,'tag-only quarantine has no decision row');
+SELECT is((SELECT count(DISTINCT tableoid)::int FROM messages
+           WHERE mailbox_id IN (:box_a,:box_b) AND id=924101),2,
+          'the cross-owner collision really uses different receipt partitions');
+
+-- The ledger has no receipt timestamp. A second partition in A carrying
+-- the active numeric ID must also be withheld until it is unambiguous.
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,body_text,from_addr,thread_id,raw_ref,received_at)
+VALUES (924102,:box_a,get_tag_id('Inbox',:box_a),'a-active-other-time','Harbor compass','Harbor compass',
+        'sender@all-mail.invalid','a-active-other-time','ref-a-duplicate','2026-07-15 10:00:00+00');
+
+SET LOCAL ROLE setjoin_app;
+SELECT ok(current_user='setjoin_app' AND
+          (SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user),
+          'the proof runs as the real restricted application role');
+SELECT ok(count(*)=4 AND bool_and(relrowsecurity AND relforcerowsecurity AND row_security_active(oid)),
+          'row security is enabled, forced and active on every participating relation')
+FROM pg_class WHERE oid IN ('public.messages'::regclass, 'public.message_tags'::regclass,
+                             'public.tags'::regclass, 'public.quarantined_messages'::regclass);
+SELECT ok(bool_and(has_table_privilege(current_user,relation,'SELECT')),
+          'existing application SELECT privileges cover all four inputs')
+FROM unnest(ARRAY['public.messages','public.message_tags','public.tags','public.quarantined_messages']) AS t(relation);
+SELECT ok(has_function_privilege(current_user,'public.rls_mailbox_in_scope(bigint)','EXECUTE'),
+          'the existing mailbox scope predicate is executable');
+
+SELECT set_config('app.current_user_id','',true);
+SELECT set_config('app.current_mailbox_id',:box_a::text,true);
+SELECT is((SELECT count(*)::int FROM quarantined_messages
+           WHERE mailbox_id=:box_a AND message_id=924102 AND released_at IS NULL AND rejected_at IS NULL),
+          1,'the active decision really is visible under A, independent of the missing tag');
+SELECT is((SELECT count(*)::int FROM quarantined_messages
+           WHERE mailbox_id=:box_a AND message_id=924105 AND released_at IS NOT NULL),
+          1,'released history remains visible to its owner');
+SELECT is((SELECT count(*)::int FROM quarantined_messages WHERE mailbox_id=:box_b),0,
+          'A cannot see the foreign decision with a colliding numeric ID');
+SELECT is((SELECT count(*)::int FROM messages WHERE mailbox_id=:box_b),0,
+          'A cannot see the foreign rows');
+SELECT is((SELECT count(*)::int FROM messages
+           WHERE mailbox_id=:box_a AND id=924101 AND NOT is_deleted),1,
+          'A can see its ordinary control despite the B decision');
+SELECT is(jmap_email_query(:box_a,'{}')->'ids',
+          '["924102","924105","924104","924103","924102","924101"]'::jsonb,
+          'the raw query sees all live controls including both active-ID partitions');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,0,2)->'ids',
+          '["924105","924103"]'::jsonb,'first page admits release and multi-label mail once');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,2,2)->'ids',
+          '["924101"]'::jsonb,'second page retains the tagless archive, not the foreign hold');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,2,2)->>'total','3',
+          'active and tag-only quarantine are excluded before pagination');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true,"text":"compass"}')->'ids',
+          '["924105","924103","924101"]'::jsonb,'text matches cannot read quarantined contents');
+SELECT is(jmap_email_query(:box_a,jsonb_build_object(
+              'inAllMail',true,'inMailbox',:harbor::text,'text','compass'))->'ids',
+          '["924103"]'::jsonb,'an ordinary label does not release a quarantine marker');
+SELECT throws_ok(format('SELECT jmap_email_query(%s,%L::jsonb)',:box_b,'{"inAllMail":true}'),
+                 'BZ006','Account not found','A cannot request B by passing a different account');
+
+SELECT set_config('app.current_mailbox_id',:box_b::text,true);
+SELECT is((SELECT count(*)::int FROM quarantined_messages
+           WHERE mailbox_id=:box_b AND message_id=924101 AND released_at IS NULL AND rejected_at IS NULL),
+          1,'B sees its own active ledger entry');
+SELECT is((SELECT count(*)::int FROM quarantined_messages WHERE mailbox_id=:box_a),0,
+          'B cannot read any of A''s ledger history');
+SELECT is(jmap_email_query(:box_b,'{"inAllMail":true}')->'ids',
+          '["924106"]'::jsonb,'B sees only its one eligible message');
+SELECT throws_ok(format('SELECT jmap_email_query(%s,%L::jsonb)',:box_a,'{"inAllMail":true}'),
+                 'BZ006','Account not found','B cannot request A');
+SELECT set_config('app.current_mailbox_id','',true);
+SELECT set_config('app.current_user_id','',true);
+SELECT is((SELECT count(*)::int FROM quarantined_messages WHERE mailbox_id IN (:box_a,:box_b)),0,
+          'an unset principal cannot read quarantine history');
+SELECT throws_ok(format('SELECT jmap_email_query(%s,%L::jsonb)',:box_a,'{"inAllMail":true}'),
+                 'BZ006','Account not found','without mailbox or user scope the account gate rejects the read');
+
+-- An explicit false must preserve ordinary results with pagination and
+-- overlapping filters, including an empty result.
+SELECT set_config('app.current_user_id','',true);
+SELECT set_config('app.current_mailbox_id',:box_a::text,true);
+WITH pages(pos) AS (VALUES (0),(2),(4),(6))
+SELECT is(
+  (SELECT jsonb_agg(jmap_email_query(:box_a,'{"inAllMail":false}',NULL,pos,2) ORDER BY pos) FROM pages),
+  (SELECT jsonb_agg(jmap_email_query(:box_a,'{}',NULL,pos,2) ORDER BY pos) FROM pages),
+  'explicit inAllMail:false equals omitted across every paginated slice');
+WITH r AS (
+  SELECT jmap_email_query(:box_a,jsonb_build_object(
+           'inAllMail',false,'inMailbox',:harbor::text),NULL,0,10) AS f,
+         jmap_email_query(:box_a,jsonb_build_object(
+           'inMailbox',:harbor::text),NULL,0,10) AS o
+)
+SELECT ok(f = o AND f->'ids' = '["924104","924103"]'::jsonb,
+          'explicit inAllMail:false is a no-op under a tag filter')
+FROM r;
+WITH r AS (
+  SELECT jmap_email_query(:box_a,jsonb_build_object(
+           'inAllMail',false,'inMailbox',:harbor::text,'inArchive',true)) AS f,
+         jmap_email_query(:box_a,jsonb_build_object(
+           'inMailbox',:harbor::text,'inArchive',true)) AS o
+)
+SELECT ok(f = o AND f->'ids' = '["924104"]'::jsonb,
+          'explicit inAllMail:false is a no-op with overlapping tag and archive filters')
+FROM r;
+WITH r AS (
+  SELECT jmap_email_query(:box_a,jsonb_build_object(
+           'inAllMail',false,'inMailbox',:harbor::text,'text','absenttoken')) AS f,
+         jmap_email_query(:box_a,jsonb_build_object(
+           'inMailbox',:harbor::text,'text','absenttoken')) AS o
+)
+SELECT ok(f = o AND f->'ids' = '[]'::jsonb AND (f->>'total')::int = 0,
+          'explicit inAllMail:false is a no-op for a legitimate empty result')
+FROM r;
+-- Legacy all_mail joins tags and only excludes Trash/Spam, so compare its own
+-- deterministic membership rather than equating it to the new filter.
+SELECT is(
+  (SELECT array_agg(format('%s|%s',id,
+       to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS'))
+       ORDER BY id,received_at)
+   FROM public.all_mail(:box_a)),
+  ARRAY['924103|2026-06-14 10:00:00',
+        '924104|2026-06-14 10:00:00',
+        '924105|2026-06-14 10:00:00']::text[],
+  'legacy all_mail membership is compared in explicit (id, received_at) order');
+RESET ROLE;
+-- Fixture-only location changes create the Trash and Spam exclusions while
+-- preserving the tagless archive and the existing quarantine controls.
+SELECT transition_message_location(id,received_at,'Trash',mailbox_id)
+FROM messages WHERE mailbox_id=:box_a AND id=924105;
+SELECT transition_message_location(id,received_at,'Spam',mailbox_id)
+FROM messages WHERE mailbox_id=:box_a AND id=924103;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id','',true);
+SELECT set_config('app.current_mailbox_id',:box_a::text,true);
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,0,1)->'ids',
+          '["924101"]'::jsonb,
+          'All Mail keeps the tagless archive and excludes Trash, Spam and quarantine');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,0,1)->>'total',
+          '1','All Mail count excludes Trash, Spam and quarantine before pagination');
+SELECT is(jmap_email_query(:box_a,'{"inAllMail":true}',NULL,1,1)->'ids',
+          '[]'::jsonb,'the page after the archived All Mail result is empty');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

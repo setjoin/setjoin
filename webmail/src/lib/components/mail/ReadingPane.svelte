@@ -368,7 +368,10 @@
 	);
 
 	const isSpam = $derived(currentRole === 'spam' || currentRole === 'junk');
-	const isTrash = $derived(currentRole === 'trash');
+	const isTrash = $derived(
+		currentRole === 'trash' ||
+			mailboxes.some((mailbox) => mailbox.role === 'trash' && email.mailboxIds?.[mailbox.id] === true),
+	);
 	const isSent = $derived(currentRole === 'sent');
 
 	const replyPlaceholder = $derived(`Reply to ${senderName}...`);
@@ -562,8 +565,8 @@
 				...(isSpam
 					? [{ id: 'not-spam', label: 'Not Spam', kind: 'icon' as const, priority: 9, width: 26, icon: iconMail, onclick: onNotSpam }]
 					: isTrash
-						? [{ id: 'delete-permanently', label: 'Delete permanently', kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]
-						: [{ id: 'trash', label: t('tags.Trash'), kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]),
+						? []
+						: [{ id: 'trash', label: t('mail.trash_review.action'), kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]),
 				{ id: 'mute', label: 'Mute', kind: 'icon', priority: 4, width: 26, icon: iconMute, onclick: onMute },
 				...(onToggleRead
 					? [{ id: 'toggle-read', label: isRead ? t('triage.mark_unread') : t('triage.mark_read'), kind: 'icon' as const, priority: 7, width: 26, icon: isRead ? iconMailOpen : iconMail, onclick: () => onToggleRead?.(!isRead) }]

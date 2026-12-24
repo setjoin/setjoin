@@ -52,4 +52,67 @@ describe('steps', () => {
 		expect(resolveTarget('[data-tour="compose"]')).toBeNull();
 		expect(resolveTarget('[data-tour="search"]')).toBeNull();
 	});
+
+	it('rejects partly clipped responsive anchors and chooses the next fully visible enabled button', () => {
+		const clipped = document.createElement('button');
+		clipped.dataset.tour = 'compose';
+		clipped.getBoundingClientRect = () => new DOMRect(-20, 10, 100, 40);
+		const visible = document.createElement('button');
+		visible.dataset.tour = 'compose';
+		visible.getBoundingClientRect = () => new DOMRect(10, 10, 100, 40);
+		document.body.append(clipped, visible);
+
+		expect(resolveTarget('[data-tour="compose"]')).toBe(visible);
+	});
+
+	it('rejects an entirely offscreen responsive anchor and chooses the next fully visible enabled button', () => {
+		const offscreen = document.createElement('button');
+		offscreen.dataset.tour = 'apps';
+		offscreen.getBoundingClientRect = () => new DOMRect(-200, 10, 100, 40);
+		const visible = document.createElement('button');
+		visible.dataset.tour = 'apps';
+		visible.getBoundingClientRect = () => new DOMRect(10, 10, 100, 40);
+		document.body.append(offscreen, visible);
+
+		expect(resolveTarget('[data-tour="apps"]')).toBe(visible);
+	});
+
+	it('picks the actionable menu and message subject inside their visible containers', () => {
+		const rail = document.createElement('nav');
+		const menu = document.createElement('button');
+		rail.dataset.tour = menu.dataset.tour = 'apps';
+		const row = document.createElement('div');
+		row.dataset.tour = 'organize';
+		const subject = document.createElement('button');
+		subject.className = 'sj-mailrow__subject';
+		row.append(subject);
+		document.body.append(rail, menu, row);
+		expect(resolveTarget('[data-tour="apps"]')).toBe(menu);
+		expect(resolveTarget('[data-tour="organize"]')).toBe(subject);
+	});
+
+	it('rejects a single entirely offscreen target', () => {
+		const offscreen = document.createElement('button');
+		offscreen.dataset.tour = 'apps';
+		offscreen.getBoundingClientRect = () => new DOMRect(-200, 10, 100, 40);
+		document.body.appendChild(offscreen);
+
+		expect(resolveTarget('[data-tour="apps"]')).toBeNull();
+	});
+
+	it('rejects visibility-hidden anchors and chooses the next fully visible enabled button', () => {
+		const hiddenMenu = document.createElement('div');
+		hiddenMenu.style.visibility = 'hidden';
+		const hiddenAnchor = document.createElement('button');
+		hiddenAnchor.dataset.tour = 'compose';
+		hiddenAnchor.getBoundingClientRect = () => new DOMRect(10, 10, 100, 40);
+		hiddenMenu.appendChild(hiddenAnchor);
+
+		const visible = document.createElement('button');
+		visible.dataset.tour = 'compose';
+		visible.getBoundingClientRect = () => new DOMRect(10, 10, 100, 40);
+		document.body.append(hiddenMenu, visible);
+
+		expect(resolveTarget('[data-tour="compose"]')).toBe(visible);
+	});
 });

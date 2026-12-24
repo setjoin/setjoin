@@ -35,6 +35,8 @@
 		onFocus?: () => void;
 		onBlur?: () => void;
 		onEditorReady?: (editor: Editor) => void;
+		/** Let the owner handle a plain Escape before the editor selects a parent node. */
+		onEditorEscape?: (event: KeyboardEvent) => void;
 		// When provided, `@` in the body opens a GAL autocomplete; picking a person
 		// inserts a mention chip AND calls this with the person (label, email) so the
 		// caller can add them to the recipients. Read once at mount (arch A3).
@@ -69,6 +71,7 @@
 		onFocus,
 		onBlur,
 		onEditorReady,
+		onEditorEscape,
 		onMentionPick,
 		onInlineImageFile,
 		onNonInlineFiles,
@@ -238,6 +241,11 @@
 					class: 'tiptap-editor',
 					'aria-labelledby': labelId,
 					'aria-multiline': 'true',
+				},
+				handleKeyDown: (view, event) => {
+					if (event.key !== 'Escape' || view.composing || mentionOpen || !onEditorEscape) return false;
+					onEditorEscape(event);
+					return event.defaultPrevented;
 				},
 				handlePaste: (_view, event) => {
 					const clipboardData = event.clipboardData;
