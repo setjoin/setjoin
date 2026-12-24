@@ -730,3 +730,737 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         .map_err(|error| Error::Io(std::io::Error::other(format!("ZIP finish: {error}"))))?;
     Ok(cursor.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::date::ExcelDate;
+    use crate::format::CellFormat;
+    use crate::model::{ExtraPart, SheetLayout};
+
+    fn addr(text: &str) -> CellAddr {
+        CellAddr::from_a1(text).expect("test address")
+    }
+
+    fn cell(value: CellValue) -> Cell {
+        Cell {
+            value,
+            formula: None,
+            cached: None,
+            style: None,
+        }
+    }
+
+    fn base_workbook() -> Workbook {
+        Workbook::with_sheet_name("First").expect("base workbook")
+    }
+
+    fn second_sheet() -> Sheet {
+        Sheet {
+            name: "Second".to_owned(),
+            sheet_id: 2,
+            rel_id: "rId2".to_owned(),
+            part: "xl/worksheets/sheet2.xml".to_owned(),
+            rows: BTreeMap::new(),
+            layout: SheetLayout {
+                root_attrs: vec![("xmlns".to_owned(), MAIN_NS.to_owned())],
+                ..SheetLayout::default()
+            },
+        }
+    }
+
+    fn insert_cell(workbook: &mut Workbook, row: u32, column: u32, cell: Cell) {
+        workbook.sheets[0]
+            .rows
+            .entry(row)
+            .or_default()
+            .cells
+            .insert(column, cell);
+    }
+
+    fn expect_write_error(workbook: &Workbook, expected: &str) {
+        let error = write_workbook(workbook).expect_err(expected);
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn write_cell_covers_formula_caches_literals_and_errors() {
+        let mut shared = BTreeMap::new();
+        shared.insert("Hello".to_owned(), 0usize);
+
+        let mut out = String::new();
+        let cached_bool = Cell {
+            value: CellValue::Empty,
+            formula: Some("IF(1,TRUE,FALSE)".to_owned()),
+            cached: Some(CellValue::Boolean(false)),
+            style: Some(2),
+        };
+        write_cell(&mut out, addr("B2"), &cached_bool, &shared, true).expect("bool cache");
+        assert_eq!(
+            out,
+            "<c r=\"B2\" s=\"2\" t=\"b\"><f>IF(1,TRUE,FALSE)</f><v>0</v></c>"
+        );
+
+        let mut out = String::new();
+        let cached_true = Cell {
+            value: CellValue::Empty,
+            formula: Some("TRUE()".to_owned()),
+            cached: Some(CellValue::Boolean(true)),
+            style: None,
+        };
+        write_cell(&mut out, addr("A1"), &cached_true, &shared, true).expect("true cache");
+        assert_eq!(out, "<c r=\"A1\" t=\"b\"><f>TRUE()</f><v>1</v></c>");
+
+        let mut out = String::new();
+        let cached_number = Cell {
+            value: CellValue::Empty,
+            formula: Some("1+1".to_owned()),
+            cached: Some(CellValue::Number(2.0)),
+            style: None,
+        };
+        write_cell(&mut out, addr("A1"), &cached_number, &shared, true).expect("number cache");
+        assert_eq!(out, "<c r=\"A1\"><f>1+1</f><v>2</v></c>");
+
+        let mut out = String::new();
+        let cached_text = Cell {
+            value: CellValue::Empty,
+            formula: Some("A1".to_owned()),
+            cached: Some(CellValue::Text("Hi".to_owned())),
+            style: None,
+        };
+        write_cell(&mut out, addr("C3"), &cached_text, &shared, true).expect("text cache");
+        assert_eq!(out, "<c r=\"C3\" t=\"str\"><f>A1</f><v>Hi</v></c>");
+
+        let mut out = String::new();
+        let cached_error = Cell {
+            value: CellValue::Empty,
+            formula: Some("1/0".to_owned()),
+            cached: Some(CellValue::Error("#DIV/0!".to_owned())),
+            style: None,
+        };
+        write_cell(&mut out, addr("D4"), &cached_error, &shared, true).expect("error cache");
+        assert_eq!(out, "<c r=\"D4\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>");
+
+        let mut out = String::new();
+        let empty_cache = Cell {
+            value: CellValue::Empty,
+            formula: Some("1".to_owned()),
+            cached: Some(CellValue::Empty),
+            style: None,
+        };
+        write_cell(&mut out, addr("A1"), &empty_cache, &shared, true).expect("empty cache omitted");
+        assert_eq!(out, "<c r=\"A1\"><f>1</f></c>");
+
+        let mut out = String::new();
+        let dropped_cache = Cell {
+            value: CellValue::Empty,
+            formula: Some("1+1".to_owned()),
+            cached: Some(CellValue::Number(2.0)),
+            style: None,
+        };
+        write_cell(&mut out, addr("A1"), &dropped_cache, &shared, false).expect("caches dropped");
+        assert_eq!(out, "<c r=\"A1\"><f>1+1</f></c>");
+
+        let mut out = String::new();
+        let date = ExcelDate::from_ymd(2026, 12, 23).expect("date");
+        let cached_date = Cell {
+            value: CellValue::Empty,
+            formula: Some("1".to_owned()),
+            cached: Some(CellValue::Date(date)),
+            style: None,
+        };
+        let error = write_cell(&mut out, addr("A1"), &cached_date, &shared, true)
+            .expect_err("date cache must fail");
+        assert_eq!(
+            error.to_string(),
+            "spreadsheet edit conflict: formula cached value cannot be a date"
+        );
+
+        let mut out = String::new();
+        let missing_shared = cell(CellValue::Text("Missing".to_owned()));
+        let error = write_cell(&mut out, addr("A1"), &missing_shared, &shared, true)
+            .expect_err("missing shared index");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: internal shared-string index is missing"
+        );
+
+        let mut out = String::new();
+        let text = cell(CellValue::Text("Hello".to_owned()));
+        write_cell(&mut out, addr("A1"), &text, &shared, true).expect("shared text");
+        assert_eq!(out, "<c r=\"A1\" t=\"s\"><v>0</v></c>");
+
+        let mut out = String::new();
+        let mut empty = cell(CellValue::Empty);
+        empty.style = Some(1);
+        write_cell(&mut out, addr("A1"), &empty, &shared, true).expect("empty style");
+        assert_eq!(out, "<c r=\"A1\" s=\"1\"/>");
+
+        let mut out = String::new();
+        write_cell(
+            &mut out,
+            addr("A1"),
+            &cell(CellValue::Number(1.5)),
+            &shared,
+            true,
+        )
+        .expect("number literal");
+        assert_eq!(out, "<c r=\"A1\"><v>1.5</v></c>");
+
+        let mut out = String::new();
+        write_cell(
+            &mut out,
+            addr("A1"),
+            &cell(CellValue::Date(date)),
+            &shared,
+            true,
+        )
+        .expect("date literal");
+        assert!(out.starts_with("<c r=\"A1\"><v>"));
+        assert!(out.ends_with("</v></c>"));
+
+        let mut out = String::new();
+        write_cell(
+            &mut out,
+            addr("A1"),
+            &cell(CellValue::Boolean(true)),
+            &shared,
+            true,
+        )
+        .expect("bool literal");
+        assert_eq!(out, "<c r=\"A1\" t=\"b\"><v>1</v></c>");
+
+        let mut out = String::new();
+        write_cell(
+            &mut out,
+            addr("A1"),
+            &cell(CellValue::Error("#N/A".to_owned())),
+            &shared,
+            true,
+        )
+        .expect("error literal");
+        assert_eq!(out, "<c r=\"A1\" t=\"e\"><v>#N/A</v></c>");
+    }
+
+    #[test]
+    fn write_row_handles_self_closing_open_and_invalid_positions() {
+        let shared = BTreeMap::new();
+
+        let mut out = String::new();
+        let mut row = Row {
+            open: "<row r=\"1\"/>".to_owned(),
+            cells: BTreeMap::new(),
+        };
+        row.cells.insert(1, cell(CellValue::Number(2.0)));
+        write_row(&mut out, 1, &row, &shared, true).expect("self-closing row with cells");
+        assert_eq!(out, "<row r=\"1\"><c r=\"A1\"><v>2</v></c></row>");
+
+        let mut out = String::new();
+        let mut row = Row {
+            open: "<row r=\"1\" ht=\"20\">".to_owned(),
+            cells: BTreeMap::new(),
+        };
+        row.cells.insert(1, cell(CellValue::Number(3.0)));
+        write_row(&mut out, 1, &row, &shared, true).expect("open row with cells");
+        assert_eq!(out, "<row r=\"1\" ht=\"20\"><c r=\"A1\"><v>3</v></c></row>");
+
+        let mut out = String::new();
+        let row = Row {
+            open: "<row/>".to_owned(),
+            cells: BTreeMap::new(),
+        };
+        write_row(&mut out, 5, &row, &shared, true).expect("empty self-closing row");
+        assert_eq!(out, "<row r=\"5\"/>");
+
+        let mut out = String::new();
+        let row = Row {
+            open: "<row ht=\"20\">".to_owned(),
+            cells: BTreeMap::new(),
+        };
+        write_row(&mut out, 5, &row, &shared, true).expect("empty open row");
+        assert_eq!(out, "<row ht=\"20\" r=\"5\"/>");
+
+        let mut out = String::new();
+        let mut row = Row {
+            open: "<row/>".to_owned(),
+            cells: BTreeMap::new(),
+        };
+        row.cells.insert(1, cell(CellValue::Empty));
+        let error = write_row(&mut out, 0, &row, &shared, true).expect_err("invalid row");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: row 0 column 1: invalid spreadsheet package: row 0 is outside 1..=1048576"
+        );
+
+        let mut out = String::new();
+        let mut row = Row {
+            open: "<row/>".to_owned(),
+            cells: BTreeMap::new(),
+        };
+        row.cells.insert(0, cell(CellValue::Empty));
+        let error = write_row(&mut out, 1, &row, &shared, true).expect_err("invalid column");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: row 1 column 0: invalid spreadsheet package: column 0 is outside 1..=16384"
+        );
+    }
+
+    #[test]
+    fn root_attributes_book_xml_and_rels_cover_edges() {
+        assert_eq!(
+            ensure_root_attrs(&[], false),
+            vec![("xmlns".to_owned(), MAIN_NS.to_owned())]
+        );
+        assert_eq!(
+            ensure_root_attrs(&[], true),
+            vec![
+                ("xmlns".to_owned(), MAIN_NS.to_owned()),
+                ("xmlns:r".to_owned(), OFFICE_REL_NS.to_owned()),
+            ]
+        );
+        let already = vec![
+            ("xmlns".to_owned(), MAIN_NS.to_owned()),
+            ("xmlns:r".to_owned(), OFFICE_REL_NS.to_owned()),
+        ];
+        assert_eq!(ensure_root_attrs(&already, true), already);
+
+        let mut workbook = base_workbook();
+        workbook.meta.file_version = Some("<fileVersion appName=\"xl\"/>".to_owned());
+        workbook.active = 0;
+        workbook.meta.book_view_attrs = None;
+        let xml = write_workbook_xml(&workbook).expect("workbook xml");
+        assert!(xml.contains("<fileVersion appName=\"xl\"/>"));
+        assert!(
+            xml.contains("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>")
+        );
+        assert!(xml.contains("<calcPr fullCalcOnLoad=\"1\"/>"));
+        assert!(!xml.contains("<bookViews>"));
+
+        let rels = write_workbook_rels(&base_workbook()).expect("workbook rels");
+        assert!(rels.contains("Target=\"worksheets/sheet1.xml\""));
+        assert!(rels.contains("Target=\"styles.xml\""));
+        assert!(rels.contains("Target=\"sharedStrings.xml\""));
+
+        let mut outside = base_workbook();
+        outside.sheets[0].part = "other/sheet1.xml".to_owned();
+        let error = write_workbook_rels(&outside).expect_err("part outside xl/");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: worksheet part \"other/sheet1.xml\" is outside xl/"
+        );
+    }
+
+    #[test]
+    fn validate_workbook_rejects_invalid_workbook_structure() {
+        let mut workbook = base_workbook();
+        workbook.sheets.clear();
+        expect_write_error(
+            &workbook,
+            "invalid spreadsheet package: a workbook must contain at least one worksheet",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.active = 1;
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: active sheet index 1 is outside 0..1",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.sheets.push(second_sheet());
+        workbook.sheets[1].name = "first".to_owned();
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate worksheet name \"first\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.sheets.push(second_sheet());
+        workbook.sheets[1].sheet_id = 0;
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate or zero sheetId 0",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.sheets.push(second_sheet());
+        workbook.sheets[1].sheet_id = 1;
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate or zero sheetId 1",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.sheets.push(second_sheet());
+        workbook.sheets[1].part = "xl/worksheets/custom.xml".to_owned();
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate or non-canonical worksheet part \"xl/worksheets/custom.xml\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.sheets.push(second_sheet());
+        workbook.sheets[1].part = "xl/worksheets/sheet1.xml".to_owned();
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate or non-canonical worksheet part \"xl/worksheets/sheet1.xml\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.sheets.push(second_sheet());
+        workbook.sheets[1].rel_id = "rId1".to_owned();
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate relationship id \"rId1\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.style_rel_id = Some("rId1".to_owned());
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate relationship id \"rId1\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.shared_rel_id = Some("rId1".to_owned());
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate relationship id \"rId1\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook
+            .theme_rels
+            .push(("rId1".to_owned(), "xl/theme/theme1.xml".to_owned()));
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate relationship id \"rId1\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.extras.push(ExtraPart {
+            name: "xl/other.xml".to_owned(),
+            data: Vec::new(),
+        });
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: unexpected preserved part \"xl/other.xml\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.extras.push(ExtraPart {
+            name: CORE_PART.to_owned(),
+            data: Vec::new(),
+        });
+        workbook.extras.push(ExtraPart {
+            name: CORE_PART.to_owned(),
+            data: Vec::new(),
+        });
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: duplicate preserved part \"docProps/core.xml\"",
+        );
+
+        let mut workbook = base_workbook();
+        workbook
+            .theme_rels
+            .push(("rId9".to_owned(), "xl/theme/theme1.xml".to_owned()));
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: theme relationship target \"xl/theme/theme1.xml\" has no preserved part",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.extras.push(ExtraPart {
+            name: "xl/theme/theme1.xml".to_owned(),
+            data: Vec::new(),
+        });
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: preserved theme part \"xl/theme/theme1.xml\" has no relationship",
+        );
+
+        let mut workbook = base_workbook();
+        workbook.extras.push(ExtraPart {
+            name: CORE_PART.to_owned(),
+            data: b"<core/>".to_vec(),
+        });
+        workbook.extras.push(ExtraPart {
+            name: APP_PART.to_owned(),
+            data: b"<app/>".to_vec(),
+        });
+        let both = write_root_rels(true, true);
+        assert!(both.contains("Target=\"xl/workbook.xml\""));
+        assert!(both.contains("Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\""));
+        assert!(both.contains("Target=\"docProps/app.xml\""));
+        let core_only = write_root_rels(true, false);
+        assert!(core_only.contains("docProps/core.xml"));
+        assert!(!core_only.contains("docProps/app.xml"));
+        let app_only = write_root_rels(false, true);
+        assert!(app_only.contains("docProps/app.xml"));
+        assert!(!app_only.contains("docProps/core.xml"));
+        let none = write_root_rels(false, false);
+        assert!(!none.contains("docProps/"));
+        let content_types_xml = write_content_types(&workbook);
+        assert!(content_types_xml.contains("/docProps/core.xml"));
+        assert!(content_types_xml.contains("/docProps/app.xml"));
+        workbook
+            .meta
+            .calc_pr
+            .get_or_insert_with(Vec::new)
+            .push(("calcId".to_owned(), "1".to_owned()));
+        assert!(write_workbook_xml(&workbook)
+            .expect("workbook xml with core/app")
+            .contains("fullCalcOnLoad"));
+    }
+
+    #[test]
+    fn validate_workbook_rejects_invalid_cells_and_formulas() {
+        let mut workbook = base_workbook();
+        let mut styled = cell(CellValue::Empty);
+        styled.style = Some(9);
+        insert_cell(&mut workbook, 1, 1, styled);
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: style index 9 does not exist",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Number(1.0),
+                formula: Some("A1".to_owned()),
+                cached: None,
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: a formula cell cannot carry a literal value",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some(String::new()),
+                cached: None,
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: formula must not be empty",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some("A".repeat(MAX_FORMULA_CHARS + 1)),
+                cached: None,
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: formula exceeds 8192 characters",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some("A1\u{0}".to_owned()),
+                cached: None,
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "unsupported spreadsheet content (keep the original): sheet 0 cell A1: formula contains an XML-unsafe character",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some("Missing!A1".to_owned()),
+                cached: None,
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "unsupported spreadsheet content (keep the original): sheet 0 cell A1: formula references unknown worksheet \"Missing\"",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some("A1".to_owned()),
+                cached: Some(CellValue::Empty),
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: cached formula value must be a number, text, boolean or error",
+        );
+
+        let mut workbook = base_workbook();
+        let date = ExcelDate::from_ymd(2026, 12, 23).expect("date");
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some("A1".to_owned()),
+                cached: Some(CellValue::Date(date)),
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: cached formula value must be a number, text, boolean or error",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Number(2.0),
+                formula: None,
+                cached: Some(CellValue::Number(1.0)),
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: literal cell carries a cached formula value",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Date(date),
+                formula: None,
+                cached: None,
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: a date value needs a date number format",
+        );
+
+        let mut workbook = base_workbook();
+        let date_style = workbook
+            .styles
+            .register_format(&CellFormat::number_format("yyyy-mm-dd"))
+            .expect("date style");
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Number(1.0),
+                formula: None,
+                cached: None,
+                style: Some(date_style),
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "spreadsheet edit conflict: sheet 0 cell A1: a plain number needs a non-date number format",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Number(f64::NAN),
+                formula: None,
+                cached: None,
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "invalid spreadsheet package: number must be finite, got NaN",
+        );
+
+        let mut workbook = base_workbook();
+        insert_cell(
+            &mut workbook,
+            1,
+            1,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some("First!A1".to_owned()),
+                cached: Some(CellValue::Error("#BOGUS!".to_owned())),
+                style: None,
+            },
+        );
+        expect_write_error(
+            &workbook,
+            "unsupported spreadsheet content (keep the original): error literal \"#BOGUS!\" is outside the supported set",
+        );
+
+        // Valid workbook with literal text, styled cells and formula caches writes cleanly.
+        let mut workbook = base_workbook();
+        let date_style = workbook
+            .styles
+            .register_format(&CellFormat::number_format("yyyy-mm-dd"))
+            .expect("date style");
+        let mut date_cell = cell(CellValue::Date(date));
+        date_cell.style = Some(date_style);
+        insert_cell(&mut workbook, 1, 1, date_cell);
+        insert_cell(
+            &mut workbook,
+            1,
+            2,
+            cell(CellValue::Text("Hello".to_owned())),
+        );
+        let mut formula_cell = Cell {
+            value: CellValue::Empty,
+            formula: Some("SUM(A1:B1)".to_owned()),
+            cached: Some(CellValue::Number(3.0)),
+            style: None,
+        };
+        formula_cell.style = Some(date_style);
+        insert_cell(&mut workbook, 2, 1, formula_cell);
+        workbook.drop_caches_on_save = false;
+        workbook.full_calc_on_load = false;
+        let bytes = write_workbook(&workbook).expect("valid workbook writes");
+        assert!(bytes.starts_with(b"PK"));
+    }
+}

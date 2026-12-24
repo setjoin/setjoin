@@ -110,3 +110,65 @@ impl CellValue {
         matches!(self, Self::Empty)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_accepts_supported_values_and_rejects_bad_ones() {
+        assert!(CellValue::Empty.validate().is_ok());
+        assert!(CellValue::Boolean(true).validate().is_ok());
+        assert!(CellValue::Boolean(false).validate().is_ok());
+        assert!(CellValue::Number(42.5).validate().is_ok());
+        assert!(CellValue::Text("within limits".to_owned())
+            .validate()
+            .is_ok());
+        assert!(CellValue::Error("#N/A".to_owned()).validate().is_ok());
+
+        let number_error = CellValue::Number(f64::INFINITY)
+            .validate()
+            .expect_err("infinite number must be rejected");
+        assert!(number_error.is_invalid());
+        assert_eq!(
+            number_error.to_string(),
+            "invalid spreadsheet package: number must be finite, got inf"
+        );
+        let nan_error = CellValue::Number(f64::NAN)
+            .validate()
+            .expect_err("NaN must be rejected");
+        assert!(nan_error.is_invalid());
+
+        let literal_error = CellValue::Error("#BOGUS!".to_owned())
+            .validate()
+            .expect_err("unknown error literal must be rejected");
+        assert!(literal_error.is_unsupported());
+        assert_eq!(
+            literal_error.to_string(),
+            "unsupported spreadsheet content (keep the original): error literal \"#BOGUS!\" is outside the supported set"
+        );
+
+        let xml_unsafe = CellValue::Text("nul\u{0}".to_owned())
+            .validate()
+            .expect_err("XML-unsafe text must be rejected");
+        assert!(xml_unsafe.is_unsupported());
+
+        let overlong = CellValue::Text("x".repeat(MAX_TEXT_UNITS + 1))
+            .validate()
+            .expect_err("overlong text must be rejected");
+        assert!(overlong.is_unsupported());
+        assert_eq!(
+            overlong.to_string(),
+            "unsupported spreadsheet content (keep the original): cell text exceeds 32767 UTF-16 code units"
+        );
+    }
+
+    #[test]
+    fn is_empty_is_true_only_for_the_empty_variant() {
+        assert!(CellValue::Empty.is_empty());
+        assert!(!CellValue::Boolean(false).is_empty());
+        assert!(!CellValue::Number(0.0).is_empty());
+        assert!(!CellValue::Text(String::new()).is_empty());
+        assert!(!CellValue::Error("#N/A".to_owned()).is_empty());
+    }
+}

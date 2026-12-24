@@ -442,4 +442,113 @@ mod tests {
         assert_eq!(Rgb::from_hex("xyz"), None);
         assert_eq!(Rgb::new(0x12, 0x34, 0xAB).to_argb_hex(), "FF1234AB");
     }
+
+    #[test]
+    fn alignment_spellings_round_trip_and_unknown_values_are_rejected() {
+        let horizontals = [
+            (HorizontalAlignment::Left, "left"),
+            (HorizontalAlignment::Center, "center"),
+            (HorizontalAlignment::Right, "right"),
+            (HorizontalAlignment::Justify, "justify"),
+            (HorizontalAlignment::CenterContinuous, "centerContinuous"),
+            (HorizontalAlignment::Distributed, "distributed"),
+            (HorizontalAlignment::Fill, "fill"),
+        ];
+        for (value, spelling) in horizontals {
+            assert_eq!(value.as_str(), spelling);
+            assert_eq!(HorizontalAlignment::parse(spelling), Some(value));
+        }
+        assert_eq!(HorizontalAlignment::parse("centre"), None);
+        assert_eq!(HorizontalAlignment::parse(""), None);
+
+        let verticals = [
+            (VerticalAlignment::Top, "top"),
+            (VerticalAlignment::Center, "center"),
+            (VerticalAlignment::Bottom, "bottom"),
+            (VerticalAlignment::Justify, "justify"),
+            (VerticalAlignment::Distributed, "distributed"),
+        ];
+        for (value, spelling) in verticals {
+            assert_eq!(value.as_str(), spelling);
+            assert_eq!(VerticalAlignment::parse(spelling), Some(value));
+        }
+        assert_eq!(VerticalAlignment::parse("middle"), None);
+        assert_eq!(VerticalAlignment::parse(""), None);
+    }
+
+    #[test]
+    fn builtin_format_codes_cover_every_mapped_id_and_reject_unknown_ids() {
+        assert_eq!(builtin_format_code(0), Some("General"));
+        assert_eq!(builtin_format_code(1), Some("0"));
+        assert_eq!(builtin_format_code(2), Some("0.00"));
+        assert_eq!(builtin_format_code(3), Some("#,##0"));
+        assert_eq!(builtin_format_code(4), Some("#,##0.00"));
+        assert_eq!(builtin_format_code(14), Some("mm-dd-yy"));
+        assert_eq!(builtin_format_code(22), Some("m/d/yy h:mm"));
+        assert_eq!(
+            builtin_format_code(28),
+            Some("[$-404]e\"年\"m\"月\"d\"日\"")
+        );
+        assert_eq!(
+            builtin_format_code(29),
+            Some("[$-404]e\"年\"m\"月\"d\"日\"")
+        );
+        assert_eq!(builtin_format_code(31), Some("yyyy\"年\"m\"月\"d\"日\""));
+        assert_eq!(builtin_format_code(32), Some("h\"时\"mm\"分\""));
+        assert_eq!(builtin_format_code(33), Some("h\"时\"mm\"分\"ss\"秒\""));
+        assert_eq!(builtin_format_code(34), Some("上午/下午h\"时\"mm\"分\""));
+        assert_eq!(
+            builtin_format_code(35),
+            Some("上午/下午h\"时\"mm\"分\"ss\"秒\"")
+        );
+        assert_eq!(builtin_format_code(50), Some("[$-404]e/m/d"));
+        assert_eq!(
+            builtin_format_code(51),
+            Some("[$-404]e\"年\"m\"月\"d\"日\"")
+        );
+        assert_eq!(builtin_format_code(52), Some("yyyy\"年\"m\"月\""));
+        assert_eq!(builtin_format_code(53), Some("m\"月\"d\"日\""));
+        assert_eq!(builtin_format_code(54), Some("m\"月\"d\"日\""));
+        assert_eq!(builtin_format_code(55), Some("上午/下午h\"时\"mm\"分\""));
+        assert_eq!(
+            builtin_format_code(56),
+            Some("上午/下午h\"时\"mm\"分\"ss\"秒\"")
+        );
+        assert_eq!(builtin_format_code(57), Some("yyyy\"年\"m\"月\""));
+        assert_eq!(builtin_format_code(58), Some("m\"月\"d\"日\""));
+        for id in (0..=22u32).chain(27..=58) {
+            assert!(
+                builtin_format_code(id).is_some(),
+                "id {id} should be a known built-in"
+            );
+        }
+        for id in [23u32, 24, 25, 26, 59, 60, 163, 164, u32::MAX] {
+            assert_eq!(builtin_format_code(id), None, "id {id} is unknown");
+        }
+    }
+
+    #[test]
+    fn date_format_classification_handles_quotes_escapes_and_brackets() {
+        // Escaped double quote inside a quoted literal.
+        assert!(is_date_format_code("\"a\"\"b\"yyyy"));
+        assert!(!is_date_format_code("\"a\"\"b\""));
+        // Unterminated quoted literal is consumed to the end.
+        assert!(!is_date_format_code("\"unterminated"));
+        // Escaped/ignored characters do not contribute tokens.
+        assert!(!is_date_format_code("\\d0"));
+        assert!(!is_date_format_code("_d0"));
+        assert!(!is_date_format_code("*d0"));
+        assert!(is_date_format_code("\\dyyyy"));
+        // Bracket sections: elapsed time marks a time token; colour/condition
+        // sections do not, so a month token can still classify as a date.
+        assert!(!is_date_format_code("[h]"));
+        assert!(!is_date_format_code("[mm]:ss"));
+        assert!(!is_date_format_code("[ss]"));
+        assert!(is_date_format_code("[Red]mm"));
+        assert!(is_date_format_code("[]mm"));
+        assert!(!is_date_format_code("[]"));
+        // A date token wins over a time token, and time wins over month.
+        assert!(is_date_format_code("yyyy hh:mm"));
+        assert!(!is_date_format_code("[h]:mm:ss"));
+    }
 }

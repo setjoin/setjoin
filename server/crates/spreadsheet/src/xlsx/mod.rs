@@ -103,3 +103,73 @@ pub(crate) fn resolve_target(base_dir: &str, target: &str) -> crate::error::Resu
     }
     Ok(parts.join("/"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+
+    #[test]
+    fn canonical_part_shapes_accept_digits_only() {
+        assert!(is_canonical_worksheet_part("xl/worksheets/sheet1.xml"));
+        assert!(is_canonical_worksheet_part("xl/worksheets/sheet12.xml"));
+        assert!(!is_canonical_worksheet_part("xl/worksheets/sheet.xml"));
+        assert!(!is_canonical_worksheet_part("xl/worksheets/sheet1"));
+        assert!(!is_canonical_worksheet_part("xl/worksheets/sheet1.xml.bak"));
+        assert!(!is_canonical_worksheet_part("sheets/sheet1.xml"));
+        assert!(!is_canonical_worksheet_part("xl/worksheets/sheetA.xml"));
+
+        assert!(is_theme_part("xl/theme/theme1.xml"));
+        assert!(is_theme_part("xl/theme/theme12.xml"));
+        assert!(!is_theme_part("xl/theme/theme.xml"));
+        assert!(!is_theme_part("xl/theme/theme1"));
+        assert!(!is_theme_part("theme/theme1.xml"));
+        assert!(!is_theme_part("xl/theme/themeA.xml"));
+    }
+
+    #[test]
+    fn resolve_target_normalizes_segments_and_refuses_escapes() {
+        assert_eq!(
+            resolve_target("xl", "worksheets/sheet1.xml").expect("relative target"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            resolve_target("xl", "/xl/worksheets/sheet1.xml").expect("absolute target"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            resolve_target("", "xl/workbook.xml").expect("root target"),
+            "xl/workbook.xml"
+        );
+        assert_eq!(
+            resolve_target("xl", "./worksheets/./sheet1.xml").expect("dot segments"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            resolve_target("xl", "../workbook.xml").expect("parent inside package"),
+            "workbook.xml"
+        );
+
+        let error = resolve_target("xl", "worksheets\\sheet1.xml")
+            .expect_err("backslashes must be refused");
+        assert!(error.is_unsupported());
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): relationship target \"worksheets\\\\sheet1.xml\" uses backslashes"
+        );
+        let error = resolve_target("", "../escape.xml").expect_err("root escape must be refused");
+        assert_eq!(
+            error,
+            Error::Invalid(
+                "relationship target \"../escape.xml\" escapes the package root".to_owned()
+            )
+        );
+        for empty in ["/", ".", "./", ""] {
+            let error = resolve_target("", empty).expect_err("empty target must be refused");
+            assert_eq!(
+                error,
+                Error::Invalid(format!("relationship target {empty:?} is empty"))
+            );
+        }
+    }
+}

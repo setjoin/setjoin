@@ -139,4 +139,25 @@ mod tests {
         assert!(CellAddr::new(0, 1).is_err());
         assert!(CellAddr::new(1, 0).is_err());
     }
+
+    #[test]
+    fn a1_row_digit_overflow_is_reported_as_invalid() {
+        let error = CellAddr::from_a1("A99999999999999999999")
+            .expect_err("overflowing row digits must be rejected");
+        assert!(error.is_invalid());
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: invalid A1 address \"A99999999999999999999\""
+        );
+        let error = CellAddr::new(1_048_577, 1).expect_err("row beyond grid");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: row 1048577 is outside 1..=1048576"
+        );
+        let error = CellAddr::new(1, 16_385).expect_err("column beyond grid");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: column 16385 is outside 1..=16384"
+        );
+    }
 }

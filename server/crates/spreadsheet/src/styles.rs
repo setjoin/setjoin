@@ -955,4 +955,465 @@ mod tests {
             }
         }
     }
+
+    const FONTS_ONE: &str =
+        "<fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>";
+    const FILLS_TWO: &str = "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>";
+    const BORDERS_ONE: &str =
+        "<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>";
+    const STYLE_XFS_ONE: &str = "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>";
+    const XFS_ONE: &str = "<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>";
+
+    fn style_sheet(body: &str) -> String {
+        format!("<styleSheet xmlns=\"{MAIN_NS}\">{body}</styleSheet>")
+    }
+
+    fn base_style_body() -> String {
+        format!("{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}")
+    }
+
+    #[test]
+    fn parse_rejects_wrong_root_missing_sections_and_empty_containers() {
+        for xml in [
+            "<notStyles/>".to_owned(),
+            "<styleSheet xmlns=\"urn:wrong\"/>".to_owned(),
+        ] {
+            let error = StyleTable::parse(Some(&xml)).expect_err("wrong root must be rejected");
+            assert_eq!(
+                error.to_string(),
+                "invalid spreadsheet package: xl/styles.xml root must be a SpreadsheetML styleSheet"
+            );
+        }
+        let missing_fonts =
+            style_sheet(&format!("{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}"));
+        let missing_fills =
+            style_sheet(&format!("{FONTS_ONE}{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}"));
+        let missing_borders =
+            style_sheet(&format!("{FONTS_ONE}{FILLS_TWO}{STYLE_XFS_ONE}{XFS_ONE}"));
+        let missing_style_xfs =
+            style_sheet(&format!("{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}{XFS_ONE}"));
+        let missing_xfs = style_sheet(&format!(
+            "{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}"
+        ));
+        for (xml, expected) in [
+            (missing_fonts, "xl/styles.xml is missing <fonts>"),
+            (missing_fills, "xl/styles.xml is missing <fills>"),
+            (missing_borders, "xl/styles.xml is missing <borders>"),
+            (missing_style_xfs, "xl/styles.xml is missing <cellStyleXfs>"),
+            (missing_xfs, "xl/styles.xml is missing <cellXfs>"),
+        ] {
+            let error = StyleTable::parse(Some(&xml)).expect_err(expected);
+            assert!(error.is_invalid());
+            assert_eq!(
+                error.to_string(),
+                format!("invalid spreadsheet package: {expected}")
+            );
+        }
+
+        let empty_containers = [
+            format!("<fonts count=\"0\"/>{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}"),
+            format!("{FONTS_ONE}<fills count=\"0\"/>{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}"),
+            format!("{FONTS_ONE}{FILLS_TWO}<borders count=\"0\"/>{STYLE_XFS_ONE}{XFS_ONE}"),
+            format!("{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}<cellStyleXfs count=\"0\"/>{XFS_ONE}"),
+        ];
+        for body in empty_containers {
+            let error = StyleTable::parse(Some(&style_sheet(&body))).expect_err("empty container");
+            assert_eq!(
+                error.to_string(),
+                "invalid spreadsheet package: xl/styles.xml must define at least one font, fill, border and cellStyleXf"
+            );
+        }
+        let no_xf = style_sheet(&format!(
+            "{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}<cellXfs count=\"0\"></cellXfs>"
+        ));
+        let error = StyleTable::parse(Some(&no_xf)).expect_err("empty cellXfs");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: xl/styles.xml must define at least one cellXf"
+        );
+    }
+
+    #[test]
+    fn parse_handles_num_format_font_fill_and_alignment_variants() {
+        let num_fmts = concat!(
+            "<numFmts count=\"4\">",
+            "<numFmt numFmtId=\"164\" formatCode=\"0.0\"/>",
+            "<foo/>",
+            "<numFmt numFmtId=\"164\" formatCode=\"0.0\"/>",
+            "<numFmt numFmtId=\"165\" formatCode=\"0.00\"/>",
+            "</numFmts>"
+        );
+        let fonts = concat!(
+            "<fonts count=\"5\">",
+            "<font><b val=\"0\"/><i val=\"true\"/><u val=\"none\"/><sz val=\"12.5\"/>",
+            "<name val=\"Arial\"/><color rgb=\"FF00FF00\"/></font>",
+            "<font><b/><i/><u val=\"double\"/><sz val=\"0\"/><color rgb=\"nothex\"/></font>",
+            "<font><u/><sz val=\"bogus\"/><color indexed=\"1\"/></font>",
+            "<font><strike/><scheme val=\"minor\"/><foo/></font>",
+            "<font><sz val=\"11\"/><name val=\"Calibri\"/></font>",
+            "<foo/>",
+            "</fonts>"
+        );
+        let fills = concat!(
+            "<fills count=\"7\">",
+            "<fill><patternFill patternType=\"none\"/></fill>",
+            "<fill><foo/></fill>",
+            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFF0000\"/></patternFill></fill>",
+            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"bad\"/></patternFill></fill>",
+            "<fill><patternFill patternType=\"solid\"/></fill>",
+            "<fill><patternFill patternType=\"none\"><fgColor rgb=\"FF00FF00\"/></patternFill></fill>",
+            "<fill><gradientFill/></fill>",
+            "<foo/>",
+            "</fills>"
+        );
+        let xfs = concat!(
+            "<cellXfs count=\"4\">",
+            "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\">",
+            "<protection locked=\"1\"/>",
+            "<alignment horizontal=\"center\" vertical=\"top\" wrapText=\"true\"/>",
+            "</xf>",
+            "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"2\" borderId=\"0\" xfId=\"0\">",
+            "<alignment horizontal=\"bogus\" vertical=\"bogus\" wrapText=\"maybe\"/>",
+            "</xf>",
+            "<foo/>",
+            "<xf numFmtId=\"165\" fontId=\"1\" fillId=\"3\" borderId=\"0\" xfId=\"0\"/>",
+            "</cellXfs>"
+        );
+        let xml = style_sheet(&format!(
+            "{num_fmts}{fonts}{fills}{BORDERS_ONE}{STYLE_XFS_ONE}{xfs}"
+        ));
+        let table = StyleTable::parse(Some(&xml)).expect("styles should parse");
+        assert_eq!(table.len(), 3);
+        let first = table.format(0).expect("first format");
+        assert!(!first.bold);
+        assert!(first.italic);
+        assert!(!first.underline);
+        assert_eq!(first.horizontal, Some(HorizontalAlignment::Center));
+        assert_eq!(first.vertical, Some(VerticalAlignment::Top));
+        assert!(first.wrap_text);
+        let second = table.format(1).expect("second format");
+        assert_eq!(second.number_format, "0.0");
+        assert_eq!(second.fill_color, Some(Rgb::new(255, 0, 0)));
+        assert_eq!(second.horizontal, None);
+        assert_eq!(second.vertical, None);
+        assert!(!second.wrap_text);
+        let third = table.format(2).expect("third format");
+        assert_eq!(third.number_format, "0.00");
+        assert_eq!(third.font_name, None);
+        assert_eq!(third.font_color, None);
+        // Direct helper checks for false/unknown booleans.
+        assert_eq!(parse_bool("0"), Some(false));
+        assert_eq!(parse_bool(" off "), Some(false));
+        assert_eq!(parse_bool("maybe"), None);
+        assert_eq!(parse_bool(" TRUE "), Some(true));
+        // Out-of-range style indices resolve as non-date and no format.
+        assert!(!table.is_date_style(Some(99)));
+        assert!(!table.is_date_style(None));
+        assert_eq!(table.format(99), None);
+    }
+
+    #[test]
+    fn parse_rejects_invalid_num_formats_and_xf_references() {
+        let cases = [
+            (
+                "<numFmts count=\"1\"><numFmt formatCode=\"0\"/></numFmts>",
+                "invalid spreadsheet package: numFmt without numFmtId",
+            ),
+            (
+                "<numFmts count=\"1\"><numFmt numFmtId=\"164\"/></numFmts>",
+                "invalid spreadsheet package: numFmt without formatCode",
+            ),
+            (
+                "<numFmts count=\"1\"><numFmt numFmtId=\"abc\" formatCode=\"0\"/></numFmts>",
+                "invalid spreadsheet package: invalid numFmtId value \"abc\" in styles.xml",
+            ),
+            (
+                "<numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"0\"/><numFmt numFmtId=\"164\" formatCode=\"0.0\"/></numFmts>",
+                "invalid spreadsheet package: numFmtId 164 is defined twice with different format codes",
+            ),
+        ];
+        for (extra, expected) in cases {
+            let xml = style_sheet(&format!("{extra}{}", base_style_body()));
+            let error = StyleTable::parse(Some(&xml)).expect_err(expected);
+            assert_eq!(error.to_string(), expected);
+        }
+
+        let bad_font_ref = style_sheet(&format!(
+            "{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"9\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs>"
+        ));
+        let error = StyleTable::parse(Some(&bad_font_ref)).expect_err("missing font reference");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: xl/styles.xml cellXf references a missing font, fill, border or style xf"
+        );
+        let bad_xf_id = style_sheet(&format!(
+            "{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}<cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"9\"/></cellXfs>"
+        ));
+        let error = StyleTable::parse(Some(&bad_xf_id)).expect_err("missing style xf reference");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: xl/styles.xml cellXf references a missing font, fill, border or style xf"
+        );
+    }
+
+    #[test]
+    fn register_format_reuses_fonts_fills_and_supports_prefixed_roots() {
+        let source = style_sheet(&format!(
+            "{FONTS_ONE}<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFF0000\"/></patternFill></fill></fills>{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}"
+        ));
+        let mut table = StyleTable::parse(Some(&source)).expect("styles");
+        let reused_font = table
+            .register_format(
+                &CellFormat::general()
+                    .with_font_name("Calibri")
+                    .with_font_size(11.0),
+            )
+            .expect("reuse font");
+        assert!(
+            table.added_fonts.is_empty(),
+            "matching existing font must be reused"
+        );
+        assert_eq!(
+            table
+                .format(reused_font)
+                .and_then(|format| format.font_name),
+            Some("Calibri".to_owned())
+        );
+        let reused_fill = table
+            .register_format(&CellFormat::general().with_fill_color(Rgb::new(255, 0, 0)))
+            .expect("reuse fill");
+        assert!(
+            table.added_fills.is_empty(),
+            "matching existing fill must be reused"
+        );
+        assert_eq!(
+            table
+                .format(reused_fill)
+                .and_then(|format| format.fill_color),
+            Some(Rgb::new(255, 0, 0))
+        );
+        let again = table
+            .register_format(
+                &CellFormat::general()
+                    .with_font_name("Calibri")
+                    .with_font_size(11.0),
+            )
+            .expect("cached format");
+        assert_eq!(again, reused_font);
+
+        let prefixed = concat!(
+            "<ns:styleSheet xmlns:ns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+            "<ns:fonts count=\"1\"><ns:font><ns:sz val=\"11\"/><ns:name val=\"Calibri\"/></ns:font></ns:fonts>",
+            "<ns:fills count=\"1\"><ns:fill><ns:patternFill patternType=\"none\"/></ns:fill></ns:fills>",
+            "<ns:borders count=\"1\"><ns:border><ns:left/><ns:right/><ns:top/><ns:bottom/><ns:diagonal/></ns:border></ns:borders>",
+            "<ns:cellStyleXfs count=\"1\"><ns:xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></ns:cellStyleXfs>",
+            "<ns:cellXfs count=\"1\"><ns:xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></ns:cellXfs>",
+            "</ns:styleSheet>"
+        );
+        let mut table = StyleTable::parse(Some(prefixed)).expect("prefixed styles parse");
+        assert_eq!(table.prefix, "ns");
+        let format = CellFormat::general()
+            .with_number_format("0.000")
+            .with_bold()
+            .with_italic()
+            .with_underline()
+            .with_font_size(12.5)
+            .with_font_name("Arial")
+            .with_font_color(Rgb::new(1, 2, 3))
+            .with_fill_color(Rgb::new(4, 5, 6))
+            .with_horizontal(HorizontalAlignment::Right)
+            .with_vertical(VerticalAlignment::Bottom)
+            .with_wrap_text();
+        let index = table.register_format(&format).expect("register format");
+        assert_eq!(table.format(index), Some(format));
+        let rendered = table.render().expect("render");
+        assert!(rendered.contains("<ns:numFmts count=\"1\">"));
+        assert!(rendered.contains("<ns:font><ns:b val=\"1\"/><ns:i val=\"1\"/>"));
+        assert!(rendered.contains("<ns:sz val=\"12.5\"/>"));
+        assert!(rendered.contains("<ns:fill><ns:patternFill patternType=\"solid\">"));
+        assert!(rendered
+            .contains("<ns:alignment horizontal=\"right\" vertical=\"bottom\" wrapText=\"1\"/>"));
+        assert!(parse_xml(&rendered, "rendered styles").is_ok());
+    }
+
+    #[test]
+    fn derive_number_format_covers_reuse_defaults_and_invalid_fragments() {
+        let mut table = StyleTable::parse(None).expect("skeleton");
+        let date = table
+            .register_format(&CellFormat::number_format("yyyy-mm-dd"))
+            .expect("date format");
+        assert_eq!(
+            table.derive_number_format(Some(date), "yyyy-mm-dd"),
+            Ok(date)
+        );
+        let error = table
+            .derive_number_format(Some(99), "0.00")
+            .expect_err("missing base style");
+        assert_eq!(
+            error.to_string(),
+            "spreadsheet edit conflict: style index 99 does not exist"
+        );
+        table.raw_xfs[0] = "xf".to_owned();
+        let error = table
+            .derive_number_format(Some(0), "0.00")
+            .expect_err("invalid xf fragment");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: invalid xf fragment in style table"
+        );
+        let error = table.xf_xml(99).expect_err("missing added xf must fail");
+        assert_eq!(
+            error.to_string(),
+            "spreadsheet edit conflict: style index 99 does not exist"
+        );
+
+        let mut table = StyleTable::parse(None).expect("skeleton");
+        table.num_fmts.insert(u32::MAX, "exhausted".to_owned());
+        let error = table
+            .derive_number_format(None, "0.000")
+            .expect_err("id space exhausted");
+        assert_eq!(
+            error.to_string(),
+            "spreadsheet edit conflict: number format id space is exhausted"
+        );
+
+        let custom = style_sheet(&format!(
+            "<numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"0.0\"/></numFmts><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}<cellXfs count=\"1\"><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs>"
+        ));
+        let mut table = StyleTable::parse(Some(&custom)).expect("custom styles");
+        let index = table
+            .derive_number_format(None, "0.0")
+            .expect("reuse existing custom format");
+        assert_eq!(
+            table.format(index).map(|format| format.number_format),
+            Some("0.0".to_owned())
+        );
+        let general = table
+            .derive_number_format(Some(0), "General")
+            .expect("derive General");
+        assert_eq!(
+            table.format(general).map(|format| format.number_format),
+            Some("General".to_owned())
+        );
+        let rendered = table.render().expect("render derived style");
+        assert!(parse_xml(&rendered, "rendered").is_ok());
+    }
+
+    #[test]
+    fn render_reports_missing_containers_and_edits_existing_num_formats() {
+        let skeleton = StyleTable::parse(None).expect("skeleton");
+        let without_fonts = skeleton.raw.replace(FONTS_ONE, "");
+        let without_fills = skeleton.raw.replace(FILLS_TWO, "");
+        let without_xfs = skeleton.raw.replace(XFS_ONE, "");
+        for (raw, expected) in [
+            (without_fonts, "xl/styles.xml is missing <fonts>"),
+            (without_fills, "xl/styles.xml is missing <fills>"),
+            (without_xfs, "xl/styles.xml is missing <cellXfs>"),
+        ] {
+            let mut table = skeleton.clone();
+            table.raw = raw;
+            table.modified = true;
+            let error = table.render().expect_err(expected);
+            assert_eq!(
+                error.to_string(),
+                format!("invalid spreadsheet package: {expected}")
+            );
+        }
+
+        let source = style_sheet(&format!(
+            "<numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"0.0\"/></numFmts>{FONTS_ONE}{FILLS_TWO}{BORDERS_ONE}{STYLE_XFS_ONE}{XFS_ONE}"
+        ));
+        let mut table = StyleTable::parse(Some(&source)).expect("styles");
+        table
+            .register_format(&CellFormat::number_format("0.000"))
+            .expect("custom num fmt");
+        let rendered = table.render().expect("render update");
+        assert!(rendered.contains("<numFmts count=\"2\">"));
+        assert!(rendered.contains("formatCode=\"0.0\""));
+        assert!(rendered.contains("formatCode=\"0.000\""));
+
+        let mut table = StyleTable::parse(None).expect("skeleton");
+        table
+            .register_format(
+                &CellFormat::general()
+                    .with_number_format("0.000")
+                    .with_bold()
+                    .with_fill_color(Rgb::new(0x10, 0x20, 0x30)),
+            )
+            .expect("bold fill");
+        let rendered = table.render().expect("render additions");
+        let num_fmts = rendered.find("<numFmts").expect("numFmts inserted");
+        let fonts = rendered.find("<fonts").expect("fonts present");
+        assert!(num_fmts < fonts);
+        assert!(rendered.contains("formatCode=\"0.000\""));
+        assert!(rendered.contains("<fonts count=\"2\">"));
+        assert!(rendered.contains("<fills count=\"3\">"));
+        assert!(rendered.contains("patternType=\"solid\""));
+    }
+
+    #[test]
+    fn push_container_edit_covers_self_closing_closed_and_error_shapes() {
+        let table = StyleTable::parse(None).expect("skeleton");
+
+        let mut edits = Vec::new();
+        let error = table
+            .push_container_edit("not-a-tag", 0, 3, 1, &["<font/>".to_owned()], &mut edits)
+            .expect_err("invalid tag");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: xl/styles.xml container has an invalid tag"
+        );
+
+        let raw = "<fonts count=\"1\"></fonts>";
+        edits.clear();
+        let error = table
+            .push_container_edit(
+                raw,
+                0,
+                raw.len() + 10,
+                2,
+                &["<font/>".to_owned()],
+                &mut edits,
+            )
+            .expect_err("range error");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: xl/styles.xml container range error"
+        );
+
+        let raw = "<fonts count=\"1\">";
+        edits.clear();
+        let error = table
+            .push_container_edit(raw, 0, raw.len(), 2, &["<font/>".to_owned()], &mut edits)
+            .expect_err("missing closing tag");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: xl/styles.xml container has no closing tag"
+        );
+
+        let raw = "<fonts count=\"1\"/>";
+        edits.clear();
+        table
+            .push_container_edit(raw, 0, raw.len(), 2, &["<font/>".to_owned()], &mut edits)
+            .expect("self-closing container");
+        assert_eq!(
+            edits,
+            vec![(
+                0,
+                raw.len(),
+                "<fonts count=\"2\"><font/></fonts>".to_owned()
+            )]
+        );
+
+        let raw = "<fonts count=\"1\"><font/></fonts>";
+        edits.clear();
+        table
+            .push_container_edit(raw, 0, raw.len(), 2, &["<font/>".to_owned()], &mut edits)
+            .expect("closed container");
+        assert_eq!(edits.len(), 2);
+        let open_len = "<fonts count=\"1\">".len();
+        assert_eq!(edits[0], (0, open_len, "<fonts count=\"2\">".to_owned()));
+        let insert_at = raw.rfind("</").expect("closing tag");
+        assert_eq!(edits[1], (insert_at, insert_at, "<font/>".to_owned()));
+    }
 }

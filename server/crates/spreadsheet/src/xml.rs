@@ -302,4 +302,79 @@ mod tests {
             assert_eq!(leaf_text(root, "test").unwrap_or_default(), text);
         }
     }
+
+    #[test]
+    fn escape_attr_escapes_every_special_character() {
+        assert_eq!(
+            escape_attr("&<>\"\n\r\tplain"),
+            "&amp;&lt;&gt;&quot;&#10;&#13;&#9;plain"
+        );
+        assert_eq!(escape_text("&<>\r"), "&amp;&lt;&gt;&#13;");
+    }
+
+    #[test]
+    fn attr_span_reports_malformed_tags_and_supports_whitespace() {
+        assert_eq!(attr_span("no-tag", "x"), None);
+        assert_eq!(attr_span("", "x"), None);
+        assert_eq!(attr_span("<xf foo>", "foo"), None);
+        assert_eq!(attr_span("<xf foo=bar>", "foo"), None);
+        assert_eq!(attr_span("<xf foo=\"unterminated", "foo"), None);
+        assert_eq!(
+            attr_span("<xf foo = \"1\">", "foo"),
+            Some((3, 13)),
+            "whitespace around = is part of the attribute span"
+        );
+        assert_eq!(set_attr("<xf foo = \"1\">", "foo", "2"), "<xf foo=\"2\">");
+        assert_eq!(remove_attr("<xf foo = '1'></xf>", "foo"), "<xf></xf>");
+        assert_eq!(remove_attr("no-tag", "x"), "no-tag");
+    }
+
+    #[test]
+    fn start_tag_slice_rejects_non_tags_and_unterminated_tags() {
+        assert_eq!(start_tag_slice("abc", 0), None);
+        assert_eq!(start_tag_slice("", 0), None);
+        assert_eq!(start_tag_slice("<abc", 0), None);
+        assert_eq!(start_tag_slice("<abc>", 0), Some("<abc>"));
+        assert_eq!(
+            start_tag_slice("<x a=\">\" b='<'>", 0),
+            Some("<x a=\">\" b='<'>")
+        );
+    }
+
+    #[test]
+    fn leaf_text_rejects_nested_elements() {
+        let document = parse_xml("<a><b/>text</a>", "test").expect("valid xml");
+        let error =
+            leaf_text(document.root_element(), "ctx").expect_err("nested element must be rejected");
+        assert!(error.is_unsupported());
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: nested element <b> is not supported"
+        );
+        let document = parse_xml("<a>plain<!--c--><?pi x?></a>", "test").expect("valid xml");
+        assert_eq!(
+            leaf_text(document.root_element(), "ctx").expect("text"),
+            "plain"
+        );
+    }
+
+    #[test]
+    fn strip_attr_in_elements_handles_non_tags_and_unterminated_tags() {
+        assert_eq!(
+            strip_attr_in_elements("plain text", "row", "ht"),
+            "plain text"
+        );
+        assert_eq!(
+            strip_attr_in_elements("prefix <row", "row", "ht"),
+            "prefix <row"
+        );
+        assert_eq!(
+            strip_attr_in_elements(
+                "<sheetViews><sheetView tabSelected=\"1\"/></sheetViews>",
+                "sheetView",
+                "tabSelected"
+            ),
+            "<sheetViews><sheetView/></sheetViews>"
+        );
+    }
 }

@@ -1722,3 +1722,1761 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         full_calc_on_load,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    use crate::format::CellFormat;
+    use crate::styles::StyleTable;
+
+    use super::super::CONTENT_TYPE_WORKSHEET;
+
+    fn rels(inner: &str) -> String {
+        format!("<?xml version=\"1.0\"?><Relationships xmlns=\"{REL_NS}\">{inner}</Relationships>")
+    }
+
+    fn relationship(id: &str, rel_type: &str, target: &str) -> String {
+        format!("<Relationship Id=\"{id}\" Type=\"{rel_type}\" Target=\"{target}\"/>")
+    }
+
+    fn content_types(inner: &str) -> String {
+        format!("<?xml version=\"1.0\"?><Types xmlns=\"{CONTENT_TYPES_NS}\">{inner}</Types>")
+    }
+
+    fn main_xml(inner: &str) -> String {
+        format!("<root xmlns=\"{MAIN_NS}\">{inner}</root>")
+    }
+
+    fn workbook_xml(body: &str) -> String {
+        format!("<workbook xmlns=\"{MAIN_NS}\" xmlns:r=\"{OFFICE_REL_NS}\">{body}</workbook>")
+    }
+
+    fn worksheet_xml(body: &str) -> String {
+        format!("<worksheet xmlns=\"{MAIN_NS}\">{body}</worksheet>")
+    }
+
+    fn worksheet_rows(rows: &str) -> String {
+        worksheet_xml(&format!("<sheetData>{rows}</sheetData>"))
+    }
+
+    fn minimal_entries() -> BTreeMap<String, Vec<u8>> {
+        let mut entries = BTreeMap::new();
+        let content_types = content_types(&format!(
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"{CONTENT_TYPE_WORKBOOK}\"/>\
+             <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"{CONTENT_TYPE_WORKSHEET}\"/>"
+        ));
+        let root_rels = rels(&relationship(
+            "rId1",
+            REL_TYPE_OFFICE_DOCUMENT,
+            "xl/workbook.xml",
+        ));
+        let workbook =
+            workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>");
+        let workbook_rels = rels(&relationship(
+            "rId1",
+            REL_TYPE_WORKSHEET,
+            "worksheets/sheet1.xml",
+        ));
+        let sheet = worksheet_xml(
+            "<sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Hello</t></is></c></row></sheetData>",
+        );
+        entries.insert(CONTENT_TYPES_PART.to_owned(), content_types.into_bytes());
+        entries.insert(ROOT_RELS_PART.to_owned(), root_rels.into_bytes());
+        entries.insert(WORKBOOK_PART.to_owned(), workbook.into_bytes());
+        entries.insert(WORKBOOK_RELS_PART.to_owned(), workbook_rels.into_bytes());
+        entries.insert("xl/worksheets/sheet1.xml".to_owned(), sheet.into_bytes());
+        entries
+    }
+
+    fn zip_map(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+        let options = SimpleFileOptions::DEFAULT
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            writer
+                .start_file(name.as_str(), options)
+                .expect("start file");
+            writer.write_all(data).expect("write entry");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    fn package_with_part(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut entries = minimal_entries();
+        entries.insert(name.to_owned(), data.to_vec());
+        zip_map(&entries)
+    }
+
+    fn replace_text(
+        entries: &BTreeMap<String, Vec<u8>>,
+        name: &str,
+        text: &str,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let mut updated = entries.clone();
+        updated.insert(name.to_owned(), text.as_bytes().to_vec());
+        updated
+    }
+
+    fn forge_encrypted_flag(zip: &[u8], target: &str) -> Vec<u8> {
+        const CENTRAL: &[u8; 4] = b"PK\x01\x02";
+        const LOCAL: &[u8; 4] = b"PK\x03\x04";
+        let mut forged = zip.to_vec();
+        let mut start = 0usize;
+        while start + 46 <= forged.len() {
+            if &forged[start..start + 4] == CENTRAL {
+                let name_len =
+                    u16::from_le_bytes([forged[start + 28], forged[start + 29]]) as usize;
+                let name_start = start + 46;
+                if name_start + name_len <= forged.len()
+                    && &forged[name_start..name_start + name_len] == target.as_bytes()
+                {
+                    forged[start + 8] |= 1;
+                    let local_offset = u32::from_le_bytes([
+                        forged[start + 42],
+                        forged[start + 43],
+                        forged[start + 44],
+                        forged[start + 45],
+                    ]) as usize;
+                    assert!(
+                        local_offset + 8 <= forged.len()
+                            && &forged[local_offset..local_offset + 4] == LOCAL,
+                        "local header for {target}"
+                    );
+                    forged[local_offset + 6] |= 1;
+                    return forged;
+                }
+            }
+            start += 1;
+        }
+        panic!("central directory entry for {target} not found");
+    }
+
+    fn parse_sheet_with_styles(
+        xml: &str,
+        styles: &StyleTable,
+        limits: &Limits,
+    ) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
+        let sheet_names = vec!["First".to_owned(), "Second".to_owned()];
+        let shared_strings = vec!["Alpha".to_owned(), "Beta".to_owned()];
+        let mut total_cells = 0usize;
+        parse_sheet(
+            "xl/worksheets/sheet1.xml",
+            xml,
+            &sheet_names,
+            &shared_strings,
+            styles,
+            limits,
+            &mut total_cells,
+        )
+    }
+
+    fn parse_sheet_xml(xml: &str) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
+        let styles = StyleTable::parse(None).expect("skeleton styles");
+        parse_sheet_with_styles(xml, &styles, &Limits::default())
+    }
+
+    fn parse_formula_cache_xml(xml: &str, cell_type: Option<&str>) -> Result<Option<CellValue>> {
+        let document = parse_xml(xml, "cache").expect("cache xml");
+        parse_formula_cache(document.root_element(), cell_type, "p")
+    }
+
+    fn worksheet_rels_map() -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        map.insert("rId1".to_owned(), "xl/worksheets/sheet1.xml".to_owned());
+        map.insert("rId2".to_owned(), "xl/worksheets/sheet2.xml".to_owned());
+        map.insert("rId3".to_owned(), "xl/worksheets/sheet3.xml".to_owned());
+        map
+    }
+
+    fn parse_book(xml: &str) -> Result<(WorkbookMeta, Vec<RawSheet>, usize)> {
+        parse_workbook_xml(xml, &worksheet_rels_map(), &Limits::default())
+    }
+
+    fn parse_workbook_rels_error(xml: &str) -> Error {
+        match parse_workbook_rels(xml) {
+            Ok(_) => panic!("expected workbook rels error for {xml}"),
+            Err(error) => error,
+        }
+    }
+
+    fn parse_root_rels_error(xml: &str) -> Error {
+        match parse_root_rels(xml) {
+            Ok(_) => panic!("expected root rels error for {xml}"),
+            Err(error) => error,
+        }
+    }
+
+    fn parse_book_error(xml: &str) -> Error {
+        match parse_book(xml) {
+            Ok(_) => panic!("expected workbook error for {xml}"),
+            Err(error) => error,
+        }
+    }
+
+    fn assert_error(error: &Error, expected: &str) {
+        let rendered = error.to_string();
+        let expected_full = if expected.starts_with("invalid spreadsheet package: ")
+            || expected.starts_with("unsupported spreadsheet content (keep the original): ")
+            || expected.starts_with("spreadsheet limit exceeded: ")
+            || expected.starts_with("spreadsheet edit conflict: ")
+            || expected.starts_with("spreadsheet I/O error: ")
+        {
+            expected.to_owned()
+        } else {
+            let prefix = match error {
+                Error::Invalid(_) => "invalid spreadsheet package: ",
+                Error::Unsupported(_) => "unsupported spreadsheet content (keep the original): ",
+                Error::LimitExceeded(_) => "spreadsheet limit exceeded: ",
+                Error::Conflict(_) => "spreadsheet edit conflict: ",
+                Error::Io(_) => "spreadsheet I/O error: ",
+            };
+            format!("{prefix}{expected}")
+        };
+        assert_eq!(rendered, expected_full);
+    }
+
+    #[test]
+    fn small_parsing_helpers_validate_primitives() {
+        assert_eq!(parse_u32_text(" 42 ", "ctx").expect("u32"), 42);
+        let error = parse_u32_text("abc", "ctx").expect_err("bad u32");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: ctx: invalid unsigned integer \"abc\""
+        );
+        assert!(!parse_bool_cell("0", "ctx").expect("bool"));
+        assert!(parse_bool_cell(" 1 ", "ctx").expect("bool"));
+        let error = parse_bool_cell("2", "ctx").expect_err("bad bool cell");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: ctx: boolean cell value \"2\" is not 0 or 1"
+        );
+        for value in ["1", "true", "on", " TRUE "] {
+            assert_eq!(parse_bool_attr(value), Some(true), "{value}");
+        }
+        for value in ["0", "false", "off", " Off "] {
+            assert_eq!(parse_bool_attr(value), Some(false), "{value}");
+        }
+        assert_eq!(parse_bool_attr("maybe"), None);
+
+        let document = parse_xml("<x:foo xmlns:x=\"urn:x\"/>", "test").expect("xml");
+        let error =
+            require_main_element(document.root_element(), "part").expect_err("wrong namespace");
+        assert!(error.is_unsupported());
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): part: element <foo> is in an unsupported namespace"
+        );
+
+        let document = parse_xml(
+            "<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>",
+            "test",
+        )
+        .expect("xml");
+        let root = document.root_element();
+        let error =
+            ensure_unprefixed_root("", root, "worksheet", "part").expect_err("invalid root tag");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: part: invalid root tag"
+        );
+        let error = ensure_unprefixed_root(
+            "<x:worksheet xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>",
+            root,
+            "worksheet",
+            "part",
+        )
+        .expect_err("prefixed root");
+        assert!(error.is_unsupported());
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): part: prefixed or non-canonical root <x:worksheet> is not supported"
+        );
+
+        let document = parse_xml(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" foo=\"1\"/>",
+            "test",
+        )
+        .expect("xml");
+        let error =
+            preserve_root_attrs(document.root_element(), "part").expect_err("unprefixed root attr");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): part: unexpected unprefixed root attribute \"foo\""
+        );
+        let document = parse_xml(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xml:lang=\"en\"/>",
+            "test",
+        )
+        .expect("xml");
+        let attrs = preserve_root_attrs(document.root_element(), "part").expect("root attrs");
+        assert!(attrs.contains(&("xml:lang".to_owned(), "en".to_owned())));
+        assert!(attrs.contains(&("xmlns".to_owned(), MAIN_NS.to_owned())));
+
+        let mut parts = BTreeMap::new();
+        let error = read_part_utf8(&parts, "missing.xml").expect_err("missing part");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: missing required package part missing.xml"
+        );
+        parts.insert("bad.xml".to_owned(), vec![0xFF, 0xFE]);
+        let error = read_part_utf8(&parts, "bad.xml").expect_err("non-utf8 part");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: package part bad.xml is not valid UTF-8"
+        );
+
+        let document = parse_xml("<a foo=\"1\"/>", "test").expect("xml");
+        let error =
+            check_no_unqualified_attrs(document.root_element(), "ctx").expect_err("unexpected");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: unexpected attribute \"foo\""
+        );
+        let document = parse_xml("<a/>", "test").expect("xml");
+        assert!(check_no_unqualified_attrs(document.root_element(), "ctx").is_ok());
+
+        let document = parse_xml("<a foo=\"1\"/>", "test").expect("xml");
+        let error = check_no_attrs(document.root_element(), "ctx").expect_err("unexpected");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: unexpected attribute \"foo\""
+        );
+        let document = parse_xml("<a/>", "test").expect("xml");
+        assert!(check_no_attrs(document.root_element(), "ctx").is_ok());
+    }
+
+    #[test]
+    fn workbook_rels_accepts_supported_shapes_and_reports_errors() {
+        let valid = rels(&format!(
+            "{}{}{}{}",
+            relationship("rId1", REL_TYPE_WORKSHEET, "worksheets/sheet1.xml")
+                .replace("/>", " TargetMode=\"Internal\"/>"),
+            relationship("rId2", REL_TYPE_STYLES, "styles.xml"),
+            relationship("rId3", REL_TYPE_SHARED_STRINGS, "sharedStrings.xml"),
+            relationship("rId4", REL_TYPE_THEME, "theme/theme1.xml"),
+        ));
+        let parsed = parse_workbook_rels(&valid).unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(
+            parsed.worksheets.get("rId1").map(String::as_str),
+            Some("xl/worksheets/sheet1.xml")
+        );
+        assert_eq!(
+            parsed.styles,
+            Some(("rId2".to_owned(), STYLES_PART.to_owned()))
+        );
+        assert_eq!(
+            parsed.shared_strings,
+            Some(("rId3".to_owned(), SHARED_STRINGS_PART.to_owned()))
+        );
+        assert_eq!(
+            parsed.themes,
+            vec![("rId4".to_owned(), "xl/theme/theme1.xml".to_owned())]
+        );
+
+        let cases = [
+            (
+                "<Foo xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"
+                    .to_owned(),
+                format!("{WORKBOOK_RELS_PART}: root must be a package Relationships element"),
+                false,
+            ),
+            (
+                rels("<foo/>"),
+                format!("{WORKBOOK_RELS_PART}: unexpected relationship child <foo>"),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "<Relationship Type=\"{REL_TYPE_WORKSHEET}\" Target=\"worksheets/sheet1.xml\"/>"
+                )),
+                format!("{WORKBOOK_RELS_PART}: Relationship without Id"),
+                false,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_WORKSHEET, "worksheets/sheet1.xml"),
+                    relationship("rId1", REL_TYPE_STYLES, "styles.xml")
+                )),
+                format!("{WORKBOOK_RELS_PART}: duplicate relationship id \"rId1\""),
+                false,
+            ),
+            (
+                rels("<Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/>"),
+                format!("{WORKBOOK_RELS_PART}: Relationship without Type"),
+                false,
+            ),
+            (
+                rels(&format!(
+                    "<Relationship Id=\"rId1\" Type=\"{REL_TYPE_WORKSHEET}\"/>"
+                )),
+                format!("{WORKBOOK_RELS_PART}: Relationship without Target"),
+                false,
+            ),
+            (
+                rels(
+                    "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\" TargetMode=\"External\"/>",
+                ),
+                format!("{WORKBOOK_RELS_PART}: external relationship \"rId1\" is not supported"),
+                true,
+            ),
+            (
+                rels(&relationship(
+                    "rId1",
+                    REL_TYPE_WORKSHEET,
+                    "worksheets/custom.xml",
+                )),
+                format!(
+                    "{WORKBOOK_RELS_PART}: non-canonical worksheet part \"xl/worksheets/custom.xml\" is not supported"
+                ),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_WORKSHEET, "worksheets/sheet1.xml"),
+                    relationship("rId2", REL_TYPE_WORKSHEET, "worksheets/sheet1.xml")
+                )),
+                format!(
+                    "{WORKBOOK_RELS_PART}: worksheet part \"xl/worksheets/sheet1.xml\" is referenced twice"
+                ),
+                false,
+            ),
+            (
+                rels(&relationship("rId1", REL_TYPE_STYLES, "styles/custom.xml")),
+                format!(
+                    "{WORKBOOK_RELS_PART}: non-canonical styles part \"xl/styles/custom.xml\""
+                ),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_STYLES, "styles.xml"),
+                    relationship("rId2", REL_TYPE_STYLES, "styles.xml")
+                )),
+                format!("{WORKBOOK_RELS_PART}: duplicate styles relationship"),
+                false,
+            ),
+            (
+                rels(&relationship(
+                    "rId1",
+                    REL_TYPE_SHARED_STRINGS,
+                    "shared/custom.xml",
+                )),
+                format!(
+                    "{WORKBOOK_RELS_PART}: non-canonical sharedStrings part \"xl/shared/custom.xml\""
+                ),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_SHARED_STRINGS, "sharedStrings.xml"),
+                    relationship("rId2", REL_TYPE_SHARED_STRINGS, "sharedStrings.xml")
+                )),
+                format!("{WORKBOOK_RELS_PART}: duplicate sharedStrings relationship"),
+                false,
+            ),
+            (
+                rels(&relationship("rId1", REL_TYPE_THEME, "theme/custom.xml")),
+                format!(
+                    "{WORKBOOK_RELS_PART}: non-canonical theme part \"xl/theme/custom.xml\""
+                ),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_THEME, "theme/theme1.xml"),
+                    relationship("rId2", REL_TYPE_THEME, "theme/theme1.xml")
+                )),
+                format!(
+                    "{WORKBOOK_RELS_PART}: duplicate theme part \"xl/theme/theme1.xml\""
+                ),
+                false,
+            ),
+            (
+                rels(&relationship(
+                    "rId1",
+                    "http://example.com/drawing",
+                    "drawings/drawing1.xml",
+                )),
+                format!(
+                    "{WORKBOOK_RELS_PART}: workbook relationship type \"http://example.com/drawing\" is outside the supported profile"
+                ),
+                true,
+            ),
+        ];
+        for (xml, expected, unsupported) in cases {
+            let error = parse_workbook_rels_error(&xml);
+            assert_error(&error, &expected);
+            assert_eq!(error.is_unsupported(), unsupported, "{expected}");
+        }
+    }
+
+    #[test]
+    fn root_rels_validates_structure_and_targets() {
+        let valid = rels(&format!(
+            "{}{}{}",
+            relationship("rId1", REL_TYPE_OFFICE_DOCUMENT, "/xl/workbook.xml"),
+            relationship("rId2", REL_TYPE_CORE_PROPERTIES, "docProps/core.xml"),
+            relationship("rId3", REL_TYPE_EXTENDED_PROPERTIES, "docProps/app.xml"),
+        ));
+        let parsed = parse_root_rels(&valid).unwrap_or_else(|error| panic!("{error:?}"));
+        assert!(parsed.core);
+        assert!(parsed.app);
+        let minimal = rels(&relationship(
+            "rId1",
+            REL_TYPE_OFFICE_DOCUMENT,
+            "xl/workbook.xml",
+        ));
+        let parsed = parse_root_rels(&minimal).unwrap_or_else(|error| panic!("{error:?}"));
+        assert!(!parsed.core);
+        assert!(!parsed.app);
+
+        let cases = [
+            (
+                "<Foo xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"
+                    .to_owned(),
+                format!("{ROOT_RELS_PART}: root must be a package Relationships element"),
+                false,
+            ),
+            (
+                rels("<foo/>"),
+                format!("{ROOT_RELS_PART}: unexpected relationship child <foo>"),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "<Relationship Type=\"{REL_TYPE_OFFICE_DOCUMENT}\" Target=\"xl/workbook.xml\"/>"
+                )),
+                format!("{ROOT_RELS_PART}: Relationship without Id"),
+                false,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_CORE_PROPERTIES, "docProps/core.xml"),
+                    relationship("rId1", REL_TYPE_EXTENDED_PROPERTIES, "docProps/app.xml")
+                )),
+                format!("{ROOT_RELS_PART}: duplicate relationship id \"rId1\""),
+                false,
+            ),
+            (
+                rels("<Relationship Id=\"rId1\" Target=\"xl/workbook.xml\"/>"),
+                format!("{ROOT_RELS_PART}: Relationship without Type"),
+                false,
+            ),
+            (
+                rels(&format!(
+                    "<Relationship Id=\"rId1\" Type=\"{REL_TYPE_OFFICE_DOCUMENT}\"/>"
+                )),
+                format!("{ROOT_RELS_PART}: Relationship without Target"),
+                false,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_OFFICE_DOCUMENT, "xl/workbook.xml")
+                        .replace("/>", " TargetMode=\"External\"/>"),
+                    ""
+                )),
+                format!("{ROOT_RELS_PART}: external relationship \"rId1\" is not supported"),
+                true,
+            ),
+            (
+                rels(&relationship(
+                    "rId1",
+                    REL_TYPE_OFFICE_DOCUMENT,
+                    "xl/other.xml",
+                )),
+                format!(
+                    "{ROOT_RELS_PART}: workbook part \"xl/other.xml\" is not the canonical \"xl/workbook.xml\""
+                ),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_OFFICE_DOCUMENT, "xl/workbook.xml"),
+                    relationship("rId2", REL_TYPE_OFFICE_DOCUMENT, "xl/workbook.xml")
+                )),
+                format!("{ROOT_RELS_PART}: duplicate officeDocument relationship"),
+                false,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_OFFICE_DOCUMENT, "xl/workbook.xml"),
+                    relationship("rId2", REL_TYPE_CORE_PROPERTIES, "docProps/custom.xml")
+                )),
+                format!(
+                    "{ROOT_RELS_PART}: non-canonical core-properties part \"docProps/custom.xml\""
+                ),
+                true,
+            ),
+            (
+                rels(&format!(
+                    "{}{}",
+                    relationship("rId1", REL_TYPE_OFFICE_DOCUMENT, "xl/workbook.xml"),
+                    relationship(
+                        "rId2",
+                        REL_TYPE_EXTENDED_PROPERTIES,
+                        "docProps/other.xml"
+                    )
+                )),
+                format!(
+                    "{ROOT_RELS_PART}: non-canonical extended-properties part \"docProps/other.xml\""
+                ),
+                true,
+            ),
+            (
+                rels(&relationship(
+                    "rId1",
+                    "http://example.com/extra",
+                    "extra.xml",
+                )),
+                format!(
+                    "{ROOT_RELS_PART}: package relationship type \"http://example.com/extra\" is not supported"
+                ),
+                true,
+            ),
+            (
+                rels(&relationship(
+                    "rId1",
+                    REL_TYPE_CORE_PROPERTIES,
+                    "docProps/core.xml",
+                )),
+                format!("{ROOT_RELS_PART}: missing officeDocument relationship"),
+                false,
+            ),
+        ];
+        for (xml, expected, unsupported) in cases {
+            let error = parse_root_rels_error(&xml);
+            assert_error(&error, &expected);
+            assert_eq!(error.is_unsupported(), unsupported, "{expected}");
+        }
+    }
+
+    #[test]
+    fn content_types_validation_accepts_plain_and_rejects_bad_shapes() {
+        let valid = content_types(&format!(
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"{CONTENT_TYPE_WORKBOOK}\"/>"
+        ));
+        assert!(validate_content_types(&valid).is_ok());
+
+        let cases = [
+            (
+                "<notTypes/>".to_owned(),
+                format!("{CONTENT_TYPES_PART}: root must be a content-types Types element"),
+                false,
+            ),
+            (
+                content_types("<foo xmlns=\"urn:wrong\"/>"),
+                format!(
+                    "{CONTENT_TYPES_PART}: element <foo> is in an unsupported namespace"
+                ),
+                true,
+            ),
+            (
+                content_types(&format!(
+                    "<Override ContentType=\"{CONTENT_TYPE_WORKBOOK}\"/>"
+                )),
+                format!("{CONTENT_TYPES_PART}: Override without PartName"),
+                false,
+            ),
+            (
+                content_types("<Override PartName=\"/xl/workbook.xml\"/>"),
+                format!("{CONTENT_TYPES_PART}: Override without ContentType"),
+                false,
+            ),
+            (
+                content_types(
+                    "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.ms-excel.sheet.macroEnabled.main+xml\"/>",
+                ),
+                "macro-enabled workbook content types are not supported".to_owned(),
+                true,
+            ),
+            (
+                content_types(&format!(
+                    "<Override PartName=\"/xl/workbook.xml\" ContentType=\"{CONTENT_TYPE_WORKBOOK}\"/>\
+                     <Override PartName=\"/xl/workbook.xml\" ContentType=\"{CONTENT_TYPE_WORKBOOK}\"/>"
+                )),
+                format!("{CONTENT_TYPES_PART}: duplicate workbook Override"),
+                false,
+            ),
+            (
+                content_types("<Default Extension=\"xml\"/>"),
+                format!("{CONTENT_TYPES_PART}: Default without ContentType"),
+                false,
+            ),
+            (
+                content_types(
+                    "<Default Extension=\"bin\" ContentType=\"application/vnd.ms-office.vbaProject\"/>",
+                ),
+                "macro-enabled workbook content types are not supported".to_owned(),
+                true,
+            ),
+            (
+                content_types(&format!(
+                    "<Override PartName=\"/xl/workbook.xml\" ContentType=\"{CONTENT_TYPE_WORKBOOK}\"/>\
+                     <Foo/>"
+                )),
+                format!(
+                    "{CONTENT_TYPES_PART}: element <Foo> is outside the supported content-types profile"
+                ),
+                true,
+            ),
+            (
+                content_types(
+                    "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/xml\"/>",
+                ),
+                "workbook content type \"application/xml\" is not a plain XLSX workbook"
+                    .to_owned(),
+                true,
+            ),
+            (
+                content_types("<Default Extension=\"xml\" ContentType=\"application/xml\"/>"),
+                format!("{CONTENT_TYPES_PART}: missing /xl/workbook.xml Override"),
+                false,
+            ),
+        ];
+        for (xml, expected, unsupported) in cases {
+            let error = validate_content_types(&xml).expect_err(&expected);
+            assert_error(&error, &expected);
+            assert_eq!(error.is_unsupported(), unsupported, "{expected}");
+        }
+    }
+
+    #[test]
+    fn shared_strings_parse_valid_and_reject_profile_violations() {
+        let valid = format!(
+            "<sst xmlns=\"{MAIN_NS}\"><si><t>Alpha</t></si><si><t xml:space=\"preserve\"> padded </t></si><si/></sst>"
+        );
+        assert_eq!(
+            parse_shared_strings(&valid, &Limits::default()).expect("shared strings"),
+            vec!["Alpha".to_owned(), " padded ".to_owned(), String::new()]
+        );
+
+        let cases = [
+            (
+                "<foo xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>"
+                    .to_owned(),
+                format!("{SHARED_STRINGS_PART}: root must be a SpreadsheetML sst element"),
+                false,
+            ),
+            (
+                main_xml("<extLst/>")
+                    .replace("<root", "<sst")
+                    .replace("</root>", "</sst>"),
+                format!("{SHARED_STRINGS_PART}: element <extLst> is outside the supported profile"),
+                true,
+            ),
+            (
+                format!("<sst xmlns=\"{MAIN_NS}\"><si foo=\"1\"><t>x</t></si></sst>"),
+                format!("{SHARED_STRINGS_PART}: unexpected attribute \"foo\""),
+                true,
+            ),
+            (
+                format!("<sst xmlns=\"{MAIN_NS}\"><si><t>a</t><t>b</t></si></sst>"),
+                format!("{SHARED_STRINGS_PART}: shared string has two <t> elements"),
+                false,
+            ),
+            (
+                format!("<sst xmlns=\"{MAIN_NS}\"><si><r><t>x</t></r></si></sst>"),
+                format!(
+                    "{SHARED_STRINGS_PART}: rich-text or phonetic shared strings are not supported"
+                ),
+                true,
+            ),
+            (
+                format!("<sst xmlns=\"{MAIN_NS}\"><si><phoneticPr fontId=\"1\"/></si></sst>"),
+                format!(
+                    "{SHARED_STRINGS_PART}: rich-text or phonetic shared strings are not supported"
+                ),
+                true,
+            ),
+            (
+                format!("<sst xmlns=\"{MAIN_NS}\"><si><foo/></si></sst>"),
+                format!("{SHARED_STRINGS_PART}: shared string child <foo> is not supported"),
+                true,
+            ),
+            (
+                format!("<sst xmlns=\"{MAIN_NS}\"><si><t foo=\"1\">x</t></si></sst>"),
+                format!("{SHARED_STRINGS_PART}: <t> attribute \"foo\" is not supported"),
+                true,
+            ),
+            (
+                format!("<sst xmlns=\"{MAIN_NS}\"><si><t><nested/></t></si></sst>"),
+                format!("{SHARED_STRINGS_PART}: nested element <nested> is not supported"),
+                true,
+            ),
+        ];
+        for (xml, expected, unsupported) in cases {
+            let error = parse_shared_strings(&xml, &Limits::default()).expect_err(&expected);
+            assert_error(&error, &expected);
+            assert_eq!(error.is_unsupported(), unsupported, "{expected}");
+        }
+
+        let limited = format!("<sst xmlns=\"{MAIN_NS}\"><si><t>a</t></si><si><t>b</t></si></sst>");
+        let limits = Limits {
+            max_cells: 1,
+            ..Limits::default()
+        };
+        let error = parse_shared_strings(&limited, &limits).expect_err("shared string limit");
+        assert!(matches!(error, Error::LimitExceeded(_)));
+        assert_eq!(
+            error.to_string(),
+            "spreadsheet limit exceeded: shared strings table exceeds the cell bound"
+        );
+    }
+
+    #[test]
+    fn inline_strings_and_layout_validators_cover_errors() {
+        fn with_root<T>(xml: String, body: impl FnOnce(roxmltree::Node<'_, '_>) -> T) -> T {
+            let document = parse_xml(&xml, "test").expect("xml");
+            body(document.root_element())
+        }
+
+        assert_eq!(
+            with_root(format!("<is xmlns=\"{MAIN_NS}\"><t>hi</t></is>"), |root| {
+                parse_inline_string(root, "ctx")
+            },)
+            .expect("inline"),
+            "hi"
+        );
+        assert_eq!(
+            with_root(format!("<is xmlns=\"{MAIN_NS}\"/>"), |root| {
+                parse_inline_string(root, "ctx")
+            })
+            .expect("empty inline"),
+            ""
+        );
+        assert_eq!(
+            with_root(
+                format!("<is xmlns=\"{MAIN_NS}\"><t>a</t><t>b</t></is>"),
+                |root| parse_inline_string(root, "ctx"),
+            )
+            .expect_err("two t")
+            .to_string(),
+            "invalid spreadsheet package: ctx: inline string has two <t> elements"
+        );
+        assert_eq!(
+            with_root(
+                format!("<is xmlns=\"{MAIN_NS}\"><r><t>x</t></r></is>"),
+                |root| parse_inline_string(root, "ctx"),
+            )
+            .expect_err("rich text")
+            .to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: rich-text inline strings are not supported"
+        );
+        assert!(with_root(
+            format!("<is xmlns=\"{MAIN_NS}\"><phoneticPr/></is>"),
+            |root| parse_inline_string(root, "ctx"),
+        )
+        .is_err());
+        assert_eq!(
+            with_root(
+                format!("<is xmlns=\"{MAIN_NS}\"><foo/></is>"),
+                |root| parse_inline_string(root, "ctx"),
+            )
+            .expect_err("unknown child")
+            .to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: inline string child <foo> is not supported"
+        );
+        assert_eq!(
+            with_root(
+                format!("<is xmlns=\"{MAIN_NS}\" foo=\"1\"/>"),
+                |root| parse_inline_string(root, "ctx"),
+            )
+            .expect_err("attrs")
+            .to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: unexpected attribute \"foo\""
+        );
+
+        let styles = StyleTable::parse(None).expect("styles");
+        assert!(with_root(
+            format!("<mergeCells xmlns=\"{MAIN_NS}\"><mergeCell ref=\"A1:B2\"/></mergeCells>"),
+            |root| validate_merge_cells(root, &styles, "ctx"),
+        )
+        .is_ok());
+        assert_eq!(
+            with_root(
+                format!("<mergeCells xmlns=\"{MAIN_NS}\"><foo/></mergeCells>"),
+                |root| validate_merge_cells(root, &styles, "ctx"),
+            )
+            .expect_err("bad child")
+            .to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: mergeCells child <foo> is not supported"
+        );
+        for (inner, expected) in [
+            (
+                "<mergeCell/>",
+                "invalid spreadsheet package: ctx: mergeCell without ref",
+            ),
+            (
+                "<mergeCell ref=\"A1\"/>",
+                "invalid spreadsheet package: ctx: mergeCell ref \"A1\" is not a range",
+            ),
+            (
+                "<mergeCell ref=\"??:A1\"/>",
+                "invalid spreadsheet package: ctx: invalid mergeCell ref \"??:A1\"",
+            ),
+            (
+                "<mergeCell ref=\"A1:??\"/>",
+                "invalid spreadsheet package: ctx: invalid mergeCell ref \"A1:??\"",
+            ),
+            (
+                "<mergeCell ref=\"A2:A1\"/>",
+                "invalid spreadsheet package: ctx: mergeCell ref \"A2:A1\" is reversed",
+            ),
+            (
+                "<mergeCell ref=\"B1:A1\"/>",
+                "invalid spreadsheet package: ctx: mergeCell ref \"B1:A1\" is reversed",
+            ),
+        ] {
+            let error = with_root(
+                format!("<mergeCells xmlns=\"{MAIN_NS}\">{inner}</mergeCells>"),
+                |root| validate_merge_cells(root, &styles, "ctx"),
+            )
+            .expect_err(expected);
+            assert_eq!(error.to_string(), expected);
+        }
+
+        assert!(with_root(
+            format!("<cols xmlns=\"{MAIN_NS}\"><col style=\"0\"/><col/></cols>"),
+            |root| validate_cols(root, &styles, "ctx"),
+        )
+        .is_ok());
+        assert_eq!(
+            with_root(
+                format!("<cols xmlns=\"{MAIN_NS}\"><foo/></cols>"),
+                |root| validate_cols(root, &styles, "ctx"),
+            )
+            .expect_err("bad child")
+            .to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: cols child <foo> is not supported"
+        );
+        assert_eq!(
+            with_root(
+                format!("<cols xmlns=\"{MAIN_NS}\"><col style=\"abc\"/></cols>"),
+                |root| validate_cols(root, &styles, "ctx"),
+            )
+            .expect_err("bad style")
+            .to_string(),
+            "invalid spreadsheet package: ctx: invalid unsigned integer \"abc\""
+        );
+        assert_eq!(
+            with_root(
+                format!("<cols xmlns=\"{MAIN_NS}\"><col style=\"9\"/></cols>"),
+                |root| validate_cols(root, &styles, "ctx"),
+            )
+            .expect_err("missing style")
+            .to_string(),
+            "invalid spreadsheet package: ctx: col style index 9 does not exist"
+        );
+    }
+
+    #[test]
+    fn parse_sheet_covers_layout_and_error_branches() {
+        let mut total_cells = 0usize;
+        let document_styles = StyleTable::parse(None).expect("styles");
+        let sheet = concat!(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xml:lang=\"en\">",
+            "<sheetPr><tabColor rgb=\"FF000000\"/></sheetPr>",
+            "<dimension ref=\"A1:B2\"/>",
+            "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>",
+            "<sheetFormatPr defaultRowHeight=\"15\"/>",
+            "<cols><col min=\"1\" max=\"1\" width=\"10\"/></cols>",
+            "<sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>hi</t></is></c></row></sheetData>",
+            "<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells>",
+            "<printOptions horizontalCentered=\"1\"/>",
+            "<pageMargins left=\"1\"/>",
+            "<pageSetup orientation=\"portrait\"/>",
+            "<headerFooter><oddHeader>x</oddHeader></headerFooter>",
+            "</worksheet>"
+        );
+        let (rows, layout) = parse_sheet_with_styles(sheet, &document_styles, &Limits::default())
+            .expect("valid sheet");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[&1].cells[&1].value, CellValue::Text("hi".to_owned()));
+        let before: Vec<&str> = layout.before_data.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            before,
+            vec!["sheetPr", "sheetViews", "sheetFormatPr", "cols"]
+        );
+        let after: Vec<&str> = layout.after_data.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            after,
+            vec![
+                "mergeCells",
+                "printOptions",
+                "pageMargins",
+                "pageSetup",
+                "headerFooter"
+            ]
+        );
+        assert!(layout
+            .root_attrs
+            .contains(&("xml:lang".to_owned(), "en".to_owned())));
+        let _ = total_cells;
+        total_cells += 1;
+        assert_eq!(total_cells, 1);
+
+        let cases = [
+            (
+                format!("<foo xmlns=\"{MAIN_NS}\"/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: root must be a SpreadsheetML worksheet".to_owned(),
+            ),
+            (
+                format!("<x:worksheet xmlns:x=\"{MAIN_NS}\"><sheetData/></x:worksheet>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: prefixed or non-canonical root <x:worksheet> is not supported".to_owned(),
+            ),
+            (
+                format!("<worksheet xmlns=\"{MAIN_NS}\" foo=\"1\"><sheetData/></worksheet>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: unexpected unprefixed root attribute \"foo\"".to_owned(),
+            ),
+            (
+                worksheet_xml("<dimension/><dimension/><sheetData/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: duplicate <dimension>".to_owned(),
+            ),
+            (
+                worksheet_xml("<sheetData/><sheetData/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: duplicate <sheetData>".to_owned(),
+            ),
+            (
+                worksheet_xml("<sheetData/>").replace("</worksheet>", "<sheetProtection sheet=\"1\"/></worksheet>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: protected worksheets are not supported for editing".to_owned(),
+            ),
+            (
+                worksheet_xml("<sheetData/><extLst/>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: worksheet element <extLst> is outside the supported profile".to_owned(),
+            ),
+            (
+                worksheet_xml(""),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: missing <sheetData>".to_owned(),
+            ),
+            (
+                worksheet_xml("<cols><foo/></cols><sheetData/>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: cols child <foo> is not supported".to_owned(),
+            ),
+            (
+                worksheet_xml("<cols><col style=\"abc\"/></cols><sheetData/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid unsigned integer \"abc\"".to_owned(),
+            ),
+            (
+                worksheet_xml("<cols><col style=\"9\"/></cols><sheetData/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: col style index 9 does not exist".to_owned(),
+            ),
+            (
+                worksheet_xml("<mergeCells><mergeCell ref=\"??:A1\"/></mergeCells><sheetData/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid mergeCell ref \"??:A1\"".to_owned(),
+            ),
+            (
+                worksheet_xml("<mergeCells><foo/></mergeCells><sheetData/>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: mergeCells child <foo> is not supported".to_owned(),
+            ),
+        ];
+        for (xml, expected) in cases {
+            let error = parse_sheet_xml(&xml).expect_err(&expected);
+            assert_eq!(error.to_string(), expected);
+        }
+
+        for name in [
+            "sheetPr",
+            "sheetViews",
+            "sheetFormatPr",
+            "cols",
+            "mergeCells",
+            "printOptions",
+            "pageMargins",
+            "pageSetup",
+            "headerFooter",
+        ] {
+            let xml = worksheet_xml(&format!("<{name}/><{name}/><sheetData/>"));
+            let error = parse_sheet_xml(&xml).expect_err("duplicate layout");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid spreadsheet package: xl/worksheets/sheet1.xml: duplicate <{name}>"
+                )
+            );
+        }
+
+        for name in [
+            "sheetPr",
+            "sheetViews",
+            "sheetFormatPr",
+            "cols",
+            "printOptions",
+            "pageMargins",
+            "pageSetup",
+            "headerFooter",
+        ] {
+            let xml = worksheet_xml(&format!(
+                "<{name} xmlns:r=\"{OFFICE_REL_NS}\"><x r:id=\"rId1\"/></{name}><sheetData/>"
+            ));
+            let error = parse_sheet_xml(&xml).expect_err("relationship attr");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: <{name}> contains a relationship reference that would dangle"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn parse_sheet_data_and_cell_covers_row_and_cell_errors() {
+        let cases = [
+            (
+                worksheet_xml("<sheetData foo=\"1\"/>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: unexpected attribute \"foo\"",
+            ),
+            (
+                worksheet_xml("<sheetData><foo/></sheetData>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: sheetData child <foo> is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"abc\"/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid unsigned integer \"abc\"",
+            ),
+            (
+                worksheet_rows("<row r=\"0\"/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: row 0 is outside the Excel grid",
+            ),
+            (
+                worksheet_rows("<row r=\"1048577\"/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: row 1048577 is outside the Excel grid",
+            ),
+            (
+                worksheet_rows("<row r=\"1048576\"/><row/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: row index overflow",
+            ),
+            (
+                worksheet_rows("<row r=\"2\"/><row r=\"1\"/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: rows must be strictly ascending (row 1 after 2)",
+            ),
+            (
+                worksheet_rows("<row r=\"1\" s=\"abc\"/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid unsigned integer \"abc\"",
+            ),
+            (
+                worksheet_rows("<row r=\"1\" s=\"9\"/>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: row style index 9 does not exist",
+            ),
+            (
+                worksheet_rows(
+                    "<x:row xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" r=\"1\"/>"
+                ),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: prefixed or non-canonical row tag <x:row> is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><foo/></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: row child <foo> is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"A1\"><v>2</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: duplicate cell in row 1, column 1",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" foo=\"1\"/></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: cell attribute \"foo\" is outside the supported profile",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" xmlns:x=\"urn:x\" x:foo=\"1\"/></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: namespaced cell attributes are outside the supported profile",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A0\"/></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid cell reference \"A0\"",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A2\"/></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: cell \"A2\" is inside row 1",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"XFD1\"><v>1</v></c><c><v>2</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: column index overflow",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" s=\"abc\"/></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid unsigned integer \"abc\"",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" s=\"9\"/></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: cell style index 9 does not exist",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f>1</f><f>2</f></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: cell has two <f> elements",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><v>1</v><v>2</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: cell has two <v> elements",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><is><t>a</t></is><is><t>b</t></is></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: cell has two <is> elements",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><foo/></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: cell child <foo> is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f>1</f><is><t>x</t></is></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula cells with inline strings are not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f foo=\"1\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula attribute \"foo\" is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f xmlns:x=\"urn:x\" x:foo=\"1\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: namespaced formula attributes are not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"shared\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"shared\" (shared/array/dataTable) is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"array\" (shared/array/dataTable) is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"s\"><f>1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula cell type \"s\" is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f>   </f></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: empty formula cell",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f>Missing!A1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula references unknown worksheet \"Missing\"",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><v>abc</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid numeric cell value \"abc\"",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><v>NaN</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: numeric cell value must be finite",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>abc</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: invalid shared-string index \"abc\"",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>9</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: shared-string index 9 is out of range",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"b\"><v>2</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: boolean cell value \"2\" is not 0 or 1",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"e\"><v>#BOGUS!</v></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: error literal \"#BOGUS!\" is outside the supported set",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><v>x</v></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: inlineStr cell without <is>",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"zzz\"><v>x</v></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: cell type t=\"zzz\" is outside the supported profile",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"d\"><v>2026-01-01</v></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: ISO 8601 date cells (t=\"d\") are not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"n\"><is><t>x</t></is></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: inline string cell has type Some(\"n\")",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><v foo=\"1\">2</v></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: unexpected attribute \"foo\"",
+            ),
+        ];
+        for (xml, expected) in cases {
+            let error = parse_sheet_xml(&xml).expect_err(expected);
+            assert_eq!(error.to_string(), expected);
+        }
+
+        let long_formula = format!(
+            "<worksheet xmlns=\"{MAIN_NS}\"><sheetData><row r=\"1\"><c r=\"A1\"><f>{}</f></c></row></sheetData></worksheet>",
+            "A".repeat(MAX_FORMULA_CHARS + 1)
+        );
+        let error = parse_sheet_xml(&long_formula).expect_err("overlong formula");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula exceeds 8192 characters"
+        );
+
+        let limits = Limits {
+            max_cells: 0,
+            ..Limits::default()
+        };
+        let styles = StyleTable::parse(None).expect("styles");
+        let error = parse_sheet_with_styles(
+            &worksheet_rows("<row r=\"1\"><c r=\"A1\"/></row>"),
+            &styles,
+            &limits,
+        )
+        .expect_err("cell limit");
+        assert!(matches!(error, Error::LimitExceeded(_)));
+        assert_eq!(
+            error.to_string(),
+            "spreadsheet limit exceeded: workbook exceeds 0 explicit cells"
+        );
+
+        let valid_rows = worksheet_rows(concat!(
+            "<row r=\"1\">",
+            "<c r=\"A1\"><f t=\"normal\">1+1</f><v>2</v></c>",
+            "<c r=\"B1\" t=\"str\"><f>First!A1</f><v>Alpha</v></c>",
+            "<c r=\"C1\" t=\"b\"><f>TRUE()</f><v>0</v></c>",
+            "<c r=\"D1\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>",
+            "<c r=\"E1\"><f>1</f><v></v></c>",
+            "<c r=\"F1\" t=\"inlineStr\"><is><t>hi</t></is></c>",
+            "<c r=\"G1\" t=\"s\"><v>1</v></c>",
+            "<c r=\"H1\" t=\"str\"><v>plain</v></c>",
+            "<c r=\"I1\" t=\"b\"><v>0</v></c>",
+            "<c r=\"J1\" t=\"e\"><v>#N/A</v></c>",
+            "<c r=\"K1\"><v>   </v></c>",
+            "<c r=\"L1\"/>",
+            "<c r=\"M1\" s=\"0\"/>",
+            "</row>"
+        ));
+        let (rows, _) = parse_sheet_xml(&valid_rows).expect("valid cells");
+        let row = &rows[&1];
+        assert_eq!(row.cells[&1].formula.as_deref(), Some("1+1"));
+        assert_eq!(row.cells[&1].cached, Some(CellValue::Number(2.0)));
+        assert_eq!(
+            row.cells[&2].cached,
+            Some(CellValue::Text("Alpha".to_owned()))
+        );
+        assert_eq!(row.cells[&3].cached, Some(CellValue::Boolean(false)));
+        assert_eq!(
+            row.cells[&4].cached,
+            Some(CellValue::Error("#DIV/0!".to_owned()))
+        );
+        assert_eq!(row.cells[&5].cached, None);
+        assert_eq!(row.cells[&6].value, CellValue::Text("hi".to_owned()));
+        assert_eq!(row.cells[&7].value, CellValue::Text("Beta".to_owned()));
+        assert_eq!(row.cells[&8].value, CellValue::Text("plain".to_owned()));
+        assert_eq!(row.cells[&9].value, CellValue::Boolean(false));
+        assert_eq!(row.cells[&10].value, CellValue::Error("#N/A".to_owned()));
+        assert_eq!(row.cells[&11].value, CellValue::Empty);
+        assert_eq!(row.cells[&12].value, CellValue::Empty);
+        assert_eq!(row.cells[&13].value, CellValue::Empty);
+        assert_eq!(row.cells[&13].style, Some(0));
+
+        let mut date_styles = StyleTable::parse(None).expect("styles");
+        let date_style = date_styles
+            .register_format(&CellFormat::number_format("yyyy-mm-dd"))
+            .expect("date format");
+        let date_xml = worksheet_rows(&format!(
+            "<row r=\"1\"><c r=\"A1\" s=\"{date_style}\"><v>46379</v></c></row>"
+        ));
+        let (rows, _) = parse_sheet_with_styles(&date_xml, &date_styles, &Limits::default())
+            .expect("date cell");
+        assert_eq!(
+            rows[&1].cells[&1].value,
+            CellValue::Date(ExcelDate::from_serial(46_379.0).expect("serial"))
+        );
+    }
+
+    #[test]
+    fn parse_formula_cache_covers_all_types_and_errors() {
+        assert_eq!(
+            parse_formula_cache_xml("<v> 42 </v>", None).expect("number"),
+            Some(CellValue::Number(42.0))
+        );
+        assert_eq!(
+            parse_formula_cache_xml("<v>2</v>", Some("n")).expect("number explicit"),
+            Some(CellValue::Number(2.0))
+        );
+        assert_eq!(
+            parse_formula_cache_xml("<v>  </v>", None).expect("empty"),
+            None
+        );
+        assert_eq!(
+            parse_formula_cache_xml("<v>hi</v>", Some("str")).expect("text"),
+            Some(CellValue::Text("hi".to_owned()))
+        );
+        assert_eq!(
+            parse_formula_cache_xml("<v>1</v>", Some("b")).expect("bool"),
+            Some(CellValue::Boolean(true))
+        );
+        assert_eq!(
+            parse_formula_cache_xml("<v>#N/A</v>", Some("e")).expect("error"),
+            Some(CellValue::Error("#N/A".to_owned()))
+        );
+        let error = parse_formula_cache_xml("<v>abc</v>", None).expect_err("bad cached number");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: p: invalid cached numeric value \"abc\""
+        );
+        let error =
+            parse_formula_cache_xml("<v>NaN</v>", None).expect_err("non-finite cached number");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: p: cached numeric value must be finite"
+        );
+        let error = parse_formula_cache_xml("<v>2</v>", Some("b")).expect_err("bad cached bool");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: p: boolean cell value \"2\" is not 0 or 1"
+        );
+        let error =
+            parse_formula_cache_xml("<v>#BOGUS!</v>", Some("e")).expect_err("bad cached error");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): p: cached error literal \"#BOGUS!\" is outside the supported set"
+        );
+        let error = parse_formula_cache_xml("<v>x</v>", Some("inlineStr"))
+            .expect_err("unsupported cache type");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): p: cached formula value type \"inlineStr\" is not supported"
+        );
+        let error = parse_formula_cache_xml("<v foo=\"1\">1</v>", None)
+            .expect_err("unexpected cached attr");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): p: unexpected attribute \"foo\""
+        );
+        let error =
+            parse_formula_cache_xml("<v><nested/></v>", None).expect_err("nested cached element");
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): p: nested element <nested> is not supported"
+        );
+    }
+
+    #[test]
+    fn workbook_xml_covers_metadata_and_sheet_errors() {
+        let valid = workbook_xml(concat!(
+            "<fileVersion appName=\"xl\"/>",
+            "<workbookPr date1904=\"0\"/>",
+            "<workbookProtection/>",
+            "<bookViews><workbookView activeTab=\"1\" firstSheet=\"0\"/></bookViews>",
+            "<sheets>",
+            "<sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\" state=\"visible\"/>",
+            "<sheet name=\"Second\" sheetId=\"2\" r:id=\"rId2\"/>",
+            "</sheets>",
+            "<definedNames><definedName name=\"Total\">First!$A$1</definedName></definedNames>",
+            "<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>",
+        ));
+        let (meta, sheets, active) = parse_book(&valid).unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(
+            meta.file_version.as_deref(),
+            Some("<fileVersion appName=\"xl\"/>")
+        );
+        assert_eq!(
+            meta.workbook_pr.as_deref(),
+            Some("<workbookPr date1904=\"0\"/>")
+        );
+        assert_eq!(
+            meta.workbook_protection.as_deref(),
+            Some("<workbookProtection/>")
+        );
+        assert_eq!(
+            meta.book_view_attrs,
+            Some(vec![("firstSheet".to_owned(), "0".to_owned())])
+        );
+        assert!(meta.defined_names.is_some());
+        assert_eq!(
+            meta.calc_pr,
+            Some(vec![
+                ("calcId".to_owned(), "191029".to_owned()),
+                ("fullCalcOnLoad".to_owned(), "1".to_owned())
+            ])
+        );
+        assert_eq!(active, 1);
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0].name, "First");
+        assert_eq!(sheets[1].part, "xl/worksheets/sheet2.xml");
+
+        let cases = [
+            (
+                "<foo/>".to_owned(),
+                format!("{WORKBOOK_PART}: root must be a SpreadsheetML workbook"),
+            ),
+            (
+                "<x:workbook xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>".to_owned(),
+                format!("{WORKBOOK_PART}: prefixed or non-canonical root <x:workbook> is not supported"),
+            ),
+            (
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" foo=\"1\"/>".to_owned(),
+                format!("{WORKBOOK_PART}: unexpected unprefixed root attribute \"foo\""),
+            ),
+            (
+                workbook_xml("<fileVersion/><fileVersion/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: duplicate <fileVersion>"),
+            ),
+            (
+                workbook_xml("<workbookPr/><workbookPr/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: duplicate <workbookPr>"),
+            ),
+            (
+                workbook_xml("<workbookPr date1904=\"1\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                "the 1904 date system is not supported".to_owned(),
+            ),
+            (
+                workbook_xml("<workbookPr date1904=\"maybe\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: invalid date1904 value \"maybe\""),
+            ),
+            (
+                workbook_xml("<workbookPr><foo/></workbookPr><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: <workbookPr> child elements are not supported"),
+            ),
+            (
+                workbook_xml("<workbookProtection/><workbookProtection/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: duplicate <workbookProtection>"),
+            ),
+            (
+                workbook_xml("<workbookProtection lockStructure=\"1\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                "workbook protection is not supported for editing".to_owned(),
+            ),
+            (
+                workbook_xml("<workbookProtection><foo/></workbookProtection><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                "workbook protection is not supported for editing".to_owned(),
+            ),
+            (
+                workbook_xml("<bookViews><workbookView/></bookViews><bookViews><workbookView/></bookViews><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: duplicate <bookViews>"),
+            ),
+            (
+                workbook_xml("<bookViews></bookViews><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: expected exactly one <workbookView>, found 0"),
+            ),
+            (
+                workbook_xml("<bookViews><foo/></bookViews><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: <bookViews> child <foo> is not supported"),
+            ),
+            (
+                workbook_xml("<bookViews><workbookView><foo/></workbookView></bookViews><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: <workbookView> child elements are not supported"),
+            ),
+            (
+                workbook_xml("<bookViews><workbookView xmlns:x=\"urn:x\" x:foo=\"1\"/></bookViews><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: namespaced workbookView attribute \"foo\" is not supported"),
+            ),
+            (
+                workbook_xml("<bookViews><workbookView activeTab=\"abc\"/></bookViews><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: invalid unsigned integer \"abc\""),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><sheets/>"),
+                format!("{WORKBOOK_PART}: duplicate <sheets>"),
+            ),
+            (
+                workbook_xml("<sheets><foo/></sheets>"),
+                format!("{WORKBOOK_PART}: <sheets> child <foo> is not supported"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\" foo=\"1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: sheet attribute \"foo\" is not supported"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\" xmlns:x=\"urn:x\" x:foo=\"1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: sheet attribute \"foo\" is not supported"),
+            ),
+            (
+                workbook_xml("<sheets><sheet sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: sheet without a name"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"bad/name\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                "invalid spreadsheet package: worksheet name \"bad/name\" contains a character Excel forbids".to_owned(),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"first\" sheetId=\"2\" r:id=\"rId2\"/></sheets>"),
+                format!("{WORKBOOK_PART}: duplicate worksheet name \"first\""),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\" state=\"hidden\"/></sheets>"),
+                "worksheet \"First\" has state \"hidden\"; hidden sheets are not supported".to_owned(),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: sheet \"First\" has no sheetId"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"abc\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: invalid unsigned integer \"abc\""),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"0\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: sheet \"First\" has sheetId 0"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Second\" sheetId=\"1\" r:id=\"rId2\"/></sheets>"),
+                format!("{WORKBOOK_PART}: duplicate sheetId 1"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: sheet \"First\" has no r:id"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId9\"/></sheets>"),
+                format!("{WORKBOOK_PART}: sheet \"First\" references missing connection \"rId9\""),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Second\" sheetId=\"2\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: worksheet part \"xl/worksheets/sheet1.xml\" is used by two sheets"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><definedNames/><definedNames/>"),
+                format!("{WORKBOOK_PART}: duplicate <definedNames>"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><definedNames><foo/></definedNames>"),
+                format!("{WORKBOOK_PART}: definedNames child <foo> is not supported"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><definedNames><definedName name=\"x\" localSheetId=\"0\">First!$A$1</definedName></definedNames>"),
+                format!("{WORKBOOK_PART}: sheet-scoped defined names are not supported"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr/><calcPr/>"),
+                format!("{WORKBOOK_PART}: duplicate <calcPr>"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr><foo/></calcPr>"),
+                format!("{WORKBOOK_PART}: <calcPr> child elements are not supported"),
+            ),
+            (
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr xmlns:x=\"urn:x\" x:foo=\"1\"/>"),
+                format!("{WORKBOOK_PART}: namespaced calcPr attribute \"foo\" is not supported"),
+            ),
+            (
+                workbook_xml("<externalReferences/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                "external workbook references are not supported".to_owned(),
+            ),
+            (
+                workbook_xml("<extLst/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: workbook element <extLst> is outside the supported profile"),
+            ),
+            (
+                workbook_xml("<calcPr calcId=\"1\"/>"),
+                format!("{WORKBOOK_PART}: missing <sheets>"),
+            ),
+            (
+                workbook_xml("<sheets></sheets>"),
+                format!("{WORKBOOK_PART}: workbook must contain at least one worksheet"),
+            ),
+            (
+                workbook_xml("<bookViews><workbookView activeTab=\"5\"/></bookViews><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+                format!("{WORKBOOK_PART}: activeTab 5 is outside 0..1"),
+            ),
+        ];
+        for (xml, expected) in cases {
+            let error = parse_book_error(&xml);
+            assert_error(&error, &expected);
+        }
+
+        let limits = Limits {
+            max_sheets: 0,
+            ..Limits::default()
+        };
+        let error = match parse_workbook_xml(
+            &workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
+            &worksheet_rels_map(),
+            &limits,
+        ) {
+            Ok(_) => panic!("expected sheet limit"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, Error::LimitExceeded(_)));
+        assert_eq!(
+            error.to_string(),
+            "spreadsheet limit exceeded: workbook has 1 sheets; limit is 0"
+        );
+    }
+
+    #[test]
+    fn read_workbook_covers_package_and_zip_boundary_errors() {
+        let minimal = zip_map(&minimal_entries());
+        let workbook = read_workbook(&minimal, &Limits::default()).expect("minimal workbook");
+        assert_eq!(workbook.sheets.len(), 1);
+        assert_eq!(workbook.sheets[0].name, "First");
+        assert_eq!(
+            workbook.sheets[0].rows[&1].cells[&1].value,
+            CellValue::Text("Hello".to_owned())
+        );
+
+        let bad_utf8 = package_with_part("xl/worksheets/sheet1.xml", &[0xFF, 0xFE]);
+        let error = read_workbook(&bad_utf8, &Limits::default()).expect_err("non-utf8 worksheet");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: package part xl/worksheets/sheet1.xml is not valid UTF-8"
+        );
+
+        let mut with_directory = minimal_entries();
+        with_directory.insert("folder/".to_owned(), Vec::new());
+        let with_directory = zip_map(&with_directory);
+        assert!(read_workbook(&with_directory, &Limits::default()).is_ok());
+
+        let encrypted = forge_encrypted_flag(&minimal, WORKBOOK_PART);
+        let error = read_workbook(&encrypted, &Limits::default()).expect_err("encrypted entry");
+        assert!(error.is_invalid(), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: cannot read ZIP entry 3: unsupported Zip archive: Password required to decrypt file"
+        );
+
+        let base = minimal_entries();
+        let workbook_rels = std::str::from_utf8(&base[WORKBOOK_RELS_PART]).expect("utf8 rels");
+        let extra_rel = format!(
+            "{}{}</Relationships>",
+            workbook_rels.trim_end_matches("</Relationships>"),
+            relationship("rId9", REL_TYPE_WORKSHEET, "worksheets/sheet2.xml")
+        );
+        let with_unused = zip_map(&replace_text(&base, WORKBOOK_RELS_PART, &extra_rel));
+        let error = read_workbook(&with_unused, &Limits::default())
+            .expect_err("unreferenced worksheet relationship");
+        assert!(error.is_unsupported());
+        assert_eq!(
+            error.to_string(),
+            "unsupported spreadsheet content (keep the original): unreferenced worksheet relationship \"rId9\" points at Some(\"xl/worksheets/sheet2.xml\")"
+        );
+
+        let theme_rel = format!(
+            "{}{}</Relationships>",
+            workbook_rels.trim_end_matches("</Relationships>"),
+            relationship("rId9", REL_TYPE_THEME, "theme/theme1.xml")
+        );
+        let with_missing_theme = zip_map(&replace_text(&base, WORKBOOK_RELS_PART, &theme_rel));
+        let error = read_workbook(&with_missing_theme, &Limits::default())
+            .expect_err("referenced missing theme");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: package part \"xl/theme/theme1.xml\" is referenced but missing"
+        );
+
+        let mut entries = minimal_entries();
+        entries.insert(WORKBOOK_RELS_PART.to_owned(), theme_rel.into_bytes());
+        entries.insert("xl/theme/theme1.xml".to_owned(), vec![0xFF, 0xFE]);
+        let with_bad_theme = zip_map(&entries);
+        let error = read_workbook(&with_bad_theme, &Limits::default()).expect_err("bad theme utf8");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: theme part \"xl/theme/theme1.xml\" is not UTF-8"
+        );
+    }
+}

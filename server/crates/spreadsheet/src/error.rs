@@ -93,3 +93,138 @@ pub(crate) fn with_context(error: Error, context: &str) -> Error {
         Error::Io(error) => Error::Io(error),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn display_and_classification_cover_every_variant() {
+        let invalid = Error::Invalid("bad package".to_owned());
+        let unsupported = Error::Unsupported("macro".to_owned());
+        let limit = Error::LimitExceeded("too many cells".to_owned());
+        let conflict = Error::Conflict("duplicate".to_owned());
+        let io = Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing file",
+        ));
+
+        assert_eq!(
+            invalid.to_string(),
+            "invalid spreadsheet package: bad package"
+        );
+        assert_eq!(
+            unsupported.to_string(),
+            "unsupported spreadsheet content (keep the original): macro"
+        );
+        assert_eq!(
+            limit.to_string(),
+            "spreadsheet limit exceeded: too many cells"
+        );
+        assert_eq!(conflict.to_string(), "spreadsheet edit conflict: duplicate");
+        assert_eq!(io.to_string(), "spreadsheet I/O error: missing file");
+
+        assert!(invalid.is_invalid());
+        assert!(!invalid.is_unsupported());
+        assert!(unsupported.is_unsupported());
+        assert!(!unsupported.is_invalid());
+        assert!(!limit.is_invalid());
+        assert!(!conflict.is_unsupported());
+    }
+
+    #[test]
+    fn source_and_io_conversion_preserve_the_underlying_error() {
+        let io = Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert_eq!(
+            io.source().map(|error| error.to_string()),
+            Some("denied".to_owned())
+        );
+        for error in [
+            Error::Invalid("x".to_owned()),
+            Error::Unsupported("x".to_owned()),
+            Error::LimitExceeded("x".to_owned()),
+            Error::Conflict("x".to_owned()),
+        ] {
+            assert!(error.source().is_none(), "non-I/O errors have no source");
+        }
+        let converted: Error = std::io::Error::other("boom").into();
+        assert!(matches!(converted, Error::Io(_)));
+        assert_eq!(converted.to_string(), "spreadsheet I/O error: boom");
+    }
+
+    #[test]
+    fn equality_compares_messages_and_io_kinds() {
+        assert_eq!(
+            Error::Invalid("same".to_owned()),
+            Error::Invalid("same".to_owned())
+        );
+        assert_ne!(
+            Error::Invalid("same".to_owned()),
+            Error::Invalid("other".to_owned())
+        );
+        assert_eq!(
+            Error::Unsupported("same".to_owned()),
+            Error::Unsupported("same".to_owned())
+        );
+        assert_eq!(
+            Error::LimitExceeded("same".to_owned()),
+            Error::LimitExceeded("same".to_owned())
+        );
+        assert_eq!(
+            Error::Conflict("same".to_owned()),
+            Error::Conflict("same".to_owned())
+        );
+        assert_ne!(
+            Error::Conflict("same".to_owned()),
+            Error::Conflict("other".to_owned())
+        );
+        assert_eq!(
+            Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "left")),
+            Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "right"))
+        );
+        assert_ne!(
+            Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "left")),
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "right"
+            ))
+        );
+        assert_ne!(
+            Error::Invalid("same".to_owned()),
+            Error::Unsupported("same".to_owned())
+        );
+        assert_ne!(
+            Error::LimitExceeded("same".to_owned()),
+            Error::Io(std::io::Error::other("same"))
+        );
+    }
+
+    #[test]
+    fn with_context_prefixes_message_variants_and_keeps_io() {
+        assert_eq!(
+            with_context(Error::Invalid("inner".to_owned()), "ctx").to_string(),
+            "invalid spreadsheet package: ctx: inner"
+        );
+        assert_eq!(
+            with_context(Error::Unsupported("inner".to_owned()), "ctx").to_string(),
+            "unsupported spreadsheet content (keep the original): ctx: inner"
+        );
+        assert_eq!(
+            with_context(Error::LimitExceeded("inner".to_owned()), "ctx").to_string(),
+            "spreadsheet limit exceeded: ctx: inner"
+        );
+        assert_eq!(
+            with_context(Error::Conflict("inner".to_owned()), "ctx").to_string(),
+            "spreadsheet edit conflict: ctx: inner"
+        );
+        let io = with_context(
+            Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "inner")),
+            "ctx",
+        );
+        assert_eq!(io.to_string(), "spreadsheet I/O error: inner");
+    }
+}

@@ -258,4 +258,64 @@ mod tests {
             assert!((date.serial() - 46_379.520_833_333_336).abs() < 1e-9);
         }
     }
+
+    #[test]
+    fn invalid_time_fields_and_months_are_rejected_with_precise_errors() {
+        for (hour, minute, second, expected) in [
+            (24, 0, 0, "time 24:00:00 is outside 00:00:00..=23:59:59"),
+            (0, 60, 0, "time 00:60:00 is outside 00:00:00..=23:59:59"),
+            (0, 0, 60, "time 00:00:60 is outside 00:00:00..=23:59:59"),
+        ] {
+            let error = ExcelDate::from_ymd_hms(2026, 12, 23, hour, minute, second)
+                .expect_err("invalid time must be rejected");
+            assert!(error.is_invalid());
+            assert_eq!(
+                error.to_string(),
+                format!("invalid spreadsheet package: {expected}")
+            );
+        }
+        let error = ExcelDate::from_ymd(2026, 13, 1).expect_err("month 13 must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: month 13 is outside 1..=12"
+        );
+        let error = ExcelDate::from_ymd(2026, 0, 1).expect_err("month 0 must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: month 0 is outside 1..=12"
+        );
+        assert_eq!(days_in_month(2024, 13), 0);
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2025, 2), 28);
+    }
+
+    #[test]
+    fn non_finite_serials_cannot_report_time_and_fail_value_validation() {
+        let nan = ExcelDate { serial: f64::NAN };
+        assert!(!nan.has_time());
+        assert_eq!(nan.to_ymd(), None);
+        assert_eq!(nan.to_ymd_hms(), None);
+        let negative = ExcelDate {
+            serial: f64::NEG_INFINITY,
+        };
+        assert!(!negative.has_time());
+        let error = crate::value::CellValue::Date(ExcelDate {
+            serial: f64::INFINITY,
+        })
+        .validate()
+        .expect_err("non-finite date serial must fail validation");
+        assert_eq!(
+            error.to_string(),
+            "invalid spreadsheet package: date serial must be finite"
+        );
+    }
+
+    #[test]
+    fn civil_conversion_handles_dates_before_the_unix_epoch() {
+        let (year, month, day) = civil_from_days(-719_469);
+        assert!(year <= 0, "expected a year before 1 CE, got {year}");
+        assert_eq!(days_from_civil(year, month, day), -719_469);
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
 }
