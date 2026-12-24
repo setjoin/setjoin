@@ -4,6 +4,7 @@
  * replace a real Windows screen-reader pass or Outlook Classic comparison.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { tick } from 'svelte';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import TasksApp from './TasksApp.svelte';
 
@@ -220,6 +221,39 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		expect(trigger).toHaveFocus();
 	});
 
+	it('keeps focus inside the Delete Confirmation dialog and restores the Detail opener on cancel', async () => {
+		h.tasks.set([alpha]);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const trigger = screen.getByRole('button', { name: 'View task — Prepare launch' });
+		const detail = await openDetailFromTrigger('Prepare launch');
+		expect(detail.contains(document.activeElement)).toBe(true);
+		const deleteButton = within(detail).getByRole('button', { name: 'Delete' });
+		deleteButton.focus();
+		expect(deleteButton).toHaveFocus();
+		const focusTargets: Array<Node | null> = [];
+		const recordFocus = (event: FocusEvent) => {
+			focusTargets.push(event.target instanceof Node ? event.target : null);
+		};
+		document.addEventListener('focusin', recordFocus);
+		await fireEvent.click(deleteButton);
+		const confirm = await screen.findByRole('dialog', { name: 'Delete task — Prepare launch' });
+		await tick();
+		await tick();
+		document.removeEventListener('focusin', recordFocus);
+		expect(confirm.contains(document.activeElement)).toBe(true);
+		expect(trigger).not.toHaveFocus();
+		expect(h.deleteTask).not.toHaveBeenCalled();
+		const firstConfirmFocus = focusTargets.findIndex((target) => target !== null && confirm.contains(target));
+		expect(firstConfirmFocus).toBeGreaterThanOrEqual(0);
+		expect(focusTargets.slice(firstConfirmFocus).every((target) => target !== null && confirm.contains(target))).toBe(true);
+
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		await vi.waitFor(() => expect(trigger).toHaveFocus());
+		expect(h.deleteTask).not.toHaveBeenCalled();
+	});
+
 	it('falls back to the status filter when completing a task removes its filtered row', async () => {
 		h.statusFilter.set('needs-action');
 		h.tasks.set([alpha]);
@@ -234,6 +268,29 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
 		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
 		await vi.waitFor(() => expect(within(screen.getByRole('complementary')).getByLabelText('Filter by status')).toHaveFocus());
+	});
+
+	it('falls back to the visible compact status filter when the sidebar filter is hidden', async () => {
+		h.statusFilter.set('needs-action');
+		h.tasks.set([alpha]);
+		moveOnUpdate();
+		h.loadTasks.mockResolvedValueOnce(undefined);
+		h.loadTasks.mockImplementation(async () => { h.tasks.set([]); });
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const compactFilter = document.querySelector<HTMLSelectElement>('[data-compact-status-filter]');
+		if (!compactFilter) throw new Error('Expected the compact status filter');
+		expect(compactFilter.closest('.compact-scope')).not.toBeNull();
+		// Simulate the narrow-container layout where the sidebar is display:none:
+		// its filter is out of the focus order and cannot receive focus.
+		screen.getByRole('complementary').remove();
+		const checkbox = screen.getByRole('checkbox', { name: 'Mark task done — Prepare launch' });
+		checkbox.focus();
+		await fireEvent.click(checkbox);
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', { status: 'completed' }));
+		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
+		await vi.waitFor(() => expect(compactFilter).toHaveFocus());
+		expect(document.activeElement).not.toBe(document.body);
 	});
 
 	it('falls back to the status filter when a filtered edit changes status and removes the row', async () => {

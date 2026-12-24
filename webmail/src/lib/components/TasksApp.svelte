@@ -108,6 +108,7 @@
 	let formServerErrorElement = $state<HTMLDivElement | null>(null);
 	let taskFormElement = $state<HTMLFormElement | null>(null);
 	let statusFilterHost = $state<HTMLDivElement | null>(null);
+	let compactScopeHost = $state<HTMLDivElement | null>(null);
 	let dialogReturnFocus: HTMLElement | null = null;
 	let modalEpoch = 0;
 	let modalActionTarget = $state<ActionTarget | null>(null);
@@ -734,10 +735,16 @@
 	}
 
 	function focusStatusFilterFallback(): boolean {
-		const control = statusFilterHost?.querySelector<HTMLSelectElement>('select') ?? null;
-		if (!control) return false;
-		control.focus();
-		return document.activeElement === control;
+		const controls = [
+			statusFilterHost?.querySelector<HTMLSelectElement>('select') ?? null,
+			compactScopeHost?.querySelector<HTMLSelectElement>('select[data-compact-status-filter="status"]') ?? null,
+		];
+		for (const control of controls) {
+			if (!control) continue;
+			control.focus();
+			if (document.activeElement === control) return true;
+		}
+		return false;
 	}
 
 	/** A status move can destroy the focused control (kanban card changes
@@ -1011,8 +1018,12 @@
 			pendingUnsaved = null;
 			unsavedReturnFocus = null;
 		}
+		if (pendingDeleteTask !== null) {
+			await tick();
+			return;
+		}
 		await tick();
-		if (!alive) return;
+		if (!alive || pendingDeleteTask !== null) return;
 		if (restoreTarget?.isConnected) {
 			restoreTarget.focus();
 			if (document.activeElement === restoreTarget) return;
@@ -1561,7 +1572,7 @@
 
 	<PimShell title={t('tasks.title')}>
 		{#snippet topbarActions()}
-			<div class="compact-scope">
+			<div class="compact-scope" bind:this={compactScopeHost}>
 				<Select
 					aria-label={t('tasks.compact.scope')}
 					value={compactScopeValue}
@@ -1570,6 +1581,7 @@
 				/>
 				<Select
 					aria-label={t('tasks.board.filter')}
+					data-compact-status-filter="status"
 					value={activeStatusFilter ?? ''}
 					onchange={(e) => onStatusFilterChange((e.currentTarget as HTMLSelectElement).value)}
 					options={statusFilterOptions}
@@ -2220,7 +2232,7 @@
 		{#snippet footer()}
 			<div class="detail-actions">
 				<Button variant="secondary" size="sm" onclick={() => editingTask && openEditModal(editingTask)}>{t('common.edit')}</Button>
-				<Button variant="danger" size="sm" disabled={editingTask ? isTaskBusy(editingTask.id) : false} onclick={() => { if (editingTask) { const task = editingTask; requestTaskDelete(task, null); closeModal(); } }}>
+				<Button variant="danger" size="sm" disabled={editingTask ? isTaskBusy(editingTask.id) : false} onclick={() => { if (editingTask) { const task = editingTask; requestTaskDelete(task, dialogReturnFocus); closeModal(); } }}>
 					{editingTask && isTaskBusy(editingTask.id) ? t('tasks.form.deleting') : t('common.delete')}
 				</Button>
 			</div>
