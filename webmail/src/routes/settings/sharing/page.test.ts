@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import SharingPage from './+page.svelte';
 
 const getSharingOverview = vi.fn();
@@ -35,6 +35,21 @@ const POPULATED = {
 		{ calendarId: 9, calendarName: 'Work', userEmail: 'carol@test.local', userName: 'Carol', level: 'freebusy' }
 	],
 	myDefaults: [],
+	inheritedDefaults: [{ id: 1, ownerScope: 'org', audience: 'everyone', audienceRef: 1, level: 'freebusy' }],
+	defaultsEnabled: true
+};
+
+const WITH_DEFAULT = {
+	delegates: [
+		{ userId: 2, email: 'bob@test.local', name: 'Bob', permission: 'send_on_behalf', grantedAt: '2026-07-01' },
+		{ userId: 3, email: 'dave@test.local', name: 'Dave', permission: 'read', grantedAt: '2026-07-02' }
+	],
+	calendarGrants: [
+		{ calendarId: 9, calendarName: 'Work', userEmail: 'carol@test.local', userName: 'Carol', level: 'freebusy' }
+	],
+	myDefaults: [
+		{ id: 77, ownerScope: 'user', audience: 'everyone', audienceRef: 0, level: 'freebusy' }
+	],
 	inheritedDefaults: [{ id: 1, ownerScope: 'org', audience: 'everyone', audienceRef: 1, level: 'freebusy' }],
 	defaultsEnabled: true
 };
@@ -89,6 +104,16 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 		await waitFor(() => expect(revokeShare).toHaveBeenCalledWith('9', 'carol@test.local'));
 	});
 
+	it('keeps raw delegate permission and calendar scope identifiers visible for verification', async () => {
+		getSharingOverview.mockResolvedValue(POPULATED);
+		render(SharingPage);
+		await waitFor(() => expect(screen.getByText(/Work/)).toBeVisible());
+		expect(screen.getByText(/(^|[^.\w])send_on_behalf($|[^.\w])/)).toBeVisible();
+		expect(screen.getAllByText(/(^|[^.\w])freebusy($|[^.\w])/)).toHaveLength(2);
+		expect(revokeDelegate).not.toHaveBeenCalled();
+		expect(revokeShare).not.toHaveBeenCalled();
+	});
+
 	it('load failure renders an alert with a working Retry', async () => {
 		getSharingOverview.mockRejectedValueOnce(new Error('boom'));
 		getSharingOverview.mockResolvedValueOnce(EMPTY);
@@ -99,5 +124,96 @@ describe('/settings/sharing (§6-C who-can-see panel)', () => {
 		await waitFor(() => {
 			expect(screen.getAllByText('Only you can see this').length).toBe(2);
 		});
+	});
+
+	it('keeps unknown permission and level identifiers raw instead of inventing localized types', async () => {
+		getSharingOverview.mockResolvedValue({
+			...POPULATED,
+			delegates: [
+				{ userId: 2, email: 'bob@test.local', name: 'Bob', permission: 'custom_perm', grantedAt: '2026-07-01' }
+			],
+			calendarGrants: [
+				{ calendarId: 9, calendarName: 'Work', userEmail: 'carol@test.local', userName: 'Carol', level: 'custom_level' }
+			]
+		});
+		render(SharingPage);
+		await waitFor(() => expect(screen.getByText('bob@test.local')).toBeTruthy());
+
+		const mailRow = screen.getByText('bob@test.local').closest('li')!;
+		expect(mailRow.textContent).toContain('custom_perm');
+		expect(mailRow.textContent).not.toContain('sharing.perm.custom_perm');
+		const calRow = screen.getByText('carol@test.local').closest('li')!;
+		expect(calRow.textContent).toContain('custom_level');
+		expect(calRow.textContent).not.toContain('calendar.share.level.custom_level');
+	});
+
+	it('names each revoke control for its share recipient and calendar', async () => {
+		getSharingOverview.mockResolvedValue(POPULATED);
+		render(SharingPage);
+		expect(await screen.findByText('bob@test.local')).toBeVisible();
+		expect(screen.getByText('carol@test.local')).toBeVisible();
+		expect(screen.getByRole('button', { name: /remove access.*bob@test[.]local/i })).toBeVisible();
+		expect(screen.getByRole('button', { name: /remove access.*(Work.*carol@test[.]local|carol@test[.]local.*Work)/i })).toBeVisible();
+		expect(revokeShare).not.toHaveBeenCalled();
+		expect(revokeDelegate).not.toHaveBeenCalled();
+	});
+
+	it('names the default revoke control, confirms the default object, and cancels without a request', async () => {
+		getSharingOverview.mockResolvedValue(WITH_DEFAULT);
+		render(SharingPage);
+		await screen.findByText('bob@test.local');
+
+		const defaultButton = screen.getByTestId('sharing-default-revoke-77');
+		expect(defaultButton.getAttribute('aria-label')).toMatch(
+			/remove access.*who can see my calendar.*my default.*everyone in my org.*free-busy/i,
+		);
+		expect(clearMyDefault).not.toHaveBeenCalled();
+
+		await fireEvent.click(defaultButton);
+		const dialog = await screen.findByRole('dialog');
+		const summary = within(dialog).getByTestId('sharing-default-revoke-dialog');
+		expect(summary.textContent).toMatch(/removes your default calendar sharing rule/i);
+		expect(summary.textContent).toContain('Everyone in my org');
+		expect(summary.textContent).toContain('freebusy');
+		expect(clearMyDefault).not.toHaveBeenCalled();
+		expect(screen.getByTestId('sharing-default-row-77')).toBeTruthy();
+
+		await fireEvent.click(within(dialog).getByTestId('sharing-default-revoke-cancel'));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(clearMyDefault).not.toHaveBeenCalled();
+		expect(screen.getByTestId('sharing-default-row-77')).toBeTruthy();
+		expect(revokeDelegate).not.toHaveBeenCalled();
+		expect(revokeShare).not.toHaveBeenCalled();
+
+		// Escape is another cancel path and must not submit the revocation.
+		await fireEvent.click(screen.getByTestId('sharing-default-revoke-77'));
+		const reopened = await screen.findByRole('dialog');
+		await fireEvent.keyDown(reopened, { key: 'Escape' });
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(clearMyDefault).not.toHaveBeenCalled();
+		expect(screen.getByTestId('sharing-default-row-77')).toBeTruthy();
+	});
+
+	it('revokes a default share only after confirmation and shows the remaining authorizations', async () => {
+		const afterRemoval = { ...WITH_DEFAULT, myDefaults: [] };
+		getSharingOverview.mockResolvedValueOnce(WITH_DEFAULT).mockResolvedValueOnce(afterRemoval);
+		const { container } = render(SharingPage);
+		await screen.findByText('bob@test.local');
+
+		await fireEvent.click(screen.getByTestId('sharing-default-revoke-77'));
+		const dialog = await screen.findByRole('dialog');
+		expect(clearMyDefault).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByTestId('sharing-default-revoke-confirm'));
+		await waitFor(() => expect(clearMyDefault).toHaveBeenCalledWith(77));
+		await waitFor(() => {
+			expect(screen.queryByTestId('sharing-default-row-77')).toBeNull();
+			expect(screen.getByText('bob@test.local')).toBeTruthy();
+			expect(screen.getByText('carol@test.local')).toBeTruthy();
+		});
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(getSharingOverview).toHaveBeenCalledTimes(2);
+		const live = container.querySelector('[aria-live="polite"]')!;
+		expect(live.textContent).toContain('Access removed');
 	});
 });

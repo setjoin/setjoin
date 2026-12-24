@@ -99,10 +99,13 @@
 		initialSection = 'overview',
 		selectedId = '',
 		sourceSetup = false,
+		headingLevel = 1,
 	}: {
 		initialSection?: Section;
 		selectedId?: string;
 		sourceSetup?: boolean;
+		/** The dedicated identity subpages own the page title; the legacy root console sits under its own H1. */
+		headingLevel?: 1 | 2;
 	} = $props();
 
 	const sections = $derived<Array<{ id: Section; label: string; href: string }>>([
@@ -1888,7 +1891,7 @@
 
 	<header class="identity-heading">
 		<div>
-			<h2 id="identity-console-title">{t('identity.console.continuity')}</h2>
+			<svelte:element this={headingLevel === 1 ? 'h1' : 'h2'} id="identity-console-title">{t('identity.console.continuity')}</svelte:element>
 			<p>{t('identity.console.subtitle')}</p>
 		</div>
 		{#if flagsKnownOff}
@@ -2060,7 +2063,7 @@
 				{#if transitionDetail}
 					{@const detail = transitionDetail}
 					<div class="preview-panel" aria-live="polite">
-						<h3 id="overview-durable-transition" tabindex="-1">{t('identity.console.durableTransitionState')}</h3>
+						<h2 id="overview-durable-transition" tabindex="-1">{t('identity.console.durableTransitionState')}</h2>
 						<p><Badge variant={statusVariant(detail.state)} label={stateLabel(detail.state)} /> {t('identity.console.generationLabel', { generation: detail.transitionGeneration })}</p>
 						{#if detail.approvalRequestId}<p>{t('identity.console.approvalRequestHint', { id: detail.approvalRequestId })}</p>{/if}
 						<div class="action-row">
@@ -2105,7 +2108,7 @@
 					{/if}
 					{#if sourcePlan && sourcePlanRevision === sourceInputRevision}
 						<div class="preview-panel" role="status">
-							<h3>{sourcePlan.create ? t('identity.console.createDraft') : sourcePlan.changed ? t('identity.console.updateDraft') : t('identity.console.noChanges')}</h3>
+							<h2>{sourcePlan.create ? t('identity.console.createDraft') : sourcePlan.changed ? t('identity.console.updateDraft') : t('identity.console.noChanges')}</h2>
 							<p>{t('identity.console.sourceKeyLabel')} <code>{sourcePlan.sourceKey}</code></p>
 							<p>{t('identity.console.operationsValue', { operations: sourcePlan.operations.join(', ') || t('identity.console.noneLower') })}</p>
 							<p>{t('identity.console.activationNotPart')}</p>
@@ -2116,7 +2119,7 @@
 		{:else if sourceDetail}
 			{@const detail = sourceDetail}
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/sources">{t('identity.console.backToSources')}</a><h3 id="source-detail-heading" tabindex="-1">{detail.displayName}</h3><p><code>{detail.sourceKey}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/sources">{t('identity.console.backToSources')}</a><h2 id="source-detail-heading" tabindex="-1">{detail.displayName}</h2><p><code>{detail.sourceKey}</code></p></div>
 				<Badge variant={statusVariant(detail.state)} label={stateLabel(detail.state)} />
 			</div>
 			<div class="detail-grid">
@@ -2186,7 +2189,7 @@
 			</Card>
 		{:else}
 			<div class="section-toolbar">
-				<div><h3>{t('identity.console.sourcesTitle')}</h3><p>{t('identity.console.sourcesDescription')}</p></div>
+				<div><h2>{t('identity.console.sourcesTitle')}</h2><p>{t('identity.console.sourcesDescription')}</p></div>
 				{#if canWrite}
 					<a class="primary-link" href="/admin/identity/sources/new">{t('identity.console.addSource')}</a>
 				{:else}
@@ -2255,7 +2258,7 @@
 				</aside>
 				<div class="split-detail-main">
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/people">{t('admin.identity.back_people')}</a><h3>{detail.displayName ?? detail.email}</h3><p>{detail.email} · {t('identity.console.personIdPrefix')} <code>{detail.userId}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/people">{t('admin.identity.back_people')}</a><h2>{detail.displayName ?? detail.email}</h2><p>{detail.email} · {t('identity.console.personIdPrefix')} <code>{detail.userId}</code></p></div>
 				<div><Badge variant={detail.enabled ? 'success' : 'danger'} label={stateLabel(detail.enabled ? 'enabled' : 'disabled')} /> {#if detail.protected}<Badge variant="warning" label={stateLabel('protected')} />{/if}</div>
 			</div>
 			<div class="detail-grid">
@@ -2329,7 +2332,7 @@
 			</div>
 		{:else}
 			<div class="section-toolbar">
-				<div><h3>{t('identity.console.peopleTitle')}</h3><p>{t('identity.console.peopleDescription')}</p></div>
+				<div><h2>{t('identity.console.peopleTitle')}</h2><p>{t('identity.console.peopleDescription')}</p></div>
 				{#if selectedId}<a class="text-link" href="/admin/identity/people">{t('admin.identity.back_people')}</a>{/if}
 			</div>
 			{#if selectedId && detailError}
@@ -2372,7 +2375,7 @@
 				<div class="split-detail-main">
 					{#if detail}
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/conflicts">{t('admin.identity.back_conflicts')}</a><h3>{t('identity.console.conflictEvidence')}</h3><p>{t('identity.console.conflictIdPrefix')} <code>{detail.id}</code> · {t('identity.console.generationInline', { generation: detail.generation })}</p></div>
+				<div><a class="text-link" href="/admin/identity/conflicts">{t('admin.identity.back_conflicts')}</a><h2>{t('identity.console.conflictEvidence')}</h2><p>{t('identity.console.conflictIdPrefix')} <code>{detail.id}</code> · {t('identity.console.generationInline', { generation: detail.generation })}</p></div>
 				<Badge variant={statusVariant(detail.state)} label={stateLabel(detail.state)} />
 			</div>
 			{#if detail.candidatePerson?.protected}<div class="inline-warning" role="alert">{t('identity.console.protectedCandidateWarning')}</div>{/if}
@@ -2439,7 +2442,7 @@
 				</div>
 			</div>
 		{:else}
-			<div class="section-toolbar"><div><h3>{t('identity.console.conflictsTitle')}</h3><p>{t('identity.console.conflictsDescription')}</p></div></div>
+			<div class="section-toolbar"><div><h2>{t('identity.console.conflictsTitle')}</h2><p>{t('identity.console.conflictsDescription')}</p></div></div>
 			<Input label={t('identity.console.searchConflicts')} id="identity-conflict-filter" bind:value={filter} />
 			<div class="action-row"><Button variant="secondary" onclick={load}>{t('identity.console.search')}</Button></div>
 			{#if conflicts.length === 0}
@@ -2460,7 +2463,7 @@
 		{#if transitionDetail}
 			{@const detail = transitionDetail}
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/transitions">{t('identity.console.backToTransitions')}</a><h3 id="transition-detail-heading" tabindex="-1">{formatTransitionKind(detail.type)}</h3><p>{t('identity.console.transitionLabel')} <code dir="ltr">{detail.transitionId}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/transitions">{t('identity.console.backToTransitions')}</a><h2 id="transition-detail-heading" tabindex="-1">{formatTransitionKind(detail.type)}</h2><p>{t('identity.console.transitionLabel')} <code dir="ltr">{detail.transitionId}</code></p></div>
 				<Badge variant={statusVariant(detail.state)} label={stateLabel(detail.state)} />
 			</div>
 			<div class="inline-info" role="status">
@@ -2541,7 +2544,7 @@
 				{/snippet}
 			</Card>
 		{:else}
-			<div class="section-toolbar"><div><h3>{t('identity.console.transitionsTitle')}</h3><p>{t('identity.console.transitionsDescription')}</p></div></div>
+			<div class="section-toolbar"><div><h2>{t('identity.console.transitionsTitle')}</h2><p>{t('identity.console.transitionsDescription')}</p></div></div>
 			{@render transitionPeopleLookup()}
 			<div class="form-grid"><Input label={t('identity.console.personIdNewPreview')} id="transition-list-person" bind:value={transitionUserId} oninput={invalidateTransitionPreview} disabled={!canWrite || busy} /><Input label={t('identity.console.auditedReason')} id="transition-list-reason" bind:value={transitionReason} maxlength={1024} oninput={invalidateTransitionPreview} disabled={!canWrite || busy} /></div>
 			<div class="action-row"><Button variant="secondary" onclick={() => previewTransition()} disabled={busy || transitionPreviewBusy || !transitionUserId.trim() || !transitionReason.trim() || !canWrite}>{transitionPreviewBusy ? t('identity.console.previewing') : t('identity.console.preview')}</Button></div>
@@ -2555,7 +2558,7 @@
 		{/if}
 
 	{:else}
-		<div class="section-toolbar"><div><h3>{t('identity.console.auditInventory')}</h3><p>{t('identity.console.auditDescription')}</p></div></div>
+		<div class="section-toolbar"><div><h2>{t('identity.console.auditInventory')}</h2><p>{t('identity.console.auditDescription')}</p></div></div>
 		<div class="audit-filters" role="search" aria-label={t('identity.console.auditFilters')}>
 			<Input label={t('identity.console.personId')} id="identity-audit-person" bind:value={auditPerson} maxlength={64} />
 			<Input label={t('identity.console.sourceKey')} id="identity-audit-source" bind:value={auditSource} maxlength={256} />
@@ -2694,7 +2697,7 @@
 <style>
 	.identity-console { display: grid; gap: var(--space-4); min-width: 0; }
 	.identity-heading, .detail-head, .section-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
-	.identity-heading h2, .detail-head h3, .section-toolbar h3 { margin: 0; font-size: var(--text-xl); }
+	.identity-heading h1, .identity-heading h2, .detail-head h2, .section-toolbar h2 { margin: 0; font-size: var(--text-xl); }
 	.identity-heading p, .detail-head p, .section-toolbar p { margin: var(--space-1) 0 0; color: var(--text-secondary); }
 	.detail-head > * { min-width: 0; }
 	.detail-head h3, .detail-head p { overflow-wrap: anywhere; }
@@ -2714,6 +2717,14 @@
 	.signal-number { margin: 0; font-size: var(--text-3xl); font-weight: var(--weight-semibold); }
 	.action-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-3); }
 	.text-link { color: var(--link); }
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.text-link { display: inline-flex; align-items: center; min-width: var(--touch-target-min); min-height: var(--touch-target-min); padding-inline: var(--space-2); max-width: 100%; overflow-wrap: anywhere; }
+	}
+
+	@media (forced-colors: active) {
+		.text-link:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+	}
 	.primary-link { display: inline-flex; min-height: 44px; align-items: center; padding: 0 var(--space-3); background: var(--indigo-600); color: var(--text-inverse); border-radius: var(--radius-md); text-decoration: none; }
 	.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
 	.audit-filters { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
@@ -2746,7 +2757,7 @@
 	dt { color: var(--text-caption); }
 	dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 	.preview-panel { margin-top: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--surface-sunken); }
-	.preview-panel h3 { margin: 0 0 var(--space-2); font-size: var(--text-md); }
+	.preview-panel h2 { margin: 0 0 var(--space-2); font-size: var(--text-md); }
 	.preview-panel p, .step-up-dialog p { margin: var(--space-2) 0; }
 	.retire-dialog { display: grid; gap: var(--space-2); }
 	.retire-dialog p { margin: 0; }

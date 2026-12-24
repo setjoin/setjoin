@@ -501,7 +501,7 @@
 	{#if loading}
 		<div role="status"><EmptyState title={t('identity.page.loading')} /></div>
 	{:else if activeTab === 'overview'}
-		<IdentityModelConsole />
+		<IdentityModelConsole headingLevel={2} />
 	{:else if activeTab === 'auth'}
 		<Card title={t('identity.page.authMethodsTitle')} flush={true}>
 			{#if authMethods.length === 0}
