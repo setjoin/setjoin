@@ -1435,3 +1435,140 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 		expect(ownedByOneDrive.existingDataPreserved).toBe(true);
 	});
 });
+
+describe('Astra Stage-2 hardening regressions', () => {
+	it('rejects explicit null traverseOnly on files and ancestors instead of granting download', () => {
+		const direct = preflightRootSelection(
+			makeRequest({
+				nodes: [file(1, 'leak.txt', null, { sizeBytes: 10, traverseOnly: null as unknown as boolean })],
+			}),
+		);
+		expect(direct.ok).toBe(false);
+		expect(codes(direct)).toContain('snapshot-integrity');
+		expect(direct.downloads).toEqual([]);
+		expect(direct.marker).toBeNull();
+		expect(direct.storage).toMatchObject({ requiredBytes: 0, fileCount: 0 });
+
+		const ancestor = preflightRootSelection(
+			makeRequest({
+				nodes: [
+					folder(10, 'Hidden', null, { traverseOnly: null as unknown as boolean }),
+					file(11, 'leak.txt', 10, { sizeBytes: 10 }),
+				],
+			}),
+		);
+		expect(ancestor.ok).toBe(false);
+		expect(codes(ancestor)).toContain('snapshot-integrity');
+		expect(ancestor.downloads).toEqual([]);
+		expect(ancestor.marker).toBeNull();
+		expect(ancestor.storage).toMatchObject({ requiredBytes: 0, fileCount: 0 });
+	});
+
+	it('requires an explicit nodes array instead of treating missing visibility evidence as empty', () => {
+		const withoutNodes: Partial<RootSelectionRequest> = { ...makeRequest() };
+		delete withoutNodes.nodes;
+		const cases: Array<[string, unknown]> = [
+			['omitted', withoutNodes],
+			['undefined', makeRequest({ nodes: undefined as unknown as NodeSnapshot[] })],
+			['null', makeRequest({ nodes: null as unknown as NodeSnapshot[] })],
+		];
+		for (const [label, request] of cases) {
+			const decision = preflightRootSelection(request as RootSelectionRequest);
+			expect(decision.ok, label).toBe(false);
+			expect(codes(decision), label).toContain('snapshot-integrity');
+			expect(decision.downloads, label).toEqual([]);
+			expect(decision.marker, label).toBeNull();
+			expect(decision.storage, label).toMatchObject({ requiredBytes: 0, fileCount: 0 });
+			expect(decision.existingDataPreserved, label).toBe(true);
+		}
+	});
+
+	it('folds Greek final sigma so Windows-equivalent paths collide case-insensitively', () => {
+		expect(windowsPathKey('C:\\ΟΣ')).toBe(windowsPathKey('c:\\οσ'));
+		expect(windowsPathKey('C:\\ΌΣ')).toBe(windowsPathKey('c:\\όσ'));
+		expect(windowsPathRelation('C:\\ΟΣ', 'C:\\οσ')).toBe('same');
+
+		const decision = preflightRootSelection(
+			makeRequest({
+				nodes: [
+					file(1, 'ΟΣ', null, { sizeBytes: 10 }),
+					file(2, 'οσ', null, { sizeBytes: 20 }),
+				],
+			}),
+		);
+		expect(decision.ok).toBe(false);
+		expect(codes(decision)).toContain('name-collision');
+		expect(decision.downloads).toEqual([]);
+		expect(decision.marker).toBeNull();
+		expect(decision.storage.requiredBytes).toBe(30);
+		expect(decision.blockers.find((b) => b.code === 'name-collision')?.nodeIds).toEqual([1, 2]);
+
+		const accented = preflightRootSelection(
+			makeRequest({
+				nodes: [
+					file(3, 'ΌΣ', null, { sizeBytes: 1 }),
+					file(4, 'όσ', null, { sizeBytes: 1 }),
+				],
+			}),
+		);
+		expect(accented.ok).toBe(false);
+		expect(codes(accented)).toContain('name-collision');
+		expect(accented.downloads).toEqual([]);
+		expect(accented.blockers.find((b) => b.code === 'name-collision')?.nodeIds).toEqual([3, 4]);
+	});
+
+	it('rejects reserved Windows device names with superscript digits', () => {
+		for (const name of ['COM¹', 'COM².txt', 'COM³', 'LPT¹', 'LPT².txt', 'LPT³', 'COM¹ .txt', 'lpt² .log']) {
+			expect(isSafeWindowsSegment(name), name).toBe(false);
+		}
+		expect(isSafeWindowsSegment('COM0')).toBe(true);
+		expect(isSafeWindowsSegment('LPT10')).toBe(true);
+
+		const decision = preflightRootSelection(
+			makeRequest({
+				nodes: [
+					file(1, 'keep.txt', null, { sizeBytes: 5 }),
+					file(2, 'COM¹.txt', null, { sizeBytes: 10 }),
+					file(3, 'LPT²', null, { sizeBytes: 10 }),
+					file(4, 'com³.log', null, { sizeBytes: 10 }),
+				],
+			}),
+		);
+		expect(decision.ok).toBe(true);
+		expect(decision.downloads.map((d) => d.relPath)).toEqual(['keep.txt']);
+		expect(decision.storage).toMatchObject({ requiredBytes: 5, fileCount: 1 });
+		expect(decision.excluded.map((e) => [e.relPath, e.reason])).toEqual([
+			['COM¹.txt', 'unsafe-local-name'],
+			['LPT²', 'unsafe-local-name'],
+			['com³.log', 'unsafe-local-name'],
+		]);
+	});
+
+	it('never throws for object nodeIds or null-prototype node rows', () => {
+		const nullProtoRow = Object.create(null) as Record<string, unknown>;
+		nullProtoRow.spaceId = SPACE;
+		nullProtoRow.parentId = null;
+		nullProtoRow.kind = 'file';
+		nullProtoRow.name = 'ghost.txt';
+
+		const decision = preflightRootSelection(
+			makeRequest({
+				nodes: [
+					{ nodeId: { toString: null }, spaceId: SPACE, parentId: null, kind: 'file', name: 'poison.txt' },
+					nullProtoRow,
+					file(9, 'ok.txt', null, { sizeBytes: 5 }),
+				] as unknown as NodeSnapshot[],
+			}),
+		);
+		expect(decision.ok).toBe(false);
+		expect(decision.downloads).toEqual([]);
+		expect(decision.marker).toBeNull();
+		expect(decision.excluded).toEqual([]);
+		expect(decision.storage).toMatchObject({ requiredBytes: 5, fileCount: 1 });
+		const integrityBlockers = decision.blockers.filter((b) => b.code === 'snapshot-integrity');
+		expect(integrityBlockers).toHaveLength(2);
+		for (const blocker of integrityBlockers) {
+			expect(blocker.detail).toContain('nodeId');
+		}
+	});
+});

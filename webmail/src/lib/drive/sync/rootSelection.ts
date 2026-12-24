@@ -391,6 +391,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Describe an untrusted value without invoking object coercion hooks
+ *  (`toString`/`valueOf`/`Symbol.toPrimitive`) that could throw. */
+function formatUntrustedValue(value: unknown): string {
+	if (value === null) return 'null';
+	if (value === undefined) return 'undefined';
+	switch (typeof value) {
+		case 'string':
+			return JSON.stringify(value);
+		case 'number':
+		case 'boolean':
+		case 'bigint':
+			return String(value);
+		default:
+			return `<${typeof value}>`;
+	}
+}
+
 /** Validate + canonicalize an untrusted binding-shaped value (marker file or
  *  persisted registry entry). Returns null when anything is not canonical. */
 function canonicalizeBindingValue(value: unknown): RootBinding | null {
@@ -456,7 +473,8 @@ export function serializeRootMarker(marker: RootMarker): string {
 
 // ── Windows path normalization ─────────────────────────────────────────────
 
-const RESERVED_WINDOWS_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
+// Windows also accepts superscript ¹/²/³ as device-number digits (`COM¹.txt`).
+const RESERVED_WINDOWS_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$)$/i;
 const INVALID_WINDOWS_SEGMENT_CHARS = /[<>:"/\\|?*]/;
 
 function hasControlCharacter(value: string): boolean {
@@ -539,11 +557,18 @@ export function normalizeWindowsPath(raw: string): string | null {
 	return segments.length === 0 ? root : `${root}\\${segments.join('\\')}`;
 }
 
-/** Windows comparison key: canonical form lowercased for case-insensitive
+/** Canonical case-folded key for Windows case-insensitive comparison.
+ *  Uppercasing first unifies context-sensitive Greek final sigma
+ *  (`ΟΣ`/`οσ`/`ος`) before lowercasing. */
+function foldWindowsCase(value: string): string {
+	return value.toUpperCase().toLowerCase();
+}
+
+/** Windows comparison key: canonical form case-folded for case-insensitive
  *  volume semantics. Null when the path is invalid. */
 export function windowsPathKey(path: string): string | null {
 	const normalized = normalizeWindowsPath(path);
-	return normalized === null ? null : normalized.toLowerCase();
+	return normalized === null ? null : foldWindowsCase(normalized);
 }
 
 /** True only for a drive root (`C:\`) or a UNC share root (`\\server\share`). */
@@ -572,8 +597,8 @@ export function windowsPathRelation(first: string, second: string): WindowsPathR
 	const a = normalizeWindowsPath(first);
 	const b = normalizeWindowsPath(second);
 	if (a === null || b === null) return 'invalid';
-	const ka = a.toLowerCase();
-	const kb = b.toLowerCase();
+	const ka = foldWindowsCase(a);
+	const kb = foldWindowsCase(b);
 	if (ka === kb) return 'same';
 	if (keyContains(ka, kb)) return 'first-contains-second';
 	if (keyContains(kb, ka)) return 'second-contains-first';
@@ -710,8 +735,9 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 		addBlocker('capacity-unknown', 'free space on the target volume was not reported as a non-negative safe integer');
 	}
 
-	// Defensive array normalization: the public types require arrays, but a
-	// stale caller must fail closed instead of throwing part-way through.
+	// Defensive array normalization for optional policy arrays: the public
+	// types require arrays, but a stale caller must fail closed instead of
+	// throwing part-way through.
 	const arrayOr = <T,>(value: readonly T[] | undefined, onInvalid: () => void): readonly T[] => {
 		if (value === undefined) return [];
 		if (!Array.isArray(value)) {
@@ -720,9 +746,21 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 		}
 		return value;
 	};
-	const nodesInput = arrayOr(request.nodes, () =>
-		addBlocker('snapshot-integrity', 'nodes snapshot is not an array'),
-	);
+	// `nodes` is the visibility evidence for every decision: an omitted or
+	// missing snapshot must fail closed, never be read as an empty space.
+	const rawNodes: unknown = request.nodes;
+	let nodesInput: readonly NodeSnapshot[];
+	if (Array.isArray(rawNodes)) {
+		nodesInput = rawNodes as readonly NodeSnapshot[];
+	} else {
+		addBlocker(
+			'snapshot-integrity',
+			rawNodes === undefined || rawNodes === null
+				? 'nodes snapshot was not supplied; visibility evidence is required'
+				: 'nodes snapshot is not an array',
+		);
+		nodesInput = [];
+	}
 	const knownRootsInput = arrayOr(request.knownRoots, () =>
 		addBlocker('root-registry-invalid', 'knownRoots registry is not an array'),
 	);
@@ -810,7 +848,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			continue;
 		}
 		if (!Number.isSafeInteger(node.nodeId) || node.nodeId <= 0) {
-			addBlocker('snapshot-integrity', `invalid nodeId ${String(node.nodeId)} in snapshot`);
+			addBlocker('snapshot-integrity', `invalid nodeId ${formatUntrustedValue(node.nodeId)} in snapshot`);
 			continue;
 		}
 		if (byId.has(node.nodeId)) {
@@ -835,13 +873,10 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			);
 			continue;
 		}
-		if (
-			node.traverseOnly !== undefined &&
-			node.traverseOnly !== null &&
-			typeof node.traverseOnly !== 'boolean'
-		) {
-			// A malformed flag must never be read as "false": `traverseOnly`
-			// removes download permission, so only an explicit boolean is safe.
+		if (node.traverseOnly !== undefined && typeof node.traverseOnly !== 'boolean') {
+			// A malformed flag (including explicit `null`) must never be read as
+			// "false": `traverseOnly` removes download permission, so only an
+			// explicit boolean is safe.
 			addBlocker('snapshot-integrity', `node ${node.nodeId} has a non-boolean traverseOnly flag`, {
 				nodeIds: [node.nodeId],
 			});
@@ -1016,7 +1051,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 	// silently choosing a winner or overwriting.
 	const pathOwners = new Map<string, { nodeIds: Set<number>; relPaths: Set<string> }>();
 	const notePath = (relPath: string, nodeId: number): void => {
-		const key = relPath.toLowerCase();
+		const key = foldWindowsCase(relPath);
 		let owner = pathOwners.get(key);
 		if (owner === undefined) {
 			owner = { nodeIds: new Set<number>(), relPaths: new Set<string>() };
