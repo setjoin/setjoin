@@ -3,8 +3,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import { parseError } from '$lib/errors';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Button, Input, Card, Badge } from '$lib/components/ui';
+	import { Button, Input, Card, Badge, Dialog } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 
 	interface NodeConfig {
 		host: string;
@@ -23,79 +27,289 @@
 	interface DeployState {
 		profile: number;
 		nodes: NodeConfig[];
-		steps: DeploymentStep[];
+		steps: DeploymentStep[] | null;
 		status: string;
-		log: string[];
+		log: string[] | null;
 		started_at?: string;
 	}
 
+	type DeployPhase =
+		| 'loading'
+		| 'empty'
+		| 'active'
+		| 'resumed'
+		| 'done'
+		| 'failed'
+		| 'unknown'
+		| 'read-failed'
+		| 'unavailable';
+
+	// Backend polls `/admin/deploy/status`; the old client used a 2s interval.
+	const POLL_INTERVAL_MS = 2000;
+
 	let deployState = $state<DeployState | null>(null);
-	let pollTimer = $state<ReturnType<typeof setInterval> | null>(null);
+	let statusLoading = $state(true);
+	let statusError = $state('');
+	let statusUnavailable = $state<unknown>(null);
+	let pollError = $state('');
+	let lastUpdatedAt = $state<number | null>(null);
 
 	let nodes = $state<NodeConfig[]>([
 		{ host: '', role: 'primary', ssh_user: 'root', ssh_key: '/root/.ssh/id_rsa' },
 		{ host: '', role: 'standby', ssh_user: 'root', ssh_key: '/root/.ssh/id_rsa' },
-		{ host: '', role: 'standby', ssh_user: 'root', ssh_key: '/root/.ssh/id_rsa' },
+		{ host: '', role: 'standby', ssh_user: 'root', ssh_key: '/root/.ssh/id_rsa' }
 	]);
 	let deploying = $state(false);
 	let error = $state('');
+	let confirmOpen = $state(false);
+	let cancelBusy = $state(false);
+	let cancelInfo = $state('');
+	let cancelError = $state('');
+
+	let statusRequest = 0;
+	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	let pollGeneration = 0;
+	let pollInFlight = false;
+	let mounted = true;
+
+	const logText = $derived(deployState?.log?.join('\n') ?? '');
+	const canUseDeploy = $derived(hasPermission($adminPermissions, 'system.upgrade'));
+	const phase = $derived.by<DeployPhase>(() => {
+		if (deployState) {
+			switch (deployState.status) {
+				case '':
+				case 'config':
+					return 'empty';
+				case 'deploying':
+				case 'verifying':
+					return 'active';
+				case 'resumed':
+					return 'resumed';
+				case 'done':
+					return 'done';
+				case 'failed':
+					return 'failed';
+				default:
+					return 'unknown';
+			}
+		}
+		if (statusUnavailable) return 'unavailable';
+		if (statusError) return 'read-failed';
+		return 'loading';
+	});
+	// Starting is only offered after a confirmed non-active state.
+	const canStart = $derived(phase === 'empty' || phase === 'done' || phase === 'failed');
 
 	onMount(() => {
-		loadStatus();
-		return () => { if (pollTimer) clearInterval(pollTimer); };
+		void loadStatus('initial');
+		return () => {
+			mounted = false;
+			statusRequest += 1;
+			stopPolling();
+		};
 	});
 
-	async function loadStatus() {
-		try {
-			const resp = await adminFetch('/admin/deploy/status');
-			deployState = await resp.json();
-		} catch { /* ignore */ }
+	function asDeployState(value: unknown): DeployState | null {
+		if (!value || typeof value !== 'object') return null;
+		const raw = value as Record<string, unknown>;
+		if (typeof raw.status !== 'string') return null;
+		return {
+			profile: typeof raw.profile === 'number' ? raw.profile : 0,
+			nodes: Array.isArray(raw.nodes) ? (raw.nodes as NodeConfig[]) : [],
+			steps: Array.isArray(raw.steps) ? (raw.steps as DeploymentStep[]) : null,
+			status: raw.status,
+			log: Array.isArray(raw.log) ? (raw.log as string[]) : null,
+			started_at: typeof raw.started_at === 'string' ? raw.started_at : undefined
+		};
 	}
 
-	function startPolling() {
-		pollTimer = setInterval(async () => {
-			await loadStatus();
-			if (deployState && (deployState.status === 'done' || deployState.status === 'failed')) {
-				stopPolling();
-			}
-		}, 2000);
+	function isActiveStatus(status: string): boolean {
+		return status === 'deploying' || status === 'verifying';
 	}
 
 	function stopPolling() {
-		if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+		pollGeneration += 1;
+		pollInFlight = false;
+		if (pollTimer !== null) {
+			clearInterval(pollTimer);
+			pollTimer = null;
+		}
 	}
 
-	async function startDeploy() {
+	function ensurePolling() {
+		if (!mounted || pollTimer !== null) return;
+		const generation = ++pollGeneration;
+		pollTimer = setInterval(() => {
+			void pollOnce(generation);
+		}, POLL_INTERVAL_MS);
+	}
+
+	function syncPolling(status: string) {
+		if (isActiveStatus(status)) ensurePolling();
+		else stopPolling();
+	}
+
+	async function pollOnce(generation: number) {
+		if (!mounted || generation !== pollGeneration || pollInFlight) return;
+		pollInFlight = true;
+		try {
+			await loadStatus('poll');
+		} finally {
+			if (generation === pollGeneration) pollInFlight = false;
+		}
+	}
+
+	async function loadStatus(source: 'initial' | 'retry' | 'poll' | 'after-cancel' = 'retry') {
+		const request = ++statusRequest;
+		if (source === 'initial' || source === 'retry') {
+			statusLoading = true;
+			statusError = '';
+			statusUnavailable = null;
+		}
+		try {
+			const resp = await adminFetch('/admin/deploy/status');
+			if (!mounted || request !== statusRequest) return false;
+			const data = await resp.json().catch(() => null);
+			if (!mounted || request !== statusRequest) return false;
+			const next = asDeployState(data);
+			if (!next) {
+				if (deployState) {
+					pollError = t('admin.deploy.refresh_failed');
+					if (isActiveStatus(deployState.status)) ensurePolling();
+				} else {
+					statusError = t('admin.deploy.read_failed');
+				}
+				return false;
+			}
+			deployState = next;
+			lastUpdatedAt = Date.now();
+			statusError = '';
+			statusUnavailable = null;
+			pollError = '';
+			syncPolling(next.status);
+			return true;
+		} catch (e) {
+			if (!mounted || request !== statusRequest) return false;
+			if (deployState) {
+				// Keep the last confirmed state. A failed refresh is not a terminal state.
+				pollError = t('admin.deploy.refresh_failed');
+				if (isActiveStatus(deployState.status)) ensurePolling();
+			} else if (isUnavailableError(e)) {
+				statusUnavailable = e;
+			} else {
+				statusError = t('admin.deploy.read_failed');
+			}
+			return false;
+		} finally {
+			if (request === statusRequest) statusLoading = false;
+		}
+	}
+
+	function refreshStatus() {
+		void loadStatus('retry');
+	}
+
+	function openStartReview() {
 		error = '';
-		const filled = nodes.filter(n => n.host.trim() !== '');
+		const filled = nodes.filter((node) => node.host.trim() !== '');
 		if (filled.length !== 3) {
 			error = 'All 3 node hosts are required.';
 			return;
 		}
+		const seen: string[] = [];
+		for (const node of nodes) {
+			const host = node.host.trim();
+			const key = host.toLowerCase();
+			if (seen.includes(key)) {
+				error = t('admin.deploy.duplicate_host', { host });
+				return;
+			}
+			seen.push(key);
+		}
+		confirmOpen = true;
+	}
+
+	function closeStartReview() {
+		if (deploying) return;
+		confirmOpen = false;
+	}
+
+	async function confirmStartDeploy() {
+		if (deploying || !canStart) return;
+		const payload = nodes.map((node) => ({ ...node, host: node.host.trim() }));
 		deploying = true;
+		error = '';
+		cancelError = '';
+		cancelInfo = '';
 		try {
 			await adminFetch('/admin/deploy/start', {
 				method: 'POST',
-				body: JSON.stringify({ nodes }),
+				body: JSON.stringify({ nodes: payload })
 			});
-			startPolling();
+			if (!mounted) return;
+			confirmOpen = false;
+			// 202 means the server accepted the run; show it as active immediately and
+			// confirm through the same status endpoint (never assume a fixed duration).
+			deployState = {
+				profile: deployState?.profile ?? 0,
+				nodes: payload,
+				steps: null,
+				status: 'deploying',
+				log: null,
+				started_at: new Date().toISOString()
+			};
+			lastUpdatedAt = Date.now();
+			pollError = '';
+			statusError = '';
+			statusUnavailable = null;
+			ensurePolling();
+			void loadStatus('poll');
 		} catch (e) {
-			error = (e as Error).message;
+			if (!mounted) return;
+			confirmOpen = false;
+			error = t('admin.deploy.start_failed', { detail: parseError(e).message });
 		} finally {
-			deploying = false;
+			if (mounted) deploying = false;
 		}
 	}
 
 	async function cancelDeploy() {
+		if (cancelBusy) return;
+		cancelBusy = true;
+		cancelError = '';
+		cancelInfo = '';
 		try {
 			await adminFetch('/admin/deploy/cancel', { method: 'POST' });
-		} catch { /* ignore */ }
-		stopPolling();
-		await loadStatus();
+			if (!mounted) return;
+			cancelInfo = t('admin.deploy.cancel_requested');
+		} catch {
+			if (!mounted) return;
+			// Rejected request or lost receipt: report it and keep checking the job.
+			cancelError = t('admin.deploy.cancel_failed');
+		} finally {
+			if (mounted) cancelBusy = false;
+		}
+		if (!mounted) return;
+		await loadStatus('after-cancel');
+	}
+
+	function failedStageName(steps: DeploymentStep[] | null): string {
+		if (!steps) return '';
+		for (let i = steps.length - 1; i >= 0; i -= 1) {
+			if (steps[i].status === 'failed') return steps[i].name;
+		}
+		return '';
+	}
+
+	function formatClock(value: number | null): string {
+		if (value === null) return '—';
+		const date = new Date(value);
+		return Number.isNaN(date.getTime()) ? '—' : date.toLocaleTimeString();
 	}
 
 	function stepBadgeVariant(status: string): 'success' | 'danger' | 'warning' | 'neutral' {
 		switch (status) {
+			case 'done':
 			case 'ok': return 'success';
 			case 'running': return 'warning';
 			case 'failed': return 'danger';
@@ -105,6 +319,7 @@
 
 	function stepLabel(status: string): string {
 		switch (status) {
+			case 'done':
 			case 'ok': return 'Done';
 			case 'running': return 'Running';
 			case 'failed': return 'Failed';
@@ -133,70 +348,174 @@
 	}
 </script>
 
+{#snippet deploySteps(steps: DeploymentStep[] | null, emptyText: string)}
+	{#if steps && steps.length > 0}
+		<div class="sj-steps">
+			{#each steps as step, index (step.name + ':' + index)}
+				<div class="sj-step-row" data-deploy-step={step.name} data-deploy-step-status={step.status}>
+					<Badge variant={stepBadgeVariant(step.status)} label={stepLabel(step.status)} dot={true} />
+					<span class="sj-step-name">{step.name}</span>
+					{#if step.error}
+						<span class="sj-step-error">{step.error}</span>
+					{/if}
+				</div>
+			{/each}
+		</div>
+	{:else}
+		<p class="sj-deploy-msg" data-deploy-no-steps>{emptyText}</p>
+	{/if}
+{/snippet}
+
 <div class="sj-page">
 	<header class="sj-page-head">
 		<div class="sj-page-head-left">
 			<h1>HA Deployment Wizard</h1>
 			<p class="sj-page-desc">Deploy a 3-node high-availability mail server cluster via SSH.</p>
 		</div>
+		{#if deployState}
+			<Button variant="secondary" size="sm" onclick={refreshStatus} disabled={statusLoading}>
+				{t('admin.deploy.refresh')}
+			</Button>
+		{/if}
 	</header>
 
 	{#if error}
 		<div class="sj-alert-danger" role="alert">{error}</div>
 	{/if}
+	{#if cancelError}
+		<div class="sj-alert-danger" role="alert" data-deploy-cancel-error>{cancelError}</div>
+	{/if}
+	{#if cancelInfo && phase === 'active'}
+		<p class="sj-deploy-msg" role="status" data-deploy-cancel-info>{cancelInfo}</p>
+	{/if}
+	{#if pollError}
+		<div class="sj-alert-danger" role="alert" data-deploy-poll-error>{pollError}</div>
+	{/if}
 
-	{#if deployState && (deployState.status === 'deploying' || deployState.status === 'verifying')}
+	{#if phase === 'loading'}
+		<Card>
+			{#snippet children()}
+				<p class="sj-loading" role="status" data-deploy-state="loading">{t('admin.deploy.loading')}</p>
+			{/snippet}
+		</Card>
+	{:else if phase === 'unavailable'}
+		<div data-deploy-state="unavailable">
+			<AdminUnavailableState error={statusUnavailable} onRetry={refreshStatus} />
+		</div>
+	{:else if phase === 'read-failed'}
+		<Card>
+			{#snippet children()}
+				<div class="sj-alert-danger" role="alert" data-deploy-state="read-failed">
+					{statusError || t('admin.deploy.read_failed')}
+				</div>
+				<div class="sj-deploy-actions">
+					<Button variant="secondary" onclick={refreshStatus} disabled={statusLoading}>
+						{t('common.retry')}
+					</Button>
+				</div>
+			{/snippet}
+		</Card>
+	{:else if deployState && phase === 'unknown'}
 		{@const ds = deployState}
 		<Card>
 			{#snippet children()}
-				<div class="sj-deploy-header">
+				<div class="sj-deploy-header" data-deploy-state="unknown">
+					<Badge variant="neutral" label={ds.status || 'Unknown'} dot={true} />
+				</div>
+				<h2 class="sj-section-head">{t('admin.deploy.unknown_title')}</h2>
+				<p class="sj-deploy-msg">{t('admin.deploy.unknown_body', { status: ds.status })}</p>
+				<p class="sj-deploy-msg" data-deploy-last-updated={lastUpdatedAt}>
+					{t('admin.deploy.last_updated', { time: formatClock(lastUpdatedAt) })}
+				</p>
+			{/snippet}
+		</Card>
+	{:else if deployState && phase === 'resumed'}
+		{@const ds = deployState}
+		<Card>
+			{#snippet children()}
+				<div class="sj-deploy-header" data-deploy-state="resumed">
+					<Badge variant="warning" label={t('admin.deploy.resumed_title')} dot={true} />
+				</div>
+				<p class="sj-deploy-msg">{t('admin.deploy.resumed_body')}</p>
+				<p class="sj-deploy-msg" data-deploy-last-updated={lastUpdatedAt}>
+					{t('admin.deploy.last_updated', { time: formatClock(lastUpdatedAt) })}
+				</p>
+				{@render deploySteps(ds.steps, t('admin.deploy.no_steps'))}
+			{/snippet}
+		</Card>
+	{:else if deployState && phase === 'empty'}
+		<Card>
+			{#snippet children()}
+				<p class="sj-deploy-msg" data-deploy-state="empty">{t('admin.deploy.empty')}</p>
+			{/snippet}
+		</Card>
+	{:else if deployState && phase === 'active'}
+		{@const ds = deployState}
+		<Card>
+			{#snippet children()}
+				<div class="sj-deploy-header" data-deploy-state="active">
 					<Badge variant={statusVariant(ds.status)} label={statusLabel(ds.status)} dot={true} />
 				</div>
-				{#if ds.steps.length > 0}
-					<div class="sj-steps">
-						{#each ds.steps as step}
-							<div class="sj-step-row">
-								<Badge variant={stepBadgeVariant(step.status)} label={stepLabel(step.status)} dot={true} />
-								<span class="sj-step-name">{step.name}</span>
-								{#if step.error}
-									<span class="sj-step-error">{step.error}</span>
-								{/if}
-							</div>
-						{/each}
-					</div>
-				{/if}
+				<p class="sj-deploy-msg" data-deploy-last-updated={lastUpdatedAt}>
+					{t('admin.deploy.last_updated', { time: formatClock(lastUpdatedAt) })}
+				</p>
+				{@render deploySteps(ds.steps, t('admin.deploy.no_steps_yet'))}
 				<div class="sj-deploy-actions">
-					<Button variant="danger" size="sm" onclick={cancelDeploy} disabled={!hasPermission($adminPermissions, 'system.upgrade')}>Cancel Deployment</Button>
+					<Button
+						variant="danger"
+						size="sm"
+						onclick={cancelDeploy}
+						disabled={cancelBusy || !canUseDeploy}
+					>
+						{cancelBusy ? t('admin.deploy.cancelling') : 'Cancel Deployment'}
+					</Button>
 				</div>
 			{/snippet}
 		</Card>
-	{:else if deployState && deployState.status === 'done'}
+	{:else if deployState && phase === 'done'}
 		<Card>
 			{#snippet children()}
-				<div class="sj-deploy-header">
+				<div class="sj-deploy-header" data-deploy-state="done">
 					<Badge variant="success" label="Complete" dot={true} />
 				</div>
 				<p class="sj-deploy-msg">The HA cluster is ready. Update your gateway DSN to point to Pgpool-II.</p>
+				<p class="sj-deploy-msg" data-deploy-last-updated={lastUpdatedAt}>
+					{t('admin.deploy.last_updated', { time: formatClock(lastUpdatedAt) })}
+				</p>
 			{/snippet}
 		</Card>
-	{:else if deployState && deployState.status === 'failed'}
+	{:else if deployState && phase === 'failed'}
+		{@const ds = deployState}
+		{@const stage = failedStageName(ds.steps)}
 		<Card>
 			{#snippet children()}
-				<div class="sj-deploy-header">
+				<div class="sj-deploy-header" data-deploy-state="failed">
 					<Badge variant="danger" label="Failed" dot={true} />
 				</div>
-				<p class="sj-deploy-msg">Check the step details below. Fix any issues and try again.</p>
+				{#if stage}
+					<p class="sj-deploy-msg" data-failed-stage={stage}>
+						{t('admin.deploy.failure_stage', { stage })}
+					</p>
+				{/if}
+				<p class="sj-deploy-msg">{t('admin.deploy.recovery')}</p>
+				{#if ds.steps && ds.steps.length > 0}
+					<h3 class="sj-subhead">{t('admin.deploy.failure_steps')}</h3>
+				{/if}
+				{@render deploySteps(ds.steps, t('admin.deploy.no_steps'))}
+				<p class="sj-deploy-msg" data-deploy-last-updated={lastUpdatedAt}>
+					{t('admin.deploy.last_updated', { time: formatClock(lastUpdatedAt) })}
+				</p>
 			{/snippet}
 		</Card>
 	{/if}
 
-	{#if !deployState || deployState.status === 'config' || deployState.status === 'done' || deployState.status === 'failed'}
+	{#if deployState && canStart}
 		<Card>
 			{#snippet children()}
 				<h2 class="sj-section-head">Node Configuration</h2>
 				<p class="sj-hint">Enter the hostnames/IPs and SSH credentials for 3 clean Ubuntu 24.04 servers.</p>
 
-				{#each nodes as node, i}
+				{#each nodes as node, i (i)}
 					<fieldset class="sj-node-group">
 						<legend>Node {i + 1} &mdash; {node.role === 'primary' ? 'Primary (read/write)' : 'Standby (read-only)'}</legend>
 						<div class="sj-node-fields">
@@ -225,23 +544,51 @@
 					</fieldset>
 				{/each}
 
-				<Button variant="primary" onclick={startDeploy} disabled={deploying || !hasPermission($adminPermissions, 'system.upgrade')}>
+				<Button variant="primary" onclick={openStartReview} disabled={deploying || !canUseDeploy}>
 					{deploying ? 'Starting...' : 'Start Deployment'}
 				</Button>
 			{/snippet}
 		</Card>
 	{/if}
 
-	{#if deployState && deployState.log && deployState.log.length > 0}
-		{@const dl = deployState}
+	{#if logText}
 		<Card>
 			{#snippet children()}
 				<h2 class="sj-section-head">Deployment Log</h2>
-				<pre class="sj-deploy-log">{dl.log.join('\n')}</pre>
+				<pre class="sj-deploy-log">{logText}</pre>
 			{/snippet}
 		</Card>
 	{/if}
 </div>
+
+{#if confirmOpen}
+	<Dialog open={true} title={t('admin.deploy.confirm_title')} onClose={closeStartReview}>
+		{#snippet children()}
+			<p class="sj-dialog-copy">{t('admin.deploy.confirm_body')}</p>
+			<ul class="sj-confirm-list" data-deploy-confirm>
+				{#each nodes as node, i (i)}
+					<li class="sj-confirm-row" data-deploy-confirm-row={i} data-deploy-confirm-role={node.role}>
+						<span class="sj-confirm-node">Node {i + 1}</span>
+						<Badge
+							variant={node.role === 'primary' ? 'warning' : 'neutral'}
+							label={node.role === 'primary' ? t('admin.deploy.role_primary') : t('admin.deploy.role_standby')}
+							dot={true}
+						/>
+						<span class="sj-confirm-host">{node.host.trim()}</span>
+					</li>
+				{/each}
+			</ul>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="secondary" onclick={closeStartReview} disabled={deploying}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant="primary" onclick={confirmStartDeploy} disabled={deploying}>
+				{deploying ? 'Starting...' : t('admin.deploy.confirm')}
+			</Button>
+		{/snippet}
+	</Dialog>
+{/if}
 
 <style>
 	.sj-page { max-width: 900px; }
@@ -280,11 +627,18 @@
 		font-weight: 600;
 		color: var(--text-primary);
 	}
+	.sj-subhead {
+		margin: var(--space-3) 0 var(--space-1);
+		font-size: var(--text-sm);
+		font-weight: 600;
+		color: var(--text-primary);
+	}
 	.sj-hint {
 		font-size: var(--text-xs);
 		color: var(--text-tertiary);
 		margin: 0 0 12px;
 	}
+	.sj-loading { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
 	.sj-deploy-header { margin-bottom: 12px; }
 	.sj-deploy-actions { margin-top: 12px; }
 	.sj-deploy-msg { font-size: var(--text-sm); color: var(--text-secondary); margin: 8px 0 0; }
@@ -295,6 +649,7 @@
 		gap: 10px;
 		padding: 8px 0;
 		border-bottom: 1px solid var(--border-subtle);
+		flex-wrap: wrap;
 	}
 	.sj-step-row:last-child { border-bottom: none; }
 	.sj-step-name { flex: 1; font-size: var(--text-sm); color: var(--text-primary); }
@@ -331,4 +686,26 @@
 		color: var(--text-secondary);
 		line-height: var(--leading-normal);
 	}
+	.sj-dialog-copy { margin: 0 0 var(--space-3); font-size: var(--text-sm); color: var(--text-secondary); }
+	.sj-confirm-list {
+		list-style: none;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		margin: 0;
+		padding: 0;
+	}
+	.sj-confirm-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+		background: var(--surface-sunken);
+		font-size: var(--text-sm);
+	}
+	.sj-confirm-node { font-weight: 600; color: var(--text-primary); }
+	.sj-confirm-host { font-family: var(--font-mono); color: var(--text-primary); }
 </style>

@@ -416,13 +416,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(system)/deploy/+page.svelte": {
-		"occurrences": [
-			"{#each ds.steps as step}",
-			"{#each nodes as node, i}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(system)/features/+page.svelte": {
 		"occurrences": [
 			"{#each Object.keys(PRESETS) as preset}",

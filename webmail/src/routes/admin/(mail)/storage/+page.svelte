@@ -59,6 +59,7 @@
 	let statusLoadSequence = 0;
 	let scansLoadSequence = 0;
 	let mounted = false;
+	let accessOwner: string | null = null;
 
 	const POLL_INTERVAL_MS = 3000;
 
@@ -120,9 +121,12 @@
 				const readable = consoles.includes('mail') && [
 					'domains.read', 'queue.read', 'reports.read', 'mail.pipeline', 'mail.security'
 				].some((name) => hasPermission(permissions, name));
-				return readable ? JSON.stringify([generation, actor?.userId, actor?.email]) : '';
+				return { owner: readable ? JSON.stringify([generation, actor?.userId, actor?.email]) : '' };
 			}
-		).subscribe((owner) => {
+		).subscribe(({ owner }) => {
+			const recovering = denied && owner !== '';
+			if (owner === accessOwner && !recovering) return;
+			accessOwner = owner;
 			leaveScope();
 			canView = Boolean(owner);
 			denied = !canView;
@@ -204,6 +208,7 @@
 			if (!Array.isArray(list) || list.some((r) => !Number.isSafeInteger(r.id) || r.id <= 0 ||
 					!['running','completed','failed'].includes(r.status))) {
 				scansError = t('admin.recovery_review.uncertain');
+				scansUnavailableError = null;
 				return;
 			}
 			if (confirmedTerminal) {
@@ -221,7 +226,10 @@
 			scansError = '';
 			scansUnavailableError = null;
 
-			const running = list.find((s) => s.status === 'running') ?? null;
+			const running =
+				list.find((s) => s.status === 'running' && s.id === trackedScanId) ??
+				list.find((s) => s.status === 'running') ??
+				null;
 			if (running) {
 				if (trackedScanId !== running.id) {
 					stopPolling();

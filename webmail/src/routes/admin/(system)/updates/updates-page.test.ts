@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen, within } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
+import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ adminFetch: api.fetch }));
@@ -11,9 +12,42 @@ function response(data: unknown) {
 	return { ok: true, json: vi.fn().mockResolvedValue(data) };
 }
 
+function device(index: number) {
+	return {
+		id: index,
+		name: `Device ${index}`,
+		platform: index % 2 === 0 ? 'iOS' : 'Android',
+		os_version: '18',
+		app_version: '3.0',
+		last_seen: '2026-07-23T01:00:00Z',
+		status: 'up_to_date',
+	};
+}
+
+function summaryOnly(total: number, extra: Record<string, unknown> = {}) {
+	return { total_devices: total, up_to_date: total, outdated: 0, critical: 0, by_version: [], by_platform: [], ...extra };
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	let reject!: (error: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
+
 describe('client updates page', () => {
-	beforeEach(() => { resetStores(); vi.clearAllMocks(); });
-	afterEach(() => resetStores());
+	beforeEach(() => {
+		resetStores();
+		vi.clearAllMocks();
+		setLocale('en');
+	});
+	afterEach(() => {
+		setLocale('en');
+		resetStores();
+	});
 
 	it('renders summaries, distributions, and all device badge variants', async () => {
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
@@ -22,7 +56,7 @@ describe('client updates page', () => {
 				{ platform: 'Windows', count: 1 }, { platform: 'Linux', count: 1 },
 			] })
 			: response({ devices: [
-				{ id: 1, name: 'Phone', platform: 'iOS', os_version: '18', app_version: '2.0', last_seen: '2026-07-23T01:00:00Z', status: 'up to date' },
+				{ id: 1, name: 'Phone', platform: 'iOS', os_version: '18', app_version: '2.0', last_seen: '2026-07-23T01:00:00Z', status: 'up_to_date' },
 				{ id: 2, name: '', platform: 'Android', os_version: '15', app_version: '', last_seen: '', status: 'outdated' },
 				{ id: 3, name: 'Mac', platform: 'macOS', os_version: '15', app_version: '1.0', last_seen: '', status: 'critical' },
 				{ id: 4, name: 'Linux', platform: 'Linux', os_version: '1', app_version: '1.0', last_seen: '', status: 'unknown' },
@@ -33,12 +67,13 @@ describe('client updates page', () => {
 		expect(screen.getAllByText('2.0')).not.toHaveLength(0);
 		expect(screen.getByText('Version Distribution')).toBeInTheDocument();
 		expect(screen.getByText('Platform Distribution')).toBeInTheDocument();
+		expect(screen.getByText('up_to_date').getAttribute('style') ?? '').toContain('success-bg');
 	});
 
 	it('renders an empty device state', async () => {
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
 			? response({ total_devices: 0, up_to_date: 0, outdated: 0, critical: 0, by_version: [], by_platform: [] })
-			: response({}));
+			: response({ devices: [], limit: 50, offset: 0 }));
 		await renderAsUser(Page, {}, { isAdmin: true });
 		expect(await screen.findByText('No devices registered.')).toBeInTheDocument();
 	});
@@ -54,10 +89,69 @@ describe('client updates page', () => {
 		expect(screen.queryByText('Platform Distribution')).not.toBeInTheDocument();
 	});
 
-	it('surfaces load failures', async () => {
-		api.fetch.mockRejectedValue(new Error('offline'));
+	it('shows separate summary and device failures and retries each block independently', async () => {
+		let failSummary = true;
+		let summaryCalls = 0;
+		let deviceCalls = 0;
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') {
+				summaryCalls += 1;
+				if (failSummary) throw new Error('offline');
+				return response(summaryOnly(1));
+			}
+			deviceCalls += 1;
+			return response({ devices: [device(1)], limit: 50, offset: 0 });
+		});
 		await renderAsUser(Page, {}, { isAdmin: true });
-		expect(await screen.findByRole('alert')).toHaveTextContent('Could not load version data.');
+		const alerts = await screen.findAllByRole('alert');
+		expect(alerts.some((alert) => alert.textContent?.includes('Could not load version data.'))).toBe(true);
+		// The device list still renders even though the summary failed.
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(screen.queryByText('Total devices')).not.toBeInTheDocument();
+
+		failSummary = false;
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry summary' }));
+		expect(await screen.findByText('Total devices')).toBeInTheDocument();
+		expect(summaryCalls).toBe(2);
+		expect(deviceCalls).toBe(1);
+	});
+
+	it('shows the summary while the device list fails and retries only the device list', async () => {
+		let failDevices = true;
+		let summaryCalls = 0;
+		let deviceCalls = 0;
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') {
+				summaryCalls += 1;
+				return response(summaryOnly(2, {
+					by_platform: [{ platform: 'iOS', count: 1 }, { platform: 'Android', count: 1 }],
+				}));
+			}
+			deviceCalls += 1;
+			if (failDevices) throw new Error('devices offline');
+			return response({ devices: [device(1), device(2)], limit: 50, offset: 0 });
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Total devices')).toBeInTheDocument();
+		expect(screen.getByText('Platform Distribution')).toBeInTheDocument();
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Could not load the device list.');
+		expect(screen.queryByText('No devices registered.')).not.toBeInTheDocument();
+
+		failDevices = false;
+		await fireEvent.click(within(alert).getByRole('button', { name: 'Retry device list' }));
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(deviceCalls).toBe(2);
+		expect(summaryCalls).toBe(1);
+	});
+
+	it('treats a malformed devices response as an error rather than an empty fleet', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response(summaryOnly(2))
+			: response({ devices: 'not-an-array' }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByRole('alert')).toHaveTextContent('The server returned an unreadable device list.');
+		expect(screen.queryByText('No devices registered.')).not.toBeInTheDocument();
 	});
 
 	it('renders each platform device count in the platform distribution', async () => {
@@ -82,7 +176,7 @@ describe('client updates page', () => {
 					os_version: '18',
 					app_version: '3.0',
 					last_seen: '',
-					status: index < 3 ? 'up to date' : index < 5 ? 'outdated' : 'critical',
+					status: index < 3 ? 'up_to_date' : index < 5 ? 'outdated' : 'critical',
 				})),
 			}));
 		await renderAsUser(Page, {}, { isAdmin: true });
@@ -91,5 +185,139 @@ describe('client updates page', () => {
 			const row = screen.getByRole('row', { name: new RegExp('^' + name + '(?: |$)') });
 			expect(within(row).getByRole('cell', { name: String(count) })).toBeInTheDocument();
 		}
+	});
+
+	it('shows missing summary counts as unreported instead of zero, with scope and summary time', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response({
+				total_devices: 7,
+				up_to_date: 3,
+				by_version: [{ version: '3.0', count: 7 }],
+				by_platform: [
+					{ platform: 'iOS', count: 6 },
+					{ platform: 'Android', count: 1 },
+					{ platform: 'Windows' },
+				],
+			})
+			: response({ devices: [device(1)], limit: 50, offset: 0 }));
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Total devices')).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('7');
+		expect(container.querySelector('[data-updates-stat="up_to_date"]')?.textContent).toBe('3');
+		expect(container.querySelector('[data-updates-stat="outdated"]')?.textContent).toBe('—');
+		expect(container.querySelector('[data-updates-stat="critical"]')?.textContent).toBe('—');
+		expect(screen.getByText(/Organization-wide/)).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-scope]')).toBeTruthy();
+		const loadedAt = container.querySelector('[data-updates-loaded-at]');
+		expect(loadedAt?.textContent).toMatch(/Summary as of/);
+		const windowsRow = screen.getByRole('row', { name: /^Windows(?: |$)/ });
+		expect(within(windowsRow).getByRole('cell', { name: '—' })).toBeInTheDocument();
+	});
+
+	it('paginates beyond 50 devices with offset, shows the visible range, and stops at the total', async () => {
+		const requested: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(120));
+			requested.push(path);
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			const count = Math.min(50, 120 - offset);
+			return response({
+				devices: Array.from({ length: count }, (_, index) => device(offset + index + 1)),
+				limit: 50,
+				offset,
+			});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(requested[0]).toBe('/admin/updates/devices?limit=50&offset=0');
+		expect(screen.queryByText('Device 51')).not.toBeInTheDocument();
+		expect(screen.getByText('Showing 1–50 of 120')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 51')).toBeInTheDocument();
+		expect(requested[1]).toBe('/admin/updates/devices?limit=50&offset=50');
+		expect(screen.getByText('Showing 1–100 of 120')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 120')).toBeInTheDocument();
+		expect(requested[2]).toBe('/admin/updates/devices?limit=50&offset=100');
+		expect(screen.getByText('Showing 1–120 of 120')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+	});
+
+	it('keeps loaded devices when loading more fails and retries the same offset', async () => {
+		let failMore = true;
+		const offsets: number[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(120));
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			offsets.push(offset);
+			if (offset === 50 && failMore) throw new Error('more offline');
+			const count = Math.min(50, 120 - offset);
+			return response({
+				devices: Array.from({ length: count }, (_, index) => device(offset + index + 1)),
+				limit: 50,
+				offset,
+			});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Could not load more devices. The devices already shown are unchanged.');
+		expect(screen.getByText('Device 1')).toBeInTheDocument();
+		expect(screen.getByText('Device 50')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–50 of 120')).toBeInTheDocument();
+
+		failMore = false;
+		await fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('Device 51')).toBeInTheDocument();
+		expect(offsets).toEqual([0, 50, 50]);
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('keeps loading more single-flight while a page is in flight', async () => {
+		const firstMore = deferred<unknown>();
+		let moreCalls = 0;
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(120));
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			if (offset === 50) {
+				moreCalls += 1;
+				return firstMore.promise;
+			}
+			const count = Math.min(50, 120 - offset);
+			return response({
+				devices: Array.from({ length: count }, (_, index) => device(offset + index + 1)),
+				limit: 50,
+				offset,
+			});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		const button = screen.getByRole('button', { name: 'Load more' });
+		await fireEvent.click(button);
+		const busy = await screen.findByRole('button', { name: 'Loading more…' });
+		expect(busy).toBeDisabled();
+		await fireEvent.click(busy);
+		firstMore.resolve(response({
+			devices: Array.from({ length: 50 }, (_, index) => device(51 + index)),
+			limit: 50,
+			offset: 50,
+		}));
+		expect(await screen.findByText('Device 51')).toBeInTheDocument();
+		expect(moreCalls).toBe(1);
+	});
+
+	it('localizes the page controls and read-only scope in Chinese', async () => {
+		setLocale('zh');
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response(summaryOnly(120))
+			: response({ devices: [device(1)], limit: 50, offset: 0 }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('客户端版本')).toBeInTheDocument();
+		expect(await screen.findByRole('button', { name: '加载更多' })).toBeInTheDocument();
+		expect(screen.getByText(/只读/)).toBeInTheDocument();
+		expect(screen.getByText('显示第 1–1 项，共 120 项')).toBeInTheDocument();
 	});
 });
