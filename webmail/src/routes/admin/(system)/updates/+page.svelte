@@ -231,6 +231,7 @@
 		const to = devices.length;
 		if (
 			devicesSnapshotTotal !== null &&
+			summaryTotalMismatch === null &&
 			devices.length <= devicesSnapshotTotal &&
 			!(devicesExhausted && devices.length < devicesSnapshotTotal)
 		) {
@@ -266,8 +267,8 @@
 
 	function statusVariant(s: string): 'success' | 'warning' | 'danger' | 'neutral' {
 		const lower = s.toLowerCase();
-		// The devices API reports `up_to_date`; keep the older labels tolerated.
-		if (lower === 'up_to_date' || lower === 'up to date' || lower === 'current') return 'success';
+		// updates.rs currently hardcodes `up_to_date` without real version-compliance checks,
+		// so avoid presenting it as a green success indicator.
 		if (lower === 'outdated') return 'warning';
 		if (lower === 'critical') return 'danger';
 		return 'neutral';
@@ -422,10 +423,10 @@
 					</Button>
 				</div>
 			{:else if devicesLoaded && devices.length === 0}
+				<p class="sj-device-range" data-updates-range>
+					{t('admin.updates.range_unknown', { from: '0', to: '0' })}
+				</p>
 				{#if summaryPositiveTotal !== null}
-					<p class="sj-device-range" data-updates-range>
-						{t('admin.updates.range_unknown', { from: '0', to: '0' })}
-					</p>
 					<p class="sj-device-range" data-updates-summary-total>
 						{t('admin.updates.total_devices')}: {summaryPositiveTotal}
 					</p>

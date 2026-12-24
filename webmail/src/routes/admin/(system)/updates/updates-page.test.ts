@@ -68,7 +68,7 @@ describe('client updates page', () => {
 		expect(screen.getAllByText('2.0')).not.toHaveLength(0);
 		expect(screen.getByText('Version Distribution')).toBeInTheDocument();
 		expect(screen.getByText('Platform Distribution')).toBeInTheDocument();
-		expect(screen.getByText('up_to_date').getAttribute('style') ?? '').toContain('success-bg');
+		expect(screen.getByText('up_to_date').getAttribute('style') ?? '').not.toContain('success-bg');
 	});
 
 	it('renders an empty device state', async () => {
@@ -646,7 +646,8 @@ describe('client updates page', () => {
 		await waitFor(() =>
 			expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('40')
 		);
-		expect(screen.getByText('Showing 1–51 of 51')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–51')).toBeInTheDocument();
+		expect(screen.queryByText('Showing 1–51 of 51')).not.toBeInTheDocument();
 		expect(screen.queryByText('Showing 1–51 of 40')).not.toBeInTheDocument();
 		expect(container.querySelector('[data-updates-summary-total]')).toHaveTextContent('40');
 
