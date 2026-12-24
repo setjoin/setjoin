@@ -480,7 +480,9 @@ const de: Record<string, string> = {
   "compose.sensitivity": "Vertraulichkeit",
   "compose.read_receipt": "Lesebestätigung",
   "compose.flag_follow_up": "Zur Nachverfolgung markieren",
+  "privacy.review_invalid_preferences": "Die Benachrichtigungseinstellungen konnten nicht geprüft werden. Versuchen Sie es erneut, bevor Sie die Lesebestätigungen ändern.",
   "privacy.card_title": "Datenschutz",
+  "privacy.page_title": "Datenschutzeinstellungen",
   "privacy.read_receipt_label": "Lesebestätigungen",
   "privacy.read_receipt_desc":
     "Legen Sie fest, ob eine Lesebestätigung gesendet wird, wenn Sie eine Nachricht öffnen, die eine anfordert. Ihre Wahl wird vom Server durchgesetzt.",
@@ -1195,6 +1197,7 @@ const de: Record<string, string> = {
   "settings.signatures.defaultReply": "Antwort",
   "settings.signatures.empty":
     "Noch keine Signaturen. Erstellen Sie eine, um sie ausgehenden Mails hinzuzufügen.",
+  "settings.signatures.loading": "Signaturen werden geladen…",
   "settings.signatures.saved": "Signatur gespeichert",
   "settings.signatures.loadError": "Signaturen konnten nicht geladen werden.",
   "settings.signatures.saveError": "Signatur konnte nicht gespeichert werden.",
@@ -1245,6 +1248,16 @@ const de: Record<string, string> = {
   "settings.push_subscribe_enable": "E-Mail-Benachrichtigungen aktivieren",
   "settings.push_subscribe_granted":
     "Benachrichtigungen sind auf diesem Gerät aktiviert.",
+  "settings.push_account_on": "Kontobenachrichtigungen sind aktiviert.",
+  "settings.push_account_off": "Kontobenachrichtigungen sind deaktiviert.",
+  "settings.push_status_not_asked":
+    "Benachrichtigungen sind auf diesem Gerät noch nicht aktiviert.",
+  "settings.push_status_not_subscribed":
+    "Dieser Browser erlaubt Benachrichtigungen, aber dieses Gerät ist noch nicht abonniert.",
+  "settings.push_status_can_receive":
+    "Dieses Gerät kann E-Mail-Benachrichtigungen empfangen.",
+  "settings.push_status_cannot_receive":
+    "Dieses Gerät kann keine E-Mail-Benachrichtigungen empfangen.",
   "settings.push_subscribe_denied":
     "Benachrichtigungen sind blockiert. Aktivieren Sie sie in den Website-Einstellungen Ihres Browsers, um Mail-Benachrichtigungen zu erhalten.",
   "settings.push_subscribe_unsupported":
@@ -1255,6 +1268,17 @@ const de: Record<string, string> = {
   "settings.notif_stop_desktop": "Push stoppen, wenn Desktop online ist",
   "settings.notif_sound": "Benachrichtigungston",
   "settings.notif_mail_about": "Benachrichtigen über",
+  "settings.notif_sound_default": "Standard",
+  "settings.notif_sound_chime": "Glocke",
+  "settings.notif_sound_ping": "Ping",
+  "settings.notif_sound_silent": "Stumm",
+  "settings.notif_mail_all": "Alle Nachrichten",
+  "settings.notif_mail_important": "Nur wichtige",
+  "settings.notif_mail_off": "Aus",
+  "settings.notif_load_failed":
+    "Ihre Benachrichtigungseinstellungen konnten nicht geladen werden. Bitte erneut versuchen.",
+  "settings.notif_save_failed":
+    "Ihre Benachrichtigungseinstellungen konnten nicht gespeichert werden. Bitte erneut versuchen.",
   "settings.notif_calendar": "Kalender-Erinnerungen",
   "settings.notif_tasks": "Aufgaben-Fälligkeitserinnerungen",
   "settings.notif_dnd_start": "Startzeit",
@@ -1569,11 +1593,13 @@ const de: Record<string, string> = {
   "common.error": "Ein Fehler ist aufgetreten",
   "admin.jobs.detail.hide": "{field} einklappen",
   "admin.jobs.detail.show": "{field} vollständig anzeigen",
+  "approvalDelegation.load_failed": "Die Genehmigungsdelegation konnte nicht geladen werden.",
   "common.retry": "Erneut versuchen",
   "common.dismiss": "Schließen",
   "toast.action_failed": "Aktion konnte nicht abgeschlossen werden. Bitte erneut versuchen.",
   "common.success": "Erfolg",
   "common.save": "Speichern",
+  "common.saving": "Wird gespeichert…",
   "common.cancel": "Abbrechen",
   "common.delete": "Löschen",
   "common.edit": "Bearbeiten",
@@ -1627,11 +1653,89 @@ const de: Record<string, string> = {
   "shell.view_main": "Hauptnavigation",
   "shell.view_menu": "Navigationsmenü",
   "shell.view_pending": "{label}, {count} ausstehend",
+  "shell.page.apps": "Apps",
+  "shell.page.blocked": "Zugriff blockiert",
+  "shell.page.directory": "Verzeichnis",
+  "shell.page.quarantine": "Quarantäne",
+  "shell.page.recover": "Kontowiederherstellung",
+  "shell.page.security_event": "Sicherheitsereignis",
+  "shell.page.setup": "Einrichtung",
+  "shell.page.meet_join": "Meeting beitreten",
+  "shell.page.guest_invite_accept": "Gast-Einladung annehmen",
+  "shell.page.book_confirm": "Buchung bestätigen",
+  "shell.page.book": "Termin buchen",
+  "shell.page.agent_oauth_authorize": "Agent autorisieren",
+  "shell.page.agent_confirm": "Agent-Aktion bestätigen",
+  "shell.page.settings_about": "Über Setjoin",
+  "shell.page.settings_appearance": "Darstellungseinstellungen",
+  "shell.page.settings_approval_delegation": "Genehmigungsdelegation",
+  "shell.page.settings_automatic_replies": "Automatische Antworten",
+  "shell.page.settings_booking": "Buchungseinstellungen",
+  "shell.page.settings_connected_agents": "Verbundene Agenten",
+  "shell.page.settings_language": "Spracheinstellungen",
+  "shell.page.settings_migration": "Migrationseinstellungen",
+  "shell.page.settings_notifications": "Benachrichtigungseinstellungen",
+  "shell.page.settings_privacy": "Datenschutzeinstellungen",
+  "shell.page.settings_quick_steps": "Schnellschritte",
+  "shell.page.settings_rules": "Regeleinstellungen",
+  "shell.page.settings_security": "Sicherheitseinstellungen",
+  "shell.page.settings_sharing": "Freigabeeinstellungen",
+  "shell.page.settings_signatures": "Signaturen",
+  "shell.page.settings_storage": "Speichereinstellungen",
+  "shell.page.settings_templates": "Vorlagen",
+  "shell.page.admin_mam_device_details": "MAM-Gerätedetails",
+  "shell.page.admin_server_updates": "Server-Updates",
+  "shell.page.admin_identity_audit": "Identitäts-Audit",
+  "shell.page.admin_identity_conflicts": "Identitätskonflikte",
+  "shell.page.admin_identity_people": "Personendatensätze",
+  "shell.page.admin_identity_sources": "Identitätsquellen",
+  "shell.page.admin_identity_transitions": "Identitätsübergänge",
+  "shell.page.admin_identity_transition_details": "Details zum Identitätsübergang",
+  "shell.page.admin_identity_source_new": "Neue Identitätsquelle",
+  "shell.page.admin_identity_source_details": "Details zur Identitätsquelle",
+  "shell.page.admin_identity_person_details": "Personendetails",
+  "shell.page.admin_identity_conflict_details": "Details zum Identitätskonflikt",
+  "shell.page.admin_conditional_access_auth_strengths": "Authentifizierungsstärken",
+  "shell.page.admin_conditional_access_coverage": "Abdeckung des bedingten Zugriffs",
+  "shell.page.admin_conditional_access_named_locations": "Benannte Standorte",
+  "shell.page.admin_conditional_access_simulator": "Simulator für bedingten Zugriff",
+  "shell.page.admin_conditional_access_templates": "Vorlagen für bedingten Zugriff",
+  "shell.page.admin_conditional_access_explanation": "Erklärung der Zugriffsentscheidung",
+  "shell.error_go_to_calendar": "Zum Kalender",
+  "shell.error_go_to_contacts": "Zu den Kontakten",
+  "shell.error_go_to_tasks": "Zu den Aufgaben",
+  "shell.error_go_to_approvals": "Zu den Genehmigungen",
+  "shell.error_go_to_drive": "Zu Drive",
+  "shell.error_go_to_chat": "Zum Chat",
+  "shell.error_go_to_meet": "Zu Meet",
+  "shell.error_go_to_apps": "Zur App-Übersicht",
+  "shell.error_not_found_guidance": "Prüfen Sie die Adresse auf Tippfehler und verwenden Sie dann den Link unten, um zurückzukehren.",
   "shell.view_apps": "App-Start",
   "shell.view_directory": "Verzeichnis",
   "shell.view_agent_confirm": "Agent-Bestätigung",
   "shell.view_agent_oauth": "Berechtigungsvorschau",
   "shell.view_unknown": "Setjoin",
+  "admin.welcome_review.load_failed": "Die Einstellungen für Willkommens-E-Mails konnten nicht geladen werden. Bitte erneut versuchen.",
+  "admin.welcome_review.read_permission_denied": "Sie haben keine Berechtigung, die Willkommens-E-Mail-Einstellungen anzuzeigen.",
+  "admin.welcome_review.save_failed": "Die Einstellungen für Willkommens-E-Mails konnten nicht gespeichert werden. Bitte erneut versuchen.",
+  "admin.welcome_review.permission_denied": "Sie haben keine Berechtigung, die Willkommens-E-Mail-Einstellungen zu ändern.",
+  "admin.welcome_review.test_rejected": "Die Test-E-Mail wurde abgelehnt und nicht gesendet. Bitte erneut versuchen.",
+  "admin.welcome_review.test_uncertain": "Es konnte nicht bestätigt werden, ob die Test-E-Mail gesendet wurde. Bitte prüfen Sie Ihr Postfach, bevor Sie es erneut versuchen.",
+  "admin.welcome_review.test_requires_subject": "Die Test-E-Mail konnte nicht gesendet werden: Ein Betreff ist erforderlich.",
+  "admin.welcome_review.test_requires_body": "Die Test-E-Mail konnte nicht gesendet werden: Ein Klartexttext ist erforderlich.",
+  "admin.welcome_review.retry": "Erneut versuchen",
+  "admin.welcome_review.preview_title": "Lokale Vorschau",
+  "admin.welcome_review.preview_note": "Nur Vorschau. Beispielwerte sind illustrativ und keine tatsächliche Zustellung; die Ersetzungen in Test-E-Mails können abweichen.",
+  "admin.welcome_review.preview_unknown_note": "Unbekannte oder fehlerhafte Platzhalter werden unverändert angezeigt.",
+  "admin.welcome_review.preview_subject": "Betreffvorschau",
+  "admin.welcome_review.preview_body_text": "Klartextvorschau",
+  "admin.welcome_review.preview_html_source": "HTML-Quelltext",
+  "admin.welcome_review.sample_display_name": "Beispielnutzer",
+  "admin.welcome_review.sample_email": "sample@example.test",
+  "admin.welcome_review.sample_username": "sample.user",
+  "admin.welcome_review.sample_org_name": "Beispielorganisation",
+  "admin.welcome_review.sample_webmail_url": "https://mail.example.test",
+  "admin.welcome_review.test_accepted": "Test-E-Mail auf {lang} für {email} angenommen.",
   "admin.health_view.invalid_health": "Ungültige Health-Antwort",
   "admin.health_view.refresh_scope": "Aktualisieren prüft den Zustand einmal. Automatisch werden nur die Live-Messwerte aktualisiert.",
   "admin.health_view.retry_health": "Gesundheitsprüfungen erneut versuchen",
@@ -2198,6 +2302,10 @@ const de: Record<string, string> = {
   "admin.common.enabled": "Aktiviert",
   "admin.common.disabled": "Deaktiviert",
   "admin.common.never": "Nie",
+  "admin.mam.policy_overrides": "Richtlinienüberschreibungen",
+  "admin.mam.device_events": "Geräteereignisse",
+  "admin.mam.global_policies": "Globale Richtlinien",
+  "admin.mam.group_policies": "Gruppenrichtlinien",
 
   // ── B3: Admin Table Columns ──
   "admin.table.email": "E-Mail",
@@ -3405,7 +3513,9 @@ const de: Record<string, string> = {
   "quickSteps.empty":
     "Noch keine Quick Steps. Erstellen Sie einen, um mit einem Klick zu sortieren.",
   "quickSteps.save_failed":
-    "Quick Step konnte nicht gespeichert werden. Bitte erneut versuchen.",
+    "Der Quick Step „{name}“ konnte nicht gespeichert werden. Ihre Änderungen wurden nicht gespeichert; bitte erneut versuchen.",
+  "quickSteps.saved": "Quick Step „{name}“ gespeichert.",
+  "quickSteps.deleted": "Quick Step „{name}“ gelöscht.",
   "quickSteps.name_required": "Geben Sie dem Quick Step einen Namen.",
   "quickSteps.action_required": "Fügen Sie mindestens eine Aktion hinzu.",
 
@@ -3428,7 +3538,8 @@ const de: Record<string, string> = {
   "templates.empty":
     "Noch keine Vorlagen. Erstellen Sie eine, um sie beim Verfassen wiederzuverwenden.",
   "templates.save_failed":
-    "Vorlage konnte nicht gespeichert werden. Bitte erneut versuchen.",
+    "Die Vorlage „{name}“ konnte nicht gespeichert werden. Ihre Änderungen wurden nicht gespeichert; bitte erneut versuchen.",
+  "templates.saved": "Vorlage „{name}“ gespeichert.",
   "templates.name_required": "Geben Sie der Vorlage einen Namen.",
   "templates.insert": "Vorlage einfügen",
   "templates.none": "Noch keine Vorlagen.",
@@ -3658,9 +3769,6 @@ const de: Record<string, string> = {
   "autoReply.enable_label": "Automatische Antworten senden",
   "autoReply.enable_desc":
     "Antwortet jedem Absender einmal, während Sie abwesend sind.",
-  "autoReply.schedule_label": "Nur in einem Zeitraum senden",
-  "autoReply.schedule_desc":
-    "Antworten werden am Enddatum automatisch deaktiviert.",
   "autoReply.start_date": "Startdatum",
   "autoReply.end_date": "Enddatum",
   "autoReply.subject": "Betreff",
@@ -3684,6 +3792,19 @@ const de: Record<string, string> = {
     "Das Startdatum muss am oder vor dem Enddatum liegen.",
   "autoReply.audience_error":
     "Wählen Sie eine gültige Zielgruppe für externe Antworten.",
+  "autoReply.load_failed":
+    "Ihre automatischen Antworten konnten nicht geladen werden. Bitte erneut versuchen.",
+  "autoReply.duration_label": "Wie lange sollen Antworten aktiv bleiben?",
+  "autoReply.duration_indefinite": "Bis ich sie ausschalte",
+  "autoReply.duration_range": "Innerhalb eines Datumsbereichs",
+  "autoReply.start_date_required": "Wählen Sie ein Startdatum.",
+  "autoReply.end_date_required": "Wählen Sie ein Enddatum.",
+  "autoReply.range_summary_indefinite":
+    "Antworten bleiben aktiv, bis Sie sie ausschalten.",
+  "autoReply.range_summary":
+    "Antworten laufen vom {start} bis einschließlich {end}.",
+  "autoReply.range_summary_note":
+    "Das Enddatum ist eingeschlossen. Die Daten gelten als Kalendertage in der Zeitzone des Servers.",
 
   // ── Approval delegation (out-of-office entrust) ──
   "approvalDelegation.title": "Genehmigungsvertretung",
@@ -3698,6 +3819,7 @@ const de: Record<string, string> = {
     "Nach einer Kollegin oder einem Kollegen suchen",
   "approvalDelegation.searching": "Suche läuft…",
   "approvalDelegation.change": "Ändern",
+  "approvalDelegation.change_delegate": "Vertretung ändern",
   "approvalDelegation.start": "Beginn",
   "approvalDelegation.end": "Ende",
   "approvalDelegation.save": "Speichern",
@@ -3707,9 +3829,15 @@ const de: Record<string, string> = {
     "Ihre Genehmigungsvertretung konnte nicht gespeichert werden. Bitte erneut versuchen.",
   "approvalDelegation.pick_delegate_error":
     "Wählen Sie eine Vertretung für Ihre Genehmigungen.",
-  "approvalDelegation.date_required_error":
-    "Legen Sie einen Beginn und ein Ende für die Vertretung fest.",
+  "approvalDelegation.start_required": "Wählen Sie eine Startzeit.",
+  "approvalDelegation.end_required": "Wählen Sie eine Endzeit.",
   "approvalDelegation.date_range_error": "Der Beginn muss vor dem Ende liegen.",
+  "approvalDelegation.search_empty":
+    "Niemand passt zu {query}. Prüfen Sie die Schreibweise oder versuchen Sie einen anderen Namen.",
+  "approvalDelegation.search_failed":
+    "Das Verzeichnis konnte nicht durchsucht werden. Bitte erneut versuchen.",
+  "approvalDelegation.search_results_count":
+    "{count, plural, one{1 Treffer} other{{count} Treffer}}",
 
   // ── Onboarding welcome tour ──
   "onboarding.apps.title": "Zwischen Apps wechseln",
@@ -4795,14 +4923,46 @@ const de: Record<string, string> = {
 
   // ── F3: simulate ────────────────────────────────────────────────────────
   "admin.conditional_access.simulate.empty":
-    "Erstellen Sie links einen Kontext und führen Sie eine Simulation durch, um zu sehen, welche Richtlinie greifen würde.",
+    "Erstellen Sie einen Kontext und führen Sie eine Simulation durch, um zu sehen, welche Richtlinie greifen würde.",
   "admin.conditional_access.simulate.run": "Simulation ausführen",
   "admin.conditional_access.simulate.running": "Wird ausgeführt…",
   "admin.conditional_access.simulate.more_conditions": "Weitere Bedingungen",
+  "admin.conditional_access.simulate.form_label": "Simulationskontext",
+  "admin.conditional_access.simulate.results_label": "Richtlinienauswertung",
   "admin.conditional_access.simulate.seed_from_signin":
     "Aus Anmeldung befüllen",
+  "admin.conditional_access.simulate.seed_correlation_label":
+    "Korrelations-ID der Anmeldung",
+  "admin.conditional_access.simulate.seed_not_found":
+    "Keine Anmeldung passt zu dieser Korrelations-ID.",
+  "admin.conditional_access.simulate.seed_error":
+    "Anmeldung konnte nicht geladen werden. Erneut versuchen.",
+  "admin.conditional_access.simulate.seed_invalid":
+    "Die Anmeldungssuche hat keinen lesbaren Datensatz geliefert.",
+  "admin.conditional_access.simulate.seeded_title":
+    "Aus Anmeldung {id} befüllt",
+  "admin.conditional_access.simulate.seed_missing":
+    "Nicht in dieser Anmeldung enthalten (leer gelassen): {fields}",
   "admin.conditional_access.simulate.seed_toast":
     "Kontext aus Anmeldung {id} geladen.",
+  "admin.conditional_access.simulate.user_id": "Benutzer-ID (numerisch)",
+  "admin.conditional_access.simulate.user_id_invalid":
+    "Geben Sie eine positive numerische Benutzer-ID ein oder lassen Sie das Feld leer.",
+  "admin.conditional_access.simulate.protocol": "Protokoll",
+  "admin.conditional_access.simulate.user_agent": "User-Agent",
+  "admin.conditional_access.simulate.auth_method": "Authentifizierungsmethode",
+  "admin.conditional_access.simulate.not_specified": "Nicht angegeben",
+  "admin.conditional_access.simulate.inputs": "Simulierte Eingaben",
+  "admin.conditional_access.simulate.no_inputs":
+    "Keine ausdrücklichen Eingaben — Server-Standardwerte wurden verwendet.",
+  "admin.conditional_access.simulate.incomplete":
+    "Die Simulation hat ein unvollständiges Ergebnis geliefert.",
+  "admin.conditional_access.simulate.missing_policy_trace":
+    "Die passende Richtlinie war nicht in der Auswertung enthalten.",
+  "admin.conditional_access.simulate.report_only":
+    "Nur-Bericht-Ergebnis — keine wirksame Richtlinie passt:",
+  "admin.conditional_access.simulate.announce_report_only":
+    "Nur Bericht: {outcome} für {policy}.",
   "admin.conditional_access.simulate.nomatch":
     "Keine Richtlinie würde auf diesen Kontext zutreffen — die Anmeldung wäre standardmäßig erlaubt.",
   "admin.conditional_access.simulate.load_error":
@@ -4820,6 +4980,25 @@ const de: Record<string, string> = {
   "admin.conditional_access.trace.condition.factors": "Faktoren",
   "admin.conditional_access.trace.condition.acr": "ACR-Ebene",
   "admin.conditional_access.trace.condition.scope": "Bereich",
+  "admin.conditional_access.trace.condition.device_trust": "Gerätevertrauen",
+  "admin.conditional_access.trace.condition.ip_reputation": "IP-Reputation",
+  "admin.conditional_access.trace.condition.geo_risk_tier": "Geo-Risikostufe",
+  "admin.conditional_access.trace.condition.user_group": "Benutzergruppe",
+  "admin.conditional_access.trace.condition.auth_method": "Authentifizierungsmethode",
+  "admin.conditional_access.trace.condition.time_of_day": "Tageszeit",
+  "admin.conditional_access.trace.condition.location_in": "Standort",
+  "admin.conditional_access.trace.condition.device_platform": "Geräteplattform",
+  "admin.conditional_access.trace.condition.device_bound": "Gerätegebunden",
+  "admin.conditional_access.trace.condition.require_approved_client_app": "Genehmigte Client-App",
+  "admin.conditional_access.trace.policy_fallback": "Richtlinie #{id}",
+
+  // ── T42: sign-in/decision semantics shared by why + simulate ─────────────
+  "admin.conditional_access.decision.allow": "Zulässig",
+  "admin.conditional_access.decision.block": "Blockiert",
+  "admin.conditional_access.decision.step_up": "Erweiterte Authentifizierung erforderlich",
+  "admin.conditional_access.decision.notify": "Nur benachrichtigen",
+  "admin.conditional_access.decision.unknown":
+    "Unbekannter Entscheidungswert von einem neueren Server.",
 
   // ── F3: coverage ─────────────────────────────────────────────────────────
   "admin.conditional_access.coverage.all_clear":
@@ -4855,6 +5034,13 @@ const de: Record<string, string> = {
     'Kein Benutzer entspricht „{q}". Überprüfen Sie die Adresse oder ID.',
   "admin.conditional_access.why.zero_signins":
     "Keine Anmeldungen für {user} in den letzten {window}.",
+  "admin.conditional_access.why.applied": "Angewandte Suche",
+  "admin.conditional_access.why.invalid_response": "Die Suche hat keine gültige Liste der Anmeldungen geliefert.",
+  "admin.conditional_access.why.window_limit": "Das Limit von 30 Tagen ist erreicht. Ändern oder löschen Sie die Suchfelder, um einen anderen Zeitraum zu prüfen.",
+  "admin.conditional_access.why.sign_ins": "Anmeldungen",
+  "admin.conditional_access.why.policy_trace": "Richtlinienauswertung",
+  "admin.conditional_access.why.no_trace":
+    "Für diese Anmeldung wurden keine Auswertungsschritte aufgezeichnet.",
   "admin.conditional_access.why.widen": "Zeitfenster erweitern",
   "admin.conditional_access.why.load_error":
     "Anmeldungs-Trace konnte nicht geladen werden. Erneut versuchen.",
@@ -4866,6 +5052,7 @@ const de: Record<string, string> = {
   "admin.conditional_access.why.correlation_label":
     "Korrelations-ID (optional)",
   "admin.conditional_access.why.lookup_btn": "Nachschlagen",
+  "admin.conditional_access.why.clear": "Bedingungen löschen",
   "admin.conditional_access.why.window.24h": "Letzte 24 Stunden",
   "admin.conditional_access.why.window.7d": "Letzte 7 Tage",
   "admin.conditional_access.why.window.30d": "Letzte 30 Tage",
@@ -5274,6 +5461,22 @@ const de: Record<string, string> = {
   "tou_admin.deleted_toast": "Dokument gelöscht.",
 
   // ── User risk dashboard (CA-3b T13) ──
+  "risk.review.receipts_label": "Ergebnisse des Zurücksetzens und verbleibender Prüfbereich",
+  "risk.review.receipts_heading": "Ergebnisse des Zurücksetzens",
+  "risk.review.scope_page": "Bestätigter Umfang: {count} ausgewählte Benutzer auf Seite {page} zum Bestätigungszeitpunkt.",
+  "risk.review.scope_all": "Bestätigter Umfang: alle {count} passenden Benutzer zum Bestätigungszeitpunkt.",
+  "risk.review.summary": "{succeeded} von {total} Zurücksetzungen bestätigt; {notConfirmed} nicht bestätigt; {retained} für eine neue Bestätigung ausgewählt geblieben.",
+  "risk.review.target_success": "{email}: Zurücksetzen bestätigt (HTTP 204).",
+  "risk.review.target_failed": "{email}: Zurücksetzen fehlgeschlagen (HTTP {status}).",
+  "risk.review.target_denied": "{email}: Berechtigung verweigert (HTTP {status}); von diesem Stapel nicht zurückgesetzt.",
+  "risk.review.target_not_found": "{email}: Benutzerrisikodatensatz nicht gefunden (HTTP 404).",
+  "risk.review.target_nonstandard": "{email}: unerwartete HTTP-Antwort {status} statt 204; Zurücksetzen unbestätigt.",
+  "risk.review.target_unknown": "{email}: Ergebnis des Zurücksetzens unbestätigt (Netzwerkfehler, Zeitüberschreitung oder Gateway-Unsicherheit).",
+  "risk.review.target_skipped": "{email}: nach verweigerter Berechtigung nicht versucht.",
+  "risk.review.limitation_absence": "Ein frisch gelesenes Listenlimit kann begrenzt sein und ausgeblendete behobene Einträge enthalten; ein fehlendes Ziel ist daher kein Erfolgsnachweis. Nur weiterhin unverändert gelistete und berechtigte Ziele bleiben für eine neue Bestätigung ausgewählt.",
+  "risk.review.announce": "Stapel-Zurücksetzen abgeschlossen: {succeeded} von {total} bestätigt; {notConfirmed} unbestätigt.",
+  "risk.review.toast_success": "{count} Zurücksetzung(en) bestätigt.",
+  "risk.review.toast_partial": "Stapel mit unbestätigten Zielen abgeschlossen.",
   "risk.title": "Benutzerrisiko",
   "risk.honesty":
     "Deterministische lokale Heuristik (Geschwindigkeit fehlgeschlagener Authentifizierungen + Länder-Paar-Unmöglichkeitsreise über die Anmeldeverlauf). Ländergranular, kein GPS; kein Microsoft Entra ML.",
@@ -5406,6 +5609,63 @@ const de: Record<string, string> = {
   "login.cert_reason_untrusted": "nicht vertrauenswürdig",
   "login.cert_reason_no_match": "kein passendes Konto",
 
+  "quickSteps.action": "Aktion",
+  "quickSteps.address_single": "Gib eine Empfängeradresse ein.",
+  "quickSteps.delete_failed": "Der Quick Step „{name}“ konnte nicht gelöscht werden. Der Schritt bleibt in der Liste; bitte erneut versuchen.",
+  "quickSteps.delete_title": "Schnellschritt löschen?",
+  "quickSteps.delete_unconfirmed": "Das Löschen ist nicht bestätigt; der Schritt ist weiterhin aufgeführt:",
+  "quickSteps.delete_warning": "Dies kann nicht rückgängig gemacht werden.",
+  "quickSteps.deleting": "Wird gelöscht…",
+  "quickSteps.discard_body": "Deine Änderungen wurden nicht gespeichert. Weiter bearbeiten oder verwerfen, um einen anderen Schnellschritt zu öffnen.",
+  "quickSteps.discard_changes": "Änderungen verwerfen",
+  "quickSteps.discard_delete_body": "Deine Änderungen wurden nicht gespeichert. Weiter bearbeiten oder verwerfen, um diesen Schnellschritt zu löschen.",
+  "quickSteps.discard_title": "Nicht gespeicherte Änderungen verwerfen?",
+  "quickSteps.icon.Archive": "Archiv",
+  "quickSteps.icon.CheckSquare": "Checkliste",
+  "quickSteps.icon.FileText": "Dateitext",
+  "quickSteps.icon.Flag": "Markieren",
+  "quickSteps.icon.Folder": "Ordner",
+  "quickSteps.icon.Forward": "Weiterleiten",
+  "quickSteps.icon.Zap": "Blitz",
+  "quickSteps.legacy_icon": "Das aktuelle Symbol ist gespeichert als:",
+  "quickSteps.load_failed": "Schnellschritte konnten nicht geladen werden. Erneut versuchen.",
+  "quickSteps.move_role": "Rolle",
+  "quickSteps.move_role_only": "Das gespeicherte Verschiebungsziel verwendet die Rolle:",
+  "quickSteps.reconcile_failed": "Die Änderung konnte nicht überprüft werden. Erneut versuchen, um die Liste abzugleichen.",
+  "quickSteps.refresh_failed": "Die Liste konnte nicht aktualisiert werden. Erneut versuchen, um die aktuellen Schnellschritte zu laden.",
+  "quickSteps.remove": "Entfernen",
+  "quickSteps.retry": "Erneut versuchen",
+  "quickSteps.stay": "Weiter bearbeiten",
+  "quickSteps.target.address": "Empfängeradresse",
+  "quickSteps.target.category": "Kategorie",
+  "quickSteps.target.folder": "Ordner",
+  "quickSteps.target_required": "Gib ein Ziel für diese Aktion ein.",
+  "settings.signatures.affectedRole": "Standardrolle",
+  "settings.signatures.aliasExists": "Für diesen Alias existiert bereits eine Signatur.",
+  "settings.signatures.aliasRequired": "Alias ist erforderlich.",
+  "settings.signatures.defaultBoth": "Neue E-Mails und Antworten",
+  "settings.signatures.defaultNone": "Kein Standard",
+  "settings.signatures.deleteConfirm": "Diese Signatur löschen?",
+  "settings.signatures.deleteNoUndo": "Dies kann nicht rückgängig gemacht werden.",
+  "settings.signatures.deleteTitle": "Signatur löschen",
+  "settings.signatures.discard": "Verwerfen",
+  "settings.signatures.discardConfirm": "Ihre Änderungen an dieser Signatur gehen verloren.",
+  "settings.signatures.discardTitle": "Nicht gespeicherte Änderungen verwerfen?",
+  "settings.signatures.textReplacesFormatting": "Das Ersetzen des Signaturtexts ersetzt die bisherige Formatierung.",
+  "templates.delete_failed": "Die Löschung der Vorlage „{name}“ konnte nicht bestätigt werden; sie bleibt in der Liste.",
+  "templates.delete_warning": "Das Löschen einer Vorlage kann nicht rückgängig gemacht werden. Bestätigen Sie den unten stehenden Eintrag.",
+  "templates.deleted": "Vorlage „{name}“ gelöscht.",
+  "templates.discard": "Änderungen verwerfen",
+  "templates.load_failed": "Vorlagen konnten nicht geladen werden.",
+  "templates.loading": "Vorlagen werden geladen...",
+  "templates.replace": "Ersetzen und speichern",
+  "templates.replace_title": "Bestehende Vorlage ersetzen?",
+  "templates.replace_warning": "Durch Speichern unter diesem Namen wird die unten stehende vorhandene Vorlage überschrieben. Vorlagen werden über den Namen zugeordnet; dies ist keine Umbenennung anhand der ID und löscht die bearbeitete Vorlage nicht.",
+  "templates.retry": "Erneut versuchen",
+  "templates.stay": "Weiter bearbeiten",
+  "templates.unsaved_message": "Sie haben nicht gespeicherte Änderungen. Weiter bearbeiten oder verwerfen?",
+  "templates.unsaved_title": "Nicht gespeicherte Änderungen",
+  "templates.removed_while_editing": "Diese Vorlage wurde während Ihrer Bearbeitung entfernt. Ihr Entwurf bleibt offen; speichern Sie ihn, um Ihre Änderungen zu behalten.",
   "common.back": "Zurück",
   "admin.access_reviews.tab": "Zugriffsüberprüfungen",
   "admin.access_reviews.title": "Zugriffsüberprüfungen",
@@ -5823,7 +6083,16 @@ const de: Record<string, string> = {
   "rules.new": "Neue Regel",
   "rules.edit": "Regel bearbeiten",
   "rules.delete": "Regel löschen",
-  "rules.deleteConfirm": "Diese Regel löschen?",
+  "rules.deleteConfirm": "„{name}“ löschen?",
+  "rules.unnamed_fallback": "Unbenannte Regel (ID {id})",
+  "rules.deleteImpact": "Diese Regel wird dauerhaft gelöscht und nicht mehr auf eingehende Nachrichten angewendet. Dies kann nicht rückgängig gemacht werden.",
+  "rules.deleteReasonDelivery": "Diese Regel enthält Weiterleitungs- oder Zustellaktionen und kann vom persönlichen Editor nach dem Löschen nicht wiederhergestellt werden.",
+  "rules.deleteReasonLimits": "Diese Regel überschreitet die Schreibgrenzen des persönlichen Editors und kann nach dem Löschen nicht wiederhergestellt werden.",
+  "rules.deleteReasonStored": "Das gespeicherte Programm dieser Regel kann vom persönlichen Editor nicht nachgebildet werden und kann nach dem Löschen nicht wiederhergestellt werden.",
+  "rules.readOnlyReasonDelivery": "Diese Regel enthält Weiterleitungs- oder Zustellaktionen, die dieser Editor nicht ändern kann. Die gespeicherten Bedingungen und Aktionen werden unten schreibgeschützt angezeigt; ein Administrator kann sie bearbeiten.",
+  "rules.readOnlyReasonDeliveryOff": "Diese Regel ist deaktiviert und kann in diesem Editor nicht aktiviert werden, weil sie Weiterleitungs- oder Zustellaktionen enthält. Die gespeicherten Bedingungen und Aktionen bleiben unten schreibgeschützt; ein Administrator kann sie bearbeiten oder die Regel wieder aktivieren.",
+  "rules.readOnlyReasonComplex": "Die gespeicherten Bedingungen oder Aktionen dieser Regel können mit diesem Editor nicht sicher nachgebildet werden; sie bleibt daher schreibgeschützt. Die gespeicherten Bedingungen und Aktionen werden zur Prüfung unten angezeigt.",
+  "rules.readOnlyDetails": "Gespeicherte Bedingungen und Aktionen",
   "rules.empty":
     "Noch keine Regeln. Erstellen Sie eine, um E-Mails automatisch zu sortieren.",
   "rules.loading": "Regeln werden geladen…",
@@ -8176,6 +8445,8 @@ const de: Record<string, string> = {
 
   "retention.table": "Liste der Richtlinien",
 
+  "admin.table.assign_users": "Benutzer zuweisen",
+  "admin.table.assign_to": "Zuweisen an",
   "table.selectAllPage": "Alle Zeilen auf dieser Seite auswählen",
   "table.selectRow": "Zeile {label} auswählen",
   "table.scrollRegion": "Datentabelle",

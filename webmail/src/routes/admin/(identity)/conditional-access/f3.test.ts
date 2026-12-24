@@ -4,7 +4,7 @@
  *
  * Tests use real data-testid assertions per the brief's "real assertions" mandate.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import en from '$lib/i18n/en';
 import zh from '$lib/i18n/zh';
@@ -18,8 +18,28 @@ const F3_KEYS = [
 	'admin.conditional_access.simulate.run',
 	'admin.conditional_access.simulate.running',
 	'admin.conditional_access.simulate.more_conditions',
+	'admin.conditional_access.simulate.form_label',
+	'admin.conditional_access.simulate.results_label',
 	'admin.conditional_access.simulate.seed_from_signin',
+	'admin.conditional_access.simulate.seed_correlation_label',
+	'admin.conditional_access.simulate.seed_not_found',
+	'admin.conditional_access.simulate.seed_error',
+	'admin.conditional_access.simulate.seed_invalid',
+	'admin.conditional_access.simulate.seeded_title',
+	'admin.conditional_access.simulate.seed_missing',
 	'admin.conditional_access.simulate.seed_toast',
+	'admin.conditional_access.simulate.user_id',
+	'admin.conditional_access.simulate.user_id_invalid',
+	'admin.conditional_access.simulate.protocol',
+	'admin.conditional_access.simulate.user_agent',
+	'admin.conditional_access.simulate.auth_method',
+	'admin.conditional_access.simulate.not_specified',
+	'admin.conditional_access.simulate.inputs',
+	'admin.conditional_access.simulate.no_inputs',
+	'admin.conditional_access.simulate.incomplete',
+	'admin.conditional_access.simulate.missing_policy_trace',
+	'admin.conditional_access.simulate.report_only',
+	'admin.conditional_access.simulate.announce_report_only',
 	'admin.conditional_access.simulate.nomatch',
 	'admin.conditional_access.simulate.load_error',
 	'admin.conditional_access.simulate.announce',
@@ -27,6 +47,22 @@ const F3_KEYS = [
 	'admin.conditional_access.trace.first_failed',
 	'admin.conditional_access.trace.on_exclude_list',
 	'admin.conditional_access.trace.condition.country_in',
+	'admin.conditional_access.trace.condition.device_trust',
+	'admin.conditional_access.trace.condition.ip_reputation',
+	'admin.conditional_access.trace.condition.geo_risk_tier',
+	'admin.conditional_access.trace.condition.user_group',
+	'admin.conditional_access.trace.condition.auth_method',
+	'admin.conditional_access.trace.condition.time_of_day',
+	'admin.conditional_access.trace.condition.location_in',
+	'admin.conditional_access.trace.condition.device_platform',
+	'admin.conditional_access.trace.condition.device_bound',
+	'admin.conditional_access.trace.condition.require_approved_client_app',
+	'admin.conditional_access.trace.policy_fallback',
+	'admin.conditional_access.decision.allow',
+	'admin.conditional_access.decision.block',
+	'admin.conditional_access.decision.step_up',
+	'admin.conditional_access.decision.notify',
+	'admin.conditional_access.decision.unknown',
 	'admin.conditional_access.coverage.all_clear',
 	'admin.conditional_access.coverage.load_error',
 	'admin.conditional_access.coverage.gap_protocol',
@@ -44,6 +80,8 @@ const F3_KEYS = [
 	'admin.conditional_access.why.widen',
 	'admin.conditional_access.why.load_error',
 	'admin.conditional_access.why.announce_correlation',
+	'admin.conditional_access.why.clear',
+	'admin.conditional_access.why.no_trace',
 ];
 
 describe('F3 i18n completeness', () => {
@@ -82,6 +120,20 @@ describe('F3 i18n completeness', () => {
 		expect(zh['admin.conditional_access.simulate.run']).toBe('运行模拟');
 		expect(zh['admin.conditional_access.coverage.all_clear']).toContain('一切正常');
 		expect(zh['admin.conditional_access.why.empty']).toContain('输入用户');
+	});
+
+	it('T42 labels keep user ID numeric and layout guidance truthful in every locale', () => {
+		expect(en['admin.conditional_access.simulate.user_id']).toContain('numeric');
+		expect(en['admin.conditional_access.simulate.user_id']).not.toContain('email');
+		expect(de['admin.conditional_access.simulate.user_id']).toContain('Benutzer-ID');
+		expect(zh['admin.conditional_access.simulate.user_id']).toContain('用户 ID');
+		// Guidance must not claim a left-hand pane when the layout stacks below 900px.
+		expect(en['admin.conditional_access.simulate.empty']).not.toMatch(/\bleft\b/i);
+		expect(de['admin.conditional_access.simulate.empty']).not.toMatch(/\blinks\b/i);
+		expect(zh['admin.conditional_access.simulate.empty']).not.toContain('左侧');
+		expect(en['admin.conditional_access.simulate.report_only']).toContain('Report-only');
+		expect(de['admin.conditional_access.simulate.report_only']).toContain('Nur-Bericht');
+		expect(zh['admin.conditional_access.simulate.report_only']).toContain('仅报告');
 	});
 });
 
@@ -150,6 +202,22 @@ describe('PolicyTraceRow', () => {
 		// no raw code segment
 		const raw = container.querySelector('[data-testid="trace-row-raw"]');
 		expect(raw).toBeNull();
+	});
+
+	it('unknown first_failed key falls back to the raw key, not a missing i18n path', () => {
+		const { container } = render(PolicyTraceRow, {
+			props: {
+				row: {
+					...skippedRow,
+					first_failed_key: 'future_condition',
+					first_failed_detail: undefined
+				}
+			}
+		});
+		const reason = container.querySelector('[data-testid="trace-row-reason"]');
+		expect(reason).not.toBeNull();
+		expect(reason!.textContent).toContain('first failed: future_condition');
+		expect(reason!.textContent).not.toContain('admin.conditional_access.trace.condition');
 	});
 
 	it('renders priority as mono prefix', () => {
@@ -229,13 +297,27 @@ describe('Simulate page', () => {
 	beforeEach(() => {
 		vi.resetAllMocks();
 	});
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	function simulateCalls() {
+		return mockFetch.mock.calls.filter((call) => call[0] === '/admin/conditional-access/simulate');
+	}
+
+	function simulateCall(index = 0) {
+		const call = simulateCalls()[index];
+		expect(call).toBeDefined();
+		const opts = call[1] as { method?: string; body?: string; signal?: AbortSignal };
+		return { opts, body: JSON.parse(opts.body ?? '{}') as Record<string, unknown> };
+	}
 
 	it('EMPTY state: shows EmptyState with simulate.empty copy on first render', () => {
 		render(SimulatePage, {});
 		expect(screen.getByText(en['admin.conditional_access.simulate.empty'])).toBeTruthy();
 	});
 
-	it('Run button is present and enabled when identity input is not required', () => {
+	it('Run button is present and enabled with an empty context', () => {
 		const { container } = render(SimulatePage, {});
 		const btn = container.querySelector('[data-testid="run-btn"]');
 		expect(btn).not.toBeNull();
@@ -292,13 +374,53 @@ describe('Simulate page', () => {
 		expect(alert!.querySelector('.sj-btn')).not.toBeNull();
 	});
 
+	it.each([
+		{ status: 400, message: 'Request failed (400)' },
+		{ status: 403, message: 'Admin access required' },
+		{ status: 503, message: 'Request failed (503)' },
+	])(
+		'shows the error state for real adminFetch HTTP $status without reporting a conclusion',
+		async ({ status, message }) => {
+			// Exercise the real client/transport contract: /simulate passes no
+			// allowStatuses, so adminFetch throws on every non-2xx (403 throws
+			// "Admin access required", not a status string).
+			const actual = await vi.importActual<typeof import('$lib/admin/client')>('$lib/admin/client');
+			// The pre-existing mock type returns void; real adminFetch returns a
+			// Response promise at runtime (the component awaits it).
+			const realAdminFetch = actual.adminFetch as unknown as (...args: unknown[]) => void;
+			mockFetch.mockImplementationOnce(realAdminFetch);
+			const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				expect(String(input)).toBe('/api/admin/conditional-access/simulate');
+				expect(init?.method).toBe('POST');
+				return new Response(JSON.stringify({ detail: 'synthetic failure' }), {
+					status,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			});
+			vi.stubGlobal('fetch', fetchMock);
+
+			render(SimulatePage, {});
+			await fireEvent.click(screen.getByTestId('run-btn'));
+			const alert = await screen.findByTestId('error-state');
+			expect(alert).toHaveTextContent(message);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(screen.queryByTestId('nomatch-state')).toBeNull();
+			expect(screen.queryByTestId('result-state')).toBeNull();
+			expect(screen.queryByTestId('incomplete-state')).toBeNull();
+		}
+	);
+
 	it('NO-MATCH state: calm info panel (not error) + trace list', async () => {
 		mockFetch.mockResolvedValue({
 			ok: true,
 			json: async () => ({
-				matched: false,
-				trace: [
-					{ policy_id: 1, priority: 1, policy_name: 'P1', outcome: 'skipped', matched: false },
+				matched_policy: null,
+				decision: 'applied',
+				evaluated: [
+					{
+						policy_id: 1, name: 'P1', priority: 1, scope: 'global',
+						outcome: 'skipped', first_failed: 'country_in'
+					},
 				],
 			}),
 		});
@@ -322,12 +444,14 @@ describe('Simulate page', () => {
 		mockFetch.mockResolvedValue({
 			ok: true,
 			json: async () => ({
-				matched: true,
-				decision: 'applied',
-				matched_policy_name: 'Block Legacy Auth',
-				matched_policy_id: 1,
-				trace: [
-					{ policy_id: 1, priority: 1, policy_name: 'Block Legacy Auth', outcome: 'applied', matched: true },
+				matched_policy: 1,
+				decision: 'block',
+				grants: [{ type: 'block' }],
+				evaluated: [
+					{
+						policy_id: 1, name: 'Block Legacy Auth', priority: 1, scope: 'global',
+						outcome: 'applied'
+					},
 				],
 			}),
 		});
@@ -343,18 +467,19 @@ describe('Simulate page', () => {
 		const banner = container.querySelector('[data-testid="match-banner"]');
 		expect(banner).not.toBeNull();
 		expect(banner!.textContent).toContain('Block Legacy Auth');
+		expect(banner!.querySelector('[data-testid="decision-badge"]')).toHaveTextContent('Blocked');
 		// trace list
 		expect(container.querySelector('[data-testid="trace-list"]')).not.toBeNull();
+		expect(container.querySelector('[data-testid="trace-row"]')).toHaveAttribute('data-outcome', 'applied');
 	});
 
 	it('(w) aria-live region announces result after run', async () => {
 		mockFetch.mockResolvedValue({
 			ok: true,
 			json: async () => ({
-				matched: true,
-				decision: 'applied',
-				matched_policy_name: 'P1',
-				trace: [{ policy_id: 1, priority: 1, policy_name: 'P1', outcome: 'applied', matched: true }],
+				matched_policy: 1,
+				decision: 'step_up',
+				evaluated: [{ policy_id: 1, name: 'P1', priority: 1, scope: 'global', outcome: 'applied' }],
 			}),
 		});
 
@@ -372,7 +497,7 @@ describe('Simulate page', () => {
 	it('(w) aria-live announces nomatch text on no-match result', async () => {
 		mockFetch.mockResolvedValue({
 			ok: true,
-			json: async () => ({ matched: false, trace: [] }),
+			json: async () => ({ matched_policy: null, decision: 'applied', evaluated: [] }),
 		});
 
 		const { container } = render(SimulatePage, {});
@@ -405,6 +530,526 @@ describe('Simulate page', () => {
 		expect(text).toContain('max-width: 900px');
 		// DOM order form-first (form pane in the markup before results pane)
 		expect(text.indexOf('sim-form-pane')).toBeLessThan(text.indexOf('sim-results-pane'));
+	});
+
+	it('labels the form as simulation context and the pane as policy evaluation results', () => {
+		const { container } = render(SimulatePage, {});
+		expect(container.querySelector('.sim-form-pane')?.getAttribute('aria-label'))
+			.toBe(en['admin.conditional_access.simulate.form_label']);
+		expect(container.querySelector('.sim-form-pane')?.getAttribute('aria-label'))
+			.not.toBe(en['admin.conditional_access.simulate.more_conditions']);
+		expect(container.querySelector('[data-testid="results-pane"]')?.getAttribute('aria-label'))
+			.toBe(en['admin.conditional_access.simulate.results_label']);
+	});
+
+	it('sends only SimulateBody fields and shows the exact input summary', async () => {
+		mockFetch.mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				matched_policy: 9402,
+				decision: 'block',
+				evaluated: [
+					{
+						policy_id: 9400, name: 'Skip beta', priority: 20, scope: 'global',
+						outcome: 'skipped', first_failed: 'device_trust'
+					},
+					{
+						policy_id: 9402, name: 'Block legacy IMAP', priority: 10, scope: 'global',
+						outcome: 'applied'
+					}
+				]
+			})
+		});
+		render(SimulatePage, {});
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.simulate.user_id']), {
+			target: { value: '71' }
+		});
+		await fireEvent.change(screen.getByLabelText(en['admin.conditional_access.trace.condition.client_type']), {
+			target: { value: 'imap' }
+		});
+		await fireEvent.change(screen.getByLabelText(en['admin.conditional_access.simulate.protocol']), {
+			target: { value: 'imap' }
+		});
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.trace.condition.country_in']), {
+			target: { value: 'US' }
+		});
+		await fireEvent.click(screen.getByTestId('more-conditions-btn'));
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.trace.condition.ip_in']), {
+			target: { value: '203.0.113.7' }
+		});
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.simulate.user_agent']), {
+			target: { value: 'Mozilla/5.0' }
+		});
+		await fireEvent.change(screen.getByLabelText(en['admin.conditional_access.simulate.auth_method']), {
+			target: { value: 'totp' }
+		});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		await screen.findByTestId('result-state');
+
+		const { opts, body } = simulateCall();
+		expect(opts.method).toBe('POST');
+		expect(Object.keys(body).sort()).toEqual([
+			'auth_method', 'client_type', 'country', 'ip', 'protocol', 'user_agent', 'user_id'
+		]);
+		expect(body).toEqual({
+			user_id: 71,
+			client_type: 'imap',
+			protocol: 'imap',
+			country: 'US',
+			ip: '203.0.113.7',
+			user_agent: 'Mozilla/5.0',
+			auth_method: 'totp'
+		});
+		for (const rejected of ['identity', 'platform', 'factors', 'acr', 'from_signin']) {
+			expect(body).not.toHaveProperty(rejected);
+		}
+
+		const summary = screen.getByTestId('input-summary');
+		expect(summary).toHaveTextContent('71');
+		expect(summary).toHaveTextContent('imap');
+		expect(summary).toHaveTextContent('US');
+		expect(summary).toHaveTextContent('203.0.113.7');
+		expect(summary).toHaveTextContent('Mozilla/5.0');
+		expect(summary).toHaveTextContent('totp');
+		// Trace rows come from real evaluated fields (name/scope/first_failed).
+		const traceRows = screen.getAllByTestId('trace-row');
+		expect(traceRows).toHaveLength(2);
+		expect(traceRows[0].querySelector('.ptr__name')?.textContent).toBe('Skip beta');
+		expect(traceRows[0].querySelector('[data-testid="trace-row-reason"]')).toHaveTextContent('Device trust');
+		expect(traceRows[1]).toHaveAttribute('data-outcome', 'applied');
+		expect(traceRows[1].classList.contains('ptr--matched')).toBe(true);
+	});
+
+	it('rejects a non-numeric user ID before sending and clears the field error on edit', async () => {
+		mockFetch.mockResolvedValue({
+			ok: true,
+			json: async () => ({ matched_policy: null, decision: 'applied', evaluated: [] })
+		});
+		render(SimulatePage, {});
+		const input = screen.getByLabelText(en['admin.conditional_access.simulate.user_id']);
+		await fireEvent.input(input, { target: { value: 'alice@example.com' } });
+		await fireEvent.click(screen.getByTestId('run-btn'));
+
+		expect(simulateCalls()).toHaveLength(0);
+		expect(screen.getByText(en['admin.conditional_access.simulate.user_id_invalid'])).toBeTruthy();
+		expect(input).toHaveAttribute('aria-invalid', 'true');
+		expect(screen.queryByTestId('loading-state')).toBeNull();
+
+		await fireEvent.input(input, { target: { value: '71' } });
+		expect(screen.queryByText(en['admin.conditional_access.simulate.user_id_invalid'])).toBeNull();
+		expect(input).not.toHaveAttribute('aria-invalid', 'true');
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		await screen.findByTestId('nomatch-state');
+		expect(simulateCalls()).toHaveLength(1);
+		expect(simulateCall().body).toEqual({ user_id: 71 });
+	});
+
+	it('distinguishes incomplete result evidence from no-match and retries', async () => {
+		mockFetch
+			.mockResolvedValueOnce({
+				ok: true,
+				json: async () => ({ matched_policy: 1, decision: 'block' })
+			})
+			.mockResolvedValueOnce({
+				ok: true,
+				json: async () => ({ matched_policy: null, decision: 'applied', evaluated: [] })
+			});
+		render(SimulatePage, {});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+
+		const incomplete = await screen.findByTestId('incomplete-state');
+		expect(incomplete).toHaveTextContent(en['admin.conditional_access.simulate.incomplete']);
+		expect(screen.queryByTestId('nomatch-state')).toBeNull();
+		expect(screen.queryByTestId('error-state')).toBeNull();
+
+		await fireEvent.click(within(incomplete).getByRole('button', { name: 'Retry' }));
+		await screen.findByTestId('nomatch-state');
+		expect(screen.queryByTestId('incomplete-state')).toBeNull();
+	});
+
+	it.each([
+		{ matched_policy: null, decision: 'block', evaluated: [] },
+		{ matched_policy: 9402, decision: 'applied', evaluated: [] }
+	])('shows incomplete for contradictory matched_policy/decision evidence', async (payload) => {
+		mockFetch.mockResolvedValue({ ok: true, json: async () => payload });
+		render(SimulatePage, {});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+
+		expect(await screen.findByTestId('incomplete-state')).toBeVisible();
+		expect(screen.queryByTestId('nomatch-state')).toBeNull();
+		expect(screen.queryByTestId('result-state')).toBeNull();
+		expect(screen.queryByTestId('error-state')).toBeNull();
+	});
+
+	it('reports a report-only would-hit instead of an enforced match or plain no-match', async () => {
+		mockFetch.mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				matched_policy: null,
+				decision: 'applied',
+				evaluated: [
+					{
+						policy_id: 9400, name: 'Skip beta', priority: 20, scope: 'global',
+						outcome: 'skipped', first_failed: 'scope:group'
+					},
+					{
+						policy_id: 9402, name: 'Report block', priority: 10, scope: 'global',
+						outcome: 'would_block'
+					}
+				]
+			})
+		});
+		render(SimulatePage, {});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+
+		const state = await screen.findByTestId('report-only-state');
+		expect(state).toHaveTextContent(en['admin.conditional_access.simulate.report_only']);
+		expect(screen.queryByTestId('nomatch-state')).toBeNull();
+		expect(screen.queryByTestId('result-state')).toBeNull();
+		expect(screen.queryByTestId('error-state')).toBeNull();
+		expect(screen.queryByTestId('match-banner')).toBeNull();
+		expect(screen.getByTestId('report-only-outcome')).toHaveTextContent('Would block');
+		expect(screen.getByTestId('report-only-name')).toHaveTextContent('Report block');
+
+		const traceRows = screen.getAllByTestId('trace-row');
+		expect(traceRows).toHaveLength(2);
+		expect(traceRows.map((item) => item.querySelector('.ptr__name')?.textContent))
+			.toEqual(['Skip beta', 'Report block']);
+		expect(traceRows[0]).toHaveAttribute('data-outcome', 'skipped');
+		expect(traceRows[1]).toHaveAttribute('data-outcome', 'would_block');
+		expect(traceRows[0].classList.contains('ptr--matched')).toBe(false);
+		expect(traceRows[1].classList.contains('ptr--matched')).toBe(true);
+
+		// The exact request summary still accompanies the result; no inputs were sent.
+		expect(screen.getByTestId('input-summary'))
+			.toHaveTextContent(en['admin.conditional_access.simulate.no_inputs']);
+		expect(screen.getByTestId('result-announce')).toHaveTextContent(
+			en['admin.conditional_access.simulate.announce_report_only']
+				.replace('{outcome}', en['ca.outcome.would_block'])
+				.replace('{policy}', 'Report block')
+		);
+	});
+
+	it('keeps a report-only would_allow row in the plain no-match state', async () => {
+		mockFetch.mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				matched_policy: null,
+				decision: 'applied',
+				evaluated: [{
+					policy_id: 9403, name: 'Report allow', priority: 30, scope: 'global',
+					outcome: 'would_allow'
+				}]
+			})
+		});
+		render(SimulatePage, {});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+
+		await screen.findByTestId('nomatch-state');
+		expect(screen.queryByTestId('report-only-state')).toBeNull();
+		expect(screen.getByTestId('trace-row')).toHaveAttribute('data-outcome', 'would_allow');
+		expect(screen.getByTestId('trace-row').classList.contains('ptr--matched')).toBe(true);
+		expect(screen.getByTestId('result-announce'))
+			.toHaveTextContent(en['admin.conditional_access.simulate.announce_nomatch']);
+	});
+
+	it('shows a policy fallback and missing-trace note when evaluated omits the matched policy', async () => {
+		mockFetch.mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				matched_policy: 9402,
+				decision: 'block',
+				evaluated: [{
+					policy_id: 9400, name: 'Skip beta', priority: 20, scope: 'global',
+					outcome: 'skipped', first_failed: 'country_in'
+				}]
+			})
+		});
+		render(SimulatePage, {});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		await screen.findByTestId('result-state');
+
+		const banner = screen.getByTestId('match-banner');
+		expect(banner).toHaveTextContent('Policy #9402');
+		expect(banner).toHaveTextContent('Blocked');
+		expect(screen.getByTestId('missing-policy-trace'))
+			.toHaveTextContent(en['admin.conditional_access.simulate.missing_policy_trace']);
+		expect(screen.getAllByTestId('trace-row')).toHaveLength(1);
+	});
+
+	it('keeps an unknown decision raw with an explicit explanation', async () => {
+		mockFetch.mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				matched_policy: 9,
+				decision: 'throttle',
+				evaluated: [{ policy_id: 9, name: 'P9', priority: 1, scope: 'global', outcome: 'applied' }]
+			})
+		});
+		render(SimulatePage, {});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		await screen.findByTestId('result-state');
+
+		expect(screen.getByTestId('decision-badge')).toHaveTextContent('throttle');
+		expect(screen.getByTestId('decision-badge')).toHaveAttribute('data-decision', 'throttle');
+		expect(screen.getByTestId('unknown-decision'))
+			.toHaveTextContent(en['admin.conditional_access.decision.unknown']);
+	});
+
+	it('clears the old conclusion on input changes and ignores a late response', async () => {
+		let resolveA!: (value: unknown) => void;
+		const pendingA = new Promise((resolve) => { resolveA = resolve; });
+		mockFetch.mockReturnValueOnce(pendingA);
+		render(SimulatePage, {});
+		const userId = screen.getByLabelText(en['admin.conditional_access.simulate.user_id']);
+		const country = screen.getByLabelText(en['admin.conditional_access.trace.condition.country_in']);
+		await fireEvent.input(userId, { target: { value: '71' } });
+		await fireEvent.input(country, { target: { value: 'US' } });
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		expect(await screen.findByTestId('loading-state')).toBeTruthy();
+		const firstSignal = (mockFetch.mock.calls[0][1] as { signal?: AbortSignal }).signal;
+		expect(firstSignal?.aborted).toBe(false);
+
+		// Change a condition while request A is still in flight: its conclusion and
+		// summary immediately stop being current and its transport is aborted.
+		await fireEvent.input(country, { target: { value: 'DE' } });
+		expect(screen.queryByTestId('loading-state')).toBeNull();
+		expect(screen.queryByTestId('result-state')).toBeNull();
+		expect(screen.queryByTestId('input-summary')).toBeNull();
+		expect(screen.getByTestId('result-announce')).toHaveTextContent('');
+		expect(firstSignal?.aborted).toBe(true);
+
+		// B completes with the new context.
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			json: async () => ({
+				matched_policy: 2,
+				decision: 'allow',
+				evaluated: [{ policy_id: 2, name: 'DE only', priority: 5, scope: 'global', outcome: 'applied' }]
+			})
+		});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		await screen.findByTestId('result-state');
+		expect(screen.getByTestId('match-banner')).toHaveTextContent('DE only');
+		expect(screen.getByTestId('input-summary')).toHaveTextContent('DE');
+		expect(simulateCalls()).toHaveLength(2);
+		expect(simulateCall(1).body).toEqual({ user_id: 71, country: 'DE' });
+
+		// Late A arrives after B; the generation guard must not restore it.
+		resolveA({
+			ok: true,
+			json: async () => ({
+				matched_policy: 1,
+				decision: 'block',
+				evaluated: [{ policy_id: 1, name: 'US only', priority: 1, scope: 'global', outcome: 'applied' }]
+			})
+		});
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.getByTestId('match-banner')).toHaveTextContent('DE only');
+		expect(screen.queryByText('US only')).toBeNull();
+		expect(screen.queryByTestId('error-state')).toBeNull();
+		expect(screen.getByTestId('input-summary')).not.toHaveTextContent('US');
+	});
+
+	it('seeds from why-lookup with progress, lists loaded/missing fields, and sends from_signin', async () => {
+		let resolveSeed!: (value: unknown) => void;
+		const pendingSeed = new Promise((resolve) => { resolveSeed = resolve; });
+		mockFetch.mockReturnValueOnce(pendingSeed);
+		render(SimulatePage, {});
+		const seedInput = screen.getByLabelText(en['admin.conditional_access.simulate.seed_correlation_label']);
+		await fireEvent.input(seedInput, { target: { value: 'CA-abc' } });
+		await fireEvent.click(screen.getByTestId('seed-btn'));
+
+		const loading = await screen.findByTestId('seed-loading');
+		expect(loading).toHaveAttribute('aria-busy', 'true');
+		expect(screen.getByTestId('seed-btn')).toBeDisabled();
+		expect(mockFetch.mock.calls[0][0])
+			.toBe('/admin/conditional-access/why-lookup?correlation_id=CA-abc');
+		expect(mockFetch.mock.calls[0][1]).toMatchObject({ allowStatuses: [404] });
+
+		resolveSeed({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				found: true,
+				user_id: 71,
+				rows: [{
+					id: 13, occurred_at: '2026-09-15T11:00:00Z', user_id: 71,
+					protocol: 'imap', client_type: 'imap', country: 'US', source_ip: '203.0.113.7',
+					matched_policy_id: 9402, decision: 'block', report_only: false, evaluated: []
+				}, {
+					// why-lookup orders by occurred_at DESC; the newest row seeds the form.
+					id: 12, occurred_at: '2026-09-14T09:00:00Z', user_id: 99,
+					protocol: 'smtp', client_type: 'legacy', country: 'DE', source_ip: '192.0.2.44',
+					matched_policy_id: null, decision: 'allow', report_only: false, evaluated: []
+				}]
+			})
+		});
+		const success = await screen.findByTestId('seed-success');
+		expect(success).toHaveTextContent('Seeded from sign-in 13');
+		expect(success).not.toHaveTextContent(en['admin.conditional_access.simulate.seed_not_found']);
+		const fields = screen.getByTestId('seed-fields');
+		expect(fields).toHaveTextContent('71');
+		expect(fields).toHaveTextContent('imap');
+		expect(fields).toHaveTextContent('US');
+		expect(fields).toHaveTextContent('203.0.113.7');
+		const missing = screen.getByTestId('seed-missing');
+		expect(missing).toHaveTextContent('User agent');
+		expect(missing).toHaveTextContent('Authentication method');
+
+		expect(screen.getByLabelText(en['admin.conditional_access.simulate.user_id'])).toHaveValue('71');
+		expect(screen.getByLabelText(en['admin.conditional_access.trace.condition.client_type'])).toHaveValue('imap');
+		expect(screen.getByLabelText(en['admin.conditional_access.simulate.protocol'])).toHaveValue('imap');
+		expect(screen.getByLabelText(en['admin.conditional_access.trace.condition.country_in'])).toHaveValue('US');
+		await fireEvent.click(screen.getByTestId('more-conditions-btn'));
+		expect(screen.getByLabelText(en['admin.conditional_access.trace.condition.ip_in'])).toHaveValue('203.0.113.7');
+		expect(screen.getByLabelText(en['admin.conditional_access.simulate.user_agent'])).toHaveValue('');
+		expect(screen.getByLabelText(en['admin.conditional_access.simulate.auth_method'])).toHaveValue('');
+
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			json: async () => ({
+				matched_policy: 9402,
+				decision: 'block',
+				evaluated: [{
+					policy_id: 9402, name: 'Block legacy IMAP', priority: 10, scope: 'global',
+					outcome: 'applied'
+				}]
+			})
+		});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		await screen.findByTestId('result-state');
+		expect(simulateCall().body).toEqual({
+			from_signin: 13,
+			user_id: 71,
+			client_type: 'imap',
+			protocol: 'imap',
+			country: 'US',
+			ip: '203.0.113.7'
+		});
+		expect(screen.getByTestId('input-summary')).toHaveTextContent('Seeded from sign-in 13');
+	});
+
+	it('distinguishes seed not-found from lookup failure and retries the failed lookup', async () => {
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			status: 200,
+			json: async () => ({ found: true, user_id: 0, rows: [] })
+		});
+		render(SimulatePage, {});
+		const seedInput = screen.getByLabelText(en['admin.conditional_access.simulate.seed_correlation_label']);
+		await fireEvent.input(seedInput, { target: { value: 'CA-missing' } });
+		await fireEvent.click(screen.getByTestId('seed-btn'));
+		const notFound = await screen.findByTestId('seed-not-found');
+		expect(notFound).toHaveTextContent(en['admin.conditional_access.simulate.seed_not_found']);
+		expect(screen.queryByTestId('seed-error')).toBeNull();
+		expect(screen.queryByTestId('seed-success')).toBeNull();
+
+		mockFetch.mockRejectedValueOnce(new Error('Request failed (503)'));
+		await fireEvent.input(seedInput, { target: { value: 'CA-boom' } });
+		await fireEvent.click(screen.getByTestId('seed-btn'));
+		const error = await screen.findByTestId('seed-error');
+		expect(error).toHaveTextContent(en['admin.conditional_access.simulate.seed_error']);
+		expect(error).toHaveTextContent('Request failed (503)');
+
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				found: true,
+				user_id: 71,
+				rows: [{
+					id: 14, user_id: 71, protocol: 'imap', client_type: 'imap',
+					country: 'US', source_ip: '203.0.113.7'
+				}]
+			})
+		});
+		await fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+		const recovered = await screen.findByTestId('seed-success');
+		expect(recovered).toHaveTextContent('Seeded from sign-in 14');
+
+		const urls = mockFetch.mock.calls.map((call) => call[0] as string);
+		expect(urls).toEqual([
+			'/admin/conditional-access/why-lookup?correlation_id=CA-missing',
+			'/admin/conditional-access/why-lookup?correlation_id=CA-boom',
+			'/admin/conditional-access/why-lookup?correlation_id=CA-boom'
+		]);
+		expect(urls.some((url) => url.includes('/conditional-access/why?'))).toBe(false);
+	});
+
+	it('fails closed when why-lookup rows[0] is malformed instead of seeding a later row', async () => {
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				found: true,
+				user_id: 71,
+				rows: [
+					null,
+					{
+						id: 13, user_id: 71, protocol: 'imap', client_type: 'imap',
+						country: 'US', source_ip: '203.0.113.7'
+					}
+				]
+			})
+		});
+		render(SimulatePage, {});
+		await fireEvent.input(
+			screen.getByLabelText(en['admin.conditional_access.simulate.seed_correlation_label']),
+			{ target: { value: 'CA-corrupt' } }
+		);
+		await fireEvent.click(screen.getByTestId('seed-btn'));
+
+		const error = await screen.findByTestId('seed-error');
+		expect(error).toHaveTextContent(en['admin.conditional_access.simulate.seed_invalid']);
+		expect(screen.queryByTestId('seed-success')).toBeNull();
+		expect(screen.getByLabelText(en['admin.conditional_access.simulate.user_id'])).toHaveValue('');
+	});
+
+	it('drops from_signin once a seeded field changes so cleared values stay cleared', async () => {
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				found: true,
+				user_id: 71,
+				rows: [{
+					id: 13, user_id: 71, protocol: 'imap', client_type: 'imap',
+					country: 'US', source_ip: '203.0.113.7'
+				}]
+			})
+		});
+		render(SimulatePage, {});
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.simulate.seed_correlation_label']), {
+			target: { value: 'CA-abc' }
+		});
+		await fireEvent.click(screen.getByTestId('seed-btn'));
+		await screen.findByTestId('seed-success');
+
+		// Clear the seeded country; the server must not refill it via from_signin.
+		await fireEvent.input(screen.getByLabelText(en['admin.conditional_access.trace.condition.country_in']), {
+			target: { value: '' }
+		});
+		expect(screen.queryByTestId('seed-success')).toBeNull();
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			json: async () => ({ matched_policy: null, decision: 'applied', evaluated: [] })
+		});
+		await fireEvent.click(screen.getByTestId('run-btn'));
+		await screen.findByTestId('nomatch-state');
+
+		const { body } = simulateCall();
+		expect(body).toEqual({
+			user_id: 71,
+			client_type: 'imap',
+			protocol: 'imap',
+			ip: '203.0.113.7'
+		});
+		expect(body).not.toHaveProperty('from_signin');
+		expect(body).not.toHaveProperty('country');
+		const summary = screen.getByTestId('input-summary');
+		expect(summary).not.toHaveTextContent('Country');
+		expect(summary).not.toHaveTextContent('Seeded from sign-in');
 	});
 });
 

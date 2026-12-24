@@ -265,7 +265,7 @@
 	}
 </script>
 
-<main class="confirm-page" data-testid="agent-confirm-page">
+<div class="confirm-page" data-testid="agent-confirm-page">
 	<div class="confirm-shell">
 		{#if loading}
 			<Card>
@@ -647,7 +647,7 @@
 			</Card>
 		{/if}
 	</div>
-</main>
+</div>
 
 <style>
 	.confirm-page {

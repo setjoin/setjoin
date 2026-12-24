@@ -410,6 +410,7 @@
 </script>
 
 <div class="aa-page">
+	<h1 class="sr-only">{t('app.approvals')}</h1>
 	{#if notices.length}
 		<div class="aa-notices">
 			{#each notices as notice (notice.key)}

@@ -6,7 +6,7 @@
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
-  import { onMount, setContext, untrack } from 'svelte';
+  import { onMount, setContext, tick, untrack } from 'svelte';
   import { authenticated, user, authIdentity, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
   import { deviceBlock } from '$lib/stores/deviceBlock';
   import { touRemediation } from '$lib/stores/touRemediation';
@@ -28,9 +28,10 @@
     type DraftRecoverySnapshot,
     type RecoveredDraft,
   } from '$lib/stores/draftRecovery';
-  import { t } from '$lib/i18n';
+  import { t, locale } from '$lib/i18n';
+  import { homeLabelFor, pageTitle } from '$lib/nav/pageTitle';
   import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
-  import { Toast, Button } from '$lib/components/ui';
+  import { Toast, Button, Spinner } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
   import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';
@@ -40,6 +41,7 @@
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
+  import RouteBoundaryTitle from '$lib/components/RouteBoundaryTitle.svelte';
   import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/tour.svelte';
   import {
     TOUR_HOST_CONTEXT,
@@ -64,7 +66,8 @@
   import type { AppId } from '$lib/types/jmap';
   import { GUEST_APPS, appForPath, type AdminConsoleId } from '$lib/nav/navConfig';
   import { applyTheme } from '$lib/theme/apply';
-  import { showToast } from '$lib/components/ui';
+  import { showToast, TOAST_HOST_CONTEXT } from '$lib/components/ui';
+  import { findMainLandmark, focusMainLandmark, focusRecoveredMain } from '$lib/utils/focusMain';
 
   let { children } = $props();
 
@@ -77,6 +80,7 @@
       inboxReadiness = readiness;
     },
   });
+  setContext(TOAST_HOST_CONTEXT, true);
 
   // Multi-compose (QoL #18): announce the auto-minimize swap politely. When a new
   // compose opens over one or more existing windows they are minimized to the dock;
@@ -545,7 +549,37 @@
     location.reload(); // re-issue the blocked request with refreshed auth
   }
 
+  const tabTitle = $derived.by(() => {
+    void $locale;
+    return pageTitle(page.url.pathname, page.error ? page.status : 0);
+  });
+
+  // The booking receipt owns its changing confirmation/cancellation title while
+  // rendered. A component boundary failure replaces the receipt without setting
+  // page.error, so the failed snippet re-emits the route title in that case.
+  const routeOwnsDocumentTitle = $derived(
+    !page.error && /^\/book\/confirm\/?$/.test(page.url.pathname)
+  );
+
+  const recoveryPath = $derived(
+    guestSession
+      ? (shellEnabledApps.includes('chat') ? '/chat' : shellEnabledApps.includes('meet') ? '/meet' : '/apps')
+      : $firstEnabledApp
+  );
+
+  const recoveryLabel = $derived.by(() => {
+    void $locale;
+    return homeLabelFor(recoveryPath);
+  });
+
+  const publicRecoveryHref = $derived($authenticated ? recoveryPath : '/');
+  const publicRecoveryLabel = $derived.by(() => {
+    void $locale;
+    return $authenticated ? recoveryLabel : t('errors.back_to_sign_in');
+  });
+
   function appTitle(): string {
+    void $locale;
     if (activeApp === 'mail')      return t('app.mail') || 'Mail';
     if (activeApp === 'calendar')  return t('app.calendar') || 'Calendar';
     if (activeApp === 'contacts')  return t('app.contacts') || 'Contacts';
@@ -571,11 +605,39 @@
     (main?.querySelector<HTMLElement>('.admin-content') ?? main)?.focus();
   }
 
+  // Boundary retry re-renders route content in place, removing the focused Retry
+  // button. Move focus to the replacement main landmark, or to the first visible
+  // heading for the public boundary, matching the +error.svelte retry handoff.
+  async function retryBoundary(reset: () => void) {
+    reset();
+    await tick();
+    if (typeof document === 'undefined') return;
+    const host = document.querySelector<HTMLElement>('.sj-unauthenticated-content');
+    if (!host) {
+      focusRecoveredMain(document);
+      return;
+    }
+    const main = findMainLandmark(host);
+    const heading = Array.from(host.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).find(
+      (el) => !el.closest('[hidden], [aria-hidden="true"]')
+    );
+    focusMainLandmark(main ?? heading ?? host);
+  }
+
+  async function retryAuthCheck() {
+    await checkAuth();
+    await tick();
+    if (typeof document === 'undefined' || $authResolution.state === 'unavailable') return;
+    focusRecoveredMain(document);
+  }
+
+  const isOwnedPublicMainRoute = $derived(/^\/(?:blocked|security-event)\/?$/.test(page.url.pathname));
+  const pageOwnsPublicMain = $derived(isOwnedPublicMainRoute && !page.error);
+
   let showAuthenticatedShell = $derived(
     !($authInitializing && !publicRoute) &&
     $authenticated &&
-    !page.url.pathname.startsWith('/blocked') &&
-    !page.url.pathname.startsWith('/security-event')
+    !isOwnedPublicMainRoute
   );
 
   // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
@@ -583,10 +645,7 @@
   // guest session, owner mismatch, expired TTL, or malformed JSON.
   $effect(() => {
     if ($authInitializing) return;
-    const inAuthedShell =
-      $authenticated &&
-      !page.url.pathname.startsWith('/blocked') &&
-      !page.url.pathname.startsWith('/security-event');
+    const inAuthedShell = $authenticated && !isOwnedPublicMainRoute;
     if (!inAuthedShell) {
       recoverableDraftsSnapshot = null;
       return;
@@ -642,14 +701,20 @@
   }
 </script>
 
+<svelte:head>
+  <!-- The booking receipt owns its changing confirmation and cancellation title. -->
+  {#if !routeOwnsDocumentTitle}
+    <title>{tabTitle}</title>
+  {/if}
+</svelte:head>
+
 <div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
 {#if $authInitializing && !publicRoute}
-  <div class="sj-shell-loading" role="status" aria-label={t('loading') || 'Loading'}>
-    {#await import('$lib/components/ui/Spinner.svelte') then Mod}
-      <Mod.default size={28} label={t('loading') || 'Loading'} />
-    {/await}
-  </div>
-{:else if $authenticated && !page.url.pathname.startsWith('/blocked') && !page.url.pathname.startsWith('/security-event')}
+  <main class="sj-shell-loading" aria-busy="true" aria-label={tabTitle}>
+    <h1 class="sr-only">{tabTitle}</h1>
+    <Spinner size={28} label={t('common.loading')} />
+  </main>
+{:else if $authenticated && !isOwnedPublicMainRoute}
   <a class="sj-skip-link" href="#main-content" onclick={focusMainContent}>
     {t('layout.skip_to_content')}
   </a>
@@ -776,11 +841,16 @@
                 {@render children?.()}
               {/if}
               {#snippet failed(error, reset)}
+                {#if routeOwnsDocumentTitle}
+                  <RouteBoundaryTitle title={tabTitle} />
+                {/if}
                 <ErrorFallback
                   {error}
-                  onRetry={reset}
+                  onRetry={() => void retryBoundary(reset)}
                   showInboxLink={true}
-                  inboxHref={guestSession ? (shellEnabledApps.includes('chat') ? '/chat' : '/meet') : '/inbox'}
+                  headingLevel={1}
+                  inboxHref={recoveryPath}
+                  inboxLabel={recoveryLabel}
                   surface={activeApp === 'admin' || activeApp.startsWith('admin:') ? 'admin' : 'user'}
                 />
               {/snippet}
@@ -841,31 +911,41 @@
     />
   {/if}
 {:else if $authResolution.state === 'unavailable' && !publicRoute}
-  <main class="sj-auth-unavailable" role="alert">
+  <main class="sj-auth-unavailable" tabindex="-1" aria-live="assertive">
     <h1>{t('auth.unavailable.title')}</h1>
     <p>{t('auth.unavailable.body')}</p>
-    <button type="button" onclick={() => void checkAuth()}>{t('common.retry')}</button>
+    <button type="button" onclick={() => void retryAuthCheck()}>{t('common.retry')}</button>
   </main>
 {:else}
-  <!-- Unauthenticated public landing pages render without the mail shell. -->
-  <main class="sj-unauthenticated-content">
+  <!-- Public landing pages render without the mail shell. -->
+  <svelte:element this={pageOwnsPublicMain ? 'div' : 'main'}
+    class="sj-unauthenticated-content" tabindex="-1">
     <svelte:boundary>
       {@render children?.()}
       {#snippet failed(error, reset)}
-        <ErrorFallback
-          {error}
-          onRetry={reset}
-          showInboxLink={true}
-          inboxHref="/"
-          inboxLabel={t('errors.back_to_sign_in')}
-        />
+        {#if routeOwnsDocumentTitle}
+          <RouteBoundaryTitle title={tabTitle} />
+        {/if}
+        <svelte:element
+          this={pageOwnsPublicMain ? 'main' : 'div'}
+          tabindex={pageOwnsPublicMain ? -1 : undefined}
+        >
+          <ErrorFallback
+            {error}
+            onRetry={() => void retryBoundary(reset)}
+            showInboxLink={true}
+            headingLevel={1}
+            inboxHref={publicRecoveryHref}
+            inboxLabel={publicRecoveryLabel}
+          />
+        </svelte:element>
       {/snippet}
     </svelte:boundary>
-  </main>
+  </svelte:element>
 {/if}
 
   <!-- Root Toast stack serves both authenticated shell and public routes -->
-  <Toast />
+  <Toast host />
 </div>
 
 <style>
@@ -1057,12 +1137,14 @@
   .sj-draft-recovery-banner__text {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .sj-draft-recovery-banner__actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-2);
-    flex-shrink: 0;
+    min-width: 0;
   }
 </style>

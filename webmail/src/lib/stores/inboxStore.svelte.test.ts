@@ -845,6 +845,177 @@ describe('InboxStore — saved-search folders', () => {
 	});
 });
 
+describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
+	it('re-anchors an Inbox page whose total moved after another client inserted mail (no duplicate rows)', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 3, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['e0', 'e1'], total: 4, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e0'), em('e1')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		// The stale second page is discarded and the list restarts at offset 0.
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(emailQuery.mock.calls[2][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['e0', 'e1']);
+		expect(s.currentPosition).toBe(2);
+		expect(s.totalEmails).toBe(4);
+		expect(s.hasMore).toBe(true);
+	});
+
+	it('re-anchors when a concurrent move removes an earlier row (the skipped row is fetched again)', async () => {
+		// Page 1 was [e1, e2] of 4; another client moves e1 out, so page 2 at
+		// offset 2 is [e4] of 3. Appending would show e1 and never load e3.
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3', 'e4'], total: 3, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e2'), em('e3'), em('e4')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3', 'e4']);
+		expect(s.currentPosition).toBe(3);
+		expect(s.totalEmails).toBe(3);
+		expect(s.hasMore).toBe(false);
+	});
+
+	it('re-anchors when the server query state moved even though the total did not', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e3', 'e4'], total: 4, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['e0', 'e2'], total: 4, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e0'), em('e2')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(s.emails.map((e) => e.id)).toEqual(['e0', 'e2']);
+	});
+
+	it('appends a normal next page when total, query state and IDs are unchanged', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 5, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e3', 'e4'], total: 5, position: 2, queryState: 'q1' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e3'), em('e4')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(2);
+		expect(emailQuery.mock.calls[1][3]).toBe(2);
+		expect(s.emails.map((e) => e.id)).toEqual(['e1', 'e2', 'e3', 'e4']);
+		expect(s.currentPosition).toBe(4);
+		expect(s.hasMore).toBe(true);
+	});
+
+	it('keeps a shared mailbox re-anchor on the delegated account', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['s1', 's2'], total: 2, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['s2'], total: 3, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['s2', 's3'], total: 3, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('s1'), em('s2')])
+			.mockResolvedValueOnce([em('s2'), em('s3')]);
+		const s = new InboxStore();
+		s.accountOverride = 'shared-1';
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(emailQuery.mock.calls.every((call) => call[5] === 'shared-1')).toBe(true);
+		expect(s.emails.map((e) => e.id)).toEqual(['s2', 's3']);
+		expect(s.currentPosition).toBe(2);
+	});
+
+	it('re-anchors when a page repeats an id even though total and query state are unchanged', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e1'), em('e2')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(emailQuery.mock.calls[2][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['e1', 'e2']);
+		expect(s.currentPosition).toBe(2);
+		expect(s.totalEmails).toBe(4);
+		expect(s.hasMore).toBe(true);
+	});
+
+	it('pages the archive view with the combined filter and re-anchors a moved window', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a1', 'a2'], total: 5, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['a3', 'a4'], total: 5, position: 2, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['a5', 'a1'], total: 5, position: 4, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['a0', 'a1', 'a2'], total: 5, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('a1'), em('a2')])
+			.mockResolvedValueOnce([em('a3'), em('a4')])
+			.mockResolvedValueOnce([em('a0'), em('a1'), em('a2')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'archive';
+
+		await s.loadEmails();
+		expect(emailQuery.mock.calls[0][0]).toEqual({ inArchive: true, inAllMail: true });
+		await s.loadEmails(false);
+		expect(emailQuery.mock.calls[1][0]).toEqual({ inArchive: true, inAllMail: true });
+		expect(emailQuery.mock.calls[1][3]).toBe(2);
+		expect(s.emails.map((e) => e.id)).toEqual(['a1', 'a2', 'a3', 'a4']);
+		expect(s.currentPosition).toBe(4);
+		expect(s.hasMore).toBe(true);
+
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(4);
+		expect(emailQuery.mock.calls[2][0]).toEqual({ inArchive: true, inAllMail: true });
+		expect(emailQuery.mock.calls[2][3]).toBe(4);
+		expect(emailQuery.mock.calls[3][0]).toEqual({ inArchive: true, inAllMail: true });
+		expect(emailQuery.mock.calls[3][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['a0', 'a1', 'a2']);
+		expect(s.currentPosition).toBe(3);
+		expect(s.totalEmails).toBe(5);
+		expect(s.hasMore).toBe(true);
+	});
+});
+
 describe('InboxStore.loadThread — conversation-view depth', () => {
 	it('fetches the thread and sorts messages oldest→newest into threadEmails', async () => {
 		threadGet.mockResolvedValue([{ id: 't1', emailIds: ['a', 'b', 'c'] }]);

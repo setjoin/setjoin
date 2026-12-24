@@ -853,6 +853,21 @@ describe('Approvals App', () => {
 		expect(postCalls).toBe(1);
 	});
 
+	it('shows one task-specific H1 while personal approvals load', async () => {
+		vi.useRealTimers();
+		vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+		renderApprovalsPage();
+		await waitFor(() => expect(fetch).toHaveBeenCalled());
+		expect(screen.getByRole('heading', { level: 1, name: t('app.approvals') })).toBeInTheDocument();
+	});
+
+	it('shows one task-specific H1 for empty personal approvals', async () => {
+		mockFetch({ pendingForMe: [] });
+		renderApprovalsPage();
+		await waitFor(() => expect(screen.getByText(t('approvals.empty.pending_title'))).toBeInTheDocument());
+		expect(screen.getByRole('heading', { level: 1, name: t('app.approvals') })).toBeInTheDocument();
+	});
+
 	it('reports an uncertain decision outside its detail, preserves the draft, and reconciles only through Check queue', async () => {
 		vi.useRealTimers();
 		const first = { ...PENDING_ROW, subject: 'Release external customer mail' };
@@ -1398,4 +1413,14 @@ describe('Approvals App', () => {
 		expect(await screen.findByRole('button', { name: t('approvals.retry') })).toBeInTheDocument();
 	});
 
+
+	it('keeps one task-specific H1 when personal approvals fail to load', async () => {
+		vi.useRealTimers();
+		vi.stubGlobal('fetch', vi.fn(async () =>
+			Response.json({ code: 'BZ500', detail: 'Synthetic approvals service failure' }, { status: 500 })
+		));
+		renderApprovalsPage();
+		expect(await screen.findByText(t('approvals.error.load'))).toBeInTheDocument();
+		expect(screen.getByRole('heading', { level: 1, name: t('app.approvals') })).toBeInTheDocument();
+	});
 });

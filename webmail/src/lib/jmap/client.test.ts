@@ -944,6 +944,33 @@ describe('jmap client', () => {
 			const result = await emailQuery({ inMailbox: 'inbox' }, null, 20);
 			expect(result.ids).toEqual(['e1', 'e2']);
 		});
+
+		it('keeps the query state of an ordinary list page so paging can detect a moved population', async () => {
+			const mockFetch = vi.fn()
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ apiUrl: '/jmap', accounts: { u1: {} }, primaryAccounts: {} })
+				})
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({
+						methodResponses: [
+							[
+								'Email/query',
+								{ accountId: 'u1', ids: ['e1'], total: 1, position: 0, state: 'q1' },
+								'0'
+							]
+						]
+					})
+				});
+			vi.stubGlobal('fetch', mockFetch);
+
+			await loadSession();
+			const result = await emailQuery({ inMailbox: 'inbox' }, null, 20);
+			expect(result).toEqual({ ids: ['e1'], total: 1, position: 0, queryState: 'q1' });
+		});
 	});
 
 	describe('calendarGet', () => {

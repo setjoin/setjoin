@@ -6,6 +6,7 @@ import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svel
 import { tasks, viewMode, searchText, statusFilter } from '$lib/stores/tasks';
 import { reset as resetTaskLists, listTasks } from '$lib/stores/taskLists';
 import { toasts, clearToasts } from '$lib/components/ui';
+import { setLocale } from '$lib/i18n';
 import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 import { TasksActionCoordinator } from '$lib/tasks/actionCoordinator.svelte';
 import TasksPage from './tasks/+page.svelte';
@@ -15,6 +16,18 @@ function createControlledPromise() {
 	let reject!: (reason?: unknown) => void;
 	const promise = new Promise<any>((res, rej) => { resolve = res; reject = rej; });
 	return { promise, resolve, reject };
+}
+
+function taskSetUpdates() {
+	return vi.mocked(globalThis.fetch).mock.calls.flatMap(([, init]) => {
+		const raw = init?.body;
+		if (typeof raw !== 'string') return [];
+		const body = JSON.parse(raw) as { methodCalls?: Array<[string, { update?: Record<string, unknown> }, string]> };
+		return (body.methodCalls ?? [])
+			.filter(([name]) => name === 'Task/set')
+			.map(([, args]) => args.update)
+			.filter(Boolean);
+	});
 }
 
 describe('Tasks Page - Loading States', () => {

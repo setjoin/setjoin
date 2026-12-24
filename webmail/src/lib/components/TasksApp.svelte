@@ -1975,15 +1975,15 @@
 												{#if prog.total > 0}
 													<span class="subtask-count">{t('tasks.subtasks_progress', { done: String(prog.done), total: String(prog.total) })}</span>
 												{/if}
-											{/if}
-											{#if checklistProgress(task).total > 0}
-												{@const clp = checklistProgress(task)}
-												<span class="checklist-badge">
-													<Icon name="SquareCheck" size={12} />
-													{t('tasks.checklist_progress', { done: String(clp.done), total: String(clp.total) })}
-												</span>
-											{/if}
-										</div>
+												{#if checklistProgress(task).total > 0}
+													{@const clp = checklistProgress(task)}
+													<span class="checklist-badge">
+														<Icon name="SquareCheck" size={12} />
+														{t('tasks.checklist_progress', { done: String(clp.done), total: String(clp.total) })}
+													</span>
+												{/if}
+											</span>
+										</button>
 										{#if task.description}
 											<div class="list-desc">{task.description.slice(0, 60)}{task.description.length > 60 ? '...' : ''}</div>
 										{/if}
@@ -2905,6 +2905,19 @@
 
 	.list-row:hover {
 		background: var(--surface-hover);
+	}
+
+	.list-title-btn {
+		display: inline-flex;
+		align-items: center;
+		max-width: 100%;
+		padding: 0;
+		border: 0;
+		background: none;
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
 	}
 
 	.list-title {

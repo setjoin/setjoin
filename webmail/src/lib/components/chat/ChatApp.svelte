@@ -707,6 +707,7 @@
 </script>
 
 <div class="chat-app">
+	<h1 class="sr-only">{t('app.chat')}</h1>
 	{#if !dialog && busy}
 		<div class="chat-app__banner" role="status">{t('common.loading')}</div>
 	{:else if !dialog && recheck}

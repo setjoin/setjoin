@@ -79,6 +79,15 @@ describe('admin retention workflows', () => {
 		resetStores();
 	});
 
+	it('names the page and each retention section without empty headings', async () => {
+		await renderPage();
+		expect(screen.getByRole('heading', { level: 1, name: 'Retention' })).toBeVisible();
+		for (const name of ['Log retention', 'Deleted items', 'Spam purge', 'Retention policies']) {
+			expect(inCard(name).getByRole('heading', { level: 2, name })).toBeVisible();
+		}
+		expect(screen.queryByRole('heading', { name: '' })).toBeNull();
+	});
+
 	it.each([0, '0'])('distinguishes configured off (%s) from failed reads and valid numbers', async (zero) => {
 		saved[deletedKey] = zero;
 		await renderPage();
