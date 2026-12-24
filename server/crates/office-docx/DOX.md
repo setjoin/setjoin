@@ -140,6 +140,44 @@ forged declared size cannot expand past the budget; metadata buffers are
 dropped as soon as their XML is inspected. A rebuilt package must also fit the
 package limit.
 
+## Dual-author review slice (B04 / #1025)
+
+`setjoin_office_docx::review` is a separate pure, deterministic model for
+dual-author Word review: it is **not** wired into `Document` (whose B01 package
+parser still marks comments and tracked changes read-only), the server, Drive
+or any runtime.
+
+- Threaded comments carry immutable `(author, timestamp_utc, id)` attribution,
+  multiline bodies, root-anchored text ranges, replies (which inherit the
+  thread anchor and resolved state), thread-wide resolve/reopen, and subtree
+  deletion. Comment range markers survive accept/reject; sibling comments are
+  never dropped, and a range whose text is removed collapses to an empty
+  anchor.
+- Tracked insertions (`w:ins`) and deletions (`w:del`) carry revision ids,
+  author and UTC timestamp attribution. Revision ranges must be contiguous in
+  one paragraph and disjoint-or-nested (laminar); crossing ranges are rejected
+  atomically. Inserting strictly inside an existing revision range inherits
+  its annotations, keeping nested revisions contiguous.
+- Accept/reject work per revision, per author, and for all revisions,
+  producing clean final text with no orphaned revision metadata or markers.
+  Author isolation is strict: rejecting author A's revision preserves author
+  B's disjoint revisions. Nested revisions whose text disappears are removed
+  transparently and reported in `ApplyOutcome::cascade_removed`.
+- `to_ooxml_fragments` / `from_ooxml_fragments` serialize and strictly parse
+  canonical `<w:body>` and `<w:comments>` fragments with escaped text and
+  attributes. Parsing rejects malformed XML/DTD, unknown elements/attributes,
+  duplicate ids, empty revisions, missing/duplicate/misplaced comment ranges
+  or references, reply markers/references, and unknown parents/cycles instead
+  of silently dropping revisions. Threaded metadata uses auxiliary
+  `w:parent`/`w:resolved` attributes on `w:comment`.
+
+`src/review/tests.rs` and `tests/review_b04.rs` cover validation, nested and
+crossing revisions, comment/golden fragment escaping, malformed fragment
+rejection, a two-author contract-review relay, and a fixed-seed mixed-operation
+round-trip sequence. Native Microsoft Word reopen/rendering of these review
+fragments, formatting/move revisions, and runtime wiring are **NOT** covered
+or verified.
+
 ## Verification
 
 ```text

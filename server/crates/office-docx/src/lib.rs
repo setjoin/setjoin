@@ -82,6 +82,7 @@
 mod error;
 mod model;
 mod package;
+pub mod review;
 mod save;
 mod wordml;
 
