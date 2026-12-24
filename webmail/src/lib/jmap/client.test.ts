@@ -24,6 +24,13 @@ import {
 	calendarGet,
 	addressBookGet,
 	taskGet,
+	taskQuery,
+	taskAssignedGet,
+	taskAssignedSetStatus,
+	taskActivityList,
+	taskCommentCreate,
+	taskListSet,
+	taskListMemberSet,
 	contactQuery,
 	contactGet,
 	galSearch,
@@ -52,7 +59,10 @@ import {
 	identityGet,
 	usingFor,
 	resetJmapAuthContext,
-	JmapMethodError
+	JmapMethodError,
+	taskListGet,
+	taskListTasks,
+	taskListTaskSet
 } from './client';
 
 describe('jmap client', () => {
@@ -1021,6 +1031,156 @@ describe('jmap client', () => {
 			expect(tasks[0].title).toBe('Buy milk');
 		});
 	});
+	describe('strict task verification', () => {
+		const sessionReply = {
+			ok: true,
+			status: 200,
+			json: async () => ({ apiUrl: '/jmap', accounts: { '71': { isPersonal: true } }, primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' } })
+		};
+
+		function stubJmap(methodResponses: unknown[]) {
+			const fetchMock = vi.fn()
+				.mockResolvedValueOnce(sessionReply)
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ sessionState: 's1', methodResponses })
+				});
+			vi.stubGlobal('fetch', fetchMock);
+			return fetchMock;
+		}
+
+		async function withReply<T>(methodResponses: unknown[], action: () => Promise<T>): Promise<T> {
+			resetJmapAuthContext();
+			stubJmap(methodResponses);
+			await loadSession();
+			return action();
+		}
+
+		type ReadCase = {
+			method: string;
+			invoke: () => Promise<unknown>;
+			request: Record<string, unknown>;
+			response: Record<string, unknown>;
+			bad: Record<string, unknown>;
+			expected: unknown;
+		};
+
+		const readCases: ReadCase[] = [
+			{
+				method: 'Task/get',
+				invoke: () => taskGet(['11'], { verify: true }),
+				request: { accountId: '71', ids: ['11'] },
+				response: { accountId: '71', list: [{ id: '11', title: 'Buy milk' }] },
+				bad: { accountId: '71', list: { id: '11' } },
+				expected: [{ id: '11', title: 'Buy milk' }]
+			},
+			{
+				method: 'Task/query',
+				invoke: () => taskQuery({ status: 'needs-action' }, 500, { verify: true }),
+				request: { accountId: '71', filter: { status: 'needs-action' }, limit: 500 },
+				response: { accountId: '71', ids: ['11'] },
+				bad: { accountId: '71', ids: { t1: true } },
+				expected: ['11']
+			},
+			{
+				method: 'TaskAssigned/get',
+				invoke: () => taskAssignedGet({ verify: true }),
+				request: {},
+				response: { list: [{ id: '21' }] },
+				bad: { accountId: '71', list: '21' },
+				expected: [{ id: '21' }]
+			}
+		];
+
+		it.each(readCases)('strict $method read accepts exact reply', async (c) => {
+			const fetchMock = stubJmap([[c.method, c.response, '0']]);
+			await loadSession();
+			await expect(c.invoke()).resolves.toEqual(c.expected);
+			const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+			expect(body.methodCalls).toEqual([[c.method, c.request, '0']]);
+		});
+
+		it.each(readCases)('strict $method read rejects malformed replies', async (c) => {
+			const wrongName = c.method === 'Task/get' ? 'Task/query' : 'Task/get';
+			await expect(withReply([[c.method, c.bad, '0']], c.invoke)).rejects.toThrow();
+			await expect(withReply([[wrongName, c.response, '0']], c.invoke)).rejects.toThrow();
+			await expect(withReply([[c.method, c.response, '1']], c.invoke)).rejects.toThrow();
+			await expect(withReply([[c.method, c.response, '0'], [c.method, c.response, '0']], c.invoke)).rejects.toThrow();
+			await expect(withReply([['error', { type: 'serverFail', description: 'denied' }, '0']], c.invoke)).rejects.toThrow();
+		});
+
+		type MutationInvoke = (
+			create: Parameters<typeof taskSet>[0],
+			update: Parameters<typeof taskSet>[1],
+			destroy: Parameters<typeof taskSet>[2]
+		) => Promise<unknown>;
+
+		type MutationCase = {
+			method: string;
+			scope: Record<string, string>;
+			invoke: MutationInvoke;
+		};
+
+		const mutationCases: MutationCase[] = [
+			{
+				method: 'Task/set',
+				scope: { accountId: '71' },
+				invoke: (create, update, destroy) => taskSet(create, update, destroy, { verify: true })
+			},
+			{
+				method: 'TaskList/taskSet',
+				scope: { listId: '29' },
+				invoke: (create, update, destroy) => taskListTaskSet('29', create, update, destroy, { verify: true })
+			}
+		];
+
+		// #901. jmap_task.sql and task_list_tasks.sql return decimal created
+		// IDs, numeric destroyed IDs and per-item errors in a successful HTTP response.
+		it.each(mutationCases)('strict $method accepts only the requested creation', async (c) => {
+			const create = { k1: { title: 'Restore a copy' } };
+			const action = () => c.invoke(create, null, null);
+			const created = { k1: { id: '123' } };
+			const valid = { ...c.scope, created, updated: [], destroyed: [], notCreated: {} };
+			const fetchMock = stubJmap([[c.method, valid, '0']]);
+			await loadSession();
+			await expect(action()).resolves.toMatchObject({ created });
+			const body = JSON.parse(fetchMock.mock.calls[1][1].body);
+			expect(body.methodCalls).toEqual([[c.method, { ...c.scope, create }, '0']]);
+			for (const fields of [
+				{ created: {} }, { created: { k1: {} } }, { created: { ...created, k2: { id: '124' } } },
+				{ notCreated: { k1: { type: 'invalidProperties' } } }, { destroyed: [123] }, { updated: [123] },
+				...[123, '0', '0123', '-1', '9223372036854775808'].map((id) => ({ created: { k1: { id } } })),
+			]) await expect(withReply([[c.method, { ...valid, ...fields }, '0']], action)).rejects.toThrow();
+		});
+
+		it.each(mutationCases)('strict $method binds deletion to the original ID', async (c) => {
+			const action = () => c.invoke(null, null, ['123']);
+			for (const id of [123, '123']) {
+				const valid = { ...c.scope, destroyed: [id], created: {}, notCreated: {}, updated: [], notDestroyed: {} };
+				await expect(withReply([[c.method, valid, '0']], action)).resolves.toMatchObject({ destroyed: [id] });
+			}
+			for (const fields of [
+				{}, { destroyed: [] }, { destroyed: [123, 124] }, { destroyed: [124] }, { destroyed: ['0123'] },
+				{ notDestroyed: { '123': { type: 'notFound' } } },
+				{ destroyed: [123], notDestroyed: { '123': { type: 'forbidden' } } },
+				{ destroyed: [123], created: { k1: { id: '124' } } },
+			]) await expect(withReply([[c.method, { ...c.scope, ...fields }, '0']], action)).rejects.toThrow();
+		});
+
+		it.each(mutationCases)('strict $method rejects mismatched scope and malformed envelopes', async (c) => {
+			const valid = { ...c.scope, destroyed: [123] };
+			const wrongScope = c.method === 'Task/set' ? { accountId: '72' } : { listId: '30' };
+			const wrongName = c.method === 'Task/set' ? 'TaskList/taskSet' : 'Task/set';
+			const action = () => c.invoke(null, null, ['123']);
+			await expect(withReply([[c.method, { ...wrongScope, destroyed: [123] }, '0']], action)).rejects.toThrow();
+			await expect(withReply([[wrongName, valid, '0']], action)).rejects.toThrow();
+			await expect(withReply([[c.method, valid, '1']], action)).rejects.toThrow();
+			await expect(withReply([[c.method, valid, '0'], [c.method, valid, '0']], action)).rejects.toThrow();
+			await expect(withReply([['error', { type: 'serverFail', description: 'denied' }, '0']], action)).rejects.toThrow();
+		});
+	});
+
 
 	describe('getAccountId TTL cache', () => {
 		beforeEach(() => {
@@ -1452,6 +1612,701 @@ describe('jmap client', () => {
 			const bogusScope = 'bogus' as unknown as 'this' | 'following' | 'series';
 			await expect(calendarEventSetOccurrence('1', '2026-09-11T10:00:00Z', bogusScope, {})).rejects.toThrow('scope must be');
 		});
+	});
+
+	describe('task list read response validation', () => {
+		const reply = (method: string, args: unknown) => ({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				sessionState: 's1',
+				methodResponses: [[method, args, '0']],
+			}),
+		});
+
+		const stubReply = (method: string, args: unknown) => {
+			const fetchMock = vi.fn().mockResolvedValue(reply(method, args));
+			vi.stubGlobal('fetch', fetchMock);
+			return fetchMock;
+		};
+
+		const invalidLists: Array<[string, Record<string, unknown>]> = [
+			['null', { lists: null }],
+			['absent', {}],
+			['non-array', { lists: { id: 'active-list' } }],
+		];
+
+		const invalidTaskLists: Array<[string, Record<string, unknown>]> = [
+			['null', { state: 'state-1', list: null }],
+			['absent', { state: 'state-1' }],
+			['non-array', { state: 'state-1', list: { id: 'active-task' } }],
+		];
+
+		it('taskListGet returns a verified empty list summary', async () => {
+			stubReply('TaskList/get', { lists: [] });
+			await expect(taskListGet({ verify: true })).resolves.toEqual([]);
+		});
+
+		it('taskListGet returns a single active list reply', async () => {
+			const lists = [{ id: 'active-list', name: 'Active projects' }];
+			stubReply('TaskList/get', { lists });
+			await expect(taskListGet({ verify: true })).resolves.toEqual(lists);
+		});
+
+		it.each(invalidLists)('taskListGet rejects a 200 success response with %s lists', async (_case, args) => {
+			stubReply('TaskList/get', args);
+			await expect(taskListGet({ verify: true })).rejects.toThrow();
+		});
+
+		it('taskListGet rejects an unsupported method response', async () => {
+			stubReply('error', { type: 'unknownMethod', description: 'TaskList/get is not supported' });
+			await expect(taskListGet({ verify: true })).rejects.toThrow();
+		});
+
+		it('taskListTasks returns a verified empty task list', async () => {
+			stubReply('TaskList/tasks', { state: 'state-1', list: [] });
+			await expect(taskListTasks('active-list', { verify: true })).resolves.toEqual({ state: 'state-1', list: [] });
+		});
+
+		it('taskListTasks returns a single active task reply', async () => {
+			const list = [{ id: 'active-task', title: 'Active task' }];
+			stubReply('TaskList/tasks', { state: 'state-1', list });
+			await expect(taskListTasks('active-list', { verify: true })).resolves.toEqual({ state: 'state-1', list });
+		});
+
+		it.each(invalidTaskLists)('taskListTasks rejects a 200 success response with %s list', async (_case, args) => {
+			stubReply('TaskList/tasks', args);
+			await expect(taskListTasks('active-list', { verify: true })).rejects.toThrow();
+		});
+
+		it.each([
+			[['TaskList/get', { list: [] }, '0']],
+			[['TaskList/tasks', { list: [] }, 'other']],
+			[['TaskList/tasks', { list: [] }, '0'], ['TaskList/tasks', { list: [] }, '0']],
+			[['TaskList/tasks', null, '0']],
+			[]
+		].map((responses) => ({ responses })))('does not publish a mismatched task reply $responses', async ({ responses }) => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ methodResponses: responses })));
+			await expect(taskListTasks('active-list', { verify: true })).rejects.toThrow();
+		});
+
+		it('taskListTasks rejects an unsupported method response', async () => {
+			stubReply('error', { type: 'unknownMethod', description: 'TaskList/tasks is not supported' });
+			await expect(taskListTasks('active-list', { verify: true })).rejects.toThrow();
+		});
+	});
+	describe('verified task write and read contracts', () => {
+		const reply = (method: string, args: unknown) => ({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				sessionState: 's1',
+				methodResponses: [[method, args, '0']]
+			})
+		});
+
+		const stubReply = (method: string, args: unknown) => {
+			const fetchMock = vi.fn().mockResolvedValue(reply(method, args));
+			vi.stubGlobal('fetch', fetchMock);
+			return fetchMock;
+		};
+
+		const deferredFetch = (response: unknown) => {
+			let markStarted!: () => void;
+			let releaseResponse!: () => void;
+			const started = new Promise<void>((resolve) => {
+				markStarted = resolve;
+			});
+			const fetchMock = vi.fn(() => {
+				markStarted();
+				return new Promise((resolve) => {
+					releaseResponse = () => resolve(response);
+				});
+			});
+			vi.stubGlobal('fetch', fetchMock);
+			return { started, release: () => releaseResponse() };
+		};
+
+		const withReply = async <T>(methodResponses: unknown[], action: () => Promise<T>): Promise<T> => {
+			resetJmapAuthContext();
+			const fetchMock = vi.fn()
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({
+						apiUrl: '/jmap',
+						accounts: { '71': { isPersonal: true } },
+						primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }
+					})
+				})
+				.mockResolvedValueOnce({
+					ok: true,
+					status: 200,
+					json: async () => ({ sessionState: 's1', methodResponses })
+				});
+			vi.stubGlobal('fetch', fetchMock);
+			await loadSession();
+			return action();
+		};
+
+		const guardedTaskOperations: Array<[string, () => Promise<unknown>]> = [
+			['Task/get', () => taskGet(['42'], { verify: true })],
+			['Task/query', () => taskQuery({}, 10, { verify: true })],
+			['TaskList/get', () => taskListGet({ verify: true })],
+			['TaskList/tasks', () => taskListTasks('list-1', { verify: true })],
+			['TaskAssigned/get', () => taskAssignedGet({ verify: true })],
+			['TaskAssigned/setStatus', () => taskAssignedSetStatus('42', 'completed')],
+			['TaskComment/get', () => taskActivityList('42')],
+			['TaskComment/set', () => taskCommentCreate('42', 'Note')],
+			['TaskList/set', () => taskListSet(null, { '20': { name: 'Schedule' } }, null)],
+			['TaskListMember/set', () => taskListMemberSet('20', [], ['7'])],
+			['Task/set update', () => taskSet(null, { '42': { title: 'edit' } }, null)],
+			['TaskList/taskSet update', () => taskListTaskSet('list-1', null, { '42': { title: 'edit' } }, null)],
+			['Task/set', () => taskSet({ c1: { title: 'copy' } }, null, null, { verify: true })],
+			['TaskList/taskSet', () => taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true })]
+		];
+
+		it('taskSet accepts null unused set sections and preserves the created task identity', async () => {
+			const created = { c1: { id: '9223372036854775807' } };
+			stubReply('Task/set', {
+				created,
+				updated: null,
+				notUpdated: null,
+				notCreated: null,
+				destroyed: null,
+				notDestroyed: null
+			});
+			const out = await taskSet({ c1: { title: 'copy' } }, null, null, { verify: true });
+			expect(out.created).toEqual(created);
+		});
+
+		it('taskListTaskSet accepts null unused set sections and preserves the created task identity', async () => {
+			const created = { c1: { id: '9223372036854775807' } };
+			stubReply('TaskList/taskSet', {
+				listId: 'list-1',
+				created,
+				updated: null,
+				notUpdated: null,
+				notCreated: null,
+				destroyed: null,
+				notDestroyed: null
+			});
+			const out = await taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true });
+			expect(out.created).toEqual(created);
+		});
+
+		it('taskSet rejects a null used set section', async () => {
+			stubReply('Task/set', { created: null });
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskListTaskSet rejects a null used set section', async () => {
+			stubReply('TaskList/taskSet', { listId: 'list-1', destroyed: null });
+			await expect(taskListTaskSet('list-1', null, null, ['42'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskSet rejects a populated unused set section', async () => {
+			stubReply('Task/set', {
+				created: { c1: { id: '101' } },
+				notCreated: { c1: { type: 'serverFail' } }
+			});
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskListTaskSet rejects a populated unused set section', async () => {
+			stubReply('TaskList/taskSet', {
+				listId: 'list-1',
+				created: { c1: { id: '101' } },
+				destroyed: ['42']
+			});
+			await expect(taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskSet rejects create responses that do not preserve exact identity', async () => {
+			for (const created of [
+				{ other: { id: '101' } },
+				{ c1: { id: '0101' } },
+				{ c1: { id: '101' }, c2: { id: '102' } }
+			]) {
+				stubReply('Task/set', { created });
+				await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+					.rejects.toThrow('Unconfirmed task operation');
+			}
+		});
+
+		it('taskSet destroys only the exact requested task identity', async () => {
+			stubReply('Task/set', { destroyed: [42] });
+			const out = await taskSet(null, null, ['42'], { verify: true });
+			expect(out.destroyed).toEqual([42]);
+
+			stubReply('Task/set', { destroyed: [43] });
+			await expect(taskSet(null, null, ['42'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+
+			stubReply('Task/set', { destroyed: [9007199254740992] });
+			await expect(taskSet(null, null, ['9007199254740992'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskListTaskSet destroys only the exact requested task identity', async () => {
+			stubReply('TaskList/taskSet', { listId: 'list-1', destroyed: ['42'] });
+			const out = await taskListTaskSet('list-1', null, null, ['42'], { verify: true });
+			expect(out.destroyed).toEqual(['42']);
+
+			stubReply('TaskList/taskSet', { listId: 'list-1', destroyed: [43] });
+			await expect(taskListTaskSet('list-1', null, null, ['42'], { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('taskSet preserves the current personal mailbox identity and rejects another mailbox', async () => {
+			const created = { c1: { id: '101' } };
+			const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+				if (init?.method === 'POST') {
+					return reply('Task/set', { accountId: 'u1', created });
+				}
+				return {
+					ok: true,
+					status: 200,
+					json: async () => ({
+						apiUrl: '/jmap',
+						accounts: { u1: { name: 'Alice' } },
+						primaryAccounts: { 'urn:ietf:params:jmap:mail': 'u1' }
+					})
+				};
+			});
+			vi.stubGlobal('fetch', fetchMock);
+			await expect(getAccountId()).resolves.toBe('u1');
+			const out = await taskSet({ c1: { title: 'copy' } }, null, null, { verify: true });
+			expect(out.created).toEqual(created);
+
+			stubReply('Task/set', { accountId: 'u2', created });
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Mismatched task scope');
+		});
+
+		it('taskListTaskSet rejects a response echoed for another list', async () => {
+			stubReply('TaskList/taskSet', { listId: 'list-2', created: { c1: { id: '101' } } });
+			await expect(taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Mismatched task scope');
+		});
+
+		it.each(guardedTaskOperations)('suppresses a 403 device block after auth retirement for %s', async (_method, start) => {
+			deviceBlock.set({ blocked: false });
+			const body = { title: 'Forbidden', status: 403, code: 'BZ095' };
+			const { started, release } = deferredFetch({
+				ok: false,
+				status: 403,
+				headers: { get: () => null },
+				clone: () => ({ json: async () => body }),
+				json: async () => body
+			});
+			const pending = start();
+			await started;
+			resetJmapAuthContext();
+			release();
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Request cancelled' });
+			expect(get(deviceBlock)).toEqual({ blocked: false });
+			deviceBlock.set({ blocked: false });
+		});
+
+		it.each(guardedTaskOperations)('suppresses a stale 401 redirect after auth retirement for %s', async (_method, start) => {
+			sessionStorage.clear();
+			window.location.href = '/tasks';
+			const { started, release } = deferredFetch({ ok: false, status: 401 });
+			const pending = start();
+			await started;
+			resetJmapAuthContext();
+			release();
+			await expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Request cancelled' });
+			expect(window.location.href).toBe('/tasks');
+			expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+			sessionStorage.clear();
+		});
+
+		const legitimateRestores: Array<[string, () => Promise<unknown>, unknown]> = [
+			[
+				'Task/set',
+				() => taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }),
+				reply('Task/set', { created: { c1: { id: '101' } } })
+			],
+			[
+				'TaskList/taskSet',
+				() => taskListTaskSet('list-1', { c1: { title: 'copy' } }, null, null, { verify: true }),
+				reply('TaskList/taskSet', { listId: 'list-1', created: { c1: { id: '101' } } })
+			]
+		];
+
+		it.each(legitimateRestores)('keeps a legitimate verified %s copy restore after leaving Tasks while auth remains current', async (_method, start, response) => {
+			window.location.href = '/tasks';
+			const { started, release } = deferredFetch(response);
+			const pending = start();
+			await started;
+			window.location.href = '/mail';
+			release();
+			await expect(pending).resolves.toMatchObject({ created: { c1: { id: '101' } } });
+		});
+
+		it('taskGet verifies the task list response', async () => {
+			const list = [{ id: '1', title: 'One' }];
+			stubReply('Task/get', { list });
+			await expect(taskGet(['1'], { verify: true })).resolves.toEqual(list);
+			stubReply('Task/get', { list: null });
+			await expect(taskGet(['1'], { verify: true })).rejects.toThrow();
+		});
+
+		it('taskQuery verifies the task id response', async () => {
+			stubReply('Task/query', { ids: ['1', '2'], total: 2 });
+			await expect(taskQuery({}, 10, { verify: true })).resolves.toEqual(['1', '2']);
+			stubReply('Task/query', { ids: null });
+			await expect(taskQuery({}, 10, { verify: true })).rejects.toThrow();
+		});
+
+		it('taskAssignedGet verifies the assigned task list response', async () => {
+			const list = [{ id: '1', status: 'todo' }];
+			stubReply('TaskAssigned/get', { list });
+			await expect(taskAssignedGet({ verify: true })).resolves.toEqual(list);
+			stubReply('TaskAssigned/get', { list: null });
+			await expect(taskAssignedGet({ verify: true })).rejects.toThrow();
+		});
+
+		it('taskListGet verifies the list summary response and rejects a mismatched call id', async () => {
+			const lists = [{ id: 'list-1', name: 'Team' }];
+			stubReply('TaskList/get', { lists });
+			await expect(taskListGet({ verify: true })).resolves.toEqual(lists);
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+				methodResponses: [['TaskList/get', { lists: [] }, 'other']]
+			})));
+			await expect(taskListGet({ verify: true })).rejects.toThrow();
+		});
+
+		it('taskListTasks verifies the task list response', async () => {
+			const list = [{ id: '1', title: 'One' }];
+			stubReply('TaskList/tasks', { state: 'state-1', list });
+			await expect(taskListTasks('list-1', { verify: true })).resolves.toEqual({ state: 'state-1', list });
+			stubReply('TaskList/tasks', { state: 'state-1', list: null });
+			await expect(taskListTasks('list-1', { verify: true })).rejects.toThrow();
+		});
+
+		it('taskSet allows a personal update without verify', async () => {
+			const response = { accountId: null, updated: { t1: null } };
+			const fetchMock = stubReply('Task/set', response);
+			const out = await taskSet(null, { t1: { title: 'Personal update' } }, null);
+			expect(out.updated).toEqual({ t1: null });
+			const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+			expect(body.methodCalls[0][1]).toEqual({
+				accountId: null,
+				update: { t1: { title: 'Personal update' } }
+			});
+		});
+
+		it('taskListTaskSet allows a list update without verify', async () => {
+			const response = { listId: 'list-1', updated: { t1: null } };
+			const fetchMock = stubReply('TaskList/taskSet', response);
+			const out = await taskListTaskSet('list-1', null, { t1: { title: 'List update' } }, null);
+			expect(out.updated).toEqual({ t1: null });
+			const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+			expect(body.methodCalls[0][1]).toEqual({
+				listId: 'list-1',
+				update: { t1: { title: 'List update' } }
+			});
+		});
+
+		it('verified task writes reject empty, mixed and batched commands before sending a request', async () => {
+			const fetchMock = vi.fn();
+			vi.stubGlobal('fetch', fetchMock);
+			await expect(taskSet(null, { t1: { title: 'one' }, t2: { title: 'two' } }, null, { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			await expect(taskSet(null, { t1: { title: 'one' } }, ['42'], { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			await expect(taskSet({ k1: { title: 'new' } }, { '42': { title: 'one' } }, null, { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			await expect(taskSet(null, null, null, { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			await expect(taskListTaskSet('list-1', null, { t1: { title: 'one' }, t2: { title: 'two' } }, null, { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			await expect(taskListTaskSet('list-1', null, null, ['42', '43'], { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			await expect(taskListTaskSet('list-1', null, null, null, { verify: true }))
+				.rejects.toThrow('Expected one task command');
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it('verified task updates accept only the exact requested task identity', async () => {
+			stubReply('Task/set', { updated: [42] });
+			await expect(taskSet(null, { '42': { status: 'completed' } }, null, { verify: true }))
+				.resolves.toMatchObject({ updated: [42] });
+			stubReply('Task/set', { updated: ['42'] });
+			await expect(taskSet(null, { '42': { title: 'edited' } }, null, { verify: true }))
+				.resolves.toBeTruthy();
+			stubReply('TaskList/taskSet', { listId: 'list-1', updated: [42] });
+			await expect(taskListTaskSet('list-1', null, { '42': { status: 'completed' } }, null, { verify: true }))
+				.resolves.toMatchObject({ updated: [42] });
+			stubReply('TaskList/taskSet', { listId: 'list-1', updated: ['42'] });
+			await expect(taskListTaskSet('list-1', null, { '42': { title: 'edited' } }, null, { verify: true }))
+				.resolves.toBeTruthy();
+		});
+
+		it.each([
+			['personal missing updated', 'Task/set', { notUpdated: { '42': { type: 'invalidProperties' } } }],
+			['personal wrong identity', 'Task/set', { updated: [43] }],
+			['personal extra identity', 'Task/set', { updated: [42, 43] }],
+			['personal empty updated', 'Task/set', { updated: [] }],
+			['personal null updated', 'Task/set', { updated: null }],
+			['personal populated unused create', 'Task/set', { updated: [42], created: { c1: { id: '101' } } }],
+			['personal populated unused destroy', 'Task/set', { updated: [42], destroyed: [43] }],
+			['personal mixed notUpdated', 'Task/set', { updated: [42], notUpdated: { '43': { type: 'notFound' } } }],
+			['list missing updated', 'TaskList/taskSet', { listId: 'list-1', notUpdated: { '42': { type: 'notFound' } } }],
+			['list wrong identity', 'TaskList/taskSet', { listId: 'list-1', updated: ['43'] }],
+			['list extra identity', 'TaskList/taskSet', { listId: 'list-1', updated: ['42', '43'] }],
+			['list empty updated', 'TaskList/taskSet', { listId: 'list-1', updated: [] }],
+			['list null updated', 'TaskList/taskSet', { listId: 'list-1', updated: null }],
+			['list populated unused destroy', 'TaskList/taskSet', { listId: 'list-1', updated: ['42'], destroyed: ['43'] }],
+			['list mixed notUpdated', 'TaskList/taskSet', { listId: 'list-1', updated: ['42'], notUpdated: { '43': { type: 'notFound' } } }],
+		] as const)('verified task update rejects %s', async (_label, method, response) => {
+			stubReply(method, response);
+			const pending = method === 'Task/set'
+				? taskSet(null, { '42': { status: 'completed' } }, null, { verify: true })
+				: taskListTaskSet('list-1', null, { '42': { status: 'completed' } }, null, { verify: true });
+			await expect(pending).rejects.toThrow('Unconfirmed task operation');
+		});
+
+		it('verified task updates reject a response echoed for another scope', async () => {
+			stubReply('Task/set', { accountId: 'u2', updated: [42] });
+			await expect(taskSet(null, { '42': { status: 'completed' } }, null, { verify: true }))
+				.rejects.toThrow('Mismatched task scope');
+			stubReply('TaskList/taskSet', { listId: 'list-2', updated: ['42'] });
+			await expect(taskListTaskSet('list-1', null, { '42': { status: 'completed' } }, null, { verify: true }))
+				.rejects.toThrow('Mismatched task scope');
+		});
+
+		it('taskAssignedSetStatus requires the exact returned id and status', async () => {
+			stubReply('TaskAssigned/setStatus', { id: '42', status: 'completed' });
+			await expect(taskAssignedSetStatus('42', 'completed')).resolves.toEqual({ id: '42', status: 'completed' });
+			stubReply('TaskAssigned/setStatus', { id: 42, status: 'completed' });
+			await expect(taskAssignedSetStatus('42', 'completed')).resolves.toEqual({ id: '42', status: 'completed' });
+			for (const response of [
+				{ id: '43', status: 'completed' },
+				{ id: '42', status: 'in-progress' },
+				{ id: '42' },
+				{ status: 'completed' },
+				{ taskId: '42', status: 'completed' },
+				{},
+			]) {
+				stubReply('TaskAssigned/setStatus', response);
+				await expect(taskAssignedSetStatus('42', 'completed')).rejects.toThrow('Unconfirmed task status');
+			}
+			stubReply('error', { type: 'notFound', description: 'task not found' });
+			await expect(taskAssignedSetStatus('42', 'completed')).rejects.toThrow('task not found');
+		});
+
+		it('verified TaskList/set requires exact create, update and destroy receipts', async () => {
+			stubReply('TaskList/set', { created: { k1: { id: '41', name: 'Team' } } });
+			await expect(taskListSet({ k1: { name: 'Team' } }, null, null, { verify: true }))
+				.resolves.toMatchObject({ created: { k1: { id: '41' } } });
+			stubReply('TaskList/set', { updated: ['20'] });
+			await expect(taskListSet(null, { '20': { name: 'Renamed' } }, null, { verify: true }))
+				.resolves.toMatchObject({ updated: ['20'] });
+			stubReply('TaskList/set', { destroyed: ['20'] });
+			await expect(taskListSet(null, null, ['20'], { verify: true }))
+				.resolves.toMatchObject({ destroyed: ['20'] });
+		});
+
+		const listSetRejections: Array<[string, Record<string, unknown>]> = [
+			['create wrong key', { created: { other: { id: '41' } } }],
+			['create non-canonical id', { created: { k1: { id: '041' } } }],
+			['create rejected', { notCreated: { k1: { type: 'invalidArguments' } } }],
+			['create null used section', { created: null }],
+			['create extra unused section', { created: { k1: { id: '41' } }, updated: ['20'] }],
+			['update wrong identity', { updated: ['21'] }],
+			['update rejected', { notUpdated: { '20': { type: 'notFound' } } }],
+			['update empty', { updated: [] }],
+			['update extra unused section', { updated: ['20'], destroyed: ['21'] }],
+			['destroy wrong identity', { destroyed: ['21'] }],
+			['destroy rejected', { notDestroyed: { '20': { type: 'notFound' } } }],
+			['destroy empty', { destroyed: [] }],
+			['destroy extra unused section', { destroyed: ['20'], updated: ['21'] }],
+			['empty response', {}],
+		];
+		it.each(listSetRejections)('verified TaskList/set rejects %s', async (_label, response) => {
+			stubReply('TaskList/set', response);
+			const operation = response.created !== undefined || response.notCreated !== undefined
+				? taskListSet({ k1: { name: 'Team' } }, null, null, { verify: true })
+				: response.updated !== undefined || response.notUpdated !== undefined
+					? taskListSet(null, { '20': { name: 'Renamed' } }, null, { verify: true })
+					: response.destroyed !== undefined || response.notDestroyed !== undefined
+						? taskListSet(null, null, ['20'], { verify: true })
+						: taskListSet(null, { '20': { name: 'Renamed' } }, null, { verify: true });
+			await expect(operation).rejects.toThrow('Unconfirmed task list operation');
+		});
+
+		it('verified TaskList/set rejects empty, mixed and batched commands before sending', async () => {
+			const fetchMock = vi.fn();
+			vi.stubGlobal('fetch', fetchMock);
+			for (const operation of [
+				() => taskListSet(null, null, null, { verify: true }),
+				() => taskListSet({ k1: { name: 'new' } }, { '20': { name: 'Renamed' } }, null, { verify: true }),
+				() => taskListSet({ k1: { name: 'new' }, k2: { name: 'two' } }, null, null, { verify: true }),
+				() => taskListSet(null, { '20': { name: 'one' }, '21': { name: 'two' } }, null, { verify: true }),
+				() => taskListSet(null, null, ['20', '21'], { verify: true }),
+			]) {
+				await expect(operation()).rejects.toThrow('Expected one task list command');
+			}
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it('taskListMemberSet requires an exact roster receipt and surfaces item failures', async () => {
+			const roster = [
+				{ userId: '7', email: 'guest@example.test', displayName: 'Guest', role: 'member' },
+				{ userId: '1', email: 'owner@example.test', displayName: 'Owner', role: 'owner' }
+			];
+			const valid = { listId: '20', members: roster, notAdded: {}, notRemoved: {} };
+			await expect(withReply([['TaskListMember/set', valid, '0']],
+				() => taskListMemberSet('20', ['Guest@Example.test'], [])))
+				.resolves.toMatchObject(valid);
+			await expect(withReply([['TaskListMember/set', valid, '0']],
+				() => taskListMemberSet('20', [], ['7'])))
+				.resolves.toMatchObject(valid);
+
+			for (const responses of [
+				[['TaskListMember/set', { ...valid, listId: '21' }, '0']],
+				[['TaskList/set', valid, '0']],
+				[['TaskListMember/set', valid, '1']],
+				[['TaskListMember/set', valid, '0'], ['TaskListMember/set', valid, '0']],
+				[['error', { type: 'notFound', description: 'task list not found' }, '0']]
+			]) {
+				await expect(withReply(responses, () => taskListMemberSet('20', ['guest@example.test'], [])))
+					.rejects.toThrow();
+			}
+			for (const response of [
+				{ listId: '20', notAdded: {}, notRemoved: {} },
+				{ listId: '20', members: 'guest@example.test', notAdded: {}, notRemoved: {} },
+				{ listId: '20', members: [], notAdded: {}, notRemoved: {} },
+				{ listId: '20', members: roster, notAdded: 'invalid', notRemoved: {} }
+			]) {
+				await expect(withReply([['TaskListMember/set', response, '0']],
+					() => taskListMemberSet('20', ['guest@example.test'], [])))
+					.rejects.toThrow('Unconfirmed task list member operation');
+			}
+			await expect(withReply([['TaskListMember/set', {
+				...valid,
+				notAdded: { 'guest@example.test': { type: 'invalidArguments', description: 'not an internal user' } }
+			}, '0']], () => taskListMemberSet('20', ['guest@example.test'], [])))
+				.rejects.toMatchObject({ name: 'JmapMethodError', message: 'not an internal user' });
+			await expect(withReply([['TaskListMember/set', {
+				...valid,
+				notRemoved: { '7': { type: 'invalidArguments', description: 'cannot remove the owner' } }
+			}, '0']], () => taskListMemberSet('20', [], ['7'])))
+				.rejects.toMatchObject({ name: 'JmapMethodError', message: 'cannot remove the owner' });
+			const fetchMock = vi.fn();
+			vi.stubGlobal('fetch', fetchMock);
+			await expect(taskListMemberSet('20', [], []))
+				.rejects.toThrow('Expected one task list member command');
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it('taskListMemberSet accepts alias and AD UPN invites resolved to the primary email', async () => {
+			const roster = [
+				{ userId: '7', email: 'guest@example.test', displayName: 'Guest', role: 'member' },
+				{ userId: '1', email: 'owner@example.test', displayName: 'Owner', role: 'owner' }
+			];
+			const valid = { listId: '20', members: roster, notAdded: {}, notRemoved: {} };
+			for (const submitted of [
+				'guest.alias@example.test',
+				'Guest@Corp.Example.test'
+			]) {
+				await expect(withReply([['TaskListMember/set', valid, '0']],
+					() => taskListMemberSet('20', [submitted], [])))
+					.resolves.toMatchObject(valid);
+			}
+		});
+
+		it.each([
+			['missing listId', { members: [{ userId: '7', email: 'guest@example.test', role: 'member' }], notAdded: {}, notRemoved: {} }],
+			['missing notAdded', { listId: '20', members: [{ userId: '7', email: 'guest@example.test', role: 'member' }], notRemoved: {} }],
+			['missing notRemoved', { listId: '20', members: [{ userId: '7', email: 'guest@example.test', role: 'member' }], notAdded: {} }],
+			['null notAdded', { listId: '20', members: [{ userId: '7', email: 'guest@example.test', role: 'member' }], notAdded: null, notRemoved: {} }],
+			['null notRemoved', { listId: '20', members: [{ userId: '7', email: 'guest@example.test', role: 'member' }], notAdded: {}, notRemoved: null }],
+			['array notAdded', { listId: '20', members: [{ userId: '7', email: 'guest@example.test', role: 'member' }], notAdded: [], notRemoved: {} }],
+			['array notRemoved', { listId: '20', members: [{ userId: '7', email: 'guest@example.test', role: 'member' }], notAdded: {}, notRemoved: [] }]
+		] as const)('taskListMemberSet rejects %s for add and remove', async (_label, response) => {
+			const invocations = [
+				() => taskListMemberSet('20', ['guest@example.test'], []),
+				() => taskListMemberSet('20', [], ['7'])
+			];
+			for (const invoke of invocations) {
+				await expect(withReply([['TaskListMember/set', response, '0']], invoke))
+					.rejects.toThrow('Unconfirmed task list member operation');
+			}
+		});
+
+		it('taskListMemberSet rejects a mismatched listId for add and remove', async () => {
+			const response = {
+				listId: '21',
+				members: [{ userId: '7', email: 'guest@example.test', role: 'member' }],
+				notAdded: {},
+				notRemoved: {}
+			};
+			await expect(withReply([['TaskListMember/set', response, '0']],
+				() => taskListMemberSet('20', ['guest@example.test'], [])))
+				.rejects.toThrow();
+			await expect(withReply([['TaskListMember/set', response, '0']],
+				() => taskListMemberSet('20', [], ['7'])))
+				.rejects.toThrow();
+		});
+
+		it.each([
+			['add', () => taskListMemberSet('20', ['guest@example.test'], [])],
+			['remove', () => taskListMemberSet('20', [], ['7'])]
+		] as const)('taskListMemberSet rejects empty and malformed members for %s', async (_label, invoke) => {
+			for (const members of [
+				[],
+				[null],
+				['guest@example.test'],
+				[{ email: 'guest@example.test', role: 'member' }],
+				[{ userId: '0', email: 'guest@example.test', role: 'member' }],
+				[{ userId: 'bad', email: 'guest@example.test', role: 'member' }],
+				[{ userId: '7', email: '   ', role: 'member' }],
+				[{ userId: '7', role: 'member' }],
+				[{ userId: '7', email: 'guest@example.test', role: 'admin' }],
+				[{ userId: '7', email: 'guest@example.test' }]
+			]) {
+				await expect(withReply([['TaskListMember/set', { listId: '20', members, notAdded: {}, notRemoved: {} }, '0']], invoke))
+					.rejects.toThrow('Unconfirmed task list member operation');
+			}
+		});
+
+		it('taskCommentCreate requires a canonical activity id receipt', async () => {
+			await expect(withReply([['TaskComment/set', { id: '42' }, '0']],
+				() => taskCommentCreate('11', 'Looks good')))
+				.resolves.toBeUndefined();
+			await expect(withReply([['TaskComment/set', { id: 42 }, '0']],
+				() => taskCommentCreate('11', 'Looks good')))
+				.resolves.toBeUndefined();
+			await expect(withReply([['TaskComment/set', {
+				id: '42',
+				notCreated: { c1: { type: 'invalidArguments' } }
+			}, '0']], () => taskCommentCreate('11', 'Looks good')))
+				.rejects.toThrow('Unconfirmed task comment operation');
+			for (const response of [{}, { id: '' }, { id: '0' }, { id: '042' }, { id: 'bad' }, { id: '9223372036854775808' }]) {
+				await expect(withReply([['TaskComment/set', response, '0']],
+					() => taskCommentCreate('11', 'Looks good')))
+					.rejects.toThrow('Unconfirmed task comment operation');
+			}
+			for (const responses of [
+				[['TaskComment/get', { id: '42' }, '0']],
+				[['TaskComment/set', { id: '42' }, '1']],
+				[['TaskComment/set', { id: '42' }, '0'], ['TaskComment/set', { id: '42' }, '0']],
+				[['error', { type: 'notFound', description: 'task not found' }, '0']]
+			]) {
+				await expect(withReply(responses, () => taskCommentCreate('11', 'Looks good')))
+					.rejects.toThrow();
+			}
+		});
+
 	});
 });
 

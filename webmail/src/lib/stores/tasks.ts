@@ -1,4 +1,5 @@
 import { writable } from 'svelte/store';
+import { localeCode, t } from '$lib/i18n';
 import { taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
 import type { Task, JmapMethodResponse } from '$lib/types/jmap';
 
@@ -6,6 +7,12 @@ export const tasks = writable<Task[]>([]);
 export const viewMode = writable<'kanban' | 'list'>('kanban');
 export const searchText = writable<string>('');
 export const statusFilter = writable<string | null>(null);
+
+export function isTaskAccessLoss(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false;
+	return ('status' in error && (error.status === 401 || error.status === 403)) ||
+		('jmapType' in error && error.jmapType === 'forbidden');
+}
 
 export function reset() {
 	tasksLoadSeq += 1;
@@ -39,9 +46,9 @@ export async function fetchTasks(
 	await loadSession();
 	if (isCurrent && !isCurrent()) return [];
 	const f = filter || {};
-	const ids = await taskQuery(f, 500);
+	const ids = await taskQuery(f, 500, { verify: true });
 	if (isCurrent && !isCurrent()) return [];
-	const list = ids && ids.length > 0 ? (await taskGet(ids)) || [] : [];
+	const list = ids.length > 0 ? await taskGet(ids, { verify: true }) : [];
 	if (isCurrent && !isCurrent()) return [];
 	return list;
 }
@@ -49,32 +56,39 @@ export async function fetchTasks(
 export async function loadTasks(
 	filter?: Record<string, unknown>,
 	opts?: LoadTasksOptions
-): Promise<void> {
+): Promise<boolean> {
 	const seq = ++tasksLoadSeq;
 	const stillCurrent = () =>
 		seq === tasksLoadSeq &&
 		!opts?.signal?.aborted &&
 		(opts?.isCurrent ? opts.isCurrent() : true);
-	if (!stillCurrent()) return;
-	const list = await fetchTasks(filter, stillCurrent);
-	if (!stillCurrent()) return; // superseded by a newer load, aborted, or caller unmounted
-	tasks.set(list);
+	if (!stillCurrent()) return false;
+	try {
+		const list = await fetchTasks(filter, stillCurrent);
+		if (!stillCurrent()) return false;
+		tasks.set(list);
+		return true;
+	} catch (error) {
+		if (!stillCurrent()) return false;
+		if (isTaskAccessLoss(error)) tasks.set([]);
+		throw error;
+	}
 }
 
 export async function createTask(taskData: Partial<Task>): Promise<string | undefined> {
 	await loadSession();
-	const result = (await taskSet({ k1: taskData as Task }, null, null)) as JmapMethodResponse;
+	const result = (await taskSet({ k1: taskData as Task }, null, null, { verify: true })) as JmapMethodResponse;
 	return result.created?.k1?.id;
 }
 
 export async function updateTask(id: string, patch: Partial<Task>): Promise<void> {
 	await loadSession();
-	await taskSet(null, { [id]: patch }, null);
+	await taskSet(null, { [id]: patch }, null, { verify: true });
 }
 
 export async function deleteTask(id: string): Promise<void> {
 	await loadSession();
-	await taskSet(null, null, [id]);
+	await taskSet(null, null, [id], { verify: true });
 }
 
 /**
@@ -109,10 +123,10 @@ export function groupByStatus(taskList: Task[]): Record<string, Task[]> {
 
 export function priorityLabel(p: number): string {
 	switch (p) {
-		case 9: return 'High';
-		case 5: return 'Medium';
-		case 1: return 'Low';
-		default: return 'None';
+		case 9: return t('tasks.board.priorityHigh');
+		case 5: return t('tasks.board.priorityMedium');
+		case 1: return t('tasks.board.priorityLow');
+		default: return t('tasks.board.priorityNone');
 	}
 }
 
@@ -127,10 +141,10 @@ export function priorityColor(p: number): string {
 
 export function statusLabel(s: string): string {
 	switch (s) {
-		case 'needs-action': return 'To Do';
-		case 'in-progress': return 'In Progress';
-		case 'completed': return 'Done';
-		case 'cancelled': return 'Cancelled';
+		case 'needs-action': return t('tasks.board.needsAction');
+		case 'in-progress': return t('tasks.board.inProgress');
+		case 'completed': return t('tasks.board.completed');
+		case 'cancelled': return t('tasks.board.cancelled');
 		default: return s;
 	}
 }
@@ -139,7 +153,7 @@ export function formatDateShort(d?: string): string {
 	if (!d) return '';
 	const date = new Date(d);
 	if (isNaN(date.getTime())) return '';
-	return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+	return date.toLocaleDateString(localeCode(), { month: 'short', day: 'numeric' });
 }
 
 export function isOverdue(d?: string): boolean {

@@ -2,6 +2,8 @@
 
 <script lang="ts">
 	import { onMount, onDestroy, tick } from 'svelte';
+	import { get } from 'svelte/store';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 
 	import { loadSession, galSearch, taskActivityList, taskCommentCreate } from '$lib/jmap/client';
@@ -14,15 +16,17 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import PimShell from '$lib/components/PimShell.svelte';
 	import TaskListMembersDialog from '$lib/components/TaskListMembersDialog.svelte';
-	import { t } from '$lib/i18n';
+	import { registerEscapeLayer } from '$lib/actions/focusTrap';
+	import { listEpoch, taskLifetime } from '$lib/tasks/lifetime';
+	import { t, formatDateTime, formatNumber } from '$lib/i18n';
 	import {
-		tasks, viewMode, searchText, statusFilter,
+		tasks, viewMode, searchText, statusFilter, isTaskAccessLoss,
 		loadTasks, createTask, updateTask, deleteTask,
 		groupByStatus, priorityLabel, priorityColor, statusLabel,
 		formatDateShort, isOverdue, computeReorderSortOrder
 	} from '$lib/stores/tasks';
 	import {
-		taskLists, activeView, assignedTasks, listTasks, listLoadError,
+		taskLists, activeView, assignedTasks, listTasks, listLoadError, listViewLoading,
 		loadLists, setActiveView, createTaskList, renameTaskList, deleteTaskList,
 		createListTask, updateListTask, deleteListTask, refreshListTaskTarget,
 		setAssignedStatus, onTaskListPush
@@ -35,22 +39,39 @@
 		captureActionTarget,
 		type ActionTarget,
 	} from '$lib/tasks/actionCoordinator.svelte';
+	const uid = $props.id();
+	const assigneeListboxId = `tasks-assignee-listbox-${uid}`;
+	const mentionListboxId = `tasks-mention-listbox-${uid}`;
+	const commentEditorId = `tasks-comment-${uid}`;
+	const mentionStatusId = `${commentEditorId}-status`;
 
-	let personalLoading = $state(false);
-	const loading = $derived($activeView.kind === 'personal' && personalLoading);
+	function assigneeOptionId(index: number): string {
+		return `${assigneeListboxId}-option-${index}`;
+	}
+
+	function mentionOptionId(index: number): string {
+		return `${mentionListboxId}-option-${index}`;
+	}
+
+	// Session and list setup precede the initial personal query. Until that
+	// query settles, an empty store cannot establish an empty or filtered list.
+	let personalLoading = $state(true);
+	const loading = $derived($activeView.kind === 'personal' ? personalLoading : $listViewLoading);
 	let error = $state('');
 	let personalRefreshError = $state('');
 	let listRefreshError = $state.raw<{ listId: string; message: string } | null>(null);
 	const refreshError = $derived(
 		$activeView.kind === 'personal'
 			? personalRefreshError
-			: $activeView.kind === 'list' && listRefreshError?.listId === $activeView.listId
-				? listRefreshError.message
-				: ''
+			: $listLoadError?.listId === ($activeView.kind === 'list' ? $activeView.listId : null)
+				? parseError($listLoadError.cause).message
+				: $activeView.kind === 'list' && listRefreshError?.listId === $activeView.listId
+					? listRefreshError.message
+					: ''
 	);
 
-	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown) {
-		if (!cause || !alive || !actionTargetEquals(target, currentActionTarget())) return;
+	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown, access: number | null) {
+		if (!cause || !alive || !actionTargetEquals(target, currentActionTarget()) || !isTargetAccessible(target, access)) return;
 		const message = parseError(cause).message;
 		if (target.kind === 'personal') personalRefreshError = message;
 		else listRefreshError = { listId: target.listId, message };
@@ -87,6 +108,12 @@
 	let formServerErrorElement = $state<HTMLDivElement | null>(null);
 	let modalEpoch = 0;
 	let modalActionTarget = $state<ActionTarget | null>(null);
+	type UnsavedGuard = { surface: 'task' | 'list'; action: 'close' | 'new' };
+	let pendingUnsaved = $state.raw<UnsavedGuard | null>(null);
+	let unsavedReturnFocus = $state.raw<HTMLElement | null>(null);
+	let modalBaseline = $state('');
+	let submittedEpoch = $state<number | null>(null);
+	const modalDirty = $derived(showModal && modalMode !== 'detail' && submittedEpoch !== modalEpoch && modalBaseline !== JSON.stringify(form));
 
 	// Shared task lists (always enabled).
 	const sharedListsEnabled = true;
@@ -94,7 +121,11 @@
 	let listDialogMode = $state<'create' | 'rename'>('create');
 	let listDialogListId = $state<string | null>(null);
 	let listDialogName = $state('');
+	let listDialogBaseline = $state('');
+	const listDialogDirty = $derived(showListDialog && listDialogName !== listDialogBaseline);
 	let listDialogSaving = $state(false);
+	let listDialogEpoch = 0;
+	let listDialogError = $state('');
 	let membersDialogList = $state<TaskList | null>(null);
 
 	// Assignee GAL autocomplete (mirrors the compose recipient picker: debounced
@@ -102,6 +133,8 @@
 	let assigneeResults = $state<ContactCard[]>([]);
 	let assigneeShow = $state(false);
 	let assigneeTimer: ReturnType<typeof setTimeout> | null = null;
+	let assigneeActiveIndex = $state(-1);
+	let assigneeSearchSeq = 0;
 
 	// Activity feed / comments (QoL #17) — shown in the detail modal.
 	let activity = $state<TaskActivity[]>([]);
@@ -113,11 +146,32 @@
 	let mentionShow = $state(false);
 	let mentionTimer: ReturnType<typeof setTimeout> | null = null;
 	let mentionStart = $state(-1); // index of the '@' currently being completed
+	let mentionQuery = '';
+	let mentionActiveIndex = $state(-1);
+	let mentionSearchSeq = 0;
 	let commentTextarea = $state<HTMLTextAreaElement | null>(null);
+	const assigneeOpen = $derived(assigneeShow && assigneeResults.length > 0);
+	const mentionOpen = $derived(mentionShow && mentionResults.length > 0);
+	const mentionStatusText = $derived.by(() => {
+		if (!mentionOpen) return t('tasks.keyboard.mention_status_closed');
+		const openText = t('tasks.keyboard.mention_status_open', { count: formatNumber(mentionResults.length) });
+		const active = mentionActiveIndex >= 0 ? mentionResults[mentionActiveIndex] : undefined;
+		if (!active) return openText;
+		const name = active.displayName || active.email || active.emails?.[0]?.address || '';
+		if (!name) return openText;
+		const activeText = t('tasks.keyboard.mention_status_active', {
+			position: formatNumber(mentionActiveIndex + 1),
+			count: formatNumber(mentionResults.length),
+		});
+		return `${openText} ${activeText} ${name}`;
+	});
 
 	let mounted = $state(false);
 	let alive = true;
+	const lifetime = get(taskLifetime);
+	let retired = $state(false);
 	let tasksRefreshSeq = 0;
+	let personalAccess = 0;
 	let offTasksSync: (() => void) | null = null;
 	let listTasksInitialized = false;
 	let offListTasks: (() => void) | null = listTasks.subscribe(() => {
@@ -130,9 +184,16 @@
 		nextListRefreshSeq(listId);
 		if (listRefreshError?.listId === listId) listRefreshError = null;
 	});
-	let offListLoadError: (() => void) | null = listLoadError.subscribe((next) => {
-		if (!alive || !next) return;
-		listRefreshError = { listId: next.listId, message: parseError(next.cause).message };
+	let knownListIds = new SvelteSet<string>();
+	let offTaskLists: (() => void) | null = taskLists.subscribe((lists) => {
+		if (!alive) return;
+		const nextIds = new SvelteSet(lists.map((list) => list.id));
+		const removed: string[] = [];
+		for (const listId of knownListIds) {
+			if (!nextIds.has(listId)) removed.push(listId);
+		}
+		knownListIds = nextIds;
+		for (const listId of removed) retireListScope(listId);
 	});
 	const taskActions = new TasksActionCoordinator({
 		async create(target, data) {
@@ -204,79 +265,234 @@
 		}
 	});
 
+	const offLifetime = taskLifetime.subscribe((next) => {
+		if (next === lifetime) return;
+		retired = true;
+		alive = false;
+		tasksRefreshSeq++;
+		offTasksSync?.();
+		offTasksSync = null;
+		retireTaskModal();
+		closeListDialog();
+		pendingDeleteTask = null;
+		pendingDeleteList = null;
+		membersDialogList = null;
+		error = '';
+		personalRefreshError = '';
+		listRefreshError = null;
+	});
 	onDestroy(() => {
+		offLifetime();
 		alive = false;
 		tasksRefreshSeq += 1;
 		offTasksSync?.();
 		offTasksSync = null;
 		offListTasks?.();
 		offListTasks = null;
-		offListLoadError?.();
-		offListLoadError = null;
+		offTaskLists?.();
+		offTaskLists = null;
 		if (assigneeTimer) clearTimeout(assigneeTimer);
 		if (mentionTimer) clearTimeout(mentionTimer);
+		assigneeSearchSeq += 1;
+		mentionSearchSeq += 1;
 	});
 
 	// ── Activity feed + comments (QoL #17) ──
 	async function loadActivity(taskId: string) {
+		const epoch = modalEpoch;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const target = modalActionTarget;
+		const targetAccess = target ? captureTargetAccess(target) : null;
+		const isCurrent = () =>
+			alive && showModal && modalMode === 'detail' && modalEpoch === epoch &&
+			editingTask?.id === taskId && !coordinator.disposed && coordinator.sessionGeneration === generation &&
+			(!target || isTargetAccessible(target, targetAccess));
 		activityLoading = true;
 		try {
-			activity = await taskActivityList(taskId);
+			const next = await taskActivityList(taskId);
+			if (!isCurrent()) return;
+			activity = next;
 		} catch (e) {
+			if (!isCurrent()) return;
 			error = parseError(e).message;
 		} finally {
-			activityLoading = false;
+			if (alive && (modalEpoch === epoch || !showModal)) activityLoading = false;
 		}
 	}
 
 	// '@'-mention: reuse the same debounced galSearch the assignee picker uses,
 	// with a caret-position trigger over the plain-text comment box (ponytail:
 	// no TipTap Mention — that's coupled to the rich compose editor).
-	function onCommentInput(e: Event) {
-		const ta = e.currentTarget as HTMLTextAreaElement;
-		commentTextarea = ta; // captured for caret math in pickMention (no bind:this on the primitive)
-		commentBody = ta.value;
-		const caret = ta.selectionStart ?? commentBody.length;
-		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
-		if (!m) { mentionShow = false; mentionStart = -1; return; }
-		mentionStart = caret - m[1].length - 1;
-		const q = m[1];
+	function closeMentionSuggestions() {
 		if (mentionTimer) clearTimeout(mentionTimer);
-		if (q.length < 1) { mentionResults = []; mentionShow = false; return; }
+		mentionTimer = null;
+		mentionSearchSeq += 1;
+		mentionShow = false;
+		mentionResults = [];
+		mentionActiveIndex = -1;
+		mentionQuery = '';
+		mentionStart = -1;
+	}
+
+	function mentionCaretMatches(ta: HTMLTextAreaElement): boolean {
+		if (mentionStart < 0) return false;
+		const caret = ta.selectionStart;
+		if (caret !== mentionStart + mentionQuery.length + 1) return false;
+		const m = /(?:^|\s)@([^\s@]*)$/.exec(ta.value.slice(0, caret));
+		return !!m && m[1] === mentionQuery && caret - m[1].length - 1 === mentionStart;
+	}
+
+	function onMentionCaretMove(e: Event & { currentTarget: EventTarget & HTMLTextAreaElement }) {
+		if (mentionStart < 0) return;
+		if (!mentionCaretMatches(e.currentTarget)) closeMentionSuggestions();
+	}
+
+	function scheduleMentionSearch(q: string, epoch: number, taskId: string | undefined) {
+		if (mentionTimer) clearTimeout(mentionTimer);
+		const seq = ++mentionSearchSeq;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
 		mentionTimer = setTimeout(async () => {
+			mentionTimer = null;
+			const current = () =>
+				alive && seq === mentionSearchSeq && showModal && modalMode === 'detail' &&
+				modalEpoch === epoch && editingTask?.id === taskId &&
+				!coordinator.disposed && coordinator.sessionGeneration === generation &&
+				commentTextarea !== null && mentionCaretMatches(commentTextarea);
+			if (!current()) return;
 			try {
-				mentionResults = await galSearch(q, 8);
-				mentionShow = mentionResults.length > 0;
+				const results = await galSearch(q, 8);
+				if (!current()) return;
+				mentionResults = results;
+				mentionActiveIndex = -1;
+				mentionShow = results.length > 0;
 			} catch {
+				if (!current()) return;
 				mentionResults = [];
+				mentionActiveIndex = -1;
 				mentionShow = false;
 			}
 		}, 200);
 	}
 
+	function onCommentInput(e: Event & { currentTarget: EventTarget & HTMLTextAreaElement }) {
+		const ta = e.currentTarget;
+		commentTextarea = ta; // captured for caret math in pickMention
+		commentBody = ta.value;
+		const caret = ta.selectionStart ?? commentBody.length;
+		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
+		closeMentionSuggestions();
+		if (!m) return;
+		mentionStart = caret - m[1].length - 1;
+		mentionQuery = m[1];
+		if (m[1].length < 1) return;
+		scheduleMentionSearch(m[1], modalEpoch, editingTask?.id);
+	}
+
+	function toggleMentionSuggestions() {
+		if (mentionOpen) {
+			closeMentionSuggestions();
+			return;
+		}
+		const ta = commentTextarea;
+		if (!ta) return;
+		ta.focus();
+		const caret = ta.selectionStart ?? commentBody.length;
+		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
+		if (!m || m[1].length < 1) return;
+		mentionStart = caret - m[1].length - 1;
+		mentionQuery = m[1];
+		scheduleMentionSearch(m[1], modalEpoch, editingTask?.id);
+	}
+
+	function onMentionKeydown(e: KeyboardEvent) {
+		if (!mentionOpen || e.isComposing || e.key === 'Process') return;
+		const count = mentionResults.length;
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			closeMentionSuggestions();
+			return;
+		}
+		if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+		if (!commentTextarea || !mentionCaretMatches(commentTextarea)) {
+			closeMentionSuggestions();
+			return;
+		}
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			e.stopPropagation();
+			mentionActiveIndex = mentionActiveIndex < 0 ? 0 : (mentionActiveIndex + 1) % count;
+		} else if (e.key === 'ArrowUp') {
+			e.preventDefault();
+			e.stopPropagation();
+			mentionActiveIndex = mentionActiveIndex <= 0 ? count - 1 : mentionActiveIndex - 1;
+		} else if (e.key === 'Enter') {
+			e.preventDefault();
+			e.stopPropagation();
+			const index = mentionActiveIndex >= 0 ? mentionActiveIndex : 0;
+			const c = mentionResults[index];
+			if (c) pickMention(c);
+		}
+	}
+
 	function pickMention(c: ContactCard) {
 		const addr = c.email || c.emails?.[0]?.address || '';
-		if (!addr || mentionStart < 0) return;
+		const ta = commentTextarea;
+		if (!addr) return;
+		if (mentionStart < 0 || !ta || !mentionCaretMatches(ta)) {
+			closeMentionSuggestions();
+			return;
+		}
 		const name = c.displayName || addr;
-		const caret = commentTextarea?.selectionStart ?? commentBody.length;
-		commentBody = commentBody.slice(0, mentionStart) + '@' + name + ' ' + commentBody.slice(caret);
+		const caret = ta.selectionStart ?? commentBody.length;
+		const start = mentionStart;
+		const nextBody = commentBody.slice(0, start) + '@' + name + ' ' + commentBody.slice(caret);
+		const nextCaret = start + name.length + 2;
+		commentBody = nextBody;
 		if (!commentMentions.includes(addr)) commentMentions = [...commentMentions, addr];
-		mentionShow = false; mentionResults = []; mentionStart = -1;
+		closeMentionSuggestions();
+		void tick().then(() => {
+			if (!alive || !showModal || modalMode !== 'detail' || !commentTextarea?.isConnected) return;
+			if (commentTextarea.value !== nextBody) return;
+			commentTextarea.focus();
+			const pos = Math.min(nextCaret, nextBody.length);
+			commentTextarea.setSelectionRange(pos, pos);
+		});
 	}
+
+	$effect(() => {
+		if (!mentionOpen) return;
+		return registerEscapeLayer(closeMentionSuggestions);
+	});
 
 	async function submitComment() {
 		const body = commentBody.trim();
 		if (!body || commentSaving || !editingTask) return;
+		const taskId = editingTask.id;
+		const epoch = modalEpoch;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const target = modalActionTarget;
+		const targetAccess = target ? captureTargetAccess(target) : null;
+		const isCurrent = () =>
+			alive && showModal && modalMode === 'detail' && modalEpoch === epoch &&
+			editingTask?.id === taskId && !coordinator.disposed && coordinator.sessionGeneration === generation &&
+			(!target || isTargetAccessible(target, targetAccess));
 		commentSaving = true;
 		try {
-			await taskCommentCreate(editingTask.id, body, commentMentions);
+			await taskCommentCreate(taskId, body, commentMentions);
+			if (!isCurrent()) return;
 			commentBody = '';
 			commentMentions = [];
-			await loadActivity(editingTask.id);
+			closeMentionSuggestions();
+			await loadActivity(taskId);
 		} catch (e) {
+			if (!isCurrent()) return;
 			error = parseError(e).message;
 		} finally {
-			commentSaving = false;
+			if (alive && (modalEpoch === epoch || !showModal)) commentSaving = false;
 		}
 	}
 
@@ -292,21 +508,73 @@
 		return '';
 	}
 
-	function onAssigneeInput(val: string) {
-		form.assignee = val;
-		form.assigneeName = ''; // hand-editing the address invalidates the picked name
+	function closeAssigneeSuggestions() {
 		if (assigneeTimer) clearTimeout(assigneeTimer);
-		const q = val.trim();
-		if (q.length < 2) { assigneeResults = []; assigneeShow = false; return; }
+		assigneeTimer = null;
+		assigneeSearchSeq += 1;
+		assigneeShow = false;
+		assigneeResults = [];
+		assigneeActiveIndex = -1;
+	}
+
+	function scheduleAssigneeSearch(q: string, epoch: number, taskId: string | undefined, mode: 'create' | 'edit' | 'detail') {
+		if (assigneeTimer) clearTimeout(assigneeTimer);
+		const seq = ++assigneeSearchSeq;
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
 		assigneeTimer = setTimeout(async () => {
+			assigneeTimer = null;
+			const current = () =>
+				alive && seq === assigneeSearchSeq && showModal && modalEpoch === epoch &&
+				modalMode === mode && editingTask?.id === taskId &&
+				!coordinator.disposed && coordinator.sessionGeneration === generation;
+			if (!current()) return;
 			try {
-				assigneeResults = await galSearch(q, 8);
-				assigneeShow = assigneeResults.length > 0;
+				const results = await galSearch(q, 8);
+				if (!current()) return;
+				assigneeResults = results;
+				assigneeActiveIndex = -1;
+				assigneeShow = results.length > 0;
 			} catch {
+				if (!current()) return;
 				assigneeResults = [];
+				assigneeActiveIndex = -1;
 				assigneeShow = false;
 			}
 		}, 200);
+	}
+
+	function onAssigneeInput(val: string) {
+		form.assignee = val;
+		form.assigneeName = ''; // hand-editing the address invalidates the picked name
+		closeAssigneeSuggestions();
+		const q = val.trim();
+		if (q.length < 2) return;
+		scheduleAssigneeSearch(q, modalEpoch, editingTask?.id, modalMode);
+	}
+
+	function onAssigneeKeydown(e: KeyboardEvent) {
+		if (!assigneeOpen || e.isComposing || e.key === 'Process') return;
+		const count = assigneeResults.length;
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			e.stopPropagation();
+			assigneeActiveIndex = assigneeActiveIndex < 0 ? 0 : (assigneeActiveIndex + 1) % count;
+		} else if (e.key === 'ArrowUp') {
+			e.preventDefault();
+			e.stopPropagation();
+			assigneeActiveIndex = assigneeActiveIndex <= 0 ? count - 1 : assigneeActiveIndex - 1;
+		} else if (e.key === 'Enter') {
+			e.preventDefault();
+			e.stopPropagation();
+			const index = assigneeActiveIndex >= 0 ? assigneeActiveIndex : 0;
+			const c = assigneeResults[index];
+			if (c) pickAssignee(c);
+		} else if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			closeAssigneeSuggestions();
+		}
 	}
 
 	function pickAssignee(c: ContactCard) {
@@ -314,9 +582,13 @@
 		if (!addr) return;
 		form.assignee = addr;
 		form.assigneeName = c.displayName || '';
-		assigneeShow = false;
-		assigneeResults = [];
+		closeAssigneeSuggestions();
 	}
+
+	$effect(() => {
+		if (!assigneeOpen) return;
+		return registerEscapeLayer(closeAssigneeSuggestions);
+	});
 
 	// Recurrence: a preset dropdown <-> RFC-5545 RRULE string (FREQ only). An
 	// unrecognised stored rule shows as "Custom" and is preserved untouched.
@@ -352,8 +624,8 @@
 		...(recurrencePreset === 'CUSTOM' ? [{ value: 'CUSTOM', label: t('tasks.recurrence_custom') }] : [])
 	]);
 
-	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false, ownsRead?: () => boolean): Promise<void> {
-		if (!alive || signal?.aborted) return;
+	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false, ownsRead?: () => boolean): Promise<boolean> {
+		if (!alive || signal?.aborted) return false;
 		const seq = ++tasksRefreshSeq;
 		const isCurrent = () => alive && seq === tasksRefreshSeq && !signal?.aborted && (ownsRead?.() ?? true);
 		personalRefreshError = '';
@@ -362,14 +634,20 @@
 			const filter: Record<string, unknown> = {};
 			if ($searchText) filter.text = $searchText;
 			if ($statusFilter) filter.status = $statusFilter;
-			await loadTasks(filter, { isCurrent, signal });
-			if (isCurrent()) {
-				personalRefreshError = '';
-			}
+			const published = await loadTasks(filter, { isCurrent, signal });
+			if (!published || !isCurrent()) return false;
+			personalRefreshError = '';
+			return true;
 		} catch (e) {
-			if (!isCurrent() || (e as Error)?.name === 'AbortError') return;
+			if (!isCurrent() || (e as Error)?.name === 'AbortError') return false;
+			if (isTaskAccessLoss(e)) {
+				personalAccess++;
+				if (modalActionTarget?.kind === 'personal') retireTaskModal();
+				if (pendingDeleteTask?.target.kind === 'personal') pendingDeleteTask = null;
+			}
 			if (rethrowIfCurrent) throw e;
 			personalRefreshError = parseError(e).message;
+			return false;
 		} finally {
 			if (alive && seq === tasksRefreshSeq) {
 				personalLoading = false;
@@ -377,14 +655,14 @@
 		}
 	}
 
-	function refreshTasks(signal?: AbortSignal): Promise<void> {
-		return runPersonalRefresh(signal, false);
+	async function refreshTasks(signal?: AbortSignal): Promise<void> {
+		await runPersonalRefresh(signal, false);
 	}
 
 	$effect(() => {
 		// Dependencies tracked automatically by Svelte via store accesses
 		void $searchText; void $statusFilter;
-		if (!mounted) return;
+		if (!mounted || !alive) return;
 		refreshTasks();
 	});
 
@@ -393,6 +671,20 @@
 	// assigned is a separate, list-mode-only view with its own reducer contract.
 	const currentListId = $derived($activeView.kind === 'list' ? $activeView.listId : null);
 	const boardTasks = $derived(currentListId ? $listTasks : $tasks);
+	let localStatusFilter = $state<Task['status'] | null>(null);
+	const activeStatusFilter = $derived(
+		$activeView.kind === 'personal' ? $statusFilter : localStatusFilter
+	);
+	const visibleBoardTasks = $derived(
+		$activeView.kind === 'list' && localStatusFilter
+			? boardTasks.filter((task) => task.status === localStatusFilter)
+			: boardTasks
+	);
+	const visibleAssignedTasks = $derived(
+		$activeView.kind === 'assigned' && localStatusFilter
+			? $assignedTasks.filter((task) => task.status === localStatusFilter)
+			: $assignedTasks
+	);
 	const currentListMembers = $derived($taskLists.find((l) => l.id === currentListId)?.members);
 	const modalTaskId = $derived(modalMode === 'create' ? 'new' : editingTask?.id ?? 'new');
 	const modalSaving = $derived(modalActionTarget ? taskActions.isTaskBusy(modalActionTarget, modalTaskId) : false);
@@ -411,11 +703,43 @@
 		$assignedTasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled').length
 	);
 
-	const listMenuItems: MenuItem[] = [
+	const listMenuItems = $derived<MenuItem[]>([
 		{ id: 'rename', label: t('tasks.lists.rename') },
 		{ id: 'members', label: t('tasks.lists.members') },
 		{ id: 'delete', label: t('tasks.lists.delete'), destructive: true }
-	];
+	]);
+
+	const compactListPrefix = 'list:';
+	const compactScopeOptions = $derived([
+		{ value: 'personal', label: t('tasks.title') },
+		{ value: 'assigned', label: t('tasks.assigned.title') },
+		...$taskLists.map((list) => ({ value: `${compactListPrefix}${list.id}`, label: list.name }))
+	]);
+	const compactScopeValue = $derived(
+		$activeView.kind === 'personal'
+			? 'personal'
+			: $activeView.kind === 'assigned'
+				? 'assigned'
+				: `${compactListPrefix}${$activeView.listId}`
+	);
+	$effect(() => {
+		void compactScopeValue;
+		localStatusFilter = null;
+	});
+	const compactManageList = $derived(
+		$activeView.kind === 'list'
+			? ($taskLists.find((list) => list.id === currentListId && list.role === 'owner') ?? null)
+			: null
+	);
+
+	function onCompactScopeChange(value: string) {
+		if (value === 'personal') setActiveView({ kind: 'personal' });
+		else if (value === 'assigned') setActiveView({ kind: 'assigned' });
+		else if (value.startsWith(compactListPrefix)) {
+			const listId = value.slice(compactListPrefix.length);
+			if ($taskLists.some((list) => list.id === listId)) setActiveView({ kind: 'list', listId });
+		}
+	}
 
 	function onListMenuSelect(id: string, list: TaskList) {
 		if (id === 'rename') openRenameListDialog(list);
@@ -424,39 +748,71 @@
 	}
 
 	function openNewListDialog() {
+		if (showListDialog && listDialogDirty) {
+			openUnsavedGuard({ surface: 'list', action: 'new' });
+			return;
+		}
+		openNewListDialogNow();
+	}
+
+	function openNewListDialogNow() {
+		listDialogEpoch++;
+		listDialogError = '';
 		listDialogMode = 'create';
 		listDialogListId = null;
 		listDialogName = '';
+		listDialogBaseline = '';
 		showListDialog = true;
 	}
 
 	function openRenameListDialog(list: TaskList) {
+		listDialogEpoch++;
+		listDialogError = '';
 		listDialogMode = 'rename';
 		listDialogListId = list.id;
 		listDialogName = list.name;
+		listDialogBaseline = list.name;
 		showListDialog = true;
 	}
 
 	function closeListDialog() {
+		listDialogEpoch++;
+		listDialogError = '';
 		showListDialog = false;
 		listDialogName = '';
 		listDialogListId = null;
+		listDialogBaseline = '';
+		if (pendingUnsaved?.surface === 'list') {
+			pendingUnsaved = null;
+			unsavedReturnFocus = null;
+		}
+	}
+
+	function requestCloseListDialog() {
+		if (listDialogDirty) {
+			openUnsavedGuard({ surface: 'list', action: 'close' });
+			return;
+		}
+		closeListDialog();
 	}
 
 	async function saveListDialog() {
 		const name = listDialogName.trim();
 		if (!name || listDialogSaving) return;
 		listDialogSaving = true;
+		listDialogError = '';
+		const epoch = listDialogEpoch;
+		const current = () => alive && listDialogEpoch === epoch && listDialogName.trim() === name;
 		try {
 			if (listDialogMode === 'create') {
 				const id = await createTaskList(name);
-				if (id) setActiveView({ kind: 'list', listId: id });
+				if (id && current()) setActiveView({ kind: 'list', listId: id });
 			} else if (listDialogListId) {
 				await renameTaskList(listDialogListId, name);
 			}
-			closeListDialog();
-		} catch (e) {
-			error = parseError(e).message;
+			if (current()) closeListDialog();
+		} catch {
+			if (current()) listDialogError = t('tasks.receipt.unconfirmed');
 		} finally {
 			listDialogSaving = false;
 		}
@@ -464,6 +820,16 @@
 
 	let pendingDeleteList = $state<TaskList | null>(null);
 	let deletingList = $state(false);
+	type PendingTaskDelete = {
+		task: Task;
+		target: ActionTarget;
+		access: number | null;
+		scopeKey: string;
+		sessionGeneration: number;
+		returnFocus: HTMLElement | null;
+	};
+	let pendingDeleteTask = $state.raw<PendingTaskDelete | null>(null);
+	let deletingTask = $state(false);
 
 	function confirmDeleteList(list: TaskList) {
 		// Dialog-gated (not act-then-undo): deleting a shared list removes
@@ -487,6 +853,14 @@
 	}
 
 	function openCreateModal() {
+		if (modalDirty) {
+			openUnsavedGuard({ surface: 'task', action: 'new' });
+			return;
+		}
+		openCreateModalNow();
+	}
+
+	function openCreateModalNow() {
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
 		modalMode = 'create';
@@ -507,7 +881,10 @@
 			parentId: '',
 			checklist: []
 		};
-		assigneeResults = []; assigneeShow = false;
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
+		submittedEpoch = null;
+		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
 
@@ -533,7 +910,10 @@
 			// Clone so edits don't mutate the store's task object in place.
 			checklist: (task.checklist || []).map((c) => ({ ...c }))
 		};
-		assigneeResults = []; assigneeShow = false;
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
+		submittedEpoch = null;
+		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
 
@@ -546,7 +926,8 @@
 		activity = [];
 		commentBody = '';
 		commentMentions = [];
-		mentionShow = false;
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
 		loadActivity(task.id);
 	}
 
@@ -554,12 +935,52 @@
 		modalEpoch += 1;
 		showModal = false;
 		editingTask = null;
-		assigneeShow = false;
-		assigneeResults = [];
-		mentionShow = false;
-		mentionResults = [];
+		closeAssigneeSuggestions();
+		closeMentionSuggestions();
 		formServerError = '';
 		modalActionTarget = null;
+		submittedEpoch = null;
+		modalBaseline = '';
+		if (pendingUnsaved?.surface === 'task') {
+			pendingUnsaved = null;
+			unsavedReturnFocus = null;
+		}
+	}
+
+	function requestCloseModal() {
+		if (modalDirty) {
+			openUnsavedGuard({ surface: 'task', action: 'close' });
+			return;
+		}
+		closeModal();
+	}
+
+	function openUnsavedGuard(guard: UnsavedGuard) {
+		const active = typeof document === 'undefined' ? null : document.activeElement;
+		unsavedReturnFocus = active instanceof HTMLElement ? active : null;
+		pendingUnsaved = guard;
+	}
+
+	async function keepEditing() {
+		pendingUnsaved = null;
+		const returnFocus = unsavedReturnFocus;
+		unsavedReturnFocus = null;
+		await tick();
+		if (returnFocus?.isConnected) returnFocus.focus();
+	}
+
+	function discardUnsaved() {
+		const guard = pendingUnsaved;
+		pendingUnsaved = null;
+		unsavedReturnFocus = null;
+		if (!guard) return;
+		if (guard.surface === 'task') {
+			if (guard.action === 'new') openCreateModalNow();
+			else closeModal();
+		} else {
+			if (guard.action === 'new') openNewListDialogNow();
+			else closeListDialog();
+		}
 	}
 
 	/** Jump from a task to the email it was created from (email→task linkage).
@@ -576,17 +997,19 @@
 	async function saveTask() {
 		const target = modalActionTarget;
 		if (!target || taskActions.isTaskBusy(target, modalTaskId)) return;
+		const targetAccess = captureTargetAccess(target);
 		const operationEpoch = modalEpoch;
 		formErrors = {};
 		formServerError = '';
 		const result = validate({
-			title: [required('Title is required'), maxLength(255)],
+			title: [required(t('tasks.form.titleRequired')), maxLength(255)],
 			description: [maxLength(5000)],
 		}, { title: normalize(form.title), description: normalize(form.description) });
 		if (!result.valid) { formErrors = result.errors; return; }
-		const session = modalMode === 'create' ? getWebmailSyncCoordinator('member') : null;
-		const generation = session?.sessionGeneration;
-		const ownsRead = () => alive && (!session || (!session.disposed && session.sessionGeneration === generation));
+		submittedEpoch = operationEpoch;
+		const session = getWebmailSyncCoordinator('member');
+		const generation = session.sessionGeneration;
+		const ownsRead = () => alive && !session.disposed && session.sessionGeneration === generation && isTargetAccessible(target, targetAccess);
 		const ownsDialog = () => ownsRead() && modalEpoch === operationEpoch && actionTargetEquals(target, currentActionTarget());
 		try {
 			const data: Partial<Task> = {
@@ -615,15 +1038,15 @@
 				if (ownsDialog()) closeModal();
 				// A later dialog owns its own form, while the board still owns this read.
 				const issue = await created.refresh;
-				if (ownsRead()) reportRefreshErrorIfCurrent(created.target, issue);
+				if (ownsRead()) reportRefreshErrorIfCurrent(created.target, issue, targetAccess);
 			} else if (modalMode === 'edit' && editingTask) {
 				// Update path uses NULLIF(...,'') so a present '' clears the parent
 				// (back to top-level); the reducer rejects self/cross-tenant parents.
 				data.parentId = form.parentId;
-				const updated = await taskActions.update(target, editingTask.id, data);
+				const updated = await taskActions.update(target, editingTask.id, data, 'update', ownsRead);
 				if (ownsDialog()) {
 					closeModal();
-					reportRefreshErrorIfCurrent(target, updated.refreshError);
+					reportRefreshErrorIfCurrent(target, updated.refreshError, targetAccess);
 				}
 			}
 		} catch (e) {
@@ -633,52 +1056,170 @@
 				await tick();
 				if (ownsDialog()) formServerErrorElement?.focus();
 			}
+		} finally {
+			if (modalEpoch === operationEpoch) submittedEpoch = null;
 		}
 	}
 
-	async function removeTask(task: Task) {
+	function taskDeleteScopeKey(task: Task): string {
+		return JSON.stringify(task) ?? '';
+	}
+
+	function taskDeleteScopeLabel(target: ActionTarget): string {
+		if (target.kind === 'list') {
+			const listId = target.listId;
+			const list = $taskLists.find((candidate) => candidate.id === listId);
+			return list?.name || t('tasks.lists.title');
+		}
+		return t('tasks.assigned.personalTask');
+	}
+
+	function taskDeleteScopeIsCurrent(pending: PendingTaskDelete): boolean {
+		if (!alive) return false;
+		const coordinator = getWebmailSyncCoordinator('member');
+		if (coordinator.disposed || coordinator.sessionGeneration !== pending.sessionGeneration) return false;
+		if (!isTargetAccessible(pending.target, pending.access)) return false;
 		const target = currentActionTarget();
-		if (!target || taskActions.isTaskBusy(target, task.id)) return;
+		if (!target || !actionTargetEquals(pending.target, target)) return false;
+		const current = boardTasks.find((task) => task.id === pending.task.id);
+		return !!current && taskDeleteScopeKey(current) === pending.scopeKey;
+	}
+
+	function requestTaskDelete(task: Task, returnFocus: HTMLElement | null) {
+		const target = currentActionTarget();
+		if (!target || pendingDeleteTask || deletingTask || taskActions.isTaskBusy(target, task.id)) return;
+		const current = boardTasks.find((candidate) => candidate.id === task.id);
+		if (!current) return;
+		const scopeKey = taskDeleteScopeKey(task);
+		if (taskDeleteScopeKey(current) !== scopeKey) return;
+		const coordinator = getWebmailSyncCoordinator('member');
+		taskDeleteReadFailed = false;
+		pendingDeleteTask = {
+			task,
+			target,
+			access: captureTargetAccess(target),
+			scopeKey,
+			sessionGeneration: coordinator.sessionGeneration,
+			returnFocus: returnFocus && returnFocus.isConnected ? returnFocus : null,
+		};
+	}
+
+	function cancelTaskDelete() {
+		const pending = pendingDeleteTask;
+		if (!pending || deletingTask) return;
+		const restoreFocus = taskDeleteScopeIsCurrent(pending)
+			? pending.returnFocus?.isConnected
+				? pending.returnFocus
+				: null
+			: null;
+		pendingDeleteTask = null;
+		if (restoreFocus) {
+			void tick().then(() => {
+				if (alive && restoreFocus.isConnected) restoreFocus.focus();
+			});
+		}
+	}
+
+	// A failed or unreadable write needs a fresh read before the user can
+	// confirm that same task again. Closing the dialog never drops this lock.
+	const uncertainDeletes = new SvelteSet<string>();
+	let checkingTaskDelete = $state(false);
+	let taskDeleteReadFailed = $state(false);
+	function deleteKey(pending: PendingTaskDelete) {
+		return JSON.stringify([pending.target, pending.task.id, pending.access, pending.sessionGeneration]);
+	}
+	const taskDeleteUncertain = $derived(pendingDeleteTask !== null && uncertainDeletes.has(deleteKey(pendingDeleteTask)));
+
+	async function checkTaskDelete() {
+		const pending = pendingDeleteTask;
+		if (!pending || !taskDeleteUncertain || deletingTask || checkingTaskDelete || !taskDeleteScopeIsCurrent(pending)) return;
+		const current = () => pendingDeleteTask === pending && taskDeleteScopeIsCurrent(pending);
+		checkingTaskDelete = true;
+		taskDeleteReadFailed = false;
+		try {
+			const published = pending.target.kind === 'list'
+				? await refreshListTaskTarget(pending.target.listId, current)
+				: await runPersonalRefresh(undefined, true, current);
+			if (!published) {
+				if (current()) taskDeleteReadFailed = true;
+				return;
+			}
+			if (!current()) return;
+			uncertainDeletes.delete(deleteKey(pending));
+			cancelTaskDelete();
+		} catch {
+			if (current()) taskDeleteReadFailed = true;
+		} finally {
+			checkingTaskDelete = false;
+		}
+	}
+
+	async function executeTaskDelete() {
+		const pending = pendingDeleteTask;
+		if (!pending || deletingTask || taskDeleteUncertain || checkingTaskDelete) return;
+		if (!taskDeleteScopeIsCurrent(pending) || taskActions.isTaskBusy(pending.target, pending.task.id)) {
+			pendingDeleteTask = null;
+			return;
+		}
+		deletingTask = true;
+		const target = pending.target;
+		const task = pending.task;
+		const access = pending.access;
 		// The restore action belongs to this session, even after leaving Tasks.
 		const coordinator = getWebmailSyncCoordinator('member');
 		const generation = coordinator.sessionGeneration;
-		const sameSession = () => !coordinator.disposed && coordinator.sessionGeneration === generation;
+		const sameSession = () => get(taskLifetime) === lifetime && !coordinator.disposed && coordinator.sessionGeneration === generation;
+		const belongsToTarget = () => sameSession() && isTargetAccessible(target, access);
 		try {
-			const completion = await taskActions.remove(target, task);
-			if (!sameSession()) return;
+			const completion = await taskActions.remove(target, task, belongsToTarget);
+			if (!belongsToTarget()) return;
 			const recipe = completion.value;
-			reportRefreshErrorIfCurrent(target, completion.refreshError);
-			showToast('Task deleted', {
-				actionLabel: 'Restore copy',
+			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
+			let consumed = false;
+			showToast(t('tasks.receipt.deleted'), {
+				actionLabel: t('tasks.receipt.restore'),
 				onAction: async () => {
-					if (!sameSession()) return;
+					if (consumed || !belongsToTarget()) return;
+					consumed = true;
 					try {
-						const restored = await taskActions.restoreCopy(recipe);
-						if (!sameSession()) return;
-						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError);
-						showToast('Task copy restored', { variant: 'success' });
-					} catch (restoreError) {
-						if (!sameSession()) return;
-						showToast(parseError(restoreError).message, { variant: 'danger', durationMs: 8000 });
-						throw restoreError;
+						const restored = await taskActions.restoreCopy(recipe, belongsToTarget);
+						if (!belongsToTarget()) return;
+						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError, access);
+						showToast(t('tasks.receipt.restored'), { variant: 'success' });
+					} catch {
+						if (!belongsToTarget()) return;
+						showToast(t('tasks.receipt.unconfirmed'), { variant: 'danger', durationMs: 8000 });
 					}
 				}
 			});
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && belongsToTarget()) uncertainDeletes.add(deleteKey(pending));
+		} finally {
+			if (pendingDeleteTask === pending && !uncertainDeletes.has(deleteKey(pending))) pendingDeleteTask = null;
+			deletingTask = false;
 		}
 	}
+
+	$effect(() => {
+		const pending = pendingDeleteTask;
+		if (!pending || deletingTask) return;
+		if (!taskDeleteScopeIsCurrent(pending)) pendingDeleteTask = null;
+	});
 
 	async function moveStatus(task: Task, newStatus: Task['status']) {
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, task.id)) return;
+		const access = captureTargetAccess(target);
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const isCurrent = () => alive && !coordinator.disposed && coordinator.sessionGeneration === generation && isTargetAccessible(target, access);
 		try {
-			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move');
-			reportRefreshErrorIfCurrent(target, completion.refreshError);
+			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move', isCurrent);
+			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
 		}
 	}
 
@@ -690,12 +1231,16 @@
 	async function applyReorder(id: string, patch: Partial<Task>) {
 		const target = currentActionTarget();
 		if (!target || taskActions.isTaskBusy(target, id)) return;
+		const access = captureTargetAccess(target);
+		const coordinator = getWebmailSyncCoordinator('member');
+		const generation = coordinator.sessionGeneration;
+		const isCurrent = () => alive && !coordinator.disposed && coordinator.sessionGeneration === generation && isTargetAccessible(target, access);
 		try {
-			const completion = await taskActions.update(target, id, patch, 'reorder');
-			reportRefreshErrorIfCurrent(target, completion.refreshError);
+			const completion = await taskActions.update(target, id, patch, 'reorder', isCurrent);
+			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget())) error = parseError(e).message;
+			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
 		}
 	}
 
@@ -782,10 +1327,86 @@
 		return { done: items.filter((i) => i.done).length, total: items.length };
 	}
 
+	function captureTargetAccess(target: ActionTarget): number | null {
+		return target.kind === 'list' ? listEpoch(target.listId) : personalAccess;
+	}
+
+	function isTargetAccessible(target: ActionTarget, access: number | null): boolean {
+		if (get(taskLifetime) !== lifetime) return false;
+		if (target.kind !== 'list') return access === personalAccess;
+		if (access === null || listEpoch(target.listId) !== access) return false;
+		return get(taskLists).some((list) => list.id === target.listId);
+	}
+
+	function retireTaskModal(): void {
+		closeModal();
+		form = {
+			title: '',
+			description: '',
+			status: 'needs-action',
+			priority: 0,
+			startAt: '',
+			dueAt: '',
+			reminderAt: '',
+			categories: [],
+			assignee: '',
+			assigneeName: '',
+			recurrenceRule: '',
+			parentId: '',
+			checklist: []
+		};
+		formErrors = {};
+		formServerError = '';
+		formServerErrorElement = null;
+		checklistDraft = '';
+		activity = [];
+		activityLoading = false;
+		commentBody = '';
+		commentMentions = [];
+		commentSaving = false;
+	}
+
+	function retireListScope(listId: string): void {
+		nextListRefreshSeq(listId);
+		if (listRefreshError?.listId === listId) listRefreshError = null;
+		const modalTarget = modalActionTarget;
+		if (modalTarget?.kind === 'list' && modalTarget.listId === listId) retireTaskModal();
+		const pendingTask = pendingDeleteTask;
+		if (pendingTask && pendingTask.target.kind === 'list' && pendingTask.target.listId === listId) {
+			pendingDeleteTask = null;
+		}
+		if (pendingDeleteList?.id === listId) pendingDeleteList = null;
+		if (membersDialogList?.id === listId) membersDialogList = null;
+		if (showListDialog && listDialogMode === 'rename' && listDialogListId === listId) closeListDialog();
+		const active = captureActionTarget($activeView);
+		if (active?.kind === 'list' && active.listId === listId) draggingId = null;
+	}
 	const statusColumns: Task['status'][] = ['needs-action', 'in-progress', 'completed', 'cancelled'];
 
+	function onStatusFilterChange(value: string) {
+		if ($activeView.kind === 'personal') {
+			statusFilter.set(value || null);
+		} else {
+			localStatusFilter = value ? (value as Task['status']) : null;
+		}
+	}
+
+	function clearStatusFilter() {
+		if ($activeView.kind === 'personal') statusFilter.set(null);
+		else localStatusFilter = null;
+	}
+
+	function clearFilters() {
+		searchText.set('');
+		statusFilter.set(null);
+	}
+
+	function taskLabel(action: string, task: Task) {
+		return action + ' — ' + task.title;
+	}
+
 	const statusFilterOptions = $derived([
-		{ value: '', label: 'All statuses' },
+		{ value: '', label: t('tasks.board.allStatuses') },
 		...statusColumns.map((s) => ({ value: s, label: statusLabel(s) }))
 	]);
 
@@ -801,6 +1422,11 @@
 		return map;
 	});
 	const topLevelTasks = $derived(boardTasks.filter((tk) => !tk.parentId));
+	const visibleChildrenByParent = $derived(Object.groupBy(visibleBoardTasks, (task) => task.parentId ?? ''));
+	const visibleTopLevelTasks = $derived.by(() => {
+		const visibleIds = new SvelteSet(visibleBoardTasks.map((tk) => tk.id));
+		return visibleBoardTasks.filter((tk) => !tk.parentId || !visibleIds.has(tk.parentId));
+	});
 
 	// Parent picker options: top-level tasks only (excludes self + all children →
 	// keeps nesting flat and acyclic). A task that already HAS children can't be
@@ -839,25 +1465,58 @@
 	}
 </script>
 
+{#if !retired}
+	<div class="task-surface">
 	{#if error || refreshError}
-		<div class="error-banner" role="alert">{error || refreshError}</div>
+		<div class="error-banner" role="alert">
+			{error || refreshError}
+			{#if refreshError && $activeView.kind !== 'personal'}
+				<Button variant="secondary" disabled={loading} onclick={() => setActiveView($activeView)}>{t('common.retry')}</Button>
+			{/if}
+		</div>
 	{/if}
 
-	<PimShell title="Tasks">
+	<PimShell title={t('tasks.title')}>
 		{#snippet topbarActions()}
+			<div class="compact-scope">
+				<Select
+					aria-label={t('tasks.compact.scope')}
+					value={compactScopeValue}
+					onchange={(e) => onCompactScopeChange((e.currentTarget as HTMLSelectElement).value)}
+					options={compactScopeOptions}
+				/>
+				<Select
+					aria-label={t('tasks.board.filter')}
+					value={activeStatusFilter ?? ''}
+					onchange={(e) => onStatusFilterChange((e.currentTarget as HTMLSelectElement).value)}
+					options={statusFilterOptions}
+				/>
+				{#if compactManageList}
+					<Menu
+						label={t('tasks.lists.manageMenu', { name: compactManageList.name })}
+						align="end"
+						items={listMenuItems}
+						onSelect={(id) => { if (compactManageList) onListMenuSelect(id, compactManageList); }}
+					>
+						{#snippet children()}
+							<Icon name="MoreHorizontal" size={14} />
+						{/snippet}
+					</Menu>
+				{/if}
+			</div>
 			{#if $activeView.kind === 'personal'}
-				<Input bind:value={$searchText} placeholder="Search tasks" aria-label="Search tasks" maxlength={255} size="md" />
+				<Input bind:value={$searchText} placeholder={t('tasks.form.search')} aria-label={t('tasks.form.search')} maxlength={255} size="md" />
 			{/if}
 			{#if $activeView.kind !== 'assigned'}
 				<div class="view-toggle">
-					<IconButton label="Kanban view" variant="ghost" size="sm" active={$viewMode === 'kanban'} onclick={() => viewMode.set('kanban')}>
+					<IconButton label={t('tasks.form.kanban')} variant="ghost" size="sm" active={$viewMode === 'kanban'} onclick={() => viewMode.set('kanban')}>
 						<Icon name="Kanban" size={18} />
 					</IconButton>
-					<IconButton label="List view" variant="ghost" size="sm" active={$viewMode === 'list'} onclick={() => viewMode.set('list')}>
+					<IconButton label={t('tasks.form.list')} variant="ghost" size="sm" active={$viewMode === 'list'} onclick={() => viewMode.set('list')}>
 						<Icon name="List" size={18} />
 					</IconButton>
 				</div>
-				<Button variant="primary" size="md" onclick={openCreateModal}>New task</Button>
+				<Button variant="primary" size="md" onclick={openCreateModal}>{t('tasks.form.new')}</Button>
 			{/if}
 		{/snippet}
 
@@ -920,28 +1579,36 @@
 					{/each}
 				{/if}
 			</nav>
-			{#if $activeView.kind === 'personal'}
-				<div class="sidebar-filter">
-					<Select
-						label="Filter by status"
-						value={$statusFilter || ''}
-						onchange={(e) => statusFilter.set((e.currentTarget as HTMLSelectElement).value || null)}
-						options={statusFilterOptions}
-					/>
-				</div>
-			{/if}
+			<div class="sidebar-filter">
+				<Select
+					label={t('tasks.board.filter')}
+					value={activeStatusFilter ?? ''}
+					onchange={(e) => onStatusFilterChange((e.currentTarget as HTMLSelectElement).value)}
+					options={statusFilterOptions}
+				/>
+			</div>
 		{/snippet}
 
 		{#snippet main()}
-			{#if $activeView.kind === 'assigned'}
+			{#if loading && ($activeView.kind === 'assigned' ? !$assignedTasks.length : !boardTasks.length)}
+				<div class="loading-wrap">
+					<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
+				</div>
+			{:else if $activeView.kind === 'assigned'}
 				<!-- Assigned-to-me: list-mode only (ponytail: a kanban here would
 				     imply drag = full edit, but the only legal mutation is status —
 				     add a kanban if users ask for one). -->
 				{#if $assignedTasks.length === 0}
-					<EmptyState title={t('tasks.assigned.empty')} />
+					{#if !refreshError && !error}<EmptyState title={t('tasks.assigned.empty')} />{/if}
+				{:else if visibleAssignedTasks.length === 0}
+					<EmptyState title={t('tasks.board.noResults')}>
+						{#snippet action()}
+							<Button variant="secondary" onclick={clearStatusFilter}>{t('tasks.board.clear')}</Button>
+						{/snippet}
+					</EmptyState>
 				{:else}
 					<ul class="assigned-list">
-						{#each $assignedTasks as row (row.id)}
+						{#each visibleAssignedTasks as row (row.id)}
 							<li class="assigned-row">
 								<div class="assigned-row-main">
 									<span class="list-title" class:done={row.status === 'completed'}>{row.title}</span>
@@ -971,19 +1638,31 @@
 						{/each}
 					</ul>
 				{/if}
-			{:else if loading && boardTasks.length === 0}
-				<div class="loading-wrap">
-					<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
-				</div>
+			{:else if !boardTasks.length && (refreshError || error)}
+				{#if $activeView.kind === 'personal'}
+					<Button variant="secondary" onclick={() => void refreshTasks()}>{t('common.retry')}</Button>
+				{/if}
+			{:else if !boardTasks.length && $activeView.kind === 'personal' && ($searchText || $statusFilter)}
+				<EmptyState title={t('tasks.board.noResults')}>
+					{#snippet action()}
+						<Button variant="secondary" onclick={clearFilters}>{t('tasks.board.clear')}</Button>
+					{/snippet}
+				</EmptyState>
 			{:else if boardTasks.length === 0}
-				<EmptyState title="No tasks. Create your first task." />
+				<EmptyState title={t('tasks.board.empty')} />
+			{:else if visibleBoardTasks.length === 0 && $activeView.kind === 'list' && localStatusFilter}
+				<EmptyState title={t('tasks.board.noResults')}>
+					{#snippet action()}
+						<Button variant="secondary" onclick={clearStatusFilter}>{t('tasks.board.clear')}</Button>
+					{/snippet}
+				</EmptyState>
 			{:else if $viewMode === 'kanban'}
-				{@const grouped = groupByStatus(boardTasks)}
+				{@const grouped = groupByStatus(visibleBoardTasks)}
 				<div class="kanban" aria-busy={loading}>
 					{#each statusColumns as status (status)}
 						<div
 							class="kanban-column"
-							role="list"
+							role={grouped[status]?.length ? 'list' : 'group'}
 							aria-label={statusLabel(status)}
 							ondragover={(e) => e.preventDefault()}
 							ondrop={(e) => { e.preventDefault(); dropOnColumn(status); }}
@@ -1002,18 +1681,22 @@
 										ondragend={() => { draggingId = null; }}
 										ondragover={(e) => e.preventDefault()}
 										ondrop={(e) => { e.preventDefault(); e.stopPropagation(); reorderBefore(task, grouped[status] || [], status); }}
-										onclick={() => openDetailModal(task)}
-										role="button"
-										tabindex="0"
-										onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
+										role="listitem"
 									>
 										<div class="card-header">
-											<span class="priority-dot" style="background: {priorityColor(task.priority)}" title={priorityLabel(task.priority)}></span>
+											<span class="card-priority">
+												<span class="priority-dot" aria-hidden="true" style="background: {priorityColor(task.priority)}"></span>
+												<span class="sr-only">{t('tasks.priority')} </span>
+												<span>{priorityLabel(task.priority)}</span>
+											</span>
 											{#if task.dueAt}
 												<span class="due-date" class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</span>
 											{/if}
 										</div>
-										<h4 class="card-title">{task.title}</h4>
+										<h4 class="card-title" aria-label={task.title}>
+											<button type="button" class="task-open" aria-label={taskLabel(t('tasks.board.view'), task)}
+												onclick={() => openDetailModal(task)}>{task.title}</button>
+										</h4>
 										{#if checklistProgress(task).total > 0}
 											{@const clp = checklistProgress(task)}
 											<span class="checklist-badge">
@@ -1029,10 +1712,13 @@
 										{/if}
 										<div class="card-actions">
 											{#if status !== 'in-progress'}
-												<button class="action-btn" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); moveStatus(task, 'in-progress'); }}>Start</button>
+												{@const action = t(status === 'completed' ? 'tasks.board.reopen' : 'tasks.board.start')}
+												<button type="button" class="action-btn" aria-label={taskLabel(action, task)}
+													disabled={isTaskBusy(task.id)} onclick={() => moveStatus(task, 'in-progress')}>{action}</button>
 											{/if}
 											{#if status !== 'completed'}
-												<button class="action-btn" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); moveStatus(task, 'completed'); }}>Done</button>
+												<button type="button" class="action-btn" aria-label={taskLabel(t('tasks.board.done'), task)}
+													disabled={isTaskBusy(task.id)} onclick={() => moveStatus(task, 'completed')}>{t('tasks.board.done')}</button>
 											{/if}
 										</div>
 									</div>
@@ -1042,17 +1728,19 @@
 					{/each}
 				</div>
 			{:else}
-				<div class="list-view" aria-busy={loading}>
+				<!-- The table can overflow horizontally. Its named scroll region needs a keyboard stop (DESIGN_PATTERNS §2.4). -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="list-view" aria-busy={loading} role="region" tabindex="0" aria-label={t('tasks.board.table')}>
 					<table>
 						<thead>
 							<tr>
-								<th class="check-col"><span class="sr-only">Done</span></th>
-								<th>Task</th>
-								<th>Status</th>
-								<th>Priority</th>
-								<th>Due</th>
-								<th>Assignee</th>
-								<th>Actions</th>
+								<th scope="col" class="check-col"><span class="sr-only">{t('tasks.board.done')}</span></th>
+								<th scope="col">{t('tasks.board.task')}</th>
+								<th scope="col">{t('tasks.board.status')}</th>
+								<th scope="col">{t('tasks.priority')}</th>
+								<th scope="col">{t('tasks.due')}</th>
+								<th scope="col">{t('tasks.assignee')}</th>
+								<th scope="col">{t('tasks.board.actions')}</th>
 							</tr>
 						</thead>
 						<tbody>
@@ -1063,29 +1751,25 @@
 									ondragend={() => { draggingId = null; }}
 									ondragover={(e) => e.preventDefault()}
 									ondrop={(e) => { e.preventDefault(); reorderBefore(task, listVisible); }}
-									onclick={() => openDetailModal(task)}
-									onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
-									role="button"
-									tabindex="0"
 									class="list-row"
 									class:dragging={draggingId === task.id}
 									class:sub-row={isChild}
 								>
 									<td class="check-col">
-										<input
-											type="checkbox"
-											aria-label="Mark task done"
-											checked={task.status === 'completed'}
-											disabled={isTaskBusy(task.id)}
-											onclick={(e) => {
-												e.stopPropagation();
-												moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed');
-											}}
-										/>
+										<label class="check-target">
+											<input
+												type="checkbox"
+												aria-label={taskLabel(t(task.status === 'completed' ? 'tasks.board.reopenTask' : 'tasks.board.complete'), task)}
+												checked={task.status === 'completed'}
+												disabled={isTaskBusy(task.id)}
+												onclick={() => moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed')}
+											/>
+										</label>
 									</td>
 									<td>
 										<div class="list-title" class:done={task.status === 'completed'} class:sub-title={isChild}>
-											{task.title}
+											<button type="button" class="task-open" aria-label={taskLabel(t('tasks.board.view'), task)}
+												onclick={() => openDetailModal(task)}>{task.title}</button>
 											{#if !isChild}
 												{@const prog = childProgress(task.id)}
 												{#if prog.total > 0}
@@ -1110,25 +1794,29 @@
 										</span>
 									</td>
 									<td>
-										<span class="priority-badge" style="color: {priorityColor(task.priority)}">
+										<span class="priority-badge">
 											{priorityLabel(task.priority)}
 										</span>
 									</td>
 									<td class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</td>
 									<td>{task.assigneeName || task.assigneeEmail || '-'}</td>
-									<td class="actions-cell">
-										<IconButton label="Edit task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); openEditModal(task); }}>
-											<Icon name="Pencil" size={16} />
-										</IconButton>
-										<IconButton label="Delete task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); removeTask(task); }}>
-											<Icon name="Trash2" size={16} />
-										</IconButton>
+									<td>
+										<div class="actions-cell">
+											<IconButton label={taskLabel(t('tasks.board.edit'), task)} variant="ghost" size="md"
+												disabled={isTaskBusy(task.id)} onclick={() => openEditModal(task)}>
+												<Icon name="Pencil" size={16} />
+											</IconButton>
+											<IconButton label={taskLabel(t('tasks.board.delete'), task)} variant="ghost" size="md"
+												disabled={isTaskBusy(task.id)} onclick={(e) => requestTaskDelete(task, e.currentTarget instanceof HTMLElement ? e.currentTarget : null)}>
+												<Icon name="Trash2" size={16} />
+											</IconButton>
+										</div>
 									</td>
 								</tr>
 							{/snippet}
-							{#each topLevelTasks as task (task.id)}
+							{#each visibleTopLevelTasks as task (task.id)}
 								{@render taskRow(task, false)}
-								{#each childrenByParent[task.id] || [] as child (child.id)}
+								{#each visibleChildrenByParent[task.id] || [] as child (child.id)}
 									{@render taskRow(child, true)}
 								{/each}
 							{/each}
@@ -1138,12 +1826,13 @@
 			{/if}
 		{/snippet}
 	</PimShell>
+	</div>
 
 	<!-- Create / Edit modal -->
 	<Dialog
 		open={showModal && modalMode !== 'detail'}
-		title={modalMode === 'create' ? 'New task' : 'Edit task'}
-		onClose={closeModal}
+		title={modalMode === 'create' ? t('tasks.form.new') : t('tasks.form.edit')}
+		onClose={requestCloseModal}
 	>
 		{#snippet children()}
 			<form class="tasks-form" onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
@@ -1151,33 +1840,33 @@
 					<div class="error-banner" role="alert" tabindex="-1" bind:this={formServerErrorElement}>{formServerError}</div>
 				{/if}
 				<div class="form-group">
-					<Input label="Title" bind:value={form.title} placeholder="Task title" maxlength={255} required error={formErrors.title} />
+					<Input label={t('tasks.form.title')} bind:value={form.title} placeholder={t('tasks.form.titlePlaceholder')} maxlength={255} required error={formErrors.title} />
 				</div>
 				<div class="form-row">
 					<div class="form-group">
-						<Select label="Status" bind:value={form.status} options={[
-							{value: 'needs-action', label: 'To Do'},
-							{value: 'in-progress', label: 'In Progress'},
-							{value: 'completed', label: 'Done'},
-							{value: 'cancelled', label: 'Cancelled'}
+						<Select label={t('tasks.board.status')} bind:value={form.status} options={[
+							{value: 'needs-action', label: t('tasks.board.needsAction')},
+							{value: 'in-progress', label: t('tasks.board.inProgress')},
+							{value: 'completed', label: t('tasks.board.completed')},
+							{value: 'cancelled', label: t('tasks.board.cancelled')}
 						]} />
 					</div>
 					<div class="form-group">
-						<Select label="Priority" value={String(form.priority)} onchange={(e) => form.priority = parseInt((e.target as HTMLSelectElement).value)} options={[
-							{value: '0', label: 'None'},
-							{value: '1', label: 'Low'},
-							{value: '5', label: 'Medium'},
-							{value: '9', label: 'High'}
+						<Select label={t('tasks.priority')} value={String(form.priority)} onchange={(e) => form.priority = parseInt((e.target as HTMLSelectElement).value)} options={[
+							{value: '0', label: t('tasks.board.priorityNone')},
+							{value: '1', label: t('tasks.board.priorityLow')},
+							{value: '5', label: t('tasks.board.priorityMedium')},
+							{value: '9', label: t('tasks.board.priorityHigh')}
 						]} />
 					</div>
 				</div>
 				<div class="form-row">
 					<div class="form-group">
-						<Input label="Start date" type="datetime-local" bind:value={form.startAt} />
-						<Input label="Due date" type="datetime-local" bind:value={form.dueAt} />
+						<Input label={t('tasks.form.start')} type="datetime-local" bind:value={form.startAt} />
+						<Input label={t('tasks.form.due')} type="datetime-local" bind:value={form.dueAt} />
 					</div>
 					<div class="form-group">
-						<Input label="Reminder" type="datetime-local" bind:value={form.reminderAt} />
+						<Input label={t('tasks.form.reminder')} type="datetime-local" bind:value={form.reminderAt} />
 					</div>
 				</div>
 				<div class="form-row">
@@ -1200,17 +1889,31 @@
 								label={t('tasks.assignee')}
 								value={form.assignee}
 								oninput={(e) => onAssigneeInput(e.currentTarget.value)}
+								onkeydown={onAssigneeKeydown}
+								role="combobox"
+								aria-autocomplete="list"
+								aria-haspopup="listbox"
+								aria-expanded={assigneeOpen}
+								aria-controls={assigneeOpen ? assigneeListboxId : undefined}
+								aria-activedescendant={assigneeOpen && assigneeActiveIndex >= 0 ? assigneeOptionId(assigneeActiveIndex) : undefined}
 								placeholder={t('tasks.assignee_placeholder')}
 								maxlength={320}
 							/>
 							{#if form.assigneeName}
 								<span class="assignee-name">{form.assigneeName}</span>
 							{/if}
-							{#if assigneeShow && assigneeResults.length > 0}
-								<div class="assignee-dropdown" role="listbox">
-									{#each assigneeResults as c (c.id)}
+							{#if assigneeOpen}
+								<div id={assigneeListboxId} class="assignee-dropdown" role="listbox" aria-label={t('tasks.assignee')}>
+									{#each assigneeResults as c, idx (c.id)}
 										{@const addr = c.email || c.emails?.[0]?.address || ''}
-										<button type="button" class="assignee-item" role="option" aria-selected="false" onclick={() => pickAssignee(c)}>
+										<button
+											id={assigneeOptionId(idx)}
+											type="button"
+											class="assignee-item"
+											role="option"
+											aria-selected={assigneeActiveIndex === idx}
+											onclick={() => pickAssignee(c)}
+										>
 											<strong>{c.displayName || addr}</strong>
 											{#if c.displayName}<span>{addr}</span>{/if}
 										</button>
@@ -1232,20 +1935,20 @@
 					<Select label={t('tasks.parent')} bind:value={form.parentId} options={parentOptions} />
 				</div>
 				<div class="form-group">
-					<Textarea label="Description" bind:value={form.description} rows={3} placeholder="Add details..." maxlength={5000} error={formErrors.description} />
+					<Textarea label={t('tasks.form.description')} bind:value={form.description} rows={3} placeholder={t('tasks.form.details')} maxlength={5000} error={formErrors.description} />
 				</div>
 				<div class="form-group">
-					<span class="field-label">Categories</span>
+					<span class="field-label">{t('tasks.form.categories')}</span>
 					<div class="categories-list">
 						{#each form.categories as cat, idx (idx)}
 							<div class="category-row">
-								<Input value={cat} oninput={(e) => updateCategory(idx, e.currentTarget.value)} placeholder="Category" maxlength={100} />
-								<IconButton label="Remove category" variant="ghost" size="sm" onclick={() => removeCategory(idx)}>
+								<Input value={cat} oninput={(e) => updateCategory(idx, e.currentTarget.value)} placeholder={t('tasks.form.category')} maxlength={100} />
+								<IconButton label={t('tasks.form.removeCategory')} variant="ghost" size="sm" onclick={() => removeCategory(idx)}>
 									<Icon name="X" size={14} />
 								</IconButton>
 							</div>
 						{/each}
-						<Button variant="ghost" size="sm" onclick={addCategory}>Add category</Button>
+						<Button variant="ghost" size="sm" onclick={addCategory}>{t('tasks.form.addCategory')}</Button>
 					</div>
 				</div>
 				<div class="form-group">
@@ -1255,7 +1958,7 @@
 							<div class="checklist-row">
 								<Checkbox checked={item.done} ariaLabel={item.text} onchange={() => toggleChecklistItem(idx)} />
 								<Input value={item.text} oninput={(e) => updateChecklistText(idx, e.currentTarget.value)} maxlength={500} />
-								<IconButton label="Remove item" variant="ghost" size="sm" onclick={() => removeChecklistItem(idx)}>
+								<IconButton label={t('tasks.form.removeItem')} variant="ghost" size="sm" onclick={() => removeChecklistItem(idx)}>
 									<Icon name="X" size={14} />
 								</IconButton>
 							</div>
@@ -1277,9 +1980,9 @@
 		{#snippet footer()}
 			<div class="form-actions">
 				<Button variant="primary" type="submit" disabled={modalSaving} onclick={saveTask}>
-					{modalSaving ? 'Saving...' : 'Save'}
+					{modalSaving ? t('tasks.form.saving') : t('tasks.form.save')}
 				</Button>
-				<Button variant="secondary" onclick={closeModal}>Cancel</Button>
+				<Button variant="secondary" onclick={requestCloseModal}>{t('common.cancel')}</Button>
 			</div>
 		{/snippet}
 	</Dialog>
@@ -1295,17 +1998,17 @@
 				<div class="detail-content">
 					<div class="detail-grid">
 						<div class="detail-field">
-							<span class="field-label">Status</span>
+							<span class="field-label">{t('tasks.board.status')}</span>
 							<span class="status-badge {statusBadgeClass(editingTask.status)}">{statusLabel(editingTask.status)}</span>
 						</div>
 						<div class="detail-field">
-							<span class="field-label">Priority</span>
+							<span class="field-label">{t('tasks.priority')}</span>
 							<span style="color: {priorityColor(editingTask.priority)}">{priorityLabel(editingTask.priority)}</span>
 						</div>
 						{#if editingTask.dueAt}
 							<div class="detail-field">
-								<span class="field-label">Due</span>
-								<span class:overdue={isOverdue(editingTask.dueAt)}>{new Date(editingTask.dueAt).toLocaleString()}</span>
+								<span class="field-label">{t('tasks.due')}</span>
+								<span class:overdue={isOverdue(editingTask.dueAt)}>{formatDateTime(editingTask.dueAt)}</span>
 							</div>
 						{/if}
 						{#if editingTask.assigneeName || editingTask.assigneeEmail}
@@ -1331,7 +2034,7 @@
 					</div>
 					{#if editingTask.description}
 						<div class="detail-description">
-							<span class="field-label">Description</span>
+							<span class="field-label">{t('tasks.form.description')}</span>
 							<p>{editingTask.description}</p>
 						</div>
 					{/if}
@@ -1357,13 +2060,13 @@
 										{#if a.kind === 'comment'}
 											<div class="activity-head">
 												<span class="activity-author">{t('tasks.activity_commented', { name: a.authorName || a.authorEmail })}</span>
-												<span class="activity-time">{new Date(a.createdAt).toLocaleString()}</span>
+												<span class="activity-time">{formatDateTime(a.createdAt)}</span>
 											</div>
 											<p class="activity-body">{a.body}</p>
 										{:else}
 											<div class="activity-head">
 												<span class="activity-system">{activitySystemText(a)}</span>
-												<span class="activity-time">{new Date(a.createdAt).toLocaleString()}</span>
+												<span class="activity-time">{formatDateTime(a.createdAt)}</span>
 											</div>
 										{/if}
 									</li>
@@ -1372,19 +2075,38 @@
 						{/if}
 
 						<div class="comment-box">
-							<Textarea
-								label={t('tasks.comment_submit')}
+							<label class="field-label comment-label" for={commentEditorId}>{t('tasks.comment_submit')}</label>
+							<textarea
+								id={commentEditorId}
+								class="comment-textarea"
 								value={commentBody}
-								oninput={onCommentInput}
 								rows={2}
-								placeholder={t('tasks.comment_placeholder')}
 								maxlength={5000}
-							/>
-							{#if mentionShow && mentionResults.length > 0}
-								<div class="assignee-dropdown" role="listbox">
-									{#each mentionResults as c (c.id)}
+								placeholder={t('tasks.comment_placeholder')}
+								aria-describedby={mentionStatusId}
+								aria-controls={mentionOpen ? mentionListboxId : undefined}
+								aria-activedescendant={mentionOpen && mentionActiveIndex >= 0 ? mentionOptionId(mentionActiveIndex) : undefined}
+								aria-autocomplete="list"
+								bind:this={commentTextarea}
+								oninput={onCommentInput}
+								onkeydown={onMentionKeydown}
+								onkeyup={onMentionCaretMove}
+								onpointerup={onMentionCaretMove}
+								onselect={onMentionCaretMove}
+							></textarea>
+							<span id={mentionStatusId} class="sr-only" role="status" aria-live="polite" aria-atomic="true">{mentionStatusText}</span>
+							{#if mentionOpen}
+								<div id={mentionListboxId} class="assignee-dropdown" role="listbox" aria-label={t('tasks.keyboard.mention_toggle')}>
+									{#each mentionResults as c, idx (c.id)}
 										{@const addr = c.email || c.emails?.[0]?.address || ''}
-										<button type="button" class="assignee-item" role="option" aria-selected="false" onclick={() => pickMention(c)}>
+										<button
+											id={mentionOptionId(idx)}
+											type="button"
+											class="assignee-item"
+											role="option"
+											aria-selected={mentionActiveIndex === idx}
+											onclick={() => pickMention(c)}
+										>
 											<strong>{c.displayName || addr}</strong>
 											{#if c.displayName}<span>{addr}</span>{/if}
 										</button>
@@ -1392,7 +2114,14 @@
 								</div>
 							{/if}
 							<div class="comment-actions">
-								<span class="comment-hint">{t('tasks.comment_mention_hint')}</span>
+								<button
+									type="button"
+									class="comment-mention-toggle"
+									aria-label={t('tasks.keyboard.mention_toggle')}
+									aria-expanded={mentionOpen}
+									aria-controls={mentionOpen ? mentionListboxId : undefined}
+									onclick={toggleMentionSuggestions}
+								>{t('tasks.comment_mention_hint')}</button>
 								<Button variant="primary" size="sm" disabled={commentSaving || !commentBody.trim()} onclick={submitComment}>
 									{t('tasks.comment_submit')}
 								</Button>
@@ -1404,9 +2133,9 @@
 		{/snippet}
 		{#snippet footer()}
 			<div class="detail-actions">
-				<Button variant="secondary" size="sm" onclick={() => editingTask && openEditModal(editingTask)}>Edit</Button>
-				<Button variant="danger" size="sm" disabled={editingTask ? isTaskBusy(editingTask.id) : false} onclick={() => { if (editingTask) { removeTask(editingTask); closeModal(); } }}>
-					{editingTask && isTaskBusy(editingTask.id) ? 'Deleting...' : 'Delete'}
+				<Button variant="secondary" size="sm" onclick={() => editingTask && openEditModal(editingTask)}>{t('common.edit')}</Button>
+				<Button variant="danger" size="sm" disabled={editingTask ? isTaskBusy(editingTask.id) : false} onclick={() => { if (editingTask) { const task = editingTask; requestTaskDelete(task, null); closeModal(); } }}>
+					{editingTask && isTaskBusy(editingTask.id) ? t('tasks.form.deleting') : t('common.delete')}
 				</Button>
 			</div>
 		{/snippet}
@@ -1416,9 +2145,10 @@
 	<Dialog
 		open={showListDialog}
 		title={listDialogMode === 'create' ? t('tasks.lists.new') : t('tasks.lists.rename')}
-		onClose={closeListDialog}
+		onClose={requestCloseListDialog}
 	>
 		{#snippet children()}
+			{#if listDialogError}<p role="alert">{listDialogError}</p>{/if}
 			<form class="tasks-form" onsubmit={(e) => { e.preventDefault(); saveListDialog(); }}>
 				<Input
 					label={t('tasks.lists.title')}
@@ -1432,9 +2162,25 @@
 		{#snippet footer()}
 			<div class="form-actions">
 				<Button variant="primary" type="submit" disabled={listDialogSaving || !listDialogName.trim()} onclick={saveListDialog}>
-					{listDialogSaving ? 'Saving...' : 'Save'}
+					{listDialogSaving ? t('tasks.form.saving') : t('tasks.form.save')}
 				</Button>
-				<Button variant="secondary" onclick={closeListDialog}>Cancel</Button>
+				<Button variant="secondary" onclick={requestCloseListDialog}>{t('common.cancel')}</Button>
+			</div>
+		{/snippet}
+	</Dialog>
+	<!-- Unsaved changes confirmation -->
+	<Dialog
+		open={pendingUnsaved !== null}
+		title={t('common.unsaved_title')}
+		onClose={keepEditing}
+	>
+		{#snippet children()}
+			<p>{t('tasks.form.discardBody')}</p>
+		{/snippet}
+		{#snippet footer()}
+			<div class="form-actions">
+				<Button variant="ghost" onclick={keepEditing}>{t('tasks.form.keep')}</Button>
+				<Button variant="danger" onclick={discardUnsaved}>{t('common.unsaved_leave')}</Button>
 			</div>
 		{/snippet}
 	</Dialog>
@@ -1462,8 +2208,74 @@
 			</Button>
 		{/snippet}
 	</Dialog>
+	<!-- Task delete confirmation -->
+	<Dialog
+		open={pendingDeleteTask !== null}
+		title={pendingDeleteTask ? taskLabel(t('tasks.board.delete'), pendingDeleteTask.task) : ''}
+		onClose={cancelTaskDelete}
+	>
+		{#snippet children()}
+			{#if pendingDeleteTask}
+				<p>{t('tasks.deleteConfirmBody')}</p>
+				<p>{taskDeleteScopeLabel(pendingDeleteTask.target)}</p>
+				{#if taskDeleteUncertain}
+					<p role="alert">{taskDeleteReadFailed ? t('tasks.read.failed') : t('tasks.receipt.unconfirmed')}</p>
+				{/if}
+			{/if}
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={deletingTask} onclick={cancelTaskDelete}>
+				{t('common.cancel')}
+			</Button>
+			{#if taskDeleteUncertain}
+				<Button variant="secondary" disabled={checkingTaskDelete} onclick={checkTaskDelete}>
+					{t('tasks.receipt.check')}
+				</Button>
+			{/if}
+			<Button variant="danger" disabled={deletingTask || taskDeleteUncertain || checkingTaskDelete} onclick={executeTaskDelete}>
+				{t('common.delete')}
+			</Button>
+		{/snippet}
+	</Dialog>
+
+{/if}
 
 <style>
+
+	.task-surface {
+		display: flex;
+		flex-direction: column;
+		height: 100%;
+		min-height: 0;
+	}
+	.task-surface :global(.pim-shell) { min-height: 0; }
+
+	@container (max-width: 767px) {
+		.task-surface :global(.pim-topbar) {
+			height: auto;
+			padding: var(--space-2) var(--space-3);
+		}
+		.task-surface :global(.pim-topbar__title) { display: none; }
+		.task-surface :global(.pim-topbar__actions) {
+			min-width: 0;
+			width: 100%;
+			flex-wrap: wrap;
+		}
+		.compact-scope { flex: 1 0 100%; }
+		.compact-scope :global(.sj-select-wrap) { flex: 1 1 0; }
+		.task-surface :global(.pim-topbar__actions > .sj-field) { flex: 1 1 35%; min-width: 0; }
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.task-surface :global(.pim-topbar button),
+		.task-surface :global(.pim-topbar input),
+		.task-surface :global(.assigned-row select) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+		.assigned-row { flex-wrap: wrap; }
+		.assigned-row-main { flex-basis: 50%; }
+	}
 
 	/* — Error — */
 	.error-banner {
@@ -1595,14 +2407,45 @@
 	}
 
 	.assigned-provenance {
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		color: var(--text-secondary);
+		overflow-wrap: anywhere;
 	}
 
 	/* — View toggle — */
 	.view-toggle {
 		display: flex;
 		gap: 2px;
+	}
+
+	.compact-scope {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-width: 0;
+	}
+
+	.compact-scope :global(.sj-select-wrap) {
+		min-width: 0;
+		max-width: min(100%, 24ch);
+	}
+
+	.compact-scope :global(select),
+	.sidebar-filter :global(select) {
+		min-height: var(--touch-target-min);
+	}
+
+	@container (min-width: 768px) {
+		.compact-scope {
+			display: none;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.compact-scope :global(select),
+		.sidebar-filter :global(select) {
+			border-color: CanvasText;
+		}
 	}
 
 	/* — Loading / empty — */
@@ -1691,6 +2534,61 @@
 		cursor: grab;
 	}
 
+	.task-open {
+		display: block;
+		width: 100%;
+		min-height: var(--sidebar-item-height);
+		padding: 0;
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: start;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+
+	.task-open:hover {
+		color: var(--text-accent);
+		text-decoration: underline;
+		text-underline-offset: var(--space-1);
+	}
+
+	.check-target, .card-priority {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: var(--space-2);
+	}
+
+	.check-target {
+		min-height: var(--row-height);
+		min-width: var(--row-height);
+		cursor: pointer;
+	}
+
+	.check-target input { margin: 0; cursor: pointer; accent-color: var(--accent); }
+	.card-priority { color: var(--text-secondary); font-size: var(--text-sm); }
+	.task-open:focus-visible, .action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
+		outline: var(--space-0-5) solid var(--text-accent);
+		outline-offset: var(--space-0-5);
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.task-open, .check-target, .action-btn {
+			min-width: var(--table-toolbar-height);
+			min-height: var(--table-toolbar-height);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.task-open:focus-visible, .action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
+			outline-color: Highlight;
+		}
+		.action-btn { border-color: ButtonBorder; }
+	}
+
 	.task-card.dragging,
 	.list-row.dragging {
 		opacity: 0.5;
@@ -1733,6 +2631,7 @@
 		margin: 0 0 0.5rem;
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
+		overflow-wrap: anywhere;
 		line-height: 1.4;
 	}
 
@@ -1740,6 +2639,7 @@
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
 		margin-bottom: 0.5rem;
+		overflow-wrap: anywhere;
 	}
 
 	.card-actions {
@@ -1750,11 +2650,11 @@
 
 	.action-btn {
 		background: var(--surface-sunken);
-		color: var(--text-secondary);
+		color: var(--text-primary);
 		border: 1px solid var(--border-default);
 		padding: 0.2rem 0.5rem;
 		border-radius: var(--radius-sm);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		font-family: var(--font-sans);
 		cursor: pointer;
 		transition: background var(--duration-fast, 0.15s);
@@ -1796,10 +2696,6 @@
 		color: var(--text-primary);
 	}
 
-	.list-row {
-		cursor: pointer;
-	}
-
 	.list-row:hover {
 		background: var(--surface-hover);
 	}
@@ -1813,6 +2709,8 @@
 		text-decoration: line-through;
 		color: var(--text-secondary);
 	}
+
+	.list-title.done .task-open { text-decoration: line-through; }
 
 	/* — Subtasks (one level) — */
 	.sub-row td:first-child {
@@ -1851,6 +2749,7 @@
 	.list-desc {
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
+		overflow-wrap: anywhere;
 	}
 
 	/* — Status badges — */
@@ -2153,19 +3052,73 @@
 
 	.comment-box {
 		position: relative;
-		margin-top: 0.5rem;
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		margin-top: var(--space-2);
+	}
+
+	.comment-label {
+		display: block;
+	}
+
+	.comment-textarea {
+		width: 100%;
+		box-sizing: border-box;
+		min-height: calc(var(--control-height) * 2);
+		padding: var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-primary);
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		line-height: 1.5;
+		resize: vertical;
+	}
+
+	.comment-textarea:focus-visible {
+		outline: var(--space-0-5) solid var(--text-accent);
+		outline-offset: var(--space-0-5);
+		border-color: var(--accent);
 	}
 
 	.comment-actions {
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
-		gap: 0.5rem;
-		margin-top: 0.4rem;
+		gap: var(--space-2);
+		margin-top: var(--space-1);
 	}
 
-	.comment-hint {
-		font-size: var(--text-xs);
+	.comment-mention-toggle {
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
+		padding: var(--space-1) var(--space-2);
+		border: 0;
+		border-radius: var(--radius-sm);
+		background: transparent;
 		color: var(--text-secondary);
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		text-align: start;
+		cursor: pointer;
+	}
+
+	.comment-mention-toggle:hover {
+		background: var(--surface-hover);
+		color: var(--text-primary);
+	}
+
+	.comment-mention-toggle:focus-visible {
+		outline: var(--space-0-5) solid var(--text-accent);
+		outline-offset: var(--space-0-5);
+	}
+
+	@media (forced-colors: active) {
+		.comment-mention-toggle:focus-visible,
+		.comment-textarea:focus-visible {
+			outline-color: Highlight;
+		}
 	}
 </style>

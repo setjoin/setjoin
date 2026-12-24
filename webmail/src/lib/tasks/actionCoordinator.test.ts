@@ -194,4 +194,142 @@ describe('TasksActionCoordinator', () => {
 		expect(adapter.create).toHaveBeenCalledTimes(1);
 		expect(adapter.refresh).toHaveBeenCalledTimes(1);
 	});
+	it('rejects copy restoration that reuses the original task identity', async () => {
+		const adapter = makeAdapter();
+		adapter.create.mockResolvedValue('7101');
+		const coordinator = new TasksActionCoordinator(adapter);
+		const recipe = coordinator.restoreRecipe(personal, {
+			id: '7101',
+			title: 'Original',
+		} as Task);
+
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow();
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not retry an uncertain copy restoration on the same recipe', async () => {
+		const adapter = makeAdapter();
+		adapter.create
+			.mockRejectedValueOnce(new Error('network offline'))
+			.mockResolvedValueOnce('7202');
+		const coordinator = new TasksActionCoordinator(adapter);
+		const recipe = coordinator.restoreRecipe(personal, {
+			id: '7201',
+			title: 'Original',
+		} as Task);
+
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow('network offline');
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow();
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not copy again after a confirmed restoration is manually repeated', async () => {
+		const adapter = makeAdapter();
+		adapter.create.mockResolvedValue('7302');
+		const coordinator = new TasksActionCoordinator(adapter);
+		const recipe = coordinator.restoreRecipe(personal, {
+			id: '7301',
+			title: 'Original',
+		} as Task);
+
+		const completion = await coordinator.restoreCopy(recipe);
+		expect(completion.value).toBe('7302');
+		await expect(coordinator.restoreCopy(recipe)).rejects.toThrow();
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+	});
+	it('skips personal and shared refresh for a late successful update after fence invalidation', async () => {
+		for (const target of [personal, shared]) {
+			const adapter = makeAdapter();
+			const write = deferred<void>();
+			adapter.update.mockReturnValueOnce(write.promise);
+			const coordinator = new TasksActionCoordinator(adapter);
+			let current = true;
+			const pending = coordinator.update(
+				target,
+				'task-a',
+				{ title: 'A' },
+				'reorder',
+				() => current,
+			);
+			current = false;
+			write.resolve();
+			await pending;
+			expect(adapter.update).toHaveBeenCalledTimes(1);
+			expect(adapter.refresh).not.toHaveBeenCalled();
+		}
+	});
+
+	it('skips personal and shared refresh for a late successful removal after fence invalidation', async () => {
+		for (const target of [personal, shared]) {
+			const adapter = makeAdapter();
+			const write = deferred<void>();
+			adapter.remove.mockReturnValueOnce(write.promise);
+			const coordinator = new TasksActionCoordinator(adapter);
+			let current = true;
+			const pending = coordinator.remove(
+				target,
+				{ id: 'task-a', title: 'Delete me' } as Task,
+				() => current,
+			);
+			current = false;
+			write.resolve();
+			await pending;
+			expect(adapter.remove).toHaveBeenCalledTimes(1);
+			expect(adapter.refresh).not.toHaveBeenCalled();
+		}
+	});
+
+	it('skips personal and shared refresh for a late successful copy restoration after fence invalidation', async () => {
+		for (const target of [personal, shared]) {
+			const adapter = makeAdapter();
+			const write = deferred<string>();
+			adapter.create.mockReturnValueOnce(write.promise);
+			const coordinator = new TasksActionCoordinator(adapter);
+			const recipe = coordinator.restoreRecipe(target, {
+				id: 'original-id',
+				title: 'Original',
+			} as Task);
+			let current = true;
+			const pending = coordinator.restoreCopy(recipe, () => current);
+			current = false;
+			write.resolve('replacement-id');
+			await expect(pending).resolves.toMatchObject({ target, value: 'replacement-id' });
+			expect(adapter.create).toHaveBeenCalledTimes(1);
+			expect(adapter.refresh).not.toHaveBeenCalled();
+		}
+	});
+
+	it('forwards the original fence through update refresh while another modal is open', async () => {
+		const adapter = makeAdapter();
+		const coordinator = new TasksActionCoordinator(adapter);
+		const isCurrent = vi.fn(() => true);
+		await coordinator.update(shared, 'task-a', { title: 'A' }, 'move', isCurrent);
+		expect(adapter.refresh).toHaveBeenCalledTimes(1);
+		expect(adapter.refresh).toHaveBeenCalledWith(shared, isCurrent);
+	});
+
+	it('forwards the original fence through remove refresh while another modal is open', async () => {
+		const adapter = makeAdapter();
+		const coordinator = new TasksActionCoordinator(adapter);
+		const isCurrent = vi.fn(() => true);
+		await coordinator.remove(shared, { id: 'task-a', title: 'Task' } as Task, isCurrent);
+		expect(adapter.refresh).toHaveBeenCalledTimes(1);
+		expect(adapter.refresh).toHaveBeenCalledWith(shared, isCurrent);
+	});
+
+	it('restores a copy after leaving Tasks while the session, mailbox, and list fence remains current', async () => {
+		const adapter = makeAdapter();
+		adapter.create.mockResolvedValue('replacement-id');
+		const coordinator = new TasksActionCoordinator(adapter);
+		const recipe = coordinator.restoreRecipe(shared, {
+			id: 'original-id',
+			title: 'Original',
+		} as Task);
+		const isCurrent = vi.fn(() => true);
+		const completion = await coordinator.restoreCopy(recipe, isCurrent);
+		expect(completion.value).toBe('replacement-id');
+		expect(adapter.create).toHaveBeenCalledTimes(1);
+		expect(adapter.refresh).toHaveBeenCalledTimes(1);
+		expect(adapter.refresh).toHaveBeenCalledWith(shared, isCurrent);
+	});
 });

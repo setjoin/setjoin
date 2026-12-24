@@ -32,6 +32,11 @@ import {
 	loadActiveView,
 	setActiveView,
 	createListTask,
+	createTaskList,
+	renameTaskList,
+	deleteTaskList,
+	addTaskListMember,
+	removeTaskListMember,
 	updateListTask,
 	deleteListTask,
 	refreshListTaskTarget,
@@ -73,6 +78,15 @@ beforeEach(() => {
 });
 
 describe('view switching', () => {
+	it('checks assigned rows before publishing and clears a confirmed read denial', async () => {
+		activeView.set({ kind: 'assigned' });
+		assignedTasks.set([assignedRow('42')]);
+		taskAssignedGet.mockRejectedValueOnce(Object.assign(new Error('Denied'), { status: 403 }));
+		await expect(loadActiveView()).rejects.toThrow();
+		expect(get(assignedTasks)).toEqual([]);
+		expect(taskAssignedGet).toHaveBeenCalledWith({ verify: true });
+	});
+
 	it('personal view is the default and loads nothing', async () => {
 		expect(get(activeView)).toEqual({ kind: 'personal' });
 		await loadActiveView();
@@ -92,7 +106,7 @@ describe('view switching', () => {
 		taskListTasks.mockResolvedValue({ state: '5', list: [taskRow('t1')] });
 		setActiveView({ kind: 'list', listId: 'L1' });
 		await loadActiveView();
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 		expect(get(listTasks).map((t) => t.id)).toEqual(['t1']);
 		expect(get(listState)).toBe('5');
 	});
@@ -125,6 +139,9 @@ describe('captured-list action seam', () => {
 		await expect(createListTask('L1', { title: 'A' }, false)).resolves.toBe('new-id');
 		await updateListTask('L1', 'T1', { title: 'B' }, false);
 		await deleteListTask('L1', 'T1', false);
+		expect(taskListTaskSet).toHaveBeenCalledWith('L1', { k1: { title: 'A' } }, null, null, { verify: true });
+		expect(taskListTaskSet).toHaveBeenNthCalledWith(2, 'L1', null, { T1: { title: 'B' } }, null, { verify: true });
+		expect(taskListTaskSet).toHaveBeenLastCalledWith('L1', null, null, ['T1'], { verify: true });
 		expect(taskListTasks).not.toHaveBeenCalled();
 	});
 
@@ -149,7 +166,7 @@ describe('captured-list action seam', () => {
 		activeView.set({ kind: 'personal' });
 		taskListTasks.mockResolvedValue({ state: '9', list: [taskRow('hidden-list')] });
 		await expect(refreshListTaskTarget('L1')).resolves.toBe(false);
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 		expect(get(listTasks).map((task) => task.id)).toEqual(['current']);
 	});
 
@@ -283,7 +300,7 @@ describe('onTaskListPush', () => {
 		onTaskListPush('L1');
 		await Promise.resolve();
 		await Promise.resolve();
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 	});
 
 	it('does NOT refetch a different list that is not on screen', async () => {
@@ -300,7 +317,7 @@ describe('onTaskListPush', () => {
 		onTaskListPush(null);
 		await Promise.resolve();
 		await Promise.resolve();
-		expect(taskListTasks).toHaveBeenCalledWith('L1');
+		expect(taskListTasks).toHaveBeenCalledWith('L1', { verify: true });
 	});
 
 	it('refetches the assigned view regardless of which list changed (it may reference any)', async () => {
@@ -339,5 +356,460 @@ describe('loadLists', () => {
 		taskListGet.mockResolvedValue([listRow('L1'), listRow('L2')]);
 		await loadLists();
 		expect(get(taskLists).map((l) => l.id)).toEqual(['L1', 'L2']);
+	});
+	it.each([
+		{ status: 403, type: 'forbidden' },
+		{ status: 404, type: 'notFound' }
+	])('withdraws the selected list when TaskList/tasks denies read access', async ({ status, type }) => {
+		taskListGet
+			.mockResolvedValueOnce([listRow('denied-list.test'), listRow('kept-list.test')])
+			.mockResolvedValue([listRow('kept-list.test')]);
+		await loadLists();
+		listTasks.set([taskRow('pending-shared.test')]);
+		listState.set('6');
+		const retainedAssigned = [
+			assignedRow('personal-assigned.test', { listId: null }),
+			assignedRow('kept-assigned.test', { listId: 'kept-list.test', listName: 'kept-list.test' })
+		];
+		assignedTasks.set([
+			retainedAssigned[0],
+			assignedRow('denied-assigned.test', { listId: 'denied-list.test', listName: 'denied-list.test' }),
+			retainedAssigned[1]
+		]);
+		taskAssignedGet.mockResolvedValue(retainedAssigned);
+		taskListTasks.mockRejectedValueOnce(Object.assign(new Error(type), { status, jmapType: type }));
+
+		setActiveView({ kind: 'list', listId: 'denied-list.test' });
+		await vi.waitFor(() => expect(get(activeView)).toEqual({ kind: 'personal' }));
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(assignedTasks).map((task) => task.id)).toEqual([
+			'personal-assigned.test',
+			'kept-assigned.test'
+		]);
+		expect(get(listLoadError)).toBeNull();
+	});
+
+	it('withdraws a selected list removed from a successful summary refresh', async () => {
+		taskListGet
+			.mockResolvedValueOnce([listRow('denied-list.test'), listRow('kept-list.test')])
+			.mockResolvedValue([listRow('kept-list.test')]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: 'denied-list.test' });
+		listTasks.set([taskRow('pending-shared.test')]);
+		listState.set('3');
+		const retainedAssigned = [
+			assignedRow('personal-assigned.test', { listId: null }),
+			assignedRow('kept-assigned.test', { listId: 'kept-list.test', listName: 'kept-list.test' })
+		];
+		assignedTasks.set([
+			retainedAssigned[0],
+			assignedRow('denied-assigned.test', { listId: 'denied-list.test', listName: 'denied-list.test' }),
+			retainedAssigned[1]
+		]);
+		taskAssignedGet.mockResolvedValue(retainedAssigned);
+
+		await loadLists();
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(assignedTasks).map((task) => task.id)).toEqual([
+			'personal-assigned.test',
+			'kept-assigned.test'
+		]);
+	});
+
+	it('does not republish stale rows after a list is withdrawn from summaries', async () => {
+		const pending = Promise.withResolvers<{ state: string; list: Task[] }>();
+		taskListGet
+			.mockResolvedValueOnce([listRow('denied-list.test'), listRow('kept-list.test')])
+			.mockResolvedValue([listRow('kept-list.test')]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: 'denied-list.test' });
+		taskListTasks.mockReturnValueOnce(pending.promise);
+		const reading = loadActiveView();
+		await loadLists();
+
+		pending.resolve({ state: '9', list: [taskRow('stale-shared.test')] });
+		await reading;
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+	});
+
+	it('keeps last usable list rows and summary through a transient failure and retries cleanly', async () => {
+		taskListGet.mockResolvedValue([listRow('denied-list.test'), listRow('kept-list.test')]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: 'denied-list.test' });
+		listTasks.set([taskRow('kept-task.test')]);
+		listState.set('4');
+		taskListTasks.mockRejectedValueOnce(Object.assign(new Error('timeout'), { status: 503 }));
+
+		onTaskListPush('denied-list.test');
+		await vi.waitFor(() => expect(get(listLoadError)?.listId).toBe('denied-list.test'));
+
+		expect(get(taskLists).map((list) => list.id)).toEqual(['denied-list.test', 'kept-list.test']);
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'denied-list.test' });
+		expect(get(listTasks).map((task) => task.id)).toEqual(['kept-task.test']);
+		expect(get(listState)).toBe('4');
+		expect(get(listLoadError)?.listId).toBe('denied-list.test');
+
+		taskListTasks.mockResolvedValueOnce({ state: '5', list: [taskRow('fresh-task.test')] });
+		onTaskListPush('denied-list.test');
+		await vi.waitFor(() => expect(get(listState)).toBe('5'));
+
+		expect(get(listLoadError)).toBeNull();
+		expect(get(listTasks).map((task) => task.id)).toEqual(['fresh-task.test']);
+		expect(get(listState)).toBe('5');
+	});
+});
+
+describe('view switching while reads are pending (#901)', () => {
+	it('discards an old shared-list read after setActiveView switches lists', async () => {
+		const oldRead = Promise.withResolvers<{ state: string; list: Task[] }>();
+		const newRead = Promise.withResolvers<{ state: string; list: Task[] }>();
+		taskListTasks
+			.mockImplementationOnce(() => oldRead.promise)
+			.mockImplementationOnce(() => newRead.promise);
+
+		setActiveView({ kind: 'list', listId: 'old-list-901.test' });
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'old-list-901.test' });
+		expect(taskListTasks).toHaveBeenCalledWith('old-list-901.test', { verify: true });
+
+		// The last verified snapshot must disappear before the next list can accept writes.
+		listTasks.set([taskRow('old-visible')]);
+		listState.set('6');
+		setActiveView({ kind: 'list', listId: 'new-list-901.test' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'new-list-901.test' });
+		expect(taskListTasks).toHaveBeenCalledWith('new-list-901.test', { verify: true });
+
+		oldRead.resolve({ state: '1', list: [taskRow('old-row-901.test')] });
+		await oldRead.promise;
+		await Promise.resolve();
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'new-list-901.test' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(listLoadError)).toBeNull();
+
+		newRead.resolve({ state: '7', list: [taskRow('new-row-901.test')] });
+		await vi.waitFor(() => expect(get(listTasks).map((task) => task.id)).toEqual(['new-row-901.test']));
+		expect(get(activeView)).toEqual({ kind: 'list', listId: 'new-list-901.test' });
+		expect(get(listState)).toBe('7');
+	});
+
+	it('lets only a current assigned read clear rows after a stale denial', async () => {
+		const staleRead = Promise.withResolvers<AssignedTask[]>();
+		taskAssignedGet
+			.mockReturnValueOnce(staleRead.promise)
+			.mockResolvedValueOnce([assignedRow('fresh-assigned-901.test')]);
+
+		setActiveView({ kind: 'assigned' });
+		await loadActiveView();
+		expect(get(activeView)).toEqual({ kind: 'assigned' });
+		expect(get(assignedTasks).map((task) => task.id)).toEqual(['fresh-assigned-901.test']);
+
+		staleRead.reject(Object.assign(new Error('stale denial'), { status: 403 }));
+		await expect(staleRead.promise).rejects.toThrow('stale denial');
+		expect(get(assignedTasks).map((task) => task.id)).toEqual(['fresh-assigned-901.test']);
+
+		taskAssignedGet.mockRejectedValueOnce(Object.assign(new Error('current denial'), { status: 403 }));
+		await expect(loadActiveView()).rejects.toThrow('current denial');
+		expect(get(activeView)).toEqual({ kind: 'assigned' });
+		expect(get(assignedTasks)).toEqual([]);
+	});
+});
+
+describe('access recovery and reset ownership (#901)', () => {
+	it('drops previously visible A and re-admits previously withdrawn B in one fresh list read', async () => {
+		const listA = listRow('visible-list-a.test');
+		const listB = listRow('withdrawn-list-b.test');
+		taskListGet.mockResolvedValueOnce([listA, listB]);
+		await loadLists();
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id, listB.id]);
+
+		activeView.set({ kind: 'list', listId: listB.id });
+		taskListTasks.mockRejectedValueOnce(
+			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })
+		);
+		await loadActiveView();
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id]);
+
+		taskListGet.mockResolvedValueOnce([listB]);
+		await loadLists();
+
+		expect(get(taskLists).map((list) => list.id)).toEqual([listB.id]);
+	});
+
+	it('does not reopen a list when a denial lands during a fresh membership read', async () => {
+		const listA = listRow('kept-list-901.test');
+		const listB = listRow('denied-list-901.test');
+		taskListGet.mockResolvedValueOnce([listA, listB]);
+		await loadLists();
+
+		const pendingSummary = Promise.withResolvers<TaskList[]>();
+		taskListGet.mockReturnValueOnce(pendingSummary.promise);
+		const summaryRead = loadLists();
+
+		activeView.set({ kind: 'list', listId: listB.id });
+		taskListTasks.mockRejectedValueOnce(
+			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })
+		);
+		await loadActiveView();
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id]);
+
+		pendingSummary.resolve([listA, listB]);
+		await summaryRead;
+
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id]);
+		await expect(refreshListTaskTarget(listB.id)).resolves.toBe(false);
+	});
+});
+
+describe('reset ownership of outstanding task writes (#901)', () => {
+	it.each([
+		['create', () => createTaskList('Schedule'), taskListSet],
+		['rename', () => renameTaskList('20', 'Schedule'), taskListSet],
+		['remove', () => deleteTaskList('20'), taskListSet],
+		['invite', () => addTaskListMember('20', 'guest@example.test'), taskListMemberSet],
+		['uninvite', () => removeTaskListMember('20', '7'), taskListMemberSet],
+	] as const)('does not refresh a replacement list after %s', async (_label, send, method) => {
+		const pending = Promise.withResolvers<Record<string, unknown>>();
+		method.mockReturnValueOnce(pending.promise);
+		const write = send();
+		expect(method).toHaveBeenCalledTimes(1);
+		reset();
+		activeView.set({ kind: 'list', listId: '20' });
+		pending.resolve({ created: { k1: { id: '20' } } });
+		await write;
+		expect(get(activeView)).toEqual({ kind: 'list', listId: '20' });
+		expect(taskListGet).not.toHaveBeenCalled();
+		expect(taskListTasks).not.toHaveBeenCalled();
+	});
+
+	it('does not run a late default refresh after reset when an outstanding create settles', async () => {
+		const pendingWrite = Promise.withResolvers<{ created: { k1: { id: string } } }>();
+		taskListTaskSet.mockReturnValueOnce(pendingWrite.promise);
+		const creating = createListTask('L1', { title: 'A' });
+		expect(taskListTaskSet).toHaveBeenCalledWith('L1', { k1: { title: 'A' } }, null, null, { verify: true });
+
+		reset();
+		activeView.set({ kind: 'list', listId: 'new-list-901.test' });
+		pendingWrite.resolve({ created: { k1: { id: 'created-task-901.test' } } });
+
+		await expect(creating).resolves.toBe('created-task-901.test');
+		expect(taskListTasks).not.toHaveBeenCalled();
+	});
+
+	it('does not run a late default refresh after reset when an outstanding update settles', async () => {
+		const pendingWrite = Promise.withResolvers<void>();
+		taskListTaskSet.mockReturnValueOnce(pendingWrite.promise);
+		const updating = updateListTask('L1', 'T1', { title: 'B' });
+		expect(taskListTaskSet).toHaveBeenCalledWith('L1', null, { T1: { title: 'B' } }, null, { verify: true });
+
+		reset();
+		activeView.set({ kind: 'list', listId: 'new-list-901.test' });
+		pendingWrite.resolve();
+
+		await expect(updating).resolves.toBeUndefined();
+		expect(taskListTasks).not.toHaveBeenCalled();
+	});
+
+	it('does not run a late default refresh after reset when an outstanding delete settles', async () => {
+		const pendingWrite = Promise.withResolvers<void>();
+		taskListTaskSet.mockReturnValueOnce(pendingWrite.promise);
+		const deleting = deleteListTask('L1', 'T1');
+		expect(taskListTaskSet).toHaveBeenCalledWith('L1', null, null, ['T1'], { verify: true });
+
+		reset();
+		activeView.set({ kind: 'list', listId: 'new-list-901.test' });
+		pendingWrite.resolve();
+
+		await expect(deleting).resolves.toBeUndefined();
+		expect(taskListTasks).not.toHaveBeenCalled();
+	});
+});
+
+describe('shared task list member write confirmation (#901)', () => {
+	it.each([
+		['invite', () => addTaskListMember('20', 'guest@example.test'), ['20', ['guest@example.test'], []]],
+		['uninvite', () => removeTaskListMember('20', '7'), ['20', [], ['7']]]
+	] as const)('propagates an unconfirmed %s write without refreshing lists', async (_label, send, args) => {
+		taskListMemberSet.mockRejectedValueOnce(new Error('not an internal user'));
+		await expect(send()).rejects.toThrow('not an internal user');
+		expect(taskListMemberSet).toHaveBeenCalledExactlyOnceWith(...args);
+		expect(taskListGet).not.toHaveBeenCalled();
+	});
+});
+
+describe('independent membership retirement (#901)', () => {
+	it('refreshes granted list A after a write when another list B is withdrawn', async () => {
+		const listA = listRow('granted-list-a-901.test');
+		const listB = listRow('withdrawn-list-b-901.test');
+		taskListGet.mockResolvedValueOnce([listA, listB]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: listA.id });
+		listTasks.set([taskRow('current-a-901.test')]);
+		listState.set('1');
+
+		const pendingWrite = Promise.withResolvers<{ created: { k1: { id: string } } }>();
+		taskListTaskSet.mockReturnValueOnce(pendingWrite.promise);
+		const creating = createListTask(listA.id, { title: 'write on granted list A' });
+		expect(taskListTaskSet).toHaveBeenCalledWith(
+			listA.id,
+			{ k1: { title: 'write on granted list A' } },
+			null,
+			null,
+			{ verify: true }
+		);
+
+		taskListTasks.mockRejectedValueOnce(
+			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })
+		);
+		await expect(refreshListTaskTarget(listB.id)).resolves.toBe(false);
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id]);
+		expect(get(activeView)).toEqual({ kind: 'list', listId: listA.id });
+
+		taskListTasks.mockResolvedValueOnce({ state: '2', list: [taskRow('refreshed-a-901.test')] });
+		pendingWrite.resolve({ created: { k1: { id: 'created-a-901.test' } } });
+		await expect(creating).resolves.toBe('created-a-901.test');
+
+		expect(taskListTasks).toHaveBeenCalledWith(listA.id, { verify: true });
+		expect(get(listTasks).map((task) => task.id)).toEqual(['refreshed-a-901.test']);
+		expect(get(listState)).toBe('2');
+	});
+
+	it('resets active list A on deletion even after an unrelated list B is withdrawn', async () => {
+		const listA = listRow('deleted-list-a-901.test');
+		const listB = listRow('unrelated-list-b-901.test');
+		taskListGet.mockResolvedValueOnce([listA, listB]);
+		await loadLists();
+		activeView.set({ kind: 'list', listId: listA.id });
+		listTasks.set([taskRow('active-a-901.test')]);
+		listState.set('3');
+
+		const pendingDelete = Promise.withResolvers<void>();
+		taskListSet.mockReturnValueOnce(pendingDelete.promise);
+		const deleting = deleteTaskList(listA.id);
+		expect(taskListSet).toHaveBeenCalledWith(null, null, [listA.id], { verify: true });
+
+		taskListTasks.mockRejectedValueOnce(
+			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })
+		);
+		await expect(refreshListTaskTarget(listB.id)).resolves.toBe(false);
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id]);
+		expect(get(activeView)).toEqual({ kind: 'list', listId: listA.id });
+
+		pendingDelete.resolve();
+		await deleting;
+
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+		expect(get(listState)).toBe('0');
+		expect(get(listLoadError)).toBeNull();
+	});
+
+	it('re-admits B from a fresh summary without reviving D after its concurrent denial', async () => {
+		const listA = listRow('kept-list-a-901.test');
+		const listB = listRow('readded-list-b-901.test');
+		const listD = listRow('denied-list-d-901.test');
+		taskListGet.mockResolvedValueOnce([listA, listB, listD]);
+		await loadLists();
+
+		taskListTasks.mockRejectedValueOnce(
+			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })
+		);
+		await expect(refreshListTaskTarget(listB.id)).resolves.toBe(false);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id, listD.id]);
+
+		const pendingSummary = Promise.withResolvers<TaskList[]>();
+		taskListGet.mockReturnValueOnce(pendingSummary.promise);
+		const summaryRead = loadLists();
+
+		taskListTasks.mockRejectedValueOnce(
+			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })
+		);
+		await expect(refreshListTaskTarget(listD.id)).resolves.toBe(false);
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id]);
+
+		pendingSummary.resolve([listA, listB, listD]);
+		await summaryRead;
+
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id, listB.id]);
+		await expect(refreshListTaskTarget(listD.id)).resolves.toBe(false);
+	});
+
+	it('does not return a created list id after reset()', async () => {
+		const pendingCreate = Promise.withResolvers<{ created: { k1: { id: string } } }>();
+		taskListSet.mockReturnValueOnce(pendingCreate.promise);
+		const creating = createTaskList('Schedule');
+
+		reset();
+		pendingCreate.resolve({ created: { k1: { id: 'created-list-901.test' } } });
+
+		await expect(creating).resolves.toBeUndefined();
+		expect(taskListGet).not.toHaveBeenCalled();
+	});
+
+	it('does not revive an earlier write when membership is retired and renewed on the same active list', async () => {
+		const listA = listRow('renewed-list-a-901.test');
+		const listView = { kind: 'list' as const, listId: listA.id };
+		taskListGet.mockResolvedValueOnce([listA]);
+		await loadLists();
+		activeView.set(listView);
+		listTasks.set([taskRow('before-renewal-901.test')]);
+		listState.set('1');
+
+		const pendingWrite = Promise.withResolvers<{ created: { k1: { id: string } } }>();
+		taskListTaskSet.mockReturnValueOnce(pendingWrite.promise);
+		const creating = createListTask(listA.id, { title: 'earlier write' });
+
+		taskListTasks.mockRejectedValueOnce(
+			Object.assign(new Error('forbidden'), { status: 403, jmapType: 'forbidden' })
+		);
+		await expect(refreshListTaskTarget(listA.id)).resolves.toBe(false);
+		expect(get(activeView)).toEqual({ kind: 'personal' });
+		expect(get(listTasks)).toEqual([]);
+
+		taskListGet.mockResolvedValueOnce([listA]);
+		await loadLists();
+		expect(get(taskLists).map((list) => list.id)).toEqual([listA.id]);
+
+		activeView.set(listView);
+		taskListTasks.mockResolvedValueOnce({ state: '5', list: [taskRow('renewed-a-901.test')] });
+		await loadActiveView();
+		const callsBefore = taskListTasks.mock.calls.length;
+		expect(get(listTasks).map((task) => task.id)).toEqual(['renewed-a-901.test']);
+		expect(get(listState)).toBe('5');
+
+		pendingWrite.resolve({ created: { k1: { id: 'late-created-901.test' } } });
+		await expect(creating).resolves.toBe('late-created-901.test');
+
+		expect(taskListTasks).toHaveBeenCalledTimes(callsBefore);
+		expect(get(listTasks).map((task) => task.id)).toEqual(['renewed-a-901.test']);
+		expect(get(listState)).toBe('5');
+	});
+
+	it('does not navigate to a confirmed creation if its list read outlives reset', async () => {
+		taskListSet.mockResolvedValueOnce({ created: { k1: { id: '41' } } });
+		const listing = Promise.withResolvers<TaskList[]>();
+		taskListGet.mockReturnValueOnce(listing.promise);
+		const creation = createTaskList('Fixture');
+		await vi.waitFor(() => expect(taskListGet).toHaveBeenCalledTimes(1));
+		reset();
+		listing.resolve([listRow('41')]);
+		await expect(creation).resolves.toBeUndefined();
+		expect(get(taskLists)).toEqual([]);
 	});
 });

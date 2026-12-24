@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import CalendarApp from './CalendarApp.svelte';
 import TasksApp from './TasksApp.svelte';
@@ -636,7 +636,14 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		const tasksView = render(TasksApp);
 		await waitFor(() => expect(screen.getByText('Archive invoices')).toBeInTheDocument());
 
-		const statusSelect = screen.getByLabelText('Filter by status') as HTMLSelectElement;
+		// The shell exposes a compact toolbar and a desktop sidebar. jsdom
+		// does not apply container queries, so check both projections explicitly.
+		const shell = tasksView.container.querySelector<HTMLElement>('[data-pim-shell]')!;
+		const sidebar = shell.querySelector<HTMLElement>('aside')!;
+		const topbar = shell.querySelector<HTMLElement>('header')!;
+		const statusSelect = within(sidebar).getByLabelText('Filter by status') as HTMLSelectElement;
+		const compactStatus = within(topbar).getByLabelText('Filter by status');
+		expect(screen.getAllByLabelText('Filter by status')).toHaveLength(2);
 		await fireEvent.change(statusSelect, { target: { value: 'needs-action' } });
 		const searchInput = screen.getByLabelText('Search tasks') as HTMLInputElement;
 		await fireEvent.input(searchInput, { target: { value: 'board' } });
@@ -647,6 +654,7 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		});
 		expect(searchInput.value).toBe('board');
 		expect(statusSelect.value).toBe('needs-action');
+		expect(compactStatus).toHaveValue('needs-action');
 		expect(get(tasksSearchText)).toBe('board');
 		expect(get(tasksStatusFilter)).toBe('needs-action');
 
@@ -658,6 +666,7 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		// Search input, active filter, and matching Kanban card must stay intact.
 		expect(searchInput.value).toBe('board');
 		expect(statusSelect.value).toBe('needs-action');
+		expect(compactStatus).toHaveValue('needs-action');
 		expect(get(tasksSearchText)).toBe('board');
 		expect(get(tasksStatusFilter)).toBe('needs-action');
 		expect(screen.getByText('Prepare board deck')).toBeInTheDocument();
