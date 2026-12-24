@@ -5759,6 +5759,7 @@ const en: Record<string, string> = {
   "rules.edit": "Edit rule",
   "rules.delete": "Delete rule",
   "rules.deleteConfirm": "Delete “{name}”?",
+  "rules.unnamed_fallback": "Unnamed rule (ID {id})",
   "rules.deleteImpact": "Deleting this rule removes it permanently and stops it from applying to incoming mail. This cannot be undone.",
   "rules.deleteReasonDelivery": "This rule includes forwarding or delivery actions, so the personal editor cannot recreate it after deletion.",
   "rules.deleteReasonLimits": "This rule is outside the personal editor’s write limits, so it cannot be recreated after deletion.",

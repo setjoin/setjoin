@@ -267,6 +267,9 @@ describe('Quick Steps settings page (A2)', () => {
 
 		const alert = await screen.findByRole('alert');
 		expect(alert).toHaveTextContent(t('quickSteps.refresh_failed'));
+		expect(alert).toHaveTextContent(t('quickSteps.saved', { name: 'Archive it' }));
+		expect(alert).toHaveTextContent('Archive it');
+		expect(within(alert).getByRole('button', { name: /retry|try again|reload|refresh/i })).toBeInTheDocument();
 		expect(screen.getByText('File receipt')).toBeInTheDocument();
 		expect(screen.getByText('To team')).toBeInTheDocument();
 		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
@@ -296,6 +299,9 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
 		const alert = await screen.findByRole('alert');
 		expect(alert).toHaveTextContent(t('quickSteps.reconcile_failed'));
+		expect(alert).toHaveTextContent(t('quickSteps.deleted', { name: 'To team' }));
+		expect(alert).toHaveTextContent('To team');
+		expect(within(alert).getByRole('button', { name: /retry|try again|reload|refresh/i })).toBeInTheDocument();
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(screen.getByText('File receipt')).toBeInTheDocument();
 		expect(screen.getByText('To team')).toBeInTheDocument();
@@ -323,6 +329,7 @@ describe('Quick Steps settings page (A2)', () => {
 
 		const alert = await screen.findByRole('alert');
 		expect(alert).toHaveTextContent(t('quickSteps.refresh_failed'));
+		expect(alert).toHaveTextContent(t('quickSteps.saved', { name: 'First step' }));
 		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
 
 		listQuickSteps.mockResolvedValueOnce([
@@ -559,6 +566,47 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
 		resolveSave('99');
 		await waitFor(() => expect(screen.queryByTestId('qs-save-btn')).not.toBeInTheDocument());
+	});
+
+	it('disables the editor while saving and preserves edits made during an in-flight save', async () => {
+		let resolveSave!: (id: string) => void;
+		saveQuickStep.mockReturnValueOnce(new Promise<string>((resolve) => {
+			resolveSave = resolve;
+		}));
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockResolvedValueOnce([
+				...STEPS.map((s) => ({ ...s })),
+				{ id: '99', name: 'First name', icon: 'Zap', position: 2, actions: [{ type: 'mark_read' }] },
+			]);
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		const nameInput = screen.getByLabelText('Name') as HTMLInputElement;
+		await fireEvent.input(nameInput, { target: { value: 'First name' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+
+		const editorFieldset = nameInput.closest('fieldset');
+		expect(editorFieldset).not.toBeNull();
+		expect(editorFieldset).toBeDisabled();
+		expect(nameInput).toBeDisabled();
+		expect(screen.getByTestId('qs-save-btn')).toBeDisabled();
+		expect(screen.getByTestId('qs-add-action')).toBeDisabled();
+
+		// Simulate an edit arriving after submission while the save is in flight.
+		// The newer draft must survive a successful save instead of being cleared.
+		editorFieldset!.removeAttribute('disabled');
+		await fireEvent.input(nameInput, { target: { value: 'Newer name' } });
+
+		resolveSave('99');
+		await waitFor(() => expect(listQuickSteps).toHaveBeenCalledTimes(2));
+		await waitFor(() =>
+			expect(toasts.find((item) => item.message === t('quickSteps.saved', { name: 'First name' }))).toBeDefined()
+		);
+		expect(screen.getByLabelText('Name')).toHaveValue('Newer name');
+		expect(screen.getByTestId('qs-save-btn')).toBeEnabled();
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
 	});
 
 	it('disables and guards new, edit, and delete actions while a save is pending', async () => {

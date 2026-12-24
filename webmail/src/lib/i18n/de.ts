@@ -5915,6 +5915,7 @@ const de: Record<string, string> = {
   "rules.edit": "Regel bearbeiten",
   "rules.delete": "Regel löschen",
   "rules.deleteConfirm": "„{name}“ löschen?",
+  "rules.unnamed_fallback": "Unbenannte Regel (ID {id})",
   "rules.deleteImpact": "Diese Regel wird dauerhaft gelöscht und nicht mehr auf eingehende Nachrichten angewendet. Dies kann nicht rückgängig gemacht werden.",
   "rules.deleteReasonDelivery": "Diese Regel enthält Weiterleitungs- oder Zustellaktionen und kann vom persönlichen Editor nach dem Löschen nicht wiederhergestellt werden.",
   "rules.deleteReasonLimits": "Diese Regel überschreitet die Schreibgrenzen des persönlichen Editors und kann nach dem Löschen nicht wiederhergestellt werden.",

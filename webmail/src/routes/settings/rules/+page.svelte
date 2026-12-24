@@ -602,6 +602,10 @@
 		if (!conds) return acts;
 		return `${conds} · ${acts}`;
 	}
+
+	function ruleDisplayName(r: UserRule): string {
+		return r.name.trim() || t('rules.unnamed_fallback', { id: String(r.id) });
+	}
 </script>
 
 <div class="sj-rules-page">
@@ -700,9 +704,9 @@
 				{@const reasonId = `rule-readonly-reason-${r.id}`}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
-						<Switch aria-label={r.name} aria-describedby={readOnly ? reasonId : undefined} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
+						<Switch aria-label={ruleDisplayName(r)} aria-describedby={readOnly ? reasonId : undefined} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
 						<div class="sj-rules-item__body">
-							<span class="sj-rules-item__name">{r.name}</span>
+							<span class="sj-rules-item__name">{ruleDisplayName(r)}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
 							{#if readOnly}
 								<p class="sj-rules-item__reason" id={reasonId}>{readOnly}</p>
@@ -775,7 +779,7 @@
 
 <Dialog
 	open={deletePrompt !== null}
-	title={t('rules.deleteConfirm', { name: deletePrompt?.rule.name ?? '' })}
+	title={t('rules.deleteConfirm', { name: deletePrompt ? ruleDisplayName(deletePrompt.rule) : '' })}
 	onClose={cancelDelete}
 >
 	{#snippet children()}

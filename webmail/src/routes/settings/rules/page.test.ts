@@ -258,11 +258,17 @@ describe('/settings/rules', () => {
 	});
 
 	it('explains when a stored program cannot be recreated and keeps it until confirmed', async () => {
+		const fallback = t('rules.unnamed_fallback', { id: String(sampleRule.id) });
 		api.listRules.mockResolvedValue([{ ...sampleRule, name: '   ' }]);
 		render(RulesPage);
+		const ruleSwitch = await screen.findByRole('switch', { name: fallback });
+		expect(ruleSwitch).toBeInTheDocument();
+		expect(screen.getByText(fallback)).toBeInTheDocument();
 		await screen.findByTestId('rule-delete-7');
 		await fireEvent.click(screen.getByTestId('rule-delete-7'));
 		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(t('rules.deleteConfirm', { name: fallback }));
+		expect(dialog).toHaveTextContent(fallback);
 		expect(dialog).toHaveTextContent(t('rules.deleteReasonStored'));
 		expect(dialog).toHaveTextContent(t('rules.deleteImpact'));
 		expect(api.deleteRule).not.toHaveBeenCalled();

@@ -32,6 +32,7 @@
 	let loaded = $state(false);
 	let loadError = $state('');
 	let reconcileError = $state('');
+	let pendingNotice = $state('');
 	let editing = $state<QuickStep | null>(null);
 	let draftBaseline = $state('');
 	let saving = $state(false);
@@ -73,9 +74,12 @@
 			if (disposed || seq !== loadSeq) return;
 			applySteps(list);
 			loaded = true;
+			pendingNotice = '';
 		} catch {
 			if (disposed || seq !== loadSeq) return;
-			loadError = t('quickSteps.load_failed');
+			loadError = pendingNotice
+				? `${pendingNotice} ${t('quickSteps.refresh_failed')}`
+				: t('quickSteps.load_failed');
 		} finally {
 			if (!disposed && seq === loadSeq) loading = false;
 		}
@@ -88,7 +92,7 @@
 		};
 	});
 
-	async function refreshAfterChange(target?: QuickStep): Promise<boolean> {
+	async function refreshAfterChange(target?: QuickStep, confirmedNotice = ''): Promise<boolean> {
 		const seq = ++loadSeq;
 		loading = true;
 		loadError = '';
@@ -98,6 +102,7 @@
 			if (disposed || seq !== loadSeq) return false;
 			applySteps(next);
 			loaded = true;
+			pendingNotice = '';
 			if (target && next.some((s) => s.id === target.id)) {
 				verifyTarget = target;
 				reconcileError = `${t('quickSteps.delete_unconfirmed')} ${target.name} (ID ${target.id})`;
@@ -107,13 +112,11 @@
 			return true;
 		} catch {
 			if (disposed || seq !== loadSeq) return false;
-			if (target) {
-				verifyTarget = target;
-				loadError = t('quickSteps.reconcile_failed');
-			} else {
-				verifyTarget = null;
-				loadError = t('quickSteps.refresh_failed');
-			}
+			if (confirmedNotice) pendingNotice = confirmedNotice;
+			if (target) verifyTarget = target;
+			else verifyTarget = null;
+			const failure = target ? t('quickSteps.reconcile_failed') : t('quickSteps.refresh_failed');
+			loadError = pendingNotice ? `${pendingNotice} ${failure}` : failure;
 			return false;
 		} finally {
 			if (!disposed && seq === loadSeq) loading = false;
@@ -122,7 +125,7 @@
 
 	async function retryLoad() {
 		if (verifyTarget) {
-			await refreshAfterChange(verifyTarget);
+			await refreshAfterChange(verifyTarget, pendingNotice);
 		} else {
 			await load();
 		}
@@ -272,43 +275,55 @@
 	}
 
 	async function save() {
-		if (!editing || saving || deletingId !== null) return;
+		const draft = editing;
+		if (!draft || saving || deletingId !== null) return;
 		formError = '';
-		const name = editing.name.trim();
+		const name = draft.name.trim();
 		if (!name) {
 			formError = t('quickSteps.name_required');
 			return;
 		}
-		if (editing.actions.length === 0) {
+		if (draft.actions.length === 0) {
 			formError = t('quickSteps.action_required');
 			return;
 		}
-		const actionError = validateActions(editing.actions);
+		const actionError = validateActions(draft.actions);
 		if (actionError) {
 			formError = actionError;
 			return;
 		}
-		const epoch = editorEpoch;
-		const draftId = editing.id;
+		const submittedEpoch = editorEpoch;
+		const submittedSnapshot = serializeDraft(draft);
+		const draftId = draft.id;
+		const savedNotice = t('quickSteps.saved', { name });
+		const request = {
+			id: draftId || undefined,
+			name,
+			icon: draft.icon || 'Zap',
+			actions: cloneActions(draft.actions),
+		};
 		saving = true;
 		try {
-			const savedId = await saveQuickStep({
-				id: draftId || undefined,
-				name,
-				icon: editing.icon || 'Zap',
-				actions: editing.actions,
-			});
-			if (disposed || epoch !== editorEpoch) return;
+			const savedId = await saveQuickStep(request);
+			if (disposed || submittedEpoch !== editorEpoch) return;
 			if (!draftId && (typeof savedId !== 'string' || !savedId.trim())) {
 				formError = t('quickSteps.save_failed', { name });
 				return;
 			}
-			clearEditing();
-			const refreshed = await refreshAfterChange();
+			const unchanged = editing !== null && serializeDraft(editing) === submittedSnapshot;
+			if (unchanged) {
+				clearEditing();
+			} else if (editing) {
+				// Edits made while the save was in flight win: keep the newer draft
+				// dirty against the snapshot the server just stored.
+				if (!draftId && typeof savedId === 'string' && savedId.trim()) editing.id = savedId;
+				draftBaseline = submittedSnapshot;
+			}
+			const refreshed = await refreshAfterChange(undefined, savedNotice);
 			if (disposed) return;
-			if (refreshed) showToast(t('quickSteps.saved', { name }));
+			if (refreshed) showToast(savedNotice);
 		} catch {
-			if (disposed || epoch !== editorEpoch) return;
+			if (disposed || submittedEpoch !== editorEpoch) return;
 			formError = t('quickSteps.save_failed', { name });
 		} finally {
 			if (!disposed) saving = false;
@@ -334,18 +349,19 @@
 		if (!target || deletingId) return;
 		deletingId = target.id;
 		deleteError = '';
+		const deletedNotice = t('quickSteps.deleted', { name: target.name });
 		try {
 			await deleteQuickStep(target.id);
 			if (disposed) return;
 			if (editing && editing.id === target.id) clearEditing();
 			deleteTarget = null;
 			deleteTrigger = null;
-			const refreshed = await refreshAfterChange(target);
+			const refreshed = await refreshAfterChange(target, deletedNotice);
 			if (disposed) return;
 			deletingId = null;
 			await focusNewButton();
 			if (disposed) return;
-			if (refreshed && !verifyTarget) showToast(t('quickSteps.deleted', { name: target.name }));
+			if (refreshed && !verifyTarget) showToast(deletedNotice);
 		} catch {
 			if (disposed) return;
 			deleteError = t('quickSteps.delete_failed', { name: target.name });
@@ -444,72 +460,74 @@
 
 			{#if editing}
 				<div class="sj-qs-editor">
-					<Input label={t('quickSteps.name')} placeholder={t('quickSteps.name_placeholder')} bind:value={editing.name} />
+					<fieldset class="sj-qs-editor-fields" disabled={saving || deletingId !== null}>
+						<Input label={t('quickSteps.name')} placeholder={t('quickSteps.name_placeholder')} bind:value={editing.name} />
 
-					<fieldset class="sj-qs-icon-group">
-						<legend class="sj-qs-actions-label">{t('quickSteps.icon')}</legend>
-						<div class="sj-qs-icon-options">
-							{#each ICON_CHOICES as icon (icon)}
-								<label class="sj-qs-icon-option">
-									<input
-										type="radio"
-										name={`quick-steps-icon-${uid}`}
-										value={icon}
-										checked={editing.icon === icon}
-										onchange={() => {
-											if (editing) editing.icon = icon;
-										}}
-									/>
-									<Icon name={icon as never} size={16} strokeWidth={1.75} />
-									<span>{t(`quickSteps.icon.${icon}`)}</span>
-								</label>
-							{/each}
-						</div>
-						{#if editing.icon && !ICON_CHOICES.includes(editing.icon)}
-							<p class="sj-qs-note">{t('quickSteps.legacy_icon')} {editing.icon}</p>
-						{/if}
-					</fieldset>
-
-					<div class="sj-qs-actions">
-						<span class="sj-qs-actions-label">{t('quickSteps.actions')}</span>
-						{#each editing.actions as a, i (i)}
-							<div class="sj-qs-action-row">
-								<Select
-									label={actionControlLabel(a, i + 1)}
-									value={a.type}
-									onchange={(e) => changeActionType(i, (e.target as HTMLSelectElement).value as ActionType)}
-									options={ACTION_TYPES.map((ty) => ({ value: ty, label: actionLabel(ty) }))}
-								/>
-								{#if targetKey(a.type)}
-									{#if a.type === 'move_to' && actionRole(a) && !actionValue(a)}
-										<p class="sj-qs-note sj-qs-role-note">
-											{t('quickSteps.move_role_only')} {actionRole(a)}
-										</p>
-									{/if}
-									<Input
-										label={targetLabel(a.type)}
-										aria-label={actionTargetLabel(a, i + 1)}
-										placeholder={t('quickSteps.action_value')}
-										type={a.type === 'forward_to' ? 'email' : 'text'}
-										value={actionValue(a)}
-										oninput={(e) => changeActionValue(i, (e.target as HTMLInputElement).value)}
-									/>
-								{/if}
-								<Button
-									size="sm"
-									variant="ghost"
-									data-testid={`qs-remove-action-${i}`}
-									aria-label={removeActionLabel(a, i + 1)}
-									onclick={() => removeAction(i)}
-								>
-									<Icon name="X" size={14} />
-								</Button>
+						<fieldset class="sj-qs-icon-group">
+							<legend class="sj-qs-actions-label">{t('quickSteps.icon')}</legend>
+							<div class="sj-qs-icon-options">
+								{#each ICON_CHOICES as icon (icon)}
+									<label class="sj-qs-icon-option">
+										<input
+											type="radio"
+											name={`quick-steps-icon-${uid}`}
+											value={icon}
+											checked={editing.icon === icon}
+											onchange={() => {
+												if (editing) editing.icon = icon;
+											}}
+										/>
+										<Icon name={icon as never} size={16} strokeWidth={1.75} />
+										<span>{t(`quickSteps.icon.${icon}`)}</span>
+									</label>
+								{/each}
 							</div>
-						{/each}
-						<Button size="sm" variant="ghost" data-testid="qs-add-action" onclick={addAction}>
-							<Icon name="Plus" size={14} />{t('quickSteps.add_action')}
-						</Button>
-					</div>
+							{#if editing.icon && !ICON_CHOICES.includes(editing.icon)}
+								<p class="sj-qs-note">{t('quickSteps.legacy_icon')} {editing.icon}</p>
+							{/if}
+						</fieldset>
+
+						<div class="sj-qs-actions">
+							<span class="sj-qs-actions-label">{t('quickSteps.actions')}</span>
+							{#each editing.actions as a, i (i)}
+								<div class="sj-qs-action-row">
+									<Select
+										label={actionControlLabel(a, i + 1)}
+										value={a.type}
+										onchange={(e) => changeActionType(i, (e.target as HTMLSelectElement).value as ActionType)}
+										options={ACTION_TYPES.map((ty) => ({ value: ty, label: actionLabel(ty) }))}
+									/>
+									{#if targetKey(a.type)}
+										{#if a.type === 'move_to' && actionRole(a) && !actionValue(a)}
+											<p class="sj-qs-note sj-qs-role-note">
+												{t('quickSteps.move_role_only')} {actionRole(a)}
+											</p>
+										{/if}
+										<Input
+											label={targetLabel(a.type)}
+											aria-label={actionTargetLabel(a, i + 1)}
+											placeholder={t('quickSteps.action_value')}
+											type={a.type === 'forward_to' ? 'email' : 'text'}
+											value={actionValue(a)}
+											oninput={(e) => changeActionValue(i, (e.target as HTMLInputElement).value)}
+										/>
+									{/if}
+									<Button
+										size="sm"
+										variant="ghost"
+										data-testid={`qs-remove-action-${i}`}
+										aria-label={removeActionLabel(a, i + 1)}
+										onclick={() => removeAction(i)}
+									>
+										<Icon name="X" size={14} />
+									</Button>
+								</div>
+							{/each}
+							<Button size="sm" variant="ghost" data-testid="qs-add-action" onclick={addAction}>
+								<Icon name="Plus" size={14} />{t('quickSteps.add_action')}
+							</Button>
+						</div>
+					</fieldset>
 
 					{#if formError}
 						<p class="sj-qs-error" role="alert">{formError}</p>
@@ -572,6 +590,7 @@
 	.sj-qs-summary { flex: 1 1 calc(var(--space-12) * 4 + var(--space-6) + var(--space-1)); min-width: 0; font-size: var(--text-xs); color: var(--text-secondary); white-space: normal; overflow-wrap: anywhere; }
 	.sj-qs-row-actions { display: flex; align-items: center; gap: var(--space-2); margin-left: auto; }
 	.sj-qs-editor { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
+	.sj-qs-editor-fields { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--space-3); }
 	.sj-qs-icon-group { border: 0; margin: 0; padding: 0; min-width: 0; }
 	.sj-qs-icon-options { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
 	.sj-qs-icon-option { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--touch-target-min); padding: 0 var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); cursor: pointer; color: var(--text-primary); background: var(--surface-card); }

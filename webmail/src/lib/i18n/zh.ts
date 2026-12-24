@@ -5487,6 +5487,7 @@ const zh: Record<string, string> = {
   "rules.edit": "编辑规则",
   "rules.delete": "删除规则",
   "rules.deleteConfirm": "删除“{name}”？",
+  "rules.unnamed_fallback": "未命名规则（ID {id}）",
   "rules.deleteImpact": "删除后，此规则将被永久移除，不再应用于新收到的邮件。此操作无法撤销。",
   "rules.deleteReasonDelivery": "该规则包含转发或投递动作，个人编辑器无法在删除后重新创建它。",
   "rules.deleteReasonLimits": "该规则超出个人编辑器的写入限制，删除后无法重新创建。",
