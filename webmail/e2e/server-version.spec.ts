@@ -72,10 +72,14 @@ test.describe('Server version @admin', () => {
           ...(stagedVersion ? [stagedVersion] : []),
           ...(known ? [
             status === 'current' ? '2027.1.0' : '2027.2.0',
-            '2027-02-01T00:00:00Z', '2027-02-08T00:00:00Z',
+            /\S/, /\S/,
           ] : []),
         ]);
         await expect(panel.locator('time')).toHaveCount(known ? 2 : 0);
+        if (known) {
+          await expect(panel.locator('time').nth(0)).toHaveAttribute('datetime', '2027-02-01T00:00:00Z');
+          await expect(panel.locator('time').nth(1)).toHaveAttribute('datetime', '2027-02-08T00:00:00Z');
+        }
         await expect(panel.getByText('Staged', { exact: true })).toHaveCount(stagedVersion ? 1 : 0);
         await expect(panel.getByText(/setjoinctl upgrade/)).toHaveCount(stagedVersion ? 1 : 0);
         await expect(panel.getByText(/install the new package/)).toHaveCount(

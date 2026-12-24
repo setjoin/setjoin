@@ -194,7 +194,6 @@
   onMount(load);
 </script>
 
-<svelte:head><title>Exchange replacement · Setjoin</title></svelte:head>
 
 <section class="page" aria-labelledby="exchange-title">
   <header class="hero">

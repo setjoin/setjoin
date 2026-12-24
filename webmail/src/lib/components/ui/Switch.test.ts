@@ -12,6 +12,20 @@ describe('Switch', () => {
 		expect(screen.queryByText('Account enabled for Robin')).toBeNull();
 	});
 
+	it('forwards an external aria-describedby to the switch input', () => {
+		render(Switch, {
+			props: {
+				'aria-label': 'Forward invoices',
+				'aria-describedby': 'rule-readonly-reason-41',
+				disabled: true
+			}
+		});
+		expect(screen.getByRole('switch', { name: 'Forward invoices' })).toHaveAttribute(
+			'aria-describedby',
+			'rule-readonly-reason-41'
+		);
+	});
+
 	it('exposes role switch with aria-checked in sync', async () => {
 		render(Switch, { props: { label: 'IMAP' } });
 		const input = screen.getByRole('switch');
@@ -38,6 +52,23 @@ describe('Switch', () => {
 		expect(
 			screen.getByText('Disable to free memory if everyone uses JMAP')
 		).toBeInTheDocument();
+	});
+
+	it('links an external description via aria-describedby on the switch input', () => {
+		render(Switch, {
+			props: { label: 'Agent Access', 'aria-describedby': 'feature-description' }
+		});
+		const input = screen.getByRole('switch', { name: 'Agent Access' });
+		expect(input).toHaveAttribute('aria-describedby', 'feature-description');
+	});
+
+	it('keeps the accessible name stable across checked states', async () => {
+		render(Switch, { props: { label: 'Agent Access' } });
+		const input = screen.getByRole('switch', { name: 'Agent Access' });
+		expect(input).toHaveAttribute('aria-checked', 'false');
+		await fireEvent.click(input);
+		expect(input).toHaveAttribute('aria-checked', 'true');
+		expect(screen.getByRole('switch', { name: 'Agent Access' })).toBe(input);
 	});
 
 	it('applies the on class to the root when checked', async () => {

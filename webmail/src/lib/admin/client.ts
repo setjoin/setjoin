@@ -611,6 +611,7 @@ export async function adminDomainCreate(
   const res = await adminFetch("/admin/domains", {
     method: "POST",
     body: JSON.stringify(data),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
@@ -622,11 +623,15 @@ export async function adminDomainUpdate(
   await adminFetch(`/admin/domains/${id}`, {
     method: "PUT",
     body: JSON.stringify(patch),
+    onError: problemDetail,
   });
 }
 
 export async function adminDomainDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/domains/${id}`, { method: "DELETE" });
+  await adminFetch(`/admin/domains/${id}`, {
+    method: "DELETE",
+    onError: problemDetail,
+  });
 }
 
 // ── Rules ──
@@ -1068,8 +1073,11 @@ export async function adminMailboxExport(
 
 // ── Reports ──
 
-export async function adminReportsSummary(days = 7): Promise<MailFlowSummary> {
-  const res = await adminFetch(`/admin/reports/summary?days=${days}`);
+export async function adminReportsSummary(
+  days = 7,
+  signal?: AbortSignal,
+): Promise<MailFlowSummary> {
+  const res = await adminFetch(`/admin/reports/summary?days=${days}`, signal ? { signal } : undefined);
   return (await res.json()) as MailFlowSummary;
 }
 
@@ -3066,10 +3074,13 @@ export async function adminGetWelcomeEmail(): Promise<WelcomeEmailConfig> {
 export async function adminPutWelcomeEmail(
   cfg: WelcomeEmailConfig,
 ): Promise<void> {
-  await adminFetch("/admin/system/welcome-email", {
+  const res = await adminFetch("/admin/system/welcome-email", {
     method: "PUT",
     body: JSON.stringify(cfg),
   });
+  if (res.status !== 204) {
+    throw new Error("unconfirmed_receipt");
+  }
 }
 
 /** POST a test-send of the given locale's content to the signed-in admin's mailbox. */
@@ -3079,10 +3090,13 @@ export async function adminTestSendWelcomeEmail(req: {
   body_text: string;
   body_html: string;
 }): Promise<void> {
-  await adminFetch("/admin/system/welcome-email/test", {
+  const res = await adminFetch("/admin/system/welcome-email/test", {
     method: "POST",
     body: JSON.stringify(req),
   });
+  if (res.status !== 202) {
+    throw new Error("unconfirmed_receipt");
+  }
 }
 
 // ── Per-user sign-in activity (Task 13 / admin_signin.go) ──

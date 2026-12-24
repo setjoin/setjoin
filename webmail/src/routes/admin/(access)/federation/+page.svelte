@@ -260,7 +260,6 @@
 	}
 </script>
 
-<svelte:head><title>{t('admin.federation.title')} · setjoin</title></svelte:head>
 
 <div class="fed-page">
 	<div class="fed-header">

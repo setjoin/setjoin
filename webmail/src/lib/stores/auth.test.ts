@@ -611,6 +611,23 @@ describe('auth store', () => {
 			expect(disconnectMock).toHaveBeenCalledOnce();
 		});
 
+		it('clears a pending SSO login return target on logout', async () => {
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({
+					returnTo: '/agent/confirm/abc',
+					expiresAt: Date.now() + 60_000,
+				}),
+			);
+			authenticated.set(true);
+			user.set({ email: 'alice@example.com', isAdmin: false, hasMailbox: true });
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 204 }));
+
+			await logout();
+
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		});
+
 		it('runs registered singleton teardown on reset()', () => {
 			const teardown = vi.fn();
 			const unregister = registerAuthSessionTeardown(teardown);

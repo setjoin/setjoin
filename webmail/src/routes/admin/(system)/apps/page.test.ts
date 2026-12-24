@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen } from "@testing-library/svelte/svelte5";
+import { fireEvent, screen, waitFor } from "@testing-library/svelte/svelte5";
 import { renderAsUser, resetStores, mockSessionLoad } from "$lib/test-utils";
 import { jmapSession } from "$lib/stores/session";
 const api = vi.hoisted(() => ({
@@ -90,6 +90,24 @@ describe("curated Collabora app", () => {
     expect(screen.getByText("operation-1")).toBeInTheDocument();
   });
 
+  it("does not present the retired fixed Docker address and distinguishes reported readiness from an unconfirmed runtime", async () => {
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["apps.view", "office.view"]);
+    expect(
+      await screen.findByText("Managed Collabora installation is retired"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/127\.0\.0\.1:9980/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Docker ·/)).not.toBeInTheDocument();
+    const runtime = document.querySelector('[data-managed-runtime="unconfirmed"]');
+    expect(runtime).toBeTruthy();
+    expect(runtime?.textContent).toContain("Not confirmed");
+    expect(runtime?.textContent).toContain("no current managed runtime");
+    const readiness = document.querySelector(
+      '[data-provider-readiness="connected_inactive"]',
+    );
+    expect(readiness?.textContent).toContain("collabora");
+  });
+
   it("links to /admin/office when office.view is granted and keeps revisions and operation history readable", async () => {
     api.apps.mockResolvedValue({
       app: {
@@ -149,5 +167,104 @@ describe("curated Collabora app", () => {
       screen.queryByRole("button", { name: /recover/i }),
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows a loading status until the first apps response arrives", async () => {
+    let resolveApps!: (value: unknown) => void;
+    api.apps.mockReturnValue(new Promise((resolve) => { resolveApps = resolve; }));
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["apps.view"]);
+    expect(await screen.findByRole("status", { name: "Loading..." })).toBeInTheDocument();
+    resolveApps({
+      app: {
+        appId: "collabora-code",
+        name: "Collabora CODE",
+        channel: "test",
+        managedDeliveryEnabled: false,
+        allowedActions: [],
+        providerReadiness: null,
+      },
+      revisions: [],
+      operations: [],
+    });
+    expect(await screen.findByText("Collabora CODE")).toBeInTheDocument();
+  });
+
+  it("reports an initial load failure and retries with the Refresh control", async () => {
+    api.apps
+      .mockRejectedValueOnce(new Error("apps offline"))
+      .mockResolvedValueOnce({
+        app: {
+          appId: "collabora-code",
+          name: "Collabora CODE",
+          channel: "test",
+          managedDeliveryEnabled: false,
+          allowedActions: [],
+          providerReadiness: null,
+        },
+        revisions: [],
+        operations: [],
+      });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["apps.view"]);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("apps offline");
+    expect(screen.queryByText("Collabora CODE")).not.toBeInTheDocument();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("Collabora CODE")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(api.apps).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the previous app state when a refresh fails and retries without presenting old data as fresh", async () => {
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["apps.view"]);
+    expect(await screen.findByText("Collabora CODE")).toBeInTheDocument();
+
+    api.apps.mockRejectedValueOnce(new Error("refresh offline"));
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("refresh offline");
+    expect(screen.getByText("Collabora CODE")).toBeInTheDocument();
+    expect(screen.getByText("operation-1")).toBeInTheDocument();
+
+    api.apps.mockResolvedValueOnce({
+      app: {
+        appId: "collabora-code",
+        name: "Collabora CODE 2",
+        channel: "test",
+        managedDeliveryEnabled: false,
+        allowedActions: [],
+        providerReadiness: null,
+      },
+      revisions: [],
+      operations: [],
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByText("Collabora CODE 2")).toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(api.apps).toHaveBeenCalledTimes(3);
+  });
+
+  it("renders explicit empty revision and operation states instead of blank sections", async () => {
+    api.apps.mockResolvedValue({
+      app: {
+        appId: "collabora-code",
+        name: "Collabora CODE",
+        channel: "test",
+        managedDeliveryEnabled: false,
+        allowedActions: [],
+        providerReadiness: null,
+      },
+      revisions: [],
+      operations: [],
+    });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["apps.view"]);
+    expect(
+      await screen.findByText("No application revision has been installed."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("No application operations yet.")).toBeInTheDocument();
   });
 });

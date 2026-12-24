@@ -2,7 +2,8 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { adminPermissions, hasPermission, user } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import {
 		Badge,
 		Button,
@@ -25,6 +26,7 @@
 	import { parseError } from '$lib/errors';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { validate, required, maxLength, isNumber, isURL, normalize } from '$lib/validation';
+	import { AGENT_SCOPES, AGENT_SCOPE_LABEL_KEYS } from '$lib/agent/scopes';
 	import {
 		adminExportAgentAuditText,
 		adminGetAgentOverview,
@@ -42,21 +44,121 @@
 		type AdminAgentOverviewResponse,
 	} from '$lib/admin/client';
 
-	const ALL_SCOPES = [
-		'mail:read',
-		'mail:write_local',
-		'mail:act',
-		'calendar:read',
-		'calendar:write_local',
-		'calendar:act',
-		'drive:read',
-		'drive:write_local',
-		'drive:act',
-		'chat:read',
-		'chat:act',
-	] as const;
-
 	type TabId = 'overview' | 'clients' | 'grants' | 'audit';
+	type GrantsStatus = 'active' | 'revoked' | 'expired' | 'all';
+
+	const GRANTS_PAGE_SIZE = 50;
+	const AUDIT_PAGE_SIZE = 100;
+	const FEATURE_DESCRIPTION_ID = 'aa-feature-description';
+	const UI_STATE_KEY = 'setjoin.admin.agent_access.ui_state.v1';
+	const GRANTS_STATUSES: readonly GrantsStatus[] = ['active', 'revoked', 'expired', 'all'];
+	const AUDIT_OUTCOMES = ['', 'ok', 'denied', 'confirmation_required', 'error'] as const;
+
+	interface PersistedUiState {
+		tab: TabId;
+		appliedGrantsQuery: string;
+		appliedGrantsStatus: GrantsStatus;
+		grantsOffset: number;
+		appliedAuditQuery: string;
+		appliedAuditOutcome: string;
+		auditOffset: number;
+	}
+
+	const DEFAULT_UI_STATE: PersistedUiState = {
+		tab: 'overview',
+		appliedGrantsQuery: '',
+		appliedGrantsStatus: 'active',
+		grantsOffset: 0,
+		appliedAuditQuery: '',
+		appliedAuditOutcome: '',
+		auditOffset: 0,
+	};
+
+	// Recoverable per-tab UI state survives navigating away and back within the
+	// same browser tab. Nothing here is authority data; invalid or incomplete
+	// storage falls back to safe defaults (overview tab, no filters, offset 0).
+	// Keyed by the normalized authenticated account so another administrator
+	// using the same tab never inherits the previous account's search or page.
+	function currentUiStateOwnerKey(): string | null {
+		const raw = $user?.email || $jmapSession?.username || '';
+		const owner = raw.trim().toLowerCase();
+		return owner || null;
+	}
+
+	function uiStateStorageKey(ownerKey: string): string {
+		return `${UI_STATE_KEY}:${ownerKey}`;
+	}
+
+	function loadPersistedUiState(ownerKey: string | null): PersistedUiState {
+		if (!ownerKey) return { ...DEFAULT_UI_STATE };
+		try {
+			if (typeof sessionStorage === 'undefined') return { ...DEFAULT_UI_STATE };
+			const raw = sessionStorage.getItem(uiStateStorageKey(ownerKey));
+			if (!raw) return { ...DEFAULT_UI_STATE };
+			const parsed: unknown = JSON.parse(raw);
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+				return { ...DEFAULT_UI_STATE };
+			}
+			const obj = parsed as Record<string, unknown>;
+			if (
+				obj.tab !== 'overview' &&
+				obj.tab !== 'clients' &&
+				obj.tab !== 'grants' &&
+				obj.tab !== 'audit'
+			) {
+				return { ...DEFAULT_UI_STATE };
+			}
+			if (
+				typeof obj.appliedGrantsQuery !== 'string' ||
+				typeof obj.appliedAuditQuery !== 'string' ||
+				typeof obj.appliedAuditOutcome !== 'string'
+			) {
+				return { ...DEFAULT_UI_STATE };
+			}
+			if (
+				typeof obj.appliedGrantsStatus !== 'string' ||
+				!GRANTS_STATUSES.includes(obj.appliedGrantsStatus as GrantsStatus)
+			) {
+				return { ...DEFAULT_UI_STATE };
+			}
+			if (!(AUDIT_OUTCOMES as readonly string[]).includes(obj.appliedAuditOutcome)) {
+				return { ...DEFAULT_UI_STATE };
+			}
+			if (
+				typeof obj.grantsOffset !== 'number' ||
+				!Number.isInteger(obj.grantsOffset) ||
+				obj.grantsOffset < 0
+			) {
+				return { ...DEFAULT_UI_STATE };
+			}
+			if (
+				typeof obj.auditOffset !== 'number' ||
+				!Number.isInteger(obj.auditOffset) ||
+				obj.auditOffset < 0
+			) {
+				return { ...DEFAULT_UI_STATE };
+			}
+			return {
+				tab: obj.tab,
+				appliedGrantsQuery: obj.appliedGrantsQuery,
+				appliedGrantsStatus: obj.appliedGrantsStatus as GrantsStatus,
+				grantsOffset: obj.grantsOffset,
+				appliedAuditQuery: obj.appliedAuditQuery,
+				appliedAuditOutcome: obj.appliedAuditOutcome,
+				auditOffset: obj.auditOffset,
+			};
+		} catch {
+			return { ...DEFAULT_UI_STATE };
+		}
+	}
+
+	function savePersistedUiState(ownerKey: string, state: PersistedUiState) {
+		try {
+			sessionStorage.setItem(uiStateStorageKey(ownerKey), JSON.stringify(state));
+		} catch {
+			// Storage may be unavailable or full; UI state persistence is best-effort.
+		}
+	}
 
 	let canViewOverview = $derived(
 		hasPermission($adminPermissions, 'roles.manage') ||
@@ -105,6 +207,7 @@
 
 	// Feature toggle state
 	let featureEnabled = $state(false);
+	let lastCommittedFeatureEnabled = false;
 	let featureReason = $state('');
 	let featureReasonError = $state('');
 	let featureBusy = $state(false);
@@ -141,7 +244,14 @@
 	let grantsTotal = $state(0);
 	let grantsLoading = $state(false);
 	let grantsQuery = $state('');
-	let grantsStatus = $state<'active' | 'revoked' | 'expired' | 'all'>('active');
+	let grantsStatus = $state<GrantsStatus>('active');
+	let grantsOffset = $state(0);
+	// Applied filters produce the currently displayed page; live draft inputs
+	// only take effect on Refresh/Apply so Prev/Next never mix filters with an
+	// offset from the previous query.
+	let appliedGrantsQuery = $state('');
+	let appliedGrantsStatus = $state<GrantsStatus>('active');
+	let grantsRequestGeneration = 0;
 	let revokeGrantTarget = $state<AdminAgentGrantItem | null>(null);
 	let revokeGrantBusy = $state(false);
 	let revokeGrantError = $state('');
@@ -153,13 +263,33 @@
 	let auditLoading = $state(false);
 	let auditQueryText = $state('');
 	let auditOutcome = $state('');
+	let auditOffset = $state(0);
+	let appliedAuditQuery = $state('');
+	let appliedAuditOutcome = $state('');
+	let auditRequestGeneration = 0;
 	let auditExportReason = $state('');
 	let auditExportError = $state('');
 	let auditExportBusy = $state(false);
+	let uiStateReady = $state(false);
+	let persistedUiStateOwner = $state<string | null>(null);
+
+	let grantsRangeStart = $derived(
+		grantsTotal > 0 ? Math.min(grantsOffset + 1, grantsTotal) : 0,
+	);
+	let grantsRangeEnd = $derived(
+		grantsTotal > 0 ? Math.min(grantsOffset + grants.length, grantsTotal) : 0,
+	);
+	let auditRangeStart = $derived(
+		auditTotal > 0 ? Math.min(auditOffset + 1, auditTotal) : 0,
+	);
+	let auditRangeEnd = $derived(
+		auditTotal > 0 ? Math.min(auditOffset + auditEntries.length, auditTotal) : 0,
+	);
 
 	function hydrateOverview(data: AdminAgentOverviewResponse) {
 		overview = data;
 		featureEnabled = data.featureEnabled;
+		lastCommittedFeatureEnabled = data.featureEnabled;
 		selectedScopes = [...data.policy.maxScopes];
 		cimdEnabled = data.policy.cimdEnabled;
 		cimdDomainsText = data.policy.cimdAllowedDomains.join('\n');
@@ -190,8 +320,14 @@
 		}
 	}
 
-	async function handleToggleFeature() {
-		if (!canToggleFeature || featureBusy) return;
+	async function handleToggleFeature(
+		e?: Event & { currentTarget: EventTarget & HTMLInputElement }
+	) {
+		if (!canToggleFeature || featureBusy) {
+			featureEnabled = lastCommittedFeatureEnabled;
+			return;
+		}
+		const next = e?.currentTarget ? e.currentTarget.checked : !lastCommittedFeatureEnabled;
 		featureReasonError = '';
 		const cleanReason = normalize(featureReason);
 		const reasonCheck = validate(
@@ -200,17 +336,18 @@
 		);
 		if (!reasonCheck.valid) {
 			featureReasonError = reasonCheck.errors.featureReason ?? '';
+			featureEnabled = lastCommittedFeatureEnabled;
 			return;
 		}
 		featureBusy = true;
 		error = '';
 		try {
-			const next = !featureEnabled;
 			const res = await adminSetAgentFeature({
 				enabled: next,
 				reason: cleanReason || undefined,
 			});
 			featureEnabled = res.featureEnabled;
+			lastCommittedFeatureEnabled = res.featureEnabled;
 			if (overview) {
 				overview = { ...overview, featureEnabled: res.featureEnabled };
 			}
@@ -224,8 +361,9 @@
 						)
 					: '';
 			showToast(`${baseMsg}${extra}`, { variant: 'success' });
-		} catch (e) {
-			error = parseError(e).message;
+		} catch (err) {
+			featureEnabled = lastCommittedFeatureEnabled;
+			error = parseError(err).message;
 		} finally {
 			featureBusy = false;
 		}
@@ -414,28 +552,73 @@
 		}
 	}
 
-	async function loadGrants() {
+	function clampedPageOffset(offset: number, total: number, pageSize: number): number {
+		const maxOffset = Math.max(0, Math.floor((total - 1) / pageSize) * pageSize);
+		return Math.min(offset, maxOffset);
+	}
+
+	async function loadGrants(
+		nextOffset: number = grantsOffset,
+		allowClampRetry = true,
+		query: string = appliedGrantsQuery,
+		status: GrantsStatus = appliedGrantsStatus,
+	) {
 		if (!canViewGrants) return;
+		const generation = ++grantsRequestGeneration;
+		const requestOffset = Math.max(0, Math.floor(nextOffset));
 		grantsLoading = true;
 		error = '';
+		const cleanQuery = query.trim();
 		try {
 			const res = await adminListAgentGrants({
-				q: grantsQuery.trim() || undefined,
-				status: grantsStatus,
-				limit: 50,
-				offset: 0,
+				q: cleanQuery || undefined,
+				status,
+				limit: GRANTS_PAGE_SIZE,
+				offset: requestOffset,
 			});
+			if (generation !== grantsRequestGeneration) return;
+			if (res.grants.length === 0 && res.total > 0 && requestOffset > 0) {
+				const clampedOffset = clampedPageOffset(requestOffset, res.total, GRANTS_PAGE_SIZE);
+				if (allowClampRetry && clampedOffset !== requestOffset) {
+					await loadGrants(clampedOffset, false, query, status);
+					return;
+				}
+			}
 			grants = res.grants;
 			grantsTotal = res.total;
+			grantsOffset = requestOffset;
+			appliedGrantsQuery = cleanQuery;
+			appliedGrantsStatus = status;
 		} catch (e) {
+			if (generation !== grantsRequestGeneration) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			grantsLoading = false;
+			if (generation === grantsRequestGeneration) grantsLoading = false;
 		}
+	}
+
+	function handleRefreshGrants() {
+		const cleanQuery = grantsQuery.trim();
+		const nextOffset =
+			cleanQuery !== appliedGrantsQuery || grantsStatus !== appliedGrantsStatus
+				? 0
+				: grantsOffset;
+		void loadGrants(nextOffset, true, cleanQuery, grantsStatus);
+	}
+
+	function handleGrantsPrev() {
+		if (grantsLoading || grantsOffset <= 0) return;
+		const nextOffset = Math.max(0, grantsOffset - GRANTS_PAGE_SIZE);
+		if (nextOffset !== grantsOffset) void loadGrants(nextOffset);
+	}
+
+	function handleGrantsNext() {
+		if (grantsLoading || grantsOffset + GRANTS_PAGE_SIZE >= grantsTotal) return;
+		void loadGrants(grantsOffset + GRANTS_PAGE_SIZE);
 	}
 
 	async function handleConfirmRevokeGrant() {
@@ -447,7 +630,7 @@
 			await adminRevokeAgentGrant(target.id);
 			revokeGrantTarget = null;
 			showToast(t('admin.agent_access.grants.revoked_toast'), { variant: 'success' });
-			await loadGrants();
+			await loadGrants(grantsOffset);
 		} catch (e) {
 			revokeGrantError = parseError(e).message;
 		} finally {
@@ -455,29 +638,69 @@
 		}
 	}
 
-	async function loadAudit() {
+	async function loadAudit(
+		nextOffset: number = auditOffset,
+		allowClampRetry = true,
+		query: string = appliedAuditQuery,
+		outcome: string = appliedAuditOutcome,
+	) {
 		if (!canViewAudit) return;
+		const generation = ++auditRequestGeneration;
+		const requestOffset = Math.max(0, Math.floor(nextOffset));
 		auditLoading = true;
 		error = '';
+		const cleanQuery = query.trim();
 		try {
 			const res = await adminQueryAgentAudit({
-				q: auditQueryText.trim() || undefined,
-				outcome: auditOutcome || undefined,
-				limit: 100,
-				offset: 0,
+				q: cleanQuery || undefined,
+				outcome: outcome || undefined,
+				limit: AUDIT_PAGE_SIZE,
+				offset: requestOffset,
 			});
+			if (generation !== auditRequestGeneration) return;
+			if (res.entries.length === 0 && res.total > 0 && requestOffset > 0) {
+				const clampedOffset = clampedPageOffset(requestOffset, res.total, AUDIT_PAGE_SIZE);
+				if (allowClampRetry && clampedOffset !== requestOffset) {
+					await loadAudit(clampedOffset, false, query, outcome);
+					return;
+				}
+			}
 			auditEntries = res.entries;
 			auditTotal = res.total;
 			auditPolicyState = res.auditPolicy;
+			auditOffset = requestOffset;
+			appliedAuditQuery = cleanQuery;
+			appliedAuditOutcome = outcome;
 		} catch (e) {
+			if (generation !== auditRequestGeneration) return;
 			if (isUnavailableError(e)) {
 				unavailableError = e;
 			} else {
 				error = parseError(e).message;
 			}
 		} finally {
-			auditLoading = false;
+			if (generation === auditRequestGeneration) auditLoading = false;
 		}
+	}
+
+	function handleRefreshAudit() {
+		const cleanQuery = auditQueryText.trim();
+		const nextOffset =
+			cleanQuery !== appliedAuditQuery || auditOutcome !== appliedAuditOutcome
+				? 0
+				: auditOffset;
+		void loadAudit(nextOffset, true, cleanQuery, auditOutcome);
+	}
+
+	function handleAuditPrev() {
+		if (auditLoading || auditOffset <= 0) return;
+		const nextOffset = Math.max(0, auditOffset - AUDIT_PAGE_SIZE);
+		if (nextOffset !== auditOffset) void loadAudit(nextOffset);
+	}
+
+	function handleAuditNext() {
+		if (auditLoading || auditOffset + AUDIT_PAGE_SIZE >= auditTotal) return;
+		void loadAudit(auditOffset + AUDIT_PAGE_SIZE);
 	}
 
 	async function handleExport(format: 'json' | 'csv') {
@@ -529,22 +752,61 @@
 	function changeTab(id: string) {
 		activeTab = id as TabId;
 		if (id === 'grants' && grants.length === 0) {
-			void loadGrants();
+			void loadGrants(grantsOffset);
 		} else if (id === 'audit' && auditEntries.length === 0) {
-			void loadAudit();
+			void loadAudit(auditOffset);
 		}
 	}
 
+	$effect(() => {
+		if (!uiStateReady) return;
+		const ownerKey = persistedUiStateOwner;
+		if (!ownerKey || currentUiStateOwnerKey() !== ownerKey) return;
+		savePersistedUiState(ownerKey, {
+			tab: activeTab,
+			appliedGrantsQuery,
+			appliedGrantsStatus,
+			grantsOffset,
+			appliedAuditQuery,
+			appliedAuditOutcome,
+			auditOffset,
+		});
+	});
+
 	onMount(() => {
+		const ownerKey = currentUiStateOwnerKey();
+		persistedUiStateOwner = ownerKey;
+		const restored = loadPersistedUiState(ownerKey);
+		activeTab = restored.tab;
+		grantsQuery = restored.appliedGrantsQuery;
+		grantsStatus = restored.appliedGrantsStatus;
+		grantsOffset = restored.grantsOffset;
+		auditQueryText = restored.appliedAuditQuery;
+		auditOutcome = restored.appliedAuditOutcome;
+		auditOffset = restored.auditOffset;
+		appliedGrantsQuery = restored.appliedGrantsQuery;
+		appliedGrantsStatus = restored.appliedGrantsStatus;
+		appliedAuditQuery = restored.appliedAuditQuery;
+		appliedAuditOutcome = restored.appliedAuditOutcome;
+		if (activeTab === 'grants' && !canViewGrants) activeTab = 'overview';
+		if (activeTab === 'audit' && !canViewAudit) activeTab = 'overview';
+		if (!canViewOverview) activeTab = 'overview';
+		uiStateReady = true;
 		if (canViewOverview) {
-			void loadOverview();
+			void loadOverview().then(() => {
+				if (unavailableError || error) return;
+				if (activeTab === 'grants') {
+					void loadGrants(grantsOffset);
+				} else if (activeTab === 'audit') {
+					void loadAudit(auditOffset);
+				}
+			});
 		} else {
 			loading = false;
 		}
 	});
 </script>
 
-<svelte:head><title>{t('admin.agent_access.title')} · setjoin</title></svelte:head>
 
 <div class="aa-page" data-agent-admin-page>
 	<div class="aa-header">
@@ -582,7 +844,9 @@
 					<div class="aa-card-head">
 						<div>
 							<h2 class="aa-card-title">{t('admin.agent_access.feature.title')}</h2>
-							<p class="aa-muted">{t('admin.agent_access.feature.description')}</p>
+							<p class="aa-muted" id={FEATURE_DESCRIPTION_ID}>
+								{t('admin.agent_access.feature.description')}
+							</p>
 						</div>
 						<Badge
 							variant={featureEnabled ? 'success' : 'neutral'}
@@ -594,11 +858,10 @@
 					<div class="aa-feature-controls">
 						<div data-agent-feature-toggle>
 							<Switch
-								checked={featureEnabled}
+								bind:checked={featureEnabled}
 								disabled={!canToggleFeature || featureBusy}
-								label={featureEnabled
-									? t('admin.agent_access.feature.toggle_off')
-									: t('admin.agent_access.feature.toggle_on')}
+								label={t('admin.agent_access.feature.toggle_label')}
+								aria-describedby={FEATURE_DESCRIPTION_ID}
 								onchange={handleToggleFeature}
 							/>
 						</div>
@@ -621,15 +884,24 @@
 							<span class="aa-label">{t('admin.agent_access.policy.scopes_label')}</span>
 							<p class="aa-hint">{t('admin.agent_access.policy.scopes_hint')}</p>
 							<div class="aa-scopes-grid">
-								{#each ALL_SCOPES as scope (scope)}
-									<label class="aa-scope-item" data-agent-scope={scope}>
+								{#each AGENT_SCOPES as scope (scope)}
+									<div class="aa-scope-item" data-agent-scope={scope}>
 										<Checkbox
+											id={`aa-policy-scope-${scope}`}
 											checked={selectedScopes.includes(scope)}
 											disabled={!canEditPolicy || policyBusy}
+											ariaLabel={`${t(AGENT_SCOPE_LABEL_KEYS[scope])} (${scope})`}
 											onchange={() => togglePolicyScope(scope)}
 										/>
-										<code>{scope}</code>
-									</label>
+										<label
+											class="aa-scope-text"
+											class:aa-scope-text--disabled={!canEditPolicy || policyBusy}
+											for={`aa-policy-scope-${scope}`}
+										>
+											<span class="aa-scope-desc">{t(AGENT_SCOPE_LABEL_KEYS[scope])}</span>
+											<code class="aa-scope-id">{scope}</code>
+										</label>
+									</div>
 								{/each}
 							</div>
 						</div>
@@ -742,7 +1014,14 @@
 				{#if overview.clients.length === 0}
 					<p class="aa-muted">{t('admin.agent_access.clients.empty')}</p>
 				{:else}
-					<div class="aa-table-wrap">
+					<!-- Allow keyboard scrolling when the full table exceeds the viewport. -->
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						class="aa-table-wrap"
+						role="region"
+						tabindex="0"
+						aria-label={t('admin.agent_access.clients.title')}
+					>
 						<table class="aa-table">
 							<thead>
 								<tr>
@@ -774,6 +1053,7 @@
 												<Button
 													size="sm"
 													variant="danger"
+													aria-label={`${t('admin.agent_access.clients.revoke')} — ${c.clientName} — ${c.clientId}`}
 													onclick={() => {
 														revokeClientError = '';
 														revokeClientTarget = c;
@@ -804,9 +1084,11 @@
 						placeholder={t('admin.agent_access.grants.search_placeholder')}
 						bind:value={grantsQuery}
 						maxlength={254}
+						data-agent-grants-query
 					/>
 					<Select
 						bind:value={grantsStatus}
+						data-agent-grants-status
 						options={[
 							{ value: 'active', label: t('admin.agent_access.grants.status_active') },
 							{ value: 'revoked', label: t('admin.agent_access.grants.status_revoked') },
@@ -814,7 +1096,12 @@
 							{ value: 'all', label: t('admin.agent_access.grants.status_all') },
 						]}
 					/>
-					<Button variant="secondary" onclick={loadGrants} disabled={grantsLoading}>
+					<Button
+						variant="secondary"
+						onclick={handleRefreshGrants}
+						disabled={grantsLoading}
+						data-agent-grants-refresh
+					>
 						{t('admin.agent_access.common.refresh')}
 					</Button>
 				</div>
@@ -824,7 +1111,14 @@
 				{:else if grants.length === 0}
 					<p class="aa-muted">{t('admin.agent_access.grants.empty')}</p>
 				{:else}
-					<div class="aa-table-wrap">
+					<!-- Allow keyboard scrolling when the full table exceeds the viewport. -->
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						class="aa-table-wrap"
+						role="region"
+						tabindex="0"
+						aria-label={t('admin.agent_access.grants.title')}
+					>
 						<table class="aa-table">
 							<thead>
 								<tr>
@@ -860,6 +1154,7 @@
 												<Button
 													size="sm"
 													variant="danger"
+													aria-label={`${t('admin.agent_access.grants.revoke')} — ${grant.name} — ${grant.userEmail}`}
 													onclick={() => {
 														revokeGrantError = '';
 														revokeGrantTarget = grant;
@@ -874,6 +1169,37 @@
 								{/each}
 							</tbody>
 						</table>
+					</div>
+				{/if}
+				{#if !grantsLoading && grantsTotal > 0}
+					<div class="aa-pagination" data-agent-grants-pagination>
+						<span class="aa-page-summary" data-agent-grants-range>
+							{t('admin.agent_access.common.showing_range', {
+								start: String(grantsRangeStart),
+								end: String(grantsRangeEnd),
+								total: String(grantsTotal),
+							})}
+						</span>
+						<div class="aa-page-actions">
+							<Button
+								size="sm"
+								variant="secondary"
+								onclick={handleGrantsPrev}
+								disabled={grantsLoading || grantsOffset <= 0}
+								data-agent-grants-prev
+							>
+								{t('admin.agent_access.common.previous')}
+							</Button>
+							<Button
+								size="sm"
+								variant="secondary"
+								onclick={handleGrantsNext}
+								disabled={grantsLoading || grantsOffset + GRANTS_PAGE_SIZE >= grantsTotal}
+								data-agent-grants-next
+							>
+								{t('admin.agent_access.common.next')}
+							</Button>
+						</div>
 					</div>
 				{/if}
 			</Card>
@@ -898,9 +1224,11 @@
 						placeholder={t('admin.agent_access.audit.search_placeholder')}
 						bind:value={auditQueryText}
 						maxlength={254}
+						data-agent-audit-query
 					/>
 					<Select
 						bind:value={auditOutcome}
+						data-agent-audit-outcome
 						options={[
 							{ value: '', label: t('admin.agent_access.audit.outcome_all') },
 							{ value: 'ok', label: t('admin.agent_access.audit.outcome_ok') },
@@ -912,7 +1240,12 @@
 							{ value: 'error', label: t('admin.agent_access.audit.outcome_error') },
 						]}
 					/>
-					<Button variant="secondary" onclick={loadAudit} disabled={auditLoading}>
+					<Button
+						variant="secondary"
+						onclick={handleRefreshAudit}
+						disabled={auditLoading}
+						data-agent-audit-refresh
+					>
 						{t('admin.agent_access.common.refresh')}
 					</Button>
 				</div>
@@ -955,7 +1288,14 @@
 				{:else if auditEntries.length === 0}
 					<p class="aa-muted">{t('admin.agent_access.audit.empty')}</p>
 				{:else}
-					<div class="aa-table-wrap">
+					<!-- Allow keyboard scrolling when the full table exceeds the viewport. -->
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div
+						class="aa-table-wrap"
+						role="region"
+						tabindex="0"
+						aria-label={t('admin.agent_access.audit.title')}
+					>
 						<table class="aa-table">
 							<thead>
 								<tr>
@@ -993,6 +1333,37 @@
 								{/each}
 							</tbody>
 						</table>
+					</div>
+				{/if}
+				{#if !auditLoading && auditTotal > 0}
+					<div class="aa-pagination" data-agent-audit-pagination>
+						<span class="aa-page-summary" data-agent-audit-range>
+							{t('admin.agent_access.common.showing_range', {
+								start: String(auditRangeStart),
+								end: String(auditRangeEnd),
+								total: String(auditTotal),
+							})}
+						</span>
+						<div class="aa-page-actions">
+							<Button
+								size="sm"
+								variant="secondary"
+								onclick={handleAuditPrev}
+								disabled={auditLoading || auditOffset <= 0}
+								data-agent-audit-prev
+							>
+								{t('admin.agent_access.common.previous')}
+							</Button>
+							<Button
+								size="sm"
+								variant="secondary"
+								onclick={handleAuditNext}
+								disabled={auditLoading || auditOffset + AUDIT_PAGE_SIZE >= auditTotal}
+								data-agent-audit-next
+							>
+								{t('admin.agent_access.common.next')}
+							</Button>
+						</div>
 					</div>
 				{/if}
 			</Card>
@@ -1036,14 +1407,24 @@
 		<div class="aa-field-group">
 			<span class="aa-label">{t('admin.agent_access.clients.allowed_scopes')}</span>
 			<div class="aa-scopes-grid">
-				{#each ALL_SCOPES as scope (scope)}
-					<label class="aa-scope-item">
+				{#each AGENT_SCOPES as scope (scope)}
+					<div class="aa-scope-item" data-agent-client-scope={scope}>
 						<Checkbox
+							id={`aa-client-scope-${scope}`}
 							checked={clientFormScopes.includes(scope)}
+							disabled={clientFormBusy}
+							ariaLabel={`${t(AGENT_SCOPE_LABEL_KEYS[scope])} (${scope})`}
 							onchange={() => toggleClientScope(scope)}
 						/>
-						<code>{scope}</code>
-					</label>
+						<label
+							class="aa-scope-text"
+							class:aa-scope-text--disabled={clientFormBusy}
+							for={`aa-client-scope-${scope}`}
+						>
+							<span class="aa-scope-desc">{t(AGENT_SCOPE_LABEL_KEYS[scope])}</span>
+							<code class="aa-scope-id">{scope}</code>
+						</label>
+					</div>
 				{/each}
 			</div>
 		</div>
@@ -1151,14 +1532,32 @@
 	}
 	.aa-scopes-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
+		grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
 		gap: var(--space-2);
 	}
 	.aa-scope-item {
 		display: flex;
-		align-items: center;
+		align-items: flex-start;
 		gap: var(--space-2);
 		font-size: var(--text-xs);
+	}
+	.aa-scope-text {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-0-5);
+		min-width: 0;
+		cursor: pointer;
+	}
+	.aa-scope-text--disabled {
+		cursor: default;
+	}
+	.aa-scope-desc {
+		color: var(--text-primary);
+	}
+	.aa-scope-id {
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
 	}
 	.aa-grid-3 {
 		display: grid;
@@ -1190,6 +1589,26 @@
 	.aa-table-wrap {
 		overflow-x: auto;
 	}
+	.aa-table-wrap:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+	.aa-pagination {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-3);
+		margin-top: var(--space-3);
+	}
+	.aa-page-summary {
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		color: var(--text-caption);
+	}
+	.aa-page-actions {
+		display: flex;
+		gap: var(--space-2);
+	}
 	.aa-table {
 		width: 100%;
 		border-collapse: collapse;
@@ -1216,5 +1635,12 @@
 		align-items: center;
 		gap: var(--space-2);
 		padding: var(--space-4) 0;
+	}
+
+	@media (forced-colors: active) {
+		.aa-table-wrap:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 </style>

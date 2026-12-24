@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({
 	tree: vi.fn(), users: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), assign: vi.fn(),
@@ -548,5 +549,23 @@ describe('admin department workflows', () => {
 		await Promise.resolve();
 		expect(api.remove).not.toHaveBeenCalled();
 		await waitFor(() => expect(deleteButton).toBeDisabled());
+	});
+
+	it.each([
+		['en', 'Departments', 'Assign users', 'Actions', 'Assign to'],
+		['zh', '部门', '分配用户', '操作', '分配至'],
+		['de', 'Abteilungen', 'Benutzer zuweisen', 'Aktionen', 'Zuweisen an'],
+	] as const)('localizes table regions and the actions column in %s', async (lang, departments, assignUsers, actions, assignTo) => {
+		setLocale(lang);
+		try {
+			await renderAsUser(Page, {}, { isAdmin: true });
+			await waitFor(() => expect(screen.getByText('Dev User')).toBeInTheDocument());
+			expect(screen.getByRole('region', { name: departments })).toBeInTheDocument();
+			expect(screen.getByRole('region', { name: assignUsers })).toBeInTheDocument();
+			expect(screen.getByRole('columnheader', { name: actions })).toBeInTheDocument();
+			expect(screen.getByRole('columnheader', { name: assignTo })).toBeInTheDocument();
+		} finally {
+			setLocale('en');
+		}
 	});
 });

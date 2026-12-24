@@ -343,23 +343,12 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 	"src/routes/admin/(mail)/dmarc/+page.svelte": {
 		"occurrences": [
 			"{#each stats.byDomain as d}",
-			"{#each trend as d}",
 			"{#each failures as f}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/(mail)/dns/+page.svelte": {
-		"occurrences": [
-			"{#each recordCards as rc}",
-			"{#each tlsPolicy.enforce_domains as d}",
-			"{#each tlsPolicy.skip_domains as d}",
-			"{#each h.checks as c}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
 	"src/routes/admin/(mail)/reports/+page.svelte": {
 		"occurrences": [
-			"{#each data.daily as d}",
 			"{#each data.topSenders as s}",
 			"{#each data.topRecipients as s}",
 			"{#each data.ruleTriggers as s}"
@@ -372,30 +361,16 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(mail)/spam/+page.svelte": {
-		"occurrences": [
-			"{#each d.top_users ?? [] as u}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/storage/+page.svelte": {
 		"occurrences": [
 			"{#each s.pools as pool}",
-			"{#each srv.drives as d}",
-			"{#each a.details as d}"
+			"{#each srv.drives as d}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
 	"src/routes/admin/(system)/apps/+page.svelte": {
 		"occurrences": [
 			"{#each op.allowedActions as action}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/(system)/deploy/+page.svelte": {
-		"occurrences": [
-			"{#each ds.steps as step}",
-			"{#each nodes as node, i}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
@@ -931,12 +906,6 @@ export const RAW_TITLE_ATTR_BASELINE = {
 	"src/lib/components/SyncIssuesInspector.svelte": {
 		"occurrences": [
 			"<span title={subject}>"
-		],
-		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
-	},
-	"src/lib/components/TasksApp.svelte": {
-		"occurrences": [
-			"<span title={priorityLabel(task.priority)}>"
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},

@@ -331,6 +331,13 @@ describe('MeetApp', () => {
 		expect(screen.getByText('No meetings yet — start one or paste a join link')).toBeTruthy();
 	});
 
+	it('keeps one level-1 Meet heading from the landing page into the pre-join view', async () => {
+		const m = meeting();
+		await toPreJoin(m);
+		expect(screen.getByRole('heading', { level: 1, name: 'Meet' })).toBeInTheDocument();
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
 	it('treats BZ215 as knock-needed only for an authenticated guest and includes the meeting slug', async () => {
 		setGuestMeetSession();
 		const m = meeting({ meetingId: 41, slug: 'high-entropy-slug', myRole: null });

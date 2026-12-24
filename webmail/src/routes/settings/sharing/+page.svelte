@@ -11,12 +11,13 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Card, Button, Toast } from '$lib/components/ui';
+	import { Card, Button, Dialog, Toast } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import {
 		getSharingOverview,
 		revokeDelegate,
 		clearMyDefault,
+		type SharingDefault,
 		type SharingOverview
 	} from '$lib/api/sharing';
 	import { revokeShare } from '$lib/stores/calendar';
@@ -29,6 +30,7 @@
 	let busy = $state(false);
 	let announce = $state('');
 	let delegateOpen = $state(false);
+	let defaultRevokeTarget = $state<SharingDefault | null>(null);
 
 	onMount(load);
 
@@ -59,6 +61,12 @@
 		overview !== null && overview.calendarGrants.length === 0 && activeDefault === null
 	);
 
+	function localizedOrRaw(prefix: string, value: string): string {
+		const key = `${prefix}.${value}`;
+		const translated = t(key);
+		return translated === key ? value : translated;
+	}
+
 	async function revoked(action: () => Promise<void>) {
 		if (busy) return;
 		busy = true;
@@ -72,9 +80,15 @@
 			busy = false;
 		}
 	}
+
+	async function confirmDefaultRevoke(): Promise<void> {
+		const target = defaultRevokeTarget;
+		if (!target || busy) return;
+		defaultRevokeTarget = null;
+		await revoked(() => clearMyDefault(target.id));
+	}
 </script>
 
-<svelte:head><title>{t('sharing.title')} · setjoin</title></svelte:head>
 
 <div class="sj-sharing-page">
 	<div class="sj-sharing-inner">
@@ -105,9 +119,10 @@
 				{#if activeDefault}
 					<p class="sj-sharing-banner">
 						{t('sharing.default_banner', {
-							audience: t(`sharing.audience.${activeDefault.audience}`),
-							level: t(`sharing.level.${activeDefault.level}`)
+							audience: localizedOrRaw('sharing.audience', activeDefault.audience),
+							level: localizedOrRaw('sharing.level', activeDefault.level)
 						})}
+						<code>{activeDefault.level}</code>
 					</p>
 				{/if}
 				{#if calendarEmpty}
@@ -115,12 +130,24 @@
 				{:else}
 					<ul class="sj-sharing-list">
 						{#each overview.myDefaults as d (d.id)}
-							<li class="sj-sharing-row">
+							<li class="sj-sharing-row" data-testid="sharing-default-row-{d.id}">
 								<div class="sj-sharing-who">
-									<span class="sj-sharing-name">{t('sharing.my_default_row', { audience: t(`sharing.audience.${d.audience}`) })}</span>
-									<span class="sj-sharing-perm">{t(`sharing.level.${d.level}`)}</span>
+									<span class="sj-sharing-name">{t('sharing.my_default_row', { audience: localizedOrRaw('sharing.audience', d.audience) })}</span>
+									<span class="sj-sharing-perm">{localizedOrRaw('sharing.level', d.level)} <code>{d.level}</code></span>
 								</div>
-								<Button variant="ghost" size="sm" disabled={busy} onclick={() => revoked(() => clearMyDefault(d.id))}>
+								<Button
+									variant="ghost"
+									size="sm"
+									disabled={busy}
+									data-testid="sharing-default-revoke-{d.id}"
+									aria-label={[
+										t('sharing.revoke'),
+										t('sharing.calendar_section'),
+										t('sharing.my_default_row', { audience: localizedOrRaw('sharing.audience', d.audience) }),
+										localizedOrRaw('sharing.level', d.level)
+									].join(' — ')}
+									onclick={() => (defaultRevokeTarget = d)}
+								>
 									{t('sharing.revoke')}
 								</Button>
 							</li>
@@ -129,12 +156,13 @@
 							<li class="sj-sharing-row">
 								<div class="sj-sharing-who">
 									<span class="sj-sharing-name">{g.userEmail}</span>
-									<span class="sj-sharing-perm">{t(`calendar.share.level.${g.level}`)} — {g.calendarName}</span>
+									<span class="sj-sharing-perm">{localizedOrRaw('calendar.share.level', g.level)} — {g.calendarName} <code>{g.level}</code></span>
 								</div>
 								<Button
 									variant="ghost"
 									size="sm"
 									disabled={busy}
+									aria-label={[t('sharing.revoke'), g.userEmail, g.calendarName].join(' — ')}
 									onclick={() => revoked(() => revokeShare(String(g.calendarId), g.userEmail))}
 								>
 									{t('sharing.revoke')}
@@ -155,9 +183,19 @@
 							<li class="sj-sharing-row">
 								<div class="sj-sharing-who">
 									<span class="sj-sharing-name">{d.email}</span>
-									<span class="sj-sharing-perm">{t(`sharing.perm.${d.permission}`)}</span>
+									<span class="sj-sharing-perm">{localizedOrRaw('sharing.perm', d.permission)} <code>{d.permission}</code></span>
 								</div>
-								<Button variant="ghost" size="sm" disabled={busy} onclick={() => revoked(() => revokeDelegate(d.userId))}>
+								<Button
+									variant="ghost"
+									size="sm"
+									disabled={busy}
+									aria-label={t('sharing.revoke_aria', {
+										delegate: d.email,
+										permission: localizedOrRaw('sharing.perm', d.permission),
+										mailbox: t('sharing.my_mailbox')
+									})}
+									onclick={() => revoked(() => revokeDelegate(d.userId))}
+								>
 									{t('sharing.revoke')}
 								</Button>
 							</li>
@@ -173,6 +211,51 @@
 		{/if}
 	</div>
 </div>
+
+<Dialog
+	open={defaultRevokeTarget !== null}
+	title={t('sharing.default_revoke_title')}
+	onClose={() => {
+		if (!busy) defaultRevokeTarget = null;
+	}}
+>
+	<div class="sj-sharing-confirm" data-testid="sharing-default-revoke-dialog">
+		{#if defaultRevokeTarget}
+			<p>
+				{t('sharing.default_revoke_body', {
+					audience: localizedOrRaw('sharing.audience', defaultRevokeTarget.audience),
+					level: localizedOrRaw('sharing.level', defaultRevokeTarget.level)
+				})}
+			</p>
+			<p class="sj-sharing-confirm__target">
+				{t('sharing.my_default_row', { audience: localizedOrRaw('sharing.audience', defaultRevokeTarget.audience) })}
+				<span class="sj-sharing-perm">
+					{localizedOrRaw('sharing.level', defaultRevokeTarget.level)} <code>{defaultRevokeTarget.level}</code>
+				</span>
+			</p>
+		{/if}
+	</div>
+	{#snippet footer()}
+		<Button
+			variant="secondary"
+			size="sm"
+			disabled={busy}
+			data-testid="sharing-default-revoke-cancel"
+			onclick={() => (defaultRevokeTarget = null)}
+		>
+			{t('common.cancel')}
+		</Button>
+		<Button
+			variant="danger"
+			size="sm"
+			disabled={busy}
+			data-testid="sharing-default-revoke-confirm"
+			onclick={() => void confirmDefaultRevoke()}
+		>
+			{t('sharing.default_revoke_confirm')}
+		</Button>
+	{/snippet}
+</Dialog>
 
 <ShareMailboxDialog open={delegateOpen} onClose={() => (delegateOpen = false)} onChanged={load} />
 <Toast />
@@ -288,5 +371,24 @@
 	}
 	.sj-sharing-actions {
 		margin-top: 12px;
+	}
+	.sj-sharing-confirm {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
+		font-size: var(--text-sm);
+		color: var(--text-primary);
+	}
+	.sj-sharing-confirm p {
+		margin: 0;
+	}
+	.sj-sharing-confirm__target {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+		background: var(--surface-sunken);
 	}
 </style>

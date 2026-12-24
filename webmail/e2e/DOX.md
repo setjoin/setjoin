@@ -116,6 +116,27 @@ gate and is intentionally absent from the default protocol `all` lane. Use
 `scripts/dev/e2e.sh link-protect` only with its explicit credentials; the local
 `scripts/dev/e2e.sh link-protect-local` lane covers the in-process token contract.
 
+### Team actions (#901)
+
+Keep the width, height and language in the individual title of each repeated
+interaction. The full-stack evidence check compares the source position
+and test title within each project. Each of the six profiles must remain
+distinct even without its parent suite name.
+
+The Webmail Tasks, Approvals and Chat owners run `design-system-patterns.spec.ts`, group `Team actions (#901) @admin`, with `fixtures/team-actions.ts`. The tag selects admin-chromium in the existing PR browser project. The fixture supplies a synthetic ordinary member or guest, empty storage, blocked service workers, intercepted HTTP and local mock sockets. Use the loopback production build. No external request, live delivery or privilege change is part of this check.
+
+| Owner and route | Setup and observable result |
+| --- | --- |
+| Tasks · `/tasks` | Two personal tasks plus an assigned task and a shared list. Verify independent board and table keyboard actions, the two suggestion popups, draft recovery, cancellation and focus, one confirmed deletion and a new copy. Verify scope and status at the compact boundary with the rail present and status-only assigned rows. |
+| Approvals · `/approvals` | Two eligible rows, ID-only self control and an own request. Hold an older 60-second poll across a decision and selection switch. Check the named receipt, retained second draft, tab and rail pending-count badges and no restored action. On mobile verify Back before removing a selection by polling, then check the notice and surviving focus target. |
+| Chat · `/chat` | Chat members with and without Contacts, same-name directory entries, a guest and two public channels. Check the reviewed target, mixed-ID refusal, isolated external address, denial, failed read, retry, verified empty and independent 204 joins. |
+
+Merge checks include `npm run check`, `npm run lint`, `npm run lint:css`, `npm run test:coverage`, changed-line enforcement, production build, static server tests and `test:e2e:csp`, `test:e2e:pr` and `test:e2e:selftest`. Reproduce the group with `npm run test:e2e:pr -- --project admin-chromium --grep 'Team actions'`. Keep the full gates intact.
+
+Additional release-blocking checks belong to each feature owner on isolated GitHub-hosted Ubuntu 24.04 Chromium. Use the same candidate and fixture at 1440×900, 768×1024, 390×844, 320×720, 640×360 landscape and 1024×768 forced colors. Check long labels, status-only roles, visible priority, keyboard order, live English/Chinese/German changes, focus outlines, overflow, scrolling, contrast, center hit testing, 44 CSS pixel coarse-pointer controls and scoped axe findings. Exercise denied, uncertain, partial-refresh and same-user re-login paths including Drive approval narrowing, restricted mail references, refused federation and no stale navigation. A second write requires a supported fresh read after an uncertain result. Restoration never reuses the old ID or repeats a copy attempt.
+
+Retain the revision and fixture hashes, selector, first-attempt counts, environment, visible outcomes, request counts, synthetic screenshots and measured results with `vitest.json`, `changed-coverage.json`, coverage summary, `playwright-pr-browser.json`, CSP report and failure artifacts. Missing, skipped, flaky or stale evidence leaves the affected release on hold. These checks do not authorize promotion.
+
 ## Offline nightly review
 
 Use the [nightly checker](../scripts/check-browser-nightlies.mjs) to
@@ -318,7 +339,7 @@ the product APIs.
 
 The two `@admin` cases in `admin-mail-forwarding.spec.ts` save a checked or unchecked forwarding rule through the browser, reload and edit the saved preference, and verify delivery and both historical sweeps in a rolled-back transaction. Each case deletes its captured rule through the product API.
 
-The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted.
+The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the portal. It checks the same document's navigation rail and the authenticated Drive spaces endpoint after each change, then restores the original value through the typed API if interrupted. Its unknown-key case asserts absence by the rendered switch label and the key-addressed action container so a present switch cannot hide behind a technical-key name search.
 
 ## Single task submit (#945)
 
@@ -390,6 +411,7 @@ The contact photo journey checks both a confirmed edit and a rejected edit after
 
 - The CA phase registers a fresh desktop for the dedicated device member. The test administrator enrolls and approves that device through the console API, then revokes it in teardown. The member sends one authenticated Core/echo. Plain-browser rejection, report-only success and the visible banner remain separate checks. This exercises the server contract using a test client. Packaged native client qualification is separate.
 - [admin-logs-review.spec.ts](admin-logs-review.spec.ts) runs in the PR static browser gate under `@admin` with empty storage and intercepted admin envelopes (no database). It covers dashboard live metrics at 390/768 and the 320 jump to `#health-problems`; the real `auth_event_log` provider/event vocabulary, touch Details and 320 layout; audit read-only export disclosure, 403 verify list preservation/retry and complete-invalid classification; restricted alerts; `summary.total` vs the 100-row jobs page and touch error disclosure; trace seconds, labels, keyboard/touch timeline at 320/390/768 and no page overflow; a Chinese trace pass for shared Pagination, sending status and nested OutboundTimeline recipient copy; threats 320 summary, real outcome risk filters and zoned time; and touch acknowledge. Computed styles assert caption/primary tokens in light and dark and 44px coarse targets; targeted axe-core WCAG scans cover each reviewed page/state. It does not prove live gateway/data authorization.
+- [settings-editors-review.spec.ts](settings-editors-review.spec.ts) runs in the PR static browser gate under `@admin` with empty storage and route-mocked settings envelopes (no database). It covers T65 German welcome-email long copy at 320/390/768: unchanged and edited overflow, focused-body placeholder insertion at the caret with focus/caret restored to the German body only, forward Tab order through chips/preview/test/save/discard, disjoint in-viewport actions, and test-send success (dirty draft not saved), rejected test and save failures preserving edits, explicit save and discard receipts. It also covers T34/T35: named quick-step/template save and delete feedback with drafts/rows kept on failure or un-saved-switch "Keep editing"; read-only rule reasons linked to switches by `aria-describedby`, wrapped raw details at 320, keyboard toggle and delete 409 recovery; signatures `role=status` loading before empty, read-failure vs empty with retry, save-failure draft preservation and unique delete names. Long-content 320px checks require no page/scroll-container overflow and 44px touch targets; axe-core runs with serious/critical impact as the gate. The matching layout fixes wrap German welcome tabs and long template/signature names, make the scrollable welcome HTML preview focusable and wrap rule JSON inside the row. It does not prove live authorization, delivery or database state.
 - With no external Assist provider, the summary test requires the specific unconfigured-provider response and the visible failure message in the Summary panel.
 - The admin route matrix derives the list from the console catalog. DMARC, MAM, Terms, Drive and System require successful initial reads and matching rendered content after loading.
 - The parallel contact journey checks the local photo preview, the save response and the decoded photo after reload. It removes the created contact with `ContactCard/set`. The 401 recovery case starts in a separate browser session and expires only that context. A slow mutation stays intercepted through its response.

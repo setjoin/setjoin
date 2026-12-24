@@ -22,9 +22,25 @@ export const activeView = writable<TasksView>({ kind: 'personal' });
 export const assignedTasks = writable<AssignedTask[]>([]);
 export const listTasks = writable<Task[]>([]);
 export const listState = writable<string>('0');
-export const listLoadError = writable<{ listId: string; cause: unknown } | null>(null);
+export const listViewLoading = writable(false);
+export const listLoadError = writable<{ listId: string | null; cause: unknown } | null>(null);
+
+const withdrawnListIds = new Set<string>();
+const deniedListRevisions = new Map<string, number>();
+let accessRevision = 0;
+let resetRevision = 0;
+
+function isConfirmedListAccessLoss(err: unknown): boolean {
+	if (typeof err !== 'object' || err === null) return false;
+	const { status, jmapType } = err as { status?: unknown; jmapType?: unknown };
+	return status === 401 || status === 403 || jmapType === 'forbidden' || jmapType === 'notFound';
+}
 
 export function reset(): void {
+	withdrawnListIds.clear();
+	deniedListRevisions.clear();
+	resetRevision++;
+	accessRevision++;
 	listsLoadSeq += 1;
 	viewLoadSeq += 1;
 	for (const [listId, seq] of listLoadSeq) {
@@ -35,14 +51,35 @@ export function reset(): void {
 	assignedTasks.set([]);
 	listTasks.set([]);
 	listState.set('0');
+	listViewLoading.set(false);
 	listLoadError.set(null);
 }
 
 let listsLoadSeq = 0;
 export async function loadLists(): Promise<void> {
 	const seq = ++listsLoadSeq;
-	const lists = await taskListGet();
-	if (seq === listsLoadSeq) taskLists.set(lists);
+	const revision = accessRevision;
+	let lists: TaskList[];
+	try {
+		lists = await taskListGet({ verify: true });
+	} catch (error) {
+		if (seq !== listsLoadSeq) return;
+		if (isConfirmedListAccessLoss(error)) reset();
+		throw error;
+	}
+	if (seq !== listsLoadSeq) return;
+	const nextIds = new Set(lists.map((list) => list.id));
+	// Restore members from this response before withdrawing lists it omits:
+	// a fresh summary can re-add B while removing A, and removing A must not
+	// invalidate B's restoration. An overlapping denial of that same list
+	// records a newer per-list denial revision, so it stays withdrawn.
+	for (const id of nextIds) {
+		if ((deniedListRevisions.get(id) ?? 0) <= revision) withdrawnListIds.delete(id);
+	}
+	for (const list of get(taskLists)) {
+		if (!nextIds.has(list.id)) withdrawTaskList(list.id);
+	}
+	taskLists.set(lists.filter((list) => !withdrawnListIds.has(list.id)));
 }
 
 const listLoadSeq = new Map<string, number>();
@@ -53,12 +90,38 @@ function nextListLoadSeq(listId: string): number {
 	return seq;
 }
 
+function isListAccessCurrent(listId: string, revision: number): boolean {
+	return !withdrawnListIds.has(listId) && (deniedListRevisions.get(listId) ?? 0) <= revision;
+}
+
+function withdrawTaskList(listId: string, recordDenial = true): void {
+	withdrawnListIds.add(listId);
+	if (recordDenial) deniedListRevisions.set(listId, ++accessRevision);
+	nextListLoadSeq(listId);
+	taskLists.update((lists) => lists.filter((list) => list.id !== listId));
+	assignedTasks.update((rows) => rows.filter((row) => row.listId !== listId));
+	const view = get(activeView);
+	if (view.kind === 'list' && view.listId === listId) {
+		viewLoadSeq += 1;
+		activeView.set({ kind: 'personal' });
+		listTasks.set([]);
+		listState.set('0');
+		listViewLoading.set(false);
+	}
+	if (get(listLoadError)?.listId === listId) listLoadError.set(null);
+}
+
 async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boolean): Promise<boolean> {
+	if (withdrawnListIds.has(listId)) {
+		withdrawTaskList(listId, false);
+		return false;
+	}
 	const listSeq = nextListLoadSeq(listId);
 	try {
-		const result = await taskListTasks(listId);
+		const result = await taskListTasks(listId, { verify: true });
 		const view = get(activeView);
 		if (
+			withdrawnListIds.has(listId) ||
 			!isViewCurrent() ||
 			listLoadSeq.get(listId) !== listSeq ||
 			view.kind !== 'list' ||
@@ -71,6 +134,10 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 		if (get(listLoadError)?.listId === listId) listLoadError.set(null);
 		return true;
 	} catch (err) {
+		if (isConfirmedListAccessLoss(err) && listLoadSeq.get(listId) === listSeq) {
+			withdrawTaskList(listId);
+			return false;
+		}
 		if (isViewCurrent() && listLoadSeq.get(listId) === listSeq) throw err;
 		return false;
 	}
@@ -79,49 +146,67 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 let viewLoadSeq = 0;
 export async function loadActiveView(): Promise<void> {
 	const seq = ++viewLoadSeq;
-	const v = get(activeView);
-	if (v.kind === 'assigned') {
-		const rows = await taskAssignedGet();
-		if (seq === viewLoadSeq) assignedTasks.set(rows);
-	} else if (v.kind === 'list') {
-		const listId = v.listId;
-		await fetchAndPublishListTasks(listId, () => {
-			const current = get(activeView);
-			return seq === viewLoadSeq && current.kind === 'list' && current.listId === listId;
-		});
+	const view = get(activeView);
+	const current = () => seq === viewLoadSeq && get(activeView) === view;
+	listViewLoading.set(view.kind !== 'personal');
+	try {
+		if (view.kind === 'assigned') {
+			const rows = await taskAssignedGet({ verify: true });
+			if (!current()) return;
+			assignedTasks.set(rows.filter((row) => !row.listId || !withdrawnListIds.has(row.listId)));
+			listLoadError.set(null);
+		} else if (view.kind === 'list') {
+			await fetchAndPublishListTasks(view.listId, current);
+		}
+	} catch (error) {
+		if (!current()) return;
+		if (view.kind === 'assigned' && isConfirmedListAccessLoss(error)) assignedTasks.set([]);
+		listLoadError.set({ listId: view.kind === 'list' ? view.listId : null, cause: error });
+		throw error;
+	} finally {
+		if (current()) listViewLoading.set(false);
 	}
 }
 
 function runBackgroundActiveViewLoad(): void {
-	const v = get(activeView);
-	const expectedListId = v.kind === 'list' ? v.listId : null;
-	void loadActiveView().catch((err) => {
-		if (!expectedListId) return;
-		const current = get(activeView);
-		if (current.kind === 'list' && current.listId === expectedListId) {
-			listLoadError.set({ listId: expectedListId, cause: err });
-		}
-	});
+	// The owning read publishes a scoped failure above before rethrowing.
+	void loadActiveView().catch(() => {});
 }
 
 export function setActiveView(v: TasksView): void {
+	const previous = get(activeView);
+	const sameList = previous.kind === 'list' && v.kind === 'list' && previous.listId === v.listId;
+	if (previous.kind === 'list' && !sameList) nextListLoadSeq(previous.listId);
+	if (!sameList && (previous.kind === 'list' || v.kind === 'list')) {
+		listTasks.set([]);
+		listState.set('0');
+	}
+	listLoadError.set(null);
 	activeView.set(v);
 	runBackgroundActiveViewLoad();
 }
 
 export async function createTaskList(name: string, color?: string | null): Promise<string | undefined> {
-	const result = await taskListSet({ k1: { name, color } }, null, null);
+	const owner = resetRevision;
+	const result = await taskListSet({ k1: { name, color } }, null, null, { verify: true });
+	if (owner !== resetRevision) return undefined;
 	await loadLists();
+	if (owner !== resetRevision) return undefined;
 	return (result.created as Record<string, { id: string }> | undefined)?.k1?.id;
 }
 
 export async function renameTaskList(listId: string, name: string): Promise<void> {
-	await taskListSet(null, { [listId]: { name } }, null);
-	await loadLists();
+	const owner = resetRevision;
+	const revision = accessRevision;
+	await taskListSet(null, { [listId]: { name } }, null, { verify: true });
+	if (owner === resetRevision && isListAccessCurrent(listId, revision)) await loadLists();
 }
 
 export async function deleteTaskList(listId: string): Promise<void> {
-	await taskListSet(null, null, [listId]);
+	const owner = resetRevision;
+	const revision = accessRevision;
+	await taskListSet(null, null, [listId], { verify: true });
+	if (owner !== resetRevision || !isListAccessCurrent(listId, revision)) return;
 	const v = get(activeView);
 	if (v.kind === 'list' && v.listId === listId) {
 		setActiveView({ kind: 'personal' });
@@ -130,29 +215,42 @@ export async function deleteTaskList(listId: string): Promise<void> {
 }
 
 export async function addTaskListMember(listId: string, email: string): Promise<void> {
+	const owner = resetRevision;
+	const revision = accessRevision;
 	await taskListMemberSet(listId, [email], []);
-	await loadLists();
+	if (owner === resetRevision && isListAccessCurrent(listId, revision)) await loadLists();
 }
 
 export async function removeTaskListMember(listId: string, userId: string): Promise<void> {
+	const owner = resetRevision;
+	const revision = accessRevision;
 	await taskListMemberSet(listId, [], [userId]);
-	await loadLists();
+	if (owner === resetRevision && isListAccessCurrent(listId, revision)) await loadLists();
 }
 
 export async function createListTask(listId: string, taskData: Partial<Task>, refresh = true): Promise<string | undefined> {
-	const result = await taskListTaskSet(listId, { k1: taskData }, null, null);
-	if (refresh) await loadActiveView();
+	const view = get(activeView);
+	const owner = resetRevision;
+	const revision = accessRevision;
+	const result = await taskListTaskSet(listId, { k1: taskData }, null, null, { verify: true });
+	if (refresh && owner === resetRevision && get(activeView) === view && isListAccessCurrent(listId, revision)) await loadActiveView();
 	return (result.created as Record<string, { id: string }> | undefined)?.k1?.id;
 }
 
 export async function updateListTask(listId: string, id: string, patch: Partial<Task>, refresh = true): Promise<void> {
-	await taskListTaskSet(listId, null, { [id]: patch }, null);
-	if (refresh) await loadActiveView();
+	const view = get(activeView);
+	const owner = resetRevision;
+	const revision = accessRevision;
+	await taskListTaskSet(listId, null, { [id]: patch }, null, { verify: true });
+	if (refresh && owner === resetRevision && get(activeView) === view && isListAccessCurrent(listId, revision)) await loadActiveView();
 }
 
 export async function deleteListTask(listId: string, id: string, refresh = true): Promise<void> {
-	await taskListTaskSet(listId, null, null, [id]);
-	if (refresh) await loadActiveView();
+	const view = get(activeView);
+	const owner = resetRevision;
+	const revision = accessRevision;
+	await taskListTaskSet(listId, null, null, [id], { verify: true });
+	if (refresh && owner === resetRevision && get(activeView) === view && isListAccessCurrent(listId, revision)) await loadActiveView();
 }
 
 /** Refresh one captured list target without retargeting to the currently active view. */
@@ -163,14 +261,15 @@ export async function refreshListTaskTarget(listId: string, isCurrent: () => boo
 /** Optimistic status update with rollback on failure — the assigned-to-me
  *  view's only legal mutation. */
 export async function setAssignedStatus(taskId: string, status: string): Promise<void> {
-	const prev = get(assignedTasks);
-	assignedTasks.set(
-		prev.map((t) => (t.id === taskId ? { ...t, status: status as AssignedTask['status'] } : t))
-	);
+	const prev = get(assignedTasks).find((row) => row.id === taskId);
+	if (!prev) return;
+	const pending = { ...prev, status: status as AssignedTask['status'] };
+	assignedTasks.update((rows) => rows.map((row) => row === prev ? pending : row));
 	try {
 		await taskAssignedSetStatus(taskId, status);
 	} catch (err) {
-		assignedTasks.set(prev); // rollback
+		// A refresh, later edit or lost membership retires the optimistic row.
+		assignedTasks.update((rows) => rows.map((row) => row === pending ? prev : row));
 		throw err;
 	}
 }

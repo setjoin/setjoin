@@ -75,6 +75,12 @@
 	const mountedLogin = captureMailLogin();
 	let closed = false;
 	let revision = 0;
+	// Revision pair of our own programmatic reply-quote write. #947 routes that
+	// write through programmaticSetEditorContent(), so handleUpdate normally
+	// leaves the revision unchanged; the pair is kept so that if an editor
+	// update is still reported for the call, only the signature fence may
+	// cross this exact own insertion and never a real user edit.
+	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
 	let cancelTicket: { id: string; account: string | null; from: string; current: Current } | null = null;
 	// Keep the window identity stable through edits. Server IDs are scoped to
@@ -888,16 +894,36 @@
 	}
 
 	async function loadSignatures() {
+		const source = session?.id;
+		const current = captureEditor(true);
+		const sender = compose.fromEmail;
 		try {
 			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null });
+			if (closed || !mountedLogin() || !source || session?.id !== source) return;
 			compose.signatures = Array.isArray(data) ? data : [];
-		} catch { /* unavailable */ }
-		// A1: auto-select the new-vs-reply default for the current From alias on a
-		// fresh compose. Skip when restoring a draft (the body is authoritative) —
-		// pickSignatureForAlias is otherwise re-run on From-select change.
-		if (!session?.opts.draftId && !session?.opts.isRecoveredSnapshot) {
+		} catch { return; }
+		// Late metadata can populate Insert without overwriting current editing or restored content.
+		if (current() && (!sender || sender === compose.fromEmail) &&
+			!session?.opts.draftId && !session?.opts.isRecoveredSnapshot) {
 			pickSignatureForAlias(compose.fromEmail);
 		}
+	}
+
+	type SignatureEntry = (typeof compose.signatures)[number];
+
+	function signatureMatchesMode(sig: SignatureEntry, isReply: boolean) {
+		return isReply
+			? sig.default_for === 'reply' || sig.default_for === 'both'
+			: sig.default_for === 'new' || sig.default_for === 'both';
+	}
+
+	function isTrueLegacyDefault(sig: SignatureEntry) {
+		return sig.is_default === true || String(sig.is_default).toLowerCase() === 'true';
+	}
+
+	function signatureContent(sig: { signature_html?: string | null; signature_text?: string | null }) {
+		if (sig.signature_html) return sanitizeHTML(sig.signature_html);
+		return escapeHTML(sig.signature_text || '').replace(/\n/g, '<br>');
 	}
 
 	function pickSignatureForAlias(email: string) {
@@ -906,45 +932,43 @@
 			compose.selectedSignatureId = null;
 			return;
 		}
-		// An empty email never matches an alias, so it falls through to the
-		// role-based default below (A1: the new/reply default still applies before
-		// the From address has resolved).
-		const match = email ? compose.signatures.find((s) => s.alias_email === email) : undefined;
-		if (match) {
-			compose.signature = match.signature_text || '';
-			compose.selectedSignatureId = match.id;
-		} else {
-			// A1: pick the signature whose default_for matches the compose mode.
-			// A reply/forward (composeStore opts.replyTo set) prefers 'reply' (or
-			// 'both'); a fresh compose prefers 'new' (or 'both'). Fall back to the
-			// legacy is_default flag, then to the auto-generated stub.
-			const isReply = !!session?.opts.replyTo;
-			const def = isReply
-				? compose.signatures.find((s) => s.default_for === 'reply' || s.default_for === 'both')
-				: compose.signatures.find((s) => s.default_for === 'new' || s.default_for === 'both');
-			const chosen = def ?? compose.signatures.find((s) => s.is_default);
-			if (chosen) {
-				compose.signature = chosen.signature_text || '';
-				compose.selectedSignatureId = chosen.id;
-			} else {
-				compose.signature = '--\n' + (userEmail || '') + '\n';
-				compose.selectedSignatureId = null;
+		const isReply = !!session?.opts.replyTo;
+		// Only records without a mode use the pre-default_for convention.
+		const legacy = compose.signatures.filter((sig) => sig.default_for == null);
+		const eligible = compose.signatures.filter((sig) => signatureMatchesMode(sig, isReply));
+		const matchesSender = (sig: SignatureEntry) => !!email && sig.alias_email === email;
+		const chosen = eligible.find(matchesSender) ?? eligible[0] ??
+			legacy.find(matchesSender) ?? legacy.find(isTrueLegacyDefault);
+		if (chosen) {
+			compose.signature = chosen.signature_text || '';
+			compose.selectedSignatureId = chosen.id;
+			if (compose.useSignature && editorRef) {
+				const signatureText = (chosen.signature_text || '').trim();
+				const html = signatureContent(chosen);
+				// A signature with HTML but no plain-text fallback must use the HTML
+				// check too; otherwise every From change appends another copy.
+				const alreadyInserted = signatureText
+					? editorRef.getText().includes(signatureText)
+					: !!html && editorRef.getHTML().includes(html);
+				if (html && !alreadyInserted) {
+					// #947: an auto-selected signature is programmatic body content, not a
+					// user edit — do not bump the draft revision or trigger the dirty-exit
+					// prompt. Manual Insert→Signature (insertSignature) still uses the raw
+					// editorRef.setContent() path and IS recorded as a user edit.
+					programmaticSetEditorContent(editorRef.getHTML() + '<p><br></p>' + html);
+				}
 			}
+			return;
 		}
-		if (compose.useSignature && editorRef && compose.signature) {
-			const text = editorRef.getText();
-			if (!text.includes(compose.signature.trim())) {
-				programmaticSetEditorContent(editorRef.getHTML() + '<p><br></p>' + compose.signature.replace(/\n/g, '<br>'));
-			}
-		}
+		compose.signature = '--\n' + (userEmail || '') + '\n';
+		compose.selectedSignatureId = null;
 	}
 
 	// Insert→Signature: append the chosen signature to the current body. HTML is
 	// sanitized (mirrors the reply-context path) before it enters the editor.
 	function insertSignature(sig: { signature_html: string; signature_text: string }) {
-		const html = sig.signature_html || sig.signature_text.replace(/\n/g, '<br>');
 		if (editorRef) {
-			editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + sanitizeHTML(html));
+			editorRef.setContent(editorRef.getHTML() + '<p><br></p>' + signatureContent(sig));
 		}
 		showSignatureMenu = false;
 	}
@@ -968,6 +992,19 @@
 		showTemplateMenu = false;
 	}
 
+	function applyOwnReplyQuote(quoteHTML: string) {
+		if (!editorRef) return;
+		const before = revision;
+		// #947: the reply quote is programmatic body content, not a user edit.
+		// Write it through the same helper as prefills/restores so it neither
+		// bumps the draft revision nor marks an unedited reply dirty.
+		programmaticSetEditorContent(editorRef.getHTML() + quoteHTML);
+		// Keep the exact own-write revision pair: if an editor update is still
+		// reported around this call, captureEditor(true) accepts only this quote
+		// insertion and never a real user edit.
+		replyQuoteRevision = { before, after: revision };
+	}
+
 	async function loadReplyContext(replyToId: string) {
 		try {
 			await loadSession();
@@ -979,7 +1016,7 @@
 				if (editorRef) {
 					if (replyBodyHTML) {
 						const safeHTML = sanitizeHTML(replyBodyHTML);
-						programmaticSetEditorContent(editorRef.getHTML() + '<p><br></p><blockquote>' + safeHTML + '</blockquote>');
+						applyOwnReplyQuote('<p><br></p><blockquote>' + safeHTML + '</blockquote>');
 					} else {
 						// Plain-text boundary (occ_b60bbe1192d7e36f597f1d56): the text
 						// body is attacker-controlled plain TEXT — entity-encode it
@@ -987,7 +1024,7 @@
 						// (`<img src="https://…">`) becomes real HTML in the editor
 						// and bypasses the remote-image gate sanitizeHTML enforces on
 						// the HTML branch above.
-						programmaticSetEditorContent(editorRef.getHTML() + '<p></p><p>--- Original message ---</p><p>' + escapeHTML(replyBodyText).replace(/\n/g, '<br>') + '</p>');
+						applyOwnReplyQuote('<p></p><p>--- Original message ---</p><p>' + escapeHTML(replyBodyText).replace(/\n/g, '<br>') + '</p>');
 					}
 				}
 			}
@@ -1038,14 +1075,16 @@
 	// moved to ComposeStore (A6 slice 1). Body-reading methods take the editor handle
 	// as a parameter — the store never owns the `bind:this` editor ref.
 
-	function captureEditor() {
+	function captureEditor(acceptReplyQuote = false) {
 		const id = session?.id;
 		const account = compose.sharedAccountId;
 		const edit = revision;
 		const grant = sharedAccounts.find((a) => a.id === account);
 		const permission = grant?.grants.join(',');
 		return () => !closed && mountedLogin() && id !== undefined && session?.id === id &&
-			$composeStore.sessions.some((entry) => entry.id === id) && edit === revision &&
+			$composeStore.sessions.some((entry) => entry.id === id) &&
+			(edit === revision || (acceptReplyQuote && replyQuoteRevision !== null &&
+				replyQuoteRevision.before === edit && replyQuoteRevision.after === revision)) &&
 			compose.sharedAccountId === account &&
 			(account === null || (!!grant && sharedAccounts.some((a) => a.id === account && a.grants.join(',') === permission)));
 	}

@@ -19,10 +19,10 @@ import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$l
 import { composeStore } from '$lib/stores/compose';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
-import { showToast, clearToasts } from '$lib/components/ui';
+import { Toast, showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
-import { bootstrapLocale, locale, setLocale } from '$lib/i18n';
+import { bootstrapLocale, locale, setLocale, t } from '$lib/i18n';
 import { applyTheme } from '$lib/theme/apply';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -30,9 +30,14 @@ import { fileURLToPath } from 'node:url';
 
 // Import the layout under test
 import Layout from './+layout.svelte';
+import ToastHostFixture from './ToastHostFixture.svelte';
 
 // Mutable page ref provided by the mock in vitest.setup.ts
-const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
+const mockPage = page as {
+	url: { pathname: string; searchParams: URLSearchParams; hash: string };
+	error: { message: string } | null;
+	status: number;
+};
 const mockGoto = goto as ReturnType<typeof vi.fn>;
 
 function setPathname(pathname: string) {
@@ -45,6 +50,10 @@ function setSearch(search = '') {
 
 function setHash(hash = '') {
 	mockPage.url.hash = hash;
+}
+function setPageError(error: { message: string } | null = null, status = 200) {
+	mockPage.error = error;
+	mockPage.status = status;
 }
 
 function resetStores() {
@@ -86,6 +95,8 @@ function setGuestAuthenticated() {
 
 beforeEach(() => {
 	resetStores();
+	sessionStorage.clear();
+	clearToasts();
 	localStorage.removeItem('locale');
 	localStorage.removeItem('sj-theme');
 	localStorage.removeItem('theme-mode');
@@ -99,6 +110,8 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	sessionStorage.clear();
+	clearToasts();
 	// Restore pathname to default
 	setPathname('/inbox');
 	setSearch();
@@ -215,6 +228,386 @@ describe('Post-login redirect', () => {
 		await vi.runAllTimersAsync().catch(() => {});
 		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
 	});
+
+	it('resumes a safe agent confirmation return target after login', async () => {
+		const actionId = '11111111-1111-4111-8111-111111111111';
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent(`/agent/confirm/${actionId}`));
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(`/agent/confirm/${actionId}`, {
+			replaceState: true,
+		});
+	});
+
+	it('resumes a safe agent OAuth authorization return target with its query after login', async () => {
+		const search =
+			'client_id=test-mcp-cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A4199%2Fcallback&response_type=code&scope=mail%3Aread&state=st-1';
+		const target = `/agent/oauth/authorize?${search}`;
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent(target));
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(target, { replaceState: true });
+	});
+
+	it('rejects an external or unrelated returnTo after login instead of navigating to it', async () => {
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent('https://evil.example/agent/confirm/x'));
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith('https://evil.example/agent/confirm/x', expect.anything());
+	});
+
+	it('consumes a remembered safe agent task after an external SSO round-trip', async () => {
+		const expected = '/agent/oauth/authorize?client_id=test-mcp-cli&state=st-sso';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: expected, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/apps');
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(expected, { replaceState: true });
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('ignores an unsafe remembered SSO return target', async () => {
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({
+				returnTo: 'https://evil.example/agent/confirm/x',
+				expiresAt: Date.now() + 60_000,
+			}),
+		);
+		setPathname('/apps');
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).not.toHaveBeenCalledWith('https://evil.example/agent/confirm/x', expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('prefers an OIDC OP continuation over a stale SSO pending returnTo and clears it', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('continue=' + encodeURIComponent('/auth/oidc/op/complete?id=request-sso-priority'));
+		const assign = vi.fn();
+		Object.defineProperty(window, 'location', {
+			value: { ...window.location, assign },
+			writable: true,
+		});
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(assign).toHaveBeenCalledWith('/auth/oidc/op/complete?id=request-sso-priority');
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('prefers an explicit returnTo over a stale SSO pending returnTo and clears it', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		const explicit = '/agent/confirm/11111111-1111-4111-8111-111111111111';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent(explicit));
+		setAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(explicit, { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('does not fall back to a stale SSO pending returnTo when an explicit returnTo is unsafe', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('returnTo=' + encodeURIComponent('https://evil.example/agent/confirm/x'));
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('clears a stale SSO pending returnTo and surfaces login.return_to_invalid on /?returnInvalid=1', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/');
+		setSearch('returnInvalid=1');
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('emits login.return_to_invalid only once when session resolution follows authentication on /?returnInvalid=1', async () => {
+		setPathname('/');
+		setSearch('returnInvalid=1');
+		jmapSession.set(null);
+		sessionResolved.set(false);
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelectorAll('.sj-toast')).toHaveLength(1);
+		});
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		sessionResolved.set(true);
+		await waitFor(() => {
+			expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		});
+		expect(container.querySelectorAll('.sj-toast')).toHaveLength(1);
+	});
+
+	it('does not follow a stale SSO pending returnTo for a guest session and clears it', async () => {
+		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+		);
+		setPathname('/chat');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'guest',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'pat@partner.example',
+			capabilities: {},
+			isGuest: true,
+			effectiveCapabilities: {
+				apps: { chat: true, meet: false },
+				features: {},
+			},
+		} as never);
+		setGuestAuthenticated();
+
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it.each(['/blocked', '/security-event'])(
+		'does not follow a stale SSO pending returnTo on %s and clears it',
+		async (pathname) => {
+			const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname(pathname);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
+
+	it.each([
+		['continue', 'continue=' + encodeURIComponent('/auth/oidc/op/complete?id=request-nonroot')],
+		['returnTo', 'returnTo=' + encodeURIComponent('/agent/confirm/11111111-1111-4111-8111-111111111111')],
+	])(
+		'does not consume a stale SSO pending returnTo on a route carrying %s and clears it',
+		async (_param, search) => {
+			const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname('/apps');
+			setSearch(search);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
+
+	it.each([
+		[
+			'an expired pending SSO target',
+			JSON.stringify({
+				returnTo: '/agent/confirm/22222222-2222-4222-8222-222222222222',
+				expiresAt: Date.now() - 1000,
+			}),
+		],
+		['malformed pending SSO JSON', '{broken'],
+		[
+			'a pending SSO target with an unsafe returnTo',
+			JSON.stringify({
+				returnTo: 'https://evil.example/agent/confirm/x',
+				expiresAt: Date.now() + 60_000,
+			}),
+		],
+	])('surfaces login.return_to_invalid when consuming %s on /', async (_label, raw) => {
+		sessionStorage.setItem('setjoin.login.returnTo', raw);
+		setPathname('/');
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('surfaces login.return_to_invalid for an expired pending SSO target on /apps', async () => {
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({
+				returnTo: '/agent/confirm/22222222-2222-4222-8222-222222222222',
+				expiresAt: Date.now() - 1000,
+			}),
+		);
+		setPathname('/apps');
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
+		expect(mockGoto).not.toHaveBeenCalledWith(
+			'/agent/confirm/22222222-2222-4222-8222-222222222222',
+			expect.anything(),
+		);
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it.each([
+		[
+			'/agent/confirm/11111111-1111-4111-8111-111111111111',
+			'',
+			'/agent/oauth/authorize?client_id=stale&state=stale',
+		],
+		[
+			'/agent/oauth/authorize',
+			'client_id=new-client&state=new-state',
+			'/agent/confirm/22222222-2222-4222-8222-222222222222',
+		],
+	])(
+		'stays on newly opened %s with a stale pending SSO target and clears it',
+		async (pathname, search, stale) => {
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname(pathname);
+			setSearch(search);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalled();
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
+
+	it.each(['/settings', '/calendar'])(
+		'does not hijack unrelated deep link %s with a stale pending SSO target and clears it',
+		async (pathname) => {
+			const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname(pathname);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
 });
 
 // ── Auth guard ───────────────────────────────────────────────────────────────
@@ -255,6 +648,52 @@ describe('Auth guard', () => {
 		await vi.runAllTimersAsync().catch(() => {});
 		expect(mockGoto).toHaveBeenCalledWith('/');
 	});
+
+	it('preserves an anonymous agent confirmation task in the sign-in returnTo', async () => {
+		const actionId = '11111111-1111-4111-8111-111111111111';
+		setPathname(`/agent/confirm/${actionId}`);
+		setUnauthenticated();
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(
+			'/?returnTo=' + encodeURIComponent(`/agent/confirm/${actionId}`),
+			{ replaceState: true },
+		);
+	});
+
+	it('preserves the complete anonymous agent OAuth authorization query in the sign-in returnTo', async () => {
+		const search =
+			'client_id=test-mcp-cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A4199%2Fcallback&response_type=code&resource=https%3A%2F%2Fmail.example%2Fmcp&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&scope=mail%3Aread&state=st-ui-1';
+		setPathname('/agent/oauth/authorize');
+		setSearch(search);
+		setUnauthenticated();
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith(
+			'/?returnTo=' + encodeURIComponent(`/agent/oauth/authorize?${search}`),
+			{ replaceState: true },
+		);
+	});
+
+	it.each([
+		['an oversized confirmation id', `/agent/confirm/${'a'.repeat(129)}`, ''],
+		['an oversized OAuth query', '/agent/oauth/authorize', `client_id=test&state=${'a'.repeat(5000)}`],
+		['an encoded path traversal', '/agent/confirm/%2e%2e', ''],
+	])(
+		'redirects %s to the login page with an invalid-return notice instead of silently dropping it',
+		async (_label, pathname, search) => {
+			setPathname(pathname);
+			setSearch(search);
+			setUnauthenticated();
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).toHaveBeenCalledWith('/?returnInvalid=1');
+			expect(mockGoto).not.toHaveBeenCalledWith('/');
+		},
+	);
 
 	it('does NOT redirect when unauthenticated and pathname is "/setup"', async () => {
 		setPathname('/setup');
@@ -732,6 +1171,224 @@ describe('appTitle / activeApp topbar label', () => {
 		});
 		expect(mailLink.getAttribute('aria-current')).toBeNull();
 	});
+
+	it('gives each route a meaningful member title and responds to locale changes without exposing message data', async () => {
+		document.title = '';
+		setPathname('/inbox');
+		setSearch('subject=synthetic-mail-content-893&from=synthetic-person-name-893');
+		setHash('#synthetic-mail-fragment-893');
+		setAuthenticated();
+
+		const current = render(Layout);
+
+		await waitFor(() => {
+			expect(document.title).toContain('Mail');
+		});
+		expect(document.title).not.toContain('synthetic-mail-content-893');
+		expect(document.title).not.toContain('synthetic-person-name-893');
+		expect(document.title).not.toContain('synthetic-mail-fragment-893');
+
+		current.unmount();
+		setPathname('/calendar');
+		setSearch('summary=synthetic-event-summary-893');
+		setHash('#synthetic-event-fragment-893');
+		render(Layout);
+
+		await waitFor(() => {
+			expect(document.title).toContain('Calendar');
+		});
+		expect(document.title).not.toContain('synthetic-event-summary-893');
+		expect(document.title).not.toContain('synthetic-event-fragment-893');
+
+		setLocale('zh');
+
+		await waitFor(() => {
+			expect(document.title.trim()).not.toBe('');
+			expect(document.title).not.toContain('Calendar');
+		});
+		expect(document.title).not.toContain('synthetic-event-summary-893');
+		expect(document.title).not.toContain('synthetic-event-fragment-893');
+	});
+
+	it.each(['/book/confirm', '/book/confirm/'])('preserves the booking receipt title on %s', (path) => {
+		setPathname(path);
+		setUnauthenticated();
+		document.title = 'Confirming booking · setjoin';
+		const layout = render(Layout);
+		try {
+			expect(document.title).toBe('Confirming booking · setjoin');
+		} finally {
+			layout.unmount();
+			document.title = '';
+		}
+	});
+
+	it('gives distinct safe public titles for public route changes without leaking parameters, query or hash', async () => {
+		document.title = '';
+		setPathname('/book/synthetic-private-booking-893');
+		setSearch('name=synthetic-person-name-893&note=synthetic-private-note-893');
+		setHash('#synthetic-booking-fragment-893');
+		setUnauthenticated();
+
+		const current = render(Layout);
+
+		let bookingTitle = '';
+		await waitFor(() => {
+			bookingTitle = document.title.trim();
+			expect(bookingTitle).not.toBe('');
+		});
+		expect(bookingTitle).not.toContain('synthetic-private-booking-893');
+		expect(bookingTitle).not.toContain('synthetic-person-name-893');
+		expect(bookingTitle).not.toContain('synthetic-private-note-893');
+		expect(bookingTitle).not.toContain('synthetic-booking-fragment-893');
+
+		current.unmount();
+		setPathname('/recover');
+		setSearch('contact=synthetic-person-name-893');
+		setHash('#synthetic-recovery-fragment-893');
+		render(Layout);
+
+		await waitFor(() => {
+			const recoveryTitle = document.title.trim();
+			expect(recoveryTitle).not.toBe('');
+			expect(recoveryTitle).not.toBe(bookingTitle);
+		});
+		expect(document.title).not.toContain('synthetic-person-name-893');
+		expect(document.title).not.toContain('synthetic-recovery-fragment-893');
+	});
+
+	it('localizes and updates the admin document title without exposing admin query or hash', async () => {
+		document.title = '';
+		setPathname('/admin');
+		setSearch('query=synthetic-admin-query-893');
+		setHash('#synthetic-admin-fragment-893');
+		setAuthenticated(true);
+
+		const current = render(Layout);
+
+		await waitFor(() => {
+			expect(document.title).toContain('Admin');
+		});
+		expect(document.title).not.toContain('synthetic-admin-query-893');
+		expect(document.title).not.toContain('synthetic-admin-fragment-893');
+
+		setLocale('zh');
+
+		await waitFor(() => {
+			expect(document.title).toContain('管理');
+		});
+		expect(document.title).not.toContain('Admin');
+		expect(document.title).not.toContain('synthetic-admin-query-893');
+		expect(document.title).not.toContain('synthetic-admin-fragment-893');
+
+		current.unmount();
+		setPathname('/inbox');
+		setSearch('subject=synthetic-mail-content-893');
+		setHash('#synthetic-member-fragment-893');
+		render(Layout);
+
+		await waitFor(() => {
+			const memberTitle = document.title.trim();
+			expect(memberTitle).not.toBe('');
+			expect(memberTitle).not.toContain('管理');
+		});
+		expect(document.title).not.toContain('synthetic-admin-query-893');
+		expect(document.title).not.toContain('synthetic-admin-fragment-893');
+		expect(document.title).not.toContain('synthetic-mail-content-893');
+		expect(document.title).not.toContain('synthetic-member-fragment-893');
+	});
+});
+// ── Main landmark ownership (#893) ──────────────────────────────────────────
+describe('main landmark ownership (#893)', () => {
+	beforeEach(() => {
+		setPageError(null, 200);
+	});
+
+	afterEach(() => {
+		setPageError(null, 200);
+	});
+
+	const sessions = [
+		{ label: 'plain public', apply: setUnauthenticated },
+		{ label: 'signed-in', apply: () => setAuthenticated() },
+		{ label: 'guest', apply: setGuestAuthenticated },
+	];
+	const pageOwnedMainRoutes = ['/blocked', '/blocked/', '/security-event', '/security-event/'] as const;
+	const layoutOwnedMainRoutes = ['/blocked-help', '/blockedness', '/security-event-log', '/security-events'] as const;
+	const allMainRoutes = [...pageOwnedMainRoutes, ...layoutOwnedMainRoutes] as const;
+
+	function renderWithChild(markup: string) {
+		return render(Layout, {
+			props: {
+				children: createRawSnippet(() => ({ render: () => markup })),
+			},
+		});
+	}
+
+	it.each(pageOwnedMainRoutes)(
+		'leaves %s main ownership to the route page for public, signed-in and guest sessions',
+		(path) => {
+			for (const session of sessions) {
+				setPathname(path);
+				session.apply();
+				const view = renderWithChild('<main data-testid="route-main">Route page</main>');
+				try {
+					const mains = view.container.querySelectorAll('main');
+					expect(mains).toHaveLength(1);
+					expect(mains[0].getAttribute('data-testid')).toBe('route-main');
+					expect(view.container.querySelector('main.sj-main-content')).toBeNull();
+					expect(view.container.querySelector('main.sj-unauthenticated-content')).toBeNull();
+				} finally {
+					view.unmount();
+				}
+			}
+		}
+	);
+
+	it.each(layoutOwnedMainRoutes)(
+		'keeps a single layout-owned main on similarly-prefixed route %s',
+		(path) => {
+			for (const session of sessions) {
+				setPathname(path);
+				session.apply();
+				const view = renderWithChild('<div data-testid="route-content">Route page</div>');
+				try {
+					const mains = view.container.querySelectorAll('main');
+					expect(mains).toHaveLength(1);
+					const main = mains[0];
+					const ownerClass = session.label === 'plain public' ? 'sj-unauthenticated-content' : 'sj-main-content';
+					expect(main.classList.contains(ownerClass)).toBe(true);
+					expect(main.getAttribute('tabindex')).toBe('-1');
+					expect(main.querySelector('[data-testid="route-content"]')).not.toBeNull();
+				} finally {
+					view.unmount();
+				}
+			}
+		}
+	);
+
+	it.each(allMainRoutes)(
+		'keeps one focusable layout-owned main for a full page.error on %s',
+		(path) => {
+			setPageError({ message: 'Synthetic route error' }, 500);
+			for (const session of sessions) {
+				setPathname(path);
+				session.apply();
+				const view = renderWithChild('<div data-testid="full-page-error">Route error</div>');
+				try {
+					const mains = view.container.querySelectorAll('main');
+					expect(mains).toHaveLength(1);
+					const main = mains[0];
+					expect(main.getAttribute('tabindex')).toBe('-1');
+					expect(main.querySelector('[data-testid="full-page-error"]')).not.toBeNull();
+					main.focus();
+					expect(document.activeElement).toBe(main);
+				} finally {
+					view.unmount();
+				}
+			}
+		}
+	);
 });
 
 // ── Theme toggle persistence & sync (#693) ───────────────────────────────────
@@ -857,6 +1514,26 @@ describe('skip-to-main-content link (#693)', () => {
 		const deRender = render(Layout);
 		expect(deRender.container.querySelector('a.sj-skip-link')?.textContent?.trim()).toBe('Zum Inhalt springen');
 	});
+
+	it('moves focus into the admin content region when the console renders one', async () => {
+		setPathname('/admin');
+		setAuthenticated(true);
+		const view = render(Layout, {
+			props: {
+				children: createRawSnippet(() => ({
+					render: () => '<div class="admin-content" tabindex="-1">Admin console</div>',
+				})),
+			},
+		});
+		const skipLink = view.container.querySelector('a.sj-skip-link') as HTMLAnchorElement;
+		const adminContent = view.container.querySelector('.admin-content') as HTMLElement;
+		const main = view.container.querySelector('main#main-content') as HTMLElement;
+		expect(adminContent).toBeTruthy();
+		expect(main.contains(adminContent)).toBe(true);
+
+		await fireEvent.click(skipLink);
+		expect(document.activeElement).toBe(adminContent);
+	});
 });
 
 // ── Root Toast mount & shell inset (A2 #694) ────────────────────────────────
@@ -870,6 +1547,58 @@ describe('Root Toast mount', () => {
 		clearToasts();
 	});
 
+	it('renders a route-level toast host once inside Layout without duplicating the root toast', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+
+		const onAction = vi.fn();
+		const message = 'Synthetic route toast archived';
+		const { getAllByText, getAllByRole, queryByText, unmount } = render(ToastHostFixture);
+
+		showToast(message, { actionLabel: 'Undo', onAction, durationMs: 0 });
+
+		await waitFor(() => {
+			expect(getAllByText(message).length).toBeGreaterThan(0);
+		});
+
+		expect(getAllByText(message)).toHaveLength(1);
+		const announcements = getAllByRole('status').filter((node) => node.textContent?.includes(message) === true);
+		expect(announcements).toHaveLength(1);
+		const undoButtons = getAllByRole('button', { name: 'Undo' });
+		expect(undoButtons).toHaveLength(1);
+
+		await fireEvent.click(undoButtons[0]);
+		expect(onAction).toHaveBeenCalledTimes(1);
+		await waitFor(() => {
+			expect(queryByText(message)).toBeNull();
+		});
+		unmount();
+	});
+
+	it('keeps a standalone toast host rendering one notification and one live announcement', async () => {
+		const onAction = vi.fn();
+		const message = 'Synthetic standalone toast archived';
+		const { getAllByText, getAllByRole, queryByText, unmount } = render(Toast);
+
+		showToast(message, { actionLabel: 'Undo', onAction, durationMs: 0 });
+
+		await waitFor(() => {
+			expect(getAllByText(message).length).toBeGreaterThan(0);
+		});
+
+		expect(getAllByText(message)).toHaveLength(1);
+		const announcements = getAllByRole('status').filter((node) => node.textContent?.includes(message) === true);
+		expect(announcements).toHaveLength(1);
+		const undoButtons = getAllByRole('button', { name: 'Undo' });
+		expect(undoButtons).toHaveLength(1);
+
+		await fireEvent.click(undoButtons[0]);
+		expect(onAction).toHaveBeenCalledTimes(1);
+		await waitFor(() => {
+			expect(queryByText(message)).toBeNull();
+		});
+		unmount();
+	});
 	it('mounts Toast with live regions on public unauthenticated routes without shell rail inset', async () => {
 		setPathname('/book/alice');
 		setUnauthenticated();

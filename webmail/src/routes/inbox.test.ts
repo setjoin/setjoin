@@ -351,6 +351,22 @@ describe('Inbox Page - Coordinator', () => {
 		});
 	});
 
+	it('gives the inbox entry and empty list state a single level-1 Mail heading', async () => {
+		setupInboxTest([]);
+		await renderAsUser(InboxPage);
+		expect(await screen.findByRole('heading', { level: 1, name: 'Mail' })).toBeInTheDocument();
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
+	it('hands the single level-1 heading to the opened message detail', async () => {
+		setupInboxTest([testEmail()]);
+		await renderAsUser(InboxPage);
+		await fireEvent.click(await screen.findByRole('button', { name: /message from .*Test Email/ }));
+		expect(await screen.findByRole('heading', { level: 1, name: 'Test Email' })).toBeInTheDocument();
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.queryByRole('heading', { level: 1, name: 'Mail' })).toBeNull();
+	});
+
 	it('renders the MailSidebar with 7 kit views', async () => {
 		const emails = [testEmail()];
 		setupInboxTest(emails);
