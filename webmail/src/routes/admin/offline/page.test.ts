@@ -549,7 +549,8 @@ describe('policy authority and lookup', () => {
 		await fireEvent.input(input, { target: { value: 'taylor' } });
 		await fireEvent.click(search);
 		expect(lookup).toHaveBeenCalledTimes(1);
-		const signal = lookup.mock.calls[0][3];
+		const arg = lookup.mock.calls[0][3];
+		const signal = arg instanceof AbortSignal ? arg : arg?.signal;
 		expect(signal?.aborted).toBe(false);
 		setGrants([]);
 		setGrants(grants);
