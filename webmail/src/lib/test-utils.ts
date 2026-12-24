@@ -16,7 +16,8 @@ import { composeStore } from '$lib/stores/compose';
 export async function renderAsUser<Props extends Record<string, any>>(
 	Component: any,
 	props?: Props,
-	userOverrides?: Partial<AuthUser>
+	userOverrides?: Partial<AuthUser>,
+	sessionOverrides?: Record<string, unknown>
 ) {
 	const authUser: AuthUser = {
 		email: 'alice@test.local',
@@ -52,7 +53,8 @@ export async function renderAsUser<Props extends Record<string, any>>(
 					chat: true
 				},
 				features: {}
-			}
+			},
+			...(sessionOverrides ?? {})
 		} as any);
 	} else {
 		jmapSession.set({
@@ -71,7 +73,8 @@ export async function renderAsUser<Props extends Record<string, any>>(
 					chat: true
 				},
 				features: {}
-			}
+			},
+			...(sessionOverrides ?? {})
 		} as any);
 	}
 

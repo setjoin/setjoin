@@ -128,7 +128,13 @@ the operation ID in `details.operation`. Use `lookup_set_seen` with the
 same actor and mailbox to resolve it.
 
 `query_email_list` and general `Email/query` use `jmap_email_query` in a
-read-only mailbox transaction. `Email/changes` uses
+read-only mailbox transaction. Preserve the JSON type of `inAllMail` through
+classification. Its presence routes the query through the scoped reducer even
+when the request includes an Inbox tag. The [V010 filter](../../../../sql/DOX.md#all-mail-v010)
+applies archive, trash, spam and quarantine rules before computing total and
+page IDs. The exact Inbox shortcut remains limited to its supported shape.
+
+`Email/changes` uses
 `jmap_email_changes` for journal collapse and the change limit. SQLSTATE
 `BZ011` and `BZ006` map to `ChangesError`. Other failures map to `Other`.
 These reads produce no audit row, state bump, journal entry or push.
