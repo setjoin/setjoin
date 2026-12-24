@@ -306,7 +306,7 @@ test.describe('@admin Admin Portal -> Agent Access Governance', () => {
 		await expect(page.getByText('Enabled')).toBeVisible();
 
 		// 2. Uncheck mail:act scope ceiling and save policy (click visible label wrapping visually hidden Checkbox input)
-		await page.locator('label[for="aa-policy-scope-mail:act"]').click();
+		await page.locator('[data-agent-scope="mail:act"] label.aa-scope-text').click();
 		await page.locator('[data-agent-policy-save]').click();
 		expect(policy.maxScopes).not.toContain('mail:act');
 
