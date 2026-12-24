@@ -60,9 +60,6 @@
 		"lib/components/drive/FileList.svelte": [
 			"--border-focus"
 		],
-		"lib/components/drive/NodeAccessDrawer.svelte": [
-			"--text-danger"
-		],
 		"lib/components/drive/VersionDrawer.svelte": [
 			"--danger-border",
 			"--warning-border"
