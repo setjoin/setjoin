@@ -111,6 +111,7 @@
 	const canReadBranding = $derived($adminConsoles.includes('mail'));
 	// /admin/health is gated by MAIL_CONSOLE (not the system console).
 	const canReadHealthChecks = $derived($adminConsoles.includes('mail'));
+	const canManageSystemConfig = $derived(hasPermission($adminPermissions, 'system.config'));
 	let brandName = $state('SetJoin');
 	let savedBrandName = $state('SetJoin');
 	let brandLogoUrl = $state('');
@@ -141,6 +142,12 @@
 	});
 	$effect(() => {
 		if (canReadBranding) void loadBranding();
+	});
+	$effect(() => {
+		// Any pending file read or review prompt is invalid once write permission is gone.
+		if (canManageSystemConfig) return;
+		importSelection += 1;
+		resetImportSelection();
 	});
 	onDestroy(() => {
 		componentAlive = false;
@@ -211,9 +218,18 @@
 		return true;
 	}
 
-	function isActiveBackupStatus(status: string): boolean {
-		const normalized = status.toLowerCase();
-		return normalized === 'pending' || normalized === 'running';
+	function isTerminalBackupStatus(status: string): boolean {
+		switch (status.toLowerCase()) {
+			case 'completed':
+			case 'succeeded':
+			case 'failed':
+			case 'error':
+			case 'cancelled':
+			case 'canceled':
+				return true;
+			default:
+				return false;
+		}
 	}
 
 	function formatTimestamp(value: string | number | null | undefined): string {
@@ -553,7 +569,8 @@
 	}
 
 	// Re-read the real list and follow the accepted run_id until the server reports
-	// a terminal status. A fixed timer must never mark a still-running backup done.
+	// a terminal status. A missing run or unrecognized status stays unconfirmed, so
+	// a delayed or incomplete list never marks a still-running backup done.
 	async function pollBackup(generation = backupPollGeneration) {
 		if (!backupTracking || generation !== backupPollGeneration || backupPollBusy) return;
 		backupPollBusy = true;
@@ -565,12 +582,8 @@
 				trackedBackupId !== null
 					? list.find((run) => run.id === trackedBackupId)
 					: undefined;
-			if (tracked) {
-				if (!isActiveBackupStatus(tracked.status)) stopBackupTracking();
-				return;
-			}
-			// The tracked receipt fell out of the newest list: stop only when no run is active.
-			if (!list.some((run) => isActiveBackupStatus(run.status))) stopBackupTracking();
+			if (!tracked) return; // accepted run not listed yet (or unreadable receipt): keep tracking
+			if (isTerminalBackupStatus(tracked.status)) stopBackupTracking();
 		} finally {
 			backupPollBusy = false;
 		}
@@ -598,7 +611,6 @@
 		if (backupSubmitting || backupTracking) return;
 		backupSubmitting = true;
 		backupStartError = '';
-		backupsError = '';
 		try {
 			const res = await adminFetch('/admin/system/backup', { method: 'POST' });
 			if (!res.ok) {
@@ -652,7 +664,7 @@
 		const file = input.files?.[0] ?? null;
 		// Reset the native value so choosing the same file again still fires change.
 		input.value = '';
-		if (importing || !file) return;
+		if (importing || !file || !canManageSystemConfig) return;
 		const selection = ++importSelection;
 		resetImportSelection();
 		importFeedback = null;
@@ -669,6 +681,11 @@
 			return;
 		}
 		if (selection !== importSelection) return;
+		if (!canManageSystemConfig) {
+			importSelection += 1;
+			resetImportSelection();
+			return;
+		}
 		// Validate syntax locally but send the original text. Reserializing it
 		// rounds large integers and discards duplicate properties.
 		try {
@@ -694,6 +711,11 @@
 
 	async function confirmImport() {
 		if (importing || !importSelected) return;
+		if (!canManageSystemConfig) {
+			importSelection += 1;
+			resetImportSelection();
+			return;
+		}
 		const text = importSelectedText;
 		importing = true;
 		importFeedback = null;
@@ -1067,14 +1089,14 @@
 				type="file"
 				accept=".json"
 				aria-describedby="config-import-hint"
-				disabled={!hasPermission($adminPermissions, 'system.config')}
+				disabled={!canManageSystemConfig}
 				bind:this={importInput}
 				onchange={handleImportFileChange}
 			/>
 		</div>
 	</div>
 	<p id="config-import-hint" class="sj-hint">{t('admin.system.import_hint')}</p>
-	{#if importSelected}
+	{#if importSelected && canManageSystemConfig}
 		<div
 			class="sj-import-confirm"
 			role="region"
@@ -1086,7 +1108,7 @@
 			<p class="sj-hint">{t('admin.system.import_target')}</p>
 			<p class="sj-hint">{t('admin.system.import_scope')}</p>
 			<div class="sj-import-confirm-actions">
-				<Button variant="primary" size="sm" onclick={confirmImport} disabled={importing}>
+				<Button variant="primary" size="sm" onclick={confirmImport} disabled={importing || !canManageSystemConfig}>
 					{importing ? t('admin.system.import_uploading') : t('admin.system.import_confirm')}
 				</Button>
 				<Button variant="secondary" size="sm" onclick={cancelImport} disabled={importing}>

@@ -35,6 +35,7 @@
 	let loadingMore = $state(false);
 	let loadMoreError = $state('');
 	let lastPageSize = $state(0);
+	let devicesExhausted = $state(false);
 	let devicesRequest = 0;
 
 	function finiteCount(value: unknown): number | null {
@@ -69,11 +70,20 @@
 		if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
 		const raw = (data as { devices?: unknown }).devices;
 		if (!Array.isArray(raw)) return null;
-		if (raw.some((item) =>
-			!item || typeof item !== 'object' || Array.isArray(item) ||
-			typeof (item as { id?: unknown }).id !== 'number' ||
-			!Number.isFinite((item as { id?: unknown }).id as number))) {
-			return null;
+		for (const item of raw) {
+			if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+			const device = item as Record<string, unknown>;
+			if (typeof device.id !== 'number' || !Number.isFinite(device.id)) return null;
+			if (
+				typeof device.name !== 'string' ||
+				typeof device.platform !== 'string' ||
+				typeof device.os_version !== 'string' ||
+				typeof device.app_version !== 'string' ||
+				typeof device.last_seen !== 'string' ||
+				typeof device.status !== 'string'
+			) {
+				return null;
+			}
 		}
 		return raw as DeviceInfo[];
 	}
@@ -113,6 +123,7 @@
 			devicesLoading = true;
 			devicesError = '';
 			loadMoreError = '';
+			devicesExhausted = false;
 		} else {
 			loadingMore = true;
 			loadMoreError = '';
@@ -135,6 +146,7 @@
 				devicesLoaded = true;
 			} else {
 				devices = [...devices, ...parsed];
+				devicesExhausted = parsed.length < PAGE_SIZE;
 			}
 			lastPageSize = parsed.length;
 			devicesError = '';
@@ -159,7 +171,7 @@
 	});
 
 	let hasMore = $derived.by(() => {
-		if (!devicesLoaded || devices.length === 0) return false;
+		if (!devicesLoaded || devices.length === 0 || devicesExhausted) return false;
 		if (summary && summary.total_devices !== null) return devices.length < summary.total_devices;
 		return lastPageSize === PAGE_SIZE;
 	});

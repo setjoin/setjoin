@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, within } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { setLocale } from '$lib/i18n';
 
@@ -152,6 +152,35 @@ describe('client updates page', () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
 		expect(await screen.findByRole('alert')).toHaveTextContent('The server returned an unreadable device list.');
 		expect(screen.queryByText('No devices registered.')).not.toBeInTheDocument();
+	});
+
+	it('rejects missing or non-string device fields and shows the independent device error with Retry', async () => {
+		const malformedDevices = [
+			{ id: 1, name: 'Phone', platform: 'iOS', os_version: '18', app_version: '3.0', last_seen: '' },
+			{ id: 1, name: 'Phone', platform: 'iOS', os_version: '18', app_version: '3.0', last_seen: '', status: 7 },
+			{ id: 1, name: 'Phone', platform: null, os_version: '18', app_version: '3.0', last_seen: '', status: 'up_to_date' },
+		];
+		let deviceCalls = 0;
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path.endsWith('/summary')) return response(summaryOnly(1));
+			const index = deviceCalls;
+			deviceCalls += 1;
+			if (index < malformedDevices.length) return response({ devices: [malformedDevices[index]] });
+			return response({ devices: [device(1)], limit: 50, offset: 0 });
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Total devices')).toBeInTheDocument();
+		for (let index = 0; index < malformedDevices.length; index += 1) {
+			const alert = await screen.findByRole('alert');
+			expect(alert).toHaveTextContent('The server returned an unreadable device list.');
+			expect(screen.queryByText('Phone')).not.toBeInTheDocument();
+			expect(screen.queryByText('Device 1')).not.toBeInTheDocument();
+			await fireEvent.click(within(alert).getByRole('button', { name: 'Retry device list' }));
+			await waitFor(() => expect(deviceCalls).toBe(index + 2));
+		}
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(deviceCalls).toBe(malformedDevices.length + 1);
 	});
 
 	it('renders each platform device count in the platform distribution', async () => {
@@ -307,6 +336,38 @@ describe('client updates page', () => {
 		}));
 		expect(await screen.findByText('Device 51')).toBeInTheDocument();
 		expect(moreCalls).toBe(1);
+	});
+
+	it('hides Load more after an empty subsequent page even when the summary total is stale', async () => {
+		const requested: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(120));
+			requested.push(path);
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			if (offset === 0) {
+				return response({
+					devices: Array.from({ length: 50 }, (_, index) => device(index + 1)),
+					limit: 50,
+					offset: 0,
+				});
+			}
+			return response({ devices: [], limit: 50, offset });
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–50 of 120')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Load more' })).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		await waitFor(() =>
+			expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
+		);
+		expect(screen.queryByRole('button', { name: 'Loading more…' })).not.toBeInTheDocument();
+		expect(requested).toEqual([
+			'/admin/updates/devices?limit=50&offset=0',
+			'/admin/updates/devices?limit=50&offset=50',
+		]);
+		expect(screen.getByText('Showing 1–50 of 120')).toBeInTheDocument();
 	});
 
 	it('localizes the page controls and read-only scope in Chinese', async () => {

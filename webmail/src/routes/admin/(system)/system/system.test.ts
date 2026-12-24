@@ -33,6 +33,22 @@ function allowAll() {
 	} as never);
 }
 
+function setAdminPermissions(permissions: string[]) {
+	jmapSession.set({
+		accounts: { a1: { name: 'admin@example.test', isPrimary: true } },
+		primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
+		capabilities: {
+			'urn:ietf:params:jmap:core': {},
+			'urn:setjoin:params:jmap:mail': {
+				admin: {
+					consoles: ['system', 'mail'],
+					permissions,
+				},
+			},
+		},
+	} as never);
+}
+
 const healthPayload = {
 	status: 'warn',
 	checks: [
@@ -476,6 +492,49 @@ describe('admin system operations', () => {
 		expect(await screen.findByText('0 B')).toBeInTheDocument();
 	});
 
+	it('preserves a prior backup-list error and its Retry control when starting a backup fails', async () => {
+		const defaultImpl = mocks.fetch.getMockImplementation()!;
+		let listCalls = 0;
+		mocks.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/system/backup/list') {
+				listCalls += 1;
+				if (listCalls === 1) throw new Error('backup list offline');
+				return response([completedBackup]);
+			}
+			if (path === '/admin/system/backup' && init?.method === 'POST') {
+				return response({ detail: 'backup start failed' }, false, 500);
+			}
+			return defaultImpl(path, init);
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		const listAlert = await waitFor(() => {
+			const node = container.querySelector('[data-backups-state="error"]');
+			expect(node).toBeTruthy();
+			return node as HTMLElement;
+		});
+		expect(listAlert).toHaveTextContent('Could not load backups.');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Backup Now' }));
+		const startAlert = await waitFor(() => {
+			const node = container.querySelector('[data-backups-state="start-failed"]');
+			expect(node).toBeTruthy();
+			return node as HTMLElement;
+		});
+		expect(startAlert).toHaveTextContent('Could not start a backup.');
+		const preservedListAlert = container.querySelector('[data-backups-state="error"]') as HTMLElement | null;
+		expect(preservedListAlert).toBeTruthy();
+		expect(preservedListAlert).toHaveTextContent('Could not load backups.');
+		const retry = within(preservedListAlert as HTMLElement).getByRole('button', { name: 'Retry' });
+		expect(retry).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled();
+		expect(listCalls).toBe(1);
+
+		await fireEvent.click(retry);
+		await waitFor(() => expect(container.querySelector('[data-backups-state="error"]')).toBeNull());
+		expect(listCalls).toBe(2);
+		expect(screen.getByText('completed')).toBeInTheDocument();
+	});
+
 	it('keeps a running backup busy past 15 seconds and clears only after the list reports completed', async () => {
 		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 		const defaultImpl = mocks.fetch.getMockImplementation()!;
@@ -546,6 +605,85 @@ describe('admin system operations', () => {
 			await waitFor(() => expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled());
 			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 			expect(screen.getByText('completed')).toBeInTheDocument();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps tracking the accepted backup while its run is missing from a delayed list and clears on confirmed completion', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		const defaultImpl = mocks.fetch.getMockImplementation()!;
+		let listData: unknown[] = [completedBackup];
+		let unmount: (() => void) | undefined;
+		try {
+			mocks.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+				if (path === '/admin/system/backup' && init?.method === 'POST') {
+					return response({ run_id: 45, status: 'enqueued' }, true, 202);
+				}
+				if (path === '/admin/system/backup/list') return response(listData);
+				return defaultImpl(path, init);
+			});
+			const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+			unmount = rendered.unmount;
+			allowAll();
+			await screen.findByText('completed');
+
+			// The accepted run 45 is absent from the list (only older completed run 5 exists).
+			await fireEvent.click(screen.getByRole('button', { name: 'Backup Now' }));
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Backing up...' })).toBeDisabled());
+
+			// A delayed empty list and an incomplete list must not clear the accepted backup guard.
+			listData = [];
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(screen.getByRole('button', { name: 'Backing up...' })).toBeDisabled();
+
+			listData = [completedBackup];
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(screen.getByRole('button', { name: 'Backing up...' })).toBeDisabled();
+
+			// Only the confirmed terminal status of the accepted run clears tracking.
+			listData = [{ ...completedBackup, id: 45 }];
+			await vi.advanceTimersByTimeAsync(2000);
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled());
+			expect(screen.getByText('completed')).toBeInTheDocument();
+		} finally {
+			unmount?.();
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps tracking an accepted backup with an unrecognized status until a terminal status is confirmed', async () => {
+		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+		const defaultImpl = mocks.fetch.getMockImplementation()!;
+		let listData: unknown[] = [completedBackup];
+		let unmount: (() => void) | undefined;
+		try {
+			mocks.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+				if (path === '/admin/system/backup' && init?.method === 'POST') {
+					return response({ run_id: 45, status: 'enqueued' }, true, 202);
+				}
+				if (path === '/admin/system/backup/list') return response(listData);
+				return defaultImpl(path, init);
+			});
+			const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+			unmount = rendered.unmount;
+			allowAll();
+			await screen.findByText('completed');
+
+			listData = [{ ...completedBackup, id: 45, status: 'mystery' }];
+			await fireEvent.click(screen.getByRole('button', { name: 'Backup Now' }));
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Backing up...' })).toBeDisabled());
+			expect(screen.getByText('mystery')).toBeInTheDocument();
+
+			// An unrecognized status is unconfirmed, not terminal.
+			await vi.advanceTimersByTimeAsync(4000);
+			expect(screen.getByRole('button', { name: 'Backing up...' })).toBeDisabled();
+
+			listData = [{ ...completedBackup, id: 45, status: 'failed' }];
+			await vi.advanceTimersByTimeAsync(2000);
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Backup Now' })).toBeEnabled());
+			expect(screen.getByText('failed')).toBeInTheDocument();
 		} finally {
 			unmount?.();
 			vi.useRealTimers();
@@ -745,6 +883,44 @@ describe('admin system operations', () => {
 		} as never);
 		const input = await screen.findByLabelText('Import Config');
 		await waitFor(() => expect(input).toBeDisabled());
+	});
+
+	it('closes the selected import prompt and blocks the POST when system.config is revoked mid-flow', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		const input = (await screen.findByLabelText('Import Config')) as HTMLInputElement;
+		await waitFor(() => expect(input).toBeEnabled());
+		await fireEvent.change(input, {
+			target: { files: [new File([exportedConfig], 'good.json', { type: 'application/json' })] },
+		});
+		const review = await screen.findByRole('region', { name: 'Confirm configuration import' });
+		expect(within(review).getByRole('button', { name: 'Confirm import' })).toBeEnabled();
+
+		setAdminPermissions(['backup.write', 'mail.pipeline', 'system.upgrade']);
+		await waitFor(() =>
+			expect(screen.queryByRole('region', { name: 'Confirm configuration import' })).not.toBeInTheDocument()
+		);
+		expect(input).toBeDisabled();
+		expect(screen.queryByRole('button', { name: 'Confirm import' })).not.toBeInTheDocument();
+		expect(mocks.fetch).not.toHaveBeenCalledWith('/admin/system/config/import?format=export', expect.anything());
+	});
+
+	it('discards a pending file selection when system.config is revoked before the read resolves', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		const input = (await screen.findByLabelText('Import Config')) as HTMLInputElement;
+		await waitFor(() => expect(input).toBeEnabled());
+		let resolveText!: (value: string) => void;
+		const file = new File([''], 'good.json', { type: 'application/json' });
+		Object.defineProperty(file, 'text', {
+			value: () => new Promise<string>((resolve) => { resolveText = resolve; }),
+		});
+		await fireEvent.change(input, { target: { files: [file] } });
+
+		setAdminPermissions(['backup.write', 'mail.pipeline', 'system.upgrade']);
+		resolveText(exportedConfig);
+		await waitFor(() => expect(input).toBeDisabled());
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(screen.queryByRole('region', { name: 'Confirm configuration import' })).not.toBeInTheDocument();
+		expect(mocks.fetch).not.toHaveBeenCalledWith('/admin/system/config/import?format=export', expect.anything());
 	});
 
 	it('displays exact network keys read-only without offering unsupported writes or reloads', async () => {
