@@ -234,6 +234,19 @@ impl Region {
             && address.column() >= self.column_start
             && address.column() <= self.column_end
     }
+
+    fn intersects_grid_edit(self, edited_sheet: usize, edit: GridEdit) -> bool {
+        if self.sheet != edited_sheet {
+            return false;
+        }
+        let start = edit.at();
+        let end = edit.end();
+        if edit.is_rows() {
+            self.row_start <= end && self.row_end >= start
+        } else {
+            self.column_start <= end && self.column_end >= start
+        }
+    }
 }
 
 #[derive(Default)]
@@ -600,6 +613,120 @@ impl DependencyGraph {
         }
         dirty
     }
+
+    /// Nodes that full-graph Kahn ordering cannot process: cycle members and
+    /// every downstream node that transitively depends on them. Computing this
+    /// from the complete dependency graph keeps incremental recalculation in
+    /// parity with full recalculation when a dirty node also depends on a
+    /// clean cycle member.
+    fn cycle_blocked_nodes(&self) -> BTreeSet<usize> {
+        let count = self.nodes.len();
+        let mut indegree: Vec<usize> = self.forward.iter().map(Vec::len).collect();
+        let mut ready: VecDeque<usize> = indegree
+            .iter()
+            .enumerate()
+            .filter_map(|(id, degree)| (*degree == 0).then_some(id))
+            .collect();
+        let mut processed = vec![false; count];
+        while let Some(id) = ready.pop_front() {
+            processed[id] = true;
+            if let Some(consumers) = self.dependents.get(id) {
+                for consumer in consumers {
+                    if indegree[*consumer] > 0 {
+                        indegree[*consumer] -= 1;
+                        if indegree[*consumer] == 0 {
+                            ready.push_back(*consumer);
+                        }
+                    }
+                }
+            }
+        }
+        (0..count).filter(|id| !processed[*id]).collect()
+    }
+
+    fn nodes_affected_by_grid_edit(&self, edited_sheet: usize, edit: GridEdit) -> BTreeSet<usize> {
+        let start = edit.at();
+        let end = edit.end();
+        let mut affected = BTreeSet::new();
+        for ((sheet, address), node_ids) in &self.cell_rev {
+            if *sheet != edited_sheet {
+                continue;
+            }
+            let in_band = if edit.is_rows() {
+                address.row() >= start && address.row() <= end
+            } else {
+                address.column() >= start && address.column() <= end
+            };
+            if in_band {
+                affected.extend(node_ids.iter().copied());
+            }
+        }
+        if let Some(entries) = self.range_rev.get(&edited_sheet) {
+            for (region, node) in entries {
+                if region.intersects_grid_edit(edited_sheet, edit) {
+                    affected.insert(*node);
+                }
+            }
+        }
+        affected
+    }
+
+    fn names_affected_by_grid_edit(
+        &self,
+        workbook: &Workbook,
+        edited_sheet: usize,
+        edit: GridEdit,
+    ) -> BTreeSet<String> {
+        let mut affected = BTreeSet::new();
+        for (name, definition) in &self.names {
+            let Some(expression) = definition else {
+                continue;
+            };
+            let mut collector = Collector::default();
+            let mut name_stack = Vec::new();
+            collect_expr(
+                expression,
+                edited_sheet,
+                workbook,
+                &self.names,
+                &mut name_stack,
+                0,
+                &mut collector,
+            );
+            if collector
+                .regions
+                .iter()
+                .any(|region| region.intersects_grid_edit(edited_sheet, edit))
+            {
+                affected.insert(name.clone());
+            }
+        }
+        affected
+    }
+}
+
+/// Dirty seeds produced by a grid edit beyond rewritten formula/name text:
+/// every formula node or defined name whose resolved references intersect the
+/// inserted/deleted row or column band. This catches whole-column/whole-row
+/// references whose formula text is unchanged by the edit.
+pub(crate) struct GridEditSeeds {
+    pub(crate) cells: BTreeSet<(usize, CellAddr)>,
+    pub(crate) names: BTreeSet<String>,
+}
+
+pub(crate) fn grid_edit_affected_seeds(
+    workbook: &Workbook,
+    edited_sheet: usize,
+    edit: GridEdit,
+) -> Result<GridEditSeeds> {
+    let graph = DependencyGraph::build(workbook)?;
+    let cells = graph
+        .nodes_affected_by_grid_edit(edited_sheet, edit)
+        .into_iter()
+        .map(|id| graph.nodes[id].key)
+        .collect();
+    let names = graph.names_affected_by_grid_edit(workbook, edited_sheet, edit);
+    Ok(GridEditSeeds { cells, names })
 }
 
 /// Recalculate formulas on `workbook`.
@@ -608,23 +735,29 @@ pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<R
     let full = matches!(mode, RecalcMode::Full);
     let dirty = graph.dirty_nodes(&workbook.calc, full);
     let total_formulas = graph.nodes.len();
+    let blocked = graph.cycle_blocked_nodes();
+    let active_dirty: BTreeSet<usize> = dirty
+        .iter()
+        .copied()
+        .filter(|id| !blocked.contains(id))
+        .collect();
 
     let mut overlay: ResultOverlay = BTreeMap::new();
     let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
 
     let mut indegree: BTreeMap<usize, usize> = BTreeMap::new();
-    for id in &dirty {
+    for id in &active_dirty {
         let mut count = 0usize;
         if let Some(dependencies) = graph.forward.get(*id) {
             for dependency in dependencies {
-                if dirty.contains(dependency) {
+                if active_dirty.contains(dependency) {
                     count += 1;
                 }
             }
         }
         indegree.insert(*id, count);
     }
-    let mut ready: BTreeSet<usize> = dirty
+    let mut ready: BTreeSet<usize> = active_dirty
         .iter()
         .filter(|id| indegree.get(id) == Some(&0))
         .copied()
@@ -652,7 +785,7 @@ pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<R
                 };
                 if *entry > 0 {
                     *entry -= 1;
-                    if *entry == 0 && dirty.contains(consumer) {
+                    if *entry == 0 && active_dirty.contains(consumer) {
                         ready.insert(*consumer);
                     }
                 }

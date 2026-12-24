@@ -630,11 +630,31 @@ pub(crate) enum Value {
     Bool(bool),
     Error(String),
     Range(Vec<Value>),
+    /// A scalar read through a single-cell reference. Operators and scalar
+    /// functions dereference it, while aggregate functions preserve reference
+    /// semantics (ignoring empty/text/boolean items for SUM/AVERAGE/COUNT and
+    /// not coercing direct literals the same way).
+    Reference(Box<Value>),
 }
 
 impl Value {
     fn error(literal: &str) -> Self {
         Self::Error(literal.to_owned())
+    }
+
+    fn error_literal(&self) -> Option<&str> {
+        match self {
+            Self::Error(literal) => Some(literal),
+            Self::Reference(inner) => inner.error_literal(),
+            _ => None,
+        }
+    }
+
+    fn dereference(self) -> Self {
+        match self {
+            Self::Reference(inner) => *inner,
+            other => other,
+        }
     }
 
     fn from_cell_value(value: &CellValue) -> Self {
@@ -652,6 +672,7 @@ impl Value {
         match self {
             Self::Error(literal) => Err(literal),
             Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(inner) => inner.scalar(),
             other => Ok(other),
         }
     }
@@ -664,6 +685,7 @@ impl Value {
             Self::Text(text) => parse_number_text(&text).ok_or_else(|| ERR_VALUE.to_owned()),
             Self::Error(literal) => Err(literal),
             Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
         }
     }
 
@@ -675,6 +697,7 @@ impl Value {
             Self::Bool(flag) => Ok(if flag { "TRUE" } else { "FALSE" }.to_owned()),
             Self::Error(literal) => Err(literal),
             Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
         }
     }
 
@@ -686,6 +709,7 @@ impl Value {
             Self::Text(_) => Err(ERR_VALUE.to_owned()),
             Self::Error(literal) => Err(literal),
             Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
         }
     }
 }
@@ -744,7 +768,7 @@ fn coerce_empty_for_comparison(value: Value, other: &Value) -> Value {
         Value::Text(_) => Value::Text(String::new()),
         Value::Bool(_) => Value::Bool(false),
         Value::Empty => Value::Empty,
-        Value::Error(_) | Value::Range(_) => value,
+        Value::Error(_) | Value::Range(_) | Value::Reference(_) => value,
     }
 }
 
@@ -756,6 +780,7 @@ fn type_rank(value: &Value) -> std::result::Result<u8, String> {
         Value::Empty => Ok(0),
         Value::Error(literal) => Err(literal.clone()),
         Value::Range(_) => Err(ERR_VALUE.to_owned()),
+        Value::Reference(_) => Err(ERR_VALUE.to_owned()),
     }
 }
 
@@ -858,8 +883,8 @@ pub(crate) fn evaluate_expr(
                 name_stack,
                 depth + 1,
             );
-            if let Value::Error(literal) = &left {
-                return Value::Error(literal.clone());
+            if let Some(literal) = left.error_literal() {
+                return Value::Error(literal.to_owned());
             }
             let right = evaluate_expr(
                 right,
@@ -870,8 +895,8 @@ pub(crate) fn evaluate_expr(
                 name_stack,
                 depth + 1,
             );
-            if let Value::Error(literal) = &right {
-                return Value::Error(literal.clone());
+            if let Some(literal) = right.error_literal() {
+                return Value::Error(literal.to_owned());
             }
             evaluate_binary(*op, left, right)
         }
@@ -1043,7 +1068,8 @@ fn evaluate_reference(
         let Some(address) = CellAddr::new(row_start, column_start).ok() else {
             return Value::error(ERR_REF);
         };
-        return read_cell_value(workbook, overlay, target_sheet, address);
+        let value = read_cell_value(workbook, overlay, target_sheet, address);
+        return Value::Reference(Box::new(value));
     }
     let Some(sheet) = workbook.sheet(target_sheet) else {
         return Value::error(ERR_REF);
@@ -1154,9 +1180,9 @@ fn evaluate_call(
                 name_stack,
                 depth + 1,
             );
-            let should_fallback = match &value {
-                Value::Error(literal) => upper == "IFERROR" || literal == ERR_NA,
-                _ => false,
+            let should_fallback = match value.error_literal() {
+                Some(literal) => upper == "IFERROR" || literal == ERR_NA,
+                None => false,
             };
             if !should_fallback {
                 return value;
@@ -1188,15 +1214,15 @@ fn evaluate_call(
                 name_stack,
                 depth + 1,
             );
-            return match value {
-                Value::Error(literal) => {
+            return match value.error_literal() {
+                Some(literal) => {
                     if upper == "ISNA" {
                         Value::Bool(literal == ERR_NA)
                     } else {
                         Value::Bool(true)
                     }
                 }
-                _ => Value::Bool(false),
+                None => Value::Bool(false),
             };
         }
         "ISBLANK" => {
@@ -1215,6 +1241,7 @@ fn evaluate_call(
                 name_stack,
                 depth + 1,
             );
+            let value = value.dereference();
             return match value {
                 Value::Empty => Value::Bool(true),
                 Value::Range(_) => Value::error(ERR_VALUE),
@@ -1607,15 +1634,11 @@ fn collect_numbers(
     match value {
         Value::Range(items) => {
             for item in items {
-                match item {
-                    Value::Error(literal) => return Err(Value::Error(literal)),
-                    Value::Number(number) => apply(state, number)?,
-                    Value::Empty | Value::Text(_) | Value::Bool(_) => {}
-                    Value::Range(_) => return Err(Value::error(ERR_VALUE)),
-                }
+                collect_reference_number(item, state, &mut apply)?;
             }
             Ok(())
         }
+        Value::Reference(inner) => collect_reference_number(*inner, state, &mut apply),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => {
             let number = other.coerce_number().map_err(Value::Error)?;
@@ -1624,19 +1647,28 @@ fn collect_numbers(
     }
 }
 
+fn collect_reference_number(
+    item: Value,
+    state: &mut f64,
+    apply: &mut impl FnMut(&mut f64, f64) -> std::result::Result<(), Value>,
+) -> std::result::Result<(), Value> {
+    match item {
+        Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Number(number) => apply(state, number),
+        Value::Empty | Value::Text(_) | Value::Bool(_) => Ok(()),
+        Value::Range(_) | Value::Reference(_) => Err(Value::error(ERR_VALUE)),
+    }
+}
+
 fn collect_plain_numbers(value: Value, output: &mut Vec<f64>) -> std::result::Result<(), Value> {
     match value {
         Value::Range(items) => {
             for item in items {
-                match item {
-                    Value::Error(literal) => return Err(Value::Error(literal)),
-                    Value::Number(number) => output.push(number),
-                    Value::Empty | Value::Text(_) | Value::Bool(_) => {}
-                    Value::Range(_) => return Err(Value::error(ERR_VALUE)),
-                }
+                collect_reference_plain_number(item, output)?;
             }
             Ok(())
         }
+        Value::Reference(inner) => collect_reference_plain_number(*inner, output),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => {
             let number = other.coerce_number().map_err(Value::Error)?;
@@ -1646,12 +1678,28 @@ fn collect_plain_numbers(value: Value, output: &mut Vec<f64>) -> std::result::Re
     }
 }
 
+fn collect_reference_plain_number(
+    item: Value,
+    output: &mut Vec<f64>,
+) -> std::result::Result<(), Value> {
+    match item {
+        Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Number(number) => {
+            output.push(number);
+            Ok(())
+        }
+        Value::Empty | Value::Text(_) | Value::Bool(_) => Ok(()),
+        Value::Range(_) | Value::Reference(_) => Err(Value::error(ERR_VALUE)),
+    }
+}
+
 fn count_numbers(value: Value) -> std::result::Result<usize, Value> {
     match value {
         Value::Range(items) => Ok(items
             .into_iter()
             .filter(|item| matches!(item, Value::Number(_)))
             .count()),
+        Value::Reference(inner) => Ok(usize::from(matches!(*inner, Value::Number(_)))),
         Value::Error(literal) => Err(Value::Error(literal)),
         Value::Number(_) => Ok(1),
         Value::Text(ref text) if parse_number_text(text).is_some() => Ok(1),
@@ -1666,6 +1714,7 @@ fn count_non_empty(value: Value) -> usize {
             .into_iter()
             .filter(|item| !matches!(item, Value::Empty))
             .count(),
+        Value::Reference(inner) => usize::from(!matches!(*inner, Value::Empty)),
         Value::Empty => 0,
         _ => 1,
     }
@@ -1675,22 +1724,36 @@ fn collect_booleans(value: Value, output: &mut Vec<bool>) -> std::result::Result
     match value {
         Value::Range(items) => {
             for item in items {
-                match item {
-                    Value::Error(literal) => return Err(Value::Error(literal)),
-                    Value::Bool(flag) => output.push(flag),
-                    Value::Number(number) => output.push(number != 0.0),
-                    Value::Empty | Value::Text(_) => {}
-                    Value::Range(_) => return Err(Value::error(ERR_VALUE)),
-                }
+                collect_reference_boolean(item, output)?;
             }
             Ok(())
         }
+        Value::Reference(inner) => collect_reference_boolean(*inner, output),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => {
             let flag = other.coerce_bool().map_err(Value::Error)?;
             output.push(flag);
             Ok(())
         }
+    }
+}
+
+fn collect_reference_boolean(
+    item: Value,
+    output: &mut Vec<bool>,
+) -> std::result::Result<(), Value> {
+    match item {
+        Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Bool(flag) => {
+            output.push(flag);
+            Ok(())
+        }
+        Value::Number(number) => {
+            output.push(number != 0.0);
+            Ok(())
+        }
+        Value::Empty | Value::Text(_) => Ok(()),
+        Value::Range(_) | Value::Reference(_) => Err(Value::error(ERR_VALUE)),
     }
 }
 
@@ -1703,6 +1766,7 @@ fn flatten_text(value: Value) -> std::result::Result<String, Value> {
             }
             Ok(output)
         }
+        Value::Reference(inner) => flatten_text(*inner),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => other.coerce_text().map_err(Value::Error),
     }
@@ -1731,6 +1795,7 @@ pub(crate) fn finalize_value(value: Value) -> CellValue {
             }
         }
         Value::Range(_) => CellValue::Error(ERR_VALUE.to_owned()),
+        Value::Reference(inner) => finalize_value(*inner),
     }
 }
 
@@ -1880,10 +1945,14 @@ mod tests {
             ("C1+1", CellValue::Number(5.0)),
             ("\"2\"+3", CellValue::Number(5.0)),
             ("SUM(A1:A2,10)", CellValue::Number(15.0)),
+            ("SUM(C1)", CellValue::Number(0.0)),
+            ("SUM(\"4\")", CellValue::Number(4.0)),
             ("AVERAGE(A1:A2)", CellValue::Number(2.5)),
+            ("AVERAGE(A1,A3)", CellValue::Number(2.0)),
+            ("AVERAGE(A3)", CellValue::Error("#DIV/0!".to_owned())),
             ("MIN(A1:A2,-1)", CellValue::Number(-1.0)),
             ("MAX(A1:A2,10)", CellValue::Number(10.0)),
-            ("COUNT(A1:A2,B1,C1)", CellValue::Number(4.0)),
+            ("COUNT(A1:A2,B1,C1)", CellValue::Number(2.0)),
             ("COUNTA(A1:A2)", CellValue::Number(2.0)),
             ("IF(A1>0,\"yes\",\"no\")", CellValue::Text("yes".to_owned())),
             ("IF(FALSE,1)", CellValue::Boolean(false)),
@@ -1955,7 +2024,10 @@ mod tests {
             ("D1+1", CellValue::Error("#DIV/0!".to_owned())),
             ("IFERROR(D1,5)", CellValue::Number(5.0)),
             ("ISERROR(D1)", CellValue::Boolean(true)),
-            ("COUNT(D1)", CellValue::Error("#DIV/0!".to_owned())),
+            ("COUNT(D1)", CellValue::Number(0.0)),
+            ("COUNT(D1:D2)", CellValue::Number(0.0)),
+            ("SUM(D1)", CellValue::Error("#DIV/0!".to_owned())),
+            ("AVERAGE(D1)", CellValue::Error("#DIV/0!".to_owned())),
             ("\"\"&1", CellValue::Text("1".to_owned())),
             ("TRUE&FALSE", CellValue::Text("TRUEFALSE".to_owned())),
             ("B1", CellValue::Number(0.0)),

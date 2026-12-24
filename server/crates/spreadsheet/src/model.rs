@@ -1069,6 +1069,13 @@ impl Workbook {
                 self.calc.mark_name(name);
             }
         }
+        let affected = recalc::grid_edit_affected_seeds(self, sheet_index, edit)?;
+        for (sheet_index, address) in affected.cells {
+            self.calc.mark_cell(sheet_index, address);
+        }
+        for name in affected.names {
+            self.calc.mark_name(&name);
+        }
 
         // Any structural edit can invalidate caches; the consuming application
         // must recalculate on open.

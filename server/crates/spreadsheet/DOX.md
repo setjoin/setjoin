@@ -333,10 +333,13 @@ Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
-`ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges ignores empty, text and
-boolean items; direct scalar arguments use the coercion rules above (`COUNT`
-counts direct booleans and numeric text while ignoring text/boolean items
-inside ranges, and direct errors propagate). This is a small core set for
+`ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges and single-cell
+references ignores empty, text and boolean items; `COUNT` also ignores error
+items inside references without propagating them, while `SUM`/`AVERAGE`
+propagate errors stored in referenced cells. Direct scalar literals use the
+coercion rules above (`COUNT` counts direct booleans and numeric text, and
+direct errors propagate). `AVERAGE` over references with no numeric item
+returns `#DIV/0!`. This is a small core set for
 workbook-behaviour tests; the X series owns full
 per-function acceptance and semantics not listed here evaluates to `#NAME?`.
 
@@ -387,10 +390,13 @@ sheet context. Reverse maps track single-cell dependencies, range containment
 and case-folded name use. Mutations add dirty seeds: `set_cell_value`,
 `set_formula`, `clear_cell`, changed/removed defined names, destination cells
 of `copy_cells`, copied formula cells of `copy_sheet`, and translated formula
-cells plus changed defined names on grid edits. Pending dirty seeds are moved
-or dropped with row/column edits, shifted on worksheet insert and remapped on
-worksheet move; if a pending seed cannot fit after a grid edit the engine
-falls back to a full recalculation.
+cells plus changed defined names on grid edits. Grid edits additionally seed
+every formula node and defined name whose resolved references intersect the
+inserted/deleted row or column band, so whole-column/whole-row references such
+as `SUM(A:A)` or `SUM(1:1)` are recalculated even when their formula text is
+unchanged. Pending dirty seeds are moved or dropped with row/column edits,
+shifted on worksheet insert and remapped on worksheet move; if a pending seed
+cannot fit after a grid edit the engine falls back to a full recalculation.
 
 `recalculate_incremental` propagates seeds forward through formula dependents
 and evaluates only the dirty closure in Kahn topological order; clean formula
@@ -401,9 +407,13 @@ dependency. `recalculate` always marks every formula cell dirty. Nodes that
 cannot be ordered (self-reference, multi-cell cycle, cross-sheet cycle,
 defined-name cycle) and their affected downstream nodes deterministically
 receive `#CYCLE!`; `RecalcReport::cycle_cells` lists them in workbook order.
-Breaking a cycle seeds the changed cell/name and the same topological run
-recomputes the recovered chain. Each recalculation overwrites `Cell.cached`
-with the real result and retains computed caches on the next save.
+Cycle closure (cycle members and their downstream dependents) is computed from
+the full dependency graph in both modes, so incremental recalculation after an
+edit that reaches a formula downstream of a clean cycle member produces the
+same `#CYCLE!` state as full recalculation and save/reopen. Breaking a cycle
+seeds the changed cell/name and the same topological run recomputes the
+recovered chain. Each recalculation overwrites `Cell.cached` with the real
+result and retains computed caches on the next save.
 
 ## Values, dates and formats
 
@@ -529,7 +539,7 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The current suite is 97 unit tests (including 11 proptest properties),
-9 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 149
+12 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 152
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
@@ -539,11 +549,14 @@ anchors, whole-row/column ranges, cross-sheet and quoted qualifiers, literals,
 functions, defined names, merges, column groups and row attributes, plus
 refusal/atomicity/overflow/no-clobber cases. `formula_recalc` covers operator
 precedence, absolute/relative/mixed/cross-sheet/named references, strict
-coercion and error propagation, deliberately stale/poisoned `<v>` caches,
+coercion and error propagation, single-cell aggregate reference semantics
+versus direct literals, deliberately stale/poisoned `<v>` caches,
 incremental vs full vs save-reopen cell-by-cell comparison (formula text,
 value/type, cached result and error), cross-sheet row insertion and
-row/column deletion with `#REF!`, copy-paste offsets, defined-name updates and
-deterministic single/cross-sheet/named cycles. Safety tests assert refusal and
+row/column deletion with `#REF!`, whole-row/whole-column deletion cache
+invalidation, copy-paste offsets, defined-name updates, deterministic
+single/cross-sheet/named cycles and incremental/full parity for downstream
+cycle dependents. Safety tests assert refusal and
 unchanged originals. The independent `openpyxl` read of saved output is a
 workstream evidence step, not a checked-in test; it does not establish native
 Excel reopen.
