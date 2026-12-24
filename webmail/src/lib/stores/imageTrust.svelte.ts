@@ -6,7 +6,7 @@
 // trusted sender never bypasses the sanitizer (see sanitize.test.ts).
 
 import { typedFetch, httpRequest } from '$lib/http';
-import * as authModule from '$lib/stores/auth';
+import { registerAuthSessionTeardown } from '$lib/stores/auth';
 
 export interface TrustedSender {
 	sender: string;
@@ -28,6 +28,21 @@ function isTrustedSenderList(data: unknown): data is { senders: TrustedSender[] 
 			);
 		})
 	);
+}
+
+/**
+ * Only an explicit 4xx server refusal proves the DELETE was rejected before
+ * trust was revoked. 404 means the sender is already absent (never re-trust
+ * it), and 408 is a request timeout with an unknown outcome. Cancellation,
+ * 5xx and network errors are ambiguous — the server may already have revoked
+ * trust — so they must fail closed instead of restoring the sender.
+ */
+function isDefiniteServerRejection(err: unknown): boolean {
+	if (typeof err !== 'object' || err === null) return false;
+	const { name, status } = err as { name?: unknown; status?: unknown };
+	if (name === 'AbortError') return false;
+	if (typeof status !== 'number') return false;
+	return status >= 400 && status < 500 && status !== 404 && status !== 408;
 }
 
 class ImageTrustStore {
@@ -116,7 +131,12 @@ class ImageTrustStore {
 		}
 	}
 
-	/** Optimistically remove a sender; rolls back and rethrows on failure/cancellation. */
+	/**
+	 * Optimistically remove a sender; rolls back and rethrows only on an explicit
+	 * 4xx server refusal. On cancellation or an unknown outcome (5xx/network) the
+	 * row stays removed and the cache is invalidated so the next ensureLoaded()
+	 * re-reads the authoritative server state.
+	 */
 	async remove(sender: string, signal?: AbortSignal): Promise<void> {
 		const s = sender.trim().toLowerCase();
 		const generation = this.#generation;
@@ -133,17 +153,23 @@ class ImageTrustStore {
 				signal
 			});
 		} catch (e) {
-			// Restore only this failed row at its original position, so another
-			// concurrent confirmed removal is never resurrected by a stale snapshot.
-			if (
-				removed &&
-				generation === this.#generation &&
-				!this.senders.some((r) => r.sender === s)
-			) {
-				this.#mutationEpoch += 1;
-				const next = [...this.senders];
-				next.splice(Math.min(index, next.length), 0, removed);
-				this.senders = next;
+			if (generation === this.#generation) {
+				if (isDefiniteServerRejection(e)) {
+					// Restore only this failed row at its original position, so another
+					// concurrent confirmed removal is never resurrected by a stale snapshot.
+					if (removed && !this.senders.some((r) => r.sender === s)) {
+						this.#mutationEpoch += 1;
+						const next = [...this.senders];
+						next.splice(Math.min(index, next.length), 0, removed);
+						this.senders = next;
+					}
+				} else {
+					// The remote outcome is unknown and server trust may already be
+					// revoked. Keep the row removed and fail closed: invalidate the
+					// cache so auto-loading cannot use stale trust until a fresh GET.
+					this.#mutationEpoch += 1;
+					this.loaded = false;
+				}
 			}
 			throw e;
 		}
@@ -153,8 +179,4 @@ class ImageTrustStore {
 /** Process-wide singleton — one list per session, shared by cards + settings. */
 export const imageTrust = new ImageTrustStore();
 
-const registerTeardown = (authModule as { registerAuthSessionTeardown?: unknown })
-	.registerAuthSessionTeardown;
-if (typeof registerTeardown === 'function') {
-	(registerTeardown as (teardown: () => void) => () => void)(() => imageTrust.reset());
-}
+registerAuthSessionTeardown(() => imageTrust.reset());

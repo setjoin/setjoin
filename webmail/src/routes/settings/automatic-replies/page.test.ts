@@ -534,6 +534,32 @@ describe('Automatic replies settings page (A5)', () => {
 	it.each([
 		{ label: 'empty object', data: {} },
 		{ label: 'wrongly typed fields', data: { enabled: 'yes', subject: 42 } },
+		{
+			label: 'missing html body fields',
+			data: {
+				enabled: false,
+				subject: '',
+				body_internal: '',
+				body_external: '',
+				start_date: null,
+				end_date: null,
+				external_audience: 'all'
+			}
+		},
+		{
+			label: 'wrongly typed html body fields',
+			data: {
+				enabled: false,
+				subject: '',
+				body_internal: '',
+				body_internal_html: 42,
+				body_external: '',
+				body_external_html: null,
+				start_date: null,
+				end_date: null,
+				external_audience: 'all'
+			}
+		},
 	])('blocks the form after a malformed $label load response without writing defaults', async ({ data }) => {
 		let gets = 0;
 		const puts: AutoReplyWire[] = [];

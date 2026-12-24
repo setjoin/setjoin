@@ -137,12 +137,58 @@ describe('imageTrust store', () => {
 		const failingRemoval = imageTrust.remove('alice@example.test');
 		await imageTrust.remove('bob@example.test');
 		expect(imageTrust.senders).toEqual([]);
-		aliceDelete.reject(new Error('temporary delete failure'));
-		await expect(failingRemoval).rejects.toThrow('temporary delete failure');
+		// An explicit 4xx refusal means the server did not revoke trust, so the
+		// optimistic removal rolls back for that sender only.
+		aliceDelete.resolve(response({}, false, 400));
+		await expect(failingRemoval).rejects.toThrow('Request failed (400)');
 
 		// Only Alice failed, so only Alice comes back; Bob's confirmed removal stays.
 		expect(imageTrust.senders).toEqual([sender('alice@example.test')]);
+		expect(imageTrust.loaded).toBe(true);
 	});
+
+	it.each([
+		{ label: 'an HTTP 500', fail: () => Promise.resolve(response({}, false, 500)) },
+		{ label: 'an HTTP 404', fail: () => Promise.resolve(response({}, false, 404)) },
+		{
+			label: 'a network TypeError',
+			fail: () => Promise.reject(new TypeError('Failed to fetch'))
+		},
+		{
+			label: 'an AbortError',
+			fail: () =>
+				Promise.reject(new DOMException('The operation was aborted.', 'AbortError'))
+		}
+	])(
+		'keeps the row removed and invalidates the cache when DELETE fails with $label',
+		async ({ fail }) => {
+			imageTrust.loaded = true;
+			imageTrust.senders = [sender('alice@example.test')];
+			let gets = 0;
+			const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+				if (init?.method === 'DELETE') {
+					expect(String(input)).toContain('alice%40example.test');
+					return fail();
+				}
+				gets += 1;
+				return Promise.resolve(response({ senders: [sender('bob@example.test')] }));
+			});
+			vi.stubGlobal('fetch', fetchMock);
+
+			await expect(imageTrust.remove('alice@example.test')).rejects.toThrow();
+
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(imageTrust.has('alice@example.test')).toBe(false);
+			expect(imageTrust.senders).toEqual([]);
+			expect(imageTrust.loaded).toBe(false);
+
+			// The cache was invalidated, so the next call re-reads backend truth.
+			await imageTrust.ensureLoaded();
+			expect(gets).toBe(1);
+			expect(imageTrust.loaded).toBe(true);
+			expect(imageTrust.senders).toEqual([sender('bob@example.test')]);
+		}
+	);
 
 	it('does not let an older in-flight load erase a sender added while loading', async () => {
 		const stale = Promise.withResolvers<Response>();

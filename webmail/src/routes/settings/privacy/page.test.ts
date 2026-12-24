@@ -750,7 +750,14 @@ describe('Privacy bootstrap and trusted-sender cleanup', () => {
 				}
 				if (url.includes('/api/settings/trusted-senders') && method === 'DELETE') {
 					attempts += 1;
-					if (attempts === 1) return jsonResponse({}, false);
+					if (attempts === 1) {
+						return {
+							ok: false,
+							status: 400,
+							json: async () => ({}),
+							text: async () => '{}'
+						} as Response;
+					}
 					return jsonResponse({ status: 'ok' });
 				}
 				if (url.includes('/.well-known/jmap')) return jsonResponse({ capabilities: {} });
@@ -764,7 +771,7 @@ describe('Privacy bootstrap and trusted-sender cleanup', () => {
 		await waitFor(() => expect(toggle).toBeEnabled());
 		await screen.findByText('alice@example.test');
 		await fireEvent.click(screen.getByRole('button', { name: 'Remove alice@example.test' }));
-		expect(await screen.findByRole('alert')).toHaveTextContent('Request failed (500)');
+		expect(await screen.findByRole('alert')).toHaveTextContent('Request failed (400)');
 		expect(screen.getByText('alice@example.test')).toBeInTheDocument();
 		const remove = screen.getByRole('button', { name: 'Remove alice@example.test' });
 		expect(remove).toBeEnabled();
@@ -928,9 +935,10 @@ describe('Privacy bootstrap and trusted-sender cleanup', () => {
 		pending.resolve(jsonResponse({ error: 'failed' }, false));
 		await Promise.resolve();
 		await Promise.resolve();
-		await waitFor(() =>
-			expect(imageTrust.senders.map((row) => row.sender)).toEqual(['alice@example.test'])
-		);
+		await waitFor(() => {
+			expect(imageTrust.senders.map((row) => row.sender)).toEqual([]);
+			expect(imageTrust.loaded).toBe(false);
+		});
 		expect(toasts.some((toast) => toast.message.startsWith('Sender removed'))).toBe(false);
 	});
 });

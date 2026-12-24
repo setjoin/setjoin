@@ -49,7 +49,9 @@
 			typeof d.enabled === 'boolean' &&
 			typeof d.subject === 'string' &&
 			typeof d.body_internal === 'string' &&
+			typeof d.body_internal_html === 'string' &&
 			typeof d.body_external === 'string' &&
+			typeof d.body_external_html === 'string' &&
 			(d.start_date === null || isIsoCalendarDate(d.start_date)) &&
 			(d.end_date === null || isIsoCalendarDate(d.end_date)) &&
 			(d.external_audience === 'all' ||
