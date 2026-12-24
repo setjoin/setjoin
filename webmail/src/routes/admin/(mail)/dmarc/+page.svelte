@@ -3,51 +3,184 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
-	import { Card, Badge, Checkbox } from '$lib/components/ui';
+	import { parseError } from '$lib/errors';
+	import { Card, Badge, Checkbox, Button } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 
-	let stats = $state<any>({ pass: 0, fail: 0, none: 0, temperror: 0, byDomain: [] });
-	let failures = $state<any[]>([]);
-	let trend = $state<any[]>([]);
+	interface DmarcDomain {
+		domain: string;
+		pass: number;
+		fail: number;
+		policy?: string | null;
+	}
+	interface DmarcLive {
+		pass: number;
+		fail: number;
+		none: number;
+		temperror: number;
+		byDomain: DmarcDomain[];
+	}
+	interface DmarcFailure {
+		time: string;
+		from: string;
+		spf: string;
+		dkim: string;
+		dmarc: string;
+	}
+	interface DmarcTrendDay {
+		date: string;
+		pass: number;
+		fail: number;
+		none: number;
+	}
+	interface SectionState<T> {
+		data: T | null;
+		loading: boolean;
+		error: string;
+		lastSuccessAt: number | null;
+	}
+	type SectionKey = 'live' | 'failures' | 'trend';
+
+	function emptySection<T>(): SectionState<T> {
+		return { data: null, loading: true, error: '', lastSuccessAt: null };
+	}
+
+	// Each section owns its data, loading, error and last-success time. Nothing
+	// renders zeroes or empty-state copy until that section's read has succeeded.
+	let liveState = $state<SectionState<DmarcLive>>(emptySection());
+	let failuresState = $state<SectionState<DmarcFailure[]>>(emptySection());
+	let trendState = $state<SectionState<DmarcTrendDay[]>>(emptySection());
 	let autoRefresh = $state(false);
-	// COV-3: each section owns its error slot; the rendered alert is the
-	// aggregate of the slots. A slot is cleared only by its own section's
-	// success, so a successful sibling (e.g. the 30s live-only poll) can never
-	// hide another section's unresolved failure — retention-style semantics:
-	// the alert clears only when every section's latest load succeeded.
-	let liveError = $state('');
-	let failuresError = $state('');
-	let trendError = $state('');
-	let loadError = $derived(liveError || failuresError || trendError);
 	let timer: ReturnType<typeof setInterval> | null = null;
 
-	onMount(() => loadAll());
-	function toggle() { autoRefresh = !autoRefresh; if (autoRefresh) { timer = setInterval(loadLive, 30000); } else if (timer) { clearInterval(timer); timer = null; } }
-	onDestroy(() => { if (timer) clearInterval(timer); });
+	// One monotonic sequence and one AbortController per section. A newer read
+	// aborts the older one, and only the latest read may write section state.
+	const requestSeq: Record<SectionKey, number> = { live: 0, failures: 0, trend: 0 };
+	const controllers: Partial<Record<SectionKey, AbortController>> = {};
+	let disposed = false;
 
-	// adminFetch THROWS on non-OK (httpRequest's error path) — a rejected load
-	// must surface the transport message instead of bubbling an unhandled
-	// rejection out of onMount/polling (same shape as the retention page).
-	// Each loader writes only its own slot above (never a sibling's).
-	async function loadAll() { await Promise.all([loadLive(), loadFailures(), loadTrend()]); }
-	async function loadLive() {
-		try {
-			const res = await adminFetch('/admin/dmarc/live');
-			if (res.ok) {
-				const live = await res.json();
-				stats = { ...live, byDomain: live.byDomain ?? [] };
-			}
-			liveError = '';
-		} catch (e) {
-			liveError = e instanceof Error ? e.message : 'Failed to load DMARC stats';
+	onMount(() => {
+		void loadAll();
+	});
+
+	onDestroy(() => {
+		disposed = true;
+		if (timer) {
+			clearInterval(timer);
+			timer = null;
+		}
+		for (const key of Object.keys(requestSeq) as SectionKey[]) requestSeq[key] += 1;
+		for (const key of Object.keys(controllers) as SectionKey[]) {
+			controllers[key]?.abort();
+			delete controllers[key];
+		}
+	});
+
+	function toggle() {
+		autoRefresh = !autoRefresh;
+		if (autoRefresh) {
+			timer = setInterval(() => {
+				void loadAll();
+			}, 30000);
+		} else if (timer) {
+			clearInterval(timer);
+			timer = null;
 		}
 	}
-	async function loadFailures() { try { const res = await adminFetch('/admin/dmarc/failures?limit=100'); if (res.ok) failures = (await res.json()).failures || []; failuresError = ''; } catch (e) { failuresError = e instanceof Error ? e.message : 'Failed to load DMARC failures'; } }
-	async function loadTrend() { try { const res = await adminFetch('/admin/dmarc/trend'); if (res.ok) trend = (await res.json()).days || []; trendError = ''; } catch (e) { trendError = e instanceof Error ? e.message : 'Failed to load DMARC trend'; } }
 
-	function maxTrend() { let m = 1; for (const d of trend) m = Math.max(m, d.pass + d.fail + d.none); return m; }
+	async function loadAll() {
+		await Promise.allSettled([loadLive(), loadFailures(), loadTrend()]);
+	}
+
+	function pickLive(body: unknown): DmarcLive {
+		const value = (body ?? {}) as Record<string, unknown>;
+		return {
+			pass: Number(value.pass ?? 0),
+			fail: Number(value.fail ?? 0),
+			none: Number(value.none ?? 0),
+			temperror: Number(value.temperror ?? 0),
+			byDomain: Array.isArray(value.byDomain) ? (value.byDomain as DmarcDomain[]) : [],
+		};
+	}
+	function pickFailures(body: unknown): DmarcFailure[] {
+		const value = (body ?? {}) as Record<string, unknown>;
+		return Array.isArray(value.failures) ? (value.failures as DmarcFailure[]) : [];
+	}
+	function pickTrend(body: unknown): DmarcTrendDay[] {
+		const value = (body ?? {}) as Record<string, unknown>;
+		return Array.isArray(value.days) ? (value.days as DmarcTrendDay[]) : [];
+	}
+
+	async function loadSection<T>(
+		key: SectionKey,
+		state: SectionState<T>,
+		path: string,
+		pick: (body: unknown) => T,
+	): Promise<void> {
+		const seq = ++requestSeq[key];
+		controllers[key]?.abort();
+		const abort = new AbortController();
+		controllers[key] = abort;
+		state.loading = true;
+		state.error = '';
+		try {
+			const res = await adminFetch(path, { signal: abort.signal });
+			if (!res.ok) {
+				throw new Error(`${t('errors.request_failed')}${res.status ? ` (${res.status})` : ''}`);
+			}
+			const body = await res.json();
+			if (seq !== requestSeq[key] || disposed) return;
+			state.data = pick(body);
+			state.lastSuccessAt = Date.now();
+		} catch (e) {
+			if (seq !== requestSeq[key] || disposed || abort.signal.aborted) return;
+			state.error = parseError(e).message || t('errors.generic');
+		} finally {
+			if (seq === requestSeq[key] && !disposed) state.loading = false;
+		}
+	}
+
+	async function loadLive() {
+		await loadSection('live', liveState, '/admin/dmarc/live', pickLive);
+	}
+	async function loadFailures() {
+		await loadSection('failures', failuresState, '/admin/dmarc/failures?limit=100', pickFailures);
+	}
+	async function loadTrend() {
+		await loadSection('trend', trendState, '/admin/dmarc/trend', pickTrend);
+	}
+
+	// Derived read views for the template. `stats`, `failures` and `trendRows`
+	// are only rendered once their section has data; the zero fallback for
+	// `stats` is never shown before a successful read.
+	const stats = $derived(
+		liveState.data ?? { pass: 0, fail: 0, none: 0, temperror: 0, byDomain: [] as DmarcDomain[] },
+	);
+	const failures = $derived(failuresState.data ?? []);
+	const trendRows = $derived(trendState.data ?? []);
+
+	function maxTrend() {
+		let m = 1;
+		for (const d of trendRows) m = Math.max(m, d.pass + d.fail + d.none);
+		return m;
+	}
 	function policyVariant(p: string): 'success' | 'danger' | 'warning' | 'neutral' {
-		switch (p) { case 'none': return 'neutral'; case 'quarantine': return 'warning'; case 'reject': return 'danger'; default: return 'neutral'; }
+		switch (p) {
+			case 'none':
+				return 'neutral';
+			case 'quarantine':
+				return 'warning';
+			case 'reject':
+				return 'danger';
+			default:
+				return 'neutral';
+		}
+	}
+	function formatTime(ts: number): string {
+		return new Date(ts).toLocaleTimeString();
+	}
+	function lastSuccessLabel(ts: number | null): string {
+		return ts === null ? '' : t('admin.dmarc.last_success', { time: formatTime(ts) });
 	}
 </script>
 
@@ -59,69 +192,160 @@
 		</div>
 	</header>
 
-	{#if loadError}<div class="alert alert-danger" role="alert">{loadError}</div>{/if}
+	<section class="sj-section" data-section="live" aria-busy={liveState.loading}>
+		{#if liveState.error}
+			<div class="alert alert-danger sj-section-error" role="alert">
+				<span>{t('admin.dmarc.load_failed', { section: t('admin.dmarc.section.live') })}: {liveState.error}</span>
+				<Button
+					variant="secondary"
+					size="sm"
+					onclick={loadLive}
+					aria-label={`${t('common.retry')} ${t('admin.dmarc.section.live')}`}
+				>{t('common.retry')}</Button>
+			</div>
+		{/if}
+		{#if liveState.data === null}
+			{#if liveState.loading}
+				<p class="sj-section-loading" role="status">
+					{t('admin.dmarc.loading', { section: t('admin.dmarc.section.live') })}
+				</p>
+			{/if}
+		{:else}
+			<div class="sj-stat-grid">
+				<div class="sj-stat-card sj-stat--pass"><span class="sj-stat-count">{stats.pass}</span><span class="sj-stat-label">Pass</span></div>
+				<div class="sj-stat-card sj-stat--fail"><span class="sj-stat-count">{stats.fail}</span><span class="sj-stat-label">Fail</span></div>
+				<div class="sj-stat-card sj-stat--none"><span class="sj-stat-count">{stats.none}</span><span class="sj-stat-label">None</span></div>
+				<div class="sj-stat-card sj-stat--temperror"><span class="sj-stat-count">{stats.temperror}</span><span class="sj-stat-label">TempError</span></div>
+			</div>
 
-	<div class="sj-stat-grid">
-		<div class="sj-stat-card sj-stat--pass"><span class="sj-stat-count">{stats.pass}</span><span class="sj-stat-label">Pass</span></div>
-		<div class="sj-stat-card sj-stat--fail"><span class="sj-stat-count">{stats.fail}</span><span class="sj-stat-label">Fail</span></div>
-		<div class="sj-stat-card sj-stat--none"><span class="sj-stat-count">{stats.none}</span><span class="sj-stat-label">None</span></div>
-		<div class="sj-stat-card sj-stat--temperror"><span class="sj-stat-count">{stats.temperror}</span><span class="sj-stat-label">TempError</span></div>
-	</div>
-
-	<Card title="Domains">
-		{#snippet children()}
-			<table class="sj-table">
-				<thead><tr><th>Domain</th><th>Pass</th><th>Fail</th><th>Policy</th></tr></thead>
-				<tbody>
-					{#if stats.byDomain.length === 0}<tr><td colspan="4">No data today</td></tr>
-					{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy || 'none')} label={d.policy || 'none'} /></td></tr>{/each}{/if}
-				</tbody>
-			</table>
-		{/snippet}
-	</Card>
-
-	<div style="margin-top:12px">
-	<Card title="30-day trend">
-		{#snippet children()}
-			{#if trend.length > 0}
-				<div class="sj-trend-chart">
-					{#each trend as d, dayIndex (d.date + ':' + dayIndex)}
-						<div class="sj-bar-group" title={d.date + ': Pass ' + d.pass + ', Fail ' + d.fail + ', None ' + d.none}>
-							<div class="sj-bar sj-bar--pass" style="height: {d.pass / maxTrend() * 80}px"></div>
-							<div class="sj-bar sj-bar--fail" style="height: {d.fail / maxTrend() * 80}px"></div>
-							<div class="sj-bar sj-bar--none" style="height: {d.none / maxTrend() * 80}px"></div>
-						</div>
-					{/each}
-				</div>
-				<!-- Expose the full trend table to keyboard scrolling. -->
-				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-				<div class="sj-trend-data" role="region" tabindex="0" aria-label={t('admin.dmarc.trend.regionLabel')}>
-					<table class="sj-table" aria-label={t('admin.dmarc.trend.tableLabel')}>
-						<thead><tr><th scope="col">{t('admin.dmarc.trend.date')}</th><th scope="col">{t('admin.dmarc.trend.pass')}</th><th scope="col">{t('admin.dmarc.trend.fail')}</th><th scope="col">{t('admin.dmarc.trend.none')}</th></tr></thead>
+			<Card title="Domains">
+				{#snippet children()}
+					<table class="sj-table">
+						<thead><tr><th>Domain</th><th>Pass</th><th>Fail</th><th>Policy</th></tr></thead>
 						<tbody>
-							{#each trend as d, dayIndex (d.date + ':' + dayIndex)}
-								<tr><td>{d.date}</td><td>{d.pass}</td><td>{d.fail}</td><td>{d.none}</td></tr>
-							{/each}
+							{#if stats.byDomain.length === 0}<tr><td colspan="4">No data today</td></tr>
+							{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy || 'none')} label={d.policy || 'none'} /></td></tr>{/each}{/if}
 						</tbody>
 					</table>
+				{/snippet}
+			</Card>
+
+			{#if liveState.lastSuccessAt !== null}
+				<p class="sj-section-meta">
+					<span>{lastSuccessLabel(liveState.lastSuccessAt)}</span>
+					{#if liveState.loading}
+						<span role="status">{t('admin.dmarc.refreshing', { section: t('admin.dmarc.section.live') })}</span>
+					{/if}
+				</p>
+			{/if}
+		{/if}
+	</section>
+
+	<div class="sj-section-wrap">
+		<Card title="30-day trend">
+			{#snippet children()}
+				<div class="sj-section" data-section="trend" aria-busy={trendState.loading}>
+					{#if trendState.error}
+						<div class="alert alert-danger sj-section-error" role="alert">
+							<span>{t('admin.dmarc.load_failed', { section: t('admin.dmarc.section.trend') })}: {trendState.error}</span>
+							<Button
+								variant="secondary"
+								size="sm"
+								onclick={loadTrend}
+								aria-label={`${t('common.retry')} ${t('admin.dmarc.section.trend')}`}
+							>{t('common.retry')}</Button>
+						</div>
+					{/if}
+					{#if trendState.data === null}
+						{#if trendState.loading}
+							<p class="sj-section-loading" role="status">
+								{t('admin.dmarc.loading', { section: t('admin.dmarc.section.trend') })}
+							</p>
+						{/if}
+					{:else}
+						{#if trendRows.length > 0}
+							<div class="sj-trend-chart">
+								{#each trendRows as d, dayIndex (d.date + ':' + dayIndex)}
+									<div class="sj-bar-group" title={d.date + ': Pass ' + d.pass + ', Fail ' + d.fail + ', None ' + d.none}>
+										<div class="sj-bar sj-bar--pass" style="height: {d.pass / maxTrend() * 80}px"></div>
+										<div class="sj-bar sj-bar--fail" style="height: {d.fail / maxTrend() * 80}px"></div>
+										<div class="sj-bar sj-bar--none" style="height: {d.none / maxTrend() * 80}px"></div>
+									</div>
+								{/each}
+							</div>
+							<ul class="sj-trend-legend">
+								<li><span class="sj-dot sj-dot--pass" aria-hidden="true"></span>{t('admin.dmarc.trend.pass')}</li>
+								<li><span class="sj-dot sj-dot--fail" aria-hidden="true"></span>{t('admin.dmarc.trend.fail')}</li>
+								<li><span class="sj-dot sj-dot--none" aria-hidden="true"></span>{t('admin.dmarc.trend.none')}</li>
+							</ul>
+							<!-- Expose the full trend table to keyboard scrolling. -->
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<div class="sj-trend-data" role="region" tabindex="0" aria-label={t('admin.dmarc.trend.regionLabel')}>
+								<table class="sj-table" aria-label={t('admin.dmarc.trend.tableLabel')}>
+									<thead><tr><th scope="col">{t('admin.dmarc.trend.date')}</th><th scope="col">{t('admin.dmarc.trend.pass')}</th><th scope="col">{t('admin.dmarc.trend.fail')}</th><th scope="col">{t('admin.dmarc.trend.none')}</th></tr></thead>
+									<tbody>
+										{#each trendRows as d, dayIndex (d.date + ':' + dayIndex)}
+											<tr><td>{d.date}</td><td>{d.pass}</td><td>{d.fail}</td><td>{d.none}</td></tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						{:else}<p class="sj-hint">No trend data available</p>{/if}
+						{#if trendState.lastSuccessAt !== null}
+							<p class="sj-section-meta">
+								<span>{lastSuccessLabel(trendState.lastSuccessAt)}</span>
+								{#if trendState.loading}
+									<span role="status">{t('admin.dmarc.refreshing', { section: t('admin.dmarc.section.trend') })}</span>
+								{/if}
+							</p>
+						{/if}
+					{/if}
 				</div>
-			{:else}<p class="sj-hint">No trend data available</p>{/if}
-		{/snippet}
-	</Card>
+			{/snippet}
+		</Card>
 	</div>
 
-	<div style="margin-top:12px">
-	<Card title="Recent failures">
-		{#snippet children()}
-			<table class="sj-table">
-				<thead><tr><th>Time</th><th>From</th><th>SPF</th><th>DKIM</th><th>DMARC</th></tr></thead>
-				<tbody>
-					{#if failures.length === 0}<tr><td colspan="5">No recent failures</td></tr>
-					{:else}{#each failures as f}<tr><td>{new Date(f.time).toLocaleTimeString()}</td><td>{f.from}</td><td>{f.spf}</td><td>{f.dkim}</td><td>{f.dmarc}</td></tr>{/each}{/if}
-				</tbody>
-			</table>
-		{/snippet}
-	</Card>
+	<div class="sj-section-wrap">
+		<Card title="Recent failures">
+			{#snippet children()}
+				<div class="sj-section" data-section="failures" aria-busy={failuresState.loading}>
+					{#if failuresState.error}
+						<div class="alert alert-danger sj-section-error" role="alert">
+							<span>{t('admin.dmarc.load_failed', { section: t('admin.dmarc.section.failures') })}: {failuresState.error}</span>
+							<Button
+								variant="secondary"
+								size="sm"
+								onclick={loadFailures}
+								aria-label={`${t('common.retry')} ${t('admin.dmarc.section.failures')}`}
+							>{t('common.retry')}</Button>
+						</div>
+					{/if}
+					{#if failuresState.data === null}
+						{#if failuresState.loading}
+							<p class="sj-section-loading" role="status">
+								{t('admin.dmarc.loading', { section: t('admin.dmarc.section.failures') })}
+							</p>
+						{/if}
+					{:else}
+						<table class="sj-table">
+							<thead><tr><th>Time</th><th>From</th><th>SPF</th><th>DKIM</th><th>DMARC</th></tr></thead>
+							<tbody>
+								{#if failures.length === 0}<tr><td colspan="5">No recent failures</td></tr>
+								{:else}{#each failures as f}<tr><td>{new Date(f.time).toLocaleTimeString()}</td><td>{f.from}</td><td>{f.spf}</td><td>{f.dkim}</td><td>{f.dmarc}</td></tr>{/each}{/if}
+							</tbody>
+						</table>
+						{#if failuresState.lastSuccessAt !== null}
+							<p class="sj-section-meta">
+								<span>{lastSuccessLabel(failuresState.lastSuccessAt)}</span>
+								{#if failuresState.loading}
+									<span role="status">{t('admin.dmarc.refreshing', { section: t('admin.dmarc.section.failures') })}</span>
+								{/if}
+							</p>
+						{/if}
+					{/if}
+				</div>
+			{/snippet}
+		</Card>
 	</div>
 </div>
 
@@ -152,8 +376,25 @@
 	.sj-bar--pass { background: var(--success-solid); }
 	.sj-bar--fail { background: var(--danger-solid); }
 	.sj-bar--none { background: var(--gray-400); }
+	.sj-section-wrap { margin-top: var(--space-3); }
+	.sj-section-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-3); }
+	.sj-section-loading { margin: 0; padding: var(--space-4) 0; font-size: var(--text-sm); color: var(--text-secondary); }
+	.sj-section-meta { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-2) 0 0; font-size: var(--text-xs); color: var(--text-secondary); }
+	.sj-trend-legend { display: flex; flex-wrap: wrap; gap: var(--space-3); margin: var(--space-2) 0 0; padding: 0; list-style: none; font-size: var(--text-sm); color: var(--text-secondary); }
+	.sj-trend-legend li { display: flex; align-items: center; gap: var(--space-1); }
+	.sj-dot { display: inline-block; width: var(--badge-dot-size); height: var(--badge-dot-size); border-radius: var(--radius-full); }
+	.sj-dot--pass { background: var(--success-solid); }
+	.sj-dot--fail { background: var(--danger-solid); }
+	.sj-dot--none { background: var(--text-disabled); }
 
 	@media (forced-colors: active) {
 		.sj-trend-data:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
+	}
+
+	@media (forced-colors: active) {
+		.sj-bar, .sj-dot { forced-color-adjust: none; border: 1px solid CanvasText; }
+		.sj-bar--pass, .sj-dot--pass { background: repeating-linear-gradient(45deg, CanvasText 0 2px, Canvas 2px 4px); }
+		.sj-bar--fail, .sj-dot--fail { background: repeating-linear-gradient(135deg, CanvasText 0 2px, Canvas 2px 4px); }
+		.sj-bar--none, .sj-dot--none { background: CanvasText; }
 	}
 </style>
