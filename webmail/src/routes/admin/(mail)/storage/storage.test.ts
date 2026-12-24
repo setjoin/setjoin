@@ -675,6 +675,97 @@ describe('admin storage workflows', () => {
 		}
 	});
 
+	const malformedScanOverrides: Array<[string, Record<string, unknown>]> = [
+		['missing orphanedCount', { orphanedCount: undefined }],
+		['string orphanedCount', { orphanedCount: '2' }],
+		['negative orphanedCount', { orphanedCount: -1 }],
+		['fractional orphanedCount', { orphanedCount: 1.5 }],
+		['non-finite orphanedCount', { orphanedCount: Number.NaN }],
+		['missing missingCount', { missingCount: undefined }],
+		['negative missingCount', { missingCount: -1 }],
+		['string reimportedCount', { reimportedCount: '0' }],
+		['negative totalScanned', { totalScanned: -1 }],
+		['fractional totalScanned', { totalScanned: 1.5 }],
+		['missing startedAt', { startedAt: undefined }],
+		['numeric startedAt', { startedAt: 123 }],
+		['invalid startedAt', { startedAt: 'not-a-date' }],
+		['numeric completedAt', { completedAt: 123 }],
+		['invalid completedAt', { completedAt: '2026-13-01T00:00:00Z' }],
+		['object details', { details: { sha256: 'abc', issue: 'orphaned' } }],
+		['string details', { details: 'none' }],
+		['null detail entry', { details: [null] }],
+		['detail missing sha256', { details: [{ issue: 'orphaned' }] }],
+		['detail empty sha256', { details: [{ sha256: '', issue: 'orphaned' }] }],
+		['detail non-string issue', { details: [{ sha256: 'abc', issue: 7 }] }],
+		['detail string size', { details: [{ sha256: 'abc', issue: 'orphaned', size: '12' }] }],
+		['detail negative size', { details: [{ sha256: 'abc', issue: 'orphaned', size: -1 }] }],
+		['detail null size', { details: [{ sha256: 'abc', issue: 'orphaned', size: null }] }],
+	];
+
+	it.each(malformedScanOverrides)('treats a scan with %s as uncertain and never renders it', async (_label, override) => {
+		api.list.mockResolvedValueOnce([{ ...completed, ...override }] as never);
+		const rendered = await renderAsUser(Page, {}, { isAdmin: true });
+		try {
+			grant();
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await waitFor(() => expect(screen.getByText('Scan status is unconfirmed. Check the scan list before starting another scan.')).toBeInTheDocument());
+			expect(screen.queryByText('#4')).not.toBeInTheDocument();
+			expect(screen.queryByText(/No DR scans yet/)).not.toBeInTheDocument();
+			expect(screen.getByRole('button', { name: 'Start DR scan' })).toBeDisabled();
+		} finally {
+			rendered.unmount();
+		}
+	});
+
+	it('accepts list rows with optional fields omitted and get rows with null completedAt/details', async () => {
+		const listRow = {
+			id: 4, status: 'completed' as const, totalScanned: 10, orphanedCount: 2,
+			missingCount: 1, reimportedCount: 0, startedAt: '2026-07-20T00:00:00.125Z'
+		};
+		api.list.mockResolvedValueOnce([{ ...listRow, completedAt: '2026-07-20T00:01:00Z' }]);
+		api.get.mockResolvedValueOnce({ ...listRow, completedAt: null, details: null });
+		const rendered = await renderPage();
+		try {
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			expect(screen.getByText('#4')).toBeInTheDocument();
+			await fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(4));
+			expect(await screen.findByText('Scan #4 details')).toBeInTheDocument();
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		} finally {
+			rendered.unmount();
+		}
+	});
+
+	it('accepts backend scan details without size and with refcount drift fields', async () => {
+		const listRow = {
+			id: 4, status: 'completed' as const, totalScanned: 10, orphanedCount: 2,
+			missingCount: 1, reimportedCount: 0, startedAt: '2026-07-20T00:00:00Z'
+		};
+		const driftSha = 'd'.repeat(64);
+		const missingSha = 'e'.repeat(64);
+		api.list.mockResolvedValueOnce([listRow]);
+		api.get.mockResolvedValueOnce({
+			...listRow,
+			completedAt: null,
+			details: [
+				{ sha256: driftSha, issue: 'refcount_drift', refCountExpected: 2, refCountActual: 1 },
+				{ sha256: missingSha, issue: 'missing' }
+			]
+		});
+		const rendered = await renderPage();
+		try {
+			await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
+			await fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+			await waitFor(() => expect(api.get).toHaveBeenCalledWith(4));
+			expect(await screen.findByText(driftSha)).toBeInTheDocument();
+			expect(screen.getByText(missingSha)).toBeInTheDocument();
+			expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		} finally {
+			rendered.unmount();
+		}
+	});
+
 	it('shows denied, clears loaded data, stops polling on 401 status and recovers after session restoration', async () => {
 		vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 		let unmount: (() => void) | undefined;

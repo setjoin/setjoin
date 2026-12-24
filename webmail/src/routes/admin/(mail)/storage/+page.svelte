@@ -64,17 +64,52 @@
 	const POLL_INTERVAL_MS = 3000;
 	const confirmedTerminalScans = new SvelteMap<number, DRScan>();
 
-	function isValidScanRecord(value: unknown): value is DRScan {
-		if (!value || typeof value !== 'object') return false;
-		const record = value as { id?: unknown; status?: unknown; totalScanned?: unknown };
+	function isNonNegativeInteger(value: unknown): value is number {
+		return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+	}
+
+	function isPositiveInteger(value: unknown): value is number {
+		return isNonNegativeInteger(value) && value > 0;
+	}
+
+	function isRFC3339Timestamp(value: unknown): value is string {
 		return (
-			typeof record.id === 'number' &&
-			Number.isSafeInteger(record.id) &&
-			record.id > 0 &&
+			typeof value === 'string' &&
+			/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(value) &&
+			Number.isFinite(Date.parse(value))
+		);
+	}
+
+	function isScanDetail(value: unknown): boolean {
+		if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+		const detail = value as { sha256?: unknown; issue?: unknown; size?: unknown };
+		return (
+			typeof detail.sha256 === 'string' &&
+			detail.sha256.length > 0 &&
+			typeof detail.issue === 'string' &&
+			detail.issue.length > 0 &&
+			(detail.size === undefined || isNonNegativeInteger(detail.size))
+		);
+	}
+
+	function isValidScanRecord(value: unknown): value is DRScan {
+		if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+		const record = value as Record<string, unknown>;
+		return (
+			isPositiveInteger(record.id) &&
 			typeof record.status === 'string' &&
 			['running', 'completed', 'failed'].includes(record.status) &&
-			typeof record.totalScanned === 'number' &&
-			Number.isFinite(record.totalScanned)
+			isNonNegativeInteger(record.totalScanned) &&
+			isNonNegativeInteger(record.orphanedCount) &&
+			isNonNegativeInteger(record.missingCount) &&
+			isNonNegativeInteger(record.reimportedCount) &&
+			isRFC3339Timestamp(record.startedAt) &&
+			(record.completedAt === undefined ||
+				record.completedAt === null ||
+				isRFC3339Timestamp(record.completedAt)) &&
+			(record.details === undefined ||
+				record.details === null ||
+				(Array.isArray(record.details) && record.details.every(isScanDetail)))
 		);
 	}
 
