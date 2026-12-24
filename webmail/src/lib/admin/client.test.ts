@@ -474,7 +474,7 @@ describe("admin client", () => {
     expect(JSON.parse(opts.body).mustChange).toBe(true);
   });
 
-  it("identity v2 list clients preserve bounded items and normalize missing items", async () => {
+  it("identity v2 list clients preserve bounded items and reject missing items", async () => {
     const responses = [
       { items: [{ sourceKey: "legacy:ad" }] },
       { items: [{ userId: "42" }] },
@@ -499,7 +499,7 @@ describe("admin client", () => {
     await expect(adminIdentityTransitions()).resolves.toEqual([
       { id: "transition-1" },
     ]);
-    await expect(adminIdentityEvents()).resolves.toEqual([]);
+    await expect(adminIdentityEvents()).rejects.toThrow("Invalid identity list response");
     expect(mockFetch.mock.calls.map((call) => call[0])).toEqual([
       "/api/admin/identity/v2/sources",
       "/api/admin/identity/v2/people",
@@ -551,6 +551,22 @@ describe("admin client", () => {
       json: async () => ({ items: [{ id: "row-1" }], nextCursor: "ignored-by-array-wrapper" }),
     });
     await expect(adminIdentitySources()).resolves.toEqual([{ id: "row-1" }]);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [] }),
+    });
+    await expect(adminIdentitySourcesPage()).resolves.toEqual({ items: [] });
+
+    for (const invalid of [null, [], { items: null }, { items: {} }, { items: [], nextCursor: 123 }]) {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => invalid,
+      });
+      await expect(adminIdentitySourcesPage()).rejects.toThrow("Invalid identity list response");
+    }
   });
 
   it("identity transition clients require challenge, elevation, and exact mutation fences", async () => {
@@ -965,6 +981,11 @@ describe("admin client", () => {
     });
     vi.stubGlobal("fetch", mockFetch);
 
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ items: [] }),
+    });
     await adminIdentitySources("active");
     await adminIdentitySourceApply(document, "create", "create-1");
     await adminIdentitySourceDryRun("corp/ldap", "1", "dry run", "dry-1");

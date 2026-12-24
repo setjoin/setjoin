@@ -1999,14 +1999,27 @@ async function identityV2ListPage<T>(
   const res = await adminFetch(`/admin/identity/v2/${kind}${suffix}`, {
     onError: identityProblemDetail,
   });
-  const body = (await res.json()) as {
-    items?: T[] | null;
-    nextCursor?: string | null;
-  } | null;
-  const items = body?.items ?? [];
-  return typeof body?.nextCursor === "string" && body.nextCursor
-    ? { items, nextCursor: body.nextCursor }
-    : { items };
+  const body: unknown = await res.json();
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new Error("Invalid identity list response");
+  }
+  const { items, nextCursor } = body as {
+    items?: unknown;
+    nextCursor?: unknown;
+  };
+  if (!Array.isArray(items)) {
+    throw new Error("Invalid identity list response");
+  }
+  if (
+    nextCursor !== undefined &&
+    nextCursor !== null &&
+    typeof nextCursor !== "string"
+  ) {
+    throw new Error("Invalid identity list response");
+  }
+  return typeof nextCursor === "string" && nextCursor
+    ? { items: items as T[], nextCursor }
+    : { items: items as T[] };
 }
 
 async function identityV2List<T>(
