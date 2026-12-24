@@ -6365,6 +6365,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-presentation-format"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "sha2 0.10.9",
+ "zip",
+]
+
+[[package]]
 name = "setjoin-push"
 version = "0.0.0"
 dependencies = [

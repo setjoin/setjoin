@@ -1517,6 +1517,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/spam` (`setjoin-spam`, #526) — shared keyed FTRL model and inbound batch scorer; [contract](crates/spam/DOX.md).
 - `crates/certificates` — shared certificate/PEM profile and recipient trust cache; [contract](crates/certificates/DOX.md).
 - `crates/calendar-format` — shared calendar parser; [contract](crates/calendar-format/DOX.md).
+- `crates/presentation-format` (`setjoin-presentation-format`, #996) — pure PPTX narrow-slice seam for slide add/duplicate/reorder, hide, placeholder-bound text shapes with mixed-run edits, layout-seeded placeholder creation and whole-revision undo/redo, with read-only reasons and original bytes for unsupported input; [contract](crates/presentation-format/DOX.md).
 - [`crates/workqueue`](crates/workqueue/DOX.md) (#548/#549/#681) — durable WorkQueue, per-item heartbeat guard, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated). `crates/worker-adapters/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
 - `SyncWakeupHub` (`crates/domains/jmap/src/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [setjoind DOX](bins/setjoind/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
