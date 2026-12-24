@@ -2655,7 +2655,11 @@
 
 	.check-target input { margin: 0; cursor: pointer; accent-color: var(--accent); }
 	.card-priority { color: var(--text-secondary); font-size: var(--text-sm); }
-	.task-open:focus-visible, .action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
+	.task-open:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+	.action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
 		outline: var(--space-0-5) solid var(--text-accent);
 		outline-offset: var(--space-0-5);
 	}
@@ -2668,7 +2672,11 @@
 	}
 
 	@media (forced-colors: active) {
-		.task-open:focus-visible, .action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
+		.task-open:focus-visible {
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
+		}
+		.action-btn:focus-visible, .check-target:has(input:focus-visible), .list-view:focus-visible {
 			outline-color: Highlight;
 		}
 		.action-btn { border-color: ButtonBorder; }
@@ -2710,32 +2718,6 @@
 		font-size: var(--text-md);
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
-	}
-
-	.task-open {
-		display: block;
-		width: 100%;
-		min-height: var(--sidebar-item-height);
-		padding: 0;
-		border: 0;
-		border-radius: var(--radius-sm);
-		background: transparent;
-		color: inherit;
-		font: inherit;
-		text-align: start;
-		overflow-wrap: anywhere;
-		cursor: pointer;
-	}
-
-	.task-open:hover {
-		color: var(--text-accent);
-		text-decoration: underline;
-		text-underline-offset: var(--space-1);
-	}
-
-	.task-open:focus-visible {
-		outline: none;
-		box-shadow: var(--focus-ring);
 	}
 
 	.card-desc {
