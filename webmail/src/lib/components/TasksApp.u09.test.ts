@@ -563,4 +563,54 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		expect(screen.getByRole('button', { name: 'Clear filters' })).toBeVisible();
 		expect(screen.getByText('No tasks match these filters.')).toBeVisible();
 	});
+
+	it('adopts a confirmed list create as rename when edited mid-save and resets saving on reopen', async () => {
+		const commit = Promise.withResolvers<string>();
+		h.createTaskList.mockReturnValueOnce(commit.promise);
+		h.renameTaskList.mockResolvedValueOnce(undefined);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByRole('button', { name: 'New list' }));
+		const dialog = await screen.findByRole('dialog', { name: 'New list' });
+		const nameInput = within(dialog).getByLabelText('Shared lists');
+		await fireEvent.input(nameInput, { target: { value: 'Roadmap' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.createTaskList).toHaveBeenCalledWith('Roadmap'));
+		await fireEvent.input(nameInput, { target: { value: 'Roadmap Q4' } });
+		commit.resolve('list-99');
+		const renameDialog = await screen.findByRole('dialog', { name: 'Rename' });
+		expect(within(renameDialog).getByLabelText('Shared lists')).toHaveValue('Roadmap Q4');
+		await vi.waitFor(() => expect(within(renameDialog).getByRole('button', { name: 'Save' })).toBeEnabled());
+		await fireEvent.click(within(renameDialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.renameTaskList).toHaveBeenCalledWith('list-99', 'Roadmap Q4'));
+		expect(h.createTaskList).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps Clear filters visible in a filtered personal view after a prior write error', async () => {
+		h.activeView.set({ kind: 'personal' });
+		h.viewMode.set('kanban');
+		h.tasks.set([alpha]);
+		h.updateTask.mockRejectedValueOnce(new Error('write denied'));
+		render(TasksApp);
+		await screen.findByRole('list', { name: 'To Do' });
+		await fireEvent.click(screen.getByRole('button', { name: 'Done — Prepare launch' }));
+		await vi.waitFor(() => expect(screen.getByText('write denied')).toBeVisible());
+		h.searchText.set('unmatched query');
+		h.tasks.set([]);
+		expect(await screen.findByRole('button', { name: 'Clear filters' })).toBeVisible();
+		expect(screen.getByText('No tasks match these filters.')).toBeVisible();
+	});
+
+	it('clears assignedError after a subsequent successful assigned status update', async () => {
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([{ id: '32', title: 'Audit logs', status: 'needs-action', ownerEmail: 'owner@example.test', ownerName: 'Owner', listName: 'Ops' }]);
+		h.setAssignedStatus.mockRejectedValueOnce(new Error('temporary deny')).mockResolvedValueOnce(undefined);
+		render(TasksApp);
+		const select = await screen.findByLabelText('Assigned to me: Audit logs');
+		await fireEvent.change(select, { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(screen.getByText('temporary deny')).toBeVisible());
+		await fireEvent.change(select, { target: { value: 'in-progress' } });
+		await vi.waitFor(() => expect(h.setAssignedStatus).toHaveBeenCalledWith('32', 'in-progress'));
+		await vi.waitFor(() => expect(screen.queryByText('temporary deny')).toBeNull());
+	});
 });

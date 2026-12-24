@@ -835,6 +835,7 @@
 
 	function openNewListDialogNow() {
 		listDialogEpoch++;
+		listDialogSaving = false;
 		listDialogError = '';
 		listDialogMode = 'create';
 		listDialogListId = null;
@@ -845,6 +846,7 @@
 
 	function openRenameListDialog(list: TaskList) {
 		listDialogEpoch++;
+		listDialogSaving = false;
 		listDialogError = '';
 		listDialogMode = 'rename';
 		listDialogListId = list.id;
@@ -855,6 +857,7 @@
 
 	function closeListDialog() {
 		listDialogEpoch++;
+		listDialogSaving = false;
 		listDialogError = '';
 		showListDialog = false;
 		listDialogName = '';
@@ -880,11 +883,21 @@
 		listDialogSaving = true;
 		listDialogError = '';
 		const epoch = listDialogEpoch;
-		const current = () => alive && listDialogEpoch === epoch && listDialogName.trim() === name;
+		const stillOpen = () => alive && listDialogEpoch === epoch;
+		const current = () => stillOpen() && listDialogName.trim() === name;
 		try {
 			if (listDialogMode === 'create') {
 				const id = await createTaskList(name);
-				if (id && current()) setActiveView({ kind: 'list', listId: id });
+				if (id && stillOpen()) {
+					setActiveView({ kind: 'list', listId: id });
+					if (!current()) {
+						// Adopt the created list so a follow-up Save renames it
+						// instead of creating a duplicate shared list.
+						listDialogMode = 'rename';
+						listDialogListId = id;
+						listDialogBaseline = name;
+					}
+				}
 			} else if (listDialogListId) {
 				await renameTaskList(listDialogListId, name);
 			}
@@ -892,7 +905,7 @@
 		} catch {
 			if (current()) listDialogError = t('tasks.receipt.unconfirmed');
 		} finally {
-			listDialogSaving = false;
+			if (listDialogEpoch === epoch) listDialogSaving = false;
 		}
 	}
 
@@ -1748,7 +1761,7 @@
 				     imply drag = full edit, but the only legal mutation is status —
 				     add a kanban if users ask for one). -->
 				{#if $assignedTasks.length === 0}
-					{#if !viewError}<EmptyState title={t('tasks.assigned.empty')} />{/if}
+					{#if !refreshError}<EmptyState title={t('tasks.assigned.empty')} />{/if}
 				{:else if visibleAssignedTasks.length === 0}
 					<EmptyState title={t('tasks.board.noResults')}>
 						{#snippet action()}
@@ -1776,6 +1789,7 @@
 										const status = (e.currentTarget as HTMLSelectElement).value;
 										try {
 											await setAssignedStatus(row.id, status);
+											if (alive && $activeView.kind === 'assigned') assignedError = '';
 										} catch (err) {
 											if (alive && $activeView.kind === 'assigned') assignedError = parseError(err).message;
 										} finally {
@@ -1789,7 +1803,7 @@
 						{/each}
 					</ul>
 				{/if}
-			{:else if !boardTasks.length && viewError}
+			{:else if !boardTasks.length && refreshError}
 				{#if $activeView.kind === 'personal'}
 					<Button variant="secondary" onclick={() => void refreshTasks()}>{t('common.retry')}</Button>
 				{/if}
