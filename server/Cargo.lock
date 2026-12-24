@@ -6517,6 +6517,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-spreadsheet"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "setjoin-sql-catalog"
 version = "0.0.0"
 dependencies = [

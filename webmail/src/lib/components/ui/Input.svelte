@@ -32,12 +32,16 @@
 		id,
 		oninput,
 		'aria-describedby': externalDescription,
+		'aria-invalid': externalInvalid,
 		class: className = '',
 		...rest
 	}: Props = $props();
 
 	const uid = $props.id();
 	const inputId = $derived(id ?? `sj-input-${uid}`);
+	const invalid = $derived(
+		!!error || externalInvalid === true || externalInvalid === 'true'
+	);
 	const describedBy = $derived.by(() => {
 		const ids = externalDescription?.split(/\s+/).filter(Boolean) ?? [];
 		if (error) ids.push(inputId + '-error');
@@ -62,9 +66,9 @@
 		id={inputId}
 		class="sj-input {className}"
 		class:sj-input--lg={size === 'lg'}
-		class:sj-input--error={!!error}
+		class:sj-input--error={invalid}
 		class:sj-input--mono={mono}
-		aria-invalid={error ? 'true' : undefined}
+		aria-invalid={error ? 'true' : externalInvalid}
 		aria-describedby={describedBy}
 		{value}
 		oninput={handleInput}

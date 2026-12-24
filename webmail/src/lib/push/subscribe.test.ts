@@ -4,6 +4,7 @@ import { DEFAULT_TIMEOUT_MS } from '$lib/http';
 import {
 	isPushSupported,
 	permissionState,
+	readPushStatus,
 	enablePushNotifications,
 	registerNativePush,
 } from './subscribe';
@@ -80,6 +81,14 @@ describe('registerNativePush (native shell push-MFA)', () => {
 		expect(fetch).toHaveBeenCalledOnce();
 		expect(location.href).toBe('/inbox');
 	});
+
+	it('returns false instead of rejecting when a native bridge read throws', async () => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+		nativeShell({ pushRegister: vi.fn().mockRejectedValue(new Error('bridge failed')) });
+		expect(await registerNativePush()).toBe(false);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
 });
 
 describe('permissionState (H5 binding: must never prompt)', () => {
@@ -110,6 +119,65 @@ describe('permissionState (H5 binding: must never prompt)', () => {
 		vi.stubGlobal('window', { ...window, PushManager: class {} });
 		vi.stubGlobal('navigator', { ...navigator, serviceWorker: {} });
 		expect(permissionState()).toBe('not-asked');
+	});
+});
+
+describe('readPushStatus (read-only permission + subscription status)', () => {
+	function stubPush(opts: {
+		permission: NotificationPermission;
+		runningSubscription?: unknown;
+		getRegistration?: () => Promise<unknown>;
+	}) {
+		const requestPermission = vi.fn();
+		vi.stubGlobal('Notification', {
+			permission: opts.permission,
+			requestPermission
+		});
+		vi.stubGlobal('window', { ...window, PushManager: class {} });
+		vi.stubGlobal('navigator', {
+			...navigator,
+			serviceWorker: {
+				getRegistration:
+					opts.getRegistration ??
+					(async () => ({
+						pushManager: {
+							getSubscription: async () => opts.runningSubscription ?? null
+						}
+					}))
+			}
+		});
+		return requestPermission;
+	}
+
+	it('reports unsupported and denied without reading a subscription or prompting', async () => {
+		expect(await readPushStatus()).toEqual({ permission: 'unsupported', subscribed: false });
+
+		const requestPermission = stubPush({ permission: 'denied' });
+		expect(await readPushStatus()).toEqual({ permission: 'denied', subscribed: false });
+		expect(requestPermission).not.toHaveBeenCalled();
+	});
+
+	it('distinguishes granted with and without a subscription without prompting', async () => {
+		const requestPermission = stubPush({ permission: 'granted', runningSubscription: null });
+		expect(await readPushStatus()).toEqual({ permission: 'granted', subscribed: false });
+		expect(requestPermission).not.toHaveBeenCalled();
+
+		const withSub = stubPush({
+			permission: 'granted',
+			runningSubscription: { endpoint: 'https://push.example/sub' }
+		});
+		expect(await readPushStatus()).toEqual({ permission: 'granted', subscribed: true });
+		expect(withSub).not.toHaveBeenCalled();
+	});
+
+	it('fails closed to not subscribed when the registration or subscription read throws', async () => {
+		stubPush({
+			permission: 'granted',
+			getRegistration: async () => {
+				throw new Error('sw unavailable');
+			}
+		});
+		expect(await readPushStatus()).toEqual({ permission: 'granted', subscribed: false });
 	});
 });
 

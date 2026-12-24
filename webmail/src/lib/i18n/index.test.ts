@@ -699,6 +699,60 @@ describe('i18n framework', () => {
 			expect(zhLen).toBe(enLen);
 			expect(deLen).toBe(enLen);
 		});
+
+		it('all three bundles keep simple placeholder parity for every key', async () => {
+			const enBundle = (await import('./en')).default as Record<string, string>;
+			const zhBundle = (await import('./zh')).default as Record<string, string>;
+			const deBundle = (await import('./de')).default as Record<string, string>;
+			const simpleParams = (text: string): string[] =>
+				[
+					...new Set(
+						[...text.matchAll(/(?<!\{)\{([A-Za-z_][\w]*)\}(?!\})/g)].map(
+							(match) => match[1]
+						)
+					)
+				].sort();
+			const mismatches: string[] = [];
+			for (const key of Object.keys(enBundle)) {
+				const english = enBundle[key];
+				if (english.includes(', plural,') || english.includes(', select,')) continue;
+				const expected = simpleParams(english);
+				for (const [code, bundle] of [
+					['zh', zhBundle],
+					['de', deBundle]
+				] as const) {
+					const actual = simpleParams(bundle[key] ?? '');
+					if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+						mismatches.push(`${code}:${key}`);
+					}
+				}
+			}
+			expect(mismatches).toEqual([]);
+		});
+
+		it('resolves #904 interpolations and plural counts in every locale', () => {
+			for (const code of ['en', 'zh', 'de'] as const) {
+				setLocale(code);
+				const range = t('autoReply.range_summary', {
+					start: '2030-01-02',
+					end: '2030-01-03'
+				});
+				expect(range).toContain('2030-01-02');
+				expect(range).toContain('2030-01-03');
+				expect(range).not.toContain('{start}');
+				expect(range).not.toContain('{end}');
+				const empty = t('approvalDelegation.search_empty', { query: 'zz-nobody' });
+				expect(empty).toContain('zz-nobody');
+				expect(empty).not.toContain('{query}');
+				const one = t('approvalDelegation.search_results_count', { count: '1' });
+				expect(one).toContain('1');
+				expect(one).not.toContain('{count');
+				const two = t('approvalDelegation.search_results_count', { count: '2' });
+				expect(two).toContain('2');
+				expect(two).not.toContain('{count');
+			}
+			setLocale('en');
+		});
 	});
 
 	// ── SP1 Phase 6: contacts-cert + encryption-marker + lock-idiom keys ──

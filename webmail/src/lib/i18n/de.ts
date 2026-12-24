@@ -480,7 +480,9 @@ const de: Record<string, string> = {
   "compose.sensitivity": "Vertraulichkeit",
   "compose.read_receipt": "Lesebestätigung",
   "compose.flag_follow_up": "Zur Nachverfolgung markieren",
+  "privacy.review_invalid_preferences": "Die Benachrichtigungseinstellungen konnten nicht geprüft werden. Versuchen Sie es erneut, bevor Sie die Lesebestätigungen ändern.",
   "privacy.card_title": "Datenschutz",
+  "privacy.page_title": "Datenschutzeinstellungen",
   "privacy.read_receipt_label": "Lesebestätigungen",
   "privacy.read_receipt_desc":
     "Legen Sie fest, ob eine Lesebestätigung gesendet wird, wenn Sie eine Nachricht öffnen, die eine anfordert. Ihre Wahl wird vom Server durchgesetzt.",
@@ -1183,6 +1185,16 @@ const de: Record<string, string> = {
   "settings.push_subscribe_enable": "E-Mail-Benachrichtigungen aktivieren",
   "settings.push_subscribe_granted":
     "Benachrichtigungen sind auf diesem Gerät aktiviert.",
+  "settings.push_account_on": "Kontobenachrichtigungen sind aktiviert.",
+  "settings.push_account_off": "Kontobenachrichtigungen sind deaktiviert.",
+  "settings.push_status_not_asked":
+    "Benachrichtigungen sind auf diesem Gerät noch nicht aktiviert.",
+  "settings.push_status_not_subscribed":
+    "Dieser Browser erlaubt Benachrichtigungen, aber dieses Gerät ist noch nicht abonniert.",
+  "settings.push_status_can_receive":
+    "Dieses Gerät kann E-Mail-Benachrichtigungen empfangen.",
+  "settings.push_status_cannot_receive":
+    "Dieses Gerät kann keine E-Mail-Benachrichtigungen empfangen.",
   "settings.push_subscribe_denied":
     "Benachrichtigungen sind blockiert. Aktivieren Sie sie in den Website-Einstellungen Ihres Browsers, um Mail-Benachrichtigungen zu erhalten.",
   "settings.push_subscribe_unsupported":
@@ -1193,6 +1205,17 @@ const de: Record<string, string> = {
   "settings.notif_stop_desktop": "Push stoppen, wenn Desktop online ist",
   "settings.notif_sound": "Benachrichtigungston",
   "settings.notif_mail_about": "Benachrichtigen über",
+  "settings.notif_sound_default": "Standard",
+  "settings.notif_sound_chime": "Glocke",
+  "settings.notif_sound_ping": "Ping",
+  "settings.notif_sound_silent": "Stumm",
+  "settings.notif_mail_all": "Alle Nachrichten",
+  "settings.notif_mail_important": "Nur wichtige",
+  "settings.notif_mail_off": "Aus",
+  "settings.notif_load_failed":
+    "Ihre Benachrichtigungseinstellungen konnten nicht geladen werden. Bitte erneut versuchen.",
+  "settings.notif_save_failed":
+    "Ihre Benachrichtigungseinstellungen konnten nicht gespeichert werden. Bitte erneut versuchen.",
   "settings.notif_calendar": "Kalender-Erinnerungen",
   "settings.notif_tasks": "Aufgaben-Fälligkeitserinnerungen",
   "settings.notif_dnd_start": "Startzeit",
@@ -1507,11 +1530,13 @@ const de: Record<string, string> = {
   "common.error": "Ein Fehler ist aufgetreten",
   "admin.jobs.detail.hide": "{field} einklappen",
   "admin.jobs.detail.show": "{field} vollständig anzeigen",
+  "approvalDelegation.load_failed": "Die Genehmigungsdelegation konnte nicht geladen werden.",
   "common.retry": "Erneut versuchen",
   "common.dismiss": "Schließen",
   "toast.action_failed": "Aktion konnte nicht abgeschlossen werden. Bitte erneut versuchen.",
   "common.success": "Erfolg",
   "common.save": "Speichern",
+  "common.saving": "Wird gespeichert…",
   "common.cancel": "Abbrechen",
   "common.delete": "Löschen",
   "common.edit": "Bearbeiten",
@@ -3620,9 +3645,6 @@ const de: Record<string, string> = {
   "autoReply.enable_label": "Automatische Antworten senden",
   "autoReply.enable_desc":
     "Antwortet jedem Absender einmal, während Sie abwesend sind.",
-  "autoReply.schedule_label": "Nur in einem Zeitraum senden",
-  "autoReply.schedule_desc":
-    "Antworten werden am Enddatum automatisch deaktiviert.",
   "autoReply.start_date": "Startdatum",
   "autoReply.end_date": "Enddatum",
   "autoReply.subject": "Betreff",
@@ -3646,6 +3668,19 @@ const de: Record<string, string> = {
     "Das Startdatum muss am oder vor dem Enddatum liegen.",
   "autoReply.audience_error":
     "Wählen Sie eine gültige Zielgruppe für externe Antworten.",
+  "autoReply.load_failed":
+    "Ihre automatischen Antworten konnten nicht geladen werden. Bitte erneut versuchen.",
+  "autoReply.duration_label": "Wie lange sollen Antworten aktiv bleiben?",
+  "autoReply.duration_indefinite": "Bis ich sie ausschalte",
+  "autoReply.duration_range": "Innerhalb eines Datumsbereichs",
+  "autoReply.start_date_required": "Wählen Sie ein Startdatum.",
+  "autoReply.end_date_required": "Wählen Sie ein Enddatum.",
+  "autoReply.range_summary_indefinite":
+    "Antworten bleiben aktiv, bis Sie sie ausschalten.",
+  "autoReply.range_summary":
+    "Antworten laufen vom {start} bis einschließlich {end}.",
+  "autoReply.range_summary_note":
+    "Das Enddatum ist eingeschlossen. Die Daten gelten als Kalendertage in der Zeitzone des Servers.",
 
   // ── Approval delegation (out-of-office entrust) ──
   "approvalDelegation.title": "Genehmigungsvertretung",
@@ -3660,6 +3695,7 @@ const de: Record<string, string> = {
     "Nach einer Kollegin oder einem Kollegen suchen",
   "approvalDelegation.searching": "Suche läuft…",
   "approvalDelegation.change": "Ändern",
+  "approvalDelegation.change_delegate": "Vertretung ändern",
   "approvalDelegation.start": "Beginn",
   "approvalDelegation.end": "Ende",
   "approvalDelegation.save": "Speichern",
@@ -3669,9 +3705,15 @@ const de: Record<string, string> = {
     "Ihre Genehmigungsvertretung konnte nicht gespeichert werden. Bitte erneut versuchen.",
   "approvalDelegation.pick_delegate_error":
     "Wählen Sie eine Vertretung für Ihre Genehmigungen.",
-  "approvalDelegation.date_required_error":
-    "Legen Sie einen Beginn und ein Ende für die Vertretung fest.",
+  "approvalDelegation.start_required": "Wählen Sie eine Startzeit.",
+  "approvalDelegation.end_required": "Wählen Sie eine Endzeit.",
   "approvalDelegation.date_range_error": "Der Beginn muss vor dem Ende liegen.",
+  "approvalDelegation.search_empty":
+    "Niemand passt zu {query}. Prüfen Sie die Schreibweise oder versuchen Sie einen anderen Namen.",
+  "approvalDelegation.search_failed":
+    "Das Verzeichnis konnte nicht durchsucht werden. Bitte erneut versuchen.",
+  "approvalDelegation.search_results_count":
+    "{count, plural, one{1 Treffer} other{{count} Treffer}}",
 
   // ── Onboarding welcome tour ──
   "onboarding.apps.title": "Zwischen Apps wechseln",
