@@ -415,6 +415,7 @@ const en: Record<string, string> = {
   "compose.flag_follow_up": "Flag for follow-up",
   "privacy.review_invalid_preferences": "Could not verify your notification settings. Try again before changing read receipts.",
   "privacy.card_title": "Privacy",
+  "privacy.page_title": "Privacy settings",
   "privacy.read_receipt_label": "Read receipts",
   "privacy.read_receipt_desc":
     "Choose whether a read receipt is sent when you open a message that requests one. Your choice is enforced by the server.",
@@ -1097,6 +1098,13 @@ const en: Record<string, string> = {
   "settings.push_subscribe_enable": "Enable mail notifications",
   "settings.push_subscribe_granted":
     "Notifications are enabled on this device.",
+  "settings.push_account_on": "Account notifications are on.",
+  "settings.push_account_off": "Account notifications are off.",
+  "settings.push_status_not_asked": "Notifications are not enabled on this device yet.",
+  "settings.push_status_not_subscribed":
+    "This browser allows notifications, but this device isn't subscribed yet.",
+  "settings.push_status_can_receive": "This device can receive mail notifications.",
+  "settings.push_status_cannot_receive": "This device can't receive mail notifications.",
   "settings.push_subscribe_denied":
     "Notifications are blocked. Re-enable them in your browser's site settings to get mail alerts.",
   "settings.push_subscribe_unsupported":
@@ -1106,6 +1114,15 @@ const en: Record<string, string> = {
   "settings.notif_stop_desktop": "Stop push when desktop is online",
   "settings.notif_sound": "Notification sound",
   "settings.notif_mail_about": "Notify me about",
+  "settings.notif_sound_default": "Default",
+  "settings.notif_sound_chime": "Chime",
+  "settings.notif_sound_ping": "Ping",
+  "settings.notif_sound_silent": "Silent",
+  "settings.notif_mail_all": "All messages",
+  "settings.notif_mail_important": "Important only",
+  "settings.notif_mail_off": "Off",
+  "settings.notif_load_failed": "Could not load your notification preferences. Try again.",
+  "settings.notif_save_failed": "Could not save your notification preferences. Try again.",
   "settings.notif_calendar": "Calendar event reminders",
   "settings.notif_tasks": "Task due date reminders",
   "settings.notif_dnd_start": "Start time",
@@ -1346,6 +1363,7 @@ const en: Record<string, string> = {
   "toast.action_failed": "Action could not be completed. Please try again.",
   "common.success": "Success",
   "common.save": "Save",
+  "common.saving": "Saving…",
   "common.cancel": "Cancel",
   "common.delete": "Delete",
   "common.edit": "Edit",
@@ -3009,8 +3027,6 @@ const en: Record<string, string> = {
   "autoReply.manage": "Automatic replies",
   "autoReply.enable_label": "Send automatic replies",
   "autoReply.enable_desc": "Reply once to each sender while you are away.",
-  "autoReply.schedule_label": "Only send during a time period",
-  "autoReply.schedule_desc": "Replies turn off automatically at the end date.",
   "autoReply.start_date": "Start date",
   "autoReply.end_date": "End date",
   "autoReply.subject": "Subject",
@@ -3031,6 +3047,16 @@ const en: Record<string, string> = {
   "autoReply.date_range_error":
     "The start date must be on or before the end date.",
   "autoReply.audience_error": "Pick a valid audience for external replies.",
+  "autoReply.load_failed": "Could not load your automatic replies. Try again.",
+  "autoReply.duration_label": "How long should replies stay on?",
+  "autoReply.duration_indefinite": "Until I turn them off",
+  "autoReply.duration_range": "During a date range",
+  "autoReply.start_date_required": "Choose a start date.",
+  "autoReply.end_date_required": "Choose an end date.",
+  "autoReply.range_summary_indefinite": "Replies stay on until you turn them off.",
+  "autoReply.range_summary": "Replies run from {start} through {end}.",
+  "autoReply.range_summary_note":
+    "The end date is included. These dates are calendar days in the server's time zone.",
 
   // ── Approval delegation (out-of-office entrust) ──
   "approvalDelegation.title": "Approval delegation",
@@ -3043,6 +3069,7 @@ const en: Record<string, string> = {
   "approvalDelegation.search_placeholder": "Search for a colleague",
   "approvalDelegation.searching": "Searching…",
   "approvalDelegation.change": "Change",
+  "approvalDelegation.change_delegate": "Change delegate",
   "approvalDelegation.start": "Start",
   "approvalDelegation.end": "End",
   "approvalDelegation.save": "Save",
@@ -3052,10 +3079,15 @@ const en: Record<string, string> = {
     "Could not save your approval delegation. Try again.",
   "approvalDelegation.pick_delegate_error":
     "Choose a delegate to receive your approvals.",
-  "approvalDelegation.date_required_error":
-    "Set a start and end time for the delegation.",
+  "approvalDelegation.start_required": "Choose a start time.",
+  "approvalDelegation.end_required": "Choose an end time.",
   "approvalDelegation.date_range_error":
     "The start time must be before the end time.",
+  "approvalDelegation.search_empty":
+    "No one matches {query}. Check the spelling or try another name.",
+  "approvalDelegation.search_failed": "Could not search the directory. Try again.",
+  "approvalDelegation.search_results_count":
+    "{count, plural, one{1 match} other{{count} matches}}",
 
   // ── Onboarding welcome tour ──
   "onboarding.apps.title": "Switch between your apps",

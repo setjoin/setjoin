@@ -1,11 +1,11 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { t, formatDate } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { logger } from '$lib/logger';
-	import { Card, Select, Switch, Button, EmptyState, showToast, Toast, Spinner } from '$lib/components/ui';
+	import { Card, Select, Switch, Button, EmptyState, showToast, Spinner } from '$lib/components/ui';
 	import { imageTrust } from '$lib/stores/imageTrust.svelte';
 	import type { ReceiptPolicy } from '$lib/mail/readReceipt';
 	import { loadSessionStore } from '$lib/stores/session';
@@ -105,19 +105,86 @@
 	// with the message cards, so removes reflect immediately in open threads.
 	let trustError = $state('');
 	let trustSettled = $state(false);
+	let trustLoading = $state(false);
 	let removing = $state<string | null>(null);
+	let trustedBody = $state<HTMLDivElement | undefined>(undefined);
+
+	function isExternalSenderResponse(data: unknown): data is { userEnabled: boolean } {
+		if (typeof data !== 'object' || data === null) return false;
+		return typeof (data as { userEnabled?: unknown }).userEnabled === 'boolean';
+	}
+
+	async function loadExternalSender(signal: AbortSignal | undefined) {
+		if (!signal || signal.aborted || externalSenderRes.pending) return;
+		const data = await externalSenderRes.load({ signal });
+		if (signal.aborted) return;
+		if (isExternalSenderResponse(data)) {
+			externalLabelsEnabled = data.userEnabled;
+			externalLabelsLoaded = true;
+			externalLabelsError = '';
+		} else {
+			externalLabelsLoaded = false;
+			externalLabelsError =
+				externalSenderRes.error || t('privacy.external_labels_load_failed');
+			logger.error(
+				'settings/privacy: invalid or failed external-label preference',
+				externalSenderRes.error || 'malformed payload'
+			);
+		}
+	}
+
+	async function retryExternalLabels() {
+		await loadExternalSender(bootstrapSignal);
+	}
+
+	async function retryTrusted() {
+		const signal = bootstrapSignal;
+		// Fail closed unless the session is proven: retrying here must never issue
+		// the protected trusted-senders GET on an unproven page.
+		if (!signal || signal.aborted || trustLoading) return;
+		trustLoading = true;
+		trustSettled = false;
+		try {
+			// ensureLoaded keeps the cache unloaded on failure and clears its in-flight
+			// guard, so the next Retry genuinely calls the endpoint again.
+			await imageTrust.ensureLoaded();
+		} catch {
+			// The failure is rendered from imageTrust.loaded below; keep the retry visible.
+		} finally {
+			trustLoading = false;
+			if (!signal.aborted) trustSettled = true;
+		}
+		if (signal.aborted) return;
+		await tick();
+		if (signal.aborted) return;
+		if (imageTrust.loaded) trustedBody?.focus();
+		else document.getElementById('trust-retry')?.focus();
+	}
 
 	async function removeTrusted(sender: string) {
+		const signal = bootstrapSignal;
+		if (!signal || signal.aborted || removing) return;
 		trustError = '';
 		removing = sender;
 		try {
-			await imageTrust.remove(sender);
+			await imageTrust.remove(sender, signal);
+			if (signal.aborted) return;
 			showToast(t('privacy.trusted_senders_removed'));
 		} catch (e) {
+			if (signal.aborted) return;
 			trustError = parseError(e).message;
 		} finally {
 			removing = null;
 		}
+		if (signal.aborted) return;
+		await tick();
+		if (signal.aborted) return;
+		const buttons = Array.from(
+			trustedBody?.querySelectorAll<HTMLButtonElement>('[data-trusted-remove]') ?? []
+		);
+		const target =
+			buttons.find((button) => button.dataset.trustedRemove === sender) ?? buttons[0];
+		(target ?? trustedBody)?.focus();
 	}
 
 	const policyOptions = $derived([
@@ -158,27 +225,29 @@
 			imageTrust
 				.ensureLoaded()
 				.catch(() => {})
-				.finally(() => (trustSettled = true));
+				.finally(() => {
+					if (!signal.aborted) trustSettled = true;
+				});
 			await loadNotificationPrefs(signal);
 			if (signal.aborted) {
 				loading = false;
 				return;
 			}
-			const externalData = await externalSenderRes.load({ signal });
+			await loadExternalSender(signal);
 			if (signal.aborted) {
 				loading = false;
 				return;
 			}
-			if (externalData) {
-				externalLabelsEnabled = externalData.userEnabled !== false;
-				externalLabelsLoaded = true;
-			} else if (externalSenderRes.error) {
-				externalLabelsError = externalSenderRes.error;
-				logger.error('settings/privacy: failed to load external-label preference', externalSenderRes.error);
-			}
 			loading = false;
 		},
-		{ onUnproven: () => { loading = false; } }
+		{
+			onUnproven: () => {
+				loading = false;
+				// Settle the trusted-senders card too; otherwise an unproven session
+				// leaves its spinner running with no error or retry.
+				trustSettled = true;
+			}
+		}
 	);
 	onMount(() => () => {
 		prefsRes.cleanup();
@@ -186,26 +255,35 @@
 	});
 
 	async function saveExternalLabels(next: boolean) {
+		const signal = bootstrapSignal;
+		if (!signal || signal.aborted || externalLabelsSaving) return;
 		const prev = externalLabelsEnabled;
 		externalLabelsEnabled = next;
 		externalLabelsSaving = true;
 		externalLabelsError = '';
-		const result = await externalSenderRes.save({
-			url: '/api/settings/external-sender',
-			method: 'PUT',
-			body: { enabled: next },
-			onError: () => t('privacy.external_labels_save_failed'),
-		});
-		if (result.ok) {
-			// Refresh the effective org-toggle ∧ user-toggle capability so open
-			// message cards and compose windows update without a page reload.
-			await loadSessionStore();
-			showToast(t('settings.saved'));
-		} else {
-			externalLabelsEnabled = prev;
-			externalLabelsError = externalSenderRes.saveError || t('privacy.external_labels_save_failed');
+		try {
+			const result = await externalSenderRes.save({
+				url: '/api/settings/external-sender',
+				method: 'PUT',
+				body: { enabled: next },
+				onError: () => t('privacy.external_labels_save_failed'),
+				signal,
+			});
+			if (signal.aborted) return;
+			if (result.ok) {
+				// Refresh the effective org-toggle ∧ user-toggle capability so open
+				// message cards and compose windows update without a page reload.
+				await loadSessionStore();
+				if (signal.aborted) return;
+				showToast(t('settings.saved'));
+			} else {
+				externalLabelsEnabled = prev;
+				externalLabelsError =
+					externalSenderRes.saveError || t('privacy.external_labels_save_failed');
+			}
+		} finally {
+			externalLabelsSaving = false;
 		}
-		externalLabelsSaving = false;
 	}
 
 	async function savePolicy(next: ReceiptPolicy) {
@@ -248,8 +326,13 @@
 			// Surface the backend's authored problem message; fall back to the
 			// page's own display string (never a raw server body).
 			onError: async (res) => {
-				const data = (await res.json().catch(() => ({}))) as { error?: unknown };
-				return typeof data.error === 'string' && data.error ? data.error : t('privacy.save_failed');
+				const data = (await res.json().catch(() => ({}))) as {
+					detail?: unknown;
+					error?: unknown;
+				};
+				if (typeof data.detail === 'string' && data.detail) return data.detail;
+				if (typeof data.error === 'string' && data.error) return data.error;
+				return t('privacy.save_failed');
 			},
 			signal,
 		});
@@ -266,11 +349,11 @@
 </script>
 
 <div class="sj-privacy-page">
-	<h1 class="sj-page-title">{t('settings.title')}</h1>
+	<h1 class="sj-page-title">{t('privacy.page_title')}</h1>
 
 	<Card title={t('privacy.card_title')}>
 		{#if loading}
-			<Spinner />
+			<Spinner label={t('common.loading')} />
 		{:else}
 			<h2 class="sj-section-label">{t('privacy.external_labels_label')}</h2>
 			<p class="sj-section-desc">{t('privacy.external_labels_desc')}</p>
@@ -282,6 +365,17 @@
 			/>
 			{#if externalLabelsError}
 				<p class="sj-error" role="alert">{externalLabelsError}</p>
+				{#if !externalLabelsLoaded}
+					<Button
+						variant="secondary"
+						size="sm"
+						disabled={externalSenderRes.pending}
+						data-testid="external-labels-retry"
+						onclick={retryExternalLabels}
+					>
+						{t('common.retry')}
+					</Button>
+				{/if}
 			{/if}
 
 			<div class="sj-section-divider"></div>
@@ -296,12 +390,14 @@
 					options={policyOptions}
 					value={policy}
 					disabled={!prefsVerified || prefsRes.pending || prefsRes.saving}
+					aria-invalid={error ? 'true' : undefined}
+					aria-describedby={error ? 'sj-read-receipt-policy-error' : undefined}
 					onchange={(e: Event) =>
 						savePolicy((e.currentTarget as HTMLSelectElement).value as ReceiptPolicy)}
 				/>
 			</div>
 			{#if error}
-				<p class="sj-error" role="alert">{error}</p>
+				<p class="sj-error" id="sj-read-receipt-policy-error" role="alert">{error}</p>
 			{/if}
 			{#if !prefsVerified && error}
 				<Button
@@ -317,39 +413,52 @@
 	</Card>
 
 	<Card title={t('privacy.trusted_senders_title')}>
-		<p class="sj-section-desc">{t('privacy.trusted_senders_desc')}</p>
-		{#if !trustSettled && !imageTrust.loaded}
-			<Spinner />
-		{:else if !imageTrust.loaded}
-			<p class="sj-error" role="alert">{t('privacy.trusted_senders_load_failed')}</p>
-		{:else if imageTrust.senders.length === 0}
-			<EmptyState title={t('privacy.trusted_senders_empty')} />
-		{:else}
-			<ul class="sj-trusted-list">
-				{#each imageTrust.senders as row (row.sender)}
-					<li class="sj-trusted-row">
-						<span class="sj-trusted-sender">{row.sender}</span>
-						<span class="sj-trusted-date">{formatDate(row.createdAt)}</span>
-						<Button
-							size="sm"
-							variant="ghost"
-							disabled={removing === row.sender}
-							aria-label={t('privacy.trusted_senders_remove', { sender: row.sender })}
-							onclick={() => removeTrusted(row.sender)}
-						>
-							{t('common.remove')}
-						</Button>
-					</li>
-				{/each}
-			</ul>
-		{/if}
-		{#if trustError}
-			<p class="sj-error" role="alert">{trustError}</p>
-		{/if}
+		<div class="sj-trusted-body" bind:this={trustedBody} tabindex="-1">
+			<p class="sj-section-desc">{t('privacy.trusted_senders_desc')}</p>
+			{#if !trustSettled && !imageTrust.loaded}
+				<Spinner label={t('common.loading')} />
+			{:else if !imageTrust.loaded}
+				<div class="sj-trusted-error">
+					<p class="sj-error" role="alert">{t('privacy.trusted_senders_load_failed')}</p>
+					<Button
+						size="sm"
+						variant="ghost"
+						disabled={trustLoading}
+						id="trust-retry"
+						data-testid="trust-retry"
+						onclick={retryTrusted}
+					>
+						{t('common.retry')}
+					</Button>
+				</div>
+			{:else if imageTrust.senders.length === 0}
+				<EmptyState title={t('privacy.trusted_senders_empty')} />
+			{:else}
+				<ul class="sj-trusted-list">
+					{#each imageTrust.senders as row (row.sender)}
+						<li class="sj-trusted-row">
+							<span class="sj-trusted-sender">{row.sender}</span>
+							<span class="sj-trusted-date">{formatDate(row.createdAt)}</span>
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={removing !== null}
+								data-trusted-remove={row.sender}
+								aria-label={t('privacy.trusted_senders_remove', { sender: row.sender })}
+								onclick={() => removeTrusted(row.sender)}
+							>
+								{t('common.remove')}
+							</Button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			{#if trustError}
+				<p class="sj-error" role="alert">{trustError}</p>
+			{/if}
+		</div>
 	</Card>
 </div>
-
-<Toast />
 
 <style>
 	.sj-privacy-page {
@@ -402,6 +511,17 @@
 		font-size: var(--text-sm);
 		color: var(--danger-fg);
 		margin: 12px 0 0;
+	}
+
+	.sj-trusted-error {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-2);
+	}
+
+	.sj-trusted-body:focus {
+		outline: none;
 	}
 
 	.sj-trusted-list {
