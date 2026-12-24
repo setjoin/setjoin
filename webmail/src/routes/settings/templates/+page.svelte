@@ -22,6 +22,7 @@
 	let baseline = $state<EmailTemplate | null>(null);
 	let saving = $state(false);
 	let formError = $state('');
+	let removedNotice = $state('');
 	let deleting = $state(false);
 	let deleteError = $state('');
 	let switchPrompt = $state<SwitchPrompt | null>(null);
@@ -71,6 +72,7 @@
 		editing = null;
 		baseline = null;
 		formError = '';
+		removedNotice = '';
 	}
 
 	async function restoreFocus(trigger: HTMLElement | null) {
@@ -100,7 +102,15 @@
 			templates = rows;
 			const editingId = editing?.id ?? '';
 			if (editing && editingId !== '' && !rows.some((tpl) => tpl.id === editingId)) {
-				closeEditor();
+				if (dirty) {
+					// The record vanished server-side while the user had unsaved
+					// edits: keep the draft open and warn instead of discarding it.
+					removedNotice = t('templates.removed_while_editing');
+				} else {
+					closeEditor();
+				}
+			} else {
+				removedNotice = '';
 			}
 			loaded = true;
 		} catch {
@@ -137,6 +147,7 @@
 	function beginNew() {
 		editorEpoch += 1;
 		formError = '';
+		removedNotice = '';
 		const draft: EmailTemplate = { id: '', name: '', subject: '', bodyHtml: '' };
 		editing = draft;
 		baseline = { ...draft };
@@ -145,6 +156,7 @@
 	function beginEdit(tpl: EmailTemplate) {
 		editorEpoch += 1;
 		formError = '';
+		removedNotice = '';
 		const draft = { ...tpl };
 		editing = draft;
 		baseline = { ...draft };
@@ -387,6 +399,9 @@
 
 			{#if editing}
 				<div class="sj-tpl-editor">
+					{#if removedNotice}
+						<p class="sj-tpl-warning" role="status">{removedNotice}</p>
+					{/if}
 					<Input label={t('templates.name')} placeholder={t('templates.name_placeholder')} bind:value={editing.name} />
 					<Input label={t('templates.subject')} placeholder={t('templates.subject_placeholder')} bind:value={editing.subject} />
 					<Textarea label={t('templates.body')} rows={6} placeholder={t('templates.body_placeholder')} bind:value={editing.bodyHtml} />
@@ -471,6 +486,7 @@
 	.sj-tpl-id { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-caption); }
 	.sj-tpl-summary { flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--text-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.sj-tpl-editor { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
+	.sj-tpl-warning { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--warning-solid); border-radius: var(--radius-sm); background: var(--warning-bg); color: var(--warning-fg); font-size: var(--text-sm); line-height: var(--leading-normal); overflow-wrap: anywhere; }
 	.sj-tpl-error { font-size: var(--text-sm); color: var(--danger-solid); margin: 0; }
 	.sj-tpl-editor-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
 	.sj-tpl-confirm-record { display: flex; flex-direction: column; gap: var(--space-1); margin: var(--space-3) 0 0; padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--surface-hover); }

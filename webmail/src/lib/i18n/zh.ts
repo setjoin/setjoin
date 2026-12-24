@@ -5092,6 +5092,7 @@ const zh: Record<string, string> = {
   "templates.stay": "继续编辑",
   "templates.unsaved_message": "您有未保存的更改。要继续编辑还是放弃？",
   "templates.unsaved_title": "未保存的更改",
+  "templates.removed_while_editing": "该模板在您编辑时已被移除。您的草稿仍保持打开；请保存以保留您的更改。",
   "common.back": "返回",
   "admin.access_reviews.tab": "访问审查",
   "admin.access_reviews.title": "访问审查",

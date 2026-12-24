@@ -5353,6 +5353,7 @@ const en: Record<string, string> = {
   "templates.stay": "Keep editing",
   "templates.unsaved_message": "You have unsaved changes. Keep editing or discard them?",
   "templates.unsaved_title": "Unsaved changes",
+  "templates.removed_while_editing": "This template was removed while you were editing. Your draft is still open; save it to keep your changes.",
   "common.back": "Back",
   "admin.access_reviews.tab": "Access reviews",
   "admin.access_reviews.title": "Access reviews",

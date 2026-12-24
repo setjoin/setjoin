@@ -75,6 +75,10 @@
 		return editing.alias_email !== originalAlias || editing.signature_text !== originalText;
 	}
 
+	function draftSnapshot(s: { alias_email: string; signature_text: string }): string {
+		return JSON.stringify({ alias_email: s.alias_email, signature_text: s.signature_text });
+	}
+
 	function startNew() {
 		editorEpoch += 1;
 		editing = { id: 0, alias_email: '', signature_html: '', signature_text: '', default_for: 'none' };
@@ -186,6 +190,8 @@
 			default_for: role,
 		};
 		const epoch = editorEpoch;
+		const submittedSnapshot = draftSnapshot(editing);
+		const submittedText = editing.signature_text;
 		editError = '';
 		const result = await sigsRes.save({
 			url: '/api/settings/signatures', method: 'PUT', body,
@@ -193,9 +199,21 @@
 		if (disposed) return;
 		if (epoch !== editorEpoch) return;
 		if (result.ok) {
-			clearDraft();
+			const unchanged = editing !== null && draftSnapshot(editing) === submittedSnapshot;
+			if (unchanged) {
+				clearDraft();
+			} else if (editing) {
+				// Edits made after submission win: keep the newer draft dirty
+				// against the snapshot the server just stored.
+				originalAlias = alias;
+				originalText = submittedText;
+			}
 			await load();
 			if (disposed) return;
+			if (editing && !unchanged) {
+				const savedRow = sigs.find((s) => s.alias_email.trim() === alias);
+				if (savedRow) editing.id = savedRow.id;
+			}
 			if (!sigsRes.error) showToast(t('settings.signatures.saved'));
 		} else {
 			editError = t('settings.signatures.saveError');
@@ -355,8 +373,10 @@
 
 			{#if proven && editing}
 				<div class="sj-sig-editor">
-					<Input label={t('settings.signatures.alias')} bind:value={editing.alias_email} />
-					<Textarea label={t('settings.signatures.body')} rows={4} bind:value={editing.signature_text} />
+					<fieldset class="sj-sig-editor-fields" disabled={sigsRes.saving || deleting}>
+						<Input label={t('settings.signatures.alias')} bind:value={editing.alias_email} />
+						<Textarea label={t('settings.signatures.body')} rows={4} bind:value={editing.signature_text} />
+					</fieldset>
 					<p class="sj-sig-hint">{t('settings.signatures.textReplacesFormatting')}</p>
 					{#if editError}
 						<p class="sj-sig-error" role="alert">{editError}</p>
@@ -417,6 +437,7 @@
 	.sj-sig-loading { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
 	.sj-sig-empty { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
 	.sj-sig-editor { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
+	.sj-sig-editor-fields { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--space-3); }
 	.sj-sig-editor-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
 	.sj-sig-hint { margin: 0; font-size: var(--text-xs); line-height: var(--leading-normal); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 	.sj-sig-error { margin: 0; font-size: var(--text-sm); line-height: var(--leading-normal); color: var(--danger-solid); white-space: pre-wrap; overflow-wrap: anywhere; }

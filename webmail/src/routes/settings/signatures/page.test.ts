@@ -543,6 +543,203 @@ describe('Signatures settings card (Task 3)', () => {
 			expect(body.default_for).toBe('new');
 		});
 	});
+
+	it('persists all four new/reply default combinations across reloads', async () => {
+		type Role = 'new' | 'reply' | 'both' | 'none';
+		type Row = {
+			id: number;
+			alias_email: string;
+			signature_html: string;
+			signature_text: string;
+			default_for: Role;
+			is_default: boolean;
+		};
+		let rows: Row[] = [{
+			id: 1,
+			alias_email: 'me@corp.test',
+			signature_html: '<p>Best, Me</p>',
+			signature_text: 'Best, Me',
+			default_for: 'none',
+			is_default: false,
+		}];
+		const puts: Array<Record<string, unknown>> = [];
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rows.map((r) => ({ ...r })), text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT') {
+				const body = JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>;
+				puts.push(body);
+				const role = String(body.default_for) as Role;
+				const isDefault = body.is_default === 'true' || body.is_default === true;
+				rows = rows.map((r) => r.alias_email === body.alias_email ? {
+					...r,
+					signature_html: String(body.signature_html),
+					signature_text: String(body.signature_text),
+					default_for: role,
+					is_default: isDefault,
+				} : r);
+				return Promise.resolve({ ok: true, status: 204, json: async () => ({}), text: async () => '' });
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => expect(screen.getByTestId('sig-default-new-1')).toBeInTheDocument());
+
+		const state = () => {
+			const row = rows.find((r) => r.id === 1)!;
+			return {
+				is_default_new: row.default_for === 'new' || row.default_for === 'both',
+				is_default_reply: row.default_for === 'reply' || row.default_for === 'both',
+				role: row.default_for,
+				is_default: row.is_default,
+			};
+		};
+		const steps: Array<{
+			target: 'new' | 'reply';
+			newOn: boolean;
+			replyOn: boolean;
+			role: Role;
+			isDefault: boolean;
+		}> = [
+			{ target: 'new', newOn: true, replyOn: false, role: 'new', isDefault: true }, // (true, false)
+			{ target: 'reply', newOn: true, replyOn: true, role: 'both', isDefault: true }, // (true, true)
+			{ target: 'new', newOn: false, replyOn: true, role: 'reply', isDefault: false }, // (false, true)
+			{ target: 'reply', newOn: false, replyOn: false, role: 'none', isDefault: false }, // (false, false)
+		];
+		for (const [index, step] of steps.entries()) {
+			await fireEvent.click(screen.getByTestId(`sig-default-${step.target}-1`));
+			await waitFor(() => expect(puts).toHaveLength(index + 1));
+			expect(puts[index]).toMatchObject({
+				alias_email: 'me@corp.test',
+				default_for: step.role,
+				is_default: step.isDefault ? 'true' : 'false',
+			});
+			await waitFor(() => {
+				expect(state()).toEqual({
+					is_default_new: step.newOn,
+					is_default_reply: step.replyOn,
+					role: step.role,
+					is_default: step.isDefault,
+				});
+				expect((screen.getByTestId('sig-default-new-1') as HTMLInputElement).checked).toBe(step.newOn);
+				expect((screen.getByTestId('sig-default-reply-1') as HTMLInputElement).checked).toBe(step.replyOn);
+			});
+		}
+		expect(state()).toEqual({
+			is_default_new: false,
+			is_default_reply: false,
+			role: 'none',
+			is_default: false,
+		});
+		expect(screen.getByTestId('sig-default-new-1')).not.toBeChecked();
+		expect(screen.getByTestId('sig-default-reply-1')).not.toBeChecked();
+	});
+
+	it('disables signature fields during PUT and preserves edits made after submission', async () => {
+		let resolvePut!: (value: Response) => void;
+		const putPending = new Promise<Response>((resolve) => { resolvePut = resolve; });
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => SIGS.map((s) => ({ ...s })), text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT') return putPending;
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => expect(screen.getByTestId('sig-default-new-1')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		const aliasInput = screen.getByLabelText('Alias') as HTMLInputElement;
+		const bodyInput = screen.getByLabelText('Signature') as HTMLTextAreaElement;
+		await fireEvent.input(bodyInput, { target: { value: 'Submitted text' } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() =>
+			expect(fetchMock.mock.calls.some(([u, i]) =>
+				u === '/api/settings/signatures' && (i as RequestInit | undefined)?.method === 'PUT')).toBe(true)
+		);
+
+		const fieldset = aliasInput.closest('fieldset');
+		expect(fieldset).not.toBeNull();
+		expect(fieldset).toBeDisabled();
+		expect(aliasInput).toBeDisabled();
+		expect(bodyInput).toBeDisabled();
+		expect(screen.getByTestId('sig-save-btn')).toBeDisabled();
+		expect(screen.getByRole('button', { name: /^cancel$/i })).toBeDisabled();
+
+		// Simulate a newer edit arriving after submission while the PUT is pending.
+		fieldset!.removeAttribute('disabled');
+		await fireEvent.input(bodyInput, { target: { value: 'Newer edit' } });
+
+		resolvePut(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+		await waitFor(() =>
+			expect(toasts.find((item) => item.message === t('settings.signatures.saved'))).toBeDefined()
+		);
+		expect((screen.getByLabelText('Signature') as HTMLTextAreaElement).value).toBe('Newer edit');
+		expect(screen.getByTestId('sig-save-btn')).toBeEnabled();
+
+		// The newer draft is still dirty against the submitted snapshot.
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[1]);
+		const discard = await screen.findByRole('dialog', { name: t('settings.signatures.discardTitle') });
+		expect(discard).toBeInTheDocument();
+	});
+
+	it('updates the draft id for a new signature after post-submit edits survive the save', async () => {
+		let rows = SIGS.map((s) => ({ ...s }));
+		let resolvePut!: (value: Response) => void;
+		const putPending = new Promise<Response>((resolve) => { resolvePut = resolve; });
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rows.map((r) => ({ ...r })), text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT') {
+				const body = JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>;
+				rows = [
+					...rows.filter((r) => r.alias_email !== body.alias_email),
+					{
+						id: 3,
+						alias_email: String(body.alias_email),
+						signature_html: String(body.signature_html),
+						signature_text: String(body.signature_text),
+						default_for: 'none' as const,
+					},
+				];
+				return putPending;
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => expect(screen.getByTestId('sig-new-btn')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('sig-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Alias'), { target: { value: 'new@corp.test' } });
+		const bodyInput = screen.getByLabelText('Signature') as HTMLTextAreaElement;
+		await fireEvent.input(bodyInput, { target: { value: 'Initial text' } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() =>
+			expect(fetchMock.mock.calls.some(([u, i]) =>
+				u === '/api/settings/signatures' && (i as RequestInit | undefined)?.method === 'PUT')).toBe(true)
+		);
+
+		const fieldset = screen.getByLabelText('Alias').closest('fieldset');
+		expect(fieldset).not.toBeNull();
+		fieldset!.removeAttribute('disabled');
+		await fireEvent.input(bodyInput, { target: { value: 'Newer text' } });
+
+		resolvePut(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+		await waitFor(() =>
+			expect(toasts.find((item) => item.message === t('settings.signatures.saved'))).toBeDefined()
+		);
+		expect((screen.getByLabelText('Signature') as HTMLTextAreaElement).value).toBe('Newer text');
+		expect(screen.getByLabelText('Alias')).toHaveValue('new@corp.test');
+
+		// The saved row's id now identifies the open dirty draft, so deleting that
+		// row guards the unsaved newer edits instead of discarding them silently.
+		await fireEvent.click(await screen.findByTestId('sig-delete-3'));
+		const discard = await screen.findByRole('dialog', { name: t('settings.signatures.discardTitle') });
+		expect(discard).toBeInTheDocument();
+	});
 });
 
 // ── WP5: the page loads/saves through the settings-resource composable and

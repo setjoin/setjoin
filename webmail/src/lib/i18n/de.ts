@@ -5499,6 +5499,7 @@ const de: Record<string, string> = {
   "templates.stay": "Weiter bearbeiten",
   "templates.unsaved_message": "Sie haben nicht gespeicherte Änderungen. Weiter bearbeiten oder verwerfen?",
   "templates.unsaved_title": "Nicht gespeicherte Änderungen",
+  "templates.removed_while_editing": "Diese Vorlage wurde während Ihrer Bearbeitung entfernt. Ihr Entwurf bleibt offen; speichern Sie ihn, um Ihre Änderungen zu behalten.",
   "common.back": "Zurück",
   "admin.access_reviews.tab": "Zugriffsüberprüfungen",
   "admin.access_reviews.title": "Zugriffsüberprüfungen",
