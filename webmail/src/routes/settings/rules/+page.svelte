@@ -468,12 +468,13 @@
 	async function confirmDelete() {
 		const pending = deletePrompt;
 		if (!pending || saving) return;
+		const { signal } = active;
 		deleteError = '';
 		const ok = await persist(
 			() => deleteRule(pending.rule.id),
 			() => showToast(t('rules.deleted'))
 		);
-		if (active.signal.aborted) return;
+		if (signal.aborted) return;
 		if (ok) {
 			deletePrompt = null;
 			await focusAfterDelete(pending.trigger);

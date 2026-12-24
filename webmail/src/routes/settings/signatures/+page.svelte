@@ -33,12 +33,14 @@
 	let deleting = $state(false);
 	let deleteTrigger: HTMLElement | null = null;
 	let pendingDraft = $state<DraftIntent | null>(null);
+	let disposed = false;
 
 	async function load(signal?: AbortSignal) {
+		if (disposed) return;
 		const seq = ++loadSeq;
 		loading = true;
 		const result = await sigsRes.load(signal ? { signal } : undefined);
-		if (seq !== loadSeq) return;
+		if (disposed || seq !== loadSeq) return;
 		loading = false;
 		if (result === null && sigsRes.error && !signal?.aborted) {
 			showToast(t('settings.signatures.loadError'));
@@ -56,7 +58,10 @@
 		},
 		{ onUnproven: () => { proven = false; loading = false; } }
 	);
-	onMount(() => () => sigsRes.cleanup());
+	onMount(() => () => {
+		disposed = true;
+		sigsRes.cleanup();
+	});
 
 	function retry() {
 		if (!proven) return;
@@ -155,12 +160,14 @@
 		const result = await sigsRes.save({
 			url: '/api/settings/signatures', method: 'PUT', body,
 		});
+		if (disposed) return;
 		if (result.ok) {
 			editing = null;
 			originalAlias = '';
 			originalText = '';
 			await load();
-			showToast(t('settings.signatures.saved'));
+			if (disposed) return;
+			if (!sigsRes.error) showToast(t('settings.signatures.saved'));
 		} else {
 			editError = t('settings.signatures.saveError');
 			showToast(t('settings.signatures.saveError'));
@@ -225,6 +232,7 @@
 		const result = await sigsRes.save({
 			url: `/api/settings/signatures/${target.id}`, method: 'DELETE',
 		});
+		if (disposed) return;
 		deleting = false;
 		if (result.ok) {
 			if (editing?.id === target.id) {
@@ -235,8 +243,12 @@
 			deleteTarget = null;
 			deleteTrigger = null;
 			await load();
+			if (disposed) return;
 			await tick();
-			document.querySelector<HTMLElement>('[data-testid="sig-new-btn"]')?.focus();
+			if (disposed) return;
+			document.querySelector<HTMLElement>(
+				sigsRes.error ? '[data-testid="sig-retry-btn"]' : '[data-testid="sig-new-btn"]'
+			)?.focus();
 		} else {
 			deleteError = t('settings.signatures.deleteError');
 			showToast(t('settings.signatures.deleteError'));

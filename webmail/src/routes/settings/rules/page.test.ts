@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/sve
 import { Toast, toasts, clearToasts } from '$lib/components/ui';
 import { EdgeProblemError } from '$lib/edge/client';
 import { t } from '$lib/i18n';
+import { user } from '$lib/stores/auth';
 
 const api = vi.hoisted(() => ({
 	listRules: vi.fn(),
@@ -59,6 +60,7 @@ describe('/settings/rules', () => {
 
 	afterEach(() => {
 		clearToasts();
+		user.set(null);
 		vi.useRealTimers();
 		vi.unstubAllGlobals();
 	});
@@ -291,6 +293,78 @@ describe('/settings/rules', () => {
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(screen.queryByText(sampleRule.name)).not.toBeInTheDocument();
 		expect(api.createRule).not.toHaveBeenCalled();
+	});
+
+	it('bails out of an in-flight confirmed delete after an account switch without clearing the new account dialog or stealing focus', async () => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		const nextAccountRule = { ...sampleRule, id: 9, name: 'Next account rule', actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		let resolveDelete!: () => void;
+		api.deleteRule.mockReturnValueOnce(new Promise<void>((resolve) => { resolveDelete = resolve; }));
+		api.listRules
+			.mockResolvedValueOnce([forwardRule])
+			.mockResolvedValueOnce([nextAccountRule]);
+		api.updateRule.mockRejectedValueOnce(new Error('503'));
+		render(RulesPage);
+		await screen.findByText(forwardRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const firstDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(firstDialog).getByRole('button', { name: t('rules.delete') }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+
+		user.set({ email: 'bob@example.test', userId: 2, isAdmin: false, hasMailbox: true });
+		await screen.findByText(nextAccountRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const nextDialog = await screen.findByRole('dialog');
+		await fireEvent.click(screen.getByRole('switch', { name: nextAccountRule.name }));
+		await screen.findByTestId('rules-retry-btn');
+		expect(nextDialog).toBeInTheDocument();
+		const cancel = within(nextDialog).getByTestId('rule-delete-cancel-btn');
+		cancel.focus();
+		expect(cancel).toHaveFocus();
+
+		resolveDelete();
+		await new Promise((r) => setTimeout(r, 0));
+		expect(screen.getByRole('dialog')).toBe(nextDialog);
+		expect(cancel).toHaveFocus();
+	});
+
+	it('preserves the new account delete error when an old account delete settles after switching', async () => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		const nextAccountRule = { ...sampleRule, id: 9, name: 'Next account rule', actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		let resolveDelete!: () => void;
+		api.deleteRule
+			.mockReturnValueOnce(new Promise<void>((resolve) => { resolveDelete = resolve; }))
+			.mockRejectedValueOnce(new EdgeProblemError({ status: 409, title: 'Conflict', detail: 'Rule changed; reload and try again.' }));
+		api.listRules
+			.mockResolvedValueOnce([forwardRule])
+			.mockResolvedValueOnce([nextAccountRule])
+			.mockResolvedValueOnce([nextAccountRule]);
+		render(RulesPage);
+		await screen.findByText(forwardRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const firstDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(firstDialog).getByRole('button', { name: t('rules.delete') }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+
+		user.set({ email: 'bob@example.test', userId: 2, isAdmin: false, hasMailbox: true });
+		await screen.findByText(nextAccountRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const nextDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(nextDialog).getByRole('button', { name: t('rules.delete') }));
+		const nextError = await within(nextDialog).findByRole('alert');
+		expect(nextError).toHaveTextContent('Rule changed; reload and try again.');
+		await fireEvent.click(screen.getByRole('switch', { name: nextAccountRule.name }));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(9, { enabled: false }));
+		await waitFor(() => expect(screen.getByText(nextAccountRule.name)).toBeInTheDocument());
+		const cancel = within(nextDialog).getByTestId('rule-delete-cancel-btn');
+		cancel.focus();
+		expect(cancel).toHaveFocus();
+
+		resolveDelete();
+		await new Promise((r) => setTimeout(r, 0));
+		expect(screen.getByRole('dialog')).toBe(nextDialog);
+		expect(within(nextDialog).getByRole('alert')).toHaveTextContent('Rule changed; reload and try again.');
+		expect(cancel).toHaveFocus();
 	});
 
 	it.each([

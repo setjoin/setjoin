@@ -196,6 +196,118 @@ describe('Signatures settings card (Task 3)', () => {
 		await waitFor(() => expect(screen.getByTestId('sig-new-btn')).toHaveFocus());
 	});
 
+	it('moves focus to the retry button when the post-delete reload fails', async () => {
+		let listReads = 0;
+		vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET') {
+				listReads += 1;
+				if (listReads === 1)
+					return Promise.resolve({ ok: true, status: 200, json: async () => SIGS, text: async () => '' });
+				return Promise.resolve({ ok: false, status: 503, json: async () => ({}), text: async () => '' });
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		}));
+		render(SignaturesPage);
+		await fireEvent.click(await screen.findByTestId('sig-delete-2'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		const retry = await screen.findByTestId('sig-retry-btn');
+		await waitFor(() => expect(retry).toHaveFocus());
+		expect(screen.queryByTestId('sig-new-btn')).not.toBeInTheDocument();
+	});
+
+	it('does not start a follow-up list load or toast when unmounted during save', async () => {
+		let resolvePut!: (value: Response) => void;
+		const putPending = new Promise<Response>((resolve) => { resolvePut = resolve; });
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => SIGS, text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT')
+				return putPending;
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const { unmount } = render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-new-btn'));
+		await fireEvent.click(screen.getByTestId('sig-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Alias'), { target: { value: 'new@corp.test' } });
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Cheers' } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() => {
+			expect(fetchMock.mock.calls.some(([u, i]) =>
+				u === '/api/settings/signatures' && (i as RequestInit | undefined)?.method === 'PUT')).toBe(true);
+		});
+		const listReadsBefore = fetchMock.mock.calls.filter(([u, i]) =>
+			u === '/api/settings/signatures-list' && ((i as RequestInit | undefined)?.method ?? 'GET') === 'GET').length;
+		expect(listReadsBefore).toBe(1);
+
+		unmount();
+		resolvePut({ ok: true, status: 200, json: async () => ({}), text: async () => '' } as Response);
+		await new Promise((r) => setTimeout(r, 0));
+		const listReadsAfter = fetchMock.mock.calls.filter(([u, i]) =>
+			u === '/api/settings/signatures-list' && ((i as RequestInit | undefined)?.method ?? 'GET') === 'GET').length;
+		expect(listReadsAfter).toBe(1);
+		expect(toasts.find((item) => item.message === t('settings.signatures.saved'))).toBeUndefined();
+		expect(toasts.find((item) => item.message === t('settings.signatures.saveError'))).toBeUndefined();
+	});
+
+	it('does not reload or announce an error when unmounted during a confirmed delete', async () => {
+		let resolveDelete!: (value: Response) => void;
+		const deletePending = new Promise<Response>((resolve) => { resolveDelete = resolve; });
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => SIGS, text: async () => '' });
+			if (url === '/api/settings/signatures/2' && method === 'DELETE')
+				return deletePending;
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const { unmount } = render(SignaturesPage);
+		await fireEvent.click(await screen.findByTestId('sig-delete-2'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+		await waitFor(() => {
+			expect(fetchMock.mock.calls.some(([u, i]) =>
+				u === '/api/settings/signatures/2' && (i as RequestInit | undefined)?.method === 'DELETE')).toBe(true);
+		});
+
+		unmount();
+		resolveDelete({ ok: true, status: 200, json: async () => ({}), text: async () => '' } as Response);
+		await new Promise((r) => setTimeout(r, 0));
+		expect(fetchMock.mock.calls.filter(([u, i]) =>
+			u === '/api/settings/signatures-list' && ((i as RequestInit | undefined)?.method ?? 'GET') === 'GET')).toHaveLength(1);
+		expect(toasts.find((item) => item.message === t('settings.signatures.deleteError'))).toBeUndefined();
+	});
+
+	it('does not emit the saved toast when the post-save list reload fails', async () => {
+		let listReads = 0;
+		vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET') {
+				listReads += 1;
+				if (listReads === 1)
+					return Promise.resolve({ ok: true, status: 200, json: async () => SIGS, text: async () => '' });
+				return Promise.resolve({ ok: false, status: 503, json: async () => ({}), text: async () => '' });
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		}));
+		render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-new-btn'));
+		await fireEvent.click(screen.getByTestId('sig-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Alias'), { target: { value: 'new@corp.test' } });
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Cheers' } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() =>
+			expect(toasts.find((item) => item.message === t('settings.signatures.loadError'))).toBeDefined()
+		);
+		expect(toasts.find((item) => item.message === t('settings.signatures.saved'))).toBeUndefined();
+		expect(await screen.findByTestId('sig-retry-btn')).toBeInTheDocument();
+	});
+
 	it('flips the new-mail default via PUT when a radio is clicked', async () => {
 		render(SignaturesPage);
 		await waitFor(() => screen.getByTestId('sig-default-new-2'));

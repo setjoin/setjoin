@@ -42,6 +42,7 @@
 	let pendingTrigger: HTMLElement | null = null;
 	let verifyTarget: QuickStep | null = null;
 	let loadSeq = 0;
+	let editorEpoch = 0;
 	let disposed = false;
 
 	function cloneActions(actions: QuickStepAction[]): QuickStepAction[] {
@@ -124,6 +125,7 @@
 	}
 
 	function setEditing(next: QuickStep) {
+		editorEpoch += 1;
 		formError = '';
 		editing = next;
 		draftBaseline = serializeDraft(next);
@@ -141,6 +143,7 @@
 		setEditing(cloneStep(s));
 	}
 	function requestNew(e: MouseEvent) {
+		if (saving) return;
 		if (editing && serializeDraft(editing) !== draftBaseline) {
 			pendingTrigger = e.currentTarget as HTMLElement;
 			pendingIntent = { kind: 'new' };
@@ -149,6 +152,7 @@
 		startNew();
 	}
 	function requestEdit(s: QuickStep, e: MouseEvent) {
+		if (saving) return;
 		if (editing && serializeDraft(editing) !== draftBaseline) {
 			pendingTrigger = e.currentTarget as HTMLElement;
 			pendingIntent = { kind: 'edit', step: s };
@@ -173,6 +177,7 @@
 		pendingTrigger = null;
 	}
 	function cancel() {
+		editorEpoch += 1;
 		editing = null;
 		draftBaseline = '';
 		formError = '';
@@ -269,6 +274,7 @@
 			formError = actionError;
 			return;
 		}
+		const epoch = editorEpoch;
 		const draftId = editing.id;
 		saving = true;
 		try {
@@ -278,6 +284,7 @@
 				icon: editing.icon || 'Zap',
 				actions: editing.actions,
 			});
+			if (disposed || epoch !== editorEpoch) return;
 			if (!draftId && (typeof savedId !== 'string' || !savedId.trim())) {
 				formError = t('quickSteps.save_failed', { name });
 				return;
@@ -285,16 +292,18 @@
 			editing = null;
 			draftBaseline = '';
 			const refreshed = await refreshAfterChange();
+			if (disposed) return;
 			if (refreshed) showToast(t('quickSteps.saved', { name }));
 		} catch {
+			if (disposed || epoch !== editorEpoch) return;
 			formError = t('quickSteps.save_failed', { name });
 		} finally {
-			saving = false;
+			if (!disposed) saving = false;
 		}
 	}
 
 	function openDelete(s: QuickStep, e: MouseEvent) {
-		if (deletingId) return;
+		if (saving || deletingId) return;
 		deleteTarget = s;
 		deleteTrigger = e.currentTarget as HTMLElement;
 		deleteError = '';
@@ -352,7 +361,7 @@
 <div class="sj-qs-page">
 	<Card title={t('quickSteps.title')}>
 		{#snippet actions()}
-			<Button size="sm" variant="primary" data-testid="qs-new-btn" onclick={requestNew}>
+			<Button size="sm" variant="primary" data-testid="qs-new-btn" disabled={saving} onclick={requestNew}>
 				<Icon name="Plus" size={14} />{t('quickSteps.new')}
 			</Button>
 		{/snippet}
@@ -396,7 +405,7 @@
 									<Button
 										size="sm"
 										variant="ghost"
-										disabled={deletingId !== null}
+										disabled={saving || deletingId !== null}
 										onclick={(e) => requestEdit(s, e)}
 									>
 										{t('quickSteps.edit')}
@@ -405,7 +414,7 @@
 										size="sm"
 										variant="ghost"
 										data-testid={`qs-delete-${s.id}`}
-										disabled={deletingId !== null}
+										disabled={saving || deletingId !== null}
 										aria-label={deleteLabel(s)}
 										onclick={(e) => openDelete(s, e)}
 									>

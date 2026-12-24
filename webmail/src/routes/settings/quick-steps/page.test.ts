@@ -356,6 +356,83 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => expect(screen.queryByTestId('qs-save-btn')).not.toBeInTheDocument());
 	});
 
+	it('disables and guards new, edit, and delete actions while a save is pending', async () => {
+		let resolveSave!: (id: string) => void;
+		saveQuickStep.mockReturnValueOnce(new Promise<string>((resolve) => {
+			resolveSave = resolve;
+		}));
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Slow save' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+
+		const newBtn = screen.getByTestId('qs-new-btn');
+		const editBtn = screen.getAllByRole('button', { name: /edit/i })[0];
+		const deleteBtn = screen.getByTestId('qs-delete-2');
+		expect(newBtn).toBeDisabled();
+		expect(editBtn).toBeDisabled();
+		expect(deleteBtn).toBeDisabled();
+
+		// Guard the handlers too: even a direct invocation must not replace the draft.
+		newBtn.removeAttribute('disabled');
+		await fireEvent.click(newBtn);
+		expect(screen.getByLabelText('Name')).toHaveValue('Slow save');
+		editBtn.removeAttribute('disabled');
+		await fireEvent.click(editBtn);
+		expect(screen.getByLabelText('Name')).toHaveValue('Slow save');
+		deleteBtn.removeAttribute('disabled');
+		await fireEvent.click(deleteBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+		resolveSave('99');
+		await waitFor(() => expect(screen.queryByTestId('qs-save-btn')).not.toBeInTheDocument());
+	});
+
+	it('does not wipe a newly opened draft when an in-flight save completes', async () => {
+		let resolveSave!: (id: string) => void;
+		saveQuickStep.mockReturnValueOnce(new Promise<string>((resolve) => {
+			resolveSave = resolve;
+		}));
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Save me' } });
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[1]);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('quickSteps.discard_changes') }));
+		await waitFor(() => expect(screen.getByLabelText('Name')).toHaveValue('To team'));
+
+		resolveSave('99');
+		await new Promise((r) => setTimeout(r, 0));
+		expect(screen.getByLabelText('Name')).toHaveValue('To team');
+		expect(listQuickSteps).toHaveBeenCalledTimes(1);
+		expect(toasts.find((item) => item.message === t('quickSteps.saved', { name: 'Save me' }))).toBeUndefined();
+	});
+
+	it('does not refresh the list after unmount while saveQuickStep is pending', async () => {
+		let resolveSave!: (id: string) => void;
+		saveQuickStep.mockReturnValueOnce(new Promise<string>((resolve) => {
+			resolveSave = resolve;
+		}));
+		const { unmount } = render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Archive it' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+		expect(listQuickSteps).toHaveBeenCalledTimes(1);
+
+		unmount();
+		resolveSave('99');
+		await new Promise((r) => setTimeout(r, 0));
+		expect(listQuickSteps).toHaveBeenCalledTimes(1);
+		expect(toasts.find((item) => item.message === t('quickSteps.saved', { name: 'Archive it' }))).toBeUndefined();
+	});
+
 	it('shows each quick step action target in its row', async () => {
 		render(QuickStepsPage);
 		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
