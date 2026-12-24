@@ -125,6 +125,41 @@ describe('parseError', () => {
 		expect(deGeneric).not.toBe('Something went wrong');
 		expect(deProblem).not.toBe('Request failed');
 	});
+
+	it('trims 4xx detail and falls back when detail/title are missing or blank', async () => {
+		const trimmed = new Response(JSON.stringify({ detail: '  Password is too weak  ' }), { status: 400 });
+		await expect(
+			problemDetail(trimmed, 'Fallback'),
+		).resolves.toBe('Password is too weak');
+
+		const titleFallback = new Response(
+			JSON.stringify({ detail: '   ', title: '  Invalid template  ' }),
+			{ status: 400 },
+		);
+		await expect(problemDetail(titleFallback)).resolves.toBe('Invalid template');
+
+		const blank = new Response(JSON.stringify({ detail: '\t\n', title: '  ' }), { status: 422 });
+		await expect(problemDetail(blank, '  Custom fallback  ')).resolves.toBe('Custom fallback');
+
+		const noFallback = new Response(JSON.stringify({ detail: '   ' }), { status: 400 });
+		await expect(problemDetail(noFallback)).resolves.toBe('Request failed');
+	});
+
+	it('never echoes 5xx detail/title from a problem response', async () => {
+		for (const [status, detail] of [
+			[500, 'database error'],
+			[503, 'password hashing failed'],
+		] as const) {
+			const res = new Response(
+				JSON.stringify({ title: 'Internal Server Error', detail }),
+				{ status },
+			);
+			const message = await problemDetail(res);
+			expect(message).toBe('Request failed');
+			expect(message).not.toContain(detail);
+			expect(message).not.toContain('Internal Server Error');
+		}
+	});
 });
 
 describe('extractSafeErrorDetails', () => {
