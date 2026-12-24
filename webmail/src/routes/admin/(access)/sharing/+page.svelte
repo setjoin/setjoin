@@ -345,7 +345,6 @@
 	}
 </script>
 
-<svelte:head><title>{t('admin.sharing.title')} · setjoin</title></svelte:head>
 
 <div class="shc-page">
 	<div class="shc-header">

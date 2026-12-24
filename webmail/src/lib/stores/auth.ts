@@ -10,6 +10,7 @@ import {
 } from '$lib/offline/personalSession';
 import type { ConsoleId } from '$lib/admin/consoles';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs, onRecoveredAccessTokenRotation } from '$lib/auth/dpop';
+import { clearPendingLoginReturnTo } from '$lib/auth/returnTo';
 import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/utils/base64url';
 import { disconnect } from '$lib/jmap/websocket';
 import { resetJmapAuthContext } from '$lib/jmap/client';
@@ -1099,9 +1100,28 @@ export async function logout(): Promise<void> {
 			authResolution.set({ state: 'anonymous', attempt, status: 401 });
 			authInitializing.set(false);
 			impersonating.set(false);
+			clearPendingLoginReturnTo();
 			logger.log('logout: auth state reset');
 		}
 	}
+}
+
+/**
+ * Drop local authentication state after a confirmed 401 so navigating to the
+ * login route cannot be bounced straight back to the protected returnTo target
+ * by the authenticated shell. Draft recovery snapshots intentionally survive:
+ * they are keyed to the signed-out owner and offered again after re-login.
+ */
+export function clearLocalAuthSession(): void {
+	const attempt = ++authAttempt;
+	checkAuthController?.abort();
+	checkAuthController = null;
+	teardownAuthSession();
+	user.set(null);
+	authenticated.set(false);
+	authResolution.set({ state: 'anonymous', attempt, status: 401 });
+	authInitializing.set(false);
+	impersonating.set(false);
 }
 
 export async function impersonateUser(userId: number): Promise<string> {

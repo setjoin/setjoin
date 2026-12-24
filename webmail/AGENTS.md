@@ -18,7 +18,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [TypeScript](DOX.md#typescript)
   - [Accessibility](DOX.md#accessibility) covers visible filter labels, status text and forced colors.
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
-  - [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui) and [input descriptions](src/lib/components/ui/DOX.md#forms)
+  - [Keyboard and touch](DOX.md#accessibility), [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui) and [input descriptions](src/lib/components/ui/DOX.md#forms)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
   - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
@@ -37,13 +37,13 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte) and [draft exit checks](e2e/DOX.md#inbox-and-draft-checks-902)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) covers local time, [directory availability](../server/crates/domains/jmap/DOX.md#personal-calendar-availability), session changes, narrow controls, partial saves, agenda printing, [picker regression](e2e/DOX.md#calendar-availability) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — initial address book selection, contact editing, merge and deletion receipts
-  - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — create confirmation, board refresh and restore copy
+  - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — scope filters, editor guards, confirmed reads, exact receipts and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)
-  - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — supported requests, decision outcomes and mail delivery references
+  - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — request drafts, queue checks, decision receipts and mail delivery references
   - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1)
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
-  - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only)
+  - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only) — verified DM participants and channel membership
   - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording) — joining by link, checking creation receipts and leaving the public wait
   - [Apps launcher](DOX.md#apps-launcher-srcroutesappspagesvelte) — current capabilities, retry and guest limits
   - [Installation and restricted devices](DOX.md#installation-and-restricted-devices) — platform choices, contact and reference feedback
@@ -60,4 +60,4 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - [5. Work Guidance](DOX.md#5-work-guidance)
   - [Architecture review (2026-06-19) — decisions & deferred candidates](DOX.md#architecture-review-2026-06-19--decisions--deferred-candidates)
 - [6. Verification](DOX.md#6-verification)
-- [7. Child DOX Index](DOX.md#7-child-dox-index) — keyboard regions, approval workflows and browser evidence
+- [7. Child DOX Index](DOX.md#7-child-dox-index) — keyboard regions, approval workflows, [team actions](e2e/DOX.md#team-actions-901) and browser evidence

@@ -8,6 +8,7 @@
 	import { RemindersStore } from '$lib/stores/reminders.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, REMINDERS_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
+	import { offline } from '$lib/offline/state.svelte';
 	import type { Reminder } from '$lib/jmap/client';
 
 	const store = new RemindersStore();
@@ -41,9 +42,64 @@
 			default: return 'BellRing';
 		}
 	}
+
+	// One persistent polite region: the first non-empty load announces the
+	// current set once, later loads announce only keys not seen before, and a
+	// same-key refresh never rewrites the region (so it is not read twice).
+	let liveAnnouncement = $state('');
+	// Each new announcement bumps the sequence so a re-fired reminder with the
+	// same title/body replaces the keyed text node inside the persistent region
+	// instead of being swallowed as a no-op $state write.
+	let announcementSeq = $state(0);
+	let announcedIds: string[] = [];
+	let announcedInitial = false;
+
+	function reminderAnnouncement(items: Reminder[]): string {
+		return t('reminders.title') + ': ' + items.map((r) => (r.body ? `${r.title} — ${r.body}` : r.title)).join('; ');
+	}
+
+	function reminderKey(r: Reminder): string {
+		return `${r.id}:${r.firedAt ?? r.fireAt}`;
+	}
+
+	function publishAnnouncement(text: string) {
+		liveAnnouncement = text;
+		announcementSeq += 1;
+	}
+
+	$effect(() => {
+		const list = store.list;
+		// Privacy lock: never expose reminder titles/bodies to assistive tech
+		// (or remember them as announced) while the offline view is locked.
+		if (offline.needsUnlock) {
+			announcedIds = [];
+			announcedInitial = false;
+			liveAnnouncement = '';
+			return;
+		}
+		if (list.length === 0) {
+			announcedIds = [];
+			liveAnnouncement = '';
+			return;
+		}
+		const presentKeys = new Set(list.map(reminderKey));
+		announcedIds = announcedIds.filter((key) => presentKeys.has(key));
+		if (!announcedInitial) {
+			announcedInitial = true;
+			announcedIds = list.map(reminderKey);
+			publishAnnouncement(reminderAnnouncement(list));
+			return;
+		}
+		const fresh = list.filter((r) => !announcedIds.includes(reminderKey(r)));
+		if (fresh.length === 0) return;
+		announcedIds = [...announcedIds, ...fresh.map(reminderKey)];
+		publishAnnouncement(reminderAnnouncement(fresh));
+	});
 </script>
 
-{#if store.list.length > 0}
+<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{#key announcementSeq}{liveAnnouncement}{/key}</div>
+
+{#if store.list.length > 0 && !offline.needsUnlock}
 	<section class="reminders-window" aria-label={t('reminders.title')}>
 		<header class="rw-header">
 			<h2 class="rw-title">{t('reminders.title')}</h2>
@@ -58,12 +114,12 @@
 						<div class="rw-item-title">{r.title}</div>
 						{#if r.body}<div class="rw-item-desc">{r.body}</div>{/if}
 						<div class="rw-actions">
-							<Button variant="ghost" size="sm" onclick={() => store.snooze(r.id, '5m')}>{t('reminders.snooze.5m')}</Button>
-							<Button variant="ghost" size="sm" onclick={() => store.snooze(r.id, '1h')}>{t('reminders.snooze.1h')}</Button>
-							<Button variant="ghost" size="sm" onclick={() => store.snooze(r.id, 'tomorrow')}>{t('reminders.snooze.tomorrow')}</Button>
+							<Button variant="ghost" size="sm" aria-label={`${t('reminders.snooze.5m')} — ${r.title}`} onclick={() => store.snooze(r.id, '5m')}>{t('reminders.snooze.5m')}</Button>
+							<Button variant="ghost" size="sm" aria-label={`${t('reminders.snooze.1h')} — ${r.title}`} onclick={() => store.snooze(r.id, '1h')}>{t('reminders.snooze.1h')}</Button>
+							<Button variant="ghost" size="sm" aria-label={`${t('reminders.snooze.tomorrow')} — ${r.title}`} onclick={() => store.snooze(r.id, 'tomorrow')}>{t('reminders.snooze.tomorrow')}</Button>
 						</div>
 					</div>
-					<IconButton label={t('reminders.dismiss')} variant="ghost" size="sm" onclick={() => store.dismiss(r.id)}>
+					<IconButton label={`${t('reminders.dismiss')} — ${r.title}`} variant="ghost" size="sm" onclick={() => store.dismiss(r.id)}>
 						<Icon name="X" size={14} />
 					</IconButton>
 				</li>

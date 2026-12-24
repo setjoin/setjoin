@@ -4,9 +4,15 @@
   import '../app.css';
   import { goto } from '$app/navigation';
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
+  import {
+    buildLoginHrefWithReturnTo,
+    clearPendingLoginReturnTo,
+    consumePendingLoginReturnToResult,
+    parseLoginReturnTo,
+  } from '$lib/auth/returnTo';
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
-  import { onMount, setContext, untrack } from 'svelte';
+  import { onMount, setContext, tick, untrack } from 'svelte';
   import { authenticated, user, authIdentity, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
   import { deviceBlock } from '$lib/stores/deviceBlock';
   import { touRemediation } from '$lib/stores/touRemediation';
@@ -28,9 +34,10 @@
     type DraftRecoverySnapshot,
     type RecoveredDraft,
   } from '$lib/stores/draftRecovery';
-  import { t } from '$lib/i18n';
+  import { t, locale } from '$lib/i18n';
+  import { homeLabelFor, pageTitle } from '$lib/nav/pageTitle';
   import { consoleForPath as adminConsoleForPath } from '$lib/admin/guard';
-  import { Toast, Button } from '$lib/components/ui';
+  import { Toast, Button, Spinner } from '$lib/components/ui';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
   import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';
@@ -40,6 +47,7 @@
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
   import ErrorFallback from '$lib/components/ErrorFallback.svelte';
+  import RouteBoundaryTitle from '$lib/components/RouteBoundaryTitle.svelte';
   import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/tour.svelte';
   import {
     TOUR_HOST_CONTEXT,
@@ -64,7 +72,8 @@
   import type { AppId } from '$lib/types/jmap';
   import { GUEST_APPS, appForPath, type AdminConsoleId } from '$lib/nav/navConfig';
   import { applyTheme } from '$lib/theme/apply';
-  import { showToast } from '$lib/components/ui';
+  import { showToast, TOAST_HOST_CONTEXT } from '$lib/components/ui';
+  import { findMainLandmark, focusMainLandmark, focusRecoveredMain } from '$lib/utils/focusMain';
 
   let { children } = $props();
 
@@ -77,6 +86,7 @@
       inboxReadiness = readiness;
     },
   });
+  setContext(TOAST_HOST_CONTEXT, true);
 
   // Multi-compose (QoL #18): announce the auto-minimize swap politely. When a new
   // compose opens over one or more existing windows they are minimized to the dock;
@@ -275,6 +285,18 @@
     page.url.pathname.startsWith('/meet/join')
   );
 
+  function currentUrlForReturnTo(): string {
+    const rawSearch = (page.url as { search?: unknown }).search;
+    const search =
+      typeof rawSearch === 'string'
+        ? rawSearch
+        : page.url.searchParams?.toString()
+          ? `?${page.url.searchParams.toString()}`
+          : '';
+    const hash = page.url.hash ?? '';
+    return `${page.url.pathname}${search}${hash}`;
+  }
+
   // Public booking is a standalone unauthenticated app. Start the one auth
   // bootstrap only when this persistent layout first enters a protected route.
   $effect(() => {
@@ -319,21 +341,30 @@
     if (!$effectiveCaps.agentAccess) {
       badgeHydratedAgentPending = false;
     }
-    const wantApprovals = !guestSession && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
+    const wantApprovals = !guestSession && !$impersonating && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
     const wantChat = shellEnabledApps.includes('chat') && !badgeHydratedChat;
     const wantAgentPending = !guestSession && $effectiveCaps.agentAccess && !badgeHydratedAgentPending;
     if (!wantApprovals && !wantChat && !wantAgentPending) return;
 
     const approvalGen = approvalsCount.generation;
+    const approvalPublication = approvalsCount.publication;
     const userEmail = $user?.email ?? '';
+    const userId = $user?.userId;
     return scheduleRailBadgeHydration({
       approvalsEnabled: wantApprovals,
       chatEnabled: wantChat,
       agentPendingEnabled: wantAgentPending,
       guestSession,
       userEmail,
+      userId,
       fetchApprovals: (signal) =>
-        typedFetch<ApprovalsResponse>('/api/me/approvals', { signal, loginRedirect: null }),
+        typedFetch<ApprovalsResponse>('/api/me/approvals', {
+          signal,
+          loginRedirect: null,
+          stillCurrent: () => approvalGen === approvalsCount.generation &&
+            approvalPublication === approvalsCount.publication && !guestSession && !$impersonating &&
+            $authenticated && shellEnabledApps.includes('approvals'),
+        }),
       fetchChat: (signal) => chatStore.loadConversations({ signal, loginRedirect: null }),
       fetchAgentPending: (signal) => agentPendingStore.refresh({ signal }),
       onApprovalsStarted: () => {
@@ -346,7 +377,7 @@
         badgeHydratedAgentPending = true;
       },
       onApprovalsCount: (count) => {
-        approvalsCount.setForGeneration(approvalGen, count);
+        approvalsCount.setForGenerationIfUnchanged(approvalGen, approvalPublication, count);
       },
     });
   });
@@ -367,19 +398,111 @@
       // second: the guest lobby page — an authenticated visitor who lands
       // there is redirected into the app by the page itself (/meet?slug=…),
       // not by this guard.
-      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) goto('/');
+      if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) {
+        const loginHref = buildLoginHrefWithReturnTo(currentUrlForReturnTo());
+        if (loginHref !== '/') goto(loginHref, { replaceState: true });
+        else {
+          // A rejected or oversized agent task cannot be resumed after sign-in;
+          // send the user to the login notice so they know to reopen the
+          // original link instead of silently losing the task.
+          const agentTaskRoute =
+            p.startsWith('/agent/confirm') || p.startsWith('/agent/oauth/authorize');
+          goto(agentTaskRoute ? '/?returnInvalid=1' : '/');
+        }
+      }
     }
   });
+
+  // Deduplicate URL-driven invalid-return toasts so session resolution flipping
+  // from false->true while still on '/' does not emit the warning twice.
+  let lastInvalidReturnToastUrl = '';
 
   // Post-login redirect to first enabled app
   $effect(() => {
     if ($authenticated && page.url.pathname === '/') {
-      const oidcContinuation = parseOIDCOPContinuation(page.url.searchParams.get('continue'));
+      const continueRaw = page.url.searchParams?.get('continue') ?? null;
+      const returnToRaw = page.url.searchParams?.get('returnTo') ?? null;
+      const returnInvalid = page.url.searchParams?.get('returnInvalid') === '1';
+      const oidcContinuation = parseOIDCOPContinuation(continueRaw);
+      const returnTo = parseLoginReturnTo(returnToRaw);
       if (oidcContinuation) {
+        lastInvalidReturnToastUrl = '';
+        clearPendingLoginReturnTo();
         window.location.assign(oidcContinuation);
-      } else if ($sessionResolved || $jmapSession !== null) {
-        goto($firstEnabledApp, { replaceState: true });
+      } else if (returnTo) {
+        lastInvalidReturnToastUrl = '';
+        clearPendingLoginReturnTo();
+        goto(returnTo, { replaceState: true });
+      } else if (continueRaw !== null || returnToRaw !== null || returnInvalid || guestSession) {
+        // An explicit (even unsafe) route target, returnInvalid=1, or a guest
+        // session outranks any task remembered for a previous SSO round-trip.
+        clearPendingLoginReturnTo();
+        if (returnInvalid || (returnToRaw !== null && !returnTo)) {
+          const urlKey = `${page.url.pathname}?${page.url.searchParams?.toString() ?? ''}`;
+          if (lastInvalidReturnToastUrl !== urlKey) {
+            lastInvalidReturnToastUrl = urlKey;
+            untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
+          }
+        }
+        if ($sessionResolved || $jmapSession !== null) {
+          goto($firstEnabledApp, { replaceState: true });
+        }
+      } else {
+        lastInvalidReturnToastUrl = '';
+        const pending = consumePendingLoginReturnToResult();
+        if (pending.status === 'ok') {
+          goto(pending.returnTo, { replaceState: true });
+        } else {
+          if (pending.status === 'invalid') {
+            untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
+          }
+          if ($sessionResolved || $jmapSession !== null) {
+            goto($firstEnabledApp, { replaceState: true });
+          }
+        }
       }
+    } else {
+      lastInvalidReturnToastUrl = '';
+    }
+  });
+
+  // Consume a validated agent task remembered before an external SSO round-trip.
+  // OIDC's server callback lands on /apps by default and SAML on `/` (handled
+  // above). Only those default landing routes may consume the remembered task;
+  // an explicit agent-task deep link or any other route clears the stale target
+  // instead of being hijacked by an abandoned SSO attempt.
+  $effect(() => {
+    if (!$authenticated || $authInitializing) return;
+    const p = page.url.pathname;
+    if (p === '/') return;
+    const params = page.url.searchParams;
+    const hasExplicitTarget =
+      params?.has('continue') ||
+      params?.has('returnTo') ||
+      (params?.size ?? 0) > 0 ||
+      Boolean(page.url.hash);
+    const agentTaskRoute =
+      p.startsWith('/agent/confirm') || p.startsWith('/agent/oauth/authorize');
+    const defaultSsoLandingRoute =
+      p === '/apps' || p === '/inbox' || p === '/chat' || p === $firstEnabledApp;
+    if (
+      guestSession ||
+      p.startsWith('/blocked') ||
+      p.startsWith('/security-event') ||
+      hasExplicitTarget ||
+      agentTaskRoute ||
+      !defaultSsoLandingRoute
+    ) {
+      clearPendingLoginReturnTo();
+      return;
+    }
+    const pending = consumePendingLoginReturnToResult();
+    if (pending.status === 'ok') {
+      if (currentUrlForReturnTo() !== pending.returnTo) {
+        goto(pending.returnTo, { replaceState: true });
+      }
+    } else if (pending.status === 'invalid') {
+      untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
     }
   });
 
@@ -536,7 +659,37 @@
     location.reload(); // re-issue the blocked request with refreshed auth
   }
 
+  const tabTitle = $derived.by(() => {
+    void $locale;
+    return pageTitle(page.url.pathname, page.error ? page.status : 0);
+  });
+
+  // The booking receipt owns its changing confirmation/cancellation title while
+  // rendered. A component boundary failure replaces the receipt without setting
+  // page.error, so the failed snippet re-emits the route title in that case.
+  const routeOwnsDocumentTitle = $derived(
+    !page.error && /^\/book\/confirm\/?$/.test(page.url.pathname)
+  );
+
+  const recoveryPath = $derived(
+    guestSession
+      ? (shellEnabledApps.includes('chat') ? '/chat' : shellEnabledApps.includes('meet') ? '/meet' : '/apps')
+      : $firstEnabledApp
+  );
+
+  const recoveryLabel = $derived.by(() => {
+    void $locale;
+    return homeLabelFor(recoveryPath);
+  });
+
+  const publicRecoveryHref = $derived($authenticated ? recoveryPath : '/');
+  const publicRecoveryLabel = $derived.by(() => {
+    void $locale;
+    return $authenticated ? recoveryLabel : t('errors.back_to_sign_in');
+  });
+
   function appTitle(): string {
+    void $locale;
     if (activeApp === 'mail')      return t('app.mail') || 'Mail';
     if (activeApp === 'calendar')  return t('app.calendar') || 'Calendar';
     if (activeApp === 'contacts')  return t('app.contacts') || 'Contacts';
@@ -562,11 +715,39 @@
     (main?.querySelector<HTMLElement>('.admin-content') ?? main)?.focus();
   }
 
+  // Boundary retry re-renders route content in place, removing the focused Retry
+  // button. Move focus to the replacement main landmark, or to the first visible
+  // heading for the public boundary, matching the +error.svelte retry handoff.
+  async function retryBoundary(reset: () => void) {
+    reset();
+    await tick();
+    if (typeof document === 'undefined') return;
+    const host = document.querySelector<HTMLElement>('.sj-unauthenticated-content');
+    if (!host) {
+      focusRecoveredMain(document);
+      return;
+    }
+    const main = findMainLandmark(host);
+    const heading = Array.from(host.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).find(
+      (el) => !el.closest('[hidden], [aria-hidden="true"]')
+    );
+    focusMainLandmark(main ?? heading ?? host);
+  }
+
+  async function retryAuthCheck() {
+    await checkAuth();
+    await tick();
+    if (typeof document === 'undefined' || $authResolution.state === 'unavailable') return;
+    focusRecoveredMain(document);
+  }
+
+  const isOwnedPublicMainRoute = $derived(/^\/(?:blocked|security-event)\/?$/.test(page.url.pathname));
+  const pageOwnsPublicMain = $derived(isOwnedPublicMainRoute && !page.error);
+
   let showAuthenticatedShell = $derived(
     !($authInitializing && !publicRoute) &&
     $authenticated &&
-    !page.url.pathname.startsWith('/blocked') &&
-    !page.url.pathname.startsWith('/security-event')
+    !isOwnedPublicMainRoute
   );
 
   // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
@@ -574,10 +755,7 @@
   // guest session, owner mismatch, expired TTL, or malformed JSON.
   $effect(() => {
     if ($authInitializing) return;
-    const inAuthedShell =
-      $authenticated &&
-      !page.url.pathname.startsWith('/blocked') &&
-      !page.url.pathname.startsWith('/security-event');
+    const inAuthedShell = $authenticated && !isOwnedPublicMainRoute;
     if (!inAuthedShell) {
       recoverableDraftsSnapshot = null;
       return;
@@ -633,14 +811,20 @@
   }
 </script>
 
+<svelte:head>
+  <!-- The booking receipt owns its changing confirmation and cancellation title. -->
+  {#if !routeOwnsDocumentTitle}
+    <title>{tabTitle}</title>
+  {/if}
+</svelte:head>
+
 <div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
 {#if $authInitializing && !publicRoute}
-  <div class="sj-shell-loading" role="status" aria-label={t('loading') || 'Loading'}>
-    {#await import('$lib/components/ui/Spinner.svelte') then Mod}
-      <Mod.default size={28} label={t('loading') || 'Loading'} />
-    {/await}
-  </div>
-{:else if $authenticated && !page.url.pathname.startsWith('/blocked') && !page.url.pathname.startsWith('/security-event')}
+  <main class="sj-shell-loading" aria-busy="true" aria-label={tabTitle}>
+    <h1 class="sr-only">{tabTitle}</h1>
+    <Spinner size={28} label={t('common.loading')} />
+  </main>
+{:else if $authenticated && !isOwnedPublicMainRoute}
   <a class="sj-skip-link" href="#main-content" onclick={focusMainContent}>
     {t('layout.skip_to_content')}
   </a>
@@ -767,11 +951,16 @@
                 {@render children?.()}
               {/if}
               {#snippet failed(error, reset)}
+                {#if routeOwnsDocumentTitle}
+                  <RouteBoundaryTitle title={tabTitle} />
+                {/if}
                 <ErrorFallback
                   {error}
-                  onRetry={reset}
+                  onRetry={() => void retryBoundary(reset)}
                   showInboxLink={true}
-                  inboxHref={guestSession ? (shellEnabledApps.includes('chat') ? '/chat' : '/meet') : '/inbox'}
+                  headingLevel={1}
+                  inboxHref={recoveryPath}
+                  inboxLabel={recoveryLabel}
                   surface={activeApp === 'admin' || activeApp.startsWith('admin:') ? 'admin' : 'user'}
                 />
               {/snippet}
@@ -832,31 +1021,41 @@
     />
   {/if}
 {:else if $authResolution.state === 'unavailable' && !publicRoute}
-  <main class="sj-auth-unavailable" role="alert">
+  <main class="sj-auth-unavailable" tabindex="-1" aria-live="assertive">
     <h1>{t('auth.unavailable.title')}</h1>
     <p>{t('auth.unavailable.body')}</p>
-    <button type="button" onclick={() => void checkAuth()}>{t('common.retry')}</button>
+    <button type="button" onclick={() => void retryAuthCheck()}>{t('common.retry')}</button>
   </main>
 {:else}
-  <!-- Unauthenticated public landing pages render without the mail shell. -->
-  <main class="sj-unauthenticated-content">
+  <!-- Public landing pages render without the mail shell. -->
+  <svelte:element this={pageOwnsPublicMain ? 'div' : 'main'}
+    class="sj-unauthenticated-content" tabindex="-1">
     <svelte:boundary>
       {@render children?.()}
       {#snippet failed(error, reset)}
-        <ErrorFallback
-          {error}
-          onRetry={reset}
-          showInboxLink={true}
-          inboxHref="/"
-          inboxLabel={t('errors.back_to_sign_in')}
-        />
+        {#if routeOwnsDocumentTitle}
+          <RouteBoundaryTitle title={tabTitle} />
+        {/if}
+        <svelte:element
+          this={pageOwnsPublicMain ? 'main' : 'div'}
+          tabindex={pageOwnsPublicMain ? -1 : undefined}
+        >
+          <ErrorFallback
+            {error}
+            onRetry={() => void retryBoundary(reset)}
+            showInboxLink={true}
+            headingLevel={1}
+            inboxHref={publicRecoveryHref}
+            inboxLabel={publicRecoveryLabel}
+          />
+        </svelte:element>
       {/snippet}
     </svelte:boundary>
-  </main>
+  </svelte:element>
 {/if}
 
   <!-- Root Toast stack serves both authenticated shell and public routes -->
-  <Toast />
+  <Toast host />
 </div>
 
 <style>
@@ -1048,12 +1247,14 @@
   .sj-draft-recovery-banner__text {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .sj-draft-recovery-banner__actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-2);
-    flex-shrink: 0;
+    min-width: 0;
   }
 </style>

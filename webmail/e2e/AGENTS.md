@@ -11,6 +11,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [Evidence review](DOX.md#evidence-review) checks simulated purges, holds and selected MBOX bytes
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures and isolated policy setup](DOX.md#seeded-fixtures-fixturesseedsql)
+- [Team actions](DOX.md#team-actions-901) — synthetic task, approval and Chat receipts on desktop and touch
 - [Approval workflows](DOX.md#approval-workflows) — isolated held mail, signed confirmation and policy persistence
 - [Migration receipts](DOX.md#migration-receipts) — synthetic setup, viewport names and recovery
 - [Calendar availability](DOX.md#calendar-availability) and [import receipts](DOX.md#calendar-import-receipts) with the four-event sample

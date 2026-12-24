@@ -11,7 +11,7 @@
 		label?: string;
 		/** Accessible name when the visible context is provided by a table row. */
 		'aria-label'?: string;
-		/** External description IDs wired to the switch input (e.g. a visible reason). */
+		/** External description IDs wired to the switch input (e.g. a visible reason or consequence paragraph). */
 		'aria-describedby'?: string;
 		/** Secondary line under the label (e.g. resource impact). */
 		description?: string;
@@ -34,6 +34,14 @@
 
 	const uid = $props.id();
 	const inputId = $derived(id ?? `sj-switch-${uid}`);
+	let inputEl: HTMLInputElement | undefined = $state();
+
+	// Keep the native checked property in step with the (possibly reverted)
+	// bound value; setting the aria attribute alone would leave a controlled
+	// toggle visually on after a failed parent mutation.
+	$effect(() => {
+		if (inputEl) inputEl.checked = checked;
+	});
 
 	function handleChange(e: Event & { currentTarget: EventTarget & HTMLInputElement }) {
 		checked = e.currentTarget.checked;
@@ -52,6 +60,7 @@
 	for={inputId}
 >
 	<input
+		bind:this={inputEl}
 		id={inputId}
 		type="checkbox"
 		role="switch"

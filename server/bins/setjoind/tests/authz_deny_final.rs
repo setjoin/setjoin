@@ -555,8 +555,9 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
     let Some(db) = Db::for_case("forwarding-editor-scope") else {
         return Ok(());
     };
-    let owner = db.connect().await?;
+    let mut owner = db.connect().await?;
     let account = fixture::account(&owner, "forwarding-scope").await?;
+    let baseline = common::rule_audit::Window::open(&owner).await?;
     let name = format!("forwarding-scope-{}", account.user);
     let outcome = std::panic::AssertUnwindSafe(async {
         let role: i64 = owner
@@ -617,6 +618,7 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
             issuer: ISSUER.into(),
         };
         let blocker = db.connect().await?;
+        let before_gate = common::rule_audit::Window::open(&owner).await?;
         blocker.batch_execute("BEGIN; LOCK TABLE admin_role_groups IN ACCESS EXCLUSIVE MODE").await?;
         for path in ["/api/admin/rules/replay", "/api/admin/dlp/replay"] {
             let (status, _, _) = invoke(&fast, "POST", path, Some(&signed), "{}").await;
@@ -628,6 +630,8 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
             &[&account.user],
         ).await?.get(0);
         assert_eq!(reads, 0);
+        before_gate.check(&owner, &[]).await?;
+        let mut checks = Vec::new();
         for (scope, id) in [("ou", ou), ("set", set)] {
             owner
                 .execute(
@@ -635,38 +639,50 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
                     &[&account.user, &role, &scope, &id],
                 )
                 .await?;
+            let window = common::rule_audit::Window::open(&owner).await?;
             let (status, headers, _) = invoke(&route, "GET", list_path, Some(&bearer), "").await;
             assert_eq!(status, 403, "{scope} forwarding list");
             assert!(!headers.contains_key(capability), "{scope} forwarding list");
-            for (method, path, body) in [
-                ("GET", "/api/admin/rules", ""),
-                ("POST", "/api/admin/rules",
-                    r#"{"name":"Transport","isTransportRule":true,"conditions":[],"actions":[]}"#),
-                ("GET", "/api/admin/rules/1", ""),
-                ("POST", "/api/admin/rules/replay", "{}"),
-                ("POST", "/api/admin/dlp/replay", "{}"),
-                ("PUT", "/api/admin/rules/1", r#"{"enabled":false}"#),
-                ("DELETE", "/api/admin/rules/1", ""),
-                ("GET", "/api/admin/rule-templates", ""),
-                ("POST", "/api/admin/rules?from_template=1", "{}"),
-            ] {
-                assert_eq!(
-                    invoke(&route, method, path, Some(&bearer), body).await.0,
-                    403,
-                    "{scope} {method} {path}"
-                );
+            let mut events = vec![common::rule_audit::denied(account.user, "rule", "list")];
+            for &(method, pattern, surface, operation) in common::rule_audit::ADMIN {
+                let path = format!("/api{}", pattern.replace("{id}", "1"));
+                let body = match (method, pattern) {
+                    ("POST", "/admin/rules") => {
+                        r#"{"name":"Transport","isTransportRule":true,"conditions":[],"actions":[]}"#
+                    }
+                    ("PUT", "/admin/rules/{id}") => r#"{"enabled":false}"#,
+                    ("PATCH", "/admin/rules/{id}") => {
+                        r#"{"address":"desk@internal","keepOriginal":true,"observedActions":[]}"#
+                    }
+                    ("GET" | "DELETE", _) => "",
+                    _ => "{}",
+                };
+                let (status, headers, _) = invoke(&route, method, &path, Some(&bearer), body).await;
+                assert_eq!(status, 403, "{scope} {method} {pattern}");
+                assert!(!headers.contains_key(capability));
+                events.push(common::rule_audit::denied(account.user, surface, operation));
+                if method == "GET" {
+                    let (status, headers, _) = invoke(&route, "HEAD", &path, Some(&bearer), "").await;
+                    assert_eq!(status, 403, "{scope} HEAD {pattern}");
+                    assert!(!headers.contains_key(capability));
+                    events.push(common::rule_audit::denied(account.user, surface, operation));
+                }
             }
-            assert_eq!(
-                invoke(&route, "POST", list_path, Some(&bearer), r#"{"address":"desk@internal"}"#).await.0,
-                403,
-                "{scope} create"
-            );
-            assert_eq!(
-                invoke(&route, "PATCH", "/api/admin/rules/1", Some(&bearer),
-                    r#"{"address":"desk@internal","keepOriginal":true,"observedActions":[]}"#).await.0,
-                403,
-                "{scope} edit"
-            );
+            for (path, body, operation) in [
+                ("/api/admin/rules?from_template=1", "{}", "instantiate"),
+                (list_path, r#"{"address":"desk@internal"}"#, "forwarding_create"),
+                ("/api/admin/rules?forwarding=1&from_template=1", "{}", "create"),
+            ] {
+                let (status, _, _) = invoke(&route, "POST", path, Some(&bearer), body).await;
+                assert_eq!(status, 403, "{scope} {operation}");
+                events.push(common::rule_audit::denied(account.user, "rule", operation));
+            }
+            assert_eq!(events.len(), 26);
+            checks.push(window.check(&owner, &events).await);
+        }
+        // Exercise both scoped roles even against the old projection.
+        for check in checks {
+            check?;
         }
         Ok::<(), BoxError>(())
     })
@@ -688,14 +704,13 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
     owner
         .execute("DELETE FROM admin_scope_sets WHERE name=$1", &[&name])
         .await?;
-    owner
-        .batch_execute(&format!(
-            "BEGIN; SET LOCAL session_replication_role=replica; \
-             DELETE FROM admin_audit_log WHERE user_id={0} OR \
-             (action='console.denied' AND before_state->>'actor'='final359-{0}@example.test'); COMMIT;",
-            account.user
-        ))
-        .await?;
+    common::rule_audit::remove(
+        &mut owner,
+        baseline.last,
+        &[account.user],
+        &format!("final359-{}@example.test", account.user),
+    )
+    .await?;
     fixture::remove(&owner, &account).await?;
     match outcome {
         Ok(result) => result,

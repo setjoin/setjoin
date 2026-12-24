@@ -54,6 +54,13 @@ describe('DriveApp', () => {
 	});
 	afterEach(() => vi.useRealTimers());
 
+	it('owns the Drive page with one level-1 heading while loading and after the listing resolves', async () => {
+		render(DriveApp);
+		expect(screen.getByRole('heading', { level: 1, name: 'Drive' })).toBeInTheDocument();
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
 	it('continues ACL-filtered changes pages and installs one complete folder snapshot on a coordinator wakeup', async () => {
 		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
 		const view = render(DriveApp);

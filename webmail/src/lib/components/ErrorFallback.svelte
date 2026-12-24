@@ -20,6 +20,7 @@
 		surface = 'user',
 		requestId = null,
 		statusCode,
+		headingLevel = 2,
 	}: {
 		error?: unknown;
 		onRetry?: () => void;
@@ -33,6 +34,7 @@
 		surface?: 'user' | 'admin';
 		requestId?: string | null;
 		statusCode?: number;
+		headingLevel?: 1 | 2;
 	} = $props();
 
 	const details = $derived(extractSafeErrorDetails(error, { surface, requestId }));
@@ -49,7 +51,7 @@
 		{#if statusCode !== undefined}
 			<span class="sj-error-fallback__status">{statusCode}</span>
 		{/if}
-		<h2 class="sj-error-fallback__title">{resolvedTitle}</h2>
+		<svelte:element this={`h${headingLevel}`} class="sj-error-fallback__title">{resolvedTitle}</svelte:element>
 		<p class="sj-error-fallback__body">{resolvedDescription}</p>
 
 		<div class="sj-error-fallback__actions">
