@@ -613,4 +613,41 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		await vi.waitFor(() => expect(h.setAssignedStatus).toHaveBeenCalledWith('32', 'in-progress'));
 		await vi.waitFor(() => expect(screen.queryByText('temporary deny')).toBeNull());
 	});
+
+	it('keeps listDialogDirty when renaming A to B and typing A back before save completes', async () => {
+		const commit = Promise.withResolvers<void>();
+		h.taskLists.set([{ id: 'list-1', name: 'Alpha', color: '', role: 'owner', openCount: 0 }]);
+		h.renameTaskList.mockReturnValueOnce(commit.promise);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByRole('button', { name: 'Manage Alpha' }));
+		await fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Rename' });
+		const input = within(dialog).getByLabelText('Shared lists');
+		await fireEvent.input(input, { target: { value: 'Beta' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.renameTaskList).toHaveBeenCalledWith('list-1', 'Beta'));
+		await fireEvent.input(input, { target: { value: 'Alpha' } });
+		commit.resolve();
+		await settled();
+		expect(screen.getByRole('dialog', { name: 'Rename' })).toBeVisible();
+		await fireEvent.click(within(screen.getByRole('dialog', { name: 'Rename' })).getByRole('button', { name: 'Cancel' }));
+		expect(await screen.findByText('Unsaved changes')).toBeVisible();
+	});
+
+	it('does not erase task A assignedError when task B status update succeeds', async () => {
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([
+			{ id: '33', title: 'Task A', status: 'needs-action', ownerEmail: 'o@example.test', ownerName: 'O', listName: 'Ops' },
+			{ id: '34', title: 'Task B', status: 'needs-action', ownerEmail: 'o@example.test', ownerName: 'O', listName: 'Ops' },
+		]);
+		h.setAssignedStatus.mockRejectedValueOnce(new Error('task A denied')).mockResolvedValueOnce(undefined);
+		render(TasksApp);
+		await fireEvent.change(await screen.findByLabelText('Assigned to me: Task A'), { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(screen.getByText('task A denied')).toBeVisible());
+		await fireEvent.change(screen.getByLabelText('Assigned to me: Task B'), { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(h.setAssignedStatus).toHaveBeenCalledWith('34', 'completed'));
+		await settled();
+		expect(screen.getByText('task A denied')).toBeVisible();
+	});
 });

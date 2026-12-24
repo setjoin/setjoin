@@ -58,7 +58,7 @@
 	let personalLoading = $state(true);
 	const loading = $derived($activeView.kind === 'personal' ? personalLoading : $listViewLoading);
 	let error = $state('');
-	let assignedError = $state('');
+	let assignedError = $state<{ taskId: string; message: string } | null>(null);
 	let personalRefreshError = $state('');
 	let listRefreshError = $state.raw<{ listId: string; message: string } | null>(null);
 	const refreshError = $derived(
@@ -71,7 +71,7 @@
 					: ''
 	);
 	const viewError = $derived(
-		$activeView.kind === 'assigned' ? error || refreshError || assignedError : error || refreshError
+		$activeView.kind === 'assigned' ? error || refreshError || (assignedError?.message ?? '') : error || refreshError
 	);
 
 	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown, access: number | null) {
@@ -288,7 +288,7 @@
 		pendingDeleteList = null;
 		membersDialogList = null;
 		error = '';
-		assignedError = '';
+		assignedError = null;
 		personalRefreshError = '';
 		listRefreshError = null;
 	});
@@ -492,12 +492,16 @@
 			editingTask?.id === taskId && !coordinator.disposed && coordinator.sessionGeneration === generation &&
 			(!target || isTargetAccessible(target, targetAccess));
 		commentSaving = true;
+		const submittedBody = commentBody;
 		try {
 			await taskCommentCreate(taskId, body, commentMentions);
 			if (!isCurrent()) return;
-			commentBody = '';
-			commentMentions = [];
-			closeMentionSuggestions();
+			// Preserve text typed while the comment submission was in flight.
+			if (commentBody === submittedBody) {
+				commentBody = '';
+				commentMentions = [];
+				closeMentionSuggestions();
+			}
 			await loadActivity(taskId);
 		} catch (e) {
 			if (!isCurrent()) return;
@@ -900,6 +904,11 @@
 				}
 			} else if (listDialogListId) {
 				await renameTaskList(listDialogListId, name);
+				if (stillOpen() && !current()) {
+					// Advance baseline to the saved name so typing the old name
+					// back mid-save remains dirty instead of discarding silently.
+					listDialogBaseline = name;
+				}
 			}
 			if (current()) closeListDialog();
 		} catch {
@@ -1789,9 +1798,13 @@
 										const status = (e.currentTarget as HTMLSelectElement).value;
 										try {
 											await setAssignedStatus(row.id, status);
-											if (alive && $activeView.kind === 'assigned') assignedError = '';
+											if (alive && $activeView.kind === 'assigned' && assignedError?.taskId === row.id) {
+												assignedError = null;
+											}
 										} catch (err) {
-											if (alive && $activeView.kind === 'assigned') assignedError = parseError(err).message;
+											if (alive && $activeView.kind === 'assigned') {
+												assignedError = { taskId: row.id, message: parseError(err).message };
+											}
 										} finally {
 											await tick();
 											if (alive) restoreFocusAfterStatusMove(row.id);
