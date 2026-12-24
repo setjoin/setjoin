@@ -6967,6 +6967,32 @@ const en: Record<string, string> = {
   "admin.sharing.audit.col_actor": "Actor",
   "admin.sharing.audit.col_action": "Action",
   "admin.sharing.audit.col_target": "Target",
+  "admin.sharing.delete_confirm_title": "Remove sharing rule",
+  "admin.sharing.delete_confirm_body":
+    "Remove {scope} rule for {audience} ({level}, rule #{id}). After removal, the server re-resolves access using the precedence ladder (user, then group, then department, then org, then none). This view does not predict every viewer's final level and re-reads the authoritative list after removal.",
+  "admin.sharing.delete_confirm_broaden":
+    "Removing this {level} override may broaden access if a group, department, or org default applies.",
+  "admin.sharing.delete_confirm_user_note": "User: {email}",
+  "admin.sharing.delete_confirm_action": "Confirm removal",
+  "admin.sharing.deleted_reread":
+    "Rule removed. Refreshed authoritative list ({count} remaining matching defaults).",
+  "admin.sharing.deleted_reread_none":
+    "Rule removed. Refreshed authoritative list (no matching defaults remain at this scope; lower-precedence defaults or explicit grants may still apply).",
+  "admin.sharing.deleted_reread_failed":
+    "Rule removed, but refreshing the authoritative list failed. Reload before assuming effective access.",
+  "admin.sharing.audit.clear_filter": "Clear identity filter",
+  "admin.sharing.audit.active_filter": "Filtered by {email}",
+  "admin.sharing.audit.candidates": "Select a user by email",
+  "admin.sharing.audit.not_searched":
+    "Showing all sharing changes. Search by email or name to filter to a specific user.",
+  "admin.sharing.audit.no_user":
+    'No matching user found for "{q}". Try entering the full email address.',
+  "admin.sharing.audit.no_audit_for_user":
+    "No sharing changes recorded for {email}.",
+  "admin.sharing.audit.query_failed": "Could not load sharing audit records.",
+  "admin.sharing.audit.search_failed": "Could not search users.",
+  "admin.sharing.audit.all_users_scope":
+    "Scope: all users (server-returned audit records).",
 
   // ── Meet recordings admin (Meet B2 Task 8, whole-pipeline review UX #11) ──
   "admin.meetRecordings.title": "Meeting recordings",
@@ -7212,6 +7238,23 @@ const en: Record<string, string> = {
   "drive.tree.trashView": "Trash",
   "drive.tree.collapse": "Collapse",
   "drive.tree.expand": "Expand",
+  "drive.breadcrumb.label": "Folder path",
+  "drive.breadcrumb.up": "Up one level",
+  "drive.tree.folderLoadFailed":
+    'Could not open "{name}". Still showing the previous location.',
+  "drive.tree.trashedNotice": 'Moved "{name}" to trash.',
+  "drive.tree.viewTrash": "View trash",
+  "drive.tree.restoredNotice": 'Restored "{name}" from trash.',
+  "drive.tree.destroyTitle": "Delete permanently",
+  "drive.tree.destroyConfirmFile":
+    'Permanently delete "{name}"? This cannot be undone.',
+  "drive.tree.destroyConfirmFolder":
+    'Permanently delete folder "{name}" and everything inside it? This cannot be undone.',
+  "drive.errors.unknownOutcome":
+    "The request timed out or lost connection before confirmation. Refreshing the current list to check the actual result.",
+  "drive.errors.sessionExpired":
+    "Your session has expired. Sign in again to continue.",
+  "drive.version.loadFailed": 'Could not load versions for "{name}".',
   "drive.upload.drop": "Upload",
   "drive.upload.progress": "Uploading",
   "drive.upload.complete": "Uploaded",
@@ -7309,6 +7352,20 @@ const en: Record<string, string> = {
   "drive.access.title": "Properties and permissions",
   "drive.access.properties": "Properties and permissions",
   "drive.access.effectiveSummary": "Effective access",
+  "drive.access.yourAccess": "Your access: {items}",
+  "drive.access.revokeConfirmWithObject":
+    'Remove {name}\'s configured access to "{object}". Managed offline copies on their device may be removed.',
+  "drive.access.source.legacy_folder_admin": "Folder administrator",
+  "drive.access.source.approval": "Approved request",
+  "drive.access.source.emergency": "Emergency access",
+  "drive.access.searchHint": "Type at least 2 characters to search.",
+  "drive.access.searchEmpty": "No matching people or groups found.",
+  "drive.access.requestSummary":
+    'Requesting download access to "{name}" (this item only, 60 minutes). A business reason of at least 8 characters is required.',
+  "drive.access.requestReasonTooShort":
+    "Enter at least 8 non-space characters to submit your request.",
+  "drive.access.inheritancePreviewFailed":
+    "Could not preview inheritance change.",
   "drive.access.people": "People with access",
   "drive.access.direct": "Direct",
   "drive.access.inheritedCount": "Inherited ({n})",
@@ -7632,6 +7689,9 @@ const en: Record<string, string> = {
   "drive.search.label": "Search files",
   "drive.search.placeholder": "Search by name…",
   "drive.search.scope.all": "All spaces",
+  "drive.search.scope.label": "Search scope",
+  "drive.search.scope.current": "Current space: {name}",
+  "drive.search.scope.showing": "Results from: {scope}",
   "drive.search.noResults": 'No files match "{q}"',
   "drive.search.resultCount": "{n} results",
 

@@ -6679,6 +6679,31 @@ const zh: Record<string, string> = {
   "admin.sharing.audit.col_actor": "操作者",
   "admin.sharing.audit.col_action": "操作",
   "admin.sharing.audit.col_target": "目标",
+  "admin.sharing.delete_confirm_title": "移除共享规则",
+  "admin.sharing.delete_confirm_body":
+    "移除适用于 {scope}、面向 {audience} 的规则（{level}，规则 #{id}）。移除后，服务端将按优先级阶梯（用户 → 组 → 部门 → 组织 → 无）重新解析访问权限。此视图不预测每位查看者的最终级别，并会在移除后重新读取权威列表。",
+  "admin.sharing.delete_confirm_broaden":
+    "如果存在适用的组、部门或组织默认规则，移除此 {level} 覆盖可能会扩大访问范围。",
+  "admin.sharing.delete_confirm_user_note": "用户：{email}",
+  "admin.sharing.delete_confirm_action": "确认移除",
+  "admin.sharing.deleted_reread":
+    "规则已移除。已重新读取权威列表（剩余 {count} 条匹配默认规则）。",
+  "admin.sharing.deleted_reread_none":
+    "规则已移除。已重新读取权威列表（该范围内无剩余匹配默认规则；更低优先级默认规则或显式授权仍可能生效）。",
+  "admin.sharing.deleted_reread_failed":
+    "规则已移除，但重新读取权威列表失败。在刷新确认前请勿假定当前有效权限。",
+  "admin.sharing.audit.clear_filter": "清除身份筛选",
+  "admin.sharing.audit.active_filter": "已按 {email} 筛选",
+  "admin.sharing.audit.candidates": "按邮箱选择用户",
+  "admin.sharing.audit.not_searched":
+    "当前显示全部共享变更。按邮箱或姓名搜索以筛选特定用户。",
+  "admin.sharing.audit.no_user":
+    '未找到匹配"{q}"的用户。请尝试输入完整邮箱地址。',
+  "admin.sharing.audit.no_audit_for_user": "没有 {email} 的共享变更记录。",
+  "admin.sharing.audit.query_failed": "无法加载共享审计记录。",
+  "admin.sharing.audit.search_failed": "无法搜索用户。",
+  "admin.sharing.audit.all_users_scope":
+    "范围：全部用户（服务端返回的审计记录）。",
 
   // ── Meet recordings admin (Meet B2 Task 8, whole-pipeline review UX #11) ──
   "admin.meetRecordings.title": "会议录制",
@@ -6913,6 +6938,20 @@ const zh: Record<string, string> = {
   "drive.tree.trashView": "回收站",
   "drive.tree.collapse": "收起",
   "drive.tree.expand": "展开",
+  "drive.breadcrumb.label": "文件夹路径",
+  "drive.breadcrumb.up": "返回上级",
+  "drive.tree.folderLoadFailed": '无法打开"{name}"。仍显示上一个位置。',
+  "drive.tree.trashedNotice": '已将"{name}"移入回收站。',
+  "drive.tree.viewTrash": "查看回收站",
+  "drive.tree.restoredNotice": '已从回收站恢复"{name}"。',
+  "drive.tree.destroyTitle": "永久删除",
+  "drive.tree.destroyConfirmFile": '确定永久删除"{name}"吗？此操作无法撤销。',
+  "drive.tree.destroyConfirmFolder":
+    '确定永久删除文件夹"{name}"及其中的所有内容吗？此操作无法撤销。',
+  "drive.errors.unknownOutcome":
+    "请求在确认前超时或连接中断。正在刷新当前列表以核实实际结果。",
+  "drive.errors.sessionExpired": "会话已过期，请重新登录以继续。",
+  "drive.version.loadFailed": '无法加载"{name}"的版本历史。',
   "drive.upload.drop": "上传",
   "drive.upload.progress": "正在上传",
   "drive.upload.complete": "已上传",
@@ -7004,6 +7043,19 @@ const zh: Record<string, string> = {
   "drive.access.title": "属性和权限",
   "drive.access.properties": "属性和权限",
   "drive.access.effectiveSummary": "有效访问权限",
+  "drive.access.yourAccess": "你的权限：{items}",
+  "drive.access.revokeConfirmWithObject":
+    '移除 {name} 对"{object}"的已配置访问权限。其设备上的受管离线副本可能被删除。',
+  "drive.access.source.legacy_folder_admin": "文件夹管理员",
+  "drive.access.source.approval": "已批准的申请",
+  "drive.access.source.emergency": "紧急访问",
+  "drive.access.searchHint": "请输入至少 2 个字符进行搜索。",
+  "drive.access.searchEmpty": "未找到匹配的人员或组。",
+  "drive.access.requestSummary":
+    '正在申请"{name}"的下载权限（仅此项目，60 分钟）。需填写至少 8 个字符的业务原因。',
+  "drive.access.requestReasonTooShort":
+    "请输入至少 8 个非空白字符后再提交申请。",
+  "drive.access.inheritancePreviewFailed": "无法预览继承变更。",
   "drive.access.people": "有权访问的人员",
   "drive.access.direct": "直接权限",
   "drive.access.inheritedCount": "继承权限（{n}）",
@@ -7312,6 +7364,9 @@ const zh: Record<string, string> = {
   "drive.search.label": "搜索文件",
   "drive.search.placeholder": "按名称搜索…",
   "drive.search.scope.all": "全部空间",
+  "drive.search.scope.label": "搜索范围",
+  "drive.search.scope.current": "当前空间：{name}",
+  "drive.search.scope.showing": "结果范围：{scope}",
   "drive.search.noResults": '没有匹配"{q}"的文件',
   "drive.search.resultCount": "{n} 个结果",
 
