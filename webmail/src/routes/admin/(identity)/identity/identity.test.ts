@@ -3318,4 +3318,74 @@ describe('admin identity workflows', () => {
 		expect(screen.getByRole('tab', { name: 'Auth-Methoden' })).toBeInTheDocument();
 		expect(screen.getByRole('tab', { name: 'Gruppen' })).toBeInTheDocument();
 	});
+
+	it('omits literal {location} when a JSON syntax error carries no line/column/position', async () => {
+		const parseSpy = vi.spyOn(JSON, 'parse').mockImplementationOnce(() => {
+			throw new SyntaxError('Unexpected end of JSON input');
+		});
+		try {
+			await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+			const editor = await screen.findByLabelText('Source document');
+			await fireEvent.input(editor, { target: { value: '   ' } });
+			await fireEvent.click(screen.getByRole('button', { name: 'Plan source' }));
+			const alert = await screen.findByRole('alert');
+			expect(alert).toHaveTextContent('Unexpected end of JSON input');
+			expect(alert.textContent).not.toContain('{location}');
+		} finally {
+			parseSpy.mockRestore();
+		}
+	});
+
+	it('fences stale step-up challenges across transition switches so challengeBusy is preserved', async () => {
+		const detail = await api.identityDetail('fixture');
+		api.identityDetail.mockClear();
+		api.identityDetail.mockResolvedValue({ ...detail, state: 'awaiting_approval' });
+		const staleChallenge = Promise.withResolvers<Record<string, unknown>>();
+		const freshChallenge = Promise.withResolvers<Record<string, unknown>>();
+		api.identityChallenge
+			.mockReturnValueOnce(staleChallenge.promise)
+			.mockReturnValueOnce(freshChallenge.promise);
+
+		const rendered = await renderIdentityConsole({ initialSection: 'transitions', selectedId: detail.transitionId });
+		await fireEvent.input(await screen.findByLabelText('Audited reason'), {
+			target: { value: 'First review' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Step up and approve' }));
+		await waitFor(() => expect(api.identityChallenge).toHaveBeenCalledTimes(1));
+
+		// Switch section via rerender to invalidate the in-flight challenge, then return and start a new challenge.
+		await rendered.rerender({ initialSection: 'overview', selectedId: '' });
+		await rendered.rerender({ initialSection: 'transitions', selectedId: detail.transitionId });
+		await fireEvent.input(await screen.findByLabelText('Audited reason'), {
+			target: { value: 'Second review' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Step up and deny' }));
+		await waitFor(() => expect(api.identityChallenge).toHaveBeenCalledTimes(2));
+
+		// Resolving the stale challenge must NOT clear challengeBusy or open the modal for the wrong action.
+		staleChallenge.resolve({
+			challengeId: 'stale-challenge',
+			transitionId: detail.transitionId,
+			previewDigest: detail.previewDigest,
+			transitionGeneration: detail.transitionGeneration,
+			expiresAt: new Date(Date.now() + 300_000).toISOString(),
+			invalidated: false,
+			completed: false,
+		});
+		await new Promise((r) => setTimeout(r, 0));
+		expect(screen.queryByRole('button', { name: 'I completed MFA' })).not.toBeInTheDocument();
+
+		freshChallenge.resolve({
+			challengeId: 'challenge-id',
+			transitionId: detail.transitionId,
+			previewDigest: detail.previewDigest,
+			transitionGeneration: detail.transitionGeneration,
+			expiresAt: new Date(Date.now() + 300_000).toISOString(),
+			invalidated: false,
+			completed: false,
+		});
+		await fireEvent.click(await screen.findByRole('button', { name: 'I completed MFA' }));
+		await waitFor(() => expect(api.identityDeny).toHaveBeenCalled());
+		expect(api.identityApprove).not.toHaveBeenCalled();
+	});
 });

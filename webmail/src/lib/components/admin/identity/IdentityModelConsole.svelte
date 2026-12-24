@@ -179,6 +179,7 @@
 	let transitionPeopleRequestId = 0;
 	let transitionInputRevision = 0;
 	let transitionPreviewRequestId = 0;
+	let challengeRequestId = 0;
 	let transitionPreviewBusy = $state(false);
 	let challengeBusy = $state(false);
 	let reportBusy = $state(false);
@@ -273,6 +274,7 @@
 			transitionChallenge = null;
 			transitionPreviewBusy = false;
 			challengeBusy = false;
+			challengeRequestId++;
 			transitionPreviewRequestId++;
 			reportRequestId++;
 			reportBusy = false;
@@ -672,12 +674,12 @@
 	function sourcePlanErrorText(error: SourcePlanError): string {
 		if (!('key' in error)) return error.message;
 		const params: Record<string, string | number> = { ...(error.rawParams ?? {}) };
-		if (error.location) {
-			params.location = t('identity.console.sourceJsonLocation', {
+		params.location = error.location
+			? t('identity.console.sourceJsonLocation', {
 				line: error.location.line,
 				column: error.location.column,
-			});
-		}
+			})
+			: '';
 		return t(error.key, params);
 	}
 
@@ -1355,15 +1357,16 @@
 		if (!context) return;
 		const generation = readGeneration;
 		const revision = transitionInputRevision;
+		const requestId = ++challengeRequestId;
 		challengeBusy = true;
 		transitionError = '';
 		stepUpError = '';
 		stepUpHalted = false;
 		verificationHint = '';
 		try {
-			transitionAction = action;
 			const challenge = await adminIdentityTransitionChallenge(target, crypto.randomUUID());
 			if (
+				requestId !== challengeRequestId ||
 				generation !== readGeneration ||
 				revision !== transitionInputRevision
 			) return;
@@ -1376,10 +1379,12 @@
 			) {
 				throw new Error(t('identity.console.challengeGenerationMismatch'));
 			}
+			transitionAction = action;
 			stepUpContext = context;
 			transitionChallenge = challenge;
 		} catch (error) {
 			if (
+				requestId === challengeRequestId &&
 				generation === readGeneration &&
 				revision === transitionInputRevision
 			) {
@@ -1387,7 +1392,7 @@
 				transitionError = parseError(error).message;
 			}
 		} finally {
-			challengeBusy = false;
+			if (requestId === challengeRequestId) challengeBusy = false;
 		}
 	}
 
@@ -1458,10 +1463,11 @@
 
 	async function completeStepUp() {
 		const challenge = transitionChallenge;
-		const action = transitionAction;
-		const target = challengeTarget(action);
 		const context = stepUpContext;
-		if (!challenge || !target || !context || !canWrite || busy || challengeBusy || stepUpHalted) return;
+		if (!challenge || !context || !canWrite || busy || challengeBusy || stepUpHalted) return;
+		const action = context.action;
+		const target = challengeTarget(action);
+		if (!target) return;
 		const blocked = challengeBlockReason(challenge);
 		if (blocked) {
 			stepUpError = `${blocked}${t('identity.console.blockedCloseSuffix')}`;
