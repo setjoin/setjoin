@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRawSnippet } from 'svelte';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
-import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
+import * as authStore from '$lib/stores/auth';
+const { authenticated, user, authInitializing, authResolution } = authStore;
 import { jmapSession } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
 import { page } from '$app/state';
@@ -269,5 +270,30 @@ describe('+layout.svelte <svelte:boundary>', () => {
 		await waitFor(() => {
 			expect(screen.getByTestId(`mock-compose-${id2}`)).toBeInTheDocument();
 		});
+	});
+
+	it('moves focus from auth-unavailable Retry button to recovered #main-content after checkAuth succeeds', async () => {
+		authenticated.set(false);
+		authResolution.set({ state: 'unavailable', attempt: 1, cause: 'offline' });
+		const checkAuthSpy = vi.spyOn(authStore, 'checkAuth').mockImplementation(async () => {
+			authenticated.set(true);
+			authResolution.set({ state: 'authenticated', attempt: 2, user: { email: 'alice@test.local', isAdmin: false, hasMailbox: true } });
+			return true;
+		});
+		const children = createRawSnippet(() => ({
+			render: () => '<div data-testid="recovered-auth">Recovered</div>',
+		}));
+		try {
+			render(Layout, { children });
+			const retry = screen.getByRole('button', { name: 'Retry' });
+			retry.focus();
+			await fireEvent.click(retry);
+			expect(checkAuthSpy).toHaveBeenCalledTimes(1);
+			await waitFor(() => expect(screen.getByTestId('recovered-auth')).toBeInTheDocument());
+			const main = document.getElementById('main-content');
+			await waitFor(() => expect(main).toHaveFocus());
+		} finally {
+			checkAuthSpy.mockRestore();
+		}
 	});
 });

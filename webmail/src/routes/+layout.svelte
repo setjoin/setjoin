@@ -615,6 +615,13 @@
     focusMainLandmark(main ?? heading ?? host);
   }
 
+  async function retryAuthCheck() {
+    await checkAuth();
+    await tick();
+    if (typeof document === 'undefined' || $authResolution.state === 'unavailable') return;
+    focusRecoveredMain(document);
+  }
+
   const isOwnedPublicMainRoute = $derived(/^\/(?:blocked|security-event)\/?$/.test(page.url.pathname));
   const pageOwnsPublicMain = $derived(isOwnedPublicMainRoute && !page.error);
 
@@ -898,7 +905,7 @@
   <main class="sj-auth-unavailable" tabindex="-1" aria-live="assertive">
     <h1>{t('auth.unavailable.title')}</h1>
     <p>{t('auth.unavailable.body')}</p>
-    <button type="button" onclick={() => void checkAuth()}>{t('common.retry')}</button>
+    <button type="button" onclick={() => void retryAuthCheck()}>{t('common.retry')}</button>
   </main>
 {:else}
   <!-- Public landing pages render without the mail shell. -->
