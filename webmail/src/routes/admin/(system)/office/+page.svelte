@@ -174,10 +174,15 @@
 			mutationError = t('admin.office.reason_required');
 			return;
 		}
+		const eligibilityError = activationEligibilityError(target);
+		if (eligibilityError) {
+			mutationError = eligibilityError;
+			return;
+		}
 		saving = true;
 		mutationError = '';
 		try {
-			await adminOfficeActivateProvider(
+			const activated = await adminOfficeActivateProvider(
 				target.provider.providerId,
 				{
 					expectedGeneration: target.provider.generation,
@@ -187,13 +192,31 @@
 				reason.trim()
 			);
 			activating = null;
-			await load();
+			const refreshed = await load();
+			if (!refreshed) {
+				// A superseded or failed read cannot confirm routing; keep the
+				// honest error visible instead of claiming completion.
+				if (!error) error = t('admin.office.activate_unconfirmed');
+				return;
+			}
 			// A server-accepted activation is only reported as success when the
-			// reloaded state shows the provider actually routing. A failed read
-			// keeps the load error visible instead of claiming completion.
-			const active = (officeState?.providers ?? []).some((candidate) =>
-				candidate.providerId === target.provider.providerId && candidate.routeState === 'active_for_scope'
-			);
+			// reloaded state shows the same provider routing at the generation and
+			// configuration digest that were activated. A failed, superseded or
+			// mismatched read keeps an honest error instead of a success receipt.
+			const expectedGeneration = target.provider.generation + 1;
+			const accepted =
+				activated.providerId === target.provider.providerId &&
+				activated.qualificationId === target.qualification.qualificationId &&
+				activated.routeState === 'active_for_scope' &&
+				activated.generation === expectedGeneration;
+			const active =
+				accepted &&
+				(officeState?.providers ?? []).some((candidate) =>
+					candidate.providerId === target.provider.providerId &&
+					candidate.routeState === 'active_for_scope' &&
+					candidate.generation === expectedGeneration &&
+					candidate.configSha256 === target.provider.configSha256
+				);
 			if (active) showToast(t('admin.office.activated'));
 			else if (!error) error = t('admin.office.activate_unconfirmed');
 		} catch (activateError) {
@@ -277,6 +300,48 @@
 		// A passed record that is not the provider's active qualification must not
 		// offer activation: the server rejects it with BZ324.
 		return { state: 'stale' };
+	}
+
+	function activationEligibilityError(target: ActivationTarget): string {
+		const current = (officeState?.providers ?? []).find(
+			(candidate) => candidate.providerId === target.provider.providerId
+		);
+		if (!current || current.routeState === 'active_for_scope') {
+			return t('admin.office.qualification_stale');
+		}
+		const assessment = assessQualification(current);
+		if (assessment.state !== 'passed' || !assessment.qualification) {
+			switch (assessment.state) {
+				case 'expired':
+					return t('admin.office.qualification_expired');
+				case 'failed':
+					return t('admin.office.qualification_failed');
+				case 'none':
+					return t('admin.office.not_qualified');
+				default:
+					return t('admin.office.qualification_stale');
+			}
+		}
+		const qualification = assessment.qualification;
+		const expiresAt = Date.parse(qualification.expiresAt);
+		const stillEligible =
+			qualification.qualificationId === target.qualification.qualificationId &&
+			qualification.providerId === target.provider.providerId &&
+			qualification.providerGeneration === target.provider.generation &&
+			qualification.providerGeneration === current.generation &&
+			qualification.configSha256 === target.provider.configSha256 &&
+			qualification.configSha256 === target.qualification.configSha256 &&
+			current.generation === target.provider.generation &&
+			current.configSha256 === target.provider.configSha256 &&
+			qualification.status === 'passed' &&
+			Number.isFinite(expiresAt) &&
+			expiresAt > Date.now();
+		if (stillEligible) return '';
+		if (qualification.status !== 'passed') return t('admin.office.qualification_failed');
+		if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+			return t('admin.office.qualification_expired');
+		}
+		return t('admin.office.qualification_stale');
 	}
 
 	function qualificationLabel(candidate: OfficeProviderPolicy): string {

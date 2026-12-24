@@ -369,6 +369,27 @@ describe('admin feature registry UI', () => {
 		expect(screen.queryByText('response lost')).not.toBeInTheDocument();
 	});
 
+	it('moves focus to a live fallback control after removal deletes the originating button', async () => {
+		rows = [{ ...unknown }, ...baseRows.map((row) => ({ ...row }))];
+		await renderConfigured();
+		await openRemoval();
+		const removedButton = screen.getByRole('button', { name: `Remove unknown setting ${unknown.key}` });
+		await fireEvent.click(screen.getByRole('button', { name: 'Remove setting' }));
+
+		await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Remove unrecognized setting?' })).not.toBeInTheDocument());
+		await waitFor(() => {
+			const active = document.activeElement;
+			expect(active).not.toBe(document.body);
+			expect(active).toBeInstanceOf(HTMLElement);
+			expect((active as HTMLElement).isConnected).toBe(true);
+			expect(active).not.toBe(removedButton);
+			expect(removedButton.isConnected).toBe(false);
+		});
+		const active = document.activeElement as HTMLElement;
+		expect(active.matches('button, input, [role="switch"]')).toBe(true);
+		expect(active.closest('.sj-feature-actions, .sj-review-toolbar, .sj-presets, .sj-registry-mode')).not.toBeNull();
+	});
+
 	it('never claims a registry mode before the reloaded server response matches', async () => {
 		await renderConfigured();
 		await fireEvent.click(screen.getByRole('button', { name: 'Enforce registered settings' }));
@@ -740,6 +761,40 @@ describe('admin feature registry UI', () => {
 		);
 		expect(screen.getByRole('dialog', { name: 'Apply Minimal preset?' })).toBeInTheDocument();
 		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
+	});
+
+	it.each([
+		{ label: 'enable', preset: 'Enterprise', initial: false, submit: 'Apply (1 on, 0 off)' },
+		{ label: 'disable', preset: 'Minimal', initial: true, submit: 'Apply (0 on, 1 off)' }
+	])('does not confirm a preset $label when reloaded stored intent stays unknown', async ({ preset, initial, submit }) => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				enabled: initial,
+				storedEnabled: initial,
+				defaultEnabled: initial,
+				gatewayEffective: initial
+			})
+		];
+		api.set.mockImplementation(async (key: string, enabled: boolean) => {
+			rows = rows.map((row) =>
+				row.key === key
+					? { ...row, enabled, storedEnabled: null, defaultEnabled: enabled, gatewayEffective: enabled }
+					: row
+			);
+		});
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('button', { name: preset }));
+		const dialog = screen.getByRole('dialog', { name: `Apply ${preset} preset?` });
+		await fillAuditReason();
+		await fireEvent.click(within(dialog).getByRole('button', { name: submit }));
+
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+			'The reloaded server state does not match the preset for: feature.imap.'
+		);
+		expect(screen.getByRole('dialog', { name: `Apply ${preset} preset?` })).toBeInTheDocument();
 	});
 
 	it('keeps the toggle dialog open when the reloaded state does not confirm the change', async () => {

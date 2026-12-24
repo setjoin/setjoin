@@ -194,6 +194,10 @@
 		return e instanceof Error ? e.message : fallback;
 	}
 
+	function storedStateMatches(row: SwitchRow | undefined, enabled: boolean): boolean {
+		return !!row && typeof row.storedEnabled === 'boolean' && row.storedEnabled === enabled;
+	}
+
 	function hasConfigPermission(): boolean {
 		return hasPermission($adminPermissions, 'system.config');
 	}
@@ -295,6 +299,15 @@
 		lastFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 	}
 
+	function isUsableFocusTarget(element: HTMLElement | null): element is HTMLElement {
+		return (
+			!!element &&
+			element.isConnected &&
+			element !== document.body &&
+			element !== document.documentElement
+		);
+	}
+
 	async function restoreFocus(toggleKey = '') {
 		await tick();
 		if (toggleTarget || presetTarget || removeTarget || modeTarget) return;
@@ -308,11 +321,39 @@
 				return;
 			}
 		}
-		if (lastFocusedElement?.isConnected) {
+		if (isUsableFocusTarget(lastFocusedElement)) {
 			lastFocusedElement.focus();
+			if (document.activeElement === lastFocusedElement) {
+				lastFocusedElement = null;
+				lastFocusedToggleKey = null;
+				return;
+			}
 		}
+		focusLiveFallback();
 		lastFocusedElement = null;
 		lastFocusedToggleKey = null;
+	}
+
+	function focusLiveFallback() {
+		const candidates = document.querySelectorAll<HTMLElement>(
+			[
+				'.sj-feature-actions button:not([disabled])',
+				'.sj-feature-actions [role="switch"]:not([disabled])',
+				'.sj-review-toolbar input:not([disabled])',
+				'.sj-presets button:not([disabled])',
+				'.sj-registry-mode button:not([disabled])'
+			].join(', ')
+		);
+		for (const candidate of candidates) {
+			if (!candidate.isConnected) continue;
+			candidate.focus();
+			if (document.activeElement === candidate) return;
+		}
+		const heading = document.querySelector<HTMLElement>('.sj-page-head h1');
+		if (heading) {
+			heading.tabIndex = -1;
+			heading.focus();
+		}
 	}
 
 	async function fetchRegistry(): Promise<Registry> {
@@ -411,7 +452,7 @@
 				return;
 			}
 			const applied = fresh.rows.find((row) => row.key === target.key);
-			if (!applied || (applied.storedEnabled ?? applied.defaultEnabled) !== toggleDesired) {
+			if (!storedStateMatches(applied, toggleDesired)) {
 				toggleError = t('admin.features.update_verify_failed');
 				return;
 			}
@@ -481,7 +522,7 @@
 			}
 			const stale = changed.filter((change) => {
 				const row = fresh.rows.find((candidate) => candidate.key === change.row.key);
-				return !row || (row.storedEnabled ?? row.defaultEnabled) !== change.enabled;
+				return !storedStateMatches(row, change.enabled);
 			});
 			if (stale.length > 0) {
 				presetError = t('admin.features_review.preset_verify_failed', {

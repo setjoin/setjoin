@@ -115,11 +115,14 @@ const activeState = {
   providers: [
     {
       ...configuredProvider,
-      activeQualificationId: passedQualificationId,
+      generation: 4,
+      configSha256: "a".repeat(64),
+      activeQualificationId: qualificationId,
       routeState: "active_for_scope",
       enabled: true,
     },
   ],
+  qualifications: [structuredClone(validQualification)],
 };
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -226,6 +229,64 @@ describe("Office provider qualification UI", () => {
     expect(await screen.findByText("Online editing available")).toBeInTheDocument();
     expect(toasts.some((item) => item.message === "Office routing activated")).toBe(true);
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+  it("rechecks qualification expiry at submit and sends no request after it expires in the open dialog", async () => {
+    api.get.mockResolvedValueOnce({
+      ...structuredClone(state),
+      providers: [{ ...provider, activeQualificationId: qualificationId }],
+      qualifications: [validQualification],
+    });
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-08-24T12:00:00Z"));
+    try {
+      await renderAsUser(Page, {}, { isAdmin: true });
+      grant(["office.manage"]);
+      await fireEvent.click(await screen.findByRole("button", { name: "Activate routing" }));
+      const dialog = screen.getByRole("dialog", { name: "Activate Office routing" });
+      await fireEvent.input(within(dialog).getByLabelText("Audit reason"), {
+        target: { value: "activate qualified provider" },
+      });
+      nowSpy.mockReturnValue(Date.parse("2099-08-25T00:00:01Z"));
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Activate routing" }));
+
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent("Expired");
+      expect(api.activate).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog", { name: "Activate Office routing" })).toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Activate routing" })).toBeEnabled();
+      expect(toasts).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+  it.each([
+    { label: "generation", patch: { generation: 4 } },
+    { label: "configuration digest", patch: { configSha256: "b".repeat(64) } },
+  ])("rechecks qualification binding at submit and blocks a changed $label", async ({ patch }) => {
+    const eligibleState = {
+      ...structuredClone(state),
+      providers: [{ ...provider, activeQualificationId: qualificationId }],
+      qualifications: [validQualification],
+    };
+    const changedState = {
+      ...structuredClone(eligibleState),
+      providers: [{ ...provider, ...patch, activeQualificationId: qualificationId }],
+    };
+    api.get
+      .mockResolvedValueOnce(structuredClone(eligibleState))
+      .mockResolvedValueOnce(structuredClone(changedState));
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Activate routing" }));
+    const dialog = screen.getByRole("dialog", { name: "Activate Office routing" });
+    await fireEvent.input(within(dialog).getByLabelText("Audit reason"), {
+      target: { value: "activate qualified provider" },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Activate routing" }));
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Not qualified");
+    expect(api.activate).not.toHaveBeenCalled();
+    expect(toasts).toHaveLength(0);
   });
   it.each([
     {
@@ -597,6 +658,93 @@ describe("Office provider qualification UI", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("read failed");
     expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
     expect(screen.getByText("Preview and download available")).toBeInTheDocument();
+  });
+
+  it("does not report activation success when the confirming reload is superseded", async () => {
+    const eligibleState = {
+      ...structuredClone(state),
+      providers: [{ ...provider, activeQualificationId: qualificationId }],
+      qualifications: [validQualification],
+    };
+    const confirmationReload = deferred<any>();
+    const supersedingReload = deferred<any>();
+    let getCalls = 0;
+    api.get.mockReset();
+    api.get.mockImplementation(() => {
+      getCalls += 1;
+      if (getCalls === 1) return Promise.resolve(structuredClone(eligibleState));
+      if (getCalls === 2) return confirmationReload.promise;
+      return supersedingReload.promise;
+    });
+    api.activate.mockResolvedValueOnce({
+      providerId: "collabora",
+      generation: 4,
+      routeState: "active_for_scope",
+      qualificationId,
+      scope: { type: "all" },
+    });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Activate routing" }));
+    const dialog = screen.getByRole("dialog", { name: "Activate Office routing" });
+    await fireEvent.input(within(dialog).getByLabelText("Audit reason"), {
+      target: { value: "activate qualified provider" },
+    });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Activate routing" }));
+    await waitFor(() => expect(api.activate).toHaveBeenCalled());
+    await waitFor(() => expect(getCalls).toBe(2));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(getCalls).toBe(3);
+    confirmationReload.resolve(structuredClone(activeState));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Activation was accepted, but routing is not confirmed as active. Reload before trying again.",
+    );
+    expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
+
+    supersedingReload.resolve(structuredClone(activeState));
+    await waitFor(() => expect(screen.getByText("Online editing available")).toBeInTheDocument());
+    expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
+  });
+
+  it("does not report activation success when the reloaded provider has a different generation", async () => {
+    const eligibleState = {
+      ...structuredClone(state),
+      providers: [{ ...provider, activeQualificationId: qualificationId }],
+      qualifications: [validQualification],
+    };
+    const mismatchedState = {
+      ...structuredClone(activeState),
+      providers: activeState.providers.map((candidate) => ({
+        ...candidate,
+        generation: candidate.generation + 1,
+      })),
+    };
+    api.get
+      .mockResolvedValueOnce(structuredClone(eligibleState))
+      .mockResolvedValueOnce(structuredClone(mismatchedState));
+    api.activate.mockResolvedValueOnce({
+      providerId: "collabora",
+      generation: 4,
+      routeState: "active_for_scope",
+      qualificationId,
+      scope: { type: "all" },
+    });
+    await renderAsUser(Page, {}, { isAdmin: true });
+    grant(["office.manage"]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Activate routing" }));
+    const dialog = screen.getByRole("dialog", { name: "Activate Office routing" });
+    await fireEvent.input(within(dialog).getByLabelText("Audit reason"), {
+      target: { value: "activate qualified provider" },
+    });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Activate routing" }));
+
+    await waitFor(() => expect(api.activate).toHaveBeenCalled());
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Activation was accepted, but routing is not confirmed as active. Reload before trying again.",
+    );
+    expect(toasts.some((item) => item.message === "Office routing activated")).toBe(false);
   });
 
   it("does not show qualification complete when the qualification request fails", async () => {
