@@ -471,4 +471,5 @@ case "${1:-}" in
     ;;
 esac
 
-# Workspace includes calendar-format, shared Go ICS bytes (#526); floor remains 1.97.1.
+# Workspace includes calendar-format, shared Go ICS bytes (#526), office-docx (#993),
+# and the pure XLSX spreadsheet slice (#994, crates/spreadsheet, no database/auth deps); floor remains 1.97.1.

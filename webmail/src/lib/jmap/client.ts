@@ -592,7 +592,12 @@ export async function emailQuery(
     const data = await jmapCall([["Email/query", args, "0"]], undefined, signal, context.stillCurrent);
     const resp = mailPageResponse(data, "Email/query", context);
     if (!guardedAllMail) {
-      return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
+      const page = resp as JmapMethodResponse & { queryState?: unknown; state?: unknown };
+      const state = page.queryState ?? page.state;
+      return {
+        ids: resp.ids ?? [], total: resp.total, position: resp.position,
+        ...(typeof state === "string" && { queryState: state }),
+      };
     }
     const { ids, total } = resp;
     const offset = position ?? 0;

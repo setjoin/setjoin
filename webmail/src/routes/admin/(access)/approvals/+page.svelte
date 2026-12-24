@@ -177,7 +177,6 @@
 	}
 </script>
 
-<svelte:head><title>{t('admin.approvals.title')} · setjoin</title></svelte:head>
 
 <div class="ap-page">
 	<div class="ap-header">

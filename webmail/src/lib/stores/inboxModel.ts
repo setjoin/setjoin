@@ -203,6 +203,8 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 	// Archive (A2) is filtered by tag-absence, not a backing mailbox, so it cannot
 	// set inMailbox. It applies only when neither a search tag: nor a sidebar tag
 	// filter overrides the view (both take precedence, like every other view).
+	// It also keeps the All Mail scope so quarantined mail (which has no location
+	// tag) cannot surface here while All Mail excludes it.
 	let inArchive = false;
 	// Starred: an always-on flag view, backed by the `$flagged` keyword (not a
 	// location mailbox). Like archive, it applies only when neither search nor a
@@ -238,6 +240,11 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 
 	if (inArchive) {
 		filter.inArchive = true;
+		// The Archive view is a slice of the visible mailbox: quarantine removes the
+		// location tag, so absence-of-location alone would surface quarantined mail in
+		// Archive while All Mail hides it. Pair it with the same All Mail scope
+		// (system Trash/Spam/Quarantined tags, quarantine group and active ledger).
+		filter.inAllMail = true;
 	}
 
 	// Starred view → `$flagged` keyword. Set BEFORE the SEARCH_KEYS loop so an

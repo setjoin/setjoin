@@ -773,4 +773,35 @@ describe('offline device receipts and recovery', () => {
 		expect(page.queryByRole('alert')).toBeNull();
 		expect(page.queryByText(/approved offline mail/i)).toBeNull();
 	});
+
+	it('orders the policy and device panels under one H1 without skipping heading levels', async () => {
+		vi.spyOn(client, 'adminOfflinePolicyList').mockResolvedValue([]);
+		vi.spyOn(client, 'adminOfflineListPendingDevices').mockResolvedValue([]);
+		const page = await mountPage(['mail.offline_policy', 'mam.read']);
+		expect(await page.findByRole('heading', { level: 1, name: 'Offline mail' })).toBeVisible();
+		expect(await page.findByRole('heading', { level: 2, name: 'Policies' })).toBeInTheDocument();
+		expect(page.getByRole('heading', { level: 2, name: 'Sync policy preview' })).toBeInTheDocument();
+
+		const levels = () =>
+			[...page.container.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6,[role="heading"]')].map((el) => {
+				const tagLevel = /^H([1-6])$/.exec(el.tagName)?.[1];
+				return tagLevel ? Number(tagLevel) : Number(el.getAttribute('aria-level') ?? 0);
+			});
+		const assertOrder = () => {
+			const found = levels();
+			expect(page.container.querySelectorAll('h1')).toHaveLength(1);
+			expect(page.container.querySelectorAll('h3,h4,h5,h6')).toHaveLength(0);
+			expect(found[0]).toBe(1);
+			expect(Math.max(...found)).toBe(2);
+			for (let i = 1; i < found.length; i++) {
+				expect(found[i] - found[i - 1], `heading jump before index ${i}`).toBeLessThanOrEqual(1);
+			}
+		};
+		assertOrder();
+
+		await fireEvent.click(page.getByRole('tab', { name: /devices/i }));
+		expect(await page.findByRole('heading', { level: 2, name: 'Pending devices' })).toBeInTheDocument();
+		expect(page.getByRole('heading', { level: 1, name: 'Offline mail' })).toBeInTheDocument();
+		assertOrder();
+	});
 });

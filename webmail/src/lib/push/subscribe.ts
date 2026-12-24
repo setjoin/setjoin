@@ -9,6 +9,11 @@ import { httpRequest, typedFetch } from '$lib/http';
 
 export type PushPermissionState = 'not-asked' | 'granted' | 'denied' | 'unsupported';
 
+export interface PushStatus {
+	permission: PushPermissionState;
+	subscribed: boolean;
+}
+
 /** Whether this browser can do Web Push at all (no SW / no PushManager / no Notification). */
 export function isPushSupported(): boolean {
 	return (
@@ -30,6 +35,39 @@ export function permissionState(): PushPermissionState {
 		default:
 			return 'not-asked';
 	}
+}
+
+/** Read-only: resolve this device's active push subscription without prompting. */
+async function currentSubscription(): Promise<PushSubscription | null> {
+	if (!isPushSupported()) return null;
+	try {
+		const sw = navigator.serviceWorker;
+		let registration: ServiceWorkerRegistration | undefined;
+		if (typeof sw.getRegistration === 'function') {
+			registration = await sw.getRegistration();
+		} else if (sw.ready !== undefined) {
+			registration = await sw.ready;
+		}
+		const subscription = await registration?.pushManager?.getSubscription?.();
+		return subscription ?? null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Read-only device push state: browser permission plus whether an active
+ * subscription exists. Never calls Notification.requestPermission(); a
+ * granted permission without a subscription is not reported as enabled.
+ */
+export async function readPushStatus(): Promise<PushStatus> {
+	const permission = permissionState();
+	if (permission !== 'granted') return { permission, subscribed: false };
+	const subscription = await currentSubscription();
+	// Permission could be revoked while the subscription read was in flight.
+	const current = permissionState();
+	if (current !== 'granted') return { permission: current, subscribed: false };
+	return { permission, subscribed: subscription !== null };
 }
 
 function urlBase64ToUint8Array(base64: string): Uint8Array {
@@ -117,14 +155,14 @@ export async function registerNativePush(): Promise<boolean> {
 	const provider = nativePushProvider();
 	if (!provider) return false;
 
-	const native = getNative();
-	const pushToken = await native.pushRegister();
-	if (!pushToken) return false; // permission denied / token not captured yet
-
-	const devicePublicKey = await native.pushDevicePublicKey();
-	if (!devicePublicKey) return false; // vault locked — no key to register
-
 	try {
+		const native = getNative();
+		const pushToken = await native.pushRegister();
+		if (!pushToken) return false; // permission denied / token not captured yet
+
+		const devicePublicKey = await native.pushDevicePublicKey();
+		if (!devicePublicKey) return false; // vault locked — no key to register
+
 		await httpRequest('/auth/device/register', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },

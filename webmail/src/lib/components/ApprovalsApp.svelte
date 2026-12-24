@@ -150,6 +150,7 @@
 </script>
 
 <div class="aa-shell" class:aa-shell--detail={showDetail}>
+	<h1 class="sr-only">{t('app.approvals')}</h1>
 	<div class="aa-queue" class:aa-queue--hidden={showDetail}>
 		{#if queueNotice}
 			<p class="aa-notice" role="status">{queueNotice}</p>

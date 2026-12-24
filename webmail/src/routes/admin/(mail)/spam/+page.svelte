@@ -120,7 +120,7 @@
 				<Card flush={true}>
 					{#snippet children()}
 						<table class="sj-table">
-							<thead><tr><th>User</th><th>Samples</th><th>Model Size</th><th>Last Trained</th><th></th></tr></thead>
+							<thead><tr><th>User</th><th>Samples</th><th>Model Size</th><th>Last Trained</th><th aria-label={t('admin.common.actions')}></th></tr></thead>
 							<tbody>
 								{#each d.top_users ?? [] as u}
 									<tr>

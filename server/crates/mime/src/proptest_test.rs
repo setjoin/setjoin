@@ -136,6 +136,92 @@ proptest! {
             Err(WalkError)
         );
     }
+
+    #[test]
+    fn office_preflight_never_panics_and_preserves_safety_invariants(
+        raw in proptest::collection::vec(any::<u8>(), 0..2048),
+        name in "[a-z0-9_-]{1,16}\\.(docx|xlsx|pptx|docm|xlsm|pptm|dotx|xltx|potx|doc|xls|ppt|odt|ods|odp|rtf|csv|zip|bin|txt)",
+    ) {
+        use sha2::{Digest, Sha256};
+
+        use crate::office::{
+            assess_office_open_with_limits, AdmissionOutcome, FallbackPath, Integrity,
+            OfficePreflightLimits, OfficePreflightRequest, OriginalLocator, PermissionFacts,
+            PermissionState,
+        };
+        let digest: String = Sha256::digest(&raw)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let original = OriginalLocator {
+            space_id: 1,
+            node_id: 2,
+            version_id: 3,
+            content_sha256: digest,
+        };
+        let request = OfficePreflightRequest {
+            original: &original,
+            display_name: &name,
+            declared_mime: None,
+            declared_size: None,
+            bytes: &raw,
+            permissions: PermissionFacts {
+                read: PermissionState::Allowed,
+                download: PermissionState::Allowed,
+                edit: PermissionState::Allowed,
+            },
+        };
+        let limits = OfficePreflightLimits {
+            max_input_bytes: 2048,
+            max_zip_entries: 16,
+            max_zip_decompressed_bytes: 4096,
+            max_zip_compression_ratio: 10,
+        };
+        let report = assess_office_open_with_limits(&request, &limits);
+
+        prop_assert_eq!(report.original, original);
+        prop_assert_eq!(report.writeback.base_version_id, 3);
+        prop_assert!(!report.writeback.overwrite_original);
+        prop_assert_eq!(
+            report.writeback.permitted,
+            report.outcome == AdmissionOutcome::Editable
+        );
+        prop_assert!(!report.reasons.is_empty() || report.outcome == AdmissionOutcome::Editable);
+        match report.outcome {
+            AdmissionOutcome::Editable => {
+                prop_assert_eq!(report.integrity, Integrity::Verified);
+                prop_assert!(report.active_content.is_empty());
+                prop_assert!(report.protection.is_empty());
+                prop_assert!(report.reasons.is_empty());
+                prop_assert!(report.fallbacks.is_empty());
+                prop_assert_eq!(report.permissions.edit, PermissionState::Allowed);
+            }
+            AdmissionOutcome::ReadOnly => {
+                prop_assert_eq!(report.integrity, Integrity::Verified);
+                prop_assert!(!report.protection.is_empty());
+                prop_assert!(
+                    report.fallbacks
+                        == vec![
+                            FallbackPath::ViewReadOnly,
+                            FallbackPath::DownloadOriginal,
+                            FallbackPath::OpenExternally
+                        ]
+                );
+            }
+            AdmissionOutcome::ExternalRequired => {
+                prop_assert_eq!(
+                    report.fallbacks,
+                    vec![
+                        FallbackPath::DownloadOriginal,
+                        FallbackPath::OpenExternally
+                    ]
+                );
+            }
+            AdmissionOutcome::Blocked => {
+                prop_assert!(report.fallbacks.is_empty());
+            }
+        }
+    }
 }
 mod fuzz_regressions {
     use super::*;

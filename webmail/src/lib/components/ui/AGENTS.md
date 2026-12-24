@@ -19,7 +19,7 @@ Owns shared Svelte primitives, barrel/helpers/tests; token authority is webmail 
   - [Buttons](DOX.md#buttons)
   - [Forms](DOX.md#forms) — native forwarding, field IDs, external descriptions and errors
   - [Display & Navigation](DOX.md#display--navigation)
-  - [Feedback & Data Display](DOX.md#feedback--data-display)
+  - [Feedback & Data Display](DOX.md#feedback--data-display) — named selection and action headers and a single root toast host
   - [Controls](DOX.md#controls)
   - [Types & Shared Utilities](DOX.md#types--shared-utilities)
 - [5. Work Guidance](DOX.md#5-work-guidance)

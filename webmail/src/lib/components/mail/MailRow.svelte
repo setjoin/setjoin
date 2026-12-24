@@ -754,6 +754,13 @@
 		display: flex;
 	}
 
-	/* No-hover (touch) devices: the hover cluster stays hidden — swipe-reveal
-	   (.sj-mailrow__swipe-tray) is the touch equivalent (QoL #2, M2 review fix). */
+	/* No-hover (touch) devices and narrow viewports: the hover cluster stays hidden —
+	   swipe-reveal (.sj-mailrow__swipe-tray) is the touch equivalent (QoL #2, M2 review fix).
+	   On pointer: coarse or narrow viewports, 44px icon buttons would overlap the row subject. */
+	@media (max-width: 767px), (pointer: coarse), (hover: none) {
+		.sj-mailrow:hover .sj-mailrow__cluster,
+		.sj-mailrow:focus-within .sj-mailrow__cluster {
+			display: none;
+		}
+	}
 </style>
