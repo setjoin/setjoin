@@ -1,4 +1,4 @@
-import { t } from '\/i18n';
+import { t } from '$lib/i18n';
 import { adminFetch } from './transport';
 import { createResponseStatusError } from './unavailable';
 
