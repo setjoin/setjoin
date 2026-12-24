@@ -2780,8 +2780,8 @@
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.task-open, .check-target, .action-btn {
-			min-width: var(--table-toolbar-height);
-			min-height: var(--table-toolbar-height);
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
 		}
 	}
 
