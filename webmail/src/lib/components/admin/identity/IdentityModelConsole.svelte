@@ -1791,11 +1791,12 @@
 
 	{#snippet transitionPreviewDetails()}
 		{#if transitionPreview}
+			{@const previewUserId = transitionUserId.trim()}
 			<div class="preview-panel" role="region" aria-labelledby="transition-preview-heading">
-				<h3 id="transition-preview-heading">{t('identity.console.transitionPreviewHeading', { person: transitionPersonLabel(transitionUserId) })}</h3>
+				<h3 id="transition-preview-heading">{t('identity.console.transitionPreviewHeading', { person: transitionPersonLabel(previewUserId) })}</h3>
 				<dl>
-					<div><dt>{t('identity.console.personLabel')}</dt><dd>{transitionPersonLabel(transitionUserId)} · <code>{transitionUserId}</code></dd></div>
-					<div><dt>{t('identity.console.sourceLabel')}</dt><dd>{transitionSourceLabel(transitionPreview.transitionId, transitionUserId)} · {t('identity.console.sourceGeneration', { generation: transitionPreview.sourceGeneration })} · {t('identity.console.lifecycleGeneration', { generation: transitionPreview.lifecycleGeneration })} · {t('identity.console.linkGeneration', { generation: transitionPreview.linkGeneration })}</dd></div>
+					<div><dt>{t('identity.console.personLabel')}</dt><dd>{transitionPersonLabel(previewUserId)} · <code>{previewUserId}</code></dd></div>
+					<div><dt>{t('identity.console.sourceLabel')}</dt><dd>{transitionSourceLabel(transitionPreview.transitionId, previewUserId)} · {t('identity.console.sourceGeneration', { generation: transitionPreview.sourceGeneration })} · {t('identity.console.lifecycleGeneration', { generation: transitionPreview.lifecycleGeneration })} · {t('identity.console.linkGeneration', { generation: transitionPreview.linkGeneration })}</dd></div>
 					<div><dt>{t('identity.console.reasonLabel')}</dt><dd>{transitionReason.trim()}</dd></div>
 					<div><dt>{t('identity.console.modeLabel')}</dt><dd>{previewModeText(transitionPreview)}</dd></div>
 					<div><dt>{t('identity.console.impactLabel')}</dt><dd>{t('identity.console.previewImpactLine', {
