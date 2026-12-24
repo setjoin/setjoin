@@ -391,7 +391,7 @@
 					</div>
 				{/if}
 				{#if steps.length === 0}
-					{#if !loadError && !reconcileError}
+					{#if loaded && !loading && !loadError && !reconcileError}
 						<p class="sj-qs-empty">{t('quickSteps.empty')}</p>
 					{/if}
 				{:else}

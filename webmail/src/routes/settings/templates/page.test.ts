@@ -143,6 +143,28 @@ describe('Templates settings page', () => {
 		expect(screen.getByText(TEMPLATES[1].name)).toBeInTheDocument();
 	});
 
+	it('hides the empty state while reloading after an initially empty load', async () => {
+		let resolveReload!: (rows: EmailTemplate[]) => void;
+		const reloadPending = new Promise<EmailTemplate[]>((resolve) => { resolveReload = resolve; });
+		emailTemplateList.mockResolvedValueOnce([]).mockReturnValueOnce(reloadPending);
+		emailTemplateSet.mockResolvedValueOnce(null);
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByText(i18n.t('templates.empty'))).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), { target: { value: 'First template' } });
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		await waitFor(() => expect(emailTemplateSet).toHaveBeenCalledTimes(1));
+		await waitFor(() => expect(emailTemplateList).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByText(i18n.t('templates.empty'))).not.toBeInTheDocument());
+
+		resolveReload([
+			{ id: 'tpl-301', name: 'First template', subject: 'Hello', bodyHtml: '<p>Hello</p>' },
+		]);
+		await waitFor(() => expect(screen.getByText('First template')).toBeInTheDocument());
+		expect(screen.queryByText(i18n.t('templates.empty'))).not.toBeInTheDocument();
+	});
+
 	it('opens confirmation for the chosen record and cancel issues zero writes', async () => {
 		render(TemplatesPage);
 		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-102')).toBeInTheDocument());

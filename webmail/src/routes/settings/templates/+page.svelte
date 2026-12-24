@@ -316,7 +316,7 @@
 					</div>
 				{/if}
 				{#if templates.length === 0}
-					{#if !loadError}
+					{#if loaded && !loading && !loadError}
 						<p class="sj-tpl-empty">{t('templates.empty')}</p>
 					{/if}
 				{:else}

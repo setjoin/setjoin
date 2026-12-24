@@ -315,6 +315,27 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 
+	it('hides the empty state while reloading after an initially empty load', async () => {
+		let resolveReload!: (steps: QuickStep[]) => void;
+		const reloadPending = new Promise<QuickStep[]>((resolve) => { resolveReload = resolve; });
+		listQuickSteps.mockResolvedValueOnce([]).mockReturnValueOnce(reloadPending);
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText(t('quickSteps.empty'))).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'First step' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(saveQuickStep).toHaveBeenCalledTimes(1));
+		await waitFor(() => expect(listQuickSteps).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument());
+
+		resolveReload([
+			{ id: '99', name: 'First step', icon: 'Zap', position: 0, actions: [{ type: 'mark_read' }] },
+		]);
+		await waitFor(() => expect(screen.getByText('First step')).toBeInTheDocument());
+		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
+	});
+
 	it('keeps an unsaved draft when opening another quick step and returning', async () => {
 		render(QuickStepsPage);
 		await waitFor(() => screen.getByText('File receipt'));

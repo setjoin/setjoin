@@ -27,12 +27,14 @@
 	let loading = $state(true);
 	let proven = $state(false);
 	let loadSeq = 0;
+	let editorEpoch = 0;
 	let editError = $state('');
 	let deleteTarget = $state<Sig | null>(null);
 	let deleteError = $state('');
 	let deleting = $state(false);
 	let deleteTrigger: HTMLElement | null = null;
 	let pendingDraft = $state<DraftIntent | null>(null);
+	let draftTrigger: HTMLElement | null = null;
 	let disposed = false;
 
 	async function load(signal?: AbortSignal) {
@@ -74,35 +76,56 @@
 	}
 
 	function startNew() {
+		editorEpoch += 1;
 		editing = { id: 0, alias_email: '', signature_html: '', signature_text: '', default_for: 'none' };
 		originalAlias = '';
 		originalText = '';
 		editError = '';
 	}
 	function startEdit(s: Sig) {
+		editorEpoch += 1;
 		editing = { ...s };
 		originalAlias = s.alias_email;
 		originalText = s.signature_text;
 		editError = '';
 	}
+	function clearDraft() {
+		editorEpoch += 1;
+		editing = null;
+		originalAlias = '';
+		originalText = '';
+		editError = '';
+	}
 	function applyDraft(intent: DraftIntent) {
 		pendingDraft = null;
+		draftTrigger = null;
 		if (intent.kind === 'new') startNew();
 		else startEdit(intent.sig);
 	}
-	function requestDraft(intent: DraftIntent) {
+	function requestDraft(intent: DraftIntent, trigger: HTMLElement | null = null) {
+		if (sigsRes.saving) return;
 		if (intent.kind === 'edit' && editing?.id === intent.sig.id) return;
 		if (!editing || !isDirty()) {
 			applyDraft(intent);
 			return;
 		}
+		draftTrigger = trigger;
 		pendingDraft = intent;
 	}
-	function cancelDraftSwitch() {
+	async function cancelDraftSwitch() {
+		const trigger = draftTrigger;
+		draftTrigger = null;
 		pendingDraft = null;
+		await tick();
+		if (disposed) return;
+		if (trigger?.isConnected) trigger.focus();
 	}
 	function discardDraft() {
 		if (pendingDraft) applyDraft(pendingDraft);
+	}
+	function cancelEdit() {
+		if (sigsRes.saving) return;
+		clearDraft();
 	}
 
 	function escapeHTML(value: string): string {
@@ -130,7 +153,7 @@
 	}
 
 	async function save() {
-		if (!editing || !proven) return;
+		if (!editing || !proven || sigsRes.saving) return;
 		const alias = editing.alias_email.trim();
 		if (!alias) {
 			editError = t('settings.signatures.aliasRequired');
@@ -156,15 +179,15 @@
 			is_default: role === 'new' || role === 'both' ? 'true' : 'false',
 			default_for: role,
 		};
+		const epoch = editorEpoch;
 		editError = '';
 		const result = await sigsRes.save({
 			url: '/api/settings/signatures', method: 'PUT', body,
 		});
 		if (disposed) return;
+		if (epoch !== editorEpoch) return;
 		if (result.ok) {
-			editing = null;
-			originalAlias = '';
-			originalText = '';
+			clearDraft();
 			await load();
 			if (disposed) return;
 			if (!sigsRes.error) showToast(t('settings.signatures.saved'));
@@ -208,6 +231,7 @@
 	}
 
 	function askDelete(s: Sig, event: MouseEvent) {
+		if (sigsRes.saving) return;
 		deleteTrigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
 		deleteError = '';
 		deleteTarget = s;
@@ -225,7 +249,7 @@
 		void restoreDeleteFocus();
 	}
 	async function confirmDelete() {
-		if (!deleteTarget || deleting || !proven) return;
+		if (!deleteTarget || deleting || !proven || sigsRes.saving) return;
 		const target = deleteTarget;
 		deleting = true;
 		deleteError = '';
@@ -236,9 +260,7 @@
 		deleting = false;
 		if (result.ok) {
 			if (editing?.id === target.id) {
-				editing = null;
-				originalAlias = '';
-				originalText = '';
+				clearDraft();
 			}
 			deleteTarget = null;
 			deleteTrigger = null;
@@ -260,7 +282,8 @@
 	<Card title={t('settings.signatures.title')}>
 		{#snippet actions()}
 			{#if proven && !loading && !sigsRes.error}
-				<Button size="sm" variant="primary" data-testid="sig-new-btn" onclick={() => requestDraft({ kind: 'new' })}>
+				<Button size="sm" variant="primary" data-testid="sig-new-btn" disabled={sigsRes.saving}
+					onclick={(e) => requestDraft({ kind: 'new' }, e.currentTarget)}>
 					<Icon name="Plus" size={14} />{t('settings.signatures.new')}
 				</Button>
 			{/if}
@@ -302,8 +325,10 @@
 										onclick={(e) => { e.preventDefault(); void setDefault(s, 'reply'); }} />
 									{t('settings.signatures.defaultReply')}
 								</label>
-								<Button size="sm" variant="ghost" onclick={() => requestDraft({ kind: 'edit', sig: s })}>{t('common.edit')}</Button>
+								<Button size="sm" variant="ghost" disabled={sigsRes.saving}
+									onclick={(e) => requestDraft({ kind: 'edit', sig: s }, e.currentTarget)}>{t('common.edit')}</Button>
 								<Button size="sm" variant="ghost" class="sj-sig-icon-btn" data-testid={`sig-delete-${s.id}`}
+									disabled={sigsRes.saving}
 									aria-label={deleteLabel(s, ambiguous)} onclick={(e) => askDelete(s, e)}>
 									<Icon name="Trash2" size={14} />
 								</Button>
@@ -322,7 +347,7 @@
 						<p class="sj-sig-error" role="alert">{editError}</p>
 					{/if}
 					<div class="sj-sig-editor-actions">
-						<Button size="sm" variant="ghost" onclick={() => { editing = null; editError = ''; }}>{t('common.cancel')}</Button>
+						<Button size="sm" variant="ghost" disabled={sigsRes.saving} onclick={cancelEdit}>{t('common.cancel')}</Button>
 						<Button size="sm" variant="primary" data-testid="sig-save-btn" disabled={sigsRes.saving} onclick={save}>{t('common.save')}</Button>
 					</div>
 				</div>

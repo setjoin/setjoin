@@ -308,6 +308,149 @@ describe('Signatures settings card (Task 3)', () => {
 		expect(await screen.findByTestId('sig-retry-btn')).toBeInTheDocument();
 	});
 
+	it('disables and guards new, edit, delete, and cancel while a save is pending', async () => {
+		let resolvePut!: (value: Response) => void;
+		const putPending = new Promise<Response>((resolve) => { resolvePut = resolve; });
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => SIGS, text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT') return putPending;
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-new-btn'));
+		await fireEvent.click(screen.getByTestId('sig-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Alias'), { target: { value: 'slow@corp.test' } });
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Slow draft' } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() =>
+			expect(fetchMock.mock.calls.some(([u, i]) =>
+				u === '/api/settings/signatures' && (i as RequestInit | undefined)?.method === 'PUT')).toBe(true)
+		);
+
+		const newBtn = screen.getByTestId('sig-new-btn');
+		const editBtn = screen.getAllByRole('button', { name: /edit/i })[0];
+		const deleteBtn = screen.getByTestId('sig-delete-2');
+		const cancelBtn = screen.getByRole('button', { name: /^cancel$/i });
+		expect(newBtn).toBeDisabled();
+		expect(editBtn).toBeDisabled();
+		expect(deleteBtn).toBeDisabled();
+		expect(cancelBtn).toBeDisabled();
+
+		// Guard the handlers too: even a direct invocation must not switch drafts,
+		// open the delete dialog, or dismiss the draft being saved.
+		newBtn.removeAttribute('disabled');
+		await fireEvent.click(newBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Signature')).toHaveValue('Slow draft');
+		editBtn.removeAttribute('disabled');
+		await fireEvent.click(editBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Signature')).toHaveValue('Slow draft');
+		deleteBtn.removeAttribute('disabled');
+		await fireEvent.click(deleteBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		cancelBtn.removeAttribute('disabled');
+		await fireEvent.click(cancelBtn);
+		expect(screen.getByLabelText('Signature')).toHaveValue('Slow draft');
+
+		resolvePut({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		await waitFor(() => expect(screen.queryByLabelText('Signature')).not.toBeInTheDocument());
+	});
+
+	it('does not wipe a newer draft when an in-flight save settles', async () => {
+		let resolvePut!: (value: Response) => void;
+		const putPending = new Promise<Response>((resolve) => { resolvePut = resolve; });
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => SIGS, text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT') return putPending;
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-new-btn'));
+		await fireEvent.click(screen.getByTestId('sig-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Alias'), { target: { value: 'draft@corp.test' } });
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[1]);
+		const dialog = await screen.findByRole('dialog');
+		// Save the dirty draft while the discard prompt is open.
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() =>
+			expect(fetchMock.mock.calls.some(([u, i]) =>
+				u === '/api/settings/signatures' && (i as RequestInit | undefined)?.method === 'PUT')).toBe(true)
+		);
+		await fireEvent.click(within(dialog).getByRole('button', { name: /discard/i }));
+		await waitFor(() =>
+			expect((screen.getByLabelText('Alias') as HTMLInputElement).value).toBe('sales@corp.test')
+		);
+
+		resolvePut({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		await new Promise((r) => setTimeout(r, 0));
+		expect((screen.getByLabelText('Alias') as HTMLInputElement).value).toBe('sales@corp.test');
+		expect(fetchMock.mock.calls.filter(([u, i]) =>
+			u === '/api/settings/signatures-list' && ((i as RequestInit | undefined)?.method ?? 'GET') === 'GET')).toHaveLength(1);
+		expect(toasts.find((item) => item.message === t('settings.signatures.saved'))).toBeUndefined();
+	});
+
+	it('blocks a confirmed delete while a save is pending', async () => {
+		let resolvePut!: (value: Response) => void;
+		const putPending = new Promise<Response>((resolve) => { resolvePut = resolve; });
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => SIGS, text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT') return putPending;
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-new-btn'));
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Pending edit' } });
+		await fireEvent.click(screen.getByTestId('sig-delete-2'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() =>
+			expect(fetchMock.mock.calls.some(([u, i]) =>
+				u === '/api/settings/signatures' && (i as RequestInit | undefined)?.method === 'PUT')).toBe(true)
+		);
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(fetchMock.mock.calls.some(([u, i]) =>
+			u === '/api/settings/signatures/2' && (i as RequestInit | undefined)?.method === 'DELETE')).toBe(false);
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+		resolvePut({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		await waitFor(() => expect(screen.queryByLabelText('Signature')).not.toBeInTheDocument());
+	});
+
+	it('returns focus to the triggering new or edit button after canceling the discard dialog', async () => {
+		render(SignaturesPage);
+		await waitFor(() => screen.getByTestId('sig-new-btn'));
+		await fireEvent.click(screen.getByTestId('sig-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Dirty draft' } });
+		const newBtn = screen.getByTestId('sig-new-btn');
+		newBtn.focus();
+		await fireEvent.click(newBtn);
+		let dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /cancel/i }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await waitFor(() => expect(newBtn).toHaveFocus());
+
+		const editBtn = screen.getAllByRole('button', { name: /edit/i })[1];
+		editBtn.focus();
+		await fireEvent.click(editBtn);
+		dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /cancel/i }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await waitFor(() => expect(editBtn).toHaveFocus());
+	});
+
 	it('flips the new-mail default via PUT when a radio is clicked', async () => {
 		render(SignaturesPage);
 		await waitFor(() => screen.getByTestId('sig-default-new-2'));
