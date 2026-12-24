@@ -202,6 +202,7 @@
 			return;
 		}
 
+		let refresh = false;
 		saving = true;
 		try {
 			const payload = {
@@ -216,10 +217,7 @@
 			else await adminDomainCreate(payload);
 			showForm = false;
 			clearFormErrors();
-			// Release saving before refreshing the list so opening a new dialog isn't locked.
-			saving = false;
-			// Re-read the list so the visible size is the persisted value, not the typed one.
-			await load();
+			refresh = true;
 		} catch (e) {
 			const status = errorStatus(e);
 			const message = parseError(e).message;
@@ -230,6 +228,9 @@
 		} finally {
 			saving = false;
 		}
+		// Re-read the list outside try...finally so a second save started during load()
+		// cannot have its saving flag cleared by the first save's finally block.
+		if (refresh) await load();
 	}
 
 	function dmarcVariant(policy: string): 'success' | 'warning' | 'danger' | 'neutral' {
