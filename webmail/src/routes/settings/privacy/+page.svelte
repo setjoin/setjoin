@@ -520,8 +520,9 @@
 		gap: var(--space-2);
 	}
 
-	.sj-trusted-body:focus {
-		outline: none;
+	.sj-trusted-body:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
 	}
 
 	.sj-trusted-list {
