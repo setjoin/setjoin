@@ -1,7 +1,7 @@
 -- #924. Exercise the deployed invoker boundary with the actual application
 -- grants. Fixture setup is confined to this disposable pgTAP transaction.
 BEGIN;
-SELECT plan(35);
+SELECT plan(37);
 SELECT mk_account('all-mail-owner-a') AS box_a \gset
 SELECT mk_account('all-mail-owner-b') AS box_b \gset
 SELECT user_id AS actor_a FROM mailboxes WHERE id=:box_a \gset
@@ -104,6 +104,15 @@ SELECT is(jmap_email_query(:box_a,'{"inAllMail":true,"text":"compass"}')->'ids',
 SELECT is(jmap_email_query(:box_a,jsonb_build_object(
               'inAllMail',true,'inMailbox',:harbor::text,'text','compass'))->'ids',
           '["924103"]'::jsonb,'an ordinary label does not release a quarantine marker');
+-- A06 #977 F1: quarantine removes the location tag, so bare `inArchive` would
+-- list quarantined mail even though All Mail hides it. The Archive view sends
+-- both flags; the intersection keeps only the true tagless archive.
+SELECT is(jmap_email_query(:box_a,'{"inArchive":true}')->'ids',
+          '["924102","924104","924102","924101"]'::jsonb,
+          'bare inArchive still means no location tag, so active and tag-only quarantine would appear');
+SELECT is(jmap_email_query(:box_a,'{"inArchive":true,"inAllMail":true}')->'ids',
+          '["924101"]'::jsonb,
+          'Archive view composes inArchive with inAllMail and excludes both quarantine forms');
 SELECT throws_ok(format('SELECT jmap_email_query(%s,%L::jsonb)',:box_b,'{"inAllMail":true}'),
                  'BZ006','Account not found','A cannot request B by passing a different account');
 

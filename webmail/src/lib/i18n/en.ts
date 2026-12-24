@@ -465,7 +465,9 @@ const en: Record<string, string> = {
   "compose.sensitivity": "Sensitivity",
   "compose.read_receipt": "Read receipt",
   "compose.flag_follow_up": "Flag for follow-up",
+  "privacy.review_invalid_preferences": "Could not verify your notification settings. Try again before changing read receipts.",
   "privacy.card_title": "Privacy",
+  "privacy.page_title": "Privacy settings",
   "privacy.read_receipt_label": "Read receipts",
   "privacy.read_receipt_desc":
     "Choose whether a read receipt is sent when you open a message that requests one. Your choice is enforced by the server.",
@@ -1148,6 +1150,13 @@ const en: Record<string, string> = {
   "settings.push_subscribe_enable": "Enable mail notifications",
   "settings.push_subscribe_granted":
     "Notifications are enabled on this device.",
+  "settings.push_account_on": "Account notifications are on.",
+  "settings.push_account_off": "Account notifications are off.",
+  "settings.push_status_not_asked": "Notifications are not enabled on this device yet.",
+  "settings.push_status_not_subscribed":
+    "This browser allows notifications, but this device isn't subscribed yet.",
+  "settings.push_status_can_receive": "This device can receive mail notifications.",
+  "settings.push_status_cannot_receive": "This device can't receive mail notifications.",
   "settings.push_subscribe_denied":
     "Notifications are blocked. Re-enable them in your browser's site settings to get mail alerts.",
   "settings.push_subscribe_unsupported":
@@ -1157,6 +1166,15 @@ const en: Record<string, string> = {
   "settings.notif_stop_desktop": "Stop push when desktop is online",
   "settings.notif_sound": "Notification sound",
   "settings.notif_mail_about": "Notify me about",
+  "settings.notif_sound_default": "Default",
+  "settings.notif_sound_chime": "Chime",
+  "settings.notif_sound_ping": "Ping",
+  "settings.notif_sound_silent": "Silent",
+  "settings.notif_mail_all": "All messages",
+  "settings.notif_mail_important": "Important only",
+  "settings.notif_mail_off": "Off",
+  "settings.notif_load_failed": "Could not load your notification preferences. Try again.",
+  "settings.notif_save_failed": "Could not save your notification preferences. Try again.",
   "settings.notif_calendar": "Calendar event reminders",
   "settings.notif_tasks": "Task due date reminders",
   "settings.notif_dnd_start": "Start time",
@@ -1504,11 +1522,13 @@ const en: Record<string, string> = {
   "admin.jobs.detail.hide": "Hide full {field}",
   "admin.jobs.detail.show": "Show full {field}",
   "admin.scope_sets.reach_unavailable": "Composition unavailable",
+  "approvalDelegation.load_failed": "Could not load approval delegation settings.",
   "common.retry": "Retry",
   "common.dismiss": "Dismiss",
   "toast.action_failed": "Action could not be completed. Please try again.",
   "common.success": "Success",
   "common.save": "Save",
+  "common.saving": "Saving…",
   "common.cancel": "Cancel",
   "common.delete": "Delete",
   "common.edit": "Edit",
@@ -3676,8 +3696,6 @@ const en: Record<string, string> = {
   "autoReply.manage": "Automatic replies",
   "autoReply.enable_label": "Send automatic replies",
   "autoReply.enable_desc": "Reply once to each sender while you are away.",
-  "autoReply.schedule_label": "Only send during a time period",
-  "autoReply.schedule_desc": "Replies turn off automatically at the end date.",
   "autoReply.start_date": "Start date",
   "autoReply.end_date": "End date",
   "autoReply.subject": "Subject",
@@ -3698,6 +3716,16 @@ const en: Record<string, string> = {
   "autoReply.date_range_error":
     "The start date must be on or before the end date.",
   "autoReply.audience_error": "Pick a valid audience for external replies.",
+  "autoReply.load_failed": "Could not load your automatic replies. Try again.",
+  "autoReply.duration_label": "How long should replies stay on?",
+  "autoReply.duration_indefinite": "Until I turn them off",
+  "autoReply.duration_range": "During a date range",
+  "autoReply.start_date_required": "Choose a start date.",
+  "autoReply.end_date_required": "Choose an end date.",
+  "autoReply.range_summary_indefinite": "Replies stay on until you turn them off.",
+  "autoReply.range_summary": "Replies run from {start} through {end}.",
+  "autoReply.range_summary_note":
+    "The end date is included. These dates are calendar days in the server's time zone.",
 
   // ── Approval delegation (out-of-office entrust) ──
   "approvalDelegation.title": "Approval delegation",
@@ -3710,6 +3738,7 @@ const en: Record<string, string> = {
   "approvalDelegation.search_placeholder": "Search for a colleague",
   "approvalDelegation.searching": "Searching…",
   "approvalDelegation.change": "Change",
+  "approvalDelegation.change_delegate": "Change delegate",
   "approvalDelegation.start": "Start",
   "approvalDelegation.end": "End",
   "approvalDelegation.save": "Save",
@@ -3719,10 +3748,15 @@ const en: Record<string, string> = {
     "Could not save your approval delegation. Try again.",
   "approvalDelegation.pick_delegate_error":
     "Choose a delegate to receive your approvals.",
-  "approvalDelegation.date_required_error":
-    "Set a start and end time for the delegation.",
+  "approvalDelegation.start_required": "Choose a start time.",
+  "approvalDelegation.end_required": "Choose an end time.",
   "approvalDelegation.date_range_error":
     "The start time must be before the end time.",
+  "approvalDelegation.search_empty":
+    "No one matches {query}. Check the spelling or try another name.",
+  "approvalDelegation.search_failed": "Could not search the directory. Try again.",
+  "approvalDelegation.search_results_count":
+    "{count, plural, one{1 match} other{{count} matches}}",
 
   // ── Onboarding welcome tour ──
   "onboarding.apps.title": "Switch between your apps",
@@ -4771,13 +4805,43 @@ const en: Record<string, string> = {
 
   // ── F3: simulate ────────────────────────────────────────────────────────
   "admin.conditional_access.simulate.empty":
-    "Build a context on the left and run a simulation to see which policy would apply.",
+    "Build a context and run a simulation to see which policy would apply.",
   "admin.conditional_access.simulate.run": "Run simulation",
   "admin.conditional_access.simulate.running": "Running…",
   "admin.conditional_access.simulate.more_conditions": "More conditions",
+  "admin.conditional_access.simulate.form_label": "Simulation context",
+  "admin.conditional_access.simulate.results_label": "Policy evaluation results",
   "admin.conditional_access.simulate.seed_from_signin": "Seed from a sign-in",
+  "admin.conditional_access.simulate.seed_correlation_label": "Sign-in correlation ID",
+  "admin.conditional_access.simulate.seed_not_found":
+    "No sign-in record matched that correlation ID.",
+  "admin.conditional_access.simulate.seed_error":
+    "Couldn't load the sign-in record. Retry.",
+  "admin.conditional_access.simulate.seed_invalid":
+    "The sign-in lookup did not return a readable record.",
+  "admin.conditional_access.simulate.seeded_title": "Seeded from sign-in {id}",
+  "admin.conditional_access.simulate.seed_missing":
+    "Not in this sign-in record (left blank): {fields}",
   "admin.conditional_access.simulate.seed_toast":
     "Loaded context from sign-in {id}.",
+  "admin.conditional_access.simulate.user_id": "User ID (numeric)",
+  "admin.conditional_access.simulate.user_id_invalid":
+    "Enter a positive numeric user ID, or leave it blank.",
+  "admin.conditional_access.simulate.protocol": "Protocol",
+  "admin.conditional_access.simulate.user_agent": "User agent",
+  "admin.conditional_access.simulate.auth_method": "Authentication method",
+  "admin.conditional_access.simulate.not_specified": "Not specified",
+  "admin.conditional_access.simulate.inputs": "Simulated inputs",
+  "admin.conditional_access.simulate.no_inputs":
+    "No explicit inputs — server defaults were used.",
+  "admin.conditional_access.simulate.incomplete":
+    "The simulation returned an incomplete result.",
+  "admin.conditional_access.simulate.missing_policy_trace":
+    "The matched policy was not included in the evaluation trace.",
+  "admin.conditional_access.simulate.report_only":
+    "Report-only finding — no enforced policy matched:",
+  "admin.conditional_access.simulate.announce_report_only":
+    "Report-only: {outcome} for {policy}.",
   "admin.conditional_access.simulate.nomatch":
     "No policy would apply to this context — the sign-in would be allowed by default.",
   "admin.conditional_access.simulate.load_error":
@@ -4795,6 +4859,25 @@ const en: Record<string, string> = {
   "admin.conditional_access.trace.condition.factors": "Factors",
   "admin.conditional_access.trace.condition.acr": "ACR level",
   "admin.conditional_access.trace.condition.scope": "Scope",
+  "admin.conditional_access.trace.condition.device_trust": "Device trust",
+  "admin.conditional_access.trace.condition.ip_reputation": "IP reputation",
+  "admin.conditional_access.trace.condition.geo_risk_tier": "Geo risk tier",
+  "admin.conditional_access.trace.condition.user_group": "User group",
+  "admin.conditional_access.trace.condition.auth_method": "Authentication method",
+  "admin.conditional_access.trace.condition.time_of_day": "Time of day",
+  "admin.conditional_access.trace.condition.location_in": "Location",
+  "admin.conditional_access.trace.condition.device_platform": "Device platform",
+  "admin.conditional_access.trace.condition.device_bound": "Device-bound",
+  "admin.conditional_access.trace.condition.require_approved_client_app": "Approved client app",
+  "admin.conditional_access.trace.policy_fallback": "Policy #{id}",
+
+  // ── T42: sign-in/decision semantics shared by why + simulate ─────────────
+  "admin.conditional_access.decision.allow": "Allowed",
+  "admin.conditional_access.decision.block": "Blocked",
+  "admin.conditional_access.decision.step_up": "Step-up required",
+  "admin.conditional_access.decision.notify": "Notify only",
+  "admin.conditional_access.decision.unknown":
+    "Unrecognised decision value from a newer server.",
 
   // ── F3: coverage ─────────────────────────────────────────────────────────
   "admin.conditional_access.coverage.all_clear":
@@ -4828,6 +4911,13 @@ const en: Record<string, string> = {
     'No user matches "{q}". Check the address or ID.',
   "admin.conditional_access.why.zero_signins":
     "No sign-ins for {user} in the last {window}.",
+  "admin.conditional_access.why.applied": "Applied search",
+  "admin.conditional_access.why.invalid_response": "The lookup did not return a valid list of sign-ins.",
+  "admin.conditional_access.why.window_limit": "30-day limit reached. Change or clear the search fields to check another period.",
+  "admin.conditional_access.why.sign_ins": "Sign-in records",
+  "admin.conditional_access.why.policy_trace": "Policy evaluation trace",
+  "admin.conditional_access.why.no_trace":
+    "No evaluation steps were recorded for this sign-in.",
   "admin.conditional_access.why.widen": "Widen the window",
   "admin.conditional_access.why.load_error":
     "Couldn't load the sign-in trace. Retry.",
@@ -4837,6 +4927,7 @@ const en: Record<string, string> = {
   "admin.conditional_access.why.window_label": "Time window",
   "admin.conditional_access.why.correlation_label": "Correlation ID (optional)",
   "admin.conditional_access.why.lookup_btn": "Look up",
+  "admin.conditional_access.why.clear": "Clear conditions",
   "admin.conditional_access.why.window.24h": "Last 24 hours",
   "admin.conditional_access.why.window.7d": "Last 7 days",
   "admin.conditional_access.why.window.30d": "Last 30 days",
@@ -5184,6 +5275,22 @@ const en: Record<string, string> = {
   "tou_admin.deleted_toast": "Document deleted.",
 
   // ── User risk dashboard (CA-3b T13) ──
+  "risk.review.receipts_label": "Reset results and remaining review scope",
+  "risk.review.receipts_heading": "Reset results",
+  "risk.review.scope_page": "Confirmed scope: {count} selected users on page {page} at confirmation time.",
+  "risk.review.scope_all": "Confirmed scope: all {count} matching users at confirmation time.",
+  "risk.review.summary": "{succeeded} of {total} reset confirmed; {notConfirmed} not confirmed; {retained} kept selected for a new confirmation.",
+  "risk.review.target_success": "{email}: reset confirmed (HTTP 204).",
+  "risk.review.target_failed": "{email}: reset failed (HTTP {status}).",
+  "risk.review.target_denied": "{email}: permission denied (HTTP {status}); not reset by this batch.",
+  "risk.review.target_not_found": "{email}: user risk record not found (HTTP 404).",
+  "risk.review.target_nonstandard": "{email}: unexpected HTTP {status} instead of 204; reset unconfirmed.",
+  "risk.review.target_unknown": "{email}: reset outcome unconfirmed (network error, timeout, or gateway uncertainty).",
+  "risk.review.target_skipped": "{email}: not attempted after permission was denied.",
+  "risk.review.limitation_absence": "A fresh list read can be capped and hides remediated entries, so an absent target is not proof of success. Only targets still listed unchanged and authorized remain selected for a new confirmation.",
+  "risk.review.announce": "Batch reset finished: {succeeded} of {total} confirmed; {notConfirmed} unconfirmed.",
+  "risk.review.toast_success": "{count} reset(s) confirmed.",
+  "risk.review.toast_partial": "Batch finished with unconfirmed targets.",
   "risk.title": "User risk",
   "risk.honesty":
     "Deterministic local heuristic (failed-auth velocity + country-pair impossible-travel over sign-in history). Country-granular, not GPS; not Microsoft Entra ML.",
