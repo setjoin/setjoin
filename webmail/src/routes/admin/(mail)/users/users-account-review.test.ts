@@ -305,6 +305,22 @@ describe('T48 account administration review', () => {
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 	});
 
+	it('reverts another row’s administrator switch immediately while an admin confirmation is busy', async () => {
+		const pending = deferred<void>();
+		api.update.mockReturnValueOnce(pending.promise);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('switch', { name: 'Local administrator access for alice@example.test' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Grant local administrator access' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Grant administrator access' }));
+		expect(api.update).toHaveBeenCalledTimes(1);
+		const bobSwitch = screen.getByRole('switch', { name: 'Local administrator access for bob@example.test' });
+		await fireEvent.click(bobSwitch);
+		expect(bobSwitch).not.toBeChecked();
+		expect(screen.getByRole('dialog', { name: 'Grant local administrator access' })).toHaveTextContent('alice@example.test');
+		pending.resolve();
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+	});
+
 	it('confirms impersonation with the target identity and switches only once after confirmation', async () => {
 		const pending = deferred<void>();
 		auth.impersonateUser.mockReturnValueOnce(pending.promise);
@@ -332,6 +348,26 @@ describe('T48 account administration review', () => {
 		await fireEvent.click(confirm);
 		expect(auth.impersonateUser).toHaveBeenCalledTimes(1);
 		expect(auth.impersonateUser).toHaveBeenCalledWith(5);
+		pending.resolve();
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/inbox'));
+	});
+
+	it('navigates to inbox when impersonateUser switches auth identity and generation before resolving', async () => {
+		const pending = deferred<void>();
+		auth.impersonateUser.mockImplementationOnce(async (userId: number) => {
+			authGeneration.update((n) => n + 1);
+			actor.set({ userId, email: 'alice@example.test', isAdmin: false, hasMailbox: true });
+			await pending.promise;
+		});
+		await renderPage();
+		const aliceHigh = screen.getByRole('group', { name: 'High impact: Alice (alice@example.test)' });
+		await fireEvent.click(within(aliceHigh).getByRole('button', { name: 'View as user' }));
+		const dialog = await screen.findByRole('dialog', { name: 'View as user' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Start viewing as user' }));
+		await waitFor(() => expect(get(actor)?.email).toBe('alice@example.test'));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(goto).not.toHaveBeenCalled();
+
 		pending.resolve();
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/inbox'));
 	});

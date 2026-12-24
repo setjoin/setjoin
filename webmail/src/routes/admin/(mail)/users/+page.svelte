@@ -134,7 +134,11 @@
 	let impersonateTarget = $state<AdminUser | null>(null);
 	let impersonateBusy = $state(false);
 	let impersonateError = $state('');
-	let impersonateSeq = 0;
+	// Attempt token survives the auth-scoped reset caused by impersonateUser()
+	// itself, which bumps authGeneration and swaps the identity before resolving.
+	let impersonateAttempt = 0;
+	let authScopeEpoch = 0;
+	let pageAlive = true;
 
 	let aliasUser = $state<AdminUser | null>(null);
 	let aliases = $state<Alias[]>([]);
@@ -311,6 +315,8 @@
 	}
 
 	onDestroy(() => {
+		pageAlive = false;
+		impersonateAttempt += 1;
 		clearTimeout(reconnectCandidateTimer);
 		clearTimeout(approverCandidateTimer);
 	});
@@ -491,15 +497,18 @@
 	}
 
 	// Session/identity changes invalidate every open dialog and in-flight dialog
-	// state; every request/mutation sequence is bumped so late responses and
-	// their finally blocks cannot write into the new session's state or locks.
+	// state; request/mutation sequences are bumped so late responses and their
+	// finally blocks cannot write into the new session's state or locks. An
+	// in-flight impersonation attempt keeps its own token (see confirmImpersonate).
 	function resetAuthScopedState() {
 		usersSeq += 1;
 		retainedSeq += 1;
 		editMutationSeq += 1;
 		passwordMutationSeq += 1;
 		adminConfirmSeq += 1;
-		impersonateSeq += 1;
+		// Increment only the scope epoch; an in-flight impersonation attempt
+		// owns its own navigation after impersonateUser() resolves.
+		authScopeEpoch += 1;
 		aliasAddSeq += 1;
 		aliasRemoveSeq += 1;
 		revokeApSeq += 1;
@@ -686,11 +695,12 @@
 	}
 
 	function requestToggleAdmin(u: AdminUser, input?: HTMLInputElement) {
-		if (adminConfirmBusy) return;
 		// The native checkbox toggled on click; restore its DOM property to the
-		// committed value while the confirmation is open or cancelled.
+		// committed value before the busy guard so another row never stays
+		// visually flipped while a confirmation is in flight.
 		if (input) input.checked = u.isLocalAdmin;
 		adminSwitchValues = { ...adminSwitchValues, [u.id]: u.isLocalAdmin };
+		if (adminConfirmBusy) return;
 		adminConfirmUser = u;
 		adminConfirmError = '';
 	}
@@ -1001,19 +1011,24 @@
 	async function confirmImpersonate() {
 		if (!impersonateTarget || impersonateBusy) return;
 		const target = impersonateTarget;
-		const seq = ++impersonateSeq;
+		const attempt = ++impersonateAttempt;
+		const scopeEpoch = authScopeEpoch;
 		impersonateBusy = true;
 		impersonateError = '';
 		try {
 			await impersonateUser(target.id);
-			if (seq !== impersonateSeq || impersonateTarget?.id !== target.id) return;
+			// impersonateUser() bumps the auth generation and swaps identity
+			// before it resolves, which runs resetAuthScopedState() and closes
+			// this confirmation. Navigate unless the page is gone, the session
+			// logged out, or a newer impersonation attempt superseded this one.
+			if (!pageAlive || attempt !== impersonateAttempt || !actor) return;
 			impersonateTarget = null;
 			goto('/inbox');
 		} catch (e) {
-			if (seq !== impersonateSeq || impersonateTarget?.id !== target.id) return;
+			if (!pageAlive || attempt !== impersonateAttempt || scopeEpoch !== authScopeEpoch) return;
 			impersonateError = parseError(e).message;
 		} finally {
-			if (seq === impersonateSeq) impersonateBusy = false;
+			if (attempt === impersonateAttempt) impersonateBusy = false;
 		}
 	}
 
