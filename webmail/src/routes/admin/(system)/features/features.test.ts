@@ -163,6 +163,18 @@ async function openRemoval() {
 	await fillAuditReason('remove stale test row');
 }
 
+function tabbableElements(): HTMLElement[] {
+	return Array.from(document.querySelectorAll<HTMLElement>(
+		'a[href], button, input, select, textarea, summary, [tabindex]'
+	)).filter((element) => {
+		if (element.matches(':disabled')) return false;
+		if (element.getAttribute('aria-disabled') === 'true') return false;
+		if (element.tabIndex < 0) return false;
+		if (element.closest('[hidden], [aria-hidden="true"]')) return false;
+		return true;
+	});
+}
+
 describe('admin feature registry UI', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
@@ -701,6 +713,19 @@ describe('admin feature registry UI', () => {
 		expect(labelRule).toMatch(/display:\s*inline-flex/);
 		expect(labelRule).toMatch(/align-items:\s*center/);
 		expect(labelRule).toMatch(/min-height:\s*var\(--touch-target-min\)/);
+		const spacing = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), '../../../../lib/theme/spacing.css'),
+			'utf-8'
+		);
+		const tokenValue = spacing.match(/--touch-target-min:\s*([^;]+);/)?.[1].trim() ?? '';
+		const pxMatch = tokenValue.match(/^(\d+(?:\.\d+)?)px$/);
+		const remMatch = tokenValue.match(/^(\d+(?:\.\d+)?)rem$/);
+		const tokenPx = pxMatch
+			? Number(pxMatch[1])
+			: remMatch
+				? Number(remMatch[1]) * 16
+				: Number.NaN;
+		expect(tokenPx, `--touch-target-min resolves from "${tokenValue}"`).toBeGreaterThanOrEqual(44);
 	});
 
 	it('shows load failures and keeps controls disabled without permission', async () => {
@@ -876,6 +901,174 @@ describe('admin feature registry UI', () => {
 		expect(within(imapRow).queryByText('feature.imap', { exact: true })).not.toBeInTheDocument();
 	});
 
+	it('filters search and saved/effective differences across a long multi-category registry', async () => {
+		rows = [
+			toggle({
+				key: 'legacy.qa_alpha',
+				classification: 'unknown',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				description: 'Quokka legacy alpha'
+			}),
+			toggle({
+				key: 'legacy.qa_beta',
+				classification: 'unknown',
+				description: 'Quokka legacy beta'
+			}),
+			toggle({
+				key: 'legacy.qa_gamma',
+				classification: 'unknown',
+				description: 'Unrelated legacy gamma'
+			}),
+			toggle({
+				key: 'feature.qa_protocol_1',
+				category: 'protocol',
+				description: 'Quokka protocol one'
+			}),
+			toggle({
+				key: 'feature.qa_protocol_2',
+				category: 'protocol',
+				description: 'Protocol two'
+			}),
+			toggle({
+				key: 'feature.qa_protocol_3',
+				category: 'protocol',
+				description: 'Protocol three'
+			}),
+			toggle({
+				key: 'feature.qa_workload_1',
+				category: 'workload',
+				description: 'Quokka workload one'
+			}),
+			toggle({
+				key: 'feature.qa_workload_2',
+				category: 'workload',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: false,
+				gatewaySource: 'environment',
+				description: 'Workload two'
+			}),
+			toggle({
+				key: 'feature.qa_workload_3',
+				category: 'workload',
+				description: 'Workload three'
+			}),
+			toggle({
+				key: 'feature.qa_workload_4',
+				category: 'workload',
+				description: 'Workload four'
+			}),
+			toggle({
+				key: 'feature.qa_security_1',
+				description: 'Quokka security one'
+			}),
+			toggle({
+				key: 'feature.qa_security_2',
+				description: 'Security two',
+				defaultEnabled: true,
+				gatewayEffective: true,
+				gatewaySource: 'environment'
+			}),
+			toggle({
+				key: 'feature.qa_security_3',
+				description: 'Security three'
+			})
+		];
+		expect(rows).toHaveLength(13);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowConfig();
+		const search = await screen.findByLabelText('Search features by name or key');
+		expect(screen.getByRole('region', { name: 'Unrecognized settings' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Protocols' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Workloads' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Security Policies' })).toBeInTheDocument();
+		expect(document.querySelectorAll('.sj-feature-row')).toHaveLength(13);
+
+		await fireEvent.input(search, { target: { value: 'QUOKKA' } });
+		for (const match of [
+			'Quokka legacy alpha',
+			'Quokka legacy beta',
+			'Quokka protocol one',
+			'Quokka workload one',
+			'Quokka security one'
+		]) {
+			expect(screen.getByText(match)).toBeVisible();
+		}
+		for (const hidden of [
+			'Unrelated legacy gamma',
+			'Protocol two',
+			'Workload two',
+			'Security two'
+		]) {
+			expect(screen.queryByText(hidden)).not.toBeInTheDocument();
+		}
+		expect(screen.getByRole('region', { name: 'Unrecognized settings' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Protocols' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Workloads' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Security Policies' })).toBeInTheDocument();
+		const categories = screen.getByRole('navigation', { name: 'Switch categories' });
+		expect(within(categories).getAllByRole('link')).toHaveLength(4);
+		expect(document.querySelectorAll('.sj-feature-row')).toHaveLength(5);
+
+		await fireEvent.input(search, { target: { value: 'feature.qa_protocol_2' } });
+		expect(screen.getByText('Protocol two')).toBeVisible();
+		expect(screen.queryByText('Quokka protocol one')).not.toBeInTheDocument();
+		expect(screen.queryByRole('region', { name: 'Unrecognized settings' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('region', { name: 'Workloads' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('region', { name: 'Security Policies' })).not.toBeInTheDocument();
+		expect(document.querySelectorAll('.sj-feature-row')).toHaveLength(1);
+
+		await fireEvent.input(search, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('switch', { name: 'Only show saved/effective differences' }));
+		expect(screen.getByText('Workload two')).toBeVisible();
+		expect(screen.getByText('Security two')).toBeVisible();
+		expect(screen.getByRole('region', { name: 'Workloads' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Security Policies' })).toBeInTheDocument();
+		expect(screen.queryByRole('region', { name: 'Unrecognized settings' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('region', { name: 'Protocols' })).not.toBeInTheDocument();
+		expect(document.querySelectorAll('.sj-feature-row')).toHaveLength(2);
+
+		await fireEvent.input(search, { target: { value: 'quokka' } });
+		expect(screen.getByText('No features match the current filters.')).toBeVisible();
+		expect(document.querySelectorAll('.sj-feature-row')).toHaveLength(0);
+
+		await fireEvent.input(search, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('switch', { name: 'Only show saved/effective differences' }));
+		expect(screen.getByRole('region', { name: 'Unrecognized settings' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Protocols' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Workloads' })).toBeInTheDocument();
+		expect(screen.getByRole('region', { name: 'Security Policies' })).toBeInTheDocument();
+		expect(document.querySelectorAll('.sj-feature-row')).toHaveLength(13);
+	});
+
+	it('expands and collapses technical details through the native details summary', async () => {
+		await renderConfigured();
+		const imapRow = screen.getByText(IMAP_DESC_EN).closest('.sj-feature-row') as HTMLElement;
+		const details = imapRow.querySelector('details.sj-feature-tech') as HTMLDetailsElement | null;
+		expect(details).not.toBeNull();
+		expect(details!.open).toBe(false);
+		const summary = within(imapRow).getByText('Technical details');
+		expect(summary.tagName).toBe('SUMMARY');
+		expect(summary.tabIndex).toBe(0);
+		expect(tabbableElements()).toContain(summary);
+		expect(within(imapRow).getByText('Technical key: feature.imap')).toBeInTheDocument();
+		expect(within(imapRow).getByText('Default intent: on')).toBeInTheDocument();
+
+		await fireEvent.click(summary);
+		expect(details!.open).toBe(true);
+		expect(details!.hasAttribute('open')).toBe(true);
+
+		await fireEvent.click(summary);
+		expect(details!.open).toBe(false);
+		expect(details!.hasAttribute('open')).toBe(false);
+		expect(api.set).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
 	it('excludes unknown saved state from the saved/effective differences filter', async () => {
 		rows = [
 			toggle({
@@ -935,6 +1128,7 @@ describe('admin feature registry UI', () => {
 		const switchControl = screen.getByRole('switch', { name: 'IMAP' });
 		expect(switchControl).toBeDisabled();
 		expect(switchControl).toBeChecked();
+		expect(tabbableElements()).not.toContain(switchControl);
 
 		await fireEvent.click(screen.getByText('IMAP'));
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -1157,15 +1351,48 @@ describe('admin feature registry UI', () => {
 		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
 	});
 
-	it('does not toggle on Tab focus and restores focus to the originating switch after cancel', async () => {
+	it('keeps the switch state unchanged across real keyboard tab stops and restores focus after cancel', async () => {
 		await renderConfigured();
 		const imap = screen.getByRole('switch', { name: 'IMAP' });
+		const spf = screen.getByRole('switch', { name: 'SPF' });
+		expect(imap).toHaveAttribute('type', 'checkbox');
+		expect(imap.tabIndex).toBe(0);
+		expect(imap).not.toBeDisabled();
+		expect(imap).toHaveAttribute('aria-checked', 'true');
+		expect(spf.tabIndex).toBe(0);
+		expect(spf).not.toBeDisabled();
+		expect(spf).toHaveAttribute('aria-checked', 'false');
+		const tabbable = tabbableElements();
+		const imapIndex = tabbable.indexOf(imap);
+		const spfIndex = tabbable.indexOf(spf);
+		expect(imapIndex).toBeGreaterThanOrEqual(0);
+		expect(spfIndex).toBeGreaterThan(imapIndex);
+		const nextAfterImap = tabbable[imapIndex + 1];
+		expect(nextAfterImap).toBeDefined();
+		expect(nextAfterImap).not.toBe(imap);
+
 		imap.focus();
 		expect(imap).toHaveFocus();
 		await fireEvent.keyDown(imap, { key: 'Tab' });
 		expect(api.set).not.toHaveBeenCalled();
 		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 		expect(imap).toBeChecked();
+
+		// jsdom does not implement browser Tab traversal, so walk the real
+		// focusable DOM order and verify navigation never opens a confirmation
+		// or mutates switch state.
+		nextAfterImap.focus();
+		expect(nextAfterImap).toHaveFocus();
+		await fireEvent.keyDown(nextAfterImap, { key: 'Tab' });
+		for (const control of tabbable) {
+			control.focus();
+			expect(control).toHaveFocus();
+			await fireEvent.keyDown(control, { key: 'Tab' });
+		}
+		expect(api.set).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
+		expect(screen.getByRole('switch', { name: 'SPF' })).not.toBeChecked();
 
 		await fireEvent.click(imap);
 		const dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
@@ -1262,10 +1489,28 @@ describe('admin feature registry UI', () => {
 		);
 		const reload = result.component.loadToggles();
 		jmapSession.set(configSession(false));
-		rows = baseRows.map((row) => ({
-			...row,
-			description: row.key === 'feature.imap' ? 'Stale after access loss' : row.description
-		}));
+		const staleUnknownKey = 'legacy.stale_after_access_loss';
+		const staleUnknownDescription = 'Stale unknown row after access loss';
+		rows = [
+			...baseRows.map((row) => row.key === 'feature.imap'
+				? {
+					...row,
+					enabled: false,
+					storedEnabled: false,
+					gatewayEffective: false,
+					description: 'Stale after access loss'
+				}
+				: row),
+			toggle({
+				key: staleUnknownKey,
+				classification: 'unknown',
+				enabled: true,
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				description: staleUnknownDescription
+			})
+		];
 		resolveSwitches(rows.filter((row) => row.classification === 'known'));
 		resolveList(rows);
 
@@ -1276,7 +1521,11 @@ describe('admin feature registry UI', () => {
 		expect(screen.queryByRole('dialog', { name: 'Change feature setting?' })).not.toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Minimal' })).toBeDisabled();
 		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeDisabled();
+		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
 		expect(screen.queryByText('Stale after access loss')).not.toBeInTheDocument();
+		expect(screen.queryByText(staleUnknownDescription)).not.toBeInTheDocument();
+		expect(screen.queryByText(staleUnknownKey)).not.toBeInTheDocument();
+		expect(screen.queryByText('1 unrecognized setting needs review before registry enforcement.')).not.toBeInTheDocument();
 	});
 
 	it('refreshes a verified read-only viewer registry instead of discarding the reload', async () => {
