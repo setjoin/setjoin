@@ -158,8 +158,7 @@
 					!isString(domain) ||
 					!isCount(domainPass) ||
 					!isCount(domainFail) ||
-					!isString(policy) ||
-					policy.length === 0
+					!isString(policy)
 				) {
 					throw malformedResponse();
 				}
@@ -326,7 +325,7 @@
 						<thead><tr><th>Domain</th><th>Pass</th><th>Fail</th><th>Policy</th></tr></thead>
 						<tbody>
 							{#if stats.byDomain.length === 0}<tr><td colspan="4">No data today</td></tr>
-							{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy)} label={d.policy} /></td></tr>{/each}{/if}
+							{:else}{#each stats.byDomain as d}<tr><td>{d.domain}</td><td>{d.pass}</td><td>{d.fail}</td><td><Badge variant={policyVariant(d.policy)} label={d.policy || '—'} /></td></tr>{/each}{/if}
 						</tbody>
 					</table>
 				{/snippet}

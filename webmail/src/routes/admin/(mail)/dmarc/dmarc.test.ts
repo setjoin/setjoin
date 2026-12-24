@@ -624,6 +624,26 @@ describe('admin DMARC monitor page', () => {
 		expect(liveScope().getByText(/Last successful read/).textContent).toBe(before);
 	});
 
+	it('accepts an empty string policy emitted when a report outlives its domain row', async () => {
+		// Mirrors server/crates/domains/mail-security/src/sql.rs DMARC_LIVE_BY_DOMAIN:
+		// COALESCE((SELECT d.dmarc_policy FROM domains d WHERE d.name = q.domain LIMIT 1), '')
+		api.adminFetch.mockImplementation(
+			dispatcher(
+				res({
+					...statsPayload,
+					byDomain: [{ domain: 'retired.example', pass: 3, fail: 1, policy: '' }],
+				}),
+				res(failuresPayload),
+				res(trendPayload),
+			),
+		);
+		const { container } = render(DmarcPage);
+		const liveScope = within(section(container, 'live'));
+		expect(await liveScope.findByText('retired.example')).toBeInTheDocument();
+		expect(liveScope.queryByRole('alert')).not.toBeInTheDocument();
+		expect(liveScope.getByText('—')).toBeInTheDocument();
+	});
+
 	it('rejects a failures refresh missing details while preserving confirmed data and lastSuccessAt', async () => {
 		const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(47 as never);
 		vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
