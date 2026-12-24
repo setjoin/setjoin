@@ -92,23 +92,87 @@
 		await Promise.allSettled([loadLive(), loadFailures(), loadTrend()]);
 	}
 
+	function isRecord(value: unknown): value is Record<string, unknown> {
+		return typeof value === 'object' && value !== null && !Array.isArray(value);
+	}
+	function isCount(value: unknown): value is number {
+		return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+	}
+	function isString(value: unknown): value is string {
+		return typeof value === 'string';
+	}
+	function malformedResponse(): Error {
+		return new Error(t('admin.dmarc.invalid_response'));
+	}
+
 	function pickLive(body: unknown): DmarcLive {
-		const value = (body ?? {}) as Record<string, unknown>;
-		return {
-			pass: Number(value.pass ?? 0),
-			fail: Number(value.fail ?? 0),
-			none: Number(value.none ?? 0),
-			temperror: Number(value.temperror ?? 0),
-			byDomain: Array.isArray(value.byDomain) ? (value.byDomain as DmarcDomain[]) : [],
-		};
+		if (!isRecord(body)) throw malformedResponse();
+		const { pass, fail, none, temperror, byDomain } = body;
+		if (!isCount(pass) || !isCount(fail) || !isCount(none) || !isCount(temperror)) {
+			throw malformedResponse();
+		}
+		if (byDomain !== null && !Array.isArray(byDomain)) throw malformedResponse();
+		const domains: DmarcDomain[] = [];
+		if (byDomain !== null) {
+			for (const entry of byDomain) {
+				if (!isRecord(entry)) throw malformedResponse();
+				const { domain, pass: domainPass, fail: domainFail, policy } = entry;
+				if (
+					!isString(domain) ||
+					!isCount(domainPass) ||
+					!isCount(domainFail) ||
+					(policy !== undefined && policy !== null && !isString(policy))
+				) {
+					throw malformedResponse();
+				}
+				const domainEntry: DmarcDomain = {
+					domain,
+					pass: domainPass,
+					fail: domainFail,
+				};
+				if (typeof policy === 'string' || policy === null) domainEntry.policy = policy;
+				domains.push(domainEntry);
+			}
+		}
+		return { pass, fail, none, temperror, byDomain: domains };
 	}
 	function pickFailures(body: unknown): DmarcFailure[] {
-		const value = (body ?? {}) as Record<string, unknown>;
-		return Array.isArray(value.failures) ? (value.failures as DmarcFailure[]) : [];
+		if (!isRecord(body)) throw malformedResponse();
+		const { failures } = body;
+		if (failures === null) return [];
+		if (!Array.isArray(failures)) throw malformedResponse();
+		const items: DmarcFailure[] = [];
+		for (const entry of failures) {
+			if (!isRecord(entry)) throw malformedResponse();
+			const { time, from, spf, dkim, dmarc } = entry;
+			if (
+				!isString(time) ||
+				!isString(from) ||
+				!isString(spf) ||
+				!isString(dkim) ||
+				!isString(dmarc)
+			) {
+				throw malformedResponse();
+			}
+			items.push({ time, from, spf, dkim, dmarc });
+		}
+		return items;
 	}
 	function pickTrend(body: unknown): DmarcTrendDay[] {
-		const value = (body ?? {}) as Record<string, unknown>;
-		return Array.isArray(value.days) ? (value.days as DmarcTrendDay[]) : [];
+		if (!isRecord(body)) throw malformedResponse();
+		const { days } = body;
+		if (days === null) return [];
+		if (!Array.isArray(days)) throw malformedResponse();
+		const items: DmarcTrendDay[] = [];
+		for (const entry of days) {
+			if (!isRecord(entry)) throw malformedResponse();
+			const { date, pass, fail, none } = entry;
+			if (!isString(date) || !isCount(pass) || !isCount(fail) || !isCount(none)) {
+				throw malformedResponse();
+			}
+			items.push({ date, pass, fail, none });
+		}
+		return items;
 	}
 
 	async function loadSection<T>(

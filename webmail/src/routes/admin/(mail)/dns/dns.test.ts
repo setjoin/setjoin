@@ -81,6 +81,33 @@ describe('DNS and outbound TLS policy page', () => {
 		expect(screen.getByText('p=reject')).toBeInTheDocument();
 	});
 
+	it.each([
+		['10 mail.example.test', 'mail.example.test'],
+		['10 mail.example.test.', 'mail.example.test'],
+		['mail.example.test', 'mail.example.test'],
+		['10 MX.Example.Test.', 'mx.example.test'],
+		['', 'mail.example.test'],
+		['10', 'mail.example.test'],
+		['10 invalid', 'mail.example.test'],
+	])('renders the DANE owner from MX %j as %s', async (mx, expectedHost) => {
+		api.adminDNSGenerate.mockResolvedValueOnce({
+			domain: 'example.test',
+			recommendedA: 'mail.example.test A 192.0.2.10',
+			mx,
+			spf: 'v=spf1 mx -all',
+			dkim: [{ selector: 'sj', record: 'sj._domainkey TXT key' }],
+			dmarc: 'v=DMARC1; p=reject',
+			mtasts: '_mta-sts TXT v=STSv1',
+			tlsa: '_25._tcp TLSA 3 1 1 abc',
+		});
+		render(DNSPage);
+		await waitFor(() => expect(api.adminGetTLSPolicy).toHaveBeenCalledOnce());
+		await fireEvent.input(screen.getByPlaceholderText('example.com'), { target: { value: 'example.test' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Generate Records' }));
+		expect(await screen.findByText(`dig +dnssec _25._tcp.${expectedHost} TLSA`)).toBeInTheDocument();
+		expect(screen.queryByText(/dig \+dnssec _25\._tcp\.10\b/)).not.toBeInTheDocument();
+	});
+
 	it('edits disjoint enforce/skip lists, changes mode, and saves the exact policy', async () => {
 		render(DNSPage);
 		await screen.findByText('secure.example');
@@ -477,6 +504,50 @@ describe('DNS and outbound TLS policy page', () => {
 		expect(removeButtonsFor('legacy.example')).toHaveLength(1);
 		expect(api.adminPutTLSPolicy).not.toHaveBeenCalled();
 
+		await fireEvent.click(screen.getByRole('button', { name: 'Save Policy' }));
+		await waitFor(() => expect(api.adminPutTLSPolicy).toHaveBeenCalledWith({
+			enforce_domains: ['secure.example', 'partner.example'],
+			skip_domains: ['legacy.example'],
+			global_mode: 'opportunistic',
+			pqc_enabled: true,
+		}));
+	});
+
+	it('normalizes whitespace around trailing root dots before duplicate, cross-list, and submission checks', async () => {
+		api.adminGetTLSPolicy.mockResolvedValueOnce({
+			enforce_domains: ['secure.example'],
+			skip_domains: ['legacy.example'],
+			global_mode: 'opportunistic',
+			pqc_enabled: true,
+		});
+		render(DNSPage);
+		await screen.findByText('secure.example');
+		const enforceInput = screen.getByLabelText('Enforce Domains') as HTMLInputElement;
+		const skipInput = screen.getByLabelText('Skip Domains') as HTMLInputElement;
+		const addButtons = screen.getAllByRole('button', { name: 'Add' });
+		const removeButtonsFor = (domain: string) =>
+			screen.queryAllByRole('button', { name: `Remove tag ${domain}` });
+
+		await fireEvent.input(enforceInput, { target: { value: 'Secure.Example .' } });
+		await fireEvent.click(addButtons[0]);
+		expect(await screen.findByText('Domain is already listed in Enforce Domains.')).toBeInTheDocument();
+		expect(enforceInput).toHaveValue('Secure.Example .');
+		expect(removeButtonsFor('secure.example')).toHaveLength(1);
+		expect(removeButtonsFor('secure.example ')).toHaveLength(0);
+
+		await fireEvent.input(skipInput, { target: { value: 'secure.example. ' } });
+		await fireEvent.click(addButtons[1]);
+		expect(
+			await screen.findByText(/Domain is already listed in Enforce Domains\. Remove it there before adding it to Skip Domains\./),
+		).toBeInTheDocument();
+		expect(skipInput).toHaveValue('secure.example. ');
+		expect(removeButtonsFor('secure.example')).toHaveLength(1);
+		expect(api.adminPutTLSPolicy).not.toHaveBeenCalled();
+
+		await fireEvent.input(enforceInput, { target: { value: 'Partner.Example .' } });
+		await fireEvent.click(addButtons[0]);
+		expect(enforceInput).toHaveValue('');
+		expect(removeButtonsFor('partner.example')).toHaveLength(1);
 		await fireEvent.click(screen.getByRole('button', { name: 'Save Policy' }));
 		await waitFor(() => expect(api.adminPutTLSPolicy).toHaveBeenCalledWith({
 			enforce_domains: ['secure.example', 'partner.example'],

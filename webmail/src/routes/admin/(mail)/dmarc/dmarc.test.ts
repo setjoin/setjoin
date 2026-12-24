@@ -473,11 +473,18 @@ describe('admin DMARC monitor page', () => {
 		expect(signals.every((signal) => signal?.aborted)).toBe(true);
 	});
 
-	it.each([{ byDomain: [] }, { byDomain: null }])(
-		'shows confirmed empty states and last-success times after successful responses (byDomain: $byDomain)',
-		async ({ byDomain }) => {
+	it.each([
+		{ byDomain: [], failures: null, days: null },
+		{ byDomain: null, failures: [], days: [] },
+	])(
+		'shows confirmed empty states and last-success times after successful responses (byDomain: $byDomain, failures: $failures, days: $days)',
+		async ({ byDomain, failures, days }) => {
 			api.adminFetch.mockImplementation(
-				dispatcher(res({ pass: 0, fail: 0, none: 0, temperror: 2, byDomain }), res({}), res({})),
+				dispatcher(
+					res({ pass: 0, fail: 0, none: 0, temperror: 2, byDomain }),
+					res({ failures }),
+					res({ days }),
+				),
 			);
 			const { container } = render(DmarcPage);
 
@@ -491,6 +498,72 @@ describe('admin DMARC monitor page', () => {
 			}
 		},
 	);
+
+	it('rejects missing required fields in 200 payloads instead of showing confirmed empty data', async () => {
+		api.adminFetch.mockImplementation(dispatcher(res({}), res({}), res({})));
+		const { container } = render(DmarcPage);
+
+		await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(3));
+		expect(container.querySelectorAll('.sj-stat-count')).toHaveLength(0);
+		expect(screen.queryByText('No data today')).not.toBeInTheDocument();
+		expect(screen.queryByText('No trend data available')).not.toBeInTheDocument();
+		expect(screen.queryByText('No recent failures')).not.toBeInTheDocument();
+		for (const name of ['live', 'trend', 'failures'] as const) {
+			expect(within(section(container, name)).getByRole('alert')).toHaveTextContent(
+				'Unexpected DMARC response from the server.',
+			);
+		}
+	});
+
+	it('fails closed on malformed refresh payloads without erasing confirmed data or advancing lastSuccessAt', async () => {
+		const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(37 as never);
+		vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+		let now = 1_700_000_000_000;
+		vi.spyOn(Date, 'now').mockImplementation(() => now);
+		const { container } = render(DmarcPage);
+		await screen.findByText('example.com');
+		await screen.findByTitle('2026-09-14: Pass 5, Fail 2, None 1');
+		await screen.findByText('spoof@bad.example');
+		const before = Object.fromEntries(
+			(['live', 'trend', 'failures'] as const).map((name) => [
+				name,
+				within(section(container, name)).getByText(/Last successful read/).textContent,
+			]),
+		) as Record<'live' | 'trend' | 'failures', string | null>;
+
+		now += 60_000;
+		api.adminFetch.mockImplementation(async (path: string) => {
+			if (path.includes('/live')) {
+				return res({ pass: '12', fail: 4, none: 3, temperror: 1, byDomain: [] });
+			}
+			if (path.includes('/failures')) return res({ failures: 'not-a-list' });
+			if (path.includes('/trend')) {
+				return res({ days: [{ date: '2026-09-20', pass: null, fail: 3, none: 1 }] });
+			}
+			throw new Error(`unexpected adminFetch path: ${path}`);
+		});
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
+		const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
+		tick();
+
+		await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(3));
+		for (const name of ['live', 'trend', 'failures'] as const) {
+			const scope = within(section(container, name));
+			expect(scope.getByRole('alert')).toHaveTextContent('Unexpected DMARC response from the server.');
+			// A malformed 200 refresh neither replaces confirmed data nor moves the
+			// last-success timestamp forward.
+			expect(scope.getByText(/Last successful read/).textContent).toBe(before[name]);
+		}
+		expect(within(section(container, 'live')).getByText('12')).toBeInTheDocument();
+		expect(within(section(container, 'live')).getByText('example.com')).toBeInTheDocument();
+		expect(
+			within(section(container, 'trend')).getByTitle('2026-09-14: Pass 5, Fail 2, None 1'),
+		).toBeInTheDocument();
+		expect(within(section(container, 'failures')).getByText('spoof@bad.example')).toBeInTheDocument();
+		expect(screen.queryByText('No data today')).not.toBeInTheDocument();
+		expect(screen.queryByText('No trend data available')).not.toBeInTheDocument();
+		expect(screen.queryByText('No recent failures')).not.toBeInTheDocument();
+	});
 
 	it('exposes trend dates and per-day counts in an accessible data list', async () => {
 		render(DmarcPage);

@@ -18,6 +18,14 @@ describe('admin domain input rules', () => {
 		expect(normalizePolicyDomain('example.com')).toBe('example.com');
 	});
 
+	it('normalizes whitespace around trailing root dots before validation and identity checks', () => {
+		expect(normalizePolicyDomain('Secure.Example .')).toBe('secure.example');
+		expect(normalizePolicyDomain('secure.example. ')).toBe('secure.example');
+		expect(normalizePolicyDomain(' Secure.Example . . ')).toBe('secure.example');
+		expect(isValidDomainName(normalizePolicyDomain('Secure.Example .'))).toBe(true);
+		expect(domainNameProblem(normalizePolicyDomain('secure.example. '))).toBe('');
+	});
+
 	it.each([
 		'example.com',
 		'EXAMPLE.TEST',

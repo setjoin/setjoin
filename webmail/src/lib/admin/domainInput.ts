@@ -43,7 +43,15 @@ export function domainNameProblem(raw: string): DomainNameProblem {
 
 /** Same identity the delivery worker resolves: case-insensitive, no trailing root dot. */
 export function normalizePolicyDomain(raw: string): string {
-	return raw.trim().toLowerCase().replace(/\.+$/, '');
+	// Trim and strip trailing root dots repeatedly so ambiguous forms such as
+	// "Secure.Example ." and "secure.example. " converge on the same canonical
+	// identity used for validation, duplicate/conflict checks, and submission.
+	let value = raw.trim().toLowerCase();
+	for (;;) {
+		const next = value.replace(/\.+$/, '').trim();
+		if (next === value) return value;
+		value = next;
+	}
 }
 
 export function parseMessageBytes(raw: string): { bytes: number | null; problem: MessageBytesProblem } {

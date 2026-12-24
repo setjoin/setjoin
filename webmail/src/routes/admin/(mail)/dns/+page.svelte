@@ -130,11 +130,22 @@
 			savedTimer = setTimeout(() => { tlsPolicySaved = false; }, 3000);
 		} catch (e) {
 			tlsPolicyError = errorStatus(e) === 403
-				? 'Permission denied: changing the outbound TLS policy requires the security.write permission.'
+				? t('admin.dns_review.permission_denied')
 				: parseError(e).message;
 		} finally {
 			tlsPolicySaving = false;
 		}
+	}
+
+	function mxHostForDane(mx: string | undefined, domain: string): string {
+		const base = domain.trim().replace(/\.+$/, '');
+		const fallback = base ? `mail.${base}` : 'mail';
+		const tokens = (mx ?? '').trim().split(/\s+/).filter(Boolean);
+		if (tokens.length === 0) return fallback;
+		const host = /^\d+$/.test(tokens[0]) ? tokens[1] : tokens[0];
+		if (!host) return fallback;
+		const normalized = host.replace(/\.+$/, '').toLowerCase();
+		return normalized && isValidDomainName(normalized) ? normalized : fallback;
 	}
 
 	function onEnforceInput(next: string) {
@@ -349,7 +360,7 @@
 						<li><strong>Publish DS record</strong> in your parent zone -- your registrar provides this after enabling DNSSEC</li>
 						<li><strong>Verify DNSSEC</strong>: <code>dig +dnssec {recordsDomain} SOA</code> -- look for <code>ad</code> flag (Authenticated Data)</li>
 						<li><strong>Publish TLSA record</strong> above once DNSSEC is active on your domain</li>
-						<li><strong>Verify DANE</strong>: <code>dig +dnssec _25._tcp.{r.mx.split(' ')[0] || 'mail.' + recordsDomain} TLSA</code></li>
+						<li><strong>Verify DANE</strong>: <code>dig +dnssec _25._tcp.{mxHostForDane(r.mx, recordsDomain)} TLSA</code></li>
 					</ol>
 				</div>
 			{/snippet}
@@ -375,7 +386,7 @@
 				<p class="sj-hint">Loading...</p>
 			{:else if tlsPolicy}
 				{#if !canWriteTLS}
-					<p class="sj-tls-readonly" role="status">Read-only access: changing the outbound TLS policy requires the security.write permission.</p>
+					<p class="sj-tls-readonly" role="status">{t('admin.dns_review.read_only')}</p>
 				{/if}
 				<div class="sj-tls-section">
 					<span class="sj-tls-label">Global Mode</span>
@@ -408,7 +419,7 @@
 						{@const conflict = enforceConflict}
 						<div class="sj-alert sj-alert--danger sj-domain-conflict" role="alert">
 							{#if conflict.kind === 'invalid'}
-								<span>Enter a valid domain name, for example example.com.</span>
+								<span>{t('admin.dns_review.invalid_domain')}</span>
 							{:else}
 								<span>{conflict.source === 'enforce' ? t('admin.dns_review.duplicate_enforce') : t('admin.dns_review.conflict_from_skip')}</span>
 								<a class="sj-domain-conflict-link" href={locateHref('enforce', conflict)} onclick={(e) => { e.preventDefault(); void locateConflict(conflict); }}>{t('admin.dns_review.locate_record')}</a>
@@ -443,7 +454,7 @@
 						{@const conflict = skipConflict}
 						<div class="sj-alert sj-alert--danger sj-domain-conflict" role="alert">
 							{#if conflict.kind === 'invalid'}
-								<span>Enter a valid domain name, for example example.com.</span>
+								<span>{t('admin.dns_review.invalid_domain')}</span>
 							{:else}
 								<span>{conflict.source === 'skip' ? t('admin.dns_review.duplicate_skip') : t('admin.dns_review.conflict_from_enforce')}</span>
 								<a class="sj-domain-conflict-link" href={locateHref('skip', conflict)} onclick={(e) => { e.preventDefault(); void locateConflict(conflict); }}>{t('admin.dns_review.locate_record')}</a>
