@@ -22,7 +22,7 @@ import { touRemediation } from '$lib/stores/touRemediation';
 import { showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
-import { bootstrapLocale, locale, setLocale } from '$lib/i18n';
+import { bootstrapLocale, locale, setLocale, t } from '$lib/i18n';
 import { applyTheme } from '$lib/theme/apply';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -87,6 +87,7 @@ function setGuestAuthenticated() {
 beforeEach(() => {
 	resetStores();
 	sessionStorage.clear();
+	clearToasts();
 	localStorage.removeItem('locale');
 	localStorage.removeItem('sj-theme');
 	localStorage.removeItem('theme-mode');
@@ -101,6 +102,7 @@ beforeEach(() => {
 afterEach(() => {
 	vi.unstubAllGlobals();
 	sessionStorage.clear();
+	clearToasts();
 	// Restore pathname to default
 	setPathname('/inbox');
 	setSearch();
@@ -428,6 +430,115 @@ describe('Post-login redirect', () => {
 			);
 			setPathname('/apps');
 			setSearch(search);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalledWith(stale, expect.anything());
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
+
+	it.each([
+		[
+			'an expired pending SSO target',
+			JSON.stringify({
+				returnTo: '/agent/confirm/22222222-2222-4222-8222-222222222222',
+				expiresAt: Date.now() - 1000,
+			}),
+		],
+		['malformed pending SSO JSON', '{broken'],
+		[
+			'a pending SSO target with an unsafe returnTo',
+			JSON.stringify({
+				returnTo: 'https://evil.example/agent/confirm/x',
+				expiresAt: Date.now() + 60_000,
+			}),
+		],
+	])('surfaces login.return_to_invalid when consuming %s on /', async (_label, raw) => {
+		sessionStorage.setItem('setjoin.login.returnTo', raw);
+		setPathname('/');
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
+		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it('surfaces login.return_to_invalid for an expired pending SSO target on /apps', async () => {
+		sessionStorage.setItem(
+			'setjoin.login.returnTo',
+			JSON.stringify({
+				returnTo: '/agent/confirm/22222222-2222-4222-8222-222222222222',
+				expiresAt: Date.now() - 1000,
+			}),
+		);
+		setPathname('/apps');
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain(
+				t('login.return_to_invalid'),
+			);
+		});
+		expect(mockGoto).not.toHaveBeenCalledWith(
+			'/agent/confirm/22222222-2222-4222-8222-222222222222',
+			expect.anything(),
+		);
+		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	it.each([
+		[
+			'/agent/confirm/11111111-1111-4111-8111-111111111111',
+			'',
+			'/agent/oauth/authorize?client_id=stale&state=stale',
+		],
+		[
+			'/agent/oauth/authorize',
+			'client_id=new-client&state=new-state',
+			'/agent/confirm/22222222-2222-4222-8222-222222222222',
+		],
+	])(
+		'stays on newly opened %s with a stale pending SSO target and clears it',
+		async (pathname, search, stale) => {
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname(pathname);
+			setSearch(search);
+			setAuthenticated();
+
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).not.toHaveBeenCalled();
+			expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+		},
+	);
+
+	it.each(['/settings', '/calendar'])(
+		'does not hijack unrelated deep link %s with a stale pending SSO target and clears it',
+		async (pathname) => {
+			const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
+			sessionStorage.setItem(
+				'setjoin.login.returnTo',
+				JSON.stringify({ returnTo: stale, expiresAt: Date.now() + 60_000 }),
+			);
+			setPathname(pathname);
 			setAuthenticated();
 
 			render(Layout);

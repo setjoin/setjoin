@@ -169,14 +169,22 @@ stale SSO state; a rejected or oversized anonymous agent-task redirect lands on
 redirect to `/`. OIDC/SAML provider links also remember a validated target in a
 ten-minute single-use `sessionStorage` entry consumed by the authenticated
 layout, so an SSO round-trip still returns to the task even when the full OAuth
-query exceeds the server's 512-byte OIDC `return_to` cookie limit. If that
-persistence fails and no inline fallback preserves the task (SAML always, or
-OIDC above 512 bytes), the login page shows the localized
-`login.sso_return_unavailable` warning and blocks navigation instead of
-silently dropping the target; a shorter OIDC target still proceeds through the
-inline `return_to`. The pending entry is cleared on OIDC OP continuation,
-foreground non-SSO sign-in, explicit/unsafe `returnTo`, logout, and is never
-consumed for guest sessions, `/blocked`, `/security-event`, or routes carrying
+query exceeds the server's 512-byte OIDC `return_to` cookie limit. The
+discriminated `consumePendingLoginReturnToResult` reports absent (`none`),
+valid (`ok`), and expired, malformed, missing or unsafe (`invalid`) entries; an
+invalid entry is removed and the layout surfaces the localized
+`login.return_to_invalid` warning instead of silently falling back. Pending
+recovery applies only on the default post-SSO landing routes (`/` and `/apps`,
+`/inbox`, `/chat`, or the first-enabled app root), never on an explicit agent-task deep link
+(`/agent/confirm…`, `/agent/oauth/authorize…`) or another explicit route, which
+clear the stale pending target instead of being hijacked. If persistence fails
+and no inline fallback preserves the task (SAML always, or OIDC above 512
+bytes), the login page shows the localized `login.sso_return_unavailable`
+warning and blocks navigation instead of silently dropping the target; a
+shorter OIDC target still proceeds through the inline `return_to`. The pending
+entry is cleared on OIDC OP continuation, foreground non-SSO sign-in,
+explicit/unsafe `returnTo`, logout, and is never consumed for guest sessions,
+`/blocked`, `/security-event`, explicit agent-task routes, or routes carrying
 `continue`/`returnTo`. The agent pages'
 auth-required state uses the same safe login link and preserves the exact task;
 its Sign In action clears local auth (anonymous + `authGeneration` bump) before
@@ -367,7 +375,7 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 - A CAPTCHA requires its current challenge and a nonblank answer. Back clears the answer. Only `rate_limited` and `tarpit_applied` can enter the server-directed countdown. Its expiry restores the form without resubmitting. Without a usable delay, Back restores the form. Lockout, spray and policy restrictions retain support guidance without a timer.
 - The shell handles an authenticated visit to `/` through the permitted OIDC continuation or the first enabled app once discovery settles. The login card keeps `session_expired`, `session_revoked` and secure-account notices distinct. It only renders predefined localized messages.
 - **i18n**: `t()` for all strings (EN/DE/ZH). New keys: `login.subtitle`, `login.continue`, `login.remember_device`, `login.checking`, `login.passkey_instead`, `login.forgot_password`, `login.footer_self_hosted`, `login.footer_data_local`, `mfa.totp_title`, `mfa.totp_subtitle`, `mfa.totp_placeholder`, `mfa.verifying`, `mfa.sign_in`, `login.threat.*`, `login.captcha_submit` (CAPTCHA "Submit answer" button — distinct from `login.submit`).
-- **Agent task return**: a rejected `returnTo` query value or an anonymous rejected/oversized agent-task redirect (`?returnInvalid=1`) shows a localized `login.return_to_invalid` alert and is ignored; the OIDC/SAML provider links capture a validated `/agent/confirm/…` or `/agent/oauth/authorize…` target for single-use SSO recovery, clearing stale pending state when no explicit target or OIDC OP continuation applies, and warn with `login.sso_return_unavailable` before navigating when storage fails and no inline fallback exists; logout also clears it. See `$lib/auth/returnTo.test.ts`, `layout.test.ts`, and `login-return-to.test.ts`.
+- **Agent task return**: a rejected `returnTo` query value, an anonymous rejected/oversized agent-task redirect (`?returnInvalid=1`), or an expired/malformed/missing pending SSO target (`consumePendingLoginReturnToResult` → `invalid`) shows the localized `login.return_to_invalid` notice and is ignored; the OIDC/SAML provider links capture a validated `/agent/confirm/…` or `/agent/oauth/authorize…` target for single-use SSO recovery. Pending recovery applies only on default post-SSO landing routes; explicit agent-task deep links and other routes clear the stale pending target without redirecting. It clears stale pending state when no explicit target or OIDC OP continuation applies, and warns with `login.sso_return_unavailable` before navigating when storage fails and no inline fallback exists; logout also clears it. See `$lib/auth/returnTo.test.ts`, `layout.test.ts`, and `login-return-to.test.ts`.
 - Forgot password opens local account-support instructions. Opening or dismissing help sends no request. The Edge recovery operations are submission endpoints. This deployment exposes no verified browser page for them. `/recover` handles [deleted mail recovery](#deleted-mail-recovery).
 - `/setup` displays localized readiness, local `mailctl bootstrap-admin` and `mailctl restore` guidance, and an explicit sample-address substitution. Operator secrets stay on the server. One mount owns the `/setup/status` request and two-second follow-up timer. Language changes update the copy without restarting the probe. Explicit `false` records an open setup. Explicit `true` or a 404 after that observed `false` returns to `/` by replacement. Initial 404, unavailable or malformed replies keep polling. Unmount cancels the request and timer.
 
@@ -1032,7 +1040,7 @@ across categories. No total is available for a percentage. See
 
 ---
 
-Sharing and connected-agent scope controls show both localized capability descriptions and raw identifiers (unknown permissions/levels stay raw without inventing localized types); revoke controls name the object they affect, and default calendar-share revocation confirms the audience/level/impact before submission. Connected-agent audit reads fail and retry independently of grants, keep the last good rows with their last-success timestamp on refresh failure, and show the empty state only after a successful empty read. One-time token copy reports success only after the clipboard write resolves and keeps a manual-copy fallback on failure.
+Sharing and connected-agent scope controls show both localized capability descriptions and raw identifiers (unknown permissions/levels stay raw without inventing localized types); revoke controls name the object they affect, and default calendar-share revocation confirms the audience/level/impact before submission. Connected-agent audit reads fail and retry independently of grants, keep the last good rows with their last-success timestamp on refresh failure, and show the empty state only after a successful empty read. The Agent Access console's per-tab applied filters, tab and offsets are persisted under an account-scoped `sessionStorage` key normalized from the authenticated email/username, and nothing is read or written unscoped before an identity is available. One-time token copy reports success only after the clipboard write resolves and keeps a manual-copy fallback on failure.
 
 #### Account security settings
 

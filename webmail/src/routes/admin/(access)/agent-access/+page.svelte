@@ -2,7 +2,8 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { adminPermissions, hasPermission, user } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import {
 		Badge,
 		Button,
@@ -76,10 +77,23 @@
 	// Recoverable per-tab UI state survives navigating away and back within the
 	// same browser tab. Nothing here is authority data; invalid or incomplete
 	// storage falls back to safe defaults (overview tab, no filters, offset 0).
-	function loadPersistedUiState(): PersistedUiState {
+	// Keyed by the normalized authenticated account so another administrator
+	// using the same tab never inherits the previous account's search or page.
+	function currentUiStateOwnerKey(): string | null {
+		const raw = $user?.email || $jmapSession?.username || '';
+		const owner = raw.trim().toLowerCase();
+		return owner || null;
+	}
+
+	function uiStateStorageKey(ownerKey: string): string {
+		return `${UI_STATE_KEY}:${ownerKey}`;
+	}
+
+	function loadPersistedUiState(ownerKey: string | null): PersistedUiState {
+		if (!ownerKey) return { ...DEFAULT_UI_STATE };
 		try {
 			if (typeof sessionStorage === 'undefined') return { ...DEFAULT_UI_STATE };
-			const raw = sessionStorage.getItem(UI_STATE_KEY);
+			const raw = sessionStorage.getItem(uiStateStorageKey(ownerKey));
 			if (!raw) return { ...DEFAULT_UI_STATE };
 			const parsed: unknown = JSON.parse(raw);
 			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -138,9 +152,9 @@
 		}
 	}
 
-	function savePersistedUiState(state: PersistedUiState) {
+	function savePersistedUiState(ownerKey: string, state: PersistedUiState) {
 		try {
-			sessionStorage.setItem(UI_STATE_KEY, JSON.stringify(state));
+			sessionStorage.setItem(uiStateStorageKey(ownerKey), JSON.stringify(state));
 		} catch {
 			// Storage may be unavailable or full; UI state persistence is best-effort.
 		}
@@ -257,6 +271,7 @@
 	let auditExportError = $state('');
 	let auditExportBusy = $state(false);
 	let uiStateReady = $state(false);
+	let persistedUiStateOwner = $state<string | null>(null);
 
 	let grantsRangeStart = $derived(
 		grantsTotal > 0 ? Math.min(grantsOffset + 1, grantsTotal) : 0,
@@ -745,7 +760,9 @@
 
 	$effect(() => {
 		if (!uiStateReady) return;
-		savePersistedUiState({
+		const ownerKey = persistedUiStateOwner;
+		if (!ownerKey || currentUiStateOwnerKey() !== ownerKey) return;
+		savePersistedUiState(ownerKey, {
 			tab: activeTab,
 			appliedGrantsQuery,
 			appliedGrantsStatus,
@@ -757,7 +774,9 @@
 	});
 
 	onMount(() => {
-		const restored = loadPersistedUiState();
+		const ownerKey = currentUiStateOwnerKey();
+		persistedUiStateOwner = ownerKey;
+		const restored = loadPersistedUiState(ownerKey);
 		activeTab = restored.tab;
 		grantsQuery = restored.appliedGrantsQuery;
 		grantsStatus = restored.appliedGrantsStatus;

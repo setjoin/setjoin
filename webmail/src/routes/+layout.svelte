@@ -7,7 +7,7 @@
   import {
     buildLoginHrefWithReturnTo,
     clearPendingLoginReturnTo,
-    consumePendingLoginReturnTo,
+    consumePendingLoginReturnToResult,
     parseLoginReturnTo,
   } from '$lib/auth/returnTo';
   import { page } from '$app/state';
@@ -421,35 +421,58 @@
           goto($firstEnabledApp, { replaceState: true });
         }
       } else {
-        const pending = consumePendingLoginReturnTo();
-        if (pending) {
-          goto(pending, { replaceState: true });
-        } else if ($sessionResolved || $jmapSession !== null) {
-          goto($firstEnabledApp, { replaceState: true });
+        const pending = consumePendingLoginReturnToResult();
+        if (pending.status === 'ok') {
+          goto(pending.returnTo, { replaceState: true });
+        } else {
+          if (pending.status === 'invalid') {
+            showToast(t('login.return_to_invalid'), { variant: 'danger' });
+          }
+          if ($sessionResolved || $jmapSession !== null) {
+            goto($firstEnabledApp, { replaceState: true });
+          }
         }
       }
     }
   });
 
   // Consume a validated agent task remembered before an external SSO round-trip.
+  // OIDC's server callback lands on /apps by default and SAML on `/` (handled
+  // above). Only those default landing routes may consume the remembered task;
+  // an explicit agent-task deep link or any other route clears the stale target
+  // instead of being hijacked by an abandoned SSO attempt.
   $effect(() => {
     if (!$authenticated || $authInitializing) return;
     const p = page.url.pathname;
     if (p === '/') return;
     const params = page.url.searchParams;
-    const hasExplicitTarget = params?.has('continue') || params?.has('returnTo');
+    const hasExplicitTarget =
+      params?.has('continue') ||
+      params?.has('returnTo') ||
+      (params?.size ?? 0) > 0 ||
+      Boolean(page.url.hash);
+    const agentTaskRoute =
+      p.startsWith('/agent/confirm') || p.startsWith('/agent/oauth/authorize');
+    const defaultSsoLandingRoute =
+      p === '/apps' || p === '/inbox' || p === '/chat' || p === $firstEnabledApp;
     if (
       guestSession ||
       p.startsWith('/blocked') ||
       p.startsWith('/security-event') ||
-      hasExplicitTarget
+      hasExplicitTarget ||
+      agentTaskRoute ||
+      !defaultSsoLandingRoute
     ) {
       clearPendingLoginReturnTo();
       return;
     }
-    const pending = consumePendingLoginReturnTo();
-    if (pending && currentUrlForReturnTo() !== pending) {
-      goto(pending, { replaceState: true });
+    const pending = consumePendingLoginReturnToResult();
+    if (pending.status === 'ok') {
+      if (currentUrlForReturnTo() !== pending.returnTo) {
+        goto(pending.returnTo, { replaceState: true });
+      }
+    } else if (pending.status === 'invalid') {
+      showToast(t('login.return_to_invalid'), { variant: 'danger' });
     }
   });
 

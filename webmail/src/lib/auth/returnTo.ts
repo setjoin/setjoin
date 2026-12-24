@@ -106,26 +106,49 @@ export function rememberPendingLoginReturnTo(
 	}
 }
 
-export function consumePendingLoginReturnTo(
+export type PendingLoginReturnToResult =
+	| { status: 'none' }
+	| { status: 'ok'; returnTo: string }
+	| { status: 'invalid' };
+
+export function consumePendingLoginReturnToResult(
 	storage: ReturnToStorage | null = defaultReturnToStorage(),
 	now = Date.now(),
-): string | null {
-	if (!storage) return null;
+): PendingLoginReturnToResult {
+	if (!storage) return { status: 'none' };
 	let raw: string | null;
 	try {
 		raw = storage.getItem(PENDING_RETURN_TO_KEY);
 		storage.removeItem(PENDING_RETURN_TO_KEY);
 	} catch {
-		return null;
+		return { status: 'none' };
 	}
-	if (!raw) return null;
+	if (raw === null) return { status: 'none' };
 	try {
-		const parsed = JSON.parse(raw) as { returnTo?: unknown; expiresAt?: unknown };
-		if (typeof parsed.expiresAt !== 'number' || parsed.expiresAt < now) return null;
-		return typeof parsed.returnTo === 'string' ? parseLoginReturnTo(parsed.returnTo) : null;
+		const parsed = JSON.parse(raw) as { returnTo?: unknown; expiresAt?: unknown } | null;
+		if (!parsed || typeof parsed !== 'object') return { status: 'invalid' };
+		if (
+			typeof parsed.expiresAt !== 'number' ||
+			!Number.isFinite(parsed.expiresAt) ||
+			parsed.expiresAt <= now
+		) {
+			return { status: 'invalid' };
+		}
+		if (typeof parsed.returnTo !== 'string') return { status: 'invalid' };
+		const returnTo = parseLoginReturnTo(parsed.returnTo);
+		if (!returnTo) return { status: 'invalid' };
+		return { status: 'ok', returnTo };
 	} catch {
-		return null;
+		return { status: 'invalid' };
 	}
+}
+
+export function consumePendingLoginReturnTo(
+	storage: ReturnToStorage | null = defaultReturnToStorage(),
+	now = Date.now(),
+): string | null {
+	const result = consumePendingLoginReturnToResult(storage, now);
+	return result.status === 'ok' ? result.returnTo : null;
 }
 
 export function clearPendingLoginReturnTo(

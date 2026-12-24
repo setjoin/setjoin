@@ -3,6 +3,7 @@ import {
 	buildLoginHrefWithReturnTo,
 	clearPendingLoginReturnTo,
 	consumePendingLoginReturnTo,
+	consumePendingLoginReturnToResult,
 	oidcReturnToParam,
 	parseLoginReturnTo,
 	rememberPendingLoginReturnTo,
@@ -153,5 +154,48 @@ describe('pending SSO returnTo storage', () => {
 		expect(rememberPendingLoginReturnTo('/agent/confirm/abc', storage, 1000)).toBe(true);
 		clearPendingLoginReturnTo(storage);
 		expect(consumePendingLoginReturnTo(storage, 2000)).toBeNull();
+	});
+
+	it('reports none when no pending target is stored', () => {
+		const storage = memoryStorage();
+		expect(consumePendingLoginReturnToResult(storage, 2000)).toEqual({ status: 'none' });
+	});
+
+	it('reports and consumes a valid pending target once', () => {
+		const storage = memoryStorage();
+		expect(rememberPendingLoginReturnTo('/agent/confirm/abc', storage, 1000)).toBe(true);
+		expect(consumePendingLoginReturnToResult(storage, 2000)).toEqual({
+			status: 'ok',
+			returnTo: '/agent/confirm/abc',
+		});
+		expect(storage.getItem('setjoin.login.returnTo')).toBeNull();
+		expect(consumePendingLoginReturnToResult(storage, 2000)).toEqual({ status: 'none' });
+	});
+
+	it.each([
+		[
+			'an expired target',
+			JSON.stringify({ returnTo: '/agent/confirm/abc', expiresAt: 1500 }),
+			2000,
+		],
+		['malformed JSON', '{broken', 2000],
+		['JSON without returnTo', JSON.stringify({ expiresAt: 9000 }), 2000],
+		['a non-string returnTo', JSON.stringify({ returnTo: 42, expiresAt: 9000 }), 2000],
+		[
+			'an invalid external target',
+			JSON.stringify({ returnTo: 'https://evil.example/agent/confirm/x', expiresAt: 9000 }),
+			2000,
+		],
+		[
+			'an unrelated same-origin target',
+			JSON.stringify({ returnTo: '/inbox', expiresAt: 9000 }),
+			2000,
+		],
+		['an invalid expiresAt', JSON.stringify({ returnTo: '/agent/confirm/abc', expiresAt: 'never' }), 2000],
+	])('removes a stored entry with %s and reports invalid', (_label, raw, now) => {
+		const storage = memoryStorage();
+		storage.setItem('setjoin.login.returnTo', raw);
+		expect(consumePendingLoginReturnToResult(storage, now)).toEqual({ status: 'invalid' });
+		expect(storage.getItem('setjoin.login.returnTo')).toBeNull();
 	});
 });
