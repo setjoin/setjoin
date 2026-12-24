@@ -6,6 +6,8 @@
 	import { t } from '$lib/i18n';
 	import { listQuickSteps, saveQuickStep, deleteQuickStep } from '$lib/jmap/quicksteps';
 	import type { QuickStep, QuickStepAction } from '$lib/types/jmap';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	type ActionType = QuickStepAction['type'];
 
@@ -21,7 +23,7 @@
 	const ACTION_TYPES: ActionType[] = ['move_to', 'categorize', 'flag', 'mark_read', 'forward_to'];
 	const ICON_CHOICES = ['Zap', 'FileText', 'Archive', 'Flag', 'Forward', 'Folder', 'CheckSquare'];
 
-	type PendingIntent = { kind: 'new' } | { kind: 'edit'; step: QuickStep };
+	type PendingIntent = { kind: 'new' } | { kind: 'edit'; step: QuickStep } | { kind: 'cancel' };
 
 	const uid = $props.id();
 
@@ -54,6 +56,8 @@
 	function serializeDraft(s: QuickStep | null): string {
 		return s ? JSON.stringify({ name: s.name, icon: s.icon, actions: s.actions }) : '';
 	}
+	const dirty = $derived(editing !== null && serializeDraft(editing) !== draftBaseline);
+	const unsavedGuard = useUnsavedGuard(() => dirty);
 	function applySteps(list: QuickStep[]) {
 		steps = list.map(cloneStep);
 	}
@@ -143,8 +147,8 @@
 		setEditing(cloneStep(s));
 	}
 	function requestNew(e: MouseEvent) {
-		if (saving) return;
-		if (editing && serializeDraft(editing) !== draftBaseline) {
+		if (saving || deletingId !== null) return;
+		if (dirty) {
 			pendingTrigger = e.currentTarget as HTMLElement;
 			pendingIntent = { kind: 'new' };
 			return;
@@ -152,8 +156,8 @@
 		startNew();
 	}
 	function requestEdit(s: QuickStep, e: MouseEvent) {
-		if (saving) return;
-		if (editing && serializeDraft(editing) !== draftBaseline) {
+		if (saving || deletingId !== null) return;
+		if (dirty) {
 			pendingTrigger = e.currentTarget as HTMLElement;
 			pendingIntent = { kind: 'edit', step: s };
 			return;
@@ -171,16 +175,26 @@
 		pendingIntent = null;
 		if (!intent) return;
 		if (intent.kind === 'new') startNew();
-		else startEdit(intent.step);
+		else if (intent.kind === 'edit') startEdit(intent.step);
+		else clearEditing();
 		await tick();
 		pendingTrigger?.focus();
 		pendingTrigger = null;
 	}
-	function cancel() {
+	function clearEditing() {
 		editorEpoch += 1;
 		editing = null;
 		draftBaseline = '';
 		formError = '';
+	}
+	function requestCancel(e: MouseEvent) {
+		if (saving || deletingId !== null) return;
+		if (dirty) {
+			pendingTrigger = e.currentTarget as HTMLElement;
+			pendingIntent = { kind: 'cancel' };
+			return;
+		}
+		clearEditing();
 	}
 
 	function addAction() {
@@ -258,7 +272,7 @@
 	}
 
 	async function save() {
-		if (!editing || saving) return;
+		if (!editing || saving || deletingId !== null) return;
 		formError = '';
 		const name = editing.name.trim();
 		if (!name) {
@@ -289,8 +303,7 @@
 				formError = t('quickSteps.save_failed', { name });
 				return;
 			}
-			editing = null;
-			draftBaseline = '';
+			clearEditing();
 			const refreshed = await refreshAfterChange();
 			if (disposed) return;
 			if (refreshed) showToast(t('quickSteps.saved', { name }));
@@ -303,7 +316,7 @@
 	}
 
 	function openDelete(s: QuickStep, e: MouseEvent) {
-		if (saving || deletingId) return;
+		if (saving || deletingId !== null) return;
 		deleteTarget = s;
 		deleteTrigger = e.currentTarget as HTMLElement;
 		deleteError = '';
@@ -324,12 +337,14 @@
 		try {
 			await deleteQuickStep(target.id);
 			if (disposed) return;
-			if (editing && editing.id === target.id) cancel();
+			if (editing && editing.id === target.id) clearEditing();
 			deleteTarget = null;
 			deleteTrigger = null;
 			const refreshed = await refreshAfterChange(target);
 			if (disposed) return;
+			deletingId = null;
 			await focusNewButton();
+			if (disposed) return;
 			if (refreshed && !verifyTarget) showToast(t('quickSteps.deleted', { name: target.name }));
 		} catch {
 			if (disposed) return;
@@ -361,7 +376,7 @@
 <div class="sj-qs-page">
 	<Card title={t('quickSteps.title')}>
 		{#snippet actions()}
-			<Button size="sm" variant="primary" data-testid="qs-new-btn" disabled={saving} onclick={requestNew}>
+			<Button size="sm" variant="primary" data-testid="qs-new-btn" disabled={saving || deletingId !== null} onclick={requestNew}>
 				<Icon name="Plus" size={14} />{t('quickSteps.new')}
 			</Button>
 		{/snippet}
@@ -501,8 +516,8 @@
 					{/if}
 
 					<div class="sj-qs-editor-actions">
-						<Button size="sm" variant="ghost" disabled={saving} onclick={cancel}>{t('quickSteps.cancel')}</Button>
-						<Button size="sm" variant="primary" data-testid="qs-save-btn" disabled={saving} onclick={save}>
+						<Button size="sm" variant="ghost" disabled={saving || deletingId !== null} onclick={requestCancel}>{t('quickSteps.cancel')}</Button>
+						<Button size="sm" variant="primary" data-testid="qs-save-btn" disabled={saving || deletingId !== null} onclick={save}>
 							{t('quickSteps.save')}
 						</Button>
 					</div>
@@ -540,6 +555,8 @@
 			<Button variant="danger" onclick={discardAndContinue}>{t('quickSteps.discard_changes')}</Button>
 		{/snippet}
 	</Dialog>
+
+	<UnsavedGuardDialog guard={unsavedGuard} />
 </div>
 
 <style>

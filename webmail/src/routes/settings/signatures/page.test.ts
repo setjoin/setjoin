@@ -356,7 +356,7 @@ describe('Signatures settings card (Task 3)', () => {
 		await fireEvent.click(cancelBtn);
 		expect(screen.getByLabelText('Signature')).toHaveValue('Slow draft');
 
-		resolvePut({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		resolvePut(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
 		await waitFor(() => expect(screen.queryByLabelText('Signature')).not.toBeInTheDocument());
 	});
 
@@ -388,7 +388,7 @@ describe('Signatures settings card (Task 3)', () => {
 			expect((screen.getByLabelText('Alias') as HTMLInputElement).value).toBe('sales@corp.test')
 		);
 
-		resolvePut({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		resolvePut(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
 		await new Promise((r) => setTimeout(r, 0));
 		expect((screen.getByLabelText('Alias') as HTMLInputElement).value).toBe('sales@corp.test');
 		expect(fetchMock.mock.calls.filter(([u, i]) =>
@@ -425,7 +425,7 @@ describe('Signatures settings card (Task 3)', () => {
 			u === '/api/settings/signatures/2' && (i as RequestInit | undefined)?.method === 'DELETE')).toBe(false);
 		expect(screen.getByRole('dialog')).toBeInTheDocument();
 
-		resolvePut({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		resolvePut(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
 		await waitFor(() => expect(screen.queryByLabelText('Signature')).not.toBeInTheDocument());
 	});
 

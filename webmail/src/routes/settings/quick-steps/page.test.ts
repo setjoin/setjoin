@@ -8,11 +8,20 @@ const listQuickSteps = vi.fn();
 const saveQuickStep = vi.fn();
 const deleteQuickStep = vi.fn();
 
+const nav = vi.hoisted(() => ({
+	callbacks: [] as Array<(arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void>,
+	beforeNavigate: vi.fn((cb: (arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void) => {
+		nav.callbacks.push(cb);
+	}),
+	goto: vi.fn(async () => {}),
+}));
+
 vi.mock('$lib/jmap/quicksteps', () => ({
 	listQuickSteps: (...a: unknown[]) => listQuickSteps(...a),
 	saveQuickStep: (...a: unknown[]) => saveQuickStep(...a),
 	deleteQuickStep: (...a: unknown[]) => deleteQuickStep(...a),
 }));
+vi.mock('$app/navigation', () => ({ beforeNavigate: nav.beforeNavigate, goto: nav.goto }));
 
 import QuickStepsPage from './+page.svelte';
 
@@ -23,9 +32,19 @@ const STEPS: QuickStep[] = [
 	  actions: [{ type: 'forward_to', params: { address: 'team@corp.test' } }] },
 ];
 
+function dispatchBeforeUnload(): Event {
+	const event = new Event('beforeunload', { cancelable: true });
+	window.dispatchEvent(event);
+	return event;
+}
+
 describe('Quick Steps settings page (A2)', () => {
 	beforeEach(() => {
 		clearToasts();
+		nav.callbacks.length = 0;
+		nav.beforeNavigate.mockClear();
+		nav.goto.mockClear();
+		nav.goto.mockResolvedValue(undefined);
 		listQuickSteps.mockResolvedValue(STEPS.map((s) => ({ ...s })));
 		saveQuickStep.mockResolvedValue('99');
 		deleteQuickStep.mockResolvedValue(undefined);
@@ -346,6 +365,171 @@ describe('Quick Steps settings page (A2)', () => {
 		await fireEvent.click(within(confirm).getByRole('button', { name: /stay|keep editing/i }));
 		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
 		expect(saveQuickStep).not.toHaveBeenCalled();
+	});
+
+	it('guards a dirty draft on New and keeps it until explicit discard', async () => {
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		// A clean switch replaces the editor immediately without a dirty prompt.
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[1]);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('To team');
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('File receipt');
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(t('quickSteps.discard_title'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('quickSteps.stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: t('quickSteps.discard_changes') }));
+		await waitFor(() => expect(screen.getByLabelText('Name')).toHaveValue(''));
+		// The new draft baseline is clean, so Cancel exits without another prompt.
+		await fireEvent.click(screen.getByRole('button', { name: t('quickSteps.cancel') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+	});
+
+	it('guards Cancel on a dirty draft and exits immediately when clean', async () => {
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.click(screen.getByRole('button', { name: t('quickSteps.cancel') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: t('quickSteps.cancel') }));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(t('quickSteps.discard_title'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('quickSteps.stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+
+		await fireEvent.click(screen.getByRole('button', { name: t('quickSteps.cancel') }));
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: t('quickSteps.discard_changes') }));
+		await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument());
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+	});
+
+	it('guards dirty route navigation via beforeNavigate and resumes goto on explicit discard', async () => {
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		expect(nav.callbacks).toHaveLength(1);
+
+		const cleanCancel = vi.fn();
+		nav.callbacks[0]({
+			cancel: cleanCancel,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cleanCancel).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+
+		const cancel = vi.fn();
+		nav.callbacks[0]({
+			cancel,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cancel).toHaveBeenCalledTimes(1);
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(t('common.unsaved_title'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('common.unsaved_stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(nav.goto).not.toHaveBeenCalled();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+
+		const cancelAgain = vi.fn();
+		nav.callbacks[0]({
+			cancel: cancelAgain,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cancelAgain).toHaveBeenCalledTimes(1);
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: t('common.unsaved_leave') }));
+		await waitFor(() => expect(nav.goto).toHaveBeenCalledWith('/settings'));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('prevents beforeunload while dirty and clears the guard after save or discard', async () => {
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument());
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Second draft' } });
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+		await fireEvent.click(screen.getByRole('button', { name: t('quickSteps.cancel') }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('quickSteps.discard_changes') }));
+		await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument());
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+	});
+
+	it('disables and guards new, save, and cancel while a post-delete refresh is pending', async () => {
+		let resolveRefresh!: (steps: QuickStep[]) => void;
+		const refreshPending = new Promise<QuickStep[]>((resolve) => { resolveRefresh = resolve; });
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockReturnValueOnce(refreshPending);
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Receipt draft' } });
+
+		await fireEvent.click(screen.getByTestId('qs-delete-2'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
+		await waitFor(() => expect(listQuickSteps).toHaveBeenCalledTimes(2));
+
+		const newBtn = screen.getByTestId('qs-new-btn');
+		const saveBtn = screen.getByTestId('qs-save-btn');
+		const cancelBtn = screen.getByRole('button', { name: t('quickSteps.cancel') });
+		expect(newBtn).toBeDisabled();
+		expect(saveBtn).toBeDisabled();
+		expect(cancelBtn).toBeDisabled();
+
+		// Guard the handlers too: even a direct invocation must do nothing.
+		newBtn.removeAttribute('disabled');
+		await fireEvent.click(newBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+		saveBtn.removeAttribute('disabled');
+		await fireEvent.click(saveBtn);
+		expect(saveQuickStep).not.toHaveBeenCalled();
+		cancelBtn.removeAttribute('disabled');
+		await fireEvent.click(cancelBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText('Name')).toHaveValue('Receipt draft');
+
+		resolveRefresh([{ ...STEPS[0] }]);
+		await waitFor(() => expect(screen.queryByText('To team')).not.toBeInTheDocument());
+		await waitFor(() => expect(newBtn).toBeEnabled());
+		expect(saveBtn).toBeEnabled();
+		expect(cancelBtn).toBeEnabled();
 	});
 
 	it('gives icon-only remove buttons accessible names', async () => {
