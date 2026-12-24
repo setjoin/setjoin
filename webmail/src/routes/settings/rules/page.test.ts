@@ -293,6 +293,32 @@ describe('/settings/rules', () => {
 		expect(api.createRule).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ label: '5xx', failure: new EdgeProblemError({ status: 503, title: 'Unavailable', detail: 'Try later.' }) },
+		{ label: 'network', failure: new TypeError('Failed to fetch') },
+	])('closes the delete dialog and keeps the error alert with retry after a $label delete failure', async ({ failure }) => {
+		const forwardRule = { ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }] };
+		api.listRules.mockResolvedValue([forwardRule]);
+		api.deleteRule.mockRejectedValueOnce(failure);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('rules.delete') }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledTimes(1));
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		const alert = screen.getByRole('alert');
+		expect(alert).toHaveTextContent(t('rules.readFailed'));
+		const retry = screen.getByRole('button', { name: t('common.retry') });
+		expect(retry).toBeVisible();
+
+		await fireEvent.click(retry);
+		await waitFor(() => expect(api.listRules).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(await screen.findByText(sampleRule.name)).toBeInTheDocument();
+	});
+
 	it('restores raw condition arrays the flat editor cannot edit', async () => {
 		const conditions = [{ operator: 'OR', conditions: sampleRule.conditions }];
 		api.listRules.mockResolvedValue([{ ...sampleRule, conditions }]);

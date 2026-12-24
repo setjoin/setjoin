@@ -233,7 +233,10 @@
 				originalText = '';
 			}
 			deleteTarget = null;
+			deleteTrigger = null;
 			await load();
+			await tick();
+			document.querySelector<HTMLElement>('[data-testid="sig-new-btn"]')?.focus();
 		} else {
 			deleteError = t('settings.signatures.deleteError');
 			showToast(t('settings.signatures.deleteError'));

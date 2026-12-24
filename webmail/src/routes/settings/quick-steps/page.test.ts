@@ -129,6 +129,65 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(screen.getByText('File receipt')).toBeInTheDocument();
 	});
 
+	it('closes the editor and focuses the new button when deleting the open quick step', async () => {
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockResolvedValueOnce([{ ...STEPS[0] }]);
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('To team')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[1]);
+		expect(screen.getByLabelText('Name')).toHaveValue('To team');
+
+		await fireEvent.click(screen.getByTestId('qs-delete-2'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+
+		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
+		await waitFor(() => expect(screen.queryByLabelText('Name')).not.toBeInTheDocument());
+		await waitFor(() => expect(screen.getByTestId('qs-new-btn')).toHaveFocus());
+	});
+
+	it('ignores a stale initial load that resolves after a post-save refresh', async () => {
+		let resolveInitial!: (steps: QuickStep[]) => void;
+		const initialPending = new Promise<QuickStep[]>((resolve) => { resolveInitial = resolve; });
+		listQuickSteps
+			.mockReturnValueOnce(initialPending)
+			.mockResolvedValueOnce([
+				...STEPS.map((s) => ({ ...s })),
+				{ id: '99', name: 'Archive it', icon: 'Zap', position: 2, actions: [{ type: 'mark_read' }] },
+			]);
+		render(QuickStepsPage);
+		await waitFor(() => expect(listQuickSteps).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Archive it' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(screen.getByText('Archive it')).toBeInTheDocument());
+
+		resolveInitial(STEPS.map((s) => ({ ...s })));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(screen.getByText('Archive it')).toBeInTheDocument();
+		expect(screen.getByText('File receipt')).toBeInTheDocument();
+	});
+
+	it('does not announce a save after unmount while the post-save refresh is pending', async () => {
+		let resolveRefresh!: (steps: QuickStep[]) => void;
+		const refreshPending = new Promise<QuickStep[]>((resolve) => { resolveRefresh = resolve; });
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockReturnValueOnce(refreshPending);
+		const { unmount } = render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Archive it' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+		await waitFor(() => expect(listQuickSteps).toHaveBeenCalledTimes(2));
+
+		unmount();
+		resolveRefresh(STEPS.map((s) => ({ ...s })));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(toasts.find((item) => item.message === t('quickSteps.saved', { name: 'Archive it' }))).toBeUndefined();
+	});
+
 	it('keeps the row and names the quick step when deletion fails (T34-6)', async () => {
 		deleteQuickStep.mockRejectedValueOnce(new Error('upstream detail'));
 		render(QuickStepsPage);

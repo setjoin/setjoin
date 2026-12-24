@@ -41,6 +41,8 @@
 	let deleteTrigger: HTMLElement | null = null;
 	let pendingTrigger: HTMLElement | null = null;
 	let verifyTarget: QuickStep | null = null;
+	let loadSeq = 0;
+	let disposed = false;
 
 	function cloneActions(actions: QuickStepAction[]): QuickStepAction[] {
 		return actions.map((a) => ({ type: a.type, params: { ...(a.params ?? {}) } }));
@@ -56,27 +58,39 @@
 	}
 
 	async function load() {
+		const seq = ++loadSeq;
 		loading = true;
 		loadError = '';
 		reconcileError = '';
 		verifyTarget = null;
 		try {
-			applySteps(await listQuickSteps());
+			const list = await listQuickSteps();
+			if (disposed || seq !== loadSeq) return;
+			applySteps(list);
 			loaded = true;
 		} catch {
+			if (disposed || seq !== loadSeq) return;
 			loadError = t('quickSteps.load_failed');
 		} finally {
-			loading = false;
+			if (!disposed && seq === loadSeq) loading = false;
 		}
 	}
-	onMount(load);
+	onMount(() => {
+		void load();
+		return () => {
+			disposed = true;
+			loadSeq += 1;
+		};
+	});
 
 	async function refreshAfterChange(target?: QuickStep): Promise<boolean> {
+		const seq = ++loadSeq;
 		loading = true;
 		loadError = '';
 		reconcileError = '';
 		try {
 			const next = await listQuickSteps();
+			if (disposed || seq !== loadSeq) return false;
 			applySteps(next);
 			loaded = true;
 			if (target && next.some((s) => s.id === target.id)) {
@@ -87,6 +101,7 @@
 			}
 			return true;
 		} catch {
+			if (disposed || seq !== loadSeq) return false;
 			if (target) {
 				verifyTarget = target;
 				loadError = t('quickSteps.reconcile_failed');
@@ -96,7 +111,7 @@
 			}
 			return false;
 		} finally {
-			loading = false;
+			if (!disposed && seq === loadSeq) loading = false;
 		}
 	}
 
@@ -299,15 +314,26 @@
 		deleteError = '';
 		try {
 			await deleteQuickStep(target.id);
+			if (disposed) return;
+			if (editing && editing.id === target.id) cancel();
 			deleteTarget = null;
 			deleteTrigger = null;
 			const refreshed = await refreshAfterChange(target);
+			if (disposed) return;
+			await focusNewButton();
 			if (refreshed && !verifyTarget) showToast(t('quickSteps.deleted', { name: target.name }));
 		} catch {
+			if (disposed) return;
 			deleteError = t('quickSteps.delete_failed', { name: target.name });
 		} finally {
 			deletingId = null;
 		}
+	}
+
+	async function focusNewButton() {
+		await tick();
+		if (disposed) return;
+		document.querySelector<HTMLElement>('[data-testid="qs-new-btn"]')?.focus();
 	}
 
 	function summaryPart(a: QuickStepAction): string {

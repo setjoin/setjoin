@@ -215,6 +215,7 @@
 				applySavedRow(createdRow, payload.name);
 			}
 			await load();
+			if (disposed) return;
 			showToast(t('templates.saved', { name: payload.name }));
 		} catch {
 			if (disposed) return;

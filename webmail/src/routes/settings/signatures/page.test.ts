@@ -175,6 +175,27 @@ describe('Signatures settings card (Task 3)', () => {
 		});
 	});
 
+	it('moves focus to the new signature button after a confirmed delete', async () => {
+		let rows = SIGS.map((s) => ({ ...s }));
+		vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rows, text: async () => '' });
+			if (url === '/api/settings/signatures/2' && method === 'DELETE') {
+				rows = rows.filter((s) => s.id !== 2);
+				return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		}));
+		render(SignaturesPage);
+		await fireEvent.click(await screen.findByTestId('sig-delete-2'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await waitFor(() => expect(screen.queryByText('sales@corp.test')).not.toBeInTheDocument());
+		await waitFor(() => expect(screen.getByTestId('sig-new-btn')).toHaveFocus());
+	});
+
 	it('flips the new-mail default via PUT when a radio is clicked', async () => {
 		render(SignaturesPage);
 		await waitFor(() => screen.getByTestId('sig-default-new-2'));

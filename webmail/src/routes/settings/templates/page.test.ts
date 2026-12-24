@@ -290,6 +290,27 @@ describe('Templates settings page', () => {
 		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument();
 	});
 
+	it('does not toast a save after unmount while the post-save reload is pending', async () => {
+		let resolveReload!: (rows: EmailTemplate[]) => void;
+		const reloadPending = new Promise<EmailTemplate[]>((resolve) => { resolveReload = resolve; });
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockReturnValueOnce(reloadPending);
+		emailTemplateSet.mockResolvedValueOnce({ ...TEMPLATES[0] });
+		const { unmount } = render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		await waitFor(() => expect(emailTemplateList).toHaveBeenCalledTimes(2));
+
+		unmount();
+		resolveReload(cloneTemplates(TEMPLATES));
+		await new Promise((r) => setTimeout(r, 0));
+		expect(
+			toasts.find((item) => item.message === i18n.t('templates.saved', { name: 'Order confirmation' }))
+		).toBeUndefined();
+	});
+
 	it('asks before replacing a dirty draft with another template', async () => {
 		render(TemplatesPage);
 		const edit = await screen.findAllByRole('button', { name: i18n.t('templates.edit') });

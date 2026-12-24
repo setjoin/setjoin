@@ -452,7 +452,7 @@
 		const trigger = deletePrompt.trigger;
 		deletePrompt = null;
 		deleteError = '';
-		error = '';
+		if (!loadFailed) error = '';
 		await tick();
 		if (trigger?.isConnected) trigger.focus();
 	}
@@ -469,6 +469,13 @@
 		if (ok) {
 			deletePrompt = null;
 			await focusAfterDelete(pending.trigger);
+			return;
+		}
+		if (loadFailed || uncertain) {
+			// The list is gone or the outcome is unconfirmed: close the dialog
+			// so the page alert and Retry path are immediately visible.
+			deletePrompt = null;
+			deleteError = '';
 			return;
 		}
 		deleteError = error;
