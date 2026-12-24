@@ -557,7 +557,9 @@
 					{#if current.body_html.trim() !== ''}
 						<div class='we-preview-group'>
 							<h3 class='we-preview-label'>{t('admin.welcome_review.preview_html_source')}</h3>
-							<pre class='we-preview-source'>{previewHtml}</pre>
+							<!-- A scrollable preview without focusable children needs its own keyboard target. -->
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<pre class='we-preview-source' tabindex='0'>{previewHtml}</pre>
 						</div>
 					{/if}
 				</section>
@@ -620,6 +622,7 @@
 	{/if}
 </div>
 
+<div class="we-dialogs">
 <!-- C7: discard confirmation -->
 {#if showDiscard}
 	<Dialog open={showDiscard} title={t('admin.welcome_email.discard_title')} onClose={() => (showDiscard = false)}>
@@ -647,6 +650,7 @@
 {/if}
 
 <UnsavedGuardDialog guard={unsavedGuard} />
+</div>
 
 <style>
 	.sj-page { max-width: 900px; container-type: inline-size; }
@@ -746,13 +750,14 @@
 		border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
 		white-space: pre-wrap; overflow-wrap: anywhere;
 	}
+	.we-preview-source:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.we-notices {
 		display: flex; flex-direction: column; gap: var(--space-1);
 		margin-top: var(--space-3);
 	}
 
 	/* Tabs */
-	.we-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border-subtle); margin-bottom: 8px; }
+	.we-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--border-subtle); margin-bottom: 8px; }
 	.we-tab {
 		display: inline-flex; align-items: center; gap: 6px;
 		padding: 8px 14px; background: none; border: none; cursor: pointer;
@@ -816,7 +821,11 @@
 	@media (pointer: coarse) {
 		.we-chip,
 		.we-tab,
-		.we-actions :global(.sj-btn) { min-height: var(--touch-target-min); }
+		.we-toggle-row,
+		.we-field :is(input, textarea, select),
+		.we-actions :global(.sj-btn),
+		.we-dialogs :global(.sj-btn) { min-height: var(--touch-target-min); }
+		.we-dialogs :global(.sj-btn) { min-width: var(--touch-target-min); }
 	}
 
 	@media (forced-colors: active) {

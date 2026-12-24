@@ -355,7 +355,7 @@
 	.sj-sig-page :global(.sj-sig-icon-btn) { min-width: var(--touch-target-min); }
 	.sj-sig-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
 	.sj-sig-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
-	.sj-sig-alias { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-primary); }
+	.sj-sig-alias { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-primary); }
 	.sj-sig-id { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); }
 	.sj-sig-preview { flex: 1; min-width: 0; font-size: var(--text-sm); color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.sj-sig-flag { display: inline-flex; align-items: center; gap: var(--space-1); min-height: var(--touch-target-min); padding: 0 var(--space-1); font-size: var(--text-xs); color: var(--text-secondary); }
@@ -369,4 +369,8 @@
 	.sj-sig-delete-confirm { margin: 0 0 var(--space-3); }
 	.sj-sig-delete-record { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0 0 var(--space-2); color: var(--text-primary); overflow-wrap: anywhere; }
 	.sj-sig-delete-role { margin: 0 0 var(--space-2); color: var(--text-secondary); overflow-wrap: anywhere; }
+
+	@media (pointer: coarse) {
+		.sj-sig-page :global(.sj-input) { min-height: var(--touch-target-min); }
+	}
 </style>

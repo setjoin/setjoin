@@ -753,6 +753,7 @@
 	{/if}
 </div>
 
+<div class="sj-rules-dialogs">
 <UnsavedGuardDialog guard={unsavedGuard} />
 
 <Dialog
@@ -780,6 +781,7 @@
 		</Button>
 	{/snippet}
 </Dialog>
+</div>
 
 <style>
 	.sj-rules-page {
@@ -882,6 +884,7 @@
 
 	.sj-rules-item {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 12px;
 		padding: 12px 14px;
@@ -918,6 +921,52 @@
 		line-height: var(--leading-normal);
 		color: var(--text-secondary);
 		overflow-wrap: anywhere;
+	}
+
+	.sj-rules-item details { min-width: 0; max-width: 100%; }
+	.sj-rules-item details[open] { flex: 1 1 100%; }
+	.sj-rules-item details summary {
+		min-height: var(--touch-target-min);
+		padding-block: var(--space-3);
+		cursor: pointer;
+		font-size: var(--text-sm);
+		line-height: var(--leading-normal);
+		color: var(--text-secondary);
+	}
+	.sj-rules-item details summary:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
+	.sj-rules-item details pre {
+		margin: var(--space-2) 0 0;
+		padding: var(--space-3);
+		max-width: 100%;
+		overflow-x: auto;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		line-height: var(--leading-normal);
+		color: var(--text-primary);
+		background: var(--surface-sunken);
+		border: 1px solid var(--border-subtle);
+		border-radius: var(--radius-sm);
+	}
+
+	@media (max-width: 767px) {
+		.sj-rules-item details { flex: 1 1 100%; }
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-rules-page :global(.sj-switch),
+		.sj-rules-page :global(.sj-btn),
+		.sj-rules-page :global(.sj-iconbtn),
+		.sj-rules-page :global(.sj-input),
+		.sj-rules-page :global(.sj-select) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+		.sj-rules-dialogs :global(.sj-btn) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
 	}
 
 	.sj-rules-entry {
