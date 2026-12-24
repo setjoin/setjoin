@@ -1,5 +1,7 @@
-import { render, screen } from '@testing-library/svelte/svelte5';
-import { describe, it, expect } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { afterEach, describe, it, expect } from 'vitest';
+import { tick } from 'svelte';
+import { setLocale } from '$lib/i18n';
 import OutboundTimeline from './OutboundTimeline.svelte';
 import type { Recipient } from '$lib/types/delivery';
 
@@ -60,6 +62,10 @@ const queued: Recipient = {
 // Server delivers problems-first; the client renders as-is.
 const all: Recipient[] = [bounced, deferred, queued, delivered];
 
+afterEach(() => {
+	setLocale('en');
+});
+
 describe('OutboundTimeline', () => {
 	it('renders an ordered list with one disclosure per recipient, in the given order', () => {
 		render(OutboundTimeline, { recipients: all });
@@ -91,6 +97,11 @@ describe('OutboundTimeline', () => {
 		expect(screen.getByText('Queued')).toBeTruthy();
 		expect(container.querySelector('.chip--info')).toBeTruthy();
 		expect(container.querySelector('.chip--warn')).toBeNull();
+	});
+
+	it('keeps the MX host in the primary mono span on a recipient sub-line', () => {
+		const { container } = render(OutboundTimeline, { recipients: [delivered] });
+		expect(container.querySelector('.rcpt__sub .mx')?.textContent).toBe('mx1.example.com');
 	});
 
 	it('never renders a per-recipient "Sending" chip (C3: sending lives only on the overall digest)', () => {
@@ -161,5 +172,83 @@ describe('OutboundTimeline', () => {
 		// No actual <img> element was injected — it's rendered as text.
 		expect(container.querySelector('img')).toBeNull();
 		expect(container.textContent).toContain('<img src=x onerror=alert(1)>');
+	});
+
+	it('renders recipient chips, sub-lines, attempts and aria labels in Chinese', () => {
+		setLocale('zh');
+		const { container } = render(OutboundTimeline, { recipients: all });
+		expect(screen.getByText('已退信')).toBeTruthy();
+		expect(screen.getByText('重试中')).toBeTruthy();
+		expect(screen.getByText('排队中')).toBeTruthy();
+		expect(screen.getByText('已投递')).toBeTruthy();
+		const subtexts = Array.from(container.querySelectorAll('.rcpt__sub'), (node) => node.textContent ?? '').join(' | ');
+		expect(subtexts).toContain('被 mx.bigcorp.com 拒收');
+		expect(subtexts).toContain('下次尝试 8分钟后（第 2 次尝试）');
+		expect(subtexts).toContain('等待发送 — 尚未尝试');
+		expect(subtexts).toContain('发送至 mx1.example.com · 2分钟前已投递');
+		expect(container.querySelector('.rcpt__detail')?.textContent).toContain('第 1 次尝试');
+		expect(container.querySelector('.rcpt__detail')?.textContent).toContain('2分钟前');
+		for (const english of ['Delivered', 'Bounced', 'Retrying', 'Queued', 'rejected by', 'next attempt', 'No delivery attempts']) {
+			expect(screen.queryByText(new RegExp(english))).toBeNull();
+		}
+		const labels = screen.getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? '');
+		expect(labels[0]).toContain('收件人 1/4');
+		expect(labels[0]).toContain('已退信');
+		expect(labels[0]).toContain('被 mx.bigcorp.com 拒收');
+		expect(labels[2]).toContain('排队中');
+		expect(labels[2]).toContain('尚未尝试');
+		expect(labels.every((label) => !/Recipient|delivered|bounced|retrying|queued|not yet attempted/i.test(label.replace(/@[^,]+/g, '')))).toBe(true);
+	});
+
+	it('renders German recipient chips, sub-lines, attempts and aria labels without English fallback', async () => {
+		setLocale('de');
+		const { container } = render(OutboundTimeline, { recipients: all });
+		expect(screen.getByText('Abgelehnt')).toBeTruthy();
+		expect(screen.getByText('Wiederholung')).toBeTruthy();
+		expect(screen.getByText('Wartend')).toBeTruthy();
+		expect(screen.getByText('Zugestellt')).toBeTruthy();
+		const subtexts = Array.from(container.querySelectorAll('.rcpt__sub'), (node) => node.textContent ?? '').join(' | ');
+		expect(subtexts).toContain('abgelehnt von mx.bigcorp.com');
+		expect(subtexts).toContain('Nächster Versuch in 8 Minuten (Versuch 2)');
+		expect(subtexts).toContain('Wartet auf Versand — noch nicht versucht');
+		expect(subtexts).toContain('an mx1.example.com · zugestellt vor 2 Minuten');
+		expect(container.querySelector('.rcpt__detail')?.textContent).toContain('Versuch 1');
+		const labels = screen.getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? '');
+		expect(labels[0]).toContain('Empfänger 1 von 4');
+		expect(labels[0]).toContain('abgelehnt von mx.bigcorp.com');
+		expect(labels[2]).toContain('Wartend');
+		expect(labels[2]).toContain('noch nicht versucht');
+		expect(labels.every((label) => !/Recipient|not yet attempted|rejected by|next attempt/i.test(label.replace(/@[^,]+/g, '')))).toBe(true);
+		await fireEvent.click(screen.getByRole('button', { name: /Wartend/ }));
+		expect(await screen.findByText('Es wurden noch keine Zustellversuche unternommen.')).toBeTruthy();
+	});
+
+	it('localizes empty history and a missing attempt timestamp in Chinese', async () => {
+		setLocale('zh');
+		const noTime: Recipient = {
+			...delivered,
+			email: 'notime@example.com',
+			attempts: [{ ...delivered.attempts[0], at: null }],
+		};
+		const { unmount } = render(OutboundTimeline, { recipients: [queued] });
+		await fireEvent.click(screen.getByRole('button'));
+		expect(await screen.findByText('尚未进行任何投递尝试。')).toBeTruthy();
+		expect(screen.queryByText(/No delivery attempts/i)).toBeNull();
+		unmount();
+		render(OutboundTimeline, { recipients: [noTime] });
+		await fireEvent.click(screen.getByRole('button'));
+		expect(await screen.findByText(/时间未知/)).toBeTruthy();
+		expect(screen.queryByText(/time unknown/i)).toBeNull();
+	});
+
+	it('updates recipient labels when the locale changes live', async () => {
+		const { container } = render(OutboundTimeline, { recipients: all });
+		expect(screen.getByText('Delivered')).toBeTruthy();
+		setLocale('zh');
+		await tick();
+		expect(screen.getByText('已投递')).toBeTruthy();
+		expect(screen.queryByText('Delivered')).toBeNull();
+		const subtexts = Array.from(container.querySelectorAll('.rcpt__sub'), (node) => node.textContent ?? '').join(' | ');
+		expect(subtexts).toContain('2分钟前已投递');
 	});
 });

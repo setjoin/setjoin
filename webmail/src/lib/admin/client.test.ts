@@ -143,7 +143,14 @@ describe("admin client", () => {
       status: 200,
       json: async () => ({
         status: "ok",
-        checks: [{ check_name: "db_ping", status: "ok" }],
+        checks: [{
+          check_name: "db_ping",
+          status: "ok",
+          value: 12,
+          threshold: 100,
+          details: "healthy",
+          checked_at: "2026-02-01T00:00:00Z",
+        }],
       }),
     });
     vi.stubGlobal("fetch", mockFetch);

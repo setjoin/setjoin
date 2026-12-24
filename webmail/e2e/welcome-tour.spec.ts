@@ -130,7 +130,7 @@ test.describe("@user Welcome tour", () => {
     await expect(tour(page)).toHaveCount(0);
     await expect(
       page
-        .getByText("Welcome tour complete. Replay it anytime from Appearance.")
+        .getByText("Welcome tour complete. Open the command palette (Ctrl/Cmd+K) and choose Show welcome tour.")
         .first(),
     ).toBeVisible();
   });
