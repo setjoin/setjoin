@@ -86,6 +86,6 @@ describe('TasksApp', () => {
 		const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'TasksApp.svelte'), 'utf8');
 		const block = cssMediaBlock(source, '@media (pointer: coarse), (max-width: 767px)');
 		expect(block).toMatch(/\.check-target\s*\{[^}]*min-width:\s*var\(--touch-target-min\);[^}]*min-height:\s*var\(--touch-target-min\);/);
-		expect(block).toMatch(/\.list-title-btn[\s\S]*?min-width:\s*var\(--touch-target-min\);[^}]*min-height:\s*var\(--touch-target-min\);/);
+		expect(block).toMatch(/\.list-title-btn\s*\{[^}]*min-width:\s*var\(--touch-target-min\);[^}]*min-height:\s*var\(--touch-target-min\);/);
 	});
 });

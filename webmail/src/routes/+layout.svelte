@@ -6,7 +6,7 @@
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
-  import { onMount, setContext, untrack } from 'svelte';
+  import { onMount, setContext, tick, untrack } from 'svelte';
   import { authenticated, user, authIdentity, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
   import { deviceBlock } from '$lib/stores/deviceBlock';
   import { touRemediation } from '$lib/stores/touRemediation';
@@ -581,6 +581,26 @@
     (main?.querySelector<HTMLElement>('.admin-content') ?? main)?.focus();
   }
 
+  // Public boundary retry re-renders route content in place, removing the focused
+  // Retry button. Move focus to the replacement main landmark or first visible
+  // heading, matching the +error.svelte retry handoff.
+  async function retryPublicBoundary(reset: () => void) {
+    reset();
+    await tick();
+    if (typeof document === 'undefined') return;
+    const host = document.querySelector<HTMLElement>('.sj-unauthenticated-content');
+    if (!host) return;
+    const main = host.matches('main, [role="main"]')
+      ? host
+      : host.querySelector<HTMLElement>('main, [role="main"]');
+    const heading = Array.from(host.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')).find(
+      (el) => !el.closest('[hidden], [aria-hidden="true"]')
+    );
+    const target = main ?? heading ?? host;
+    if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+    target.focus({ preventScroll: true });
+  }
+
   const isOwnedPublicMainRoute = $derived(/^\/(?:blocked|security-event)\/?$/.test(page.url.pathname));
   const pageOwnsPublicMain = $derived(isOwnedPublicMainRoute && !page.error);
 
@@ -876,7 +896,7 @@
         >
           <ErrorFallback
             {error}
-            onRetry={reset}
+            onRetry={() => void retryPublicBoundary(reset)}
             showInboxLink={true}
             headingLevel={1}
             inboxHref="/"

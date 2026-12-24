@@ -96,6 +96,38 @@ describe('+layout.svelte <svelte:boundary>', () => {
 		expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
 	});
 
+	it('moves focus from the public boundary Retry button to the replacement main after reset', async () => {
+		mockPage.url.pathname = '/setup';
+		authenticated.set(false);
+		user.set(null);
+		authInitializing.set(false);
+		authResolution.set({ state: 'anonymous', attempt: 1, status: 401 });
+
+		let shouldThrow = true;
+		const children = createRawSnippet(() => {
+			if (shouldThrow) {
+				throw new Error('Public route crash');
+			}
+			return {
+				render: () => '<section data-testid="recovered-public"><h1>Recovered public route</h1></section>',
+			};
+		});
+
+		render(Layout, { children });
+		const retry = screen.getByRole('button', { name: 'Retry' });
+		retry.focus();
+		expect(retry).toHaveFocus();
+
+		shouldThrow = false;
+		await fireEvent.click(retry);
+
+		expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+		expect(screen.getByTestId('recovered-public')).toBeInTheDocument();
+		const main = screen.getByRole('main');
+		expect(main).toHaveClass('sj-unauthenticated-content');
+		await waitFor(() => expect(main).toHaveFocus());
+	});
+
 	it('isolates a crashed ComposeScreen session while keeping shell and other compose sessions intact', async () => {
 		const id1 = composeStore.open({ subject: 'First draft', to: 'bob@test.local' })!;
 		const id2 = composeStore.open({ subject: 'Broken draft', to: '' })!;
