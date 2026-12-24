@@ -211,8 +211,14 @@
 		return label.replace(/\bMTA\s+STS\b/g, 'MTA-STS').replace(/\bTLS\s+RPT\b/g, 'TLS-RPT');
 	}
 
+	function featureDescription(row: SwitchRow): string {
+		const translationKey = `admin.features.desc.${row.key}`;
+		const translated = t(translationKey);
+		return translated === translationKey ? (row.description ?? '') : translated;
+	}
+
 	function stateRelation(row: SwitchRow): StateRelation {
-		if (row.storedEnabled === null) return 'unknown';
+		if (typeof row.storedEnabled !== 'boolean') return 'unknown';
 		return row.storedEnabled === row.gatewayEffective ? 'match' : 'different';
 	}
 
@@ -230,7 +236,7 @@
 	}
 
 	function matchesReviewFilters(row: SwitchRow): boolean {
-		if (onlyDifferences && stateRelation(row) === 'match') return false;
+		if (onlyDifferences && stateRelation(row) !== 'different') return false;
 		const query = featureSearch.trim().toLowerCase();
 		if (!query) return true;
 		const label = featureDisplayName(row.key).toLowerCase();
@@ -238,7 +244,7 @@
 		return row.key.toLowerCase().includes(query) ||
 			label.includes(query) ||
 			baseLabel.includes(query) ||
-			(row.description?.toLowerCase().includes(query) ?? false);
+			featureDescription(row).toLowerCase().includes(query);
 	}
 
 	function presetPlan(name: string): PresetPlan {
@@ -794,6 +800,8 @@
 					<h2 id={`switches-${group.category}`}>{t(`admin.features.category_${group.category}`)}</h2>
 					<Card flush={true}>
 						{#each group.rows as tg (tg.key)}
+							{@const description = featureDescription(tg)}
+							{@const switchId = `feature-switch-${tg.key}`}
 							<div class="sj-feature-row" class:sj-feature-row--unknown={tg.category === 'unknown'}>
 								<div class="sj-feature-info">
 									<div class="sj-feature-heading">
@@ -804,10 +812,14 @@
 												dot={true}
 											/>
 										{:else}
-											<span class="sj-feature-label">{featureDisplayName(tg.key)}</span>
+											<label
+												class="sj-feature-label"
+												class:sj-feature-label--disabled={!canEdit}
+												for={switchId}
+											>{featureDisplayName(tg.key)}</label>
 										{/if}
 									</div>
-									{#if tg.description}<span class="sj-feature-desc">{tg.description}</span>{/if}
+									{#if description}<span class="sj-feature-desc">{description}</span>{/if}
 									{#if tg.category === 'unknown'}
 										<code class="sj-feature-key">{tg.key}</code>
 									{/if}
@@ -885,8 +897,8 @@
 									{#if tg.category !== 'unknown'}
 										{#key `${tg.key}:${switchRevision}`}
 											<Switch
+												id={switchId}
 												checked={tg.storedEnabled ?? tg.defaultEnabled}
-												aria-label={featureDisplayName(tg.key)}
 												onchange={() => openToggle(tg)}
 												disabled={!canEdit}
 											/>
@@ -1307,6 +1319,10 @@
 		color: var(--text-primary);
 		text-transform: capitalize;
 		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+	.sj-feature-label--disabled {
+		cursor: not-allowed;
 	}
 	.sj-feature-desc,
 	.sj-feature-state {

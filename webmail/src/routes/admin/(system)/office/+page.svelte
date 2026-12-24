@@ -93,6 +93,10 @@
 		return Math.max(nowMs, Date.now());
 	}
 
+	let activationAssessment = $derived(
+		activating ? assessQualification(activating.provider) : null
+	);
+
 	function isAllSessionScope(scope: unknown): boolean {
 		if (typeof scope !== 'object' || scope === null || Array.isArray(scope)) return false;
 		const entries = Object.entries(scope as Record<string, unknown>);
@@ -224,6 +228,7 @@
 		}
 		const eligibilityError = activationEligibilityError(target);
 		if (eligibilityError) {
+			nowMs = currentTime();
 			mutationError = eligibilityError;
 			return;
 		}
@@ -320,7 +325,7 @@
 		}
 	}
 
-	type QualificationView = 'passed' | 'failed' | 'expired' | 'stale' | 'none';
+	type QualificationView = 'passed' | 'failed' | 'expired' | 'stale' | 'pending' | 'none';
 
 	function assessQualification(candidate: OfficeProviderPolicy): {
 		state: QualificationView;
@@ -337,10 +342,12 @@
 			: undefined;
 		if (active) {
 			if (active.status === 'failed') return { state: 'failed' };
+			if (active.status === 'expired') return { state: 'expired' };
 			const expiresAt = Date.parse(active.expiresAt);
-			if (active.status === 'expired' || !Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
+			if (!Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
 				return { state: 'expired' };
 			}
+			if (active.status !== 'passed') return { state: 'pending' };
 			// Mirrors office_provider_activate: only the provider's active qualification,
 			// still passed and unexpired for the current generation/config digest, is usable.
 			return { state: 'passed', qualification: active };
@@ -348,10 +355,12 @@
 		const latest = [...candidates].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
 		if (!latest) return { state: 'none' };
 		if (latest.status === 'failed') return { state: 'failed' };
+		if (latest.status === 'expired') return { state: 'expired' };
 		const expiresAt = Date.parse(latest.expiresAt);
-		if (latest.status === 'expired' || !Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
+		if (!Number.isFinite(expiresAt) || expiresAt <= currentTime()) {
 			return { state: 'expired' };
 		}
+		if (latest.status !== 'passed') return { state: 'pending' };
 		// A passed record that is not the provider's active qualification must not
 		// offer activation: the server rejects it with BZ324.
 		return { state: 'stale' };
@@ -371,6 +380,8 @@
 					return t('admin.office.qualification_expired');
 				case 'failed':
 					return t('admin.office.qualification_failed');
+				case 'pending':
+					return t('admin.office.qualification_pending');
 				case 'none':
 					return t('admin.office.not_qualified');
 				default:
@@ -399,8 +410,8 @@
 		return t('admin.office.qualification_stale');
 	}
 
-	function qualificationLabel(candidate: OfficeProviderPolicy): string {
-		switch (assessQualification(candidate).state) {
+	function qualificationStatusLabel(state: QualificationView): string {
+		switch (state) {
 			case 'passed':
 				return t('admin.office.qualification_passed');
 			case 'failed':
@@ -409,9 +420,15 @@
 				return t('admin.office.qualification_expired');
 			case 'stale':
 				return t('admin.office.qualification_stale');
+			case 'pending':
+				return t('admin.office.qualification_pending');
 			default:
 				return t('admin.office.not_qualified');
 		}
+	}
+
+	function qualificationLabel(candidate: OfficeProviderPolicy): string {
+		return qualificationStatusLabel(assessQualification(candidate).state);
 	}
 
 	function formatExpiry(value: string | undefined): string {
@@ -463,7 +480,7 @@
 	<Button variant="ghost" onclick={() => (step = 1)} disabled={saving}>{t('common.back')}</Button>
 {/if}{#if step===1}<Button variant="primary" onclick={() => (step=2)}>{t('onboarding.next')}</Button>{:else if step===2}<Button variant="primary" onclick={configure} disabled={saving}>{t('admin.office.save_configuration')}</Button>{:else if step===3}<Button variant="primary" onclick={() => (step=4)}>{t('onboarding.next')}</Button>{:else if step===4}<Button variant="primary" onclick={qualify} disabled={saving}>{t('admin.office.qualify')}</Button>{:else}<Button variant="primary" onclick={() => (wizard=false)}>{t('onboarding.done')}</Button>{/if}</div>{/snippet}</Dialog>
 
-<Dialog open={!!activating} title={t('admin.office.activate_title')} onClose={saving ? undefined : closeActivation}>{#snippet children()}<div class="dialog-body"><p>{t('admin.office.activate_warning')}</p><dl class="activation-target" aria-label={t('admin.office.activation_target')}><div><dt>{t('admin.office.target_provider')}</dt><dd>{activating?.provider.providerId ?? ''}</dd></div><div><dt>{t('admin.office.build_id')}</dt><dd>{activating?.provider.buildId || t('admin.office.build_unknown')}</dd></div><div><dt>{t('admin.office.qualification')}</dt><dd>{t('admin.office.qualification_passed')}</dd></div><div><dt>{t('admin.office.qualification_id')}</dt><dd class="mono">{activating?.qualification.qualificationId ?? ''}</dd></div><div><dt>{t('admin.office.qualification_expires')}</dt><dd><time datetime={activating?.qualification.expiresAt}>{formatExpiry(activating?.qualification.expiresAt)}</time></dd></div><div><dt>{t('admin.office.activation_scope')}</dt><dd>{t('admin.office.scope_all')}</dd></div></dl><p>{t('admin.office.activation_conditions')}</p><Input label={t('admin.office.audit_reason')} bind:value={reason} required={true} />{#if mutationError}<div class="sj-alert sj-alert--danger" role="alert">{mutationError}</div>{/if}</div>{/snippet}{#snippet footer()}<div class="dialog-actions"><Button variant="ghost" onclick={closeActivation} disabled={saving}>{t('common.cancel')}</Button><Button variant="primary" onclick={activate} disabled={saving}>{t('admin.office.activate')}</Button></div>{/snippet}</Dialog>
+<Dialog open={!!activating} title={t('admin.office.activate_title')} onClose={saving ? undefined : closeActivation}>{#snippet children()}<div class="dialog-body"><p>{t('admin.office.activate_warning')}</p><dl class="activation-target" aria-label={t('admin.office.activation_target')}><div><dt>{t('admin.office.target_provider')}</dt><dd>{activating?.provider.providerId ?? ''}</dd></div><div><dt>{t('admin.office.build_id')}</dt><dd>{activating?.provider.buildId || t('admin.office.build_unknown')}</dd></div><div><dt>{t('admin.office.qualification')}</dt><dd>{activationAssessment ? qualificationStatusLabel(activationAssessment.state) : ''}</dd></div><div><dt>{t('admin.office.qualification_id')}</dt><dd class="mono">{activating?.qualification.qualificationId ?? ''}</dd></div><div><dt>{t('admin.office.qualification_expires')}</dt><dd><time datetime={activating?.qualification.expiresAt}>{formatExpiry(activating?.qualification.expiresAt)}</time></dd></div><div><dt>{t('admin.office.activation_scope')}</dt><dd>{t('admin.office.scope_all')}</dd></div></dl><p>{t('admin.office.activation_conditions')}</p><Input label={t('admin.office.audit_reason')} bind:value={reason} required={true} />{#if mutationError}<div class="sj-alert sj-alert--danger" role="alert">{mutationError}</div>{/if}</div>{/snippet}{#snippet footer()}<div class="dialog-actions"><Button variant="ghost" onclick={closeActivation} disabled={saving}>{t('common.cancel')}</Button><Button variant="primary" onclick={activate} disabled={saving || activationAssessment?.state !== 'passed'}>{t('admin.office.activate')}</Button></div>{/snippet}</Dialog>
 <Dialog open={!!removing} title={t('admin.office.remove_title')} onClose={saving ? undefined : () => { removing = null; mutationError = ''; }}>{#snippet children()}<div class="dialog-body"><p>{t('admin.office.remove_body',{provider:removing?.providerId??''})}</p><Input label={t('admin.office.audit_reason')} bind:value={reason} required={true} />{#if mutationError}<div class="sj-alert sj-alert--danger" role="alert">{mutationError}</div>{/if}</div>{/snippet}{#snippet footer()}<div class="dialog-actions"><Button variant="ghost" onclick={() => { removing = null; mutationError = ''; }} disabled={saving}>{t('common.cancel')}</Button><Button variant="danger" onclick={removeProvider} disabled={saving||!reason.trim()}>{t('admin.office.remove')}</Button></div>{/snippet}</Dialog>
 <Dialog open={!!featureChange} title={t('admin.office.release_controls')} onClose={saving ? undefined : () => (featureChange=null)}>{#snippet children()}<div class="dialog-body"><p>{featureChange?.label}</p><Input label={t('admin.office.audit_reason')} bind:value={reason} required={true} />{#if mutationError}<div class="sj-alert sj-alert--danger" role="alert">{mutationError}</div>{/if}</div>{/snippet}{#snippet footer()}<div class="dialog-actions"><Button variant="ghost" onclick={() => (featureChange=null)} disabled={saving}>{t('common.cancel')}</Button><Button variant="primary" onclick={saveFeature} disabled={saving||!reason.trim()}>{featureChange?.enabled?t('admin.office.enable_feature'):t('admin.office.disable_feature')}</Button></div>{/snippet}</Dialog>
 

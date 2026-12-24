@@ -251,7 +251,8 @@ describe("Office provider qualification UI", () => {
       expect(await within(dialog).findByRole("alert")).toHaveTextContent("Expired");
       expect(api.activate).not.toHaveBeenCalled();
       expect(screen.getByRole("dialog", { name: "Activate Office routing" })).toBeInTheDocument();
-      expect(within(dialog).getByRole("button", { name: "Activate routing" })).toBeEnabled();
+      expect(within(dialog).queryByText("Passed")).not.toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Activate routing" })).toBeDisabled();
       expect(toasts).toHaveLength(0);
     } finally {
       nowSpy.mockRestore();
@@ -324,6 +325,18 @@ describe("Office provider qualification UI", () => {
       qualification: { ...validQualification, providerGeneration: 2 },
       activeQualificationId: qualificationId,
       expected: "Not qualified",
+    },
+    {
+      label: "a pending qualification",
+      qualification: { ...validQualification, status: "pending" },
+      activeQualificationId: qualificationId,
+      expected: "Pending",
+    },
+    {
+      label: "an unrecognized qualification status",
+      qualification: { ...validQualification, status: "unrecognized" },
+      activeQualificationId: qualificationId,
+      expected: "Pending",
     },
   ])("does not offer activation for $label", async ({ qualification, activeQualificationId, expected }) => {
     api.get.mockResolvedValue({
@@ -813,6 +826,39 @@ describe("Office provider qualification UI", () => {
 
       unmount();
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates an open activation dialog to Expired and disables confirmation when the qualification expires", async () => {
+    const qualification = {
+      ...validQualification,
+      expiresAt: "2026-08-24T12:05:00Z",
+    };
+    api.get.mockResolvedValue({
+      ...structuredClone(state),
+      providers: [{ ...provider, activeQualificationId: qualificationId }],
+      qualifications: [qualification],
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date("2026-08-24T12:00:00Z"));
+    try {
+      const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
+      grant(["office.manage"]);
+      await vi.advanceTimersByTimeAsync(0);
+      await fireEvent.click(screen.getByRole("button", { name: "Activate routing" }));
+      const dialog = screen.getByRole("dialog", { name: "Activate Office routing" });
+      expect(within(dialog).getByText("Passed")).toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Activate routing" })).toBeEnabled();
+
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+      expect(within(dialog).queryByText("Passed")).not.toBeInTheDocument();
+      expect(within(dialog).getByText("Expired")).toBeInTheDocument();
+      expect(within(dialog).getByRole("button", { name: "Activate routing" })).toBeDisabled();
+      expect(api.activate).not.toHaveBeenCalled();
+
+      unmount();
     } finally {
       vi.useRealTimers();
     }

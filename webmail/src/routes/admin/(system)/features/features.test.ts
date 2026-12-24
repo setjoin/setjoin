@@ -2,6 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
+
+const IMAP_DESC_EN = 'Allow mail clients to read and synchronize messages using IMAP.';
+const SPF_DESC_EN = 'Check whether a sending server is authorized by the sender domain.';
+const SMTP_SUBMISSION_DESC_EN = 'Allow authenticated mail clients to submit outgoing messages.';
+const IMAP_DESC_DE = 'E-Mail-Clients das Lesen und Synchronisieren von Nachrichten über IMAP erlauben.';
+const IMAP_DESC_ZH = '允许邮件客户端使用 IMAP 读取和同步邮件。';
 
 const api = vi.hoisted(() => ({
 	list: vi.fn(),
@@ -136,7 +143,7 @@ function allowConfig(authorized = true) {
 async function renderConfigured() {
 	await renderAsUser(Page, {}, { isAdmin: true });
 	allowConfig();
-	await screen.findByText('IMAP listener');
+	await screen.findByText(IMAP_DESC_EN);
 }
 
 async function fillAuditReason(value = 'approved test change') {
@@ -183,7 +190,10 @@ describe('admin feature registry UI', () => {
 		});
 	});
 
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		setLocale('en');
+	});
 
 	it('shows capability impact and dependency readiness within the correct governance panels', async () => {
 		rows.push(toggle({
@@ -192,8 +202,8 @@ describe('admin feature registry UI', () => {
 			sidecars: [{ name: 'LiveKit', status: 'unavailable' }, { name: 'Valkey', status: 'unknown' }]
 		}));
 		await renderConfigured();
-		expect(within(screen.getByRole('region', { name: 'Protocols' })).getByText('IMAP listener')).toBeVisible();
-		expect(within(screen.getByRole('region', { name: 'Security Policies' })).getByText('Sender policy checks')).toBeVisible();
+		expect(within(screen.getByRole('region', { name: 'Protocols' })).getByText(IMAP_DESC_EN)).toBeVisible();
+		expect(within(screen.getByRole('region', { name: 'Security Policies' })).getByText(SPF_DESC_EN)).toBeVisible();
 		const workloadsRegion = screen.getByRole('region', { name: 'Workloads' });
 		const jump = within(screen.getByRole('navigation', { name: 'Switch categories' })).getByRole('link', { name: 'Workloads' });
 		expect(document.getElementById(jump.getAttribute('href')!.slice(1))).toBe(workloadsRegion.querySelector('h2'));
@@ -303,7 +313,8 @@ describe('admin feature registry UI', () => {
 		expect(screen.getByText('Unregistered (report only)')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Enforce registered settings' })).toBeDisabled();
 		expect(screen.getAllByText(unknown.key)).toHaveLength(1);
-		const imapRow = screen.getByText('IMAP listener').closest('.sj-feature-row');
+		expect(screen.getByText('Out-of-band row')).toBeVisible();
+		const imapRow = screen.getByText(IMAP_DESC_EN).closest('.sj-feature-row');
 		expect(within(imapRow as HTMLElement).getByText('Technical key: feature.imap')).toBeInTheDocument();
 		expect(within(imapRow as HTMLElement).queryByText('feature.imap', { exact: true })).not.toBeInTheDocument();
 
@@ -515,12 +526,13 @@ describe('admin feature registry UI', () => {
 		rows = acronymCases.map(([key]) => toggle({ key, description: `${key} description` }));
 		await renderAsUser(Page, {}, { isAdmin: true });
 		allowConfig();
-		await screen.findByText('feature.ad_sync description');
+		await screen.findByRole('switch', { name: 'AD Sync' });
 
 		for (const [key, label] of acronymCases) {
-			expect(screen.getByRole('switch', { name: label })).toBeInTheDocument();
+			const switchControl = screen.getByRole('switch', { name: label });
+			expect(switchControl).toBeInTheDocument();
 			expect(screen.getByText(label)).toBeVisible();
-			const row = screen.getByText(`${key} description`).closest('.sj-feature-row') as HTMLElement;
+			const row = switchControl.closest('.sj-feature-row') as HTMLElement;
 			expect(within(row).getByText(`Technical key: ${key}`)).toBeInTheDocument();
 			expect(within(row).queryByText(key, { exact: true })).not.toBeInTheDocument();
 			expect(within(row).queryByText(new RegExp(key.replace('.', '\\.') + '\\)'))).not.toBeInTheDocument();
@@ -593,29 +605,111 @@ describe('admin feature registry UI', () => {
 		const search = screen.getByLabelText('Search features by name or key');
 
 		await fireEvent.input(search, { target: { value: 'SMTP' } });
-		expect(screen.getByText('SMTP submission listener')).toBeVisible();
-		expect(screen.queryByText('IMAP listener')).not.toBeInTheDocument();
-		expect(screen.queryByText('Sender policy checks')).not.toBeInTheDocument();
+		expect(screen.getByText(SMTP_SUBMISSION_DESC_EN)).toBeVisible();
+		expect(screen.queryByText(IMAP_DESC_EN)).not.toBeInTheDocument();
+		expect(screen.queryByText(SPF_DESC_EN)).not.toBeInTheDocument();
 
 		await fireEvent.input(search, { target: { value: 'feature.imap' } });
-		expect(screen.getByText('IMAP listener')).toBeVisible();
-		expect(screen.queryByText('SMTP submission listener')).not.toBeInTheDocument();
+		expect(screen.getByText(IMAP_DESC_EN)).toBeVisible();
+		expect(screen.queryByText(SMTP_SUBMISSION_DESC_EN)).not.toBeInTheDocument();
 
 		await fireEvent.input(search, { target: { value: 'no-such-feature' } });
 		expect(screen.getByText('No features match the current filters.')).toBeVisible();
 
 		await fireEvent.input(search, { target: { value: '' } });
 		await fireEvent.click(screen.getByRole('switch', { name: 'Only show saved/effective differences' }));
-		expect(screen.getByText('Sender policy checks')).toBeVisible();
-		expect(screen.queryByText('IMAP listener')).not.toBeInTheDocument();
-		expect(screen.queryByText('SMTP submission listener')).not.toBeInTheDocument();
+		expect(screen.getByText(SPF_DESC_EN)).toBeVisible();
+		expect(screen.queryByText(IMAP_DESC_EN)).not.toBeInTheDocument();
+		expect(screen.queryByText(SMTP_SUBMISSION_DESC_EN)).not.toBeInTheDocument();
 
 		await fireEvent.click(screen.getByRole('switch', { name: 'Only show saved/effective differences' }));
-		const imapRow = screen.getByText('IMAP listener').closest('.sj-feature-row') as HTMLElement;
+		const imapRow = screen.getByText(IMAP_DESC_EN).closest('.sj-feature-row') as HTMLElement;
 		expect(within(imapRow).getByText('Technical details')).toBeInTheDocument();
 		expect(within(imapRow).getByText('Technical key: feature.imap')).toBeInTheDocument();
 		expect(within(imapRow).getByText('Default intent: on')).toBeInTheDocument();
 		expect(within(imapRow).queryByText('feature.imap', { exact: true })).not.toBeInTheDocument();
+	});
+
+	it('excludes unknown saved state from the saved/effective differences filter', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener',
+				storedEnabled: false,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				gatewaySource: 'environment'
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				storedEnabled: null,
+				defaultEnabled: true,
+				gatewayEffective: true,
+				gatewaySource: 'default'
+			}),
+			toggle({
+				key: 'feature.smtp_submission',
+				category: 'protocol',
+				description: 'SMTP submission listener',
+				storedEnabled: true,
+				defaultEnabled: true,
+				gatewayEffective: true
+			})
+		];
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('switch', { name: 'Only show saved/effective differences' }));
+
+		expect(screen.getByText(IMAP_DESC_EN)).toBeVisible();
+		expect(screen.getByText('Saved and effective differ')).toBeVisible();
+		expect(screen.queryByText(SPF_DESC_EN)).not.toBeInTheDocument();
+		expect(screen.queryByText('Saved intent unknown; default fallback is on.')).not.toBeInTheDocument();
+		expect(screen.queryByText(SMTP_SUBMISSION_DESC_EN)).not.toBeInTheDocument();
+	});
+
+	it('toggles from the visible feature name with a clean, non-duplicated accessible name', async () => {
+		await renderConfigured();
+		const switchControl = screen.getByRole('switch', { name: 'IMAP' });
+		const visibleName = screen.getByText('IMAP');
+		expect(visibleName.tagName).toBe('LABEL');
+		expect(visibleName).toHaveAttribute('for', switchControl.id);
+		await fireEvent.click(visibleName);
+
+		const dialog = await screen.findByRole('dialog', { name: 'Change feature setting?' });
+		expect(within(dialog).getByRole('button', { name: 'Disable IMAP' })).toBeInTheDocument();
+	});
+
+	it('keeps a disabled feature name inert', async () => {
+		api.list.mockRejectedValueOnce(new Error('feature backend unavailable'));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		allowConfig(false);
+		await fireEvent.click(await screen.findByRole('button', { name: /retry/i }));
+		await screen.findByText(IMAP_DESC_EN);
+		const switchControl = screen.getByRole('switch', { name: 'IMAP' });
+		expect(switchControl).toBeDisabled();
+		expect(switchControl).toBeChecked();
+
+		await fireEvent.click(screen.getByText('IMAP'));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(switchControl).toBeChecked();
+	});
+
+	it('updates known feature descriptions when the locale changes while preserving the fallback for unknown keys', async () => {
+		rows = [...baseRows.map((row) => ({ ...row })), { ...unknown }];
+		await renderConfigured();
+		expect(screen.getByText(IMAP_DESC_EN)).toBeVisible();
+		expect(screen.getByText('Out-of-band row')).toBeVisible();
+
+		setLocale('de');
+		await waitFor(() => expect(screen.getByText(IMAP_DESC_DE)).toBeVisible());
+		expect(screen.queryByText(IMAP_DESC_EN)).not.toBeInTheDocument();
+		expect(screen.getByText('Out-of-band row')).toBeVisible();
+
+		setLocale('zh');
+		await waitFor(() => expect(screen.getByText(IMAP_DESC_ZH)).toBeVisible());
+		expect(screen.queryByText(IMAP_DESC_DE)).not.toBeInTheDocument();
+		expect(screen.getByText('Out-of-band row')).toBeVisible();
 	});
 
 	it('previews preset direction, item impact, warnings and unknown intent; cancel writes nothing', async () => {
@@ -889,7 +983,7 @@ describe('admin feature registry UI', () => {
 		expect(await screen.findByRole('alert')).toHaveTextContent('feature backend unavailable');
 		await fireEvent.click(screen.getByRole('button', { name: /retry/i }));
 
-		await screen.findByText('IMAP listener');
+		await screen.findByText(IMAP_DESC_EN);
 		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeChecked();
 		expect(screen.getByRole('switch', { name: 'IMAP' })).toBeDisabled();
 		expect(screen.getByRole('button', { name: 'Minimal' })).toBeDisabled();
