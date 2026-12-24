@@ -1011,4 +1011,21 @@ describe('Templates settings page', () => {
 		expect(screen.queryByText(i18n.t('templates.removed_while_editing'))).not.toBeInTheDocument();
 		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
 	});
+
+	it('owns the page with a single level-1 heading while loading and populated', async () => {
+		emailTemplateList.mockResolvedValueOnce(cloneTemplates(TEMPLATES));
+		render(TemplatesPage);
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.getByRole('heading', { level: 1, name: i18n.t('templates.title') })).toBeInTheDocument();
+		await waitFor(() => expect(screen.getByText(TEMPLATES[0].name)).toBeInTheDocument());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
+	it('keeps the level-1 heading in the empty state', async () => {
+		emailTemplateList.mockResolvedValueOnce([]);
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByText(i18n.t('templates.empty'))).toBeInTheDocument());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.getByRole('heading', { level: 1, name: i18n.t('templates.title') })).toBeInTheDocument();
+	});
 });

@@ -330,7 +330,7 @@
 <!-- ── Header strip ──────────────────────────────────────────────────────────── -->
 <div class="sj-daq__header">
 	<div class="sj-daq__header-left">
-		<span class="sj-daq__title">{t('admin.offline.devices.title')}</span>
+		<h2 class="sj-daq__title">{t('admin.offline.devices.title')}</h2>
 		<p class="sj-daq__pending-only">{t('admin.offline_review.queue_pending_only')}</p>
 		{#if !loading && !error && totalDevices > 0}
 			<span class="sj-daq__showing">{showingText || countText}</span>
@@ -801,6 +801,7 @@
 		flex-shrink: 0;
 	}
 	.sj-daq__title {
+		margin: 0;
 		font-size: var(--text-md);
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);

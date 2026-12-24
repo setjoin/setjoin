@@ -314,7 +314,7 @@
 </script>
 
 <div class="sj-sig-page">
-	<Card title={t('settings.signatures.title')}>
+	<Card title={t('settings.signatures.title')} headingLevel={1}>
 		{#snippet actions()}
 			{#if proven && !loading && !sigsRes.error}
 				<Button size="sm" variant="primary" data-testid="sig-new-btn" disabled={sigsRes.saving}
