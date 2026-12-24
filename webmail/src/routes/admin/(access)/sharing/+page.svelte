@@ -167,13 +167,15 @@
 		deleteError = '';
 		try {
 			await adminDeleteSharingDefault(target.row.id);
+			const defSeq = ++defaultsQuerySeq;
 			const refreshedDefaults = await adminListSharingDefaults().catch(() => null);
-			if (refreshedDefaults !== null) defaults = refreshedDefaults;
+			if (refreshedDefaults !== null && defSeq === defaultsQuerySeq) defaults = refreshedDefaults;
 			const targetUserId = target.context === 'user' ? target.userId : oversight?.userId;
 			let refreshedOversight: SharingUserOversight | null = null;
 			if (targetUserId !== undefined) {
+				const ovSeq = ++oversightQuerySeq;
 				refreshedOversight = await adminSharingUserOversight(targetUserId).catch(() => null);
-				if (refreshedOversight !== null && oversight?.userId === targetUserId) {
+				if (refreshedOversight !== null && ovSeq === oversightQuerySeq && oversight?.userId === targetUserId) {
 					oversight = refreshedOversight;
 				}
 			}

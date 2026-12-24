@@ -66,22 +66,28 @@
 		}
 		const targetSpaceId = spaceId;
 		const generation = trashRequestSeq;
+		let refresh = false;
+		let unknownOutcome = false;
 		restoreTarget = null;
 		restoring = true;
 		try {
 			await api.purgeRestore(target.id);
-			if (generation === trashRequestSeq && spaceId === targetSpaceId) await load();
+			if (generation === trashRequestSeq && spaceId === targetSpaceId) refresh = true;
 		} catch (e) {
 			if (generation === trashRequestSeq && spaceId === targetSpaceId) {
 				if (isUnknownOutcomeError(e)) {
-					await load();
-					if (spaceId === targetSpaceId && !error) error = t('drive.errors.unknownOutcome');
+					unknownOutcome = true;
+					refresh = true;
 				} else {
 					error = driveErrorMessage(e);
 				}
 			}
 		} finally {
 			if (generation === trashRequestSeq) restoring = false;
+		}
+		if (refresh && generation === trashRequestSeq && spaceId === targetSpaceId) {
+			await load();
+			if (unknownOutcome && spaceId === targetSpaceId && !error) error = t('drive.errors.unknownOutcome');
 		}
 	}
 

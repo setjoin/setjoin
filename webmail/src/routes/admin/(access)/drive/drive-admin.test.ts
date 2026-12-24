@@ -247,21 +247,30 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 	});
 
 	it('clears lock unavailable error when switching spaces and re-checks space list on lock 404 retry', async () => {
-		listSpacesAdmin.mockResolvedValue([
-			{ id: 1, name: 'Space One', isPersonal: false, classification: 'regular', role: 'manager', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
-			{ id: 2, name: 'Space Two', isPersonal: false, classification: 'gxp', role: 'admin', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
-		]);
+		listSpacesAdmin
+			.mockResolvedValueOnce([
+				{ id: 1, name: 'Space One', isPersonal: false, classification: 'regular', role: 'manager', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
+				{ id: 2, name: 'Space Two', isPersonal: false, classification: 'gxp', role: 'admin', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
+			])
+			.mockResolvedValueOnce([
+				{ id: 1, name: 'Space One', isPersonal: false, classification: 'regular', role: 'manager', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
+				{ id: 2, name: 'Space Two', isPersonal: false, classification: 'gxp', role: 'admin', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
+			]);
 		listLocks
 			.mockRejectedValueOnce(new DriveError({ status: 404, code: '', detail: 'missing' }))
-			.mockResolvedValueOnce({ locks: [lockRow({ nodeId: 702, name: 's2.docx' })] });
+			.mockResolvedValueOnce({ locks: [lockRow({ nodeId: 702, name: 's1-recovered.docx' })] })
+			.mockResolvedValueOnce({ locks: [lockRow({ nodeId: 703, name: 's2.docx' })] });
 		await renderWithPerms(['drive.view', 'drive.manage']);
 		await waitFor(() => expect(screen.getByText('Feature disabled')).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: t('common.retry') }));
+		await waitFor(() => expect(listSpacesAdmin).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.getByText('s1-recovered.docx')).toBeInTheDocument());
+		expect(screen.queryByText('Feature disabled')).not.toBeInTheDocument();
 		await fireEvent.click(screen.getAllByRole('button', { name: t('drive.compliance.spacesTable.manage') })[1]);
 		await waitFor(() => expect(screen.getByText('s2.docx')).toBeInTheDocument());
-		expect(screen.queryByText('Feature disabled')).not.toBeInTheDocument();
 	});
 
-	it('clears locks and break target when selected space disappears after a space refresh', async () => {
+	it('clears locks and break target when selected space disappears after a lock 404 space refresh', async () => {
 		listSpacesAdmin
 			.mockResolvedValueOnce([
 				{ id: 1, name: 'Space One', isPersonal: false, classification: 'regular', role: 'manager', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
@@ -270,21 +279,23 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 			.mockResolvedValueOnce([
 				{ id: 2, name: 'Space Two', isPersonal: false, classification: 'gxp', role: 'admin', usedBytes: 0, quotaBytes: null, changeSeq: 0 },
 			]);
-		listLocks.mockResolvedValue({ locks: [lockRow({ nodeId: 501, name: 'gone.docx' })] });
+		listLocks
+			.mockRejectedValueOnce(new DriveError({ status: 404, code: '', detail: 'missing' }))
+			.mockResolvedValueOnce({ locks: [lockRow({ nodeId: 501, name: 's2-only.docx' })] });
 		await renderWithPerms(['drive.view', 'drive.manage']);
-		await waitFor(() => expect(screen.getByText('gone.docx')).toBeInTheDocument());
-		// Open break confirmation dialog, then trigger CompliancePanel refresh via onchanged? Actually verify reload clears break target via verifyAuditChain not needed — verify initial empty space list clears stale state.
-		await fireEvent.click(screen.getByRole('button', { name: t('drive.admin.lockList.break') }));
-		expect(screen.getByRole('dialog')).toBeInTheDocument();
-		await fireEvent.click(screen.getByRole('button', { name: t('common.cancel') }));
-		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		await waitFor(() => expect(screen.getByText('Feature disabled')).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: t('common.retry') }));
+		await waitFor(() => expect(listSpacesAdmin).toHaveBeenCalledTimes(2));
+		await waitFor(() => expect(screen.queryByText('Space One')).not.toBeInTheDocument());
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByText(t('drive.admin.lockList.title'))).not.toBeInTheDocument();
 	});
 
-	it('handles unknown-outcome unlock failure by re-reading authoritative locks', async () => {
+	it('handles unknown-outcome unlock failure by re-reading authoritative locks and keeping refreshed table visible', async () => {
 		listSpacesAdmin.mockResolvedValue(SPACES);
 		listLocks
 			.mockResolvedValueOnce({ locks: [lockRow()] })
-			.mockResolvedValueOnce({ locks: [] });
+			.mockResolvedValueOnce({ locks: [lockRow({ nodeId: 999, name: 'still-locked.docx' })] });
 		unlockFile.mockRejectedValueOnce(new DriveError({ status: 504, code: '', detail: 'gateway timeout' }));
 		await renderWithPerms(['drive.view', 'drive.manage']);
 		await waitFor(() => expect(screen.getByText('report.docx')).toBeInTheDocument());
@@ -292,5 +303,6 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		await fireEvent.click(screen.getAllByRole('button', { name: t('drive.admin.lockList.break') })[1]);
 		await waitFor(() => expect(listLocks).toHaveBeenCalledTimes(2));
 		expect(screen.getByRole('alert').textContent).toContain(t('drive.errors.unknownOutcome'));
+		expect(screen.getByText('still-locked.docx')).toBeInTheDocument();
 	});
 });

@@ -40,6 +40,7 @@
 	let loading = $state(false);
 	let error = $state('');
 	let locksError = $state('');
+	let breakUnknownNotice = $state('');
 	let locksVerified = $state(false);
 	let unavailableError = $state<unknown>(null);
 	let locksUnavailableError = $state<unknown>(null);
@@ -135,11 +136,15 @@
 	async function retryLocksAfter404(targetSpaceId: number) {
 		const requestId = ++spacesRequestSeq;
 		spacesLoading = true;
+		unavailableError = null;
+		error = '';
 		try {
 			const nextSpaces = await api.listSpacesAdmin();
 			if (requestId !== spacesRequestSeq) return;
 			spaces = nextSpaces;
 			spacesLoaded = true;
+			unavailableError = null;
+			error = '';
 			if (!nextSpaces.some((s) => s.id === targetSpaceId)) {
 				spaceId = null;
 				clearLockState();
@@ -184,6 +189,7 @@
 		unavailableError = null;
 		unavailableSource = 'spaces';
 		error = '';
+		breakUnknownNotice = '';
 		clearLockState();
 		void loadLocks();
 	}
@@ -196,6 +202,7 @@
 		const targetSpaceId = spaceId;
 		const generation = lockRequestSeq;
 		breakTarget = null;
+		breakUnknownNotice = '';
 		try {
 			await api.unlockFile(target.nodeId, { break: true });
 			if (canView && generation === lockRequestSeq && spaceId === targetSpaceId) await loadLocks();
@@ -204,7 +211,7 @@
 				if (isUnknownOutcomeError(e)) {
 					await loadLocks();
 					if (spaceId === targetSpaceId && !locksError && !locksUnavailableError) {
-						locksError = t('drive.errors.unknownOutcome');
+						breakUnknownNotice = t('drive.errors.unknownOutcome');
 					}
 				} else {
 					locks = [];
@@ -313,6 +320,9 @@
 
 				<Card flush={true}>
 					<h2 class="drive-admin__subtitle">{t('drive.admin.lockList.title')}</h2>
+					{#if breakUnknownNotice && !loading && !locksError && !locksUnavailableError}
+						<p class="drive-admin__error" role="alert">{breakUnknownNotice}</p>
+					{/if}
 					{#if loading}
 						<div class="drive-admin__loading"><ListSkeleton rows={4} variant="table" label={t('loading.admin')} /></div>
 					{:else if locksUnavailableError}

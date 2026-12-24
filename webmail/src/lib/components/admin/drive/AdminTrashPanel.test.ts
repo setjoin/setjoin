@@ -97,4 +97,23 @@ describe('AdminTrashPanel', () => {
 		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledTimes(2));
 		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('timed out'));
 	});
+
+	it('resets restoring after a successful restore refresh so a second restore remains enabled', async () => {
+		const secondItem = { ...item, id: 42, name: 'Second.pdf' };
+		api.trashAdminList
+			.mockResolvedValueOnce({ items: [item, secondItem] })
+			.mockResolvedValueOnce({ items: [secondItem] })
+			.mockResolvedValueOnce({ items: [] });
+		render(AdminTrashPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(screen.getByText(item.name)).toBeTruthy());
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Restore' })[0]);
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Restore' }).at(-1)!);
+		await vi.waitFor(() => expect(api.purgeRestore).toHaveBeenCalledWith(41));
+		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledTimes(2));
+		const nextBtn = screen.getByRole('button', { name: 'Restore' });
+		expect(nextBtn).toBeEnabled();
+		await fireEvent.click(nextBtn);
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Restore' }).at(-1)!);
+		await vi.waitFor(() => expect(api.purgeRestore).toHaveBeenCalledWith(42));
+	});
 });

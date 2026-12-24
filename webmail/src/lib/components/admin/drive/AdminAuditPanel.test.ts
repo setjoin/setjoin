@@ -154,4 +154,18 @@ describe('AdminAuditPanel', () => {
 		await Promise.resolve();
 		expect(actionSelect.value).toBe('node.read');
 	});
+
+	it('resets alarmSaving after creating an alarm and refreshing so a second alarm can be created immediately', async () => {
+		mocks.createAuditAlarm.mockResolvedValue({ id: 99 });
+		render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(screen.getByText('node.*')).toBeTruthy());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New alarm rule' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'New alarm rule' }).at(-1)!);
+		await vi.waitFor(() => expect(mocks.createAuditAlarm).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() => expect(mocks.listAuditAlarms).toHaveBeenCalledTimes(2));
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New alarm rule' }));
+		expect(screen.getAllByRole('button', { name: 'New alarm rule' }).at(-1)!).toBeEnabled();
+	});
 });

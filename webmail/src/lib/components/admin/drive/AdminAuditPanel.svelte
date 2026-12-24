@@ -224,6 +224,7 @@
 	async function submitAlarm() {
 		const targetSpaceId = spaceId;
 		const generation = alarmsRequestSeq;
+		let refresh = false;
 		alarmSaving = true;
 		try {
 			await api.createAuditAlarm({
@@ -234,7 +235,7 @@
 			});
 			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
 				showAlarmDialog = false;
-				await loadAlarms();
+				refresh = true;
 			}
 		} catch (e) {
 			if (generation === alarmsRequestSeq && spaceId === targetSpaceId) {
@@ -242,6 +243,9 @@
 			}
 		} finally {
 			if (generation === alarmsRequestSeq) alarmSaving = false;
+		}
+		if (refresh && generation === alarmsRequestSeq && spaceId === targetSpaceId) {
+			await loadAlarms();
 		}
 	}
 

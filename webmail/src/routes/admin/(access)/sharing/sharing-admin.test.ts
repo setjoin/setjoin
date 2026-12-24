@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { toasts, clearToasts } from '$lib/components/ui/toasts.svelte';
 
 import SharingPage from './+page.svelte';
 import SharingDefaultEditor from './SharingDefaultEditor.svelte';
@@ -166,6 +167,58 @@ describe('admin sharing console', () => {
 		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		await waitFor(() => expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/api/admin/sharing/defaults/12'))).toBe(true));
 		await waitFor(() => expect(calls.filter((c) => c.url.includes('/api/admin/sharing/users/42')).length).toBeGreaterThan(oversightGetsBefore));
+	});
+
+	it('shows honest reread-failed toast when post-delete defaults reread fails', async () => {
+		clearToasts();
+		stubFetch();
+		const baseFetch = fetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/api/admin/sharing/defaults/11') && method === 'DELETE') {
+				return new Response(null, { status: 204 });
+			}
+			return baseFetch(input, init);
+		}));
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await waitFor(() => expect(screen.getByLabelText('Delete default')).toBeTruthy());
+		const prevFetch = fetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/admin/sharing/defaults') && method === 'GET') {
+				return new Response('boom', { status: 500 });
+			}
+			return prevFetch(input, init);
+		}));
+		await fireEvent.click(screen.getByLabelText('Delete default'));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		await waitFor(() =>
+			expect(toasts.some((item) => item.message.includes('refreshing the authoritative list failed'))).toBe(true)
+		);
+	});
+
+	it('shows unknown-outcome error when DELETE default returns 504', async () => {
+		stubFetch();
+		const baseFetch = fetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/api/admin/sharing/defaults/11') && method === 'DELETE') {
+				return new Response('gateway timeout', { status: 504 });
+			}
+			return baseFetch(input, init);
+		}));
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await waitFor(() => expect(screen.getByLabelText('Delete default')).toBeTruthy());
+		await fireEvent.click(screen.getByLabelText('Delete default'));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		expect(await screen.findByText(/timed out/i)).toBeTruthy();
 	});
 
 	it('hides the manage affordances for a read-only (sharing.read) admin', async () => {
