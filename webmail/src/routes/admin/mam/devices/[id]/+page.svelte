@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
+	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import Icon from '$lib/components/Icon.svelte';
 	import {
@@ -193,7 +194,7 @@
 
 	<!-- Policy overrides card -->
 	<div class="card" style="margin-bottom:1.5rem">
-		<div class="card-header">Policy Overrides</div>
+		<div class="card-header">{t('admin.mam.policy_overrides')}</div>
 		<div class="card-body">
 			<p style="color:var(--text-secondary); font-size:var(--text-sm); margin-bottom:0.75rem">
 				Per-device policy overrides take precedence over global and group policies.
@@ -210,12 +211,15 @@
 				</button>
 			</div>
 
+			<!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.mam.policy_overrides')}>
 			<table class="data-table">
 				<thead>
 					<tr>
 						<th>Key</th>
 						<th>Value</th>
-						<th>Actions</th>
+						<th>{t('admin.common.actions')}</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -226,18 +230,22 @@
 					</tr>
 				</tbody>
 			</table>
+			</div>
 		</div>
 	</div>
 
 	<!-- Events timeline -->
 	<div class="card">
-		<div class="card-header">Device Events</div>
+		<div class="card-header">{t('admin.mam.device_events')}</div>
 		<div class="card-body" style="padding:0">
 			{#if events.length === 0}
 				<div class="empty-state">
 					<div>No events recorded for this device.</div>
 				</div>
 			{:else}
+				<!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.mam.device_events')}>
 				<table class="data-table">
 					<thead>
 						<tr>
@@ -264,6 +272,7 @@
 						{/each}
 					</tbody>
 				</table>
+				</div>
 			{/if}
 		</div>
 	</div>
@@ -276,6 +285,8 @@
 		margin-top: 0.15rem;
 	}
 	.header-actions { display: flex; align-items: center; gap: 1rem; }
+	.sj-table-scroll { overflow-x: auto; max-width: 100%; }
+	.sj-table-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.detail-grid {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
@@ -307,5 +318,9 @@
 		background: var(--danger-bg);
 		color: var(--danger-fg);
 		border: 0.5px solid rgb(255,59,48,0.2);
+	}
+
+	@media (forced-colors: active) {
+		.sj-table-scroll:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
 	}
 </style>

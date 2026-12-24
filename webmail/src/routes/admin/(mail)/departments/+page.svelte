@@ -132,7 +132,7 @@
                 <div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.sidebar.departments')}>
                 <table class="sj-table">
                     <thead>
-                        <tr><th>Name</th><th>Path</th><th>LDAP OU</th><th>Users</th><th>Actions</th></tr>
+                        <tr><th>Name</th><th>Path</th><th>LDAP OU</th><th>Users</th><th>{t('admin.common.actions')}</th></tr>
                     </thead>
                     <tbody>
                         {#each flatList as { node, depth } (node.id)}

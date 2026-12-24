@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
+import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ search: vi.fn(), exportCSV: vi.fn(), timeline: vi.fn(), download: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({
@@ -109,5 +110,28 @@ describe('message trace page', () => {
 		failed.unmount();
 		render(Page);
 		await waitFor(() => expect(screen.getByText('No records found.')).toBeInTheDocument());
+	});
+
+	it('names the results table as a keyboard-scrollable region', async () => {
+		render(Page);
+		await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
+		const region = screen.getByRole('region', { name: 'Trace' });
+		expect(region).toHaveAttribute('tabindex', '0');
+		expect(within(region).getByText('Message ID')).toBeInTheDocument();
+	});
+
+	it('localizes the trace region and date filter labels in de', async () => {
+		setLocale('de');
+		try {
+			render(Page);
+			await waitFor(() => expect(screen.getByText('delivered')).toBeInTheDocument());
+			const region = screen.getByRole('region', { name: 'Nachverfolgung' });
+			expect(region).toHaveAttribute('tabindex', '0');
+			expect(within(region).getByText('Message ID')).toBeInTheDocument();
+			expect(screen.getByLabelText('Beginn mit Datum und Uhrzeit')).toBeInTheDocument();
+			expect(screen.getByLabelText('Ende mit Datum und Uhrzeit')).toBeInTheDocument();
+		} finally {
+			setLocale('en');
+		}
 	});
 });

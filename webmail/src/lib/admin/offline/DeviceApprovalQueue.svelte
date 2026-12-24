@@ -262,7 +262,7 @@
 <!-- ── Header strip ──────────────────────────────────────────────────────────── -->
 <div class="sj-daq__header">
 	<div class="sj-daq__header-left">
-		<span class="sj-daq__title">{t('admin.offline.devices.title')}</span>
+		<h2 class="sj-daq__title">{t('admin.offline.devices.title')}</h2>
 		{#if totalDevices > 0}
 			<!-- count when non-zero; =0 form lives only in EmptyState to avoid duplicate text -->
 			<span class="sj-daq__showing">{showingText || countText}</span>
@@ -685,6 +685,7 @@
 		flex-shrink: 0;
 	}
 	.sj-daq__title {
+		margin: 0;
 		font-size: var(--text-md);
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);

@@ -246,7 +246,7 @@
 
 <!-- Policy list header -->
 <div class="sj-ope__header">
-	<span class="sj-ope__title">{t('admin.offline.tab.policies')}</span>
+	<h2 class="sj-ope__title">{t('admin.offline.tab.policies')}</h2>
 	<Button disabled={loading} onclick={openNew}>{t('admin.offline.policies.new')}</Button>
 </div>
 
@@ -483,6 +483,7 @@
 		font-family: var(--font-sans);
 	}
 	.sj-ope__title {
+		margin: 0;
 		font-size: var(--text-md);
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);

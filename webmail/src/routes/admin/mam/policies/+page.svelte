@@ -160,7 +160,7 @@
 {:else}
 	<!-- Global policies -->
 	<div class="card" style="margin-bottom:1.5rem">
-		<div class="card-header">Global Policies</div>
+		<div class="card-header">{t('admin.mam.global_policies')}</div>
 		<div class="card-body">
 			<p style="color:var(--text-caption); font-size:var(--text-sm); margin-bottom:0.75rem">
 				Global policies apply to all devices unless overridden by group or per-device policies.
@@ -177,13 +177,16 @@
 				</button>
 			</div>
 
+			<!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.mam.global_policies')}>
 			<table class="data-table">
 				<thead>
 					<tr>
 						<th>Key</th>
 						<th>Value</th>
 						<th>Updated</th>
-						<th>Actions</th>
+						<th>{t('admin.common.actions')}</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -209,12 +212,13 @@
 					{/if}
 				</tbody>
 			</table>
+			</div>
 		</div>
 	</div>
 
 	<!-- Group policies -->
 	<div class="card">
-		<div class="card-header">Group Policies</div>
+		<div class="card-header">{t('admin.mam.group_policies')}</div>
 		<div class="card-body">
 			<p style="color:var(--text-caption); font-size:var(--text-sm); margin-bottom:0.75rem">
 				Group policies apply to devices belonging to specific departments, roles, or domains.
@@ -241,6 +245,9 @@
 				</button>
 			</div>
 
+			<!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.mam.group_policies')}>
 			<table class="data-table">
 				<thead>
 					<tr>
@@ -249,7 +256,7 @@
 						<th>Key</th>
 						<th>Value</th>
 						<th>Updated</th>
-						<th>Actions</th>
+						<th>{t('admin.common.actions')}</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -277,6 +284,7 @@
 					{/if}
 				</tbody>
 			</table>
+			</div>
 		</div>
 	</div>
 {/if}
@@ -288,6 +296,8 @@
 		margin-top: 0.15rem;
 	}
 	.header-actions { display: flex; align-items: center; gap: 1rem; }
+	.sj-table-scroll { overflow-x: auto; max-width: 100%; }
+	.sj-table-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.alert {
 		padding: 0.65rem 1rem;
 		border-radius: var(--radius-md);
@@ -304,5 +314,9 @@
 		background: var(--success-bg);
 		color: var(--success-fg);
 		border: 0.5px solid color-mix(in srgb, var(--success-solid) 20%, transparent);
+	}
+
+	@media (forced-colors: active) {
+		.sj-table-scroll:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
 	}
 </style>

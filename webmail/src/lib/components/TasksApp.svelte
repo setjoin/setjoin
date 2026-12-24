@@ -1005,7 +1005,7 @@
 										onclick={() => openDetailModal(task)}
 										role="button"
 										tabindex="0"
-										onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
+										onkeydown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
 									>
 										<div class="card-header">
 											<span class="priority-dot" style="background: {priorityColor(task.priority)}" title={priorityLabel(task.priority)}></span>
@@ -1042,17 +1042,19 @@
 					{/each}
 				</div>
 			{:else}
-				<div class="list-view" aria-busy={loading}>
+				<!-- The table can overflow horizontally. Its named scroll region needs a keyboard stop (DESIGN_PATTERNS.md §2.4). -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="list-view" aria-busy={loading} role="region" tabindex="0" aria-label={t('tasks.board.table')}>
 					<table>
 						<thead>
 							<tr>
-								<th class="check-col"><span class="sr-only">Done</span></th>
-								<th>Task</th>
-								<th>Status</th>
-								<th>Priority</th>
-								<th>Due</th>
-								<th>Assignee</th>
-								<th>Actions</th>
+								<th class="check-col" scope="col"><span class="sr-only">{t('tasks.board.done')}</span></th>
+								<th scope="col">{t('tasks.board.task')}</th>
+								<th scope="col">{t('tasks.board.status')}</th>
+								<th scope="col">{t('tasks.priority')}</th>
+								<th scope="col">{t('tasks.due')}</th>
+								<th scope="col">{t('tasks.assignee')}</th>
+								<th scope="col">{t('tasks.board.actions')}</th>
 							</tr>
 						</thead>
 						<tbody>
@@ -1063,8 +1065,8 @@
 									ondragend={() => { draggingId = null; }}
 									ondragover={(e) => e.preventDefault()}
 									ondrop={(e) => { e.preventDefault(); reorderBefore(task, listVisible); }}
-									onclick={() => openDetailModal(task)}
-									onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
+									onclick={(e) => { if ((e.target as HTMLElement)?.closest?.('.check-target, input, button, a')) return; openDetailModal(task); }}
+									onkeydown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetailModal(task); } }}
 									role="button"
 									tabindex="0"
 									class="list-row"
@@ -1072,16 +1074,19 @@
 									class:sub-row={isChild}
 								>
 									<td class="check-col">
-										<input
-											type="checkbox"
-											aria-label="Mark task done"
-											checked={task.status === 'completed'}
-											disabled={isTaskBusy(task.id)}
-											onclick={(e) => {
-												e.stopPropagation();
-												moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed');
-											}}
-										/>
+										<label class="check-target" for="task-done-{task.id}">
+											<input
+												id="task-done-{task.id}"
+												type="checkbox"
+												aria-label={t(task.status === 'completed' ? 'tasks.board.reopenTask' : 'tasks.board.complete') + ' — ' + task.title}
+												checked={task.status === 'completed'}
+												disabled={isTaskBusy(task.id)}
+												onclick={(e) => {
+													e.stopPropagation();
+													moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed');
+												}}
+											/>
+										</label>
 									</td>
 									<td>
 										<div class="list-title" class:done={task.status === 'completed'} class:sub-title={isChild}>
@@ -1117,10 +1122,10 @@
 									<td class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</td>
 									<td>{task.assigneeName || task.assigneeEmail || '-'}</td>
 									<td class="actions-cell">
-										<IconButton label="Edit task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); openEditModal(task); }}>
+										<IconButton label={t('tasks.board.edit')} variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); openEditModal(task); }}>
 											<Icon name="Pencil" size={16} />
 										</IconButton>
-										<IconButton label="Delete task" variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); removeTask(task); }}>
+										<IconButton label={t('tasks.board.delete')} variant="ghost" size="sm" disabled={isTaskBusy(task.id)} onclick={(e) => { e.stopPropagation(); removeTask(task); }}>
 											<Icon name="Trash2" size={16} />
 										</IconButton>
 									</td>
@@ -1794,6 +1799,56 @@
 		border-bottom: 1px solid var(--border-subtle);
 		font-size: var(--text-sm);
 		color: var(--text-primary);
+	}
+
+	.check-target {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-height: var(--row-height);
+		min-width: var(--row-height);
+		cursor: pointer;
+	}
+
+	.check-target input {
+		margin: 0;
+		cursor: pointer;
+		accent-color: var(--accent);
+	}
+
+	.list-view:focus-visible,
+	.list-row:focus-visible,
+	.task-card:focus-visible,
+	.action-btn:focus-visible,
+	.task-view-row:focus-visible,
+	.task-view-row-btn:focus-visible,
+	.check-target:has(input:focus-visible) {
+		outline: var(--space-0-5) solid var(--text-accent);
+		outline-offset: var(--space-0-5);
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.action-btn,
+		.task-view-row,
+		.task-view-row-btn {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		.list-view:focus-visible,
+		.list-row:focus-visible,
+		.task-card:focus-visible,
+		.action-btn:focus-visible,
+		.task-view-row:focus-visible,
+		.task-view-row-btn:focus-visible,
+		.check-target:has(input:focus-visible) {
+			outline-color: Highlight;
+		}
+		.action-btn {
+			border-color: ButtonBorder;
+		}
 	}
 
 	.list-row {

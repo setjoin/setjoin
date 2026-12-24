@@ -102,7 +102,7 @@
 </script>
 
 <div class="sj-sig-page">
-	<Card title={t('settings.signatures.title')}>
+	<Card title={t('settings.signatures.title')} headingLevel={1}>
 		{#snippet actions()}
 			<Button size="sm" variant="primary" data-testid="sig-new-btn" onclick={startNew}>
 				<Icon name="Plus" size={14} />{t('settings.signatures.new')}

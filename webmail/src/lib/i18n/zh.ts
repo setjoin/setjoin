@@ -918,6 +918,15 @@ const zh: Record<string, string> = {
   "tasks.assigned.statusUpdateFailed": "状态更新失败",
   "tasks.unassigned": "未分配",
   "tasks.createdBy": "由 {name} 创建",
+  "tasks.board.table": "任务列表",
+  "tasks.board.done": "完成",
+  "tasks.board.task": "任务",
+  "tasks.board.status": "状态",
+  "tasks.board.actions": "操作",
+  "tasks.board.complete": "完成任务",
+  "tasks.board.reopenTask": "重新打开任务",
+  "tasks.board.edit": "编辑任务",
+  "tasks.board.delete": "删除任务",
 
   // ── Settings ──
   "settings.title": "设置",
@@ -1643,6 +1652,10 @@ const zh: Record<string, string> = {
   "admin.common.enabled": "已启用",
   "admin.common.disabled": "已禁用",
   "admin.common.never": "从未",
+  "admin.mam.policy_overrides": "策略覆盖",
+  "admin.mam.device_events": "设备事件",
+  "admin.mam.global_policies": "全局策略",
+  "admin.mam.group_policies": "组策略",
 
   // ── B3: Admin Table Columns ──
   "admin.table.email": "邮箱",

@@ -506,6 +506,8 @@
 	}
 </script>
 
+<h1 class="sr-only">{t('app.meet')}</h1>
+
 {#if store.view === 'landing' || store.view === 'loading'}
 	<div class="meet-app__landing">
 		<header class="meet-app__landing-head">

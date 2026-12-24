@@ -174,13 +174,22 @@ describe('setjoin theme tokens', () => {
 				'.tab',
 				'.sj-btn--md',
 				'.sj-iconbtn--md',
+				'.sj-btn--sm',
+				'.sj-iconbtn--sm',
+				'.btn',
+				'.btn-sm',
+				'.btn--sm',
 				'.sj-input',
 				'.sj-select',
 				'.menu__item',
 				'.fl-row__main',
 				'.sj-table__sort',
 			]) {
-				expect(block, `${query} must include ${selector}`).toContain(selector);
+				if (selector === '.btn') {
+					expect(block, `${query} must include ${selector}`).toMatch(/\.btn(?![-_a-zA-Z0-9])/);
+				} else {
+					expect(block, `${query} must include ${selector}`).toContain(selector);
+				}
 			}
 		}
 	});

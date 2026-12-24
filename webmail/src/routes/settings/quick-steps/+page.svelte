@@ -124,7 +124,7 @@
 </script>
 
 <div class="sj-qs-page">
-	<Card title={t('quickSteps.title')}>
+	<Card title={t('quickSteps.title')} headingLevel={1}>
 		{#snippet actions()}
 			<Button size="sm" variant="primary" data-testid="qs-new-btn" onclick={startNew}>
 				<Icon name="Plus" size={14} />{t('quickSteps.new')}

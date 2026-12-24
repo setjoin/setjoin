@@ -958,6 +958,15 @@ const en: Record<string, string> = {
   "tasks.assigned.statusUpdateFailed": "Could not update the status",
   "tasks.unassigned": "Unassigned",
   "tasks.createdBy": "Created by {name}",
+  "tasks.board.table": "Task list",
+  "tasks.board.done": "Done",
+  "tasks.board.task": "Task",
+  "tasks.board.status": "Status",
+  "tasks.board.actions": "Actions",
+  "tasks.board.complete": "Mark task done",
+  "tasks.board.reopenTask": "Reopen task",
+  "tasks.board.edit": "Edit task",
+  "tasks.board.delete": "Delete task",
 
   // ── Settings ──
   "settings.title": "Settings",
@@ -1754,6 +1763,10 @@ const en: Record<string, string> = {
   "admin.common.enabled": "Enabled",
   "admin.common.disabled": "Disabled",
   "admin.common.never": "Never",
+  "admin.mam.policy_overrides": "Policy overrides",
+  "admin.mam.device_events": "Device events",
+  "admin.mam.global_policies": "Global policies",
+  "admin.mam.group_policies": "Group policies",
 
   // ── B3: Admin Table Columns ──
   "admin.table.email": "Email",

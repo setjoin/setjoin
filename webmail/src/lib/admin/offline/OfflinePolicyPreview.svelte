@@ -92,7 +92,7 @@
 </script>
 
 <div class="e5-preview" data-testid="e5-admin-preview">
-	<h4 class="e5-preview__title">{t('offline.e5.admin.preview_title')}</h4>
+	<h2 class="e5-preview__title">{t('offline.e5.admin.preview_title')}</h2>
 	<p class="e5-preview__hint">{t('offline.e5.admin.preview_hint')}</p>
 
 	<div class="e5-preview__target">

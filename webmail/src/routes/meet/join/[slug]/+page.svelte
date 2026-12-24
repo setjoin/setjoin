@@ -302,10 +302,14 @@
 </script>
 
 
+{#if view !== 'form'}
+	<h1 class="sr-only">{t('meet.guestJoin.heading')}</h1>
+{/if}
+
 {#if view === 'form'}
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-inner">
-			<Card title={t('meet.guestJoin.heading')}>
+			<Card title={t('meet.guestJoin.heading')} headingLevel={1}>
 				<p class="sj-guestjoin-trust">{t('meet.guestJoin.trustLine')}</p>
 				{#if leftWaiting}<p role="status">{t('meet.waiting.leftHere')}</p>{/if}
 				<form class="sj-guestjoin-form" onsubmit={submitJoinRequest}>

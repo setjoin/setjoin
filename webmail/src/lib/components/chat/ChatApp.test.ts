@@ -146,6 +146,14 @@ describe('ChatApp', () => {
 		expect(screen.getByText('Browse channels')).toBeTruthy();
 	});
 
+	it('owns the Chat page with one level-1 heading while loading and in the empty state', async () => {
+		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
+		render(ChatApp);
+		expect(screen.getByRole('heading', { level: 1, name: 'Chat' })).toBeInTheDocument();
+		await waitFor(() => expect(screen.getByText('No channels yet')).toBeTruthy());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
 	it('renders Waiting for access without member creation actions for a guest with zero memberships', async () => {
 		jmapSession.set({
 			isGuest: true,

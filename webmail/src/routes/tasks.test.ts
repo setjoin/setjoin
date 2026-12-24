@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { settled } from 'svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tasks, viewMode, searchText, statusFilter } from '$lib/stores/tasks';
 import { toasts, clearToasts } from '$lib/components/ui';
+import { setLocale } from '$lib/i18n';
 import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 import { TasksActionCoordinator } from '$lib/tasks/actionCoordinator.svelte';
 import TasksPage from './tasks/+page.svelte';
@@ -12,6 +13,18 @@ function createControlledPromise() {
 	let resolve!: (value: any) => void;
 	const promise = new Promise<any>((res) => { resolve = res; });
 	return { promise, resolve };
+}
+
+function taskSetUpdates() {
+	return vi.mocked(globalThis.fetch).mock.calls.flatMap(([, init]) => {
+		const raw = init?.body;
+		if (typeof raw !== 'string') return [];
+		const body = JSON.parse(raw) as { methodCalls?: Array<[string, { update?: Record<string, unknown> }, string]> };
+		return (body.methodCalls ?? [])
+			.filter(([name]) => name === 'Task/set')
+			.map(([, args]) => args.update)
+			.filter(Boolean);
+	});
 }
 
 describe('Tasks Page - Loading States', () => {
@@ -243,6 +256,167 @@ describe('Tasks Page - Loading States', () => {
 			// Detail dialog renders the Edit action button.
 			expect(screen.getByText('Edit')).toBeTruthy();
 		});
+	});
+
+	it('exposes the task list as a named scroll region with localized selection and action columns', async () => {
+		const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
+		tasks.set([mockTask as any]);
+		setupFetch([mockTask]);
+		viewMode.set('list');
+
+		await renderAsUser(TasksPage);
+		await waitFor(() => expect(screen.getByText('Keyboard Task')).toBeTruthy());
+
+		const region = screen.getByRole('region', { name: 'Task list' });
+		expect(region).toHaveAttribute('tabindex', '0');
+		expect(within(region).getByRole('columnheader', { name: 'Done' })).toBeInTheDocument();
+		expect(within(region).getByRole('columnheader', { name: 'Task' })).toBeInTheDocument();
+		expect(within(region).getByRole('columnheader', { name: 'Status' })).toBeInTheDocument();
+		expect(within(region).getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
+		expect(within(region).getByRole('checkbox', { name: 'Mark task done — Keyboard Task' })).toBeInTheDocument();
+		expect(within(region).getByRole('button', { name: 'Edit task' })).toBeInTheDocument();
+		expect(within(region).getByRole('button', { name: 'Delete task' })).toBeInTheDocument();
+	});
+
+	it('localizes the task list region, selection, and action names in zh', async () => {
+		setLocale('zh');
+		try {
+			const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
+			tasks.set([mockTask as any]);
+			setupFetch([mockTask]);
+			viewMode.set('list');
+
+			await renderAsUser(TasksPage);
+			await waitFor(() => expect(screen.getByText('Keyboard Task')).toBeTruthy());
+
+			const region = screen.getByRole('region', { name: '任务列表' });
+			expect(within(region).getByRole('columnheader', { name: '完成' })).toBeInTheDocument();
+			expect(within(region).getByRole('columnheader', { name: '任务' })).toBeInTheDocument();
+			expect(within(region).getByRole('columnheader', { name: '状态' })).toBeInTheDocument();
+			expect(within(region).getByRole('columnheader', { name: '操作' })).toBeInTheDocument();
+			expect(within(region).getByRole('checkbox', { name: '完成任务 — Keyboard Task' })).toBeInTheDocument();
+			expect(within(region).getByRole('button', { name: '编辑任务' })).toBeInTheDocument();
+			expect(within(region).getByRole('button', { name: '删除任务' })).toBeInTheDocument();
+		} finally {
+			setLocale('en');
+		}
+	});
+
+	it('localizes the task list region, selection, and action names in de', async () => {
+		setLocale('de');
+		try {
+			const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
+			tasks.set([mockTask as any]);
+			setupFetch([mockTask]);
+			viewMode.set('list');
+
+			await renderAsUser(TasksPage);
+			await waitFor(() => expect(screen.getByText('Keyboard Task')).toBeTruthy());
+
+			const region = screen.getByRole('region', { name: 'Aufgabenliste' });
+			expect(within(region).getByRole('columnheader', { name: 'Erledigt' })).toBeInTheDocument();
+			expect(within(region).getByRole('columnheader', { name: 'Aufgabe' })).toBeInTheDocument();
+			expect(within(region).getByRole('columnheader', { name: 'Status' })).toBeInTheDocument();
+			expect(within(region).getByRole('columnheader', { name: 'Aktionen' })).toBeInTheDocument();
+			expect(within(region).getByRole('checkbox', { name: 'Aufgabe abschließen — Keyboard Task' })).toBeInTheDocument();
+			expect(within(region).getByRole('button', { name: 'Aufgabe bearbeiten' })).toBeInTheDocument();
+			expect(within(region).getByRole('button', { name: 'Aufgabe löschen' })).toBeInTheDocument();
+		} finally {
+			setLocale('en');
+		}
+	});
+
+	it.each([
+		['en', 'Reopen task — Completed Task'],
+		['zh', '重新打开任务 — Completed Task'],
+		['de', 'Aufgabe wieder öffnen — Completed Task'],
+	] as const)('labels completed row checkboxes with tasks.board.reopenTask in %s', async (lang, label) => {
+		setLocale(lang);
+		try {
+			const mockTask = { id: 't2', title: 'Completed Task', status: 'completed' as const, priority: 0 };
+			tasks.set([mockTask as any]);
+			setupFetch([mockTask]);
+			viewMode.set('list');
+
+			await renderAsUser(TasksPage);
+			await waitFor(() => expect(screen.getByText('Completed Task')).toBeTruthy());
+			expect(screen.getByRole('checkbox', { name: label })).toBeInTheDocument();
+		} finally {
+			setLocale('en');
+		}
+	});
+
+	it('clicking the check target moves status without opening the detail modal', async () => {
+		const mockTask = { id: 't1', title: 'Target Task', status: 'needs-action' as const, priority: 0 };
+		tasks.set([mockTask as any]);
+		setupFetch([mockTask], false, false);
+		viewMode.set('list');
+
+		await renderAsUser(TasksPage);
+		await waitFor(() => expect(screen.getByText('Target Task')).toBeTruthy());
+
+		const checkbox = screen.getByRole('checkbox', { name: 'Mark task done — Target Task' }) as HTMLInputElement;
+		const label = checkbox.closest('label.check-target') as HTMLLabelElement;
+		expect(label).toBeTruthy();
+		expect(label.htmlFor).toBe(checkbox.id);
+		expect(checkbox.id).toBeTruthy();
+
+		await fireEvent.click(label);
+		await waitFor(() => expect(taskSetUpdates()).toContainEqual({ t1: { status: 'completed' } }));
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('ignores row keydown events from the row checkbox and action buttons', async () => {
+		const mockTask = { id: 't1', title: 'Keyboard Task', status: 'needs-action' as const, priority: 0 };
+		tasks.set([mockTask as any]);
+		setupFetch([mockTask], false, false);
+		viewMode.set('list');
+
+		await renderAsUser(TasksPage);
+		await waitFor(() => expect(screen.getByText('Keyboard Task')).toBeTruthy());
+
+		const row = document.querySelector('tr.list-row') as HTMLElement;
+		const checkbox = screen.getByRole('checkbox', { name: 'Mark task done — Keyboard Task' });
+		const edit = screen.getByRole('button', { name: 'Edit task' });
+		const del = screen.getByRole('button', { name: 'Delete task' });
+
+		for (const [control, key] of [
+			[checkbox, ' '],
+			[checkbox, 'Enter'],
+			[edit, 'Enter'],
+			[edit, ' '],
+			[del, 'Enter'],
+			[del, ' '],
+		] as const) {
+			control.focus();
+			await fireEvent.keyDown(control, { key });
+			expect(screen.queryByRole('dialog')).toBeNull();
+		}
+
+		row.focus();
+		await fireEvent.keyDown(row, { key: ' ' });
+		await waitFor(() => expect(screen.getByRole('dialog')).toBeInTheDocument());
+	});
+
+	it('keeps kanban card keyboard activation on the card itself', async () => {
+		const mockTask = { id: 't1', title: 'Card Task', status: 'needs-action' as const, priority: 0 };
+		tasks.set([mockTask as any]);
+		setupFetch([mockTask], false, false);
+		viewMode.set('kanban');
+
+		const { container } = await renderAsUser(TasksPage);
+		await waitFor(() => expect(screen.getByText('Card Task')).toBeTruthy());
+
+		const card = container.querySelector('.task-card') as HTMLElement;
+		expect(card).toBeTruthy();
+		const start = within(card).getByRole('button', { name: 'Start' });
+		start.focus();
+		await fireEvent.keyDown(start, { key: 'Enter' });
+		expect(screen.queryByRole('dialog')).toBeNull();
+
+		card.focus();
+		await fireEvent.keyDown(card, { key: ' ' });
+		await waitFor(() => expect(screen.getByRole('dialog')).toBeInTheDocument());
 	});
 
 	it('deletes a task directly without a confirm() dialog (act-then-undo)', async () => {

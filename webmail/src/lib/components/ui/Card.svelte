@@ -3,18 +3,20 @@
 
 	interface Props {
 		title?: string;
+		/** Heading level for the card title. Defaults to 2; a page-level card uses 1. */
+		headingLevel?: 1 | 2 | 3 | 4 | 5 | 6;
 		flush?: boolean;
 		actions?: Snippet;
 		children: Snippet;
 	}
 
-	let { title = '', flush = false, actions, children }: Props = $props();
+	let { title = '', headingLevel = 2, flush = false, actions, children }: Props = $props();
 </script>
 
 <div class="card">
 	{#if title || actions}
 		<div class="card__header">
-			<span class="card__title" role="heading" aria-level="2">{title}</span>
+			<span class="card__title" role="heading" aria-level={headingLevel}>{title}</span>
 			{#if actions}<span class="card__actions">{@render actions()}</span>{/if}
 		</div>
 	{/if}

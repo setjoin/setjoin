@@ -165,6 +165,69 @@ describe('+error.svelte', () => {
 		}
 	});
 
+	it('returns a guest without loaded capabilities to Chat, matching the guest route fallback', () => {
+		authenticated.set(true);
+		user.set({ email: 'guest-unknown@example.test', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		jmapSession.set(null);
+		render(ErrorPage);
+		const link = screen.getByRole('link', { name: 'Go to Chat' });
+		expect(link).toHaveAttribute('href', '/chat');
+		expect(screen.queryByRole('link', { name: /inbox|mail/i })).toBeNull();
+	});
+
+	it('returns a guest whose capabilities enable no app to the app launcher', () => {
+		authenticated.set(true);
+		user.set({ email: 'guest-no-apps@example.test', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		setEnabledApps({}, true);
+		try {
+			render(ErrorPage);
+			const link = screen.getByRole('link', { name: 'Go to app launcher' });
+			expect(link).toHaveAttribute('href', '/apps');
+			expect(screen.queryByRole('link', { name: /inbox|mail/i })).toBeNull();
+		} finally {
+			jmapSession.set(null);
+		}
+	});
+
+	it.each([
+		['en', 'Go to Calendar'],
+		['zh', '转到日历'],
+		['de', 'Zum Kalender'],
+	] as const)('localizes the member return link name for its actual destination in %s', (lang, label) => {
+		user.set({ email: 'calendar-member@example.test', isAdmin: false, hasMailbox: false });
+		setEnabledApps({ calendar: true });
+		setLocale(lang);
+		try {
+			const view = render(ErrorPage);
+			const link = screen.getByRole('link', { name: label });
+			expect(link).toHaveAttribute('href', '/calendar');
+			expect(link).not.toHaveAccessibleName(/inbox|mail/i);
+			view.unmount();
+		} finally {
+			jmapSession.set(null);
+		}
+	});
+
+	it.each([
+		['en', 'Go to Meet'],
+		['zh', '转到会议'],
+		['de', 'Zu Meet'],
+	] as const)('localizes the guest return link name for its actual destination in %s', (lang, label) => {
+		authenticated.set(true);
+		user.set({ email: 'guest-meet@example.test', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		setEnabledApps({ meet: true }, true);
+		setLocale(lang);
+		try {
+			const view = render(ErrorPage);
+			const link = screen.getByRole('link', { name: label });
+			expect(link).toHaveAttribute('href', '/meet');
+			expect(link).not.toHaveAccessibleName(/inbox|mail/i);
+			view.unmount();
+		} finally {
+			jmapSession.set(null);
+		}
+	});
+
 	it('shows corrective return guidance on 404 and keeps a working Retry for temporary failures', async () => {
 		user.set({ email: 'calendar-error@example.test', isAdmin: false, hasMailbox: false });
 		setEnabledApps({ calendar: true });
@@ -274,6 +337,31 @@ describe('+error.svelte', () => {
 			unmount();
 			original.remove();
 			replacement.remove();
+		}
+	});
+
+	it('reloads the current page when Retry invalidation fails and allows another retry', async () => {
+		setEnabledApps({ mail: true });
+		mockPage.status = 503;
+		const reload = vi.fn();
+		vi.stubGlobal('location', { reload });
+		vi.mocked(invalidateAll).mockRejectedValueOnce(new Error('invalidation failed'));
+
+		const { unmount } = render(ErrorPage);
+		try {
+			const retry = screen.getByRole('button', { name: 'Retry' });
+			await fireEvent.click(retry);
+			await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+			expect(invalidateAll).toHaveBeenCalledTimes(1);
+
+			// The failed attempt must not consume the route's retry affordance.
+			expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+			await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+			await waitFor(() => expect(invalidateAll).toHaveBeenCalledTimes(2));
+			expect(reload).toHaveBeenCalledTimes(1);
+		} finally {
+			unmount();
+			vi.unstubAllGlobals();
 		}
 	});
 });

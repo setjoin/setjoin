@@ -1084,6 +1084,26 @@ describe('skip-to-main-content link (#693)', () => {
 		const deRender = render(Layout);
 		expect(deRender.container.querySelector('a.sj-skip-link')?.textContent?.trim()).toBe('Zum Inhalt springen');
 	});
+
+	it('moves focus into the admin content region when the console renders one', async () => {
+		setPathname('/admin');
+		setAuthenticated(true);
+		const view = render(Layout, {
+			props: {
+				children: createRawSnippet(() => ({
+					render: () => '<div class="admin-content" tabindex="-1">Admin console</div>',
+				})),
+			},
+		});
+		const skipLink = view.container.querySelector('a.sj-skip-link') as HTMLAnchorElement;
+		const adminContent = view.container.querySelector('.admin-content') as HTMLElement;
+		const main = view.container.querySelector('main#main-content') as HTMLElement;
+		expect(adminContent).toBeTruthy();
+		expect(main.contains(adminContent)).toBe(true);
+
+		await fireEvent.click(skipLink);
+		expect(document.activeElement).toBe(adminContent);
+	});
 });
 
 // ── Root Toast mount & shell inset (A2 #694) ────────────────────────────────

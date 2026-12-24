@@ -76,6 +76,14 @@ describe('Signatures settings card (Task 3)', () => {
 			expect(body.default_for).toBe('new');
 		});
 	});
+
+	it('owns the page with a single level-1 heading', async () => {
+		render(SignaturesPage);
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.getByRole('heading', { level: 1, name: 'Signatures' })).toBeInTheDocument();
+		await waitFor(() => expect(screen.getByText('me@corp.test')).toBeInTheDocument());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
 });
 
 // ── WP5: the page loads/saves through the settings-resource composable and
@@ -143,4 +151,5 @@ describe('Signatures settings card — composable wiring (WP5)', () => {
 		expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('signatures-list'))).toBe(false);
 		expect(container).toBeTruthy();
 	});
+
 });

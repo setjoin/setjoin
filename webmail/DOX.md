@@ -51,12 +51,27 @@ view uses a named busy main landmark. The skip link moves keyboard focus
 to the active content. Mount the shared toast host once in the root layout.
 
 On a coarse pointer or at widths through 767 CSS pixels, small buttons
-and independent links in identity, application and feature navigation
-need a 44 by 44 CSS pixel target. The draft actions can wrap. Keep the
-desktop fine-pointer size. Department, assignment, message trace and
-certificate tables scroll within their own labelled regions. Keyboard
-focus stays visible there. The named headers of [shared tables](src/lib/components/ui/DOX.md#feedback--data-display)
+(including legacy `.btn`, `.btn-sm` and `.btn--sm`), icon buttons and
+independent links in identity, application, feature, MAM, task and trace
+surfaces need a 44 by 44 CSS pixel target. The draft actions can wrap.
+Keep the desktop fine-pointer size. Department, assignment, message trace,
+certificate, MAM device/detail/policy and task list tables scroll within
+their own labelled, keyboard-focusable regions. Keyboard focus stays
+visible there. Named headers and row controls localize page selection,
+select-all and row actions, with row checkboxes naming their row. The
+named headers of [shared tables](src/lib/components/ui/DOX.md#feedback--data-display)
 preserve page selection and distinguish row actions.
+
+Every entry route owns one level-1 heading that survives loading, empty,
+error and populated states. A route-owned `Card` becomes the page title
+with `headingLevel={1}`; `/admin/offline` keeps its page H1 and uses H2
+for the policy list, sync preview and pending-device queue. The identity
+subpages own their H1 through the console; the legacy `/admin/identity`
+root keeps its own H1 and renders the console at level 2. The inbox list
+and empty state expose a hidden Mail H1 and hand the single H1 to the
+opened message subject. Drive, Chat, Meet and the guest-join page keep a
+hidden page heading; guest join promotes its form card title instead.
+Do not skip heading levels between sections and cards.
 
 - Prefer `<button>` over clickable `<div>`. If a `<div>` must be clickable, add `role="button" tabindex="0"` and a keypress handler.
 - Never put `onclick` directly on `<li>` — wrap content in a `<div role="button">` inside the `<li>`.

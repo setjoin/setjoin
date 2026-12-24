@@ -168,6 +168,19 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		await vi.waitFor(() => expect(screen.getByTestId('lobby-waiting')).toBeTruthy());
 	});
 
+	it('keeps one level-1 Join meeting heading from the form into the waiting screen', async () => {
+		guestJoinRequest.mockResolvedValue({ requestId: 7, secret: 'sec' });
+		guestPoll.mockReturnValue(new Promise(() => {}));
+		render(GuestJoinPage);
+
+		expect(screen.getByRole('heading', { level: 1, name: 'Join meeting' })).toBeInTheDocument();
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		await fillNameAndSubmit();
+		await vi.waitFor(() => expect(screen.getByTestId('lobby-waiting')).toBeTruthy());
+		expect(screen.getByRole('heading', { level: 1, name: 'Join meeting' })).toBeInTheDocument();
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
 	it('admits the guest, connects the room, and mounts the in-room chrome with the guest chat notice', async () => {
 		guestJoinRequest.mockResolvedValue({ requestId: 7, secret: 'sec' });
 		guestPoll.mockResolvedValue({ state: 'admitted', token: 'tok', wsPath: '/rtc', expiresAt: 'later' });

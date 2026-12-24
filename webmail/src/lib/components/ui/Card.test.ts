@@ -17,6 +17,17 @@ describe('Card', () => {
 		expect(container.querySelector('.card__header')).not.toBeNull();
 	});
 
+	it('keeps the card title at heading level 2 by default', () => {
+		render(Card, { title: 'Storage', children: snippet('body') });
+		expect(screen.getByRole('heading', { level: 2, name: 'Storage' })).toBeTruthy();
+	});
+
+	it('lets a page promote its own card title to the page heading', () => {
+		render(Card, { title: 'Storage', headingLevel: 1, children: snippet('body') });
+		expect(screen.getByRole('heading', { level: 1, name: 'Storage' })).toBeTruthy();
+		expect(screen.queryByRole('heading', { level: 2, name: 'Storage' })).toBeNull();
+	});
+
 	it('renders no header when title and actions are absent', () => {
 		const { container } = render(Card, { children: snippet('body') });
 		expect(container.querySelector('.card__header')).toBeNull();

@@ -987,6 +987,15 @@ const de: Record<string, string> = {
     "Status konnte nicht aktualisiert werden",
   "tasks.unassigned": "Nicht zugewiesen",
   "tasks.createdBy": "Erstellt von {name}",
+  "tasks.board.table": "Aufgabenliste",
+  "tasks.board.done": "Erledigt",
+  "tasks.board.task": "Aufgabe",
+  "tasks.board.status": "Status",
+  "tasks.board.actions": "Aktionen",
+  "tasks.board.complete": "Aufgabe abschließen",
+  "tasks.board.reopenTask": "Aufgabe wieder öffnen",
+  "tasks.board.edit": "Aufgabe bearbeiten",
+  "tasks.board.delete": "Aufgabe löschen",
 
   // ── Settings ──
   "settings.title": "Einstellungen",
@@ -1762,6 +1771,10 @@ const de: Record<string, string> = {
   "admin.common.enabled": "Aktiviert",
   "admin.common.disabled": "Deaktiviert",
   "admin.common.never": "Nie",
+  "admin.mam.policy_overrides": "Richtlinienüberschreibungen",
+  "admin.mam.device_events": "Geräteereignisse",
+  "admin.mam.global_policies": "Globale Richtlinien",
+  "admin.mam.group_policies": "Gruppenrichtlinien",
 
   // ── B3: Admin Table Columns ──
   "admin.table.email": "E-Mail",

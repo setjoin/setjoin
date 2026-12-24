@@ -106,10 +106,13 @@
 		initialSection = 'overview',
 		selectedId = '',
 		sourceSetup = false,
+		headingLevel = 1,
 	}: {
 		initialSection?: Section;
 		selectedId?: string;
 		sourceSetup?: boolean;
+		/** The dedicated identity subpages own the page title; the legacy root console sits under its own H1. */
+		headingLevel?: 1 | 2;
 	} = $props();
 
 	const copy = $derived(IDENTITY_COPY[$locale === 'zh' ? 'zh' : 'en']);
@@ -690,7 +693,7 @@
 
 	<header class="identity-heading">
 		<div>
-			<h2 id="identity-console-title">{copy.continuity}</h2>
+			<svelte:element this={headingLevel === 1 ? 'h1' : 'h2'} id="identity-console-title">{copy.continuity}</svelte:element>
 			<p>{copy.subtitle}</p>
 		</div>
 		{#if flagsKnownOff}
@@ -856,7 +859,7 @@
 				</div>
 				{#if transitionPreview}
 					<div class="preview-panel" role="status">
-						<h3>Exact preview</h3>
+						<h2>Exact preview</h2>
 						<p><strong>Transition ID</strong> <code dir="ltr">{transitionPreview.transitionId}</code></p>
 						<p><strong>Digest</strong> <code dir="ltr">{transitionPreview.previewDigest}</code></p>
 						<p><strong>Recovery</strong> {transitionPreview.recoveryReady ? 'ready' : 'blocked'}</p>
@@ -871,7 +874,7 @@
 				{#if transitionDetail}
 					{@const detail = transitionDetail}
 					<div class="preview-panel" aria-live="polite">
-						<h3>Durable transition state</h3>
+						<h2>Durable transition state</h2>
 						<p><Badge variant={statusVariant(detail.state)} label={detail.state} /> Generation {detail.transitionGeneration}</p>
 						{#if detail.approvalRequestId}<p>Approval request <code>{detail.approvalRequestId}</code>. A different active break-glass administrator must inspect this same digest.</p>{/if}
 						<div class="action-row">
@@ -902,7 +905,7 @@
 					</div>
 					{#if sourcePlan}
 						<div class="preview-panel" role="status">
-							<h3>{sourcePlan.create ? 'Create draft' : sourcePlan.changed ? 'Update draft' : 'No changes'}</h3>
+							<h2>{sourcePlan.create ? 'Create draft' : sourcePlan.changed ? 'Update draft' : 'No changes'}</h2>
 							<p>Source key <code>{sourcePlan.sourceKey}</code></p>
 							<p>Operations: {sourcePlan.operations.join(', ') || 'none'}</p>
 							<p>Activation is not part of apply.</p>
@@ -913,7 +916,7 @@
 		{:else if sourceDetail}
 			{@const detail = sourceDetail}
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/sources">Back to sources</a><h3>{detail.displayName}</h3><p><code>{detail.sourceKey}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/sources">Back to sources</a><h2>{detail.displayName}</h2><p><code>{detail.sourceKey}</code></p></div>
 				<Badge variant={statusVariant(detail.state)} label={detail.state} />
 			</div>
 			<div class="detail-grid">
@@ -972,7 +975,7 @@
 			</Card>
 		{:else}
 			<div class="section-toolbar">
-				<div><h3>Sources</h3><p>Systems that authenticate people or control lifecycle, attributes, and grants.</p></div>
+				<div><h2>Sources</h2><p>Systems that authenticate people or control lifecycle, attributes, and grants.</p></div>
 				<a class="primary-link" href="/admin/identity/sources/new">Add source</a>
 			</div>
 			<Input label="Search sources" id="identity-source-filter" bind:value={filter} />
@@ -1016,7 +1019,7 @@
 				</aside>
 				<div class="split-detail-main">
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/people">Back to people</a><h3>{detail.displayName ?? detail.email}</h3><p>{detail.email} · Person ID <code>{detail.userId}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/people">Back to people</a><h2>{detail.displayName ?? detail.email}</h2><p>{detail.email} · Person ID <code>{detail.userId}</code></p></div>
 				<div><Badge variant={detail.enabled ? 'success' : 'danger'} label={detail.enabled ? 'enabled' : 'disabled'} /> {#if detail.protected}<Badge variant="warning" label="protected" />{/if}</div>
 			</div>
 			<div class="detail-grid">
@@ -1078,7 +1081,7 @@
 				</div>
 			</div>
 		{:else}
-			<div class="section-toolbar"><div><h3>People</h3><p>Durable Setjoin people, lifecycle ownership, authentication links, and recovery posture.</p></div></div>
+			<div class="section-toolbar"><div><h2>People</h2><p>Durable Setjoin people, lifecycle ownership, authentication links, and recovery posture.</p></div></div>
 			<Input label="Search people" id="identity-people-filter" bind:value={filter} />
 			<div class="action-row"><Button variant="secondary" onclick={load}>Search</Button></div>
 			{#if people.length === 0}<EmptyState title="No normalized people are available" />{:else}
@@ -1103,7 +1106,7 @@
 				</aside>
 				<div class="split-detail-main">
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/conflicts">Back to conflicts</a><h3>Conflict evidence</h3><p>Conflict ID <code>{detail.id}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/conflicts">Back to conflicts</a><h2>Conflict evidence</h2><p>Conflict ID <code>{detail.id}</code></p></div>
 				<Badge variant={statusVariant(detail.state)} label={detail.state} />
 			</div>
 			{#if detail.candidatePerson?.protected}<div class="inline-warning" role="alert">This candidate is protected. Direct linking is prohibited; use an independently approved transition.</div>{/if}
@@ -1142,7 +1145,7 @@
 				</div>
 			</div>
 		{:else}
-			<div class="section-toolbar"><div><h3>Conflicts</h3><p>Immutable and soft evidence remain separate. Every decision is single-record, reasoned, and generation-fenced.</p></div></div>
+			<div class="section-toolbar"><div><h2>Conflicts</h2><p>Immutable and soft evidence remain separate. Every decision is single-record, reasoned, and generation-fenced.</p></div></div>
 			<Input label="Search conflicts" id="identity-conflict-filter" bind:value={filter} />
 			<div class="action-row"><Button variant="secondary" onclick={load}>Search</Button></div>
 			{#if conflicts.length === 0}<EmptyState title="No unresolved identity conflicts" />{:else}
@@ -1154,7 +1157,7 @@
 		{#if transitionDetail}
 			{@const detail = transitionDetail}
 			<div class="detail-head">
-				<div><a class="text-link" href="/admin/identity/transitions">Back to transitions</a><h3>{detail.type.replaceAll('_', ' → ')}</h3><p>Transition <code dir="ltr">{detail.transitionId}</code></p></div>
+				<div><a class="text-link" href="/admin/identity/transitions">Back to transitions</a><h2>{detail.type.replaceAll('_', ' → ')}</h2><p>Transition <code dir="ltr">{detail.transitionId}</code></p></div>
 				<Badge variant={statusVariant(detail.state)} label={detail.state} />
 			</div>
 			<div class="inline-info" role="status">
@@ -1231,11 +1234,11 @@
 				{/snippet}
 			</Card>
 		{:else}
-			<div class="section-toolbar"><div><h3>Transitions</h3><p>Draft, approval, execution, committed authority, effect convergence, and rollback are distinct durable states.</p></div></div>
+			<div class="section-toolbar"><div><h2>Transitions</h2><p>Draft, approval, execution, committed authority, effect convergence, and rollback are distinct durable states.</p></div></div>
 			<div class="form-grid"><Input label="Person ID for new preview" id="transition-list-person" bind:value={transitionUserId} /><Input label="Audited reason" id="transition-list-reason" bind:value={transitionReason} maxlength={1024} /></div>
 			<div class="action-row"><Button variant="secondary" onclick={() => previewTransition()} disabled={busy || !transitionUserId.trim() || !transitionReason.trim() || !canWrite}>Preview</Button></div>
 			{#if transitionPreview}
-				<div class="preview-panel"><h3>Step 3 of 4 — Preview</h3><p>Transition <code>{transitionPreview.transitionId}</code></p><p>Digest <code dir="ltr">{transitionPreview.previewDigest}</code></p><p>Recovery {transitionPreview.recoveryReady ? 'ready' : 'blocked'} · protected {transitionPreview.protected ? 'yes' : 'no'}</p><div class="action-row"><Button variant="primary" onclick={() => beginStepUp('request')} disabled={busy || !transitionPreview.recoveryReady}>Authorize exact preview</Button></div></div>
+				<div class="preview-panel"><h2>Step 3 of 4 — Preview</h2><p>Transition <code>{transitionPreview.transitionId}</code></p><p>Digest <code dir="ltr">{transitionPreview.previewDigest}</code></p><p>Recovery {transitionPreview.recoveryReady ? 'ready' : 'blocked'} · protected {transitionPreview.protected ? 'yes' : 'no'}</p><div class="action-row"><Button variant="primary" onclick={() => beginStepUp('request')} disabled={busy || !transitionPreview.recoveryReady}>Authorize exact preview</Button></div></div>
 			{/if}
 			{#if transitions.length === 0}<EmptyState title="No identity transitions. Preview is required before any directory account is detached." />{:else}
 				<div class="master-list">{#each transitions as item (item.id)}<a href={`/admin/identity/transitions/${item.id}`}><strong>{item.kind.replaceAll('_', ' → ')}</strong><span><Badge variant={statusVariant(item.state)} label={item.state} /> Person {item.userId} · {item.sourceKey}</span><span>{item.pendingEffects} pending effects{item.failureCode ? ` · ${item.failureCode}` : ''}</span><small>{formatWhen(item.updatedAt)}</small></a>{/each}</div>
@@ -1243,7 +1246,7 @@
 		{/if}
 
 	{:else}
-		<div class="section-toolbar"><div><h3>{copy.auditInventory}</h3><p>{copy.auditDescription}</p></div></div>
+		<div class="section-toolbar"><div><h2>{copy.auditInventory}</h2><p>{copy.auditDescription}</p></div></div>
 		<div class="audit-filters" role="search" aria-label={copy.auditFilters}>
 			<Input label={copy.personId} id="identity-audit-person" bind:value={auditPerson} maxlength={64} />
 			<Input label={copy.sourceKey} id="identity-audit-source" bind:value={auditSource} maxlength={256} />
@@ -1312,7 +1315,7 @@
 <style>
 	.identity-console { display: grid; gap: var(--space-4); min-width: 0; }
 	.identity-heading, .detail-head, .section-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); }
-	.identity-heading h2, .detail-head h3, .section-toolbar h3 { margin: 0; font-size: var(--text-xl); }
+	.identity-heading h1, .identity-heading h2, .detail-head h2, .section-toolbar h2 { margin: 0; font-size: var(--text-xl); }
 	.identity-heading p, .detail-head p, .section-toolbar p { margin: var(--space-1) 0 0; color: var(--text-secondary); }
 	.identity-tabs { display: flex; gap: var(--space-1); overflow-x: auto; border-bottom: 1px solid var(--border-default); scrollbar-width: thin; }
 	.identity-tabs a { min-height: 44px; display: inline-flex; align-items: center; padding: 0 var(--space-3); color: var(--text-secondary); text-decoration: none; white-space: nowrap; border-bottom: 2px solid transparent; }
@@ -1368,7 +1371,7 @@
 	dt { color: var(--text-caption); }
 	dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 	.preview-panel { margin-top: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--surface-sunken); }
-	.preview-panel h3 { margin: 0 0 var(--space-2); font-size: var(--text-md); }
+	.preview-panel h2 { margin: 0 0 var(--space-2); font-size: var(--text-md); }
 	.preview-panel p, .step-up-dialog p { margin: var(--space-2) 0; }
 	.wizard-progress { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); margin-bottom: var(--space-3); }
 	.wizard-progress span { padding: var(--space-2); border-bottom: 2px solid var(--border-default); color: var(--text-caption); }

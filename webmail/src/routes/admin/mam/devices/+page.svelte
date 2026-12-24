@@ -170,11 +170,15 @@ import Icon from '$lib/components/Icon.svelte';
 {:else}
 	<div class="card" style="margin-bottom:1.5rem">
 		<div class="card-body" style="padding:0">
+			<!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="sj-table-scroll" role="region" tabindex="0" aria-label={t('admin.sidebar.mam_devices')}>
 			<table class="data-table">
 				<thead>
 					<tr>
-						<th style="width:40px">
+						<th style="width:40px" aria-label={t('table.selectAllPage')}>
 							<Checkbox checked={selectedIds.size === filteredDevices.length && filteredDevices.length > 0}
+								ariaLabel={t('table.selectAllPage')}
 								onchange={toggleSelectAll} />
 						</th>
 						<th>ID</th>
@@ -185,7 +189,7 @@ import Icon from '$lib/components/Icon.svelte';
 						<th>Status</th>
 						<th>Last Check-in</th>
 						<th>Wipe</th>
-						<th>Actions</th>
+						<th>{t('admin.common.actions')}</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -194,6 +198,7 @@ import Icon from '$lib/components/Icon.svelte';
 							<td>
 								<Checkbox
 									checked={selectedIds.has(d.id)}
+									ariaLabel={t('table.selectRow', { label: d.device_name || '#' + d.id })}
 									onchange={() => toggleSelect(d.id)} />
 							</td>
 							<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{d.id}</td>
@@ -235,6 +240,7 @@ import Icon from '$lib/components/Icon.svelte';
 					{/each}
 				</tbody>
 			</table>
+			</div>
 		</div>
 	</div>
 {/if}
@@ -259,13 +265,25 @@ import Icon from '$lib/components/Icon.svelte';
 		color: var(--text-primary);
 	}
 	.actions { display: flex; gap: 0.25rem; }
+	.sj-table-scroll { overflow-x: auto; max-width: 100%; }
+	.sj-table-scroll:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.link {
 		color: var(--link);
 		text-decoration: none;
 		font-weight: var(--weight-medium);
 	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.link {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
 	.link:visited { color: var(--link-visited); }
 	.link:hover { text-decoration: underline; }
+	.link:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 	.alert {
 		padding: 0.65rem 1rem;
 		border-radius: var(--radius-md);
@@ -277,5 +295,10 @@ import Icon from '$lib/components/Icon.svelte';
 		background: var(--danger-bg);
 		color: var(--danger-fg);
 		border: 0.5px solid rgb(255,59,48,0.2);
+	}
+
+	@media (forced-colors: active) {
+		.sj-table-scroll:focus-visible,
+		.link:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; box-shadow: none; }
 	}
 </style>

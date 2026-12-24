@@ -71,7 +71,7 @@
 </script>
 
 <div class="sj-tpl-page">
-	<Card title={t('templates.title')}>
+	<Card title={t('templates.title')} headingLevel={1}>
 		{#snippet actions()}
 			<Button size="sm" variant="primary" data-testid="tpl-new-btn" onclick={startNew}>
 				<Icon name="Plus" size={14} />{t('templates.new')}
