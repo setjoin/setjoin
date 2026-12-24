@@ -172,6 +172,7 @@
 		selectedFile = null;
 		versions = [];
 		versionsError = '';
+		listing = [];
 		deletedView = false;
 		asOfMode = false;
 		try {
@@ -207,8 +208,23 @@
 				listingGen !== navListingGen ||
 				(spaceRevocationEpoch.get(navSpaceId) ?? 0) !== navRevEpoch
 			) return;
-			if (isUnauthorizedError(e)) handleSessionExpired();
-			else bannerError = driveErrorMessage(e);
+			if (isUnauthorizedError(e)) {
+				handleSessionExpired();
+				return;
+			}
+			const status = (e as { status?: unknown } | null)?.status;
+			if (status === 403 || status === 404) {
+				listing = [];
+				currentFolderCapabilities = [];
+				selectedFile = null;
+				versions = [];
+				versionsError = '';
+				accessNode = null;
+				pendingFolderTarget = null;
+				folderNavError = '';
+				destroyTarget = null;
+			}
+			bannerError = driveErrorMessage(e);
 		}
 	}
 

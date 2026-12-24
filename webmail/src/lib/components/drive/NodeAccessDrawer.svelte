@@ -513,7 +513,7 @@
 	{/if}
 </div>
 
-<ConfirmDestructive open={revokeTarget !== null} title={t('drive.access.remove')} message={revokeTarget ? t('drive.access.revokeConfirmWithObject', { name: revokeTarget.subjectLabel, object: node.name }) : ''} confirmWord={revokeTarget?.subjectLabel ?? ''} confirmLabel={t('drive.access.remove')} busy={revokeBusy} error={mutationError} onConfirm={revoke} onCancel={() => (revokeTarget = null)} />
+<ConfirmDestructive open={revokeTarget !== null} title={t('drive.access.remove')} message={revokeTarget ? t('drive.access.revokeConfirmWithObject', { name: revokeTarget.subjectLabel, object: node.name }) : ''} confirmWord={revokeTarget?.subjectLabel ?? ''} confirmLabel={t('drive.access.remove')} busy={revokeBusy} error={mutationError} onConfirm={revoke} onCancel={() => { revokeTarget = null; mutationError = ''; }} />
 <ConfirmDestructive open={inheritancePreview !== null} title={inheritancePreview?.requestedBreak ? t('drive.access.stopInheritance') : t('drive.access.resumeInheritance')} message={inheritancePreview ? `${node.name} — ${t('drive.access.inheritanceImpact', { nodes: String(inheritancePreview.affectedNodeCount), people: String(inheritancePreview.affectedPrincipalCount), offline: inheritancePreview.mayRemoveOfflineContent ? t('drive.access.offlineRemoval') : '' })}` : ''} confirmWord={node.name} confirmLabel={inheritancePreview?.requestedBreak ? t('drive.access.stopInheritance') : t('drive.access.resumeInheritance')} busy={inheritanceBusy} error={inheritanceError} onConfirm={applyInheritance} onCancel={() => { inheritancePreview = null; inheritanceError = ''; }} />
 
 <style>
