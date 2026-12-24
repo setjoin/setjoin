@@ -304,7 +304,7 @@ describe('computeListFilter', () => {
 	it('does NOT add focus to archive/trash/sent views', () => {
 		expect(
 			computeListFilter({ view: 'archive', tagFilter: null, mailboxes: FIXTURE, searchFilter: {}, focusTab: 'other' }),
-		).toEqual({ inArchive: true });
+		).toEqual({ inArchive: true, inAllMail: true });
 		expect(
 			computeListFilter({ view: 'trash', tagFilter: null, mailboxes: FIXTURE, searchFilter: {}, focusTab: 'other' }),
 		).toEqual({ inMailbox: 'mb4' });
@@ -462,11 +462,20 @@ describe('replyAllRecipients (A2)', () => {
 });
 
 describe('computeListFilter — Archive view (A2)', () => {
-	it('emits inArchive for the archive view and no inMailbox', () => {
-		const f = computeListFilter({ view: 'archive', tagFilter: null, mailboxes: [], searchFilter: {} });
+	it('emits inArchive and the All Mail scope for the archive view and no inMailbox', () => {
+		const mailboxes = [...FIXTURE, makeMailbox('mb10', { name: 'Quarantined' })];
+		const f = computeListFilter({ view: 'archive', tagFilter: null, mailboxes, searchFilter: {} });
 		expect(f.inArchive).toBe(true);
+		expect(f.inAllMail).toBe(true);
 		expect(f.inMailbox).toBeUndefined();
-		expect(f).toEqual({ inArchive: true });
+		expect(f).toEqual({ inArchive: true, inAllMail: true });
+	});
+
+	it('an Archive text search keeps the All Mail quarantine exclusion', () => {
+		const f = computeListFilter({
+			view: 'archive', tagFilter: null, mailboxes: FIXTURE, searchFilter: { text: 'Harbor' },
+		});
+		expect(f).toEqual({ inArchive: true, inAllMail: true, text: 'Harbor' });
 	});
 
 	it('a sidebar tag filter overrides the archive view', () => {

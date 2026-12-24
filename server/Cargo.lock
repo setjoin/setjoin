@@ -6303,6 +6303,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-office-docx"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "setjoin-pg"
 version = "0.0.0"
 dependencies = [
@@ -6503,6 +6514,17 @@ dependencies = [
  "regex",
  "setjoin-mime",
  "setjoin-pg",
+]
+
+[[package]]
+name = "setjoin-spreadsheet"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
