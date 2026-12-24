@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { impersonateUser, adminPermissions, authGeneration, authIdentity, hasPermission, user } from '$lib/stores/auth';
 	import { formatBytes } from '$lib/utils/display';
@@ -113,11 +113,22 @@
 		&& (!nameChanged || canRename) && (!deptChanged || canAssign));
 	const actor = $derived($user ? authIdentity($user) : null);
 
+	let lastAuthScopeKey: string | null = null;
 	// A profile response may arrive after the editor or the admin session is gone.
 	$effect(() => {
-		void actor;
-		void $authGeneration;
-		return () => { resetAuthScopedState(); };
+		const scopeKey = `${actor ?? ''}:${$authGeneration}`;
+		const nextActor = actor;
+		const changed = lastAuthScopeKey !== null && lastAuthScopeKey !== scopeKey;
+		lastAuthScopeKey = scopeKey;
+		if (changed) {
+			untrack(() => {
+				resetAuthScopedState(true);
+				if (nextActor) {
+					void Promise.all([refreshUsers(), refreshRetainedMailboxes()]);
+				}
+			});
+		}
+		return () => { resetAuthScopedState(false); };
 	});
 
 	let pwdUser = $state<AdminUser | null>(null);
@@ -215,7 +226,7 @@
 		if (typeof value !== 'string' || !value.trim()) return t('admin.users.app_password_unknown');
 		const parsed = new Date(value);
 		if (Number.isNaN(parsed.getTime())) return t('admin.users.app_password_unknown');
-		return parsed.toLocaleDateString();
+		return parsed.toLocaleString();
 	}
 
 	function formatAppPasswordLastUsed(value: unknown): string {
@@ -500,9 +511,17 @@
 	// state; request/mutation sequences are bumped so late responses and their
 	// finally blocks cannot write into the new session's state or locks. An
 	// in-flight impersonation attempt keeps its own token (see confirmImpersonate).
-	function resetAuthScopedState() {
+	function resetAuthScopedState(clearLists = false) {
 		usersSeq += 1;
 		retainedSeq += 1;
+		if (clearLists) {
+			users = [];
+			retainedMailboxes = [];
+			retainedLoaded = false;
+			loading = false;
+			retainedLoading = false;
+			adminSwitchValues = {};
+		}
 		editMutationSeq += 1;
 		passwordMutationSeq += 1;
 		adminConfirmSeq += 1;
@@ -571,9 +590,16 @@
 		clearTimeout(searchDebounce);
 	}
 
-	function withSelectedCandidate(list: AdminUser[], selected: AdminUser | null): AdminUser[] {
-		if (!selected || list.some((u) => u.id === selected.id)) return list;
-		return [selected, ...list];
+	function withSelectedCandidate(
+		rawList: AdminUser[],
+		eligible: AdminUser[],
+		selected: AdminUser | null,
+	): { list: AdminUser[]; dropped: boolean } {
+		if (!selected || eligible.some((u) => u.id === selected.id)) return { list: eligible, dropped: false };
+		// If the refreshed server list explicitly contains the selected user but
+		// excluded them from `eligible`, they are no longer eligible — drop them.
+		if (rawList.some((u) => u.id === selected.id)) return { list: eligible, dropped: true };
+		return { list: [selected, ...eligible], dropped: false };
 	}
 
 	async function loadReconnectCandidates(query: string) {
@@ -583,8 +609,14 @@
 		try {
 			const list = await adminUserList(query.trim() || undefined, 50, 0);
 			if (seq !== reconnectCandidateSeq || !retainedTarget) return;
-			const eligible = (Array.isArray(list) ? list : []).filter((u) => u.manageable && !u.mailboxId);
-			reconnectCandidates = withSelectedCandidate(eligible, reconnectSelected);
+			const rawList = Array.isArray(list) ? list : [];
+			const eligible = rawList.filter((u) => u.manageable && !u.mailboxId);
+			const next = withSelectedCandidate(rawList, eligible, reconnectSelected);
+			reconnectCandidates = next.list;
+			if (next.dropped) {
+				reconnectSelected = null;
+				reconnectUserId = null;
+			}
 		} catch (e) {
 			if (seq !== reconnectCandidateSeq || !retainedTarget) return;
 			reconnectCandidates = reconnectSelected ? [reconnectSelected] : [];
@@ -617,8 +649,14 @@
 		try {
 			const list = await adminUserList(query.trim() || undefined, 50, 0);
 			if (seq !== approverCandidateSeq || !retainedTarget) return;
-			const eligible = (Array.isArray(list) ? list : []).filter((u) => u.manageable);
-			approverCandidates = withSelectedCandidate(eligible, approverSelected);
+			const rawList = Array.isArray(list) ? list : [];
+			const eligible = rawList.filter((u) => u.manageable);
+			const next = withSelectedCandidate(rawList, eligible, approverSelected);
+			approverCandidates = next.list;
+			if (next.dropped) {
+				approverSelected = null;
+				purgeApproverId = null;
+			}
 		} catch (e) {
 			if (seq !== approverCandidateSeq || !retainedTarget) return;
 			approverCandidates = approverSelected ? [approverSelected] : [];

@@ -757,15 +757,15 @@ describe('T48 account administration review', () => {
 		const laptop = tableRow(dialog, 'Laptop');
 		const phone = tableRow(dialog, 'Phone');
 		const revoked = tableRow(dialog, 'Untitled app password');
-		expect(within(laptop).getByText(new Date('2026-01-01T00:00:00Z').toLocaleDateString())).toBeInTheDocument();
+		expect(within(laptop).getByText(new Date('2026-01-01T00:00:00Z').toLocaleString())).toBeInTheDocument();
 		expect(within(laptop).getByText('Never')).toBeInTheDocument();
 		expect(within(laptop).getByText('Active')).toBeInTheDocument();
 		expect(within(laptop).getByRole('button', { name: 'Revoke' })).toBeInTheDocument();
 		expect(within(phone).getByText('Unknown')).toBeInTheDocument();
-		expect(within(phone).getByText(new Date('2026-02-02T00:00:00Z').toLocaleDateString())).toBeInTheDocument();
+		expect(within(phone).getByText(new Date('2026-02-02T00:00:00Z').toLocaleString())).toBeInTheDocument();
 		expect(within(phone).getByText('Active')).toBeInTheDocument();
 		expect(within(phone).getByRole('button', { name: 'Revoke' })).toBeInTheDocument();
-		expect(within(revoked).getByText(new Date('2026-03-03T00:00:00Z').toLocaleDateString())).toBeInTheDocument();
+		expect(within(revoked).getByText(new Date('2026-03-03T00:00:00Z').toLocaleString())).toBeInTheDocument();
 		expect(within(revoked).getByText('Never')).toBeInTheDocument();
 		expect(within(revoked).getByText('Revoked')).toBeInTheDocument();
 		expect(within(revoked).queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
@@ -918,7 +918,7 @@ describe('T48 account administration review', () => {
 		await fireEvent.click(within(dialog).getAllByRole('button', { name: 'Revoke' })[1]);
 		const confirm = await screen.findByRole('dialog', { name: 'Revoke app password' });
 		expect(confirm).toHaveTextContent('Phone');
-		expect(confirm).toHaveTextContent(new Date('2026-02-02T00:00:00Z').toLocaleDateString());
+		expect(confirm).toHaveTextContent(new Date('2026-02-02T00:00:00Z').toLocaleString());
 		const confirmButton = within(confirm).getByRole('button', { name: 'Revoke' });
 		await fireEvent.click(confirmButton);
 		expect(confirmButton).toBeDisabled();
@@ -1582,13 +1582,13 @@ describe('T48 account administration review', () => {
 		actor.set({ userId: 17, email: 'new-admin@example.test', isAdmin: true, hasMailbox: true });
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
-		const aliceHigh = screen.getByRole('group', { name: 'High impact: Alice (alice@example.test)' });
+		const aliceHigh = await screen.findByRole('group', { name: 'High impact: Alice (alice@example.test)' });
 		await fireEvent.click(within(aliceHigh).getByRole('button', { name: 'View as user' }));
 		expect(await screen.findByRole('dialog', { name: 'View as user' })).toBeInTheDocument();
 		authGeneration.update((n) => n + 1);
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
-		const aliceProfile = screen.getByRole('group', { name: 'Profile: Alice (alice@example.test)' });
+		const aliceProfile = await screen.findByRole('group', { name: 'Profile: Alice (alice@example.test)' });
 		await fireEvent.click(within(aliceProfile).getByRole('button', { name: 'Aliases' }));
 		let dialog = await screen.findByRole('dialog', { name: /^Aliases — / });
 		await within(dialog).findByText('alias@example.test');
@@ -1597,20 +1597,21 @@ describe('T48 account administration review', () => {
 		actor.set({ userId: 18, email: 'third-admin@example.test', isAdmin: true, hasMailbox: true });
 		await waitFor(() => expect(screen.queryAllByRole('dialog')).toHaveLength(0));
 
-		const aliceAccess = screen.getByRole('group', { name: 'Access: Alice (alice@example.test)' });
+		const aliceAccess = await screen.findByRole('group', { name: 'Access: Alice (alice@example.test)' });
 		await fireEvent.click(within(aliceAccess).getByRole('button', { name: 'Password' }));
 		expect(await screen.findByRole('dialog', { name: 'Reset password' })).toBeInTheDocument();
 		authGeneration.update((n) => n + 1);
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
-		await fireEvent.click(within(aliceAccess).getByRole('button', { name: 'Keys' }));
+		const aliceAccess2 = await screen.findByRole('group', { name: 'Access: Alice (alice@example.test)' });
+		await fireEvent.click(within(aliceAccess2).getByRole('button', { name: 'Keys' }));
 		dialog = await screen.findByRole('dialog', { name: /^App passwords — / });
 		await within(dialog).findByText('Laptop');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke' }));
 		expect(await screen.findByRole('dialog', { name: 'Revoke app password' })).toBeInTheDocument();
 		actor.set({ userId: 19, email: 'fourth-admin@example.test', isAdmin: true, hasMailbox: true });
 		await waitFor(() => expect(screen.queryAllByRole('dialog')).toHaveLength(0));
-		expect(screen.getByRole('switch', { name: 'Local administrator access for alice@example.test' })).not.toBeChecked();
+		expect(await screen.findByRole('switch', { name: 'Local administrator access for alice@example.test' })).not.toBeChecked();
 	});
 
 	it('fails closed when the app-password response is not an array', async () => {
@@ -1800,8 +1801,9 @@ describe('T48 account administration review', () => {
 
 		authGeneration.update((n) => n + 1);
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-		await fireEvent.keyDown(filter, { key: 'Enter' });
 		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
+		await fireEvent.keyDown(filter, { key: 'Enter' });
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(4));
 		await waitFor(() => expect(screen.getByText('Bob')).toBeInTheDocument());
 
 		staleList.resolve([{ ...cloneUser(alice), id: 44, email: 'stale@example.test', displayName: 'Stale User' }]);

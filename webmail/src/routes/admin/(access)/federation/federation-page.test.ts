@@ -193,4 +193,41 @@ describe('federation administration', () => {
 		await waitFor(() => expect(screen.queryByText(alpha.peerDomain)).not.toBeInTheDocument());
 		expect(screen.getByText(bravo.peerDomain)).toBeInTheDocument();
 	});
+
+	it('cycles focus forward and backward inside the delete dialog and ignores repeated Enter on the safe focus target', async () => {
+		const alpha = {
+			peerDomain: 'alpha-peer.test',
+			scope: 'room' as const,
+			enabled: false,
+			unackedDepth: null,
+			lastAckAgeSeconds: null,
+		};
+		api.list.mockResolvedValue([alpha]);
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		await screen.findByText(alpha.peerDomain);
+
+		await fireEvent.click(screen.getByRole('button', { name: /(delete.*alpha-peer\.test|alpha-peer\.test.*delete)/i }));
+		const dialog = screen.getByRole('dialog');
+		const focusables = [...dialog.querySelectorAll<HTMLElement>(
+			'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+		)];
+		expect(focusables.length).toBeGreaterThanOrEqual(2);
+		const first = focusables[0];
+		const last = focusables[focusables.length - 1];
+		const confirm = within(dialog).getByRole('button', { name: /delete/i });
+		await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+		expect(confirm).not.toHaveFocus();
+
+		// Repeated Enter on the safe initial control must not delete.
+		await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Enter' });
+		await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Enter' });
+		expect(api.remove).not.toHaveBeenCalled();
+
+		// Forward wrap (last -> first) and reverse wrap (first -> last).
+		last.focus();
+		await fireEvent.keyDown(last, { key: 'Tab' });
+		expect(first).toHaveFocus();
+		await fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+		expect(last).toHaveFocus();
+	});
 });

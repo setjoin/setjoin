@@ -1263,7 +1263,7 @@ describe("admin 4xx-only problem detail on directory and EAP mutations", () => {
         json: async () => ({ detail }),
       });
       vi.stubGlobal("fetch", badRequest);
-      await expect(scenario.invoke()).rejects.toThrow("Actionable validation failure");
+      await expect(scenario.invoke()).rejects.toThrow(/^Actionable validation failure$/);
       expect(badRequest).toHaveBeenCalledTimes(1);
       expect(badRequest.mock.calls[0][0]).toBe(scenario.path);
       expect(badRequest.mock.calls[0][1].method).toBe(scenario.method);
