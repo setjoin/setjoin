@@ -126,6 +126,7 @@ function sampleSearch(dialog: HTMLElement) {
 describe('T49 email address policy review', () => {
 	beforeEach(() => {
 		resetStores();
+		if (typeof sessionStorage !== 'undefined') sessionStorage.clear();
 		vi.clearAllMocks();
 		api.list.mockResolvedValue([policy(), everyPolicy]);
 		api.create.mockResolvedValue({ id: 13 });
@@ -761,4 +762,43 @@ describe('T49 email address policy review', () => {
 		pending.resolve();
 		await waitFor(() => expect(screen.queryByRole('dialog', { name: /Delete this email address policy/ })).not.toBeInTheDocument());
 	});
+
+	it('preserves a status-unknown apply lock and job ID across unmount and remount for the same account', async () => {
+		api.status.mockRejectedValueOnce(new Error('status endpoint down'));
+		const view = await renderPage();
+		await confirmApplyAll();
+		expect(await screen.findByText('Apply status unavailable', {}, { timeout: 3000 })).toBeInTheDocument();
+		expect(screen.getByText('Job #42')).toBeInTheDocument();
+		view.unmount();
+
+		await renderPage();
+		expect(await screen.findByText('Apply status unavailable')).toBeInTheDocument();
+		expect(screen.getByText('Job #42')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Apply Now' })).toBeDisabled();
+		expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
+	}, 10000);
+
+	it('refuses to open Apply All when retrying a failed single-policy apply whose policy was deleted', async () => {
+		api.apply.mockResolvedValueOnce({ jobId: 91 });
+		api.status.mockResolvedValueOnce({ status: 'failed', applied: 0, total: 1, error: 'single failed' });
+		await renderPage();
+		const dialog = await openEditor();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply Now' }));
+		const confirm = await screen.findByRole('dialog', { name: 'Apply email address policy' });
+		await fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm apply' }));
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(await screen.findByText('Apply job failed', {}, { timeout: 3000 })).toBeInTheDocument();
+
+		// Simulate policy deletion before Retry
+		api.list.mockResolvedValueOnce([everyPolicy]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete Engineering' }));
+		const del = await screen.findByRole('dialog', { name: /Delete this email address policy/ });
+		await fireEvent.click(within(del).getByRole('button', { name: 'Delete' }));
+		await waitFor(() => expect(screen.queryByText('Engineering')).not.toBeInTheDocument());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(screen.queryByRole('dialog', { name: 'Apply all email address policies' })).not.toBeInTheDocument();
+		expect(await screen.findByText(/no longer available/i)).toBeInTheDocument();
+		expect(api.apply).toHaveBeenCalledTimes(1);
+	}, 10000);
 });

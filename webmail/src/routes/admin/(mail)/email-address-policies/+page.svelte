@@ -23,7 +23,7 @@
 		type TreeNode,
 	} from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { adminPermissions, hasPermission, user, registerAuthSessionTeardown } from '$lib/stores/auth';
 	import { t, locale } from '$lib/i18n';
 	import {
 		Card, Table, Badge, Button, Input, Textarea, Checkbox, Select, Switch,
@@ -105,12 +105,22 @@
 
 	// ── Apply flow ──
 	type ApplyStatus = 'idle' | 'enqueueing' | 'running' | 'done' | 'enqueueFailed' | 'jobFailed' | 'statusUnknown';
+	type PersistedApplyState = {
+		jobId: number | null;
+		policyId: number | null;
+		policyName: string | null;
+		status: ApplyStatus;
+		error: string;
+		applied: number;
+		total: number | null;
+	};
 	let applyJobId = $state<number | null>(null);
 	let applyStatus = $state<ApplyStatus>('idle');
 	let applyApplied = $state(0);
 	let applyTotal = $state<number | null>(null);
 	let applyError = $state('');
 	let applyPolicyId = $state<number | null>(null); // null = apply all
+	let applyPolicyName = $state<string | null>(null);
 	let applyTimer: ReturnType<typeof setTimeout> | null = null;
 	let applyPollSeq = 0;
 	let applyConfirm = $state<{ policyId: number | null; policy: EmailAddressPolicy | null } | null>(null);
@@ -122,13 +132,95 @@
 	);
 	const unsavedGuard = useUnsavedGuard(() => showEditor && editorDirty);
 
+	function applyStorageKey(): string | null {
+		const acct = $user?.email?.trim().toLowerCase();
+		if (!acct || typeof sessionStorage === 'undefined') return null;
+		return `setjoin:eap-apply:${acct}`;
+	}
+
+	function persistApplyState() {
+		const key = applyStorageKey();
+		if (!key) return;
+		if (applyStatus === 'idle') {
+			sessionStorage.removeItem(key);
+			return;
+		}
+		const payload: PersistedApplyState = {
+			jobId: applyJobId,
+			policyId: applyPolicyId,
+			policyName: applyPolicyName,
+			status: applyStatus,
+			error: applyError,
+			applied: applyApplied,
+			total: applyTotal,
+		};
+		try { sessionStorage.setItem(key, JSON.stringify(payload)); } catch { /* quota ignored */ }
+	}
+
+	function clearPersistedApplyState() {
+		const key = applyStorageKey();
+		if (!key) return;
+		try { sessionStorage.removeItem(key); } catch { /* ignore */ }
+	}
+
+	function hydrateApplyState() {
+		const key = applyStorageKey();
+		if (!key) return;
+		let raw: string | null = null;
+		try { raw = sessionStorage.getItem(key); } catch { return; }
+		if (!raw) return;
+		try {
+			const parsed = JSON.parse(raw) as Partial<PersistedApplyState> | null;
+			if (!parsed || typeof parsed !== 'object') return;
+			const validStatuses: ApplyStatus[] = ['enqueueing', 'running', 'done', 'enqueueFailed', 'jobFailed', 'statusUnknown'];
+			if (typeof parsed.status !== 'string' || !validStatuses.includes(parsed.status as ApplyStatus)) return;
+			const jobId = typeof parsed.jobId === 'number' && Number.isSafeInteger(parsed.jobId) && parsed.jobId > 0 ? parsed.jobId : null;
+			applyJobId = jobId;
+			applyPolicyId = typeof parsed.policyId === 'number' && Number.isSafeInteger(parsed.policyId) ? parsed.policyId : null;
+			applyPolicyName = typeof parsed.policyName === 'string' ? parsed.policyName : null;
+			applyError = typeof parsed.error === 'string' ? parsed.error : '';
+			applyApplied = typeof parsed.applied === 'number' && Number.isSafeInteger(parsed.applied) && parsed.applied >= 0 ? parsed.applied : 0;
+			applyTotal = typeof parsed.total === 'number' && Number.isSafeInteger(parsed.total) && parsed.total >= 0 ? parsed.total : null;
+			// If a previous mount navigated away mid-enqueue without a confirmed jobId, fail closed to statusUnknown.
+			if (parsed.status === 'enqueueing' && jobId === null) {
+				applyStatus = 'statusUnknown';
+			} else if (parsed.status === 'running' && jobId === null) {
+				applyStatus = 'statusUnknown';
+			} else {
+				applyStatus = parsed.status as ApplyStatus;
+			}
+			if (applyStatus === 'running' && jobId !== null) {
+				schedulePoll(jobId);
+			}
+		} catch {
+			clearPersistedApplyState();
+		}
+	}
+
+	let teardownApplyAuth: (() => void) | null = null;
+
 	onMount(() => {
+		hydrateApplyState();
+		teardownApplyAuth = registerAuthSessionTeardown(() => {
+			if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+			applyPollSeq += 1;
+			clearPersistedApplyState();
+			applyJobId = null;
+			applyStatus = 'idle';
+			applyError = '';
+			applyApplied = 0;
+			applyTotal = null;
+			applyPolicyId = null;
+			applyPolicyName = null;
+		});
 		load();
 		loadSources();
 	});
 
 	onDestroy(() => {
 		destroyed = true;
+		teardownApplyAuth?.();
+		teardownApplyAuth = null;
 		if (matchTimer) { clearTimeout(matchTimer); matchTimer = null; }
 		if (sampleTimer) { clearTimeout(sampleTimer); sampleTimer = null; }
 		if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
@@ -550,11 +642,13 @@
 		if (!canWrite || applyLocked) return;
 		if (policyId !== null && showEditor && editorDirty) return;
 		applyPolicyId = policyId;
+		applyPolicyName = policyId !== null ? (policies.find((p) => p.id === policyId)?.name ?? null) : null;
 		applyError = '';
 		applyApplied = 0;
 		applyTotal = null;
 		applyJobId = null;
 		applyStatus = 'enqueueing';
+		persistApplyState();
 		void enqueueApply(policyId);
 	}
 
@@ -567,11 +661,13 @@
 				// Server may have accepted the enqueue despite a malformed receipt; lock resubmission.
 				applyStatus = 'statusUnknown';
 				applyError = '';
+				persistApplyState();
 				return;
 			}
 			applyJobId = jobId;
 			applyStatus = 'running';
 			applyError = '';
+			persistApplyState();
 			schedulePoll(jobId);
 		} catch (e) {
 			if (destroyed || applyStatus !== 'enqueueing') return;
@@ -582,6 +678,7 @@
 			// Only definite 4xx rejections are safe to treat as not-accepted; lost/5xx stay locked.
 			applyStatus = status !== null && status >= 400 && status < 500 ? 'enqueueFailed' : 'statusUnknown';
 			applyError = parseError(e).message;
+			persistApplyState();
 		}
 	}
 
@@ -641,6 +738,7 @@
 				applyStatus = 'statusUnknown';
 				applyError = '';
 				if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+				persistApplyState();
 				return;
 			}
 			applyApplied = parsed.applied;
@@ -648,13 +746,16 @@
 			if (parsed.status === 'done' || parsed.status === 'completed') {
 				applyStatus = 'done';
 				if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+				persistApplyState();
 				await load();
 			} else if (parsed.status === 'error' || parsed.status === 'failed') {
 				applyStatus = 'jobFailed';
 				applyError = parsed.error || '';
 				if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+				persistApplyState();
 			} else {
 				applyStatus = 'running';
+				persistApplyState();
 				schedulePoll(jobId);
 			}
 		} catch (e) {
@@ -662,6 +763,7 @@
 			applyStatus = 'statusUnknown';
 			applyError = parseError(e).message;
 			if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+			persistApplyState();
 		}
 	}
 
@@ -671,14 +773,25 @@
 		applyStatus = 'running';
 		applyError = '';
 		if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+		persistApplyState();
 		void fetchApplyStatus(jobId);
 	}
 
 	function retryApply() {
 		if (!canWrite || applyLocked) return;
 		if (applyStatus !== 'enqueueFailed' && applyStatus !== 'jobFailed') return;
-		const policy = applyPolicyId !== null ? (policies.find((p) => p.id === applyPolicyId) ?? null) : null;
-		requestApply(applyPolicyId, policy);
+		if (applyPolicyId !== null) {
+			const policy = policies.find((p) => p.id === applyPolicyId) ?? null;
+			if (!policy) {
+				// Never silently fall back to the Apply-All dialog when retrying a deleted policy.
+				applyError = `Policy #${applyPolicyId}${applyPolicyName ? ` (${applyPolicyName})` : ''} is no longer available. Refresh the list before retrying.`;
+				persistApplyState();
+				return;
+			}
+			requestApply(applyPolicyId, policy);
+			return;
+		}
+		requestApply(null, null);
 	}
 
 	function dismissApply() {
@@ -696,6 +809,8 @@
 		applyApplied = 0;
 		applyTotal = null;
 		applyPolicyId = null;
+		applyPolicyName = null;
+		clearPersistedApplyState();
 	}
 
 	// ── Condition toggles ──
@@ -1177,11 +1292,11 @@
 
 {#if applyConfirm}
 {@const confirm = applyConfirm}
-<Dialog open={confirm != null} title={confirm.policy ? t('admin.eap.apply_confirm_title') : t('admin.eap.apply_all_confirm_title')} onClose={cancelApplyConfirm}>
+<Dialog open={confirm != null} title={confirm.policyId !== null ? t('admin.eap.apply_confirm_title') : t('admin.eap.apply_all_confirm_title')} onClose={cancelApplyConfirm}>
 	{#snippet children()}
-		{#if confirm.policy}
-			<p>{t('admin.eap.apply_confirm_single_body', { name: confirm.policy.name })}</p>
-			<p class="apply-confirm__meta">{versionText(confirm.policy)}</p>
+		{#if confirm.policyId !== null}
+			<p>{t('admin.eap.apply_confirm_single_body', { name: confirm.policy?.name ?? `#${confirm.policyId}` })}</p>
+			{#if confirm.policy}<p class="apply-confirm__meta">{versionText(confirm.policy)}</p>{/if}
 			<p class="apply-confirm__meta">{applyConfirmMatchText()}</p>
 			{#if matchCountError}<p class="preview__err" role="alert">{matchCountError}</p>{/if}
 		{:else}
