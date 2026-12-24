@@ -167,6 +167,7 @@
 		listingGen += 1;
 		const navListingGen = listingGen;
 		const navSpaceId = item.spaceId;
+		const navRevEpoch = spaceRevocationEpoch.get(navSpaceId) ?? 0;
 		fileVersionGen += 1;
 		selectedFile = null;
 		versions = [];
@@ -178,22 +179,34 @@
 				await navigateToFolder(item.id, item.name, [{ id: item.id, name: item.name }]);
 			} else {
 				const targetSpaceId = item.spaceId;
+				const parentAccess = item.parentId === null ? null : await api.getNodeAccess(item.parentId);
 				const nextCaps = item.parentId === null
 					? (spaces.find((s) => s.id === targetSpaceId)?.rootCapabilities ?? [])
-					: (await api.getNodeAccess(item.parentId)).capabilities;
+					: (parentAccess?.capabilities ?? []);
 				const nextListing = await api.tree(targetSpaceId, { parent: item.parentId, deleted: false });
-				if (selectedSpaceId !== targetSpaceId || listingGen !== navListingGen) return;
+				if (
+					selectedSpaceId !== targetSpaceId ||
+					listingGen !== navListingGen ||
+					(spaceRevocationEpoch.get(targetSpaceId) ?? 0) !== navRevEpoch
+				) return;
 				currentFolderId = item.parentId;
 				currentFolderCapabilities = nextCaps;
-				confirmedFolderTrail = item.parentId === null ? [] : [{ id: item.parentId, name: String(item.parentId) }];
+				confirmedFolderTrail = item.parentId === null
+					? []
+					: [{ id: item.parentId, name: parentAccess?.nodeName || String(item.parentId) }];
 				pendingFolderTarget = null;
 				folderNavError = '';
 				listing = nextListing;
 				const found = listing.find((n) => n.id === item.id);
 				if (found) await selectFile(found);
+				else accessNode = null;
 			}
 		} catch (e) {
-			if (selectedSpaceId !== navSpaceId || listingGen !== navListingGen) return;
+			if (
+				selectedSpaceId !== navSpaceId ||
+				listingGen !== navListingGen ||
+				(spaceRevocationEpoch.get(navSpaceId) ?? 0) !== navRevEpoch
+			) return;
 			if (isUnauthorizedError(e)) handleSessionExpired();
 			else bannerError = driveErrorMessage(e);
 		}
