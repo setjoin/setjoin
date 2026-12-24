@@ -84,6 +84,12 @@
 		location?: { line: number; column: number } | null;
 	};
 	type SourcePlanError = SourceValidationDescriptor | { message: string };
+	type SourceActionError =
+		| { kind: 'retire_refresh_failed'; message: string }
+		| { kind: 'action_refresh_failed'; action: 'dry-run' | 'activate' | 'pause' | 'resume'; message: string }
+		| { kind: 'secret_refresh_failed'; rotate: boolean; message: string }
+		| { kind: 'mismatch' }
+		| { message: string };
 	type LocalizedError =
 		| { key: 'admin.identity.unconfirmed_person' | 'admin.identity.unconfirmed_conflict' }
 		| { message: string };
@@ -144,7 +150,8 @@
 	let sourcePlanRequestId = 0;
 	let sourcePlanBusy = $state(false);
 	let sourcePlanError = $state<SourcePlanError | null>(null);
-	let sourceActionError = $state('');
+	let sourceActionError = $state<SourceActionError | null>(null);
+	let transitionRefreshSeq = 0;
 	let sourceDetailStale = $state(false);
 	let retireTarget = $state<RetireTarget | null>(null);
 	let retireError = $state('');
@@ -268,7 +275,7 @@
 			sourcePlanRequestId++;
 			sourcePlanBusy = false;
 			sourcePlanError = null;
-			sourceActionError = '';
+			sourceActionError = null;
 			sourceDetailStale = false;
 			retireTarget = null;
 			retireError = '';
@@ -833,6 +840,24 @@
 		retireTarget = null;
 	}
 
+	function sourceActionErrorText(err: SourceActionError): string {
+		if (!('kind' in err)) return err.message;
+		if (err.kind === 'mismatch') return t('identity.console.sourceDetailMismatch');
+		if (err.kind === 'retire_refresh_failed') {
+			return t('identity.console.retirementAcceptedRefreshFailed', { message: err.message });
+		}
+		if (err.kind === 'action_refresh_failed') {
+			return t('identity.console.sourceActionAcceptedRefreshFailed', {
+				action: sourceActionLabel(err.action),
+				message: err.message,
+			});
+		}
+		return t('identity.console.secretAcceptedRefreshFailed', {
+			kind: err.rotate ? t('identity.console.secretRotation') : t('identity.console.secretSetup'),
+			message: err.message,
+		});
+	}
+
 	async function confirmRetireSource() {
 		const target = retireTarget;
 		if (!target || !canWrite || sourceDetailStale || !reason.trim() || !canRetireSource(target.state)) return;
@@ -842,7 +867,7 @@
 			token === mutationGeneration && generation === readGeneration &&
 			initialSection === 'sources' && selectedId === target.sourceKey;
 		retireError = '';
-		sourceActionError = '';
+		sourceActionError = null;
 		let accepted = false;
 		try {
 			const result = await adminIdentitySourceRetire(
@@ -856,17 +881,19 @@
 			const refreshed = await adminIdentitySourceDetail(target.sourceKey);
 			if (!current()) return;
 			if (refreshed.sourceKey !== target.sourceKey) {
-				throw new Error(t('identity.console.sourceDetailMismatch'));
+				sourceDetailStale = true;
+				sourceActionError = { kind: 'mismatch' };
+				return;
 			}
 			sourceDetail = refreshed;
 			sourceDetailStale = false;
-			sourceActionError = '';
+			sourceActionError = null;
 		} catch (error) {
 			if (!current()) return;
 			const message = parseError(error).message;
 			if (accepted) {
 				sourceDetailStale = true;
-				sourceActionError = t('identity.console.retirementAcceptedRefreshFailed', { message });
+				sourceActionError = { kind: 'retire_refresh_failed', message };
 			} else {
 				retireError = message;
 			}
@@ -884,7 +911,7 @@
 		const current = () =>
 			token === mutationGeneration && generation === readGeneration &&
 			initialSection === 'sources' && selectedId === detail.sourceKey;
-		sourceActionError = '';
+		sourceActionError = null;
 		let accepted = false;
 		try {
 			const args = [
@@ -915,7 +942,9 @@
 			const refreshed = await adminIdentitySourceDetail(detail.sourceKey);
 			if (!current()) return;
 			if (refreshed.sourceKey !== detail.sourceKey) {
-				throw new Error(t('identity.console.sourceDetailMismatch'));
+				sourceDetailStale = true;
+				sourceActionError = { kind: 'mismatch' };
+				return;
 			}
 			sourceDetail = refreshed;
 			sourceDetailStale = false;
@@ -924,12 +953,9 @@
 				const message = parseError(error).message;
 				if (accepted) {
 					sourceDetailStale = true;
-					sourceActionError = t('identity.console.sourceActionAcceptedRefreshFailed', {
-						action: sourceActionLabel(action),
-						message,
-					});
+					sourceActionError = { kind: 'action_refresh_failed', action, message };
 				} else {
-					sourceActionError = message;
+					sourceActionError = { message };
 				}
 			}
 		} finally {
@@ -946,7 +972,7 @@
 		const current = () =>
 			token === mutationGeneration && generation === readGeneration &&
 			initialSection === 'sources' && selectedId === detail.sourceKey;
-		sourceActionError = '';
+		sourceActionError = null;
 		let accepted = false;
 		try {
 			const result = await adminIdentitySourceSecret(
@@ -963,7 +989,9 @@
 			const refreshed = await adminIdentitySourceDetail(detail.sourceKey);
 			if (!current()) return;
 			if (refreshed.sourceKey !== detail.sourceKey) {
-				throw new Error(t('identity.console.sourceDetailMismatch'));
+				sourceDetailStale = true;
+				sourceActionError = { kind: 'mismatch' };
+				return;
 			}
 			sourceDetail = refreshed;
 			sourceDetailStale = false;
@@ -972,12 +1000,9 @@
 				const message = parseError(error).message;
 				if (accepted) {
 					sourceDetailStale = true;
-					sourceActionError = t('identity.console.secretAcceptedRefreshFailed', {
-						kind: rotate ? t('identity.console.secretRotation') : t('identity.console.secretSetup'),
-						message,
-					});
+					sourceActionError = { kind: 'secret_refresh_failed', rotate, message };
 				} else {
-					sourceActionError = message;
+					sourceActionError = { message };
 				}
 			}
 		} finally {
@@ -993,19 +1018,21 @@
 		const current = () =>
 			token === mutationGeneration && generation === readGeneration &&
 			initialSection === 'sources' && selectedId === detail.sourceKey;
-		sourceActionError = '';
+		sourceActionError = null;
 		try {
 			const refreshed = await adminIdentitySourceDetail(detail.sourceKey);
 			if (!current()) return;
 			if (refreshed.sourceKey !== detail.sourceKey) {
-				throw new Error(t('identity.console.sourceDetailMismatch'));
+				sourceDetailStale = true;
+				sourceActionError = { kind: 'mismatch' };
+				return;
 			}
 			sourceDetail = refreshed;
 			sourceDetailStale = false;
 		} catch (error) {
 			if (current()) {
 				sourceDetailStale = true;
-				sourceActionError = parseError(error).message;
+				sourceActionError = { message: parseError(error).message };
 			}
 		} finally {
 			endMutation(token);
@@ -1275,6 +1302,7 @@
 		// destructive write's busy lock or bump its mutation token, otherwise an
 		// input event would unlock controls and discard an in-flight write result.
 		transitionPreviewRequestId++;
+		transitionRefreshSeq++;
 		transitionPreview = null;
 		transitionPreviewBusy = false;
 		if (transitionSelectedPerson && transitionSelectedPerson.userId !== transitionUserId.trim()) {
@@ -1301,6 +1329,7 @@
 	}
 
 	function selectTransitionPerson(person: IdentityV2Person) {
+		if (busy) return;
 		transitionSelectedPerson = snapshotTransitionPerson(person);
 		transitionUserId = person.userId;
 		invalidateTransitionPreview();
@@ -1629,9 +1658,12 @@
 		const id = transitionDetail?.transitionId ?? transitionPreview?.transitionId;
 		if (!id) return;
 		const generation = readGeneration;
+		const refreshSeq = ++transitionRefreshSeq;
 		const token = beginMutation();
 		const current = () =>
-			token === mutationGeneration && generation === readGeneration &&
+			token === mutationGeneration &&
+			generation === readGeneration &&
+			refreshSeq === transitionRefreshSeq &&
 			(initialSection === 'overview' || selectedId === id);
 		transitionError = '';
 		try {
@@ -1800,7 +1832,7 @@
 						<li>
 							<strong>{person.displayName ?? person.email}</strong>
 							<span>{person.email} · {t('identity.console.idLabel')} <code>{person.userId}</code> · {person.sourceKey ?? t('identity.console.setjoinLocal')}</span>
-							<Button variant="secondary" size="sm" onclick={() => selectTransitionPerson(person)}>
+							<Button variant="secondary" size="sm" disabled={busy} onclick={() => selectTransitionPerson(person)}>
 								{t('identity.console.selectPerson', { name: person.displayName ?? person.email })}
 							</Button>
 						</li>
@@ -2125,7 +2157,7 @@
 					</div>
 					{#if sourceActionError}
 						<div class="inline-error" role="alert">
-							<span>{sourceActionError}</span>
+							<span>{sourceActionErrorText(sourceActionError)}</span>
 							{#if sourceDetailStale}<Button variant="secondary" size="sm" onclick={recheckSource} disabled={busy}>{t('identity.console.recheckSource')}</Button>{/if}
 						</div>
 					{/if}
