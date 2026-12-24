@@ -12,6 +12,8 @@
 		total: number | null;
 	};
 	const activeApplyListeners: Record<string, ((state: PersistedApplyState) => void) | undefined> = Object.create(null);
+	let eaAuthTeardownEpoch = 0;
+	let eaGlobalTeardownRegistered = false;
 </script>
 
 <script lang="ts">
@@ -233,6 +235,12 @@
 			registeredApplyKey = key;
 			registeredApplyListener = listener;
 			activeApplyListeners[key] = listener;
+		}
+		if (!eaGlobalTeardownRegistered) {
+			eaGlobalTeardownRegistered = true;
+			registerAuthSessionTeardown(() => {
+				eaAuthTeardownEpoch += 1;
+			});
 		}
 		teardownApplyAuth = registerAuthSessionTeardown(() => {
 			authTornDown = true;
@@ -695,8 +703,9 @@
 		const storageKey = applyStorageKey();
 		const capturedPolicyId = policyId;
 		const capturedPolicyName = applyPolicyName;
+		const launchAuthEpoch = eaAuthTeardownEpoch;
 		const writeDetached = (payload: PersistedApplyState) => {
-			if (authTornDown || !storageKey || typeof sessionStorage === 'undefined') return;
+			if (authTornDown || launchAuthEpoch !== eaAuthTeardownEpoch || !storageKey || typeof sessionStorage === 'undefined') return;
 			try { sessionStorage.setItem(storageKey, JSON.stringify(payload)); } catch { /* quota ignored */ }
 			activeApplyListeners[storageKey]?.(payload);
 		};
@@ -705,7 +714,7 @@
 			const jobId = res?.jobId;
 			const validJobId = typeof jobId === 'number' && Number.isSafeInteger(jobId) && jobId > 0;
 			if (destroyed) {
-				if (!authTornDown) {
+				if (!authTornDown && launchAuthEpoch === eaAuthTeardownEpoch) {
 					writeDetached({
 						jobId: validJobId ? jobId : null,
 						policyId: capturedPolicyId,
@@ -740,7 +749,7 @@
 			const nextStatus: ApplyStatus = status !== null && status >= 400 && status < 500 ? 'enqueueFailed' : 'statusUnknown';
 			const nextError = parseError(e).message;
 			if (destroyed) {
-				if (!authTornDown) {
+				if (!authTornDown && launchAuthEpoch === eaAuthTeardownEpoch) {
 					writeDetached({
 						jobId: null,
 						policyId: capturedPolicyId,
@@ -976,7 +985,7 @@
 			<p>{t('admin.eap.description')}</p>
 		</div>
 		<div class="sj-page-head-right">
-			<Button variant="secondary" size="sm" onclick={() => requestApply(null)} disabled={policies.length === 0 || !!listError || applyLocked || (showEditor && editorDirty) || !canWrite}>
+			<Button variant="secondary" size="sm" onclick={() => requestApply(null)} disabled={loading || policies.length === 0 || !!listError || applyLocked || (showEditor && editorDirty) || !canWrite}>
 				{t('admin.eap.apply_now')}
 			</Button>
 			<Button variant="primary" size="sm" onclick={openNew} disabled={!canWrite}>
@@ -1019,7 +1028,7 @@
 					<Icon name="AlertTriangle" size={16} class="apply-panel__danger" />
 					<span class="apply-panel__msg">{t('admin.eap.apply_enqueue_failed_title')}</span>
 					{#if applyError}<span class="apply-panel__err">{applyError}</span>{/if}
-					<Button variant="ghost" size="sm" onclick={retryApply} disabled={!canWrite}>
+					<Button variant="ghost" size="sm" onclick={retryApply} disabled={!canWrite || loading || !!listError}>
 						{#snippet icon()}<Icon name="RefreshCw" size={14} />{/snippet}
 						{t('common.retry')}
 					</Button>
@@ -1030,7 +1039,7 @@
 					<Icon name="AlertTriangle" size={16} class="apply-panel__danger" />
 					<span class="apply-panel__msg">{t('admin.eap.apply_failed_title')}</span>
 					{#if applyError}<span class="apply-panel__err">{applyError}</span>{/if}
-					<Button variant="ghost" size="sm" onclick={retryApply} disabled={!canWrite}>
+					<Button variant="ghost" size="sm" onclick={retryApply} disabled={!canWrite || loading || !!listError}>
 						{#snippet icon()}<Icon name="RefreshCw" size={14} />{/snippet}
 						{t('common.retry')}
 					</Button>
@@ -1348,7 +1357,7 @@
 			<span class="apply-footer-note" role="status">{t('admin.eap.dirty_apply_blocked')}</span>
 		{/if}
 		{#if editing}
-			<Button variant="secondary" onclick={() => requestApply(editing!.id, editing)} disabled={editorDirty || applyLocked || !canWrite}>{t('admin.eap.apply_now')}</Button>
+			<Button variant="secondary" onclick={() => requestApply(editing!.id, editing)} disabled={loading || !!listError || editorDirty || applyLocked || !canWrite}>{t('admin.eap.apply_now')}</Button>
 		{/if}
 		<Button variant="primary" onclick={save} disabled={saving || !canWrite}>{saving ? '…' : t('common.save')}</Button>
 		<Button variant="ghost" onclick={requestCloseEditor} disabled={saving}>{t('common.cancel')}</Button>
