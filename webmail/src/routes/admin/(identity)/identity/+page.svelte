@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import {
 		adminAuthMethodList, adminAuthMethodUpdate,
@@ -18,7 +18,7 @@
 	import { parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import IdentityModelConsole from '$lib/components/admin/identity/IdentityModelConsole.svelte';
-	import { t } from '$lib/i18n';
+	import { localeCode, t } from '$lib/i18n';
 	import { Card, Badge, Button, Input, Select, Checkbox, Switch, Table, Tabs, Dialog, EmptyState, showToast } from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
 	import AdminSignInActivity from '$lib/components/admin/AdminSignInActivity.svelte';
@@ -39,6 +39,7 @@
 	let conflicts = $state<SyncConflict[]>([]);
 	let loading = $state(true);
 	let error = $state('');
+	let loadError = $state('');
 	let saving = $state(false);
 	let testingConn = $state(false);
 	let testResult = $state<{ ok: boolean; msg: string } | null>(null);
@@ -46,6 +47,15 @@
 	let activeTab = $state('auth');
 	let showAdvanced = $state(false);
 	let showConflicts = $state(false);
+	let bulkConflictDecision = $state<'accept_remote' | 'keep_local' | null>(null);
+	let bulkConflictSnapshot = $state<SyncConflict[]>([]);
+	let bulkConflictBusy = $state(false);
+	let bulkConflictError = $state('');
+	let conflictsError = $state('');
+	let conflictsBusy = $state(false);
+	let resolvingConflictIds = $state<number[]>([]);
+	let syncingAD = $state(false);
+	let authBusy = $state<Record<string, boolean>>({});
 
 	let groupMappings = $state<Record<string, Record<string, GroupMapping[]>>>({ saml: {}, oidc: {} });
 	let gmProvider = $state('');
@@ -73,6 +83,16 @@
 	let ldapTestResult = $state<{ ok: boolean; msg: string } | null>(null);
 	let ldapPreviewing = $state(false);
 	let ldapEnableConfirmOpen = $state(false);
+	let ldapEnableError = $state('');
+	let ldapLogError = $state('');
+	let ldapLogBusy = $state(false);
+	let ldapToggleBusy = $state(false);
+	let syncingLDAP = $state(false);
+	let loadGeneration = 0;
+	let conflictsGeneration = 0;
+	let ldapLogGeneration = 0;
+
+	const canWrite = $derived(hasPermission($adminPermissions, 'identity.write'));
 
 	onMount(() => {
 		// ponytail: audit policy failure is non-fatal
@@ -82,13 +102,49 @@
 		loadAll();
 	});
 
-	async function loadAll() { loading = true; error = ''; try { const methods = await adminAuthMethodList(); authMethods = methods; await loadADConfig(); await loadADHealth(); await loadConflicts(); await loadGroupMappings(); await loadLDAPConfig(); await loadLDAPHealth(); await loadLDAPSyncLog(); } catch (e) { error = parseError(e).message; } finally { loading = false; } }
+	async function loadAll() {
+		const generation = ++loadGeneration;
+		loading = true;
+		loadError = '';
+		error = '';
+		try {
+			const methods = await adminAuthMethodList();
+			if (generation !== loadGeneration) return;
+			authMethods = methods;
+			await loadADConfig(); if (generation !== loadGeneration) return;
+			await loadADHealth(); if (generation !== loadGeneration) return;
+			await loadConflicts(); if (generation !== loadGeneration) return;
+			await loadGroupMappings(); if (generation !== loadGeneration) return;
+			await loadLDAPConfig(); if (generation !== loadGeneration) return;
+			await loadLDAPHealth(); if (generation !== loadGeneration) return;
+			await loadLDAPSyncLog();
+		} catch (e) {
+			if (generation === loadGeneration) loadError = parseError(e).message;
+		} finally {
+			if (generation === loadGeneration) loading = false;
+		}
+	}
 	async function loadADConfig() { try { const cfg = await adminADConfig(); adDomain = cfg['ad_sync_domain'] ?? ''; adBindDn = cfg['ad_sync_bind_dn'] ?? ''; adInterval = cfg['ad_sync_interval_min'] ?? '15'; adAutoDepts = cfg['ad_sync_auto_create_depts'] === 'true'; adProxyAliases = cfg['ad_sync_proxy_as_aliases'] === 'true'; } catch { /* AD may not be configured */ } }
 	async function loadADHealth() { try { adHealth = await adminADHealth(); } catch { /* AD may not be configured */ } }
-	async function loadConflicts() { try { conflicts = await adminADConflicts(); } catch { /* conflicts endpoint may not exist yet */ } }
+	async function loadConflicts() {
+		const generation = ++conflictsGeneration;
+		conflictsBusy = true;
+		try {
+			const rows = await adminADConflicts();
+			if (generation !== conflictsGeneration) return;
+			conflicts = rows;
+			conflictsError = '';
+		} catch (e) {
+			if (generation !== conflictsGeneration) return;
+			conflicts = [];
+			conflictsError = parseError(e).message;
+		} finally {
+			if (generation === conflictsGeneration) conflictsBusy = false;
+		}
+	}
 	async function loadGroupMappings() { try { groupMappings = await adminGetGroupMappings(); } catch { /* empty */ } }
 
-	async function testConnection() { testingConn = true; try { await adminADTestConnection(); testResult = { ok: true, msg: 'Connected successfully' }; } catch (e) { testResult = { ok: false, msg: parseError(e).message }; } finally { testingConn = false; } }
+	async function testConnection() { if (testingConn) return; error = ''; testingConn = true; try { await adminADTestConnection(); testResult = { ok: true, msg: t('identity.page.connectedSuccessfully') }; } catch (e) { testResult = { ok: false, msg: parseError(e).message }; } finally { testingConn = false; } }
 	async function saveADConfig() {
 		saving = true; error = '';
 		const cfg: Record<string, string> = {};
@@ -101,14 +157,14 @@
 		try {
 			await adminADSetConfig(cfg);
 			adPassword = ''; // never keep the raw secret in the form after it's sent
-			showToast('AD config saved');
+			showToast(t('identity.page.adConfigSaved'));
 		} catch (e) {
 			error = parseError(e).message;
 		} finally {
 			saving = false;
 		}
 	}
-	async function syncNow() { error = ''; try { await adminADSync(); await loadADHealth(); showToast('Sync started'); } catch (e) { error = parseError(e).message; } }
+	async function syncNow() { if (syncingAD) return; syncingAD = true; error = ''; try { await adminADSync(); await loadADHealth(); showToast(t('identity.page.syncStarted')); } catch (e) { error = parseError(e).message; } finally { syncingAD = false; } }
 
 	// ── Custom LDAP sync (#15) ──
 	async function loadLDAPConfig() {
@@ -126,10 +182,30 @@
 		} catch { /* LDAP may not be configured yet */ }
 	}
 	async function loadLDAPHealth() { try { ldapHealth = await adminLDAPHealth(); } catch { /* LDAP may not be configured yet */ } }
-	async function loadLDAPSyncLog() { try { ldapSyncLog = await adminLDAPSyncLog(); } catch { /* empty */ } }
+	async function loadLDAPSyncLog() {
+		const generation = ++ldapLogGeneration;
+		ldapLogBusy = true;
+		try {
+			const rows = await adminLDAPSyncLog();
+			if (generation !== ldapLogGeneration) return;
+			ldapSyncLog = rows;
+			ldapLogError = '';
+		} catch (e) {
+			if (generation !== ldapLogGeneration) return;
+			ldapSyncLog = [];
+			ldapLogError = parseError(e).message;
+		} finally {
+			if (generation === ldapLogGeneration) ldapLogBusy = false;
+		}
+	}
 
-	async function saveLDAPConfig(extra?: Record<string, string>) {
-		ldapSaving = true; error = '';
+	async function saveLDAPConfig(
+		extra?: Record<string, string>,
+		options: { surface?: 'page' | 'dialog' } = {},
+	): Promise<{ ok: boolean; message?: string }> {
+		const surface = options.surface ?? 'page';
+		ldapSaving = true;
+		if (surface === 'page') error = '';
 		const cfg: Record<string, string> = { ...(extra ?? {}) };
 		if (ldapHost) cfg['ldap_sync_host'] = ldapHost;
 		cfg['ldap_sync_port'] = ldapPort;
@@ -145,18 +221,23 @@
 			ldapPassword = ''; // never keep the raw secret in the form after it's sent
 			showToast(t('admin.ldap.saved_toast'));
 			await loadLDAPHealth();
+			return { ok: true };
 		} catch (e) {
-			error = parseError(e).message;
+			const message = parseError(e).message;
+			if (surface === 'page') error = message;
+			return { ok: false, message };
 		} finally {
 			ldapSaving = false;
 		}
 	}
 
 	async function testLDAPConnection() {
+		if (ldapTesting) return;
+		error = '';
 		ldapTesting = true; ldapTestResult = null;
 		try {
 			const r = await adminLDAPTestConnection();
-			ldapTestResult = { ok: true, msg: `${r.checked} found` };
+			ldapTestResult = { ok: true, msg: t('identity.page.ldapFound', { count: r.checked }) };
 		} catch (e) {
 			ldapTestResult = { ok: false, msg: parseError(e).message };
 		} finally {
@@ -165,31 +246,70 @@
 	}
 
 	async function previewLDAP() {
-		ldapPreviewing = true; error = '';
+		if (ldapPreviewing) return;
+		ldapPreviewing = true; error = ''; ldapPreview = null;
 		try { ldapPreview = await adminLDAPPreview(25); } catch (e) { error = parseError(e).message; } finally { ldapPreviewing = false; }
 	}
 
 	async function syncLDAPNow() {
+		if (syncingLDAP) return;
+		syncingLDAP = true;
 		error = '';
-		try { await adminLDAPSync(); await loadLDAPHealth(); await loadLDAPSyncLog(); showToast('Sync started'); } catch (e) { error = parseError(e).message; }
+		try { await adminLDAPSync(); await loadLDAPHealth(); await loadLDAPSyncLog(); showToast(t('identity.page.syncStarted')); } catch (e) { error = parseError(e).message; } finally { syncingLDAP = false; }
 	}
+
+	function invalidateLDAPPreview() { ldapPreview = null; }
 
 	// Enabling is the one irreversible-consequence step (DESIGN.md §6): once
 	// on, a directory-disabled/removed user gets disabled locally + logged out
 	// on the next sync. Disabling is a plain, reversible toggle — no dialog.
-	function onLDAPEnableChange(next: boolean) {
+	async function onLDAPEnableChange(next: boolean) {
+		if (!canWrite || ldapSaving || ldapToggleBusy) return;
 		if (next) {
-			ldapEnabled = false; // revert the switch's optimistic flip until confirmed
+			if (ldapEnableConfirmOpen) return;
+			ldapEnableError = '';
 			ldapEnableConfirmOpen = true;
+			ldapToggleBusy = true;
+			try {
+				// Let the bound switch update flush, then keep the persisted (off) state
+				// until the confirmation write succeeds.
+				await tick();
+				ldapEnabled = false;
+			} finally {
+				ldapToggleBusy = false;
+			}
 		} else {
-			void saveLDAPConfig({ ldap_sync_enabled: 'false' }).then(() => { ldapEnabled = false; });
+			// Guard synchronously before the tick await so two change events in the
+			// same tick cannot both submit the disable write.
+			ldapToggleBusy = true;
+			try {
+				await tick();
+				ldapEnabled = true; // keep the persisted state until the disable write succeeds
+				const result = await saveLDAPConfig({ ldap_sync_enabled: 'false' });
+				if (result.ok) ldapEnabled = false;
+			} finally {
+				ldapToggleBusy = false;
+			}
 		}
 	}
-	function confirmLDAPEnable() {
-		ldapEnableConfirmOpen = false;
-		void saveLDAPConfig({ ldap_sync_enabled: 'true' }).then(() => { ldapEnabled = true; });
+	async function confirmLDAPEnable() {
+		if (ldapSaving || ldapToggleBusy) return;
+		ldapEnableError = '';
+		ldapToggleBusy = true;
+		try {
+			const result = await saveLDAPConfig({ ldap_sync_enabled: 'true' }, { surface: 'dialog' });
+			if (result.ok) {
+				ldapEnabled = true;
+				ldapEnableConfirmOpen = false;
+			} else {
+				ldapEnabled = false;
+				ldapEnableError = result.message ?? '';
+			}
+		} finally {
+			ldapToggleBusy = false;
+		}
 	}
-	function cancelLDAPEnable() { ldapEnableConfirmOpen = false; }
+	function cancelLDAPEnable() { if (ldapSaving || ldapToggleBusy) return; ldapEnableError = ''; ldapEnableConfirmOpen = false; }
 
 	function ldapActionVariant(a: string): 'neutral' | 'success' | 'info' | 'danger' | 'warning' {
 		switch (a) {
@@ -207,16 +327,82 @@
 			default: return t('admin.ldap.action_skip');
 		}
 	}
-	async function toggleAuthMethod(m: AuthMethod) { try { await adminAuthMethodUpdate(m.slug, { enabled: !m.enabled, priority: m.priority }); m.enabled = !m.enabled; } catch (e) { error = parseError(e).message; } }
-	async function resolveConflict(id: number, resolution: 'keep_local' | 'accept_remote') { try { await adminADResolveConflict(id, resolution); await loadConflicts(); await loadADHealth(); } catch (e) { error = parseError(e).message; } }
-	async function acceptAllRemote() { try { await adminADResolveAllConflicts('accept_remote'); await loadConflicts(); await loadADHealth(); } catch (e) { error = parseError(e).message; } }
-	async function keepAllLocal() { try { await adminADResolveAllConflicts('keep_local'); await loadConflicts(); await loadADHealth(); } catch (e) { error = parseError(e).message; } }
+	async function toggleAuthMethod(m: AuthMethod, desired = !m.enabled) {
+		if (!canWrite || authBusy[m.slug]) return;
+		authBusy = { ...authBusy, [m.slug]: true };
+		error = '';
+		try {
+			await adminAuthMethodUpdate(m.slug, { enabled: desired, priority: m.priority });
+		} catch (e) {
+			m.enabled = !desired;
+			error = parseError(e).message;
+		} finally {
+			const next = { ...authBusy };
+			delete next[m.slug];
+			authBusy = next;
+		}
+	}
+	function conflictSnapshotSignature(rows: SyncConflict[]): string {
+		return JSON.stringify(rows.map((r) => [r.id, r.email, r.field, r.localValue, r.remoteValue]));
+	}
+	const bulkConflictStale = $derived(
+		bulkConflictDecision !== null && (
+			conflictsBusy
+			|| resolvingConflictIds.length > 0
+			|| Boolean(conflictsError)
+			|| conflictSnapshotSignature(conflicts) !== conflictSnapshotSignature(bulkConflictSnapshot)
+		)
+	);
+	async function resolveConflict(id: number, resolution: 'keep_local' | 'accept_remote') {
+		if (!canWrite || bulkConflictBusy || bulkConflictDecision !== null || conflictsBusy || resolvingConflictIds.includes(id)) return;
+		resolvingConflictIds = [...resolvingConflictIds, id];
+		error = '';
+		try {
+			await adminADResolveConflict(id, resolution);
+			await loadConflicts();
+			await loadADHealth();
+		} catch (e) {
+			error = parseError(e).message;
+		} finally {
+			resolvingConflictIds = resolvingConflictIds.filter((value) => value !== id);
+		}
+	}
+	function openBulkConflictConfirmation(direction: 'accept_remote' | 'keep_local') {
+		if (!hasPermission($adminPermissions, 'identity.write') || conflicts.length === 0 || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictBusy || Boolean(conflictsError)) return;
+		bulkConflictError = '';
+		bulkConflictSnapshot = [...conflicts];
+		bulkConflictDecision = direction;
+	}
+	function closeBulkConflictConfirmation() {
+		if (bulkConflictBusy) return;
+		bulkConflictError = '';
+		bulkConflictSnapshot = [];
+		bulkConflictDecision = null;
+	}
+	async function confirmBulkConflictDecision() {
+		const direction = bulkConflictDecision;
+		if (!direction || bulkConflictBusy || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictStale || bulkConflictSnapshot.length === 0 || !hasPermission($adminPermissions, 'identity.write')) return;
+		bulkConflictBusy = true;
+		bulkConflictError = '';
+		try {
+			await adminADResolveAllConflicts(direction);
+			await loadConflicts();
+			await loadADHealth();
+			bulkConflictSnapshot = [];
+			bulkConflictDecision = null;
+		} catch (e) {
+			bulkConflictError = parseError(e).message;
+		} finally {
+			bulkConflictBusy = false;
+		}
+	}
 
 	async function doSaveGroupMappings(reason?: string) {
 		gmSaving = true;
+		error = '';
 		try {
 			await adminUpdateGroupMappings(gmType, gmProvider, groupMappings[gmType][gmProvider], reason);
-			showToast('Group mappings saved');
+			showToast(t('identity.page.groupMappingsSaved'));
 		} catch (e) {
 			error = parseError(e).message;
 		} finally {
@@ -241,40 +427,45 @@
 		gmReasonPromptOpen = false;
 	}
 
+	function onTabChange(id: string) {
+		activeTab = id;
+		error = '';
+	}
+
 	function healthColor(s: string) { return s === 'healthy' ? 'var(--success-fg)' : s === 'error' ? 'var(--danger-fg)' : 'var(--text-tertiary)'; }
-	function fmtStatus(s: string): string { return s === 'healthy' ? 'Healthy' : s === 'error' ? 'Errors detected' : 'Unknown'; }
-	function fmtDate(iso?: string | null): string { return iso ? new Date(iso).toLocaleString() : '—'; }
+	function fmtStatus(s: string): string { return s === 'healthy' ? t('identity.page.healthHealthy') : s === 'error' ? t('identity.page.healthError') : t('identity.page.healthUnknown'); }
+	function fmtDate(iso?: string | null): string { return iso ? new Date(iso).toLocaleString(localeCode()) : t('identity.page.reasonFallback'); }
 
-	const tabItems: TabItem[] = [
-		{ id: 'overview', label: 'Identity model' },
-		{ id: 'auth', label: 'Auth methods' },
-		{ id: 'ad', label: 'Active directory' },
+	const tabItems = $derived<TabItem[]>([
+		{ id: 'overview', label: t('identity.page.tabModel') },
+		{ id: 'auth', label: t('identity.page.tabAuth') },
+		{ id: 'ad', label: t('identity.page.tabAD') },
 		{ id: 'ldap', label: t('admin.ldap.tab') },
-		{ id: 'groups', label: 'Groups' },
-	];
+		{ id: 'groups', label: t('identity.page.tabGroups') },
+	]);
 
-	const AUTH_COLUMNS: TableColumn[] = [
-		{ key: 'name', label: 'Method', sortable: false },
-		{ key: 'priority', label: 'Priority', sortable: false },
-		{ key: 'enabled', label: 'Enabled', sortable: false },
-	];
+	const AUTH_COLUMNS = $derived<TableColumn[]>([
+		{ key: 'name', label: t('identity.page.colMethod'), sortable: false },
+		{ key: 'priority', label: t('identity.page.colPriority'), sortable: false },
+		{ key: 'enabled', label: t('identity.page.colEnabled'), sortable: false },
+	]);
 
-	const CONFLICT_COLUMNS: TableColumn[] = [
-		{ key: 'email', label: 'User', sortable: false },
-		{ key: 'field', label: 'Field', sortable: false },
-		{ key: 'local', label: 'Local', sortable: false },
-		{ key: 'remote', label: 'AD', sortable: false },
+	const CONFLICT_COLUMNS = $derived<TableColumn[]>([
+		{ key: 'email', label: t('identity.page.colUser'), sortable: false },
+		{ key: 'field', label: t('identity.page.colField'), sortable: false },
+		{ key: 'local', label: t('identity.page.colLocal'), sortable: false },
+		{ key: 'remote', label: t('identity.page.colAD'), sortable: false },
 		{ key: 'actions', label: '', sortable: false },
-	];
+	]);
 
-	const LDAP_PREVIEW_COLUMNS: TableColumn[] = [
+	const LDAP_PREVIEW_COLUMNS = $derived<TableColumn[]>([
 		{ key: 'email', label: t('admin.ldap.preview_col_email'), sortable: false },
 		{ key: 'displayName', label: t('admin.ldap.preview_col_name'), sortable: false },
 		{ key: 'action', label: t('admin.ldap.preview_col_action'), sortable: false },
 		{ key: 'reason', label: t('admin.ldap.preview_col_reason'), sortable: false },
-	];
+	]);
 
-	const LDAP_LOG_COLUMNS: TableColumn[] = [
+	const LDAP_LOG_COLUMNS = $derived<TableColumn[]>([
 		{ key: 'when', label: t('admin.ldap.log_col_when'), sortable: false },
 		{ key: 'checked', label: t('admin.ldap.log_col_checked'), sortable: false },
 		{ key: 'created', label: t('admin.ldap.log_col_created'), sortable: false },
@@ -282,58 +473,76 @@
 		{ key: 'disabled', label: t('admin.ldap.log_col_disabled'), sortable: false },
 		{ key: 'skipped', label: t('admin.ldap.log_col_skipped'), sortable: false },
 		{ key: 'errors', label: t('admin.ldap.log_col_errors'), sortable: false },
-	];
+	]);
 </script>
 
 <div class="sj-page">
-	<header class="sj-page-head"><div class="sj-page-head-left"><h1>Identity</h1></div></header>
+	<header class="sj-page-head"><div class="sj-page-head-left"><h1>{t('identity.page.title')}</h1></div></header>
 
-	{#if error}<div class="alert alert-danger">{error}</div>{/if}
+	{#if loadError}
+		<div class="alert alert-danger" role="alert">
+			<span>{loadError}</span>
+			<Button variant="secondary" size="sm" onclick={loadAll} disabled={loading}>{t('identity.page.retry')}</Button>
+		</div>
+	{/if}
+	{#if error}
+		<div class="alert alert-danger" role="alert">
+			<span>{error}</span>
+		</div>
+	{/if}
 
-	<Tabs items={tabItems} active={activeTab} onChange={(id: string) => activeTab = id} />
+	<Tabs items={tabItems} active={activeTab} onChange={onTabChange} />
+
+	{#if !canWrite}
+		<div class="alert alert-info" role="status">{t('identity.page.readOnlyPage')}</div>
+	{/if}
 
 	<div style="margin-top:12px">
 	{#if loading}
-		<EmptyState title="Loading…" />
+		<div role="status"><EmptyState title={t('identity.page.loading')} /></div>
 	{:else if activeTab === 'overview'}
 		<IdentityModelConsole headingLevel={2} />
 	{:else if activeTab === 'auth'}
-		<Card title="Authentication methods" flush={true}>
-			{@const rows = authMethods as unknown as Record<string, unknown>[]}
-			<Table columns={AUTH_COLUMNS} rows={rows}>
-				{#snippet cell(row, col)}
-					{@const m = row as unknown as AuthMethod}
-					{#if col.key === 'name'}<span class="sj-bold">{m.name}</span>
-					{:else if col.key === 'priority'}{m.priority}
-					{:else if col.key === 'enabled'}<Switch checked={m.enabled} label="" onchange={() => toggleAuthMethod(m)} disabled={!hasPermission($adminPermissions, 'identity.write')} />
-					{/if}
-				{/snippet}
-			</Table>
+		<Card title={t('identity.page.authMethodsTitle')} flush={true}>
+			{#if authMethods.length === 0}
+				<EmptyState title={t('identity.page.noAuthMethods')} />
+			{:else}
+				{@const rows = authMethods as unknown as Record<string, unknown>[]}
+				<Table columns={AUTH_COLUMNS} rows={rows}>
+					{#snippet cell(row, col)}
+						{@const m = row as unknown as AuthMethod}
+						{#if col.key === 'name'}<span class="sj-bold">{m.name}</span>
+						{:else if col.key === 'priority'}{m.priority}
+						{:else if col.key === 'enabled'}<Switch bind:checked={m.enabled} label="" aria-label={t('identity.page.authSwitchLabel', { name: m.name })} onchange={(e) => toggleAuthMethod(m, e.currentTarget.checked)} disabled={!canWrite || !!authBusy[m.slug]} />
+						{/if}
+					{/snippet}
+				</Table>
+			{/if}
 		</Card>
 
 	{:else if activeTab === 'ad'}
-		<Card title="AD configuration">
+		<Card title={t('identity.page.adConfigTitle')}>
 			{#snippet children()}
 				<div class="sj-ad-grid">
-					<Input label="Domain" id="ad-domain" bind:value={adDomain} placeholder="corp.local" maxlength={253} />
-					<Select label="Sync interval (min)" id="ad-interval" bind:value={adInterval}>
+					<Input label={t('identity.page.domain')} id="ad-domain" bind:value={adDomain} placeholder={t('identity.page.domainPlaceholder')} maxlength={253} disabled={!canWrite} />
+					<Select label={t('identity.page.syncIntervalMin')} id="ad-interval" bind:value={adInterval} disabled={!canWrite}>
 							<option value="5">5</option>
 							<option value="15">15</option>
 							<option value="30">30</option>
 							<option value="60">60</option>
 						</Select>
-					<Input label="Bind DN" id="ad-bind" bind:value={adBindDn} placeholder="CN=svc,CN=Users,DC=corp,DC=local" maxlength={255} />
-					<Input label="Password (encrypted at rest)" id="ad-pwd" type="password" autocomplete="new-password" bind:value={adPassword} placeholder="Leave empty to keep current" />
+					<Input label={t('identity.page.bindDn')} id="ad-bind" bind:value={adBindDn} placeholder={t('identity.page.bindDnPlaceholder')} maxlength={255} disabled={!canWrite} />
+					<Input label={t('identity.page.passwordEncrypted')} id="ad-pwd" type="password" autocomplete="new-password" bind:value={adPassword} placeholder={t('identity.page.passwordPlaceholder')} disabled={!canWrite} />
 				</div>
 				<div class="sj-check-row">
-					<Checkbox bind:checked={adAutoDepts} label="Auto-create departments" />
-					<Checkbox bind:checked={adProxyAliases} label="Sync proxyAddresses as aliases" />
+					<Checkbox bind:checked={adAutoDepts} label={t('identity.page.autoCreateDepts')} disabled={!canWrite} />
+					<Checkbox bind:checked={adProxyAliases} label={t('identity.page.syncProxyAliases')} disabled={!canWrite} />
 				</div>
 				<div class="sj-btn-row">
-					<Button variant="primary" size="sm" onclick={saveADConfig} disabled={saving || !hasPermission($adminPermissions, 'identity.write')}>{saving ? 'Saving…' : 'Save config'}</Button>
-					<Button variant="secondary" size="sm" onclick={testConnection} disabled={testingConn || !hasPermission($adminPermissions, 'identity.write')}>{testingConn ? 'Testing…' : 'Test connection'}</Button>
-					<Button variant="secondary" size="sm" onclick={syncNow} disabled={!hasPermission($adminPermissions, 'identity.write')}>Sync now</Button>
-					{#if testResult}<Badge variant={testResult.ok ? 'success' : 'danger'} label={testResult.msg} />{/if}
+					<Button variant="primary" size="sm" onclick={saveADConfig} disabled={saving || !canWrite}>{saving ? t('identity.page.saving') : t('identity.page.saveConfig')}</Button>
+					<Button variant="secondary" size="sm" onclick={testConnection} disabled={testingConn || !canWrite}>{testingConn ? t('identity.page.testing') : t('identity.page.testConnection')}</Button>
+					<Button variant="secondary" size="sm" onclick={syncNow} disabled={syncingAD || !canWrite}>{t('identity.page.syncNow')}</Button>
+					{#if testResult}<span role="status"><Badge variant={testResult.ok ? 'success' : 'danger'} label={testResult.msg} /></span>{/if}
 				</div>
 			{/snippet}
 		</Card>
@@ -341,40 +550,47 @@
 		{#if adHealth}
 			{@const h = adHealth}
 			<div style="margin-top:12px">
-			<Card title="AD health">
+			<Card title={t('identity.page.adHealthTitle')}>
 				{#snippet children()}
 					<div class="sj-health-row">
 						<span class="sj-health-dot" style="background:{healthColor(h.status)}"></span>
 						{fmtStatus(h.status)}
-						{#if h.lastSync}<span class="sj-muted">Last sync: {fmtDate(h.lastSync)}</span>{/if}
+						{#if h.lastSync}<span class="sj-muted">{t('identity.page.lastSync', { date: fmtDate(h.lastSync) })}</span>{/if}
 					</div>
 					<div class="sj-badge-row">
-						<Badge variant="neutral" label={'Checked: ' + h.checked} />
-						<Badge variant="success" label={'Created: ' + h.created} />
-						<Badge variant="info" label={'Updated: ' + h.updated} />
-						<Badge variant="danger" label={'Disabled: ' + h.disabled} />
-						<Badge variant="warning" label={'Skipped: ' + h.skipped} />
-						{#if h.errors > 0}<Badge variant="danger" label={'Errors: ' + h.errors} />{/if}
+						<Badge variant="neutral" label={t('identity.page.checkedBadge', { count: h.checked })} />
+						<Badge variant="success" label={t('identity.page.createdBadge', { count: h.created })} />
+						<Badge variant="info" label={t('identity.page.updatedBadge', { count: h.updated })} />
+						<Badge variant="danger" label={t('identity.page.disabledBadge', { count: h.disabled })} />
+						<Badge variant="warning" label={t('identity.page.skippedBadge', { count: h.skipped })} />
+						{#if h.errors > 0}<Badge variant="danger" label={t('identity.page.errorsBadge', { count: h.errors })} />{/if}
 					</div>
 					{#if h.pendingConflicts > 0}
 						<button class="sj-link-btn" onclick={() => showConflicts = !showConflicts}>
-							{h.pendingConflicts} pending conflicts {showConflicts ? '▾' : '▸'}
+							{t('identity.page.pendingConflicts', { count: h.pendingConflicts })} {showConflicts ? '▾' : '▸'}
 						</button>
-						{#if showConflicts && conflicts.length > 0}
-							<div class="sj-conflicts">
-								<div class="sj-btn-row"><Button variant="secondary" size="sm" onclick={acceptAllRemote} disabled={!hasPermission($adminPermissions, 'identity.write')}>Accept all remote</Button><Button variant="secondary" size="sm" onclick={keepAllLocal} disabled={!hasPermission($adminPermissions, 'identity.write')}>Keep all local</Button></div>
-								<Table columns={CONFLICT_COLUMNS} rows={conflicts as unknown as Record<string, unknown>[]}>
-									{#snippet cell(row2, col)}
-										{@const c = row2 as unknown as SyncConflict}
-										{#if col.key === 'email'}{c.email}
-										{:else if col.key === 'field'}<code>{c.field}</code>
-										{:else if col.key === 'local'}<span class="sj-ellipsis">{c.localValue}</span>
-										{:else if col.key === 'remote'}<span class="sj-ellipsis">{c.remoteValue}</span>
-										{:else if col.key === 'actions'}<div class="sj-actions"><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'keep_local')} disabled={!hasPermission($adminPermissions, 'identity.write')}>Keep local</Button><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'accept_remote')} disabled={!hasPermission($adminPermissions, 'identity.write')}>Accept AD</Button></div>
-										{/if}
-									{/snippet}
-								</Table>
-							</div>
+						{#if showConflicts}
+							{#if conflictsError}
+								<div class="alert alert-danger" role="alert">
+									<span>{conflictsError}</span>
+									<Button variant="secondary" size="sm" onclick={loadConflicts} disabled={conflictsBusy}>{t('identity.page.retryConflicts')}</Button>
+								</div>
+							{:else if conflicts.length > 0}
+								<div class="sj-conflicts">
+									<div class="sj-btn-row"><Button variant="secondary" size="sm" onclick={() => openBulkConflictConfirmation('accept_remote')} disabled={!canWrite || conflicts.length === 0 || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictBusy || bulkConflictDecision !== null}>{t('identity.page.acceptAllRemote')}</Button><Button variant="secondary" size="sm" onclick={() => openBulkConflictConfirmation('keep_local')} disabled={!canWrite || conflicts.length === 0 || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictBusy || bulkConflictDecision !== null}>{t('identity.page.keepAllLocal')}</Button></div>
+									<Table columns={CONFLICT_COLUMNS} rows={conflicts as unknown as Record<string, unknown>[]}>
+										{#snippet cell(row2, col)}
+											{@const c = row2 as unknown as SyncConflict}
+											{#if col.key === 'email'}{c.email}
+											{:else if col.key === 'field'}<code>{c.field}</code>
+											{:else if col.key === 'local'}<span class="sj-ellipsis">{c.localValue}</span>
+											{:else if col.key === 'remote'}<span class="sj-ellipsis">{c.remoteValue}</span>
+											{:else if col.key === 'actions'}<div class="sj-actions"><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'keep_local')} disabled={!canWrite || conflictsBusy || bulkConflictBusy || bulkConflictDecision !== null || resolvingConflictIds.includes(c.id)}>{t('identity.page.keepLocal')}</Button><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'accept_remote')} disabled={!canWrite || conflictsBusy || bulkConflictBusy || bulkConflictDecision !== null || resolvingConflictIds.includes(c.id)}>{t('identity.page.acceptAd')}</Button></div>
+											{/if}
+										{/snippet}
+									</Table>
+								</div>
+							{/if}
 						{/if}
 					{/if}
 				{/snippet}
@@ -384,10 +600,10 @@
 
 		<div style="margin-top:12px">
 		<Card>
-			<button class="sj-expand-btn" onclick={() => showAdvanced = !showAdvanced}>Attribute mapping {showAdvanced ? '▾' : '▸'}</button>
+			<button class="sj-expand-btn" onclick={() => showAdvanced = !showAdvanced}>{t('identity.page.attributeMapping')} {showAdvanced ? '▾' : '▸'}</button>
 			{#if showAdvanced}
 				<table class="sj-table">
-					<thead><tr><th>AD attribute</th><th>Local field</th></tr></thead>
+					<thead><tr><th>{t('identity.page.adAttribute')}</th><th>{t('identity.page.localField')}</th></tr></thead>
 					<tbody>
 						<tr><td>mail</td><td>email</td></tr><tr><td>displayName</td><td>display_name</td></tr><tr><td>givenName</td><td>first_name</td></tr><tr><td>sn</td><td>last_name</td></tr><tr><td>department</td><td>department_id</td></tr><tr><td>title</td><td>job_title</td></tr><tr><td>telephoneNumber</td><td>phone</td></tr><tr><td>userPrincipalName</td><td>krb5_principal</td></tr>
 					</tbody>
@@ -397,32 +613,32 @@
 		</div>
 
 	{:else if activeTab === 'groups'}
-		<Card title="Group mappings">
+		<Card title={t('identity.page.groupMappingsTitle')}>
 			{#snippet children()}
-				<p class="sj-hint">Map IdP groups to local distribution groups, admin roles, and departments. Applied on every SSO login.</p>
+				<p class="sj-hint">{t('identity.page.groupMappingsHint')}</p>
 				<div class="sj-gm-selects">
-					<div class="form-group" style="flex:1"><label for="gm-type">Provider type</label><select class="sj-input" id="gm-type" bind:value={gmType} onchange={() => gmProvider = ''}><option value="saml">SAML</option><option value="oidc">OIDC</option></select></div>
-					<div class="form-group" style="flex:1"><label for="gm-provider">Provider</label><select class="sj-input" id="gm-provider" bind:value={gmProvider}><option value="">Select…</option>{#each Object.keys(groupMappings[gmType] || {}) as id}<option value={id}>{id}</option>{/each}</select></div>
+					<div class="form-group" style="flex:1"><label for="gm-type">{t('identity.page.providerType')}</label><select class="sj-input" id="gm-type" bind:value={gmType} onchange={() => gmProvider = ''}><option value="saml">SAML</option><option value="oidc">OIDC</option></select></div>
+					<div class="form-group" style="flex:1"><label for="gm-provider">{t('identity.page.provider')}</label><select class="sj-input" id="gm-provider" bind:value={gmProvider}><option value="">{t('identity.page.selectPlaceholder')}</option>{#each Object.keys(groupMappings[gmType] || {}) as id}<option value={id}>{id}</option>{/each}</select></div>
 				</div>
 				{#if gmProvider}
 					{@const mappings = groupMappings[gmType]?.[gmProvider] || []}
 					<table class="sj-table">
-						<thead><tr><th>IdP group</th><th>Dist. group ID</th><th>Admin role</th><th>Dept ID</th><th></th></tr></thead>
+						<thead><tr><th>{t('identity.page.idpGroup')}</th><th>{t('identity.page.distGroupId')}</th><th>{t('identity.page.adminRole')}</th><th>{t('identity.page.deptId')}</th><th></th></tr></thead>
 						<tbody>
 							{#each mappings as gm, i}
 								<tr>
-									<td><input class="sj-input sj-input-sm" type="text" bind:value={gm.idp_group} placeholder="e.g. Engineering" /></td>
-									<td><input class="sj-input sj-input-sm" type="number" bind:value={gm.distribution_group_id} placeholder="Group ID" style="width:100px" /></td>
-									<td><select class="sj-input sj-input-sm" bind:value={gm.admin_role}><option value={null}>None</option><option value="super_admin">Super admin</option><option value="user_admin">User admin</option><option value="read_only">Read only</option><option value="auditor">Auditor</option></select></td>
-									<td><input class="sj-input sj-input-sm" type="number" bind:value={gm.department_id} placeholder="Dept ID" style="width:100px" /></td>
-									<td><Button variant="ghost" size="sm" onclick={() => { const arr = [...groupMappings[gmType][gmProvider]]; arr.splice(i, 1); groupMappings[gmType][gmProvider] = arr; groupMappings = groupMappings; }}>Remove</Button></td>
+									<td><input class="sj-input sj-input-sm" type="text" bind:value={gm.idp_group} placeholder={t('identity.page.idpGroupPlaceholder')} disabled={!canWrite} /></td>
+									<td><input class="sj-input sj-input-sm" type="number" bind:value={gm.distribution_group_id} placeholder={t('identity.page.groupIdPlaceholder')} style="width:100px" disabled={!canWrite} /></td>
+									<td><select class="sj-input sj-input-sm" bind:value={gm.admin_role} disabled={!canWrite}><option value={null}>{t('identity.page.roleNone')}</option><option value="super_admin">{t('identity.page.roleSuperAdmin')}</option><option value="user_admin">{t('identity.page.roleUserAdmin')}</option><option value="read_only">{t('identity.page.roleReadOnly')}</option><option value="auditor">{t('identity.page.roleAuditor')}</option></select></td>
+									<td><input class="sj-input sj-input-sm" type="number" bind:value={gm.department_id} placeholder={t('identity.page.deptIdPlaceholder')} style="width:100px" disabled={!canWrite} /></td>
+									<td><Button variant="ghost" size="sm" onclick={() => { const arr = [...groupMappings[gmType][gmProvider]]; arr.splice(i, 1); groupMappings[gmType][gmProvider] = arr; groupMappings = groupMappings; }} disabled={!canWrite}>{t('identity.page.remove')}</Button></td>
 								</tr>
 							{/each}
 						</tbody>
 					</table>
 					<div class="sj-btn-row">
-						<Button variant="secondary" size="sm" onclick={() => { const arr = [...(groupMappings[gmType]?.[gmProvider] || [])]; arr.push({ idp_group: '', distribution_group_id: null, admin_role: null, department_id: null }); if (!groupMappings[gmType]) groupMappings[gmType] = {}; groupMappings[gmType][gmProvider] = arr; groupMappings = groupMappings; }}>Add mapping</Button>
-						<Button variant="primary" size="sm" onclick={saveGroupMappings} disabled={gmSaving || !hasPermission($adminPermissions, 'identity.write')}>{gmSaving ? 'Saving…' : 'Save'}</Button>
+						<Button variant="secondary" size="sm" onclick={() => { const arr = [...(groupMappings[gmType]?.[gmProvider] || [])]; arr.push({ idp_group: '', distribution_group_id: null, admin_role: null, department_id: null }); if (!groupMappings[gmType]) groupMappings[gmType] = {}; groupMappings[gmType][gmProvider] = arr; groupMappings = groupMappings; }} disabled={!canWrite}>{t('identity.page.addMapping')}</Button>
+						<Button variant="primary" size="sm" onclick={saveGroupMappings} disabled={gmSaving || !canWrite}>{gmSaving ? t('identity.page.saving') : t('identity.page.save')}</Button>
 					</div>
 				{/if}
 			{/snippet}
@@ -431,13 +647,13 @@
 		<Card title={t('admin.ldap.tab')}>
 			{#snippet children()}
 				<div class="sj-ad-grid">
-					<Input label={t('admin.ldap.host')} id="ldap-host" bind:value={ldapHost} placeholder="ldap.corp.local" maxlength={253} />
-					<Input label={t('admin.ldap.port')} id="ldap-port" bind:value={ldapPort} placeholder="636" maxlength={5} />
-					<Input label={t('admin.ldap.bind_dn')} id="ldap-bind" bind:value={ldapBindDn} placeholder="cn=svc,dc=corp,dc=local" maxlength={255} />
-					<Input label={t('admin.ldap.password')} id="ldap-pwd" type="password" autocomplete="new-password" bind:value={ldapPassword} placeholder={t('admin.ldap.password_placeholder')} />
-					<Input label={t('admin.ldap.base_dn')} id="ldap-basedn" bind:value={ldapBaseDn} placeholder="dc=corp,dc=local" maxlength={255} />
-					<Input label={t('admin.ldap.filter')} id="ldap-filter" bind:value={ldapFilter} placeholder="(objectClass=person)" maxlength={500} />
-					<Select label={t('admin.ldap.interval')} id="ldap-interval" bind:value={ldapInterval}>
+					<Input label={t('admin.ldap.host')} id="ldap-host" bind:value={ldapHost} placeholder="ldap.corp.local" maxlength={253} oninput={invalidateLDAPPreview} disabled={!canWrite} />
+					<Input label={t('admin.ldap.port')} id="ldap-port" bind:value={ldapPort} placeholder="636" maxlength={5} oninput={invalidateLDAPPreview} disabled={!canWrite} />
+					<Input label={t('admin.ldap.bind_dn')} id="ldap-bind" bind:value={ldapBindDn} placeholder="cn=svc,dc=corp,dc=local" maxlength={255} oninput={invalidateLDAPPreview} disabled={!canWrite} />
+					<Input label={t('admin.ldap.password')} id="ldap-pwd" type="password" autocomplete="new-password" bind:value={ldapPassword} placeholder={t('admin.ldap.password_placeholder')} oninput={invalidateLDAPPreview} disabled={!canWrite} />
+					<Input label={t('admin.ldap.base_dn')} id="ldap-basedn" bind:value={ldapBaseDn} placeholder="dc=corp,dc=local" maxlength={255} oninput={invalidateLDAPPreview} disabled={!canWrite} />
+					<Input label={t('admin.ldap.filter')} id="ldap-filter" bind:value={ldapFilter} placeholder="(objectClass=person)" maxlength={500} oninput={invalidateLDAPPreview} disabled={!canWrite} />
+					<Select label={t('admin.ldap.interval')} id="ldap-interval" bind:value={ldapInterval} onchange={invalidateLDAPPreview} disabled={!canWrite}>
 						<option value="5">5</option>
 						<option value="15">15</option>
 						<option value="30">30</option>
@@ -445,18 +661,18 @@
 					</Select>
 				</div>
 				<div class="sj-check-row">
-					<Checkbox bind:checked={ldapTLS} label={t('admin.ldap.tls')} />
-					<Checkbox bind:checked={ldapAutoDepts} label={t('admin.ldap.auto_depts')} />
+					<Checkbox bind:checked={ldapTLS} label={t('admin.ldap.tls')} onchange={invalidateLDAPPreview} disabled={!canWrite} />
+					<Checkbox bind:checked={ldapAutoDepts} label={t('admin.ldap.auto_depts')} onchange={invalidateLDAPPreview} disabled={!canWrite} />
 				</div>
 				<div class="sj-btn-row">
-					<Button variant="primary" size="sm" onclick={() => saveLDAPConfig()} disabled={ldapSaving || !hasPermission($adminPermissions, 'identity.write')}>{ldapSaving ? t('common.loading') : t('admin.ldap.save')}</Button>
-					<Button variant="secondary" size="sm" onclick={testLDAPConnection} disabled={ldapTesting || !hasPermission($adminPermissions, 'identity.write')}>{ldapTesting ? t('admin.ldap.testing') : t('admin.ldap.test')}</Button>
-					<Button variant="secondary" size="sm" onclick={previewLDAP} disabled={ldapPreviewing || !hasPermission($adminPermissions, 'identity.write')}>{ldapPreviewing ? t('admin.ldap.previewing') : t('admin.ldap.preview_cta')}</Button>
-					<Button variant="secondary" size="sm" onclick={syncLDAPNow} disabled={!hasPermission($adminPermissions, 'identity.write')}>{t('admin.ldap.sync_now')}</Button>
-					{#if ldapTestResult}<Badge variant={ldapTestResult.ok ? 'success' : 'danger'} label={ldapTestResult.msg} />{/if}
+					<Button variant="primary" size="sm" onclick={() => saveLDAPConfig()} disabled={ldapSaving || !canWrite}>{ldapSaving ? t('common.loading') : t('admin.ldap.save')}</Button>
+					<Button variant="secondary" size="sm" onclick={testLDAPConnection} disabled={ldapTesting || !canWrite}>{ldapTesting ? t('admin.ldap.testing') : t('admin.ldap.test')}</Button>
+					<Button variant="secondary" size="sm" onclick={previewLDAP} disabled={ldapPreviewing || !canWrite}>{ldapPreviewing ? t('admin.ldap.previewing') : t('admin.ldap.preview_cta')}</Button>
+					<Button variant="secondary" size="sm" onclick={syncLDAPNow} disabled={syncingLDAP || !canWrite}>{t('admin.ldap.sync_now')}</Button>
+					{#if ldapTestResult}<span role="status"><Badge variant={ldapTestResult.ok ? 'success' : 'danger'} label={ldapTestResult.msg} /></span>{/if}
 				</div>
 				<div class="sj-btn-row">
-					<Switch bind:checked={ldapEnabled} label={t('admin.ldap.enable')} onchange={(e) => onLDAPEnableChange(e.currentTarget.checked)} disabled={!hasPermission($adminPermissions, 'identity.write')} />
+					<Switch bind:checked={ldapEnabled} label={t('admin.ldap.enable')} onchange={(e) => onLDAPEnableChange(e.currentTarget.checked)} disabled={!canWrite || ldapSaving || ldapToggleBusy || ldapEnableConfirmOpen} />
 				</div>
 			{/snippet}
 		</Card>
@@ -476,7 +692,7 @@
 								{#if col.key === 'email'}{p.email}
 								{:else if col.key === 'displayName'}{p.displayName}
 								{:else if col.key === 'action'}<Badge variant={ldapActionVariant(p.action)} label={ldapActionLabel(p.action)} />
-								{:else if col.key === 'reason'}<span class="sj-muted">{p.reason ?? '—'}</span>
+								{:else if col.key === 'reason'}<span class="sj-muted">{p.reason ?? t('identity.page.reasonFallback')}</span>
 								{/if}
 							{/snippet}
 						</Table>
@@ -494,15 +710,15 @@
 					<div class="sj-health-row">
 						<span class="sj-health-dot" style="background:{healthColor(lh.status)}"></span>
 						{fmtStatus(lh.status)}
-						{#if lh.lastSync}<span class="sj-muted">Last sync: {fmtDate(lh.lastSync)}</span>{/if}
+						{#if lh.lastSync}<span class="sj-muted">{t('identity.page.lastSync', { date: fmtDate(lh.lastSync) })}</span>{/if}
 					</div>
 					<div class="sj-badge-row">
-						<Badge variant="neutral" label={'Checked: ' + lh.checked} />
-						<Badge variant="success" label={'Created: ' + lh.created} />
-						<Badge variant="info" label={'Updated: ' + lh.updated} />
-						<Badge variant="danger" label={'Disabled: ' + lh.disabled} />
-						<Badge variant="warning" label={'Skipped: ' + lh.skipped} />
-						{#if lh.errors > 0}<Badge variant="danger" label={'Errors: ' + lh.errors} />{/if}
+						<Badge variant="neutral" label={t('identity.page.checkedBadge', { count: lh.checked })} />
+						<Badge variant="success" label={t('identity.page.createdBadge', { count: lh.created })} />
+						<Badge variant="info" label={t('identity.page.updatedBadge', { count: lh.updated })} />
+						<Badge variant="danger" label={t('identity.page.disabledBadge', { count: lh.disabled })} />
+						<Badge variant="warning" label={t('identity.page.skippedBadge', { count: lh.skipped })} />
+						{#if lh.errors > 0}<Badge variant="danger" label={t('identity.page.errorsBadge', { count: lh.errors })} />{/if}
 					</div>
 				{/snippet}
 			</Card>
@@ -512,7 +728,12 @@
 		<div style="margin-top:12px">
 		<Card title={t('admin.ldap.sync_log_title')} flush={true}>
 			{#snippet children()}
-				{#if ldapSyncLog.length === 0}
+				{#if ldapLogError}
+					<div class="alert alert-danger" role="alert">
+						<span>{ldapLogError}</span>
+						<Button variant="secondary" size="sm" onclick={loadLDAPSyncLog} disabled={ldapLogBusy}>{t('identity.page.retrySyncLog')}</Button>
+					</div>
+				{:else if ldapSyncLog.length === 0}
 					<EmptyState title={t('admin.ldap.empty_log')} />
 				{:else}
 					<Table columns={LDAP_LOG_COLUMNS} rows={ldapSyncLog as unknown as Record<string, unknown>[]}>
@@ -543,13 +764,13 @@
 
 {#if gmReasonPromptOpen}
 	<!-- ponytail: reason prompt only when policy requires it for 'identity' area -->
-	<Dialog open={gmReasonPromptOpen} title="Reason for change" onClose={onGmReasonCancel}>
+	<Dialog open={gmReasonPromptOpen} title={t('identity.page.reasonForChange')} onClose={onGmReasonCancel}>
 		{#snippet children()}
 			<ReasonPrompt
 				area="identity"
 				onSubmit={onGmReasonSubmit}
 				onCancel={onGmReasonCancel}
-				submitLabel="Save"
+				submitLabel={t('identity.page.save')}
 			/>
 		{/snippet}
 	</Dialog>
@@ -561,9 +782,54 @@
 	<Dialog open={ldapEnableConfirmOpen} title={t('admin.ldap.enable_confirm_title')} onClose={cancelLDAPEnable}>
 		{#snippet children()}
 			<p>{t('admin.ldap.enable_confirm_body')}</p>
+			{#if ldapEnableError}<div class="alert alert-danger" role="alert">{ldapEnableError}</div>{/if}
 			<div class="sj-btn-row">
-				<Button variant="secondary" size="sm" onclick={cancelLDAPEnable}>{t('common.cancel')}</Button>
-				<Button variant="primary" size="sm" onclick={confirmLDAPEnable}>{t('admin.ldap.enable')}</Button>
+				<Button variant="secondary" size="sm" onclick={cancelLDAPEnable} disabled={ldapSaving}>{t('common.cancel')}</Button>
+				<Button variant="primary" size="sm" onclick={confirmLDAPEnable} disabled={ldapSaving}>{t('admin.ldap.enable')}</Button>
+			</div>
+		{/snippet}
+	</Dialog>
+{/if}
+
+{#if bulkConflictDecision}
+	{@const direction = bulkConflictDecision}
+	<Dialog
+		open={true}
+		title={direction === 'accept_remote' ? t('identity.page.bulkAcceptTitle') : t('identity.page.bulkKeepTitle')}
+		onClose={bulkConflictBusy ? undefined : closeBulkConflictConfirmation}
+	>
+		{#snippet children()}
+			<div class="sj-bulk-conflict">
+				<p>
+					<strong>{t('identity.page.directionLabel')}</strong>
+					{#if direction === 'accept_remote'}
+						{t('identity.page.bulkAcceptDirection')}
+					{:else}
+						{t('identity.page.bulkKeepDirection')}
+					{/if}
+				</p>
+				<p>
+					<strong>{t('identity.page.bulkAffectedRange')}</strong> {t('identity.page.bulkRangeDetails', { count: bulkConflictSnapshot.length })}
+				</p>
+				<ul class="sj-bulk-list">
+					{#each bulkConflictSnapshot as conflict (conflict.id)}
+						<li>
+							<strong>{conflict.email}</strong> · <code>{conflict.field}</code>
+							<dl>
+								<div><dt>{t('identity.page.localCurrent')}</dt><dd>{conflict.localValue}</dd></div>
+								<div><dt>{t('identity.page.remoteAD')}</dt><dd>{conflict.remoteValue}</dd></div>
+							</dl>
+						</li>
+					{/each}
+				</ul>
+				{#if bulkConflictStale}<div class="alert alert-danger" role="alert">{t('identity.page.bulkConflictsStale')}</div>{/if}
+				{#if bulkConflictError}<div class="alert alert-danger" role="alert">{bulkConflictError}</div>{/if}
+				<div class="sj-btn-row">
+					<Button variant="secondary" size="sm" onclick={closeBulkConflictConfirmation} disabled={bulkConflictBusy}>{t('identity.page.cancel')}</Button>
+					<Button variant="primary" size="sm" onclick={confirmBulkConflictDecision} disabled={bulkConflictBusy || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictStale || bulkConflictSnapshot.length === 0}>
+						{bulkConflictBusy ? t('identity.page.applying') : direction === 'accept_remote' ? t('identity.page.bulkAcceptButton') : t('identity.page.bulkKeepButton')}
+					</Button>
+				</div>
 			</div>
 		{/snippet}
 	</Dialog>
@@ -598,6 +864,14 @@
 	.sj-input-sm { height: var(--control-height-sm); font-size: var(--text-xs); }
 	.form-group label { display: block; font-size: var(--text-sm); font-weight: 500; margin-bottom: 4px; color: var(--text-primary); }
 	.form-group select.sj-input { appearance: auto; }
-	.alert { padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; font-size: var(--text-sm); }
+	.alert { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: 8px 12px; border-radius: var(--radius-sm); margin-bottom: 12px; font-size: var(--text-sm); }
 	.alert-danger { background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-fg); }
+	.alert-info { background: var(--info-bg); color: var(--info-fg); border: 1px solid var(--info-solid); }
+	.sj-bulk-conflict p { margin: 0 0 var(--space-2); }
+	.sj-bulk-list { list-style: none; padding: 0; margin: 0 0 var(--space-3); display: grid; gap: var(--space-2); max-height: 46vh; overflow: auto; }
+	.sj-bulk-list li { padding: var(--space-2); border: 1px solid var(--border-default); border-radius: var(--radius-sm); }
+	.sj-bulk-list dl { margin: var(--space-1) 0 0; display: grid; gap: var(--space-1); }
+	.sj-bulk-list dl > div { display: grid; grid-template-columns: minmax(90px, 120px) 1fr; gap: var(--space-2); }
+	.sj-bulk-list dt { color: var(--text-caption); }
+	.sj-bulk-list dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 </style>
