@@ -949,6 +949,43 @@ describe('preflight — target, markers and nesting', () => {
 		}
 	});
 
+	it('fails closed when path and canonicalPath contradict each other with reparsePoint false', () => {
+		const contradictions = [
+			{ path: 'C:\\Users\\ada\\A', canonicalPath: 'C:\\Users\\ada\\B' },
+			{ path: 'C:\\Users\\ada\\A', canonicalPath: 'D:\\Users\\ada\\A' },
+		];
+		for (const { path, canonicalPath } of contradictions) {
+			const decision = preflightRootSelection(
+				makeRequest({
+					nodes: [file(1, 'ok.txt', null, { sizeBytes: 5 })],
+					target: makeTarget({ path, canonicalPath, reparsePoint: false }),
+				}),
+			);
+			expect(decision.ok, `${path} vs ${canonicalPath}`).toBe(false);
+			expect(codes(decision), `${path} vs ${canonicalPath}`).toContain('target-path-unresolved');
+			expect(decision.downloads).toEqual([]);
+			expect(decision.marker).toBeNull();
+			expect(decision.existingDataPreserved).toBe(true);
+		}
+	});
+
+	it('accepts equivalent path and canonicalPath representations', () => {
+		const representations: [string, string][] = [
+			['\\\\?\\C:\\Users\\ada\\SetjoinSync\\Space7', 'c:/Users/ada/SetjoinSync/Space7/'],
+			['C:\\USERS\\ADA\\setjoinsync\\space7\\.', '\\\\?\\c:\\Users\\ada\\SetjoinSync\\Space7'],
+			['C:\\Users\\ada\\SetjoinSync\\..\\SetjoinSync\\Space7', 'C:\\Users\\ada\\SetjoinSync\\Space7\\'],
+			['C:/Users/ada/./SetjoinSync/Space7/', '\\\\?\\C:\\Users\\ada\\SetjoinSync\\Space7'],
+		];
+		for (const [path, canonicalPath] of representations) {
+			const decision = preflightRootSelection(
+				makeRequest({ nodes: [], target: makeTarget({ path, canonicalPath }) }),
+			);
+			expect(decision.ok, `${path} vs ${canonicalPath}`).toBe(true);
+			expect(codes(decision), `${path} vs ${canonicalPath}`).not.toContain('target-path-unresolved');
+			expect(decision.targetPath, `${path} vs ${canonicalPath}`).toBe(TARGET);
+		}
+	});
+
 	it('rejects malformed registry/policy path entries instead of ignoring them', () => {
 		const invalidKnown = preflightRootSelection(
 			makeRequest({ knownRoots: [{ managerId: MANAGER, binding: makeBinding(), path: 'relative\\root' }] }),

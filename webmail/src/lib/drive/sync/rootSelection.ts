@@ -814,6 +814,16 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 				addBlocker('target-path-invalid', `resolved target is not an absolute Windows path: ${formatUntrustedValue(canonicalTargetRaw)}`);
 			}
 		}
+		// The probe observed `path` and `canonicalPath` independently; both must
+		// name the same location. `reparsePoint === false` excludes symlinks and
+		// junctions, so native probes must supply the expanded long path for
+		// both fields (including 8.3 short names), which normalize to one key.
+		if (canonicalSelected !== null && targetPath !== null && windowsPathRelation(canonicalSelected, targetPath) !== 'same') {
+			addBlocker(
+				'target-path-unresolved',
+				`selected target ${formatUntrustedValue(request.target.path)} and resolved canonical path ${formatUntrustedValue(canonicalTargetRaw)} refer to different locations`,
+			);
+		}
 	} else {
 		addBlocker('target-path-invalid', 'no target directory observation was supplied');
 	}
