@@ -28,6 +28,8 @@
 		federated?: boolean;
 		/** Optional custom trigger content (e.g. an Avatar). Defaults to the name text. */
 		trigger?: Snippet;
+		/** Tabindex for the trigger button; -1 removes overscan row triggers from Tab order. */
+		triggerTabIndex?: 0 | -1;
 	}
 	let {
 		email,
@@ -36,6 +38,7 @@
 		external = false,
 		federated = false,
 		trigger,
+		triggerTabIndex = 0,
 	}: Props = $props();
 
 	let open = $state(false);
@@ -130,6 +133,7 @@
 	<button
 		bind:this={triggerEl}
 		type="button"
+		tabindex={triggerTabIndex}
 		class="sj-person-card__trigger"
 		onclick={toggle}
 		aria-haspopup="dialog"

@@ -1,4 +1,4 @@
-import type { JmapSession, Mailbox } from '$lib/types/jmap';
+import type { Mailbox } from '$lib/types/jmap';
 import { stripLocationTags } from '$lib/stores/tagHelpers';
 
 export type NotificationCommand =
@@ -64,8 +64,7 @@ function exactMethod(
 			response.length === 3 &&
 			response[0] === methodName &&
 			response[2] === callId &&
-			response[1] !== null &&
-			typeof response[1] === 'object',
+			isRecord(response[1]),
 	);
 	return matches.length === 1 ? matches[0][1] : null;
 }
@@ -147,6 +146,38 @@ async function focusSafely(
 	}
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNonemptyId(value: unknown): value is string {
+	return typeof value === 'string' && value.length > 0 && value === value.trim();
+}
+
+function validateSession(sessionBody: Record<string, unknown>, origin: string): { accountId: string; apiUrl: URL } | null {
+	const { accounts, primaryAccounts } = sessionBody;
+	if (!isRecord(primaryAccounts) || !isRecord(accounts)) return null;
+	const accountId = primaryAccounts['urn:ietf:params:jmap:mail'];
+	if (!isNonemptyId(accountId) || !/^[1-9]\d*$/.test(accountId) ||
+		accountId.length > 19 || (accountId.length === 19 && accountId > '9223372036854775807')) return null;
+	if (!Object.hasOwn(accounts, accountId) || !isRecord(accounts[accountId])) return null;
+	const target = accounts[accountId];
+	const targetCapabilities = target.accountCapabilities;
+	if (target.isPersonal !== true || target.isReadOnly !== false || !isRecord(targetCapabilities)) return null;
+	if (!isRecord(targetCapabilities['urn:ietf:params:jmap:mail'])) return null;
+	const apiUrlValue = sessionBody.apiUrl;
+	if (apiUrlValue !== '/jmap' && apiUrlValue !== origin + '/jmap') return null;
+	let apiUrl: URL;
+	try {
+		apiUrl = new URL(apiUrlValue, origin);
+	} catch {
+		return null;
+	}
+	if (apiUrl.origin !== origin || apiUrl.username !== '' || apiUrl.password !== '' ||
+		apiUrl.pathname !== '/jmap' || apiUrl.search !== '' || apiUrl.hash !== '') return null;
+	return { accountId, apiUrl };
+}
+
 async function archiveViaJmap(
 	messageId: string,
 	fetchPort: NotificationFetchPort,
@@ -154,24 +185,23 @@ async function archiveViaJmap(
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
 	let sessionResponse: Response;
 	try {
-		sessionResponse = await fetchPort('/jmap/session');
+		sessionResponse = await fetchPort(new URL('/.well-known/jmap', origin).href, { method: 'GET', cache: 'no-store', redirect: 'error' });
 	} catch {
 		return { ok: false, reason: 'session-request-failed' };
 	}
-	if (!sessionResponse.ok) return { ok: false, reason: 'session-request-failed' };
-
+	if (sessionResponse.status !== 200 || sessionResponse.redirected) return { ok: false, reason: 'session-request-failed' };
 	const sessionBody = await readJsonObject(sessionResponse);
 	if (!sessionBody) return { ok: false, reason: 'invalid-session-json' };
-	const session = sessionBody as unknown as JmapSession;
-	const accountId = session.primaryAccounts?.['urn:ietf:params:jmap:mail'];
-	const apiUrl = safeTarget(session.apiUrl, origin);
-	if (!accountId || !apiUrl) return { ok: false, reason: 'invalid-session' };
+	const target = validateSession(sessionBody, origin);
+	if (!target) return { ok: false, reason: 'invalid-session' };
+	const { accountId, apiUrl } = target;
 
 	let getResponse: Response;
 	try {
 		getResponse = await fetchPort(apiUrl.href, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
+			redirect: 'error',
 			body: JSON.stringify({
 				using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
 				methodCalls: [
@@ -183,35 +213,55 @@ async function archiveViaJmap(
 	} catch {
 		return { ok: false, reason: 'mail-state-request-failed' };
 	}
-	if (!getResponse.ok) return { ok: false, reason: 'mail-state-request-failed' };
+	if (getResponse.status !== 200 || getResponse.redirected) return { ok: false, reason: 'mail-state-request-failed' };
 	const getBody = await readJsonObject(getResponse);
 	if (!getBody) return { ok: false, reason: 'invalid-mail-state-json' };
+	if (!Array.isArray(getBody.methodResponses) || getBody.methodResponses.length !== 2) return { ok: false, reason: 'invalid-mail-state-response' };
 	const emailResponse = exactMethod(getBody.methodResponses, 'Email/get', 'email');
 	const mailboxResponse = exactMethod(getBody.methodResponses, 'Mailbox/get', 'mailboxes');
-	if (!emailResponse || !mailboxResponse) return { ok: false, reason: 'invalid-mail-state-response' };
-
+	if (!emailResponse || !mailboxResponse || emailResponse.accountId !== accountId || mailboxResponse.accountId !== accountId) return { ok: false, reason: 'invalid-mail-state-response' };
 	const emails = emailResponse.list;
 	const mailboxes = mailboxResponse.list;
-	if (!Array.isArray(emails) || !Array.isArray(mailboxes)) {
-		return { ok: false, reason: 'invalid-mail-state-response' };
+	if (!Array.isArray(emails) || !Array.isArray(mailboxes)) return { ok: false, reason: 'invalid-mail-state-response' };
+	const mailboxIds = new Set<string>();
+	let inboxId: string | null = null;
+	for (const mailbox of mailboxes) {
+		if (!isRecord(mailbox)) return { ok: false, reason: 'invalid-mail-state-response' };
+		const id = mailbox.id;
+		const role = mailbox.role;
+		if (!isNonemptyId(id) || (role !== null && !isNonemptyId(role)) || mailboxIds.has(id)) return { ok: false, reason: 'invalid-mail-state-response' };
+		mailboxIds.add(id);
+		if (role === 'inbox') {
+			if (inboxId !== null) return { ok: false, reason: 'invalid-mail-state-response' };
+			inboxId = id;
+		}
 	}
-	const email = emails.find(
-		(candidate): candidate is { id: string; mailboxIds: Record<string, boolean> } =>
-			candidate !== null && typeof candidate === 'object' && candidate.id === messageId,
-	);
-	if (!email || !email.mailboxIds || typeof email.mailboxIds !== 'object') {
-		return { ok: false, reason: 'message-not-found' };
-	}
-	const inboxId = (mailboxes as Mailbox[]).find((mailbox) => mailbox.role === 'inbox')?.id;
 	if (!inboxId) return { ok: false, reason: 'inbox-not-found' };
-	const nextMailboxIds = stripLocationTags(email.mailboxIds, mailboxes as Mailbox[]);
-	if (!email.mailboxIds[inboxId]) return { ok: true };
+	if (!emails.length) return { ok: false, reason: 'message-not-found' };
+	if (emails.length !== 1) return { ok: false, reason: 'invalid-mail-state-response' };
+	const email = emails[0];
+	if (!isRecord(email)) return { ok: false, reason: 'invalid-mail-state-response' };
+	const emailId = email.id;
+	const rawMailboxIds = email.mailboxIds;
+	const keywords = email.keywords;
+	if (emailId !== messageId || !isRecord(rawMailboxIds) || !isRecord(keywords)) return { ok: false, reason: 'invalid-mail-state-response' };
+	const emailMailboxIds: Record<string, boolean> = Object.create(null);
+	for (const [id, member] of Object.entries(rawMailboxIds)) {
+		if (member !== true || !mailboxIds.has(id)) return { ok: false, reason: 'invalid-mail-state-response' };
+		emailMailboxIds[id] = true;
+	}
+	for (const [keyword, enabled] of Object.entries(keywords)) {
+		if (keyword.trim().length === 0 || enabled !== true) return { ok: false, reason: 'invalid-mail-state-response' };
+	}
+	if (!Object.hasOwn(emailMailboxIds, inboxId)) return { ok: true };
+	const nextMailboxIds = stripLocationTags(emailMailboxIds, mailboxes as Mailbox[]);
 
 	let setResponse: Response;
 	try {
 		setResponse = await fetchPort(apiUrl.href, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
+			redirect: 'error',
 			body: JSON.stringify({
 				using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail'],
 				methodCalls: [['Email/set', { accountId, update: { [messageId]: { mailboxIds: nextMailboxIds } } }, 'set']],
@@ -220,27 +270,23 @@ async function archiveViaJmap(
 	} catch {
 		return { ok: false, reason: 'archive-request-failed' };
 	}
-	if (!setResponse.ok) return { ok: false, reason: 'archive-request-failed' };
+	if (setResponse.status !== 200 || setResponse.redirected) return { ok: false, reason: 'archive-request-failed' };
 	const setBody = await readJsonObject(setResponse);
 	if (!setBody) return { ok: false, reason: 'invalid-archive-json' };
+	if (!Array.isArray(setBody.methodResponses) || setBody.methodResponses.length !== 1) return { ok: false, reason: 'invalid-archive-response' };
 	const result = exactMethod(setBody.methodResponses, 'Email/set', 'set');
-	if (!result) return { ok: false, reason: 'invalid-archive-response' };
-	const notUpdated = result.notUpdated;
-	if (
-		notUpdated !== null &&
-		typeof notUpdated === 'object' &&
-		Object.prototype.hasOwnProperty.call(notUpdated, messageId)
-	) {
-		return { ok: false, reason: 'archive-not-updated' };
+	if (!result || result.accountId !== accountId || result.type !== undefined) return { ok: false, reason: 'invalid-archive-response' };
+	if (result.notUpdated != null) {
+		const notUpdated = result.notUpdated;
+		if (!isRecord(notUpdated)) return { ok: false, reason: 'invalid-archive-response' };
+		for (const [id, failure] of Object.entries(notUpdated)) {
+			if (id !== messageId || !isRecord(failure) || !isNonemptyId(failure.type)) return { ok: false, reason: 'invalid-archive-response' };
+		}
+		if (Object.hasOwn(notUpdated, messageId)) return { ok: false, reason: 'archive-not-updated' };
 	}
 	const updated = result.updated;
-	if (
-		updated === null ||
-		typeof updated !== 'object' ||
-		!Object.prototype.hasOwnProperty.call(updated, messageId)
-	) {
-		return { ok: false, reason: 'archive-not-confirmed' };
-	}
+	if (!isRecord(updated)) return { ok: false, reason: 'invalid-archive-response' };
+	if (Object.keys(updated).length !== 1 || !Object.hasOwn(updated, messageId) || updated[messageId] !== null) return { ok: false, reason: 'archive-not-confirmed' };
 	return { ok: true };
 }
 

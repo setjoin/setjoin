@@ -1,11 +1,13 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { onMount, tick, untrack } from 'svelte';
+	import { adminConsoles, adminPermissions, authGeneration, hasPermission } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import { adminFetch } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
-	import { t, locale } from '$lib/i18n';
+	import { t, locale, formatNumber } from '$lib/i18n';
 	import { Card, Table, Badge, Button, EmptyState, Spinner, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 
@@ -29,6 +31,19 @@
 	}
 
 	type QueueId = 'journal' | 'outbound' | 'scheduled';
+	type StatusFilter = 'attention' | 'all';
+
+	const PAGE_SIZE = 100;
+	const MAX_OFFSET = 1_000_000;
+	// Mirrors the backend jobs DB gate (`jobs_db::MAIL_CONSOLE`): any one of
+	// these permissions authorizes the read routes, not only `queue.read`.
+	const MAIL_CONSOLE_READ_PERMISSIONS = [
+		'domains.read',
+		'queue.read',
+		'reports.read',
+		'mail.pipeline',
+		'mail.security'
+	] as const;
 
 	// Per-section reactive state — never a single global `loading` (D2).
 	interface QueueState {
@@ -43,12 +58,29 @@
 		loadedAt: number | null;
 		/** false = attention-only (default), true = show all (D1). */
 		showAll: boolean;
+		/** Offset of the currently loaded page. */
+		offset: number;
+		/** Applied status that produced the current summary + rows snapshot. */
+		appliedStatus: StatusFilter;
+		/** Per-queue request receipt so stale responses cannot overwrite newer state. */
+		loadSeq: number;
 	}
 
 	const QUEUE_IDS: QueueId[] = ['journal', 'outbound', 'scheduled'];
 
 	function freshState(): QueueState {
-		return { summary: null, rows: [], loading: false, error: '', stale: false, loadedAt: null, showAll: false };
+		return {
+			summary: null,
+			rows: [],
+			loading: false,
+			error: '',
+			stale: false,
+			loadedAt: null,
+			showAll: false,
+			offset: 0,
+			appliedStatus: 'attention',
+			loadSeq: 0
+		};
 	}
 
 	let q = $state<Record<QueueId, QueueState>>({
@@ -67,6 +99,18 @@
 	let confirming = $state<Set<string>>(new Set());
 	let retrying = $state<Set<string>>(new Set());
 
+	// Disclosure state for abbreviated job labels and error bodies.
+	const expandedDetails = new SvelteSet<string>();
+
+	function detailKey(queueId: QueueId, rowId: string, field: 'item' | 'error'): string {
+		return `${queueId}-${rowId}-${field}`;
+	}
+
+	function toggleDetail(key: string) {
+		if (expandedDetails.has(key)) expandedDetails.delete(key);
+		else expandedDetails.add(key);
+	}
+
 	// Reduced-motion: gate the row-exit animation (D6 Pass 6).
 	let reduceMotion = $state(false);
 
@@ -74,9 +118,26 @@
 	let now = $state(Date.now());
 
 	const canWrite = $derived(hasPermission($adminPermissions, 'queue.write'));
+	const canRead = $derived(
+		$adminConsoles.includes('mail') &&
+			MAIL_CONSOLE_READ_PERMISSIONS.some((perm) => hasPermission($adminPermissions, perm))
+	);
+	// Identity/generation/authority key. Any change retires the previous snapshot
+	// and reads again, while a loss of read access clears the page explicitly.
+	const readKey = $derived(
+		[
+			$authGeneration,
+			$jmapSession?.username ?? '',
+			$adminConsoles.join(','),
+			$adminPermissions.join(',')
+		].join('|')
+	);
 
-	// Columns are locale-reactive via the {#key $locale} layout wrap; reference
-	// $locale so the labels recompute on a language switch.
+	let mounted = $state(false);
+	let activeReadKey = '';
+	let allSeq = 0;
+
+	// Columns are locale-reactive through t()'s rune reads; no root keyed remount.
 	const COLUMNS = $derived.by<TableColumn[]>(() => {
 		void $locale;
 		return [
@@ -95,35 +156,126 @@
 	}
 
 	onMount(() => {
-		void loadAll();
+		mounted = true;
 		const id = setInterval(() => (now = Date.now()), 30_000);
 		if (typeof window !== 'undefined' && window.matchMedia) {
 			reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 		}
-		return () => clearInterval(id);
+		return () => {
+			mounted = false;
+			allSeq += 1;
+			for (const queueId of QUEUE_IDS) q[queueId].loadSeq += 1;
+			clearInterval(id);
+		};
 	});
 
-	function statusParam(state: QueueState): string {
+	function resetQueueSnapshot(state: QueueState): void {
+		state.loadSeq += 1;
+		state.summary = null;
+		state.rows = [];
+		state.loading = false;
+		state.error = '';
+		state.stale = false;
+		state.loadedAt = null;
+		state.showAll = false;
+		state.offset = 0;
+		state.appliedStatus = 'attention';
+	}
+
+	/** Invalidate every in-flight read and drop the rendered snapshot. */
+	function resetAll(): void {
+		allSeq += 1;
+		for (const queueId of QUEUE_IDS) resetQueueSnapshot(q[queueId]);
+		checkedAt = null;
+		verdictStale = false;
+		verdictLoadError = false;
+		firstLoadDone = false;
+		confirming.clear();
+		retrying.clear();
+		expandedDetails.clear();
+	}
+
+	$effect(() => {
+		if (!mounted) return;
+		const readable = canRead;
+		const key = readKey;
+		if (!readable) {
+			if (activeReadKey !== '') {
+				activeReadKey = '';
+				untrack(resetAll);
+			}
+			return;
+		}
+		if (key === activeReadKey) return;
+		activeReadKey = key;
+		untrack(() => {
+			resetAll();
+			void loadAll();
+		});
+	});
+
+	function statusParam(state: QueueState): StatusFilter {
 		return state.showAll ? 'all' : 'attention';
 	}
 
-	/** Load one queue's summary + rows. Keeps stale rows on a refresh failure. */
-	async function loadQueue(id: QueueId): Promise<boolean> {
+	function matchingCount(state: QueueState): number | null {
+		const status = statusParam(state);
+		if (!state.summary || state.appliedStatus !== status) return null;
+		return status === 'all' ? state.summary.total : state.summary.dead + state.summary.failed;
+	}
+
+	function pageRange(state: QueueState): { from: number; to: number } {
+		return { from: state.offset + 1, to: state.offset + state.rows.length };
+	}
+
+	function hasPreviousPage(state: QueueState): boolean {
+		return state.offset > 0;
+	}
+
+	function hasNextPage(state: QueueState): boolean {
+		if (state.rows.length === 0) return false;
+		const nextOffset = state.offset + PAGE_SIZE;
+		if (nextOffset > MAX_OFFSET) return false;
+		const count = matchingCount(state);
+		// When the matching total is known, trust it over a full page: a page
+		// that already contains every matching row must not offer Next.
+		if (count !== null) return state.offset + state.rows.length < count;
+		return state.rows.length >= PAGE_SIZE;
+	}
+
+	interface LoadOutcome {
+		ok: boolean;
+		seq: number;
+	}
+
+	/** Load one queue's summary + current page. Keeps the last good snapshot on a refresh failure. */
+	async function loadQueue(id: QueueId): Promise<LoadOutcome> {
 		const state = q[id];
+		if (!canRead || !mounted) return { ok: false, seq: state.loadSeq };
+		const seq = ++state.loadSeq;
+		const key = readKey;
+		const status = statusParam(state);
+		const offset = state.offset;
 		state.loading = true;
 		state.error = '';
 		const hadRows = state.rows.length > 0 || state.summary !== null;
 		try {
 			const [sRes, lRes] = await Promise.all([
 				adminFetch(`/admin/jobs/summary/${id}`),
-				adminFetch(`/admin/jobs/${id}?status=${statusParam(state)}&limit=100`)
+				adminFetch(`/admin/jobs/${id}?status=${status}&limit=${PAGE_SIZE}&offset=${offset}`)
 			]);
-			state.summary = (await sRes.json()) as Summary;
-			state.rows = ((await lRes.json()) ?? []) as JobRow[];
+			const summary = (await sRes.json()) as Summary;
+			const rows = ((await lRes.json()) ?? []) as JobRow[];
+			// Ignore a receipt that is no longer current or arrived after access changed.
+			if (seq !== state.loadSeq || !canRead || !mounted || key !== readKey) return { ok: false, seq };
+			state.summary = summary;
+			state.rows = rows;
+			state.appliedStatus = status;
 			state.stale = false;
 			state.loadedAt = Date.now();
-			return true;
+			return { ok: true, seq };
 		} catch (e) {
+			if (seq !== state.loadSeq || !canRead || !mounted || key !== readKey) return { ok: false, seq };
 			const msg = parseError(e).message;
 			if (hadRows) {
 				// PARTIAL (D6): keep the visible data, show a non-blocking stale strip.
@@ -131,15 +283,19 @@
 			} else {
 				state.error = msg || t('admin.jobs.loadError');
 			}
-			return false;
+			return { ok: false, seq };
 		} finally {
-			state.loading = false;
+			if (seq === state.loadSeq) state.loading = false;
 		}
 	}
 
 	async function loadAll() {
+		if (!canRead || !mounted) return;
+		const seq = ++allSeq;
+		const key = readKey;
 		const results = await Promise.all(QUEUE_IDS.map((id) => loadQueue(id)));
-		const allOk = results.every(Boolean);
+		if (seq !== allSeq || !canRead || !mounted || key !== readKey) return;
+		const allOk = results.every((result) => result.ok);
 		const anyData = QUEUE_IDS.some((id) => q[id].summary !== null);
 		if (allOk) {
 			checkedAt = Date.now();
@@ -211,9 +367,41 @@
 		}
 	}
 
+	function clearQueueDetails(id: QueueId) {
+		for (const key of [...expandedDetails]) {
+			if (key.startsWith(`${id}-`)) expandedDetails.delete(key);
+		}
+	}
+
 	async function toggleShowAll(id: QueueId) {
-		q[id].showAll = !q[id].showAll;
-		await loadQueue(id);
+		const state = q[id];
+		if (state.loading) return;
+		const previousShowAll = state.showAll;
+		const previousOffset = state.offset;
+		state.showAll = !state.showAll;
+		state.offset = 0;
+		clearQueueDetails(id);
+		const result = await loadQueue(id);
+		// Only this request may roll its own optimistic state back. If a newer
+		// read superseded it, the newer receipt owns showAll/offset.
+		if (!result.ok && state.loadSeq === result.seq) {
+			// Preserve the last good snapshot and its filter/page when the new view fails.
+			state.showAll = previousShowAll;
+			state.offset = previousOffset;
+		}
+	}
+
+	async function goToPage(id: QueueId, direction: -1 | 1) {
+		const state = q[id];
+		if (state.loading) return;
+		if (direction > 0 && !hasNextPage(state)) return;
+		const previousOffset = state.offset;
+		const nextOffset = direction < 0 ? Math.max(0, previousOffset - PAGE_SIZE) : previousOffset + PAGE_SIZE;
+		if (nextOffset === previousOffset || nextOffset > MAX_OFFSET) return;
+		state.offset = nextOffset;
+		clearQueueDetails(id);
+		const result = await loadQueue(id);
+		if (!result.ok && state.loadSeq === result.seq) state.offset = previousOffset;
 	}
 
 	// Jump-to-queue: scroll AND move focus to the section heading (D1/D6).
@@ -228,6 +416,7 @@
 
 	// ── Retry flow with inline confirm (D3) ─────────────────────────────────────
 	function startConfirm(rowId: string) {
+		if (!canRead || !canWrite || retrying.has(rowId)) return;
 		confirming.add(rowId);
 		confirming = new Set(confirming);
 	}
@@ -239,18 +428,23 @@
 	}
 
 	async function confirmRetry(rowId: string) {
+		if (!canRead || !canWrite || !confirming.has(rowId) || retrying.has(rowId)) return;
 		confirming.delete(rowId);
 		confirming = new Set(confirming);
 		retrying.add(rowId);
 		retrying = new Set(retrying);
 		try {
 			await adminFetch(`/admin/jobs/journal/${rowId}/retry`, { method: 'POST' });
+			if (!canWrite || !canRead) return;
 			// Drop the row from the journal section, then move focus sensibly (D6).
 			const j = q.journal;
 			const idx = j.rows.findIndex((r) => r.id === rowId);
 			j.rows = j.rows.filter((r) => r.id !== rowId);
+			expandedDetails.delete(detailKey('journal', rowId, 'item'));
+			expandedDetails.delete(detailKey('journal', rowId, 'error'));
 			// Recompute the verdict from refreshed summaries (it may flip to green).
 			await loadQueue('journal');
+			if (!canWrite || !canRead) return;
 			const stillTrouble = QUEUE_IDS.some((id) => {
 				const s = q[id].summary;
 				return s ? s.dead > 0 || s.failed > 0 : false;
@@ -259,6 +453,7 @@
 			showToast(t('admin.jobs.retry.success'));
 			await moveFocusAfterDrop('journal', idx);
 		} catch (e) {
+			if (!canWrite || !canRead) return;
 			// Inline row error + toast (D2) — not the page-top banner.
 			q.journal.error = parseError(e).message || t('admin.jobs.retry.error');
 			showToast(t('admin.jobs.retry.error'));
@@ -291,13 +486,16 @@
 				variant="secondary"
 				size="sm"
 				onclick={loadAll}
-				disabled={QUEUE_IDS.some((id) => q[id].loading)}
+				disabled={!canRead || QUEUE_IDS.some((id) => q[id].loading)}
 			>
 				{t('admin.jobs.refresh')}
 			</Button>
 		</div>
 	</header>
 
+	{#if !canRead}
+		<div class="sj-access" role="status">{t('admin.jobs.access_required')}</div>
+	{:else}
 	<!-- Cross-queue health verdict (D1): role=status + aria-live polite. -->
 	<div
 		class="sj-verdict {hasTrouble ? 'sj-verdict--danger' : 'sj-verdict--ok'}"
@@ -349,7 +547,7 @@
 				<p>{meta.desc}</p>
 			</div>
 
-			{#if s}
+			{#if s && (s.total > 0 || s.dead > 0 || s.failed > 0 || s.active > 0 || s.done > 0)}
 				<div class="sj-stat-grid">
 					<Card>
 						{#snippet children()}
@@ -390,6 +588,9 @@
 				<Button variant="ghost" size="sm" onclick={() => toggleShowAll(id)} disabled={state.loading}>
 					{state.showAll ? t('admin.jobs.showAttention') : t('admin.jobs.showAll')}
 				</Button>
+				{#if s}
+					<span class="sj-empty-sub">{t('admin.jobs_view.total', { count: formatNumber(s.total) })}</span>
+				{/if}
 				{#if state.loading}
 					<span class="sj-section-spin"><Spinner size={16} /></span>
 				{/if}
@@ -407,10 +608,39 @@
 					<Button variant="secondary" size="sm" onclick={() => loadQueue(id)}>{t('admin.jobs.refresh')}</Button>
 				</div>
 			{/if}
+			{#if state.rows.length > 0 || state.offset > 0}
+				{@const range = pageRange(state)}
+				<nav class="sj-section-toolbar" aria-label={t('admin.jobs_view.pagination')}>
+					<span class="sj-empty-sub">
+						{#if state.rows.length > 0}
+							{t('admin.jobs_view.range', { from: String(range.from), to: String(range.to) })}
+						{/if}
+					</span>
+					<span class="sj-empty-sub">{t('admin.jobs_view.pageSize', { size: String(PAGE_SIZE) })}</span>
+					<Button
+						variant="secondary"
+						size="sm"
+						disabled={state.loading || !hasPreviousPage(state)}
+						onclick={() => goToPage(id, -1)}
+					>
+						{t('admin.jobs_view.prev')}
+					</Button>
+					<Button
+						variant="secondary"
+						size="sm"
+						disabled={state.loading || !hasNextPage(state)}
+						onclick={() => goToPage(id, 1)}
+					>
+						{t('admin.jobs_view.next')}
+					</Button>
+				</nav>
+			{/if}
 
 			<Card flush={true}>
 				{#if state.loading && state.rows.length === 0 && !state.error}
 					<EmptyState title={t('admin.jobs.loading')} />
+				{:else if state.rows.length === 0 && state.offset > 0 && !state.error}
+					<EmptyState title={t('admin.jobs_view.page_empty')} />
 				{:else if state.rows.length === 0 && !state.error}
 					{#if s && s.total > 0}
 						<!-- Healthy empty: failures cleared, done count as subtext (D2). -->
@@ -431,19 +661,59 @@
 							{#if col.key === 'status'}
 								<Badge variant={normalizedVariant(item.normalized)} dot={true} label={item.status} />
 							{:else if col.key === 'item'}
-								<span class="sj-item-cell" title={item.label || ''}>{truncate(item.label || '', 40)}</span>
+								{@const itemLabel = item.label || ''}
+								{@const itemKey = detailKey(id, item.id, 'item')}
+								<div class="sj-cell">
+									<span class="sj-item-cell">{truncate(itemLabel, 40)}</span>
+									<span class="sj-item-cell sj-empty-sub">{item.id}</span>
+									{#if itemLabel.length > 40}
+										<button
+											type="button"
+											class="sj-detail-toggle"
+											aria-expanded={expandedDetails.has(itemKey)}
+											aria-controls={expandedDetails.has(itemKey) ? `sj-detail-${itemKey}` : undefined}
+											onclick={() => toggleDetail(itemKey)}
+										>
+											{expandedDetails.has(itemKey)
+												? t('admin.jobs.detail.hide', { field: t('admin.jobs.col.item') })
+												: t('admin.jobs.detail.show', { field: t('admin.jobs.col.item') })}
+										</button>
+										{#if expandedDetails.has(itemKey)}
+											<p class="sj-detail-panel" id={`sj-detail-${itemKey}`}>{itemLabel}</p>
+										{/if}
+									{/if}
+								</div>
 							{:else if col.key === 'tries'}
 								{item.attemptCount}
 							{:else if col.key === 'age'}
 								{formatSinceIso(item.queuedAt)}
 							{:else if col.key === 'error'}
-								<span
-									class="sj-error-cell"
-									class:sj-error-cell--error={!!item.lastError}
-									title={item.lastError || ''}
-								>
-									{truncate(item.lastError || '—', 48)}
-								</span>
+								{@const errorText = item.lastError || ''}
+								{@const errorKey = detailKey(id, item.id, 'error')}
+								<div class="sj-cell">
+									<span
+										class="sj-error-cell"
+										class:sj-error-cell--error={!!item.lastError}
+									>
+										{truncate(item.lastError || '—', 48)}
+									</span>
+									{#if errorText.length > 48}
+										<button
+											type="button"
+											class="sj-detail-toggle"
+											aria-expanded={expandedDetails.has(errorKey)}
+											aria-controls={expandedDetails.has(errorKey) ? `sj-detail-${errorKey}` : undefined}
+											onclick={() => toggleDetail(errorKey)}
+										>
+											{expandedDetails.has(errorKey)
+												? t('admin.jobs.detail.hide', { field: t('admin.jobs.col.error') })
+												: t('admin.jobs.detail.show', { field: t('admin.jobs.col.error') })}
+										</button>
+										{#if expandedDetails.has(errorKey)}
+											<p class="sj-detail-panel" id={`sj-detail-${errorKey}`}>{errorText}</p>
+										{/if}
+									{/if}
+								</div>
 							{:else if col.key === 'actions'}
 								<div class="sj-actions">
 									{#if item.queue === 'journal' && item.normalized === 'dead'}
@@ -454,7 +724,7 @@
 													variant="primary"
 													size="sm"
 													onclick={() => confirmRetry(item.id)}
-													disabled={retrying.has(item.id)}
+													disabled={retrying.has(item.id) || !canRead || !canWrite}
 												>
 													{retrying.has(item.id) ? t('admin.jobs.retrying') : t('admin.jobs.retry.confirmAction')}
 												</Button>
@@ -471,7 +741,7 @@
 												variant="secondary"
 												size="sm"
 												onclick={() => startConfirm(item.id)}
-												disabled={retrying.has(item.id) || !canWrite}
+												disabled={retrying.has(item.id) || !canRead || !canWrite}
 												id={`sj-retry-${item.id}`}
 											>
 												{retrying.has(item.id) ? t('admin.jobs.retrying') : t('admin.jobs.retry')}
@@ -486,6 +756,7 @@
 			</Card>
 		</section>
 	{/each}
+	{/if}
 </div>
 
 <style>
@@ -520,6 +791,15 @@
 		display: flex;
 		gap: 8px;
 		align-items: center;
+	}
+	.sj-access {
+		padding: var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		line-height: var(--leading-normal);
 	}
 
 	/* Verdict banner — token'd alert surfaces, no raw color (D6 Pass 5). */
@@ -690,23 +970,72 @@
 
 	.sj-item-cell {
 		max-width: 240px;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		display: block;
-		white-space: nowrap;
+		white-space: normal;
 	}
 	.sj-error-cell {
 		max-width: 300px;
-		overflow: hidden;
-		text-overflow: ellipsis;
+		overflow-wrap: anywhere;
 		display: block;
-		white-space: nowrap;
+		white-space: normal;
 		font-size: var(--text-sm);
 		color: var(--text-caption);
 	}
 	.sj-error-cell--error {
 		color: var(--danger-fg);
 		font-family: var(--font-mono);
+	}
+	.sj-cell {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		min-width: 0;
+	}
+	.sj-detail-toggle {
+		max-width: 100%;
+		min-height: var(--control-height);
+		padding: 0;
+		border: 0;
+		background: none;
+		color: var(--link);
+		font-family: inherit;
+		font-size: var(--text-sm);
+		text-align: left;
+		text-decoration: underline;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-detail-toggle { min-height: var(--touch-target-min); }
+	}
+	.sj-detail-toggle:hover {
+		color: var(--accent-hover);
+	}
+	.sj-detail-toggle:active {
+		color: var(--accent-active);
+	}
+	.sj-detail-toggle:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+		border-radius: var(--radius-sm);
+	}
+	.sj-detail-panel {
+		max-width: 100%;
+		margin: 0;
+		padding: 0;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		font-size: var(--text-sm);
+		color: var(--text-primary);
+	}
+
+	@media (forced-colors: active) {
+		.sj-detail-toggle:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 	.sj-empty-sub {
 		font-size: var(--text-sm);
