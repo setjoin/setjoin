@@ -38,6 +38,13 @@ const MANAGER = 'device-manager-a';
 const TARGET = 'C:\\Users\\ada\\SetjoinSync\\Space7';
 const DIR_CAPS = ['traverse', 'list_children', 'read_metadata'];
 const FILE_CAPS = ['read_metadata', 'download'];
+const VALID_SHA = 'a'.repeat(64);
+const BUDGET_A_SHA = '1'.repeat(64);
+const BUDGET_B_SHA = '2'.repeat(64);
+
+function shaFor(nodeId: number): string {
+	return nodeId.toString(16).padStart(64, '0');
+}
 
 function makeSpace(overrides: Partial<SpaceSnapshot> = {}): SpaceSnapshot {
 	return {
@@ -91,7 +98,7 @@ function file(nodeId: number, name: string, parentId: number | null = null, over
 		name,
 		deletedAt: null,
 		headVersionId: nodeId * 10,
-		contentSha256: `sha-${nodeId}`,
+		contentSha256: shaFor(nodeId),
 		sizeBytes: 100,
 		capabilities: [...FILE_CAPS],
 		traverseOnly: false,
@@ -297,6 +304,54 @@ describe('Windows path normalization', () => {
 		expect(windowsPathRelation('relative', 'C:\\x')).toBe('invalid');
 	});
 
+	it('treats ß/ss and other multi-code-point folds as distinct paths and fails closed on mismatch', () => {
+		expect(windowsPathKey('C:\\Straße')).not.toBe(windowsPathKey('C:\\Strasse'));
+		expect(windowsPathRelation('C:\\Straße', 'C:\\Strasse')).toBe('disjoint');
+		expect(windowsPathRelation('C:\\Straße', 'c:\\straße')).toBe('same');
+		expect(windowsPathRelation('C:\\STRASSE', 'c:/strasse/')).toBe('same');
+		// Turkic dotted I must not expand into `i` + combining dot (or collapse to `i`).
+		expect(windowsPathKey('C:\\İ')).not.toBe(windowsPathKey('C:\\i'));
+		expect(windowsPathRelation('C:\\İ', 'C:\\i')).toBe('disjoint');
+
+		const forward = preflightRootSelection(
+			makeRequest({
+				nodes: [file(1, 'ok.txt', null, { sizeBytes: 5 })],
+				target: makeTarget({ path: 'C:\\Users\\ada\\Straße', canonicalPath: 'C:\\Users\\ada\\Strasse' }),
+			}),
+		);
+		expect(forward.ok).toBe(false);
+		expect(codes(forward)).toContain('target-path-unresolved');
+		expect(forward.downloads).toEqual([]);
+		expect(forward.marker).toBeNull();
+		expect(forward.existingDataPreserved).toBe(true);
+
+		const reverse = preflightRootSelection(
+			makeRequest({
+				nodes: [file(1, 'ok.txt', null, { sizeBytes: 5 })],
+				target: makeTarget({ path: 'C:\\Users\\ada\\Strasse', canonicalPath: 'C:\\Users\\ada\\Straße' }),
+			}),
+		);
+		expect(reverse.ok).toBe(false);
+		expect(codes(reverse)).toContain('target-path-unresolved');
+
+		// Directory-overlap checks keep the aliases distinct as well.
+		expect(windowsPathRelation('C:\\Straße\\Sync', 'C:\\Strasse\\Sync')).toBe('disjoint');
+		const protectedDistinct = preflightRootSelection(
+			makeRequest({
+				target: makeTarget({ path: 'C:\\Strasse\\Sync', canonicalPath: 'C:\\Strasse\\Sync' }),
+				protectedPaths: ['C:\\Straße'],
+			}),
+		);
+		expect(codes(protectedDistinct)).not.toContain('protected-path');
+
+		const exact = preflightRootSelection(
+			makeRequest({
+				target: makeTarget({ path: 'C:\\Users\\ada\\Straße', canonicalPath: 'C:\\Users\\ada\\Straße' }),
+			}),
+		);
+		expect(exact.ok).toBe(true);
+	});
+
 	it('recognizes volume roots and foreign sync markers conservatively', () => {
 		expect(isWindowsVolumeRoot('C:\\')).toBe(true);
 		expect(isWindowsVolumeRoot('\\\\srv\\share')).toBe(true);
@@ -314,7 +369,7 @@ describe('preflight — approved scope and disk requirement', () => {
 	it('approves a fresh target and pins the exact stable objects/versions it counted', () => {
 		const decision = preflightRootSelection(
 			makeRequest({
-				nodes: [file(1, 'plan.txt', null, { sizeBytes: 120, headVersionId: 5, contentSha256: 'aa' })],
+				nodes: [file(1, 'plan.txt', null, { sizeBytes: 120, headVersionId: 5, contentSha256: VALID_SHA })],
 			}),
 		);
 
@@ -329,7 +384,7 @@ describe('preflight — approved scope and disk requirement', () => {
 			binding: makeBinding(),
 		});
 		expect(decision.downloads).toEqual([
-			{ nodeId: 1, spaceId: SPACE, relPath: 'plan.txt', headVersionId: 5, contentSha256: 'aa', bytes: 120 },
+			{ nodeId: 1, spaceId: SPACE, relPath: 'plan.txt', headVersionId: 5, contentSha256: VALID_SHA, bytes: 120 },
 		]);
 		expect(decision.storage).toEqual({
 			requiredBytes: 120,
@@ -497,11 +552,11 @@ describe('preflight — approved scope and disk requirement', () => {
 			},
 			{
 				label: 'version null, hash present',
-				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: 'aa', sizeBytes: 10 }),
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: VALID_SHA, sizeBytes: 10 }),
 			},
 			{
 				label: 'version omitted, hash present',
-				node: omitted(['headVersionId'], { contentSha256: 'aa', sizeBytes: 0 }),
+				node: omitted(['headVersionId'], { contentSha256: VALID_SHA, sizeBytes: 0 }),
 			},
 			{
 				label: 'version present, hash null, zero size',
@@ -509,7 +564,7 @@ describe('preflight — approved scope and disk requirement', () => {
 			},
 			{
 				label: 'version null, hash present, zero size',
-				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: 'aa', sizeBytes: 0 }),
+				node: file(1, 'case.txt', null, { headVersionId: null, contentSha256: VALID_SHA, sizeBytes: 0 }),
 			},
 			// Contradictory: no version/hash metadata but bytes are claimed or size is unknown.
 			{
@@ -586,7 +641,7 @@ describe('preflight — approved scope and disk requirement', () => {
 			// Malformed values with both fields present.
 			{
 				label: 'invalid version, valid hash',
-				node: file(1, 'case.txt', null, { headVersionId: 1.5, contentSha256: 'aa', sizeBytes: 10 }),
+				node: file(1, 'case.txt', null, { headVersionId: 1.5, contentSha256: VALID_SHA, sizeBytes: 10 }),
 			},
 			{
 				label: 'valid version, empty hash',
@@ -608,6 +663,45 @@ describe('preflight — approved scope and disk requirement', () => {
 			expect(decision.downloads, label).toEqual([]);
 			expect(decision.marker, label).toBeNull();
 			expect(decision.excluded.map((e) => [e.nodeId, e.reason]), label).toEqual([[1, 'content-unconfirmed']]);
+		}
+	});
+
+	it('requires contentSha256 to be an exact 64-character hexadecimal digest', () => {
+		const valid = '0123456789abcdef'.repeat(4);
+		expect(valid).toHaveLength(64);
+
+		for (const accepted of [valid, valid.toUpperCase()]) {
+			const decision = preflightRootSelection(
+				makeRequest({ nodes: [file(1, 'ok.txt', null, { contentSha256: accepted })] }),
+			);
+			expect(decision.ok, accepted).toBe(true);
+			expect(decision.downloads.map((d) => d.contentSha256), accepted).toEqual([accepted]);
+		}
+
+		const rejected = [
+			'   ',
+			'deadbeef',
+			'g'.repeat(64),
+			` ${'a'.repeat(64)}`,
+			`${'a'.repeat(64)} `,
+			'a'.repeat(63),
+			'a'.repeat(65),
+			`0x${'a'.repeat(62)}`,
+			`sha256:${'a'.repeat(64)}`,
+			`${'a'.repeat(32)} ${'a'.repeat(31)}`,
+			`${'a'.repeat(63)}\n`,
+		];
+		for (const bad of rejected) {
+			const decision = preflightRootSelection(
+				makeRequest({ nodes: [file(1, 'bad.txt', null, { contentSha256: bad })] }),
+			);
+			expect(decision.ok, JSON.stringify(bad)).toBe(false);
+			expect(codes(decision), JSON.stringify(bad)).toContain('snapshot-integrity');
+			expect(decision.downloads, JSON.stringify(bad)).toEqual([]);
+			expect(decision.marker, JSON.stringify(bad)).toBeNull();
+			expect(decision.excluded.map((e) => [e.nodeId, e.reason]), JSON.stringify(bad)).toEqual([
+				[1, 'content-unconfirmed'],
+			]);
 		}
 	});
 });
@@ -1322,6 +1416,41 @@ describe('failure boundaries and policy composition', () => {
 		expect(codes(resumed)).not.toContain('other-sync-manager');
 	});
 
+	it('excludes DOS 8.3 short-name aliases of reserved control names at any path depth', () => {
+		const aliases = ['SETJOI~1.JSO', 'setjoi~1.jso', 'ONEDRI~1', 'DROPBO~1', 'STFOLD~1', 'STIGNO~1'];
+		for (const alias of aliases) {
+			expect(isSafeWindowsSegment(alias), alias).toBe(false);
+			expect(isReservedRootEntryName(alias), alias).toBe(true);
+		}
+		expect(isSafeWindowsSegment('notes~draft.txt')).toBe(true);
+		expect(isReservedRootEntryName('notes~draft.txt')).toBe(false);
+
+		const decision = preflightRootSelection(
+			makeRequest({
+				nodes: [
+					file(1, 'SETJOI~1.JSO', null, { sizeBytes: 10 }),
+					file(2, 'setjoi~1.jso', null, { sizeBytes: 11 }),
+					file(3, 'ONEDRI~1', null, { sizeBytes: 12 }),
+					file(4, 'DROPBO~1', null, { sizeBytes: 13 }),
+					file(5, 'STFOLD~1', null, { sizeBytes: 14 }),
+					file(6, 'STIGNO~1', null, { sizeBytes: 15 }),
+					folder(10, 'Docs'),
+					file(11, 'SETJOI~1.JSO', 10, { sizeBytes: 16 }),
+					file(12, 'notes~draft.txt', 10, { sizeBytes: 17 }),
+					file(13, 'keep.txt', null, { sizeBytes: 5 }),
+				],
+			}),
+		);
+		expect(decision.ok).toBe(true);
+		expect(decision.downloads.map((d) => d.relPath)).toEqual(['Docs/notes~draft.txt', 'keep.txt']);
+		expect(decision.storage).toMatchObject({ requiredBytes: 22, fileCount: 2, shortfallBytes: 0 });
+		expect(decision.excluded.map((e) => e.nodeId).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 11]);
+		for (const excluded of decision.excluded) {
+			expect(['unsafe-local-name', 'reserved-local-name'], excluded.relPath ?? '').toContain(excluded.reason);
+		}
+		expect(decision.excluded.find((e) => e.nodeId === 11)?.relPath).toBe('Docs/SETJOI~1.JSO');
+	});
+
 	it('excludes a child file inside a root-level reserved folder from remote content', () => {
 		const decision = preflightRootSelection(
 			makeRequest({
@@ -1541,7 +1670,7 @@ describe('failure boundaries and policy composition', () => {
 						capabilities: ['download'],
 						sizeBytes: 1,
 						headVersionId: 1,
-						contentSha256: 'sha',
+						contentSha256: VALID_SHA,
 					},
 				] as unknown as NodeSnapshot[],
 				knownRoots: [null, { managerId: MANAGER, binding: makeBinding(), path: 42 }] as unknown as KnownRoot[],
@@ -1591,7 +1720,7 @@ describe('failure boundaries and policy composition', () => {
 		expect(invalidIdentity.downloads).toEqual([]);
 		expect(invalidIdentity.marker).toBeNull();
 		const identityDetails = invalidIdentity.blockers.map((b) => b.detail).join('\n');
-		expect(identityDetails).toContain('server origin is not a bare http(s) origin: <object>');
+		expect(identityDetails).toContain('server origin is not a bare http(s) origin: <redacted>');
 		expect(identityDetails).toContain(
 			'only regular (plaintext) internal spaces can be mirrored; got <object>',
 		);
@@ -1641,6 +1770,25 @@ describe('failure boundaries and policy composition', () => {
 		expect(registryDetails).toContain('known root entry is malformed: <object>');
 		expect(registryDetails).toContain('other sync root is not a valid Windows path: 2');
 	});
+
+	it('redacts invalid serverOrigin values from blocker diagnostics', () => {
+		for (const invalidOrigin of [
+			'https://user:secret@example.com?token=abc',
+			'https://user:secret@example.com',
+			'https://example.com?token=abc',
+			'https://example.com#secret',
+		]) {
+			const decision = preflightRootSelection(makeRequest({ serverOrigin: invalidOrigin }));
+			expect(decision.ok, invalidOrigin).toBe(false);
+			expect(codes(decision), invalidOrigin).toContain('invalid-server-origin');
+			const details = decision.blockers.map((b) => b.detail).join('\n');
+			expect(details, invalidOrigin).toContain('<redacted>');
+			expect(details, invalidOrigin).not.toContain('secret');
+			expect(details, invalidOrigin).not.toContain('token=abc');
+			expect(details, invalidOrigin).not.toContain(invalidOrigin);
+			expect(details, invalidOrigin).not.toContain('example.com');
+		}
+	});
 });
 
 describe('acceptance walkthrough — same-named spaces, permissions, capacity and conflicts', () => {
@@ -1655,7 +1803,7 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 		expect(targetA).not.toBe(targetB);
 
 		const sharedNodes = [
-			file(101, 'Budget.xlsx', null, { sizeBytes: 1000, headVersionId: 900, contentSha256: 'budget-sha' }),
+			file(101, 'Budget.xlsx', null, { sizeBytes: 1000, headVersionId: 900, contentSha256: BUDGET_A_SHA }),
 			file(102, 'Restricted.xlsx', null, { sizeBytes: 5000, capabilities: ['read_metadata', 'preview'] }),
 		];
 		const spaceBNodes = [
@@ -1663,7 +1811,7 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 				spaceId: rootB.spaceId,
 				sizeBytes: 1000,
 				headVersionId: 901,
-				contentSha256: 'budget-b-sha',
+				contentSha256: BUDGET_B_SHA,
 			}),
 			file(202, 'Restricted.xlsx', null, {
 				spaceId: rootB.spaceId,
@@ -1689,7 +1837,7 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 				spaceId: '7',
 				relPath: 'Budget.xlsx',
 				headVersionId: 900,
-				contentSha256: 'budget-sha',
+				contentSha256: BUDGET_A_SHA,
 				bytes: 1000,
 			},
 		]);
@@ -1743,7 +1891,7 @@ describe('acceptance walkthrough — same-named spaces, permissions, capacity an
 				spaceId: '8',
 				relPath: 'Budget.xlsx',
 				headVersionId: 901,
-				contentSha256: 'budget-b-sha',
+				contentSha256: BUDGET_B_SHA,
 				bytes: 1000,
 			},
 		]);

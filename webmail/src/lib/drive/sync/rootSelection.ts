@@ -35,11 +35,17 @@
 // fresh snapshot before materializing.
 //
 // Windows specifics: paths are compared with Windows semantics (separators,
-// case-insensitivity, drive letters, UNC, `\\?\` long-path prefix, `.`/`..`).
-// Symlinks/junctions/8.3 short names must be resolved by the native probe;
-// `reparsePoint` must be observed explicitly as `false` (true, missing/null
-// or non-boolean values fail closed) and a missing `canonicalPath` blocks the
-// selection rather than guessing. Markers of other sync providers are recognized from
+// exact 1-to-1 case folding, drive letters, UNC, `\\?\` long-path prefix,
+// `.`/`..`). Path folding is deliberately NOT the JavaScript/Unicode
+// multi-code-point fold (`ß` never expands to `ss`) and NOT the volume-
+// specific NTFS `$UpCase` table: non-ASCII case equality requires native
+// `canonicalPath` resolution, and a selected/canonical case mismatch fails
+// closed. DOS 8.3 short-name alias shapes (`SETJOI~1.JSO`, `ONEDRI~1`) are
+// never materialized or accepted. Symlinks/junctions/8.3 short names must be
+// resolved by the native probe; `reparsePoint` must be observed explicitly as
+// `false` (true, missing/null or non-boolean values fail closed) and a missing
+// `canonicalPath` blocks the selection rather than guessing. Markers of other
+// sync providers are recognized from
 // the caller-observed entry names; the real OneDrive shell-sync root registry
 // is NOT verified here (see the #1000 report: native OneDrive comparison is
 // unverified). `otherSyncRoots` lets the probe supply those roots.
@@ -86,12 +92,13 @@ export const RESERVED_ROOT_ENTRY_NAMES: readonly string[] = Object.freeze([
 ]);
 
 const RESERVED_ROOT_ENTRY_NAME_SET: ReadonlySet<string> = new Set(
-	RESERVED_ROOT_ENTRY_NAMES.map((name) => name.toLowerCase()),
+	RESERVED_ROOT_ENTRY_NAMES.map((name) => foldWindowsCase(name)),
 );
 
 /** True when a root-level entry name cannot be materialized from remote data. */
 export function isReservedRootEntryName(name: string): boolean {
-	return typeof name === 'string' && RESERVED_ROOT_ENTRY_NAME_SET.has(name.toLowerCase());
+	if (typeof name !== 'string') return false;
+	return RESERVED_ROOT_ENTRY_NAME_SET.has(foldWindowsCase(name)) || isDos83ShortNameAlias(name);
 }
 
 export type RootObjectKind = 'space';
@@ -486,6 +493,19 @@ export function serializeRootMarker(marker: RootMarker): string {
 // Windows also accepts superscript ¹/²/³ as device-number digits (`COM¹.txt`).
 const RESERVED_WINDOWS_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$)$/i;
 const INVALID_WINDOWS_SEGMENT_CHARS = /[<>:"/\\|?*]/;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+const DOS_83_SHORT_ALIAS_PATTERN = /^[^~.]{1,6}~[1-9][0-9]*(?:\.[^~.]{1,3})?$/;
+
+/** True when a segment has the lexical shape of a DOS 8.3 short-name alias
+ *  (`SETJOI~1.JSO`, `ONEDRI~1`): a 1-6 character stem, `~`, a non-zero
+ *  numeric suffix and an optional 1-3 character extension. Harmless long
+ *  names such as `notes~draft.txt` do not match because `~` is not followed
+ *  by digits. On NTFS a short alias can resolve to the root marker or a
+ *  foreign sync marker even though its text differs from the long name, so
+ *  alias-shaped segments are refused at every path depth. */
+function isDos83ShortNameAlias(segment: string): boolean {
+	return typeof segment === 'string' && DOS_83_SHORT_ALIAS_PATTERN.test(segment);
+}
 
 function hasControlCharacter(value: string): boolean {
 	for (let i = 0; i < value.length; i++) {
@@ -506,6 +526,9 @@ export function isSafeWindowsSegment(segment: string): boolean {
 	// to the reserved device `CON`; trim before matching the reserved name.
 	const base = segment.split('.')[0].trimEnd();
 	if (RESERVED_WINDOWS_NAME.test(base)) return false;
+	// NTFS can resolve a DOS 8.3 short alias like `SETJOI~1.JSO` to a reserved
+	// control name even though the alias text differs from the long name.
+	if (isDos83ShortNameAlias(segment)) return false;
 	return true;
 }
 
@@ -567,11 +590,30 @@ export function normalizeWindowsPath(raw: string): string | null {
 	return segments.length === 0 ? root : `${root}\\${segments.join('\\')}`;
 }
 
-/** Canonical case-folded key for Windows case-insensitive comparison.
- *  Uppercasing first unifies context-sensitive Greek final sigma
- *  (`ΟΣ`/`οσ`/`ος`) before lowercasing. */
+/** Exact 1-to-1 case folding for Windows comparison keys. Each UTF-16 code
+ *  unit is folded only when both its uppercase and lowercase mappings stay a
+ *  single code unit; multi-code-point expansions are never applied (`ß` stays
+ *  `ß`, not `SS`; `İ` stays `İ`, not `i` + combining dot), so `Straße` and
+ *  `Strasse` remain distinct paths. One-to-one mappings still unify Greek
+ *  final sigma (`ΟΣ`/`οσ`/`ος`).
+ *
+ *  This is NOT the full per-volume NTFS `$UpCase` table: non-ASCII case
+ *  equality depends on the mounted volume, so non-ASCII case variants must be
+ *  resolved by the native probe's `canonicalPath`; any selected/canonical
+ *  mismatch fails closed as `target-path-unresolved`. */
 function foldWindowsCase(value: string): string {
-	return value.toUpperCase().toLowerCase();
+	let folded = '';
+	for (let i = 0; i < value.length; i++) {
+		const unit = value[i];
+		const upper = unit.toUpperCase();
+		if (upper.length !== 1) {
+			folded += unit;
+			continue;
+		}
+		const lower = upper.toLowerCase();
+		folded += lower.length === 1 ? lower : unit;
+	}
+	return folded;
 }
 
 /** Windows comparison key: canonical form case-folded for case-insensitive
@@ -643,15 +685,15 @@ export function detectForeignSyncMarkers(entryNames: readonly string[]): Foreign
 	const found = new Map<string, ForeignSyncMarkerMatch>();
 	for (const name of entryNames) {
 		if (typeof name !== 'string') continue;
-		const lower = name.toLowerCase();
+		const folded = foldWindowsCase(name);
 		// Look up own keys only: `constructor`, `toString` or `__proto__` are
 		// legal Windows file/folder names and inherited Object.prototype members
 		// must never masquerade as a sync-provider marker.
-		if (!Object.hasOwn(FOREIGN_SYNC_MARKER_NAMES, lower)) continue;
-		const manager = FOREIGN_SYNC_MARKER_NAMES[lower];
-		if (manager !== undefined && !found.has(lower)) found.set(lower, { name, manager });
+		if (!Object.hasOwn(FOREIGN_SYNC_MARKER_NAMES, folded)) continue;
+		const manager = FOREIGN_SYNC_MARKER_NAMES[folded];
+		if (manager !== undefined && !found.has(folded)) found.set(folded, { name, manager });
 	}
-	return [...found.values()].sort((a, b) => (a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1));
+	return [...found.values()].sort((a, b) => compareText(foldWindowsCase(a.name), foldWindowsCase(b.name)));
 }
 
 // ── preflight ──────────────────────────────────────────────────────────────
@@ -719,7 +761,9 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 
 	const origin = normalizeServerOrigin(request.serverOrigin);
 	if (origin === null) {
-		addBlocker('invalid-server-origin', `server origin is not a bare http(s) origin: ${formatUntrustedValue(request.serverOrigin)}`);
+		// Never echo the raw invalid origin: it may embed credentials or query
+		// tokens. Keep only the structural reason and a redaction placeholder.
+		addBlocker('invalid-server-origin', 'server origin is not a bare http(s) origin: <redacted>');
 	}
 	const accountId = canonicalStableId(request.accountId);
 	const spaceId = canonicalStableId(request.space?.id);
@@ -1008,8 +1052,11 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			!Number.isSafeInteger(headVersionId) ||
 			headVersionId <= 0 ||
 			typeof contentSha256 !== 'string' ||
-			contentSha256.length === 0
+			!SHA256_HEX_PATTERN.test(contentSha256)
 		) {
+			// Content identity must be an exact 64-character hexadecimal SHA-256
+			// digest (no whitespace, prefix or truncation) so malformed evidence
+			// can never enter an authorized download plan.
 			exclude('content-unconfirmed');
 			addBlocker('snapshot-integrity', `file ${relPath} has a malformed head version/content identity`, {
 				nodeIds: [node.nodeId],
@@ -1237,8 +1284,10 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 						path: targetPath,
 					});
 				}
-				const markerNameLower = ROOT_MARKER_FILE_NAME.toLowerCase();
-				const markerInEntries = entries.some((name) => typeof name === 'string' && name.toLowerCase() === markerNameLower);
+				const markerNameFolded = foldWindowsCase(ROOT_MARKER_FILE_NAME);
+				const markerInEntries = entries.some(
+					(name) => typeof name === 'string' && foldWindowsCase(name) === markerNameFolded,
+				);
 				if (!markerObservationInvalid && markerState.state === 'absent' && markerInEntries) {
 					addBlocker(
 						'root-marker-invalid',
@@ -1254,7 +1303,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 					);
 				}
 				const nonMarkerEntries = entries.filter(
-					(name) => typeof name === 'string' && name.toLowerCase() !== markerNameLower,
+					(name) => typeof name === 'string' && foldWindowsCase(name) !== markerNameFolded,
 				);
 				if (
 					!markerMatchesOwn &&
