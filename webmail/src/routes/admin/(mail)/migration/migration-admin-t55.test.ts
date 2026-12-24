@@ -652,7 +652,7 @@ describe('T55 selection and batch cancellation', () => {
 		const originalSetInterval = globalThis.setInterval;
 		const originalClearInterval = globalThis.clearInterval;
 		const active = new Map<number, () => void>();
-		let nextIntervalId = 1;
+		let nextIntervalId = 1_000_000;
 		vi.stubGlobal(
 			'setInterval',
 			((handler: () => void, timeout?: number) => {
@@ -667,7 +667,7 @@ describe('T55 selection and batch cancellation', () => {
 		vi.stubGlobal(
 			'clearInterval',
 			((id: number) => {
-				active.delete(id);
+				if (active.delete(id)) return;
 				return originalClearInterval(id);
 			}) as unknown as typeof clearInterval,
 		);

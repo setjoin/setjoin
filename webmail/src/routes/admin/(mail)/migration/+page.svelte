@@ -882,12 +882,12 @@
                     <div role="alert" class="disconnect-status disconnect-status--failed">
                         <span class="small">{disconnectAlertText()}</span>
                         <button type="button" class="btn btn--secondary btn--sm" onclick={() => admin.recheckM365()} disabled={admin.disconnectBusy}>{t('admin.migration_admin.disconnect.recheck')}</button>
-                        <button type="button" class="btn btn--destructive btn--sm" onclick={() => admin.disconnectM365()} disabled={admin.disconnectBusy}>{t('admin.migration_admin.disconnect.retry')}</button>
+                        <button type="button" class="btn btn--destructive btn--sm" onclick={() => admin.disconnectM365()} disabled={admin.disconnectBusy || !hasPermission($adminPermissions, 'mail.pipeline')}>{t('admin.migration_admin.disconnect.retry')}</button>
                     </div>
                 {:else if admin.disconnect.phase === 'still_connected'}
                     <div role="status" class="small source-read-state">
                         <span>{t('admin.migration_admin.disconnect.still_connected')}</span>
-                        <button type="button" class="btn btn--destructive btn--sm" onclick={() => admin.disconnectM365()} disabled={admin.disconnectBusy}>{t('admin.migration_admin.disconnect.retry')}</button>
+                        <button type="button" class="btn btn--destructive btn--sm" onclick={() => admin.disconnectM365()} disabled={admin.disconnectBusy || !hasPermission($adminPermissions, 'mail.pipeline')}>{t('admin.migration_admin.disconnect.retry')}</button>
                     </div>
                 {:else if admin.disconnect.phase === 'disconnected'}
                     <p role="status" class="small source-read-state">{t('admin.migration_admin.disconnect.disconnected')}</p>

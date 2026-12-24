@@ -423,7 +423,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			if (disposed || seq !== sourceReadSeq || epoch !== sourceEpoch || key !== sourceKey || own !== sourceReadController) {
 				return;
 			}
-			if (isAbortError(err)) return;
+			if (isAbortError(err) && own.signal.aborted) return;
 			readStates[key] = { phase: 'error', errorKey: 'source.read_error' };
 		} finally {
 			if (sourceReadController === own) sourceReadController = null;
@@ -517,7 +517,6 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			if (key === 'm365' && key === sourceKey && !disposed) void loadSource('m365');
 		} catch (err) {
 			if (disposed || seq !== saveSeq[key]) return;
-			if (isAbortError(err)) return;
 			const status = statusOf(err);
 			const rejected = status !== null && status >= 400 && status < 500;
 			saveReceipts[key] = {
@@ -559,7 +558,6 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			disconnect = { phase: 'disconnected', errorKey: null, status: 204 };
 		} catch (err) {
 			if (disposed || seq !== disconnectSeq) return;
-			if (isAbortError(err)) return;
 			const status = statusOf(err);
 			const rejected = status !== null && status >= 400 && status < 500;
 			disconnect = {
@@ -590,7 +588,6 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			disconnect = { phase: 'still_connected', errorKey: null, status: 200 };
 		} catch (err) {
 			if (disposed || seq !== disconnectSeq) return;
-			if (isAbortError(err)) return;
 			disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: statusOf(err) };
 		}
 	}
@@ -669,7 +666,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			return 'loaded';
 		} catch (err) {
 			if (disposed || seq !== jobsSeq || jobsController !== own) return 'ignored';
-			if (isAbortError(err)) return 'ignored';
+			if (isAbortError(err) && own.signal.aborted) return 'ignored';
 			const status = statusOf(err);
 			if (status === 404 || status === 503) {
 				jobsUnavailableOrStale(status, err);
@@ -801,7 +798,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				res = await deps.startMigration(payload, own.signal);
 			} catch (err) {
 				if (disposed || seq !== startSeq || startController !== own) return;
-				if (isAbortError(err)) return;
+				if (isAbortError(err) && own.signal.aborted) return;
 				if (!contextStillMatches()) {
 					discardLateStart();
 					return;

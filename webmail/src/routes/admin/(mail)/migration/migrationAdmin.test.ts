@@ -1183,4 +1183,38 @@ describe('T54 start command state machine', () => {
 		expect(admin.canStart).toBe(true);
 		expect(mocks.startMigration).toHaveBeenCalledTimes(1);
 	});
+
+	it('treats external/transport AbortError as recoverable instead of wedging busy states', async () => {
+		const { admin, mocks } = makeHarness();
+		const abortErr = () => Object.assign(new Error('timeout'), { name: 'AbortError' });
+
+		mocks.getSourceConfig.mockRejectedValueOnce(abortErr());
+		await admin.loadSource('imap');
+		expect(admin.sourceRead.phase).toBe('error');
+
+		admin.forms.imap.host = 'imap.abort.test';
+		mocks.saveImap.mockRejectedValueOnce(abortErr());
+		await admin.saveSource('imap');
+		expect(admin.receiptFor('imap').phase).toBe('unconfirmed');
+
+		mocks.deleteSource.mockRejectedValueOnce(abortErr());
+		await admin.disconnectM365();
+		expect(admin.disconnect.phase).toBe('unconfirmed');
+		expect(admin.disconnectBusy).toBe(false);
+
+		mocks.getSourceConfig.mockRejectedValueOnce(abortErr());
+		await admin.recheckM365();
+		expect(admin.disconnect.phase).toBe('failed');
+		expect(admin.disconnectBusy).toBe(false);
+
+		addTargets(admin, 1);
+		mocks.startMigration.mockRejectedValueOnce(abortErr());
+		await admin.startMigration();
+		expect(admin.start.phase).toBe('unconfirmed');
+		expect(admin.retryGate).toBe('unconfirmed');
+
+		mocks.readJobs.mockRejectedValueOnce(abortErr());
+		expect(await admin.refreshJobs()).not.toBe('ignored');
+		expect(admin.jobsPhase).toBe('error');
+	});
 });
