@@ -58,7 +58,7 @@
 	let personalLoading = $state(true);
 	const loading = $derived($activeView.kind === 'personal' ? personalLoading : $listViewLoading);
 	let error = $state('');
-	let assignedError = $state<{ taskId: string; message: string } | null>(null);
+	let assignedErrors = $state<Record<string, { taskTitle: string; message: string }>>({});
 	let personalRefreshError = $state('');
 	let listRefreshError = $state.raw<{ listId: string; message: string } | null>(null);
 	const refreshError = $derived(
@@ -70,8 +70,13 @@
 					? listRefreshError.message
 					: ''
 	);
+	const assignedErrorText = $derived(
+		Object.values(assignedErrors)
+			.map((entry) => `${entry.taskTitle}: ${entry.message}`)
+			.join(' · ')
+	);
 	const viewError = $derived(
-		$activeView.kind === 'assigned' ? error || refreshError || (assignedError?.message ?? '') : error || refreshError
+		$activeView.kind === 'assigned' ? error || refreshError || assignedErrorText : error || refreshError
 	);
 
 	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown, access: number | null) {
@@ -132,8 +137,8 @@
 	let listDialogListId = $state<string | null>(null);
 	let listDialogName = $state('');
 	let listDialogBaseline = $state('');
-	const listDialogDirty = $derived(showListDialog && listDialogName !== listDialogBaseline);
 	let listDialogSaving = $state(false);
+	const listDialogDirty = $derived(showListDialog && (listDialogName !== listDialogBaseline || listDialogSaving));
 	let listDialogEpoch = 0;
 	let listDialogError = $state('');
 	let membersDialogList = $state<TaskList | null>(null);
@@ -288,7 +293,7 @@
 		pendingDeleteList = null;
 		membersDialogList = null;
 		error = '';
-		assignedError = null;
+		assignedErrors = {};
 		personalRefreshError = '';
 		listRefreshError = null;
 	});
@@ -391,6 +396,9 @@
 		const ta = e.currentTarget;
 		commentTextarea = ta; // captured for caret math in pickMention
 		commentBody = ta.value;
+		if (!commentBody.trim()) {
+			commentMentions = [];
+		}
 		const caret = ta.selectionStart ?? commentBody.length;
 		const m = /(?:^|\s)@([^\s@]*)$/.exec(commentBody.slice(0, caret));
 		closeMentionSuggestions();
@@ -493,18 +501,22 @@
 			(!target || isTargetAccessible(target, targetAccess));
 		commentSaving = true;
 		const submittedBody = commentBody;
+		const submittedMentions = [...commentMentions];
+		commentMentions = [];
 		try {
-			await taskCommentCreate(taskId, body, commentMentions);
+			await taskCommentCreate(taskId, body, submittedMentions);
 			if (!isCurrent()) return;
 			// Preserve text typed while the comment submission was in flight.
 			if (commentBody === submittedBody) {
 				commentBody = '';
-				commentMentions = [];
 				closeMentionSuggestions();
 			}
 			await loadActivity(taskId);
 		} catch (e) {
 			if (!isCurrent()) return;
+			if (commentBody === submittedBody && commentMentions.length === 0) {
+				commentMentions = submittedMentions;
+			}
 			error = parseError(e).message;
 		} finally {
 			if (alive && modalEpoch === epoch) commentSaving = false;
@@ -1798,12 +1810,17 @@
 										const status = (e.currentTarget as HTMLSelectElement).value;
 										try {
 											await setAssignedStatus(row.id, status);
-											if (alive && $activeView.kind === 'assigned' && assignedError?.taskId === row.id) {
-												assignedError = null;
+											if (alive && $activeView.kind === 'assigned' && assignedErrors[row.id]) {
+												const next = { ...assignedErrors };
+												delete next[row.id];
+												assignedErrors = next;
 											}
 										} catch (err) {
 											if (alive && $activeView.kind === 'assigned') {
-												assignedError = { taskId: row.id, message: parseError(err).message };
+												assignedErrors = {
+													...assignedErrors,
+													[row.id]: { taskTitle: row.title, message: parseError(err).message },
+												};
 											}
 										} finally {
 											await tick();

@@ -366,7 +366,7 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		render(TasksApp);
 		await screen.findByLabelText('Assigned to me: Review policy');
 		await fireEvent.change(screen.getByLabelText('Assigned to me: Review policy'), { target: { value: 'completed' } });
-		await screen.findByText('status denied');
+		await screen.findByText('Review policy: status denied');
 		expect(h.showToast).not.toHaveBeenCalled();
 		expect(screen.getAllByRole('alert')).toHaveLength(1);
 	});
@@ -608,10 +608,10 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		render(TasksApp);
 		const select = await screen.findByLabelText('Assigned to me: Audit logs');
 		await fireEvent.change(select, { target: { value: 'completed' } });
-		await vi.waitFor(() => expect(screen.getByText('temporary deny')).toBeVisible());
+		await vi.waitFor(() => expect(screen.getByText('Audit logs: temporary deny')).toBeVisible());
 		await fireEvent.change(select, { target: { value: 'in-progress' } });
 		await vi.waitFor(() => expect(h.setAssignedStatus).toHaveBeenCalledWith('32', 'in-progress'));
-		await vi.waitFor(() => expect(screen.queryByText('temporary deny')).toBeNull());
+		await vi.waitFor(() => expect(screen.queryByText('Audit logs: temporary deny')).toBeNull());
 	});
 
 	it('keeps listDialogDirty when renaming A to B and typing A back before save completes', async () => {
@@ -628,6 +628,10 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
 		await vi.waitFor(() => expect(h.renameTaskList).toHaveBeenCalledWith('list-1', 'Beta'));
 		await fireEvent.input(input, { target: { value: 'Alpha' } });
+		// Even before the pending save settles, reverting to Alpha must still guard closing.
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(await screen.findByText('Unsaved changes')).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
 		commit.resolve();
 		await settled();
 		expect(screen.getByRole('dialog', { name: 'Rename' })).toBeVisible();
@@ -644,10 +648,59 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		h.setAssignedStatus.mockRejectedValueOnce(new Error('task A denied')).mockResolvedValueOnce(undefined);
 		render(TasksApp);
 		await fireEvent.change(await screen.findByLabelText('Assigned to me: Task A'), { target: { value: 'completed' } });
-		await vi.waitFor(() => expect(screen.getByText('task A denied')).toBeVisible());
+		await vi.waitFor(() => expect(screen.getByText('Task A: task A denied')).toBeVisible());
 		await fireEvent.change(screen.getByLabelText('Assigned to me: Task B'), { target: { value: 'completed' } });
 		await vi.waitFor(() => expect(h.setAssignedStatus).toHaveBeenCalledWith('34', 'completed'));
 		await settled();
-		expect(screen.getByText('task A denied')).toBeVisible();
+		expect(screen.getByText('Task A: task A denied')).toBeVisible();
+	});
+
+	it('attributes concurrent assigned status failures without overwriting earlier errors', async () => {
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([
+			{ id: '35', title: 'Task Alpha', status: 'needs-action', ownerEmail: 'o@example.test', ownerName: 'O', listName: 'Ops' },
+			{ id: '36', title: 'Task Beta', status: 'needs-action', ownerEmail: 'o@example.test', ownerName: 'O', listName: 'Ops' },
+		]);
+		h.setAssignedStatus.mockRejectedValueOnce(new Error('denied')).mockRejectedValueOnce(new Error('denied'));
+		render(TasksApp);
+		await fireEvent.change(await screen.findByLabelText('Assigned to me: Task Alpha'), { target: { value: 'completed' } });
+		await fireEvent.change(screen.getByLabelText('Assigned to me: Task Beta'), { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Task Alpha: denied'));
+		expect(screen.getByRole('alert')).toHaveTextContent('Task Beta: denied');
+	});
+
+	it('supports mention keyboard navigation, clears stale mentions on mid-flight submit, and announces active candidates', async () => {
+		h.tasks.set([alpha]);
+		h.galSearch.mockResolvedValue([
+			{ id: 'c1', displayName: 'Ada Lovelace', email: 'ada@example.test' },
+			{ id: 'c2', displayName: 'Grace Hopper', email: 'grace@example.test' },
+		]);
+		const firstPost = Promise.withResolvers<void>();
+		h.taskCommentCreate.mockReturnValueOnce(firstPost.promise).mockResolvedValueOnce(undefined);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const detail = await openDetailFromTrigger('Prepare launch');
+		const textarea = within(detail).getByLabelText('Comment') as HTMLTextAreaElement;
+		await fireEvent.input(textarea, { target: { value: 'Hi @a', selectionStart: 5 } });
+		await vi.waitFor(() => expect(within(detail).getByRole('listbox', { name: 'Mention suggestions' })).toBeVisible());
+		await fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+		await vi.waitFor(() => expect(textarea.getAttribute('aria-activedescendant')).toBeTruthy());
+		expect(within(detail).getByText(/Selected suggestion 1 of 2/)).toBeInTheDocument();
+		await fireEvent.keyDown(textarea, { key: 'Escape' });
+		await vi.waitFor(() => expect(within(detail).queryByRole('listbox', { name: 'Mention suggestions' })).toBeNull());
+		await fireEvent.click(within(detail).getByRole('button', { name: 'Mention suggestions' }));
+		await vi.waitFor(() => expect(within(detail).getByRole('listbox', { name: 'Mention suggestions' })).toBeVisible());
+		await fireEvent.keyDown(textarea, { key: 'ArrowDown' });
+		await fireEvent.keyDown(textarea, { key: 'Enter' });
+		await vi.waitFor(() => expect(textarea.value).toContain('@Ada Lovelace'));
+
+		await fireEvent.click(within(detail).getByRole('button', { name: 'Comment' }));
+		await vi.waitFor(() => expect(h.taskCommentCreate).toHaveBeenCalledWith('11', expect.stringContaining('@Ada Lovelace'), ['ada@example.test']));
+		// Replace the draft while the first request is pending and submit a second comment.
+		await fireEvent.input(textarea, { target: { value: 'Follow-up note' } });
+		firstPost.resolve();
+		await vi.waitFor(() => expect(within(detail).getByRole('button', { name: 'Comment' })).toBeEnabled());
+		await fireEvent.click(within(detail).getByRole('button', { name: 'Comment' }));
+		await vi.waitFor(() => expect(h.taskCommentCreate).toHaveBeenNthCalledWith(2, '11', 'Follow-up note', []));
 	});
 });
