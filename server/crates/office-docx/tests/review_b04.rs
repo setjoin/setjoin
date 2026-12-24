@@ -907,7 +907,8 @@ fn overlapping_revisions_rejected_atomically_and_nested_revisions_roundtrip() {
     );
     assert_eq!(document, snapshot);
 
-    // Nested insertion and nested deletion are accepted and round-trip.
+    // Cross-author nesting insertion is rejected atomically; same-author
+    // nested insertion is accepted and round-trips.
     let mut nested = ReviewDocument::from_text("abcd").expect("nested document");
     nested
         .track_insertion(
@@ -917,11 +918,24 @@ fn overlapping_revisions_rejected_atomically_and_nested_revisions_roundtrip() {
             attribution(10, "Alice", "2026-12-23T09:10:00Z"),
         )
         .expect("outer insertion");
-    // Raw: a LMN bcd. Insert inside at index 3 (between M and N? wait indices:
-    // a0 L1 M2 N3 b4; inserting at 2 is between L and M, strictly inside).
-    nested
+    // Raw: a LMN bcd. Inserting at index 2 is between L and M, strictly
+    // inside Alice's insertion.
+    let before_nested = nested.clone();
+    let error = nested
         .track_insertion(0, 2, "!", attribution(11, "Bob", "2026-12-23T09:11:00Z"))
-        .expect("nested insertion");
+        .expect_err("cross-author nested insertion must fail closed");
+    assert_eq!(
+        error,
+        ReviewError::OverlappingRevisions {
+            first: 10,
+            second: 11
+        }
+    );
+    assert_eq!(nested, before_nested);
+    assert_eq!(nested.revision(11), None);
+    nested
+        .track_insertion(0, 2, "!", attribution(12, "Alice", "2026-12-23T09:12:00Z"))
+        .expect("same-author nested insertion");
     assert_eq!(nested.raw_text(), "aL!MNbcd");
     assert_eq!(nested.accepted_text(), "aL!MNbcd");
     assert_eq!(nested.rejected_text(), "abcd");
@@ -929,6 +943,227 @@ fn overlapping_revisions_rejected_atomically_and_nested_revisions_roundtrip() {
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse nested");
     assert_eq!(parsed, nested);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
+}
+
+#[test]
+fn relay_cross_author_insertion_inside_deletion_is_rejected_atomically() {
+    let base = "The cat sat.";
+    let mut document = ReviewDocument::from_text(base).expect("document");
+    let alice = Author::new("Alice").expect("Alice");
+    let bob = Author::new("Bob").expect("Bob");
+    let cat = char_range(base, "cat");
+    document
+        .track_deletion(
+            0,
+            cat.0,
+            cat.1,
+            attribution(1, "Alice", "2026-12-23T09:00:00Z"),
+        )
+        .expect("Alice deletion");
+    let snapshot = document.clone();
+
+    // Bob inserts strictly inside Alice's deleted "cat" (between 'c' and 'a').
+    let error = document
+        .track_insertion(
+            0,
+            cat.0 + 1,
+            "dog",
+            attribution(2, "Bob", "2026-12-23T09:01:00Z"),
+        )
+        .expect_err("insertion inside another author's deletion must fail closed");
+    assert_eq!(
+        error,
+        ReviewError::OverlappingRevisions {
+            first: 1,
+            second: 2
+        }
+    );
+    assert_eq!(document, snapshot);
+    assert_eq!(document.raw_text(), base);
+    assert_eq!(document.revision(2), None);
+    assert!(!document.raw_text().contains("dog"));
+    assert!(document
+        .revisions()
+        .all(|revision| revision.author() != &bob));
+    assert_eq!(
+        document.revision(1).expect("Alice deletion").author(),
+        &alice
+    );
+    assert_eq!(
+        document
+            .revision(1)
+            .expect("Alice deletion")
+            .timestamp_utc()
+            .as_str(),
+        "2026-12-23T09:00:00Z"
+    );
+    assert_eq!(document.accepted_text(), "The  sat.");
+    assert_eq!(document.rejected_text(), base);
+
+    let mut accepted = document.clone();
+    let outcome = accepted.accept_revision(1).expect("accept Alice deletion");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(accepted.raw_text(), "The  sat.");
+    assert_eq!(accepted.revision_count(), 0);
+    assert!(!accepted.raw_text().contains("dog"));
+
+    let mut rejected = document.clone();
+    let outcome = rejected.reject_revision(1).expect("reject Alice deletion");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(rejected.raw_text(), base);
+    assert_eq!(rejected.revision_count(), 0);
+    assert!(!rejected.raw_text().contains("dog"));
+
+    let mut accepted_all = document.clone();
+    let outcome = accepted_all.accept_all();
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(accepted_all.raw_text(), "The  sat.");
+    assert_eq!(accepted_all.revision_count(), 0);
+    assert!(!accepted_all.raw_text().contains("dog"));
+
+    let mut rejected_by_alice = document.clone();
+    let outcome = rejected_by_alice
+        .reject_by_author(&alice)
+        .expect("reject Alice");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(rejected_by_alice.raw_text(), base);
+    assert_eq!(rejected_by_alice.revision_count(), 0);
+    assert!(!rejected_by_alice.raw_text().contains("dog"));
+
+    // A boundary insertion by Bob stays disjoint, keeps Bob's own attribution
+    // and survives rejecting Alice.
+    let mut disjoint = document.clone();
+    disjoint
+        .track_insertion(
+            0,
+            cat.0,
+            "big ",
+            attribution(3, "Bob", "2026-12-23T09:02:00Z"),
+        )
+        .expect("Bob insertion at Alice deletion boundary");
+    assert_eq!(disjoint.raw_text(), "The big cat sat.");
+    let outcome = disjoint.reject_by_author(&alice).expect("reject Alice");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(disjoint.raw_text(), "The big cat sat.");
+    let bob_revision = disjoint.revision(3).expect("Bob revision");
+    assert_eq!(bob_revision.author(), &bob);
+    assert_eq!(
+        bob_revision.timestamp_utc().as_str(),
+        "2026-12-23T09:02:00Z"
+    );
+    assert_eq!(bob_revision.kind(), RevisionKind::Insert);
+    assert_eq!(disjoint.revision_count(), 1);
+    assert_eq!(disjoint.accepted_text(), "The big cat sat.");
+}
+
+#[test]
+fn relay_cross_author_insertion_inside_insertion_is_rejected_atomically() {
+    let base = "end";
+    let mut document = ReviewDocument::from_text(base).expect("document");
+    let alice = Author::new("Alice").expect("Alice");
+    let bob = Author::new("Bob").expect("Bob");
+    document
+        .track_insertion(
+            0,
+            0,
+            "hello",
+            attribution(1, "Alice", "2026-12-23T09:00:00Z"),
+        )
+        .expect("Alice insertion");
+    let snapshot = document.clone();
+
+    // Bob inserts strictly inside Alice's inserted "hello" (between 'e' and 'l').
+    let error = document
+        .track_insertion(0, 2, "XX", attribution(2, "Bob", "2026-12-23T09:01:00Z"))
+        .expect_err("insertion inside another author's insertion must fail closed");
+    assert_eq!(
+        error,
+        ReviewError::OverlappingRevisions {
+            first: 1,
+            second: 2
+        }
+    );
+    assert_eq!(document, snapshot);
+    assert_eq!(document.raw_text(), "helloend");
+    assert_eq!(document.revision(2), None);
+    assert!(!document.raw_text().contains("XX"));
+    assert!(document
+        .revisions()
+        .all(|revision| revision.author() != &bob));
+    assert_eq!(
+        document.revision(1).expect("Alice insertion").author(),
+        &alice
+    );
+    assert_eq!(
+        document
+            .revision(1)
+            .expect("Alice insertion")
+            .timestamp_utc()
+            .as_str(),
+        "2026-12-23T09:00:00Z"
+    );
+    assert_eq!(document.accepted_text(), "helloend");
+    assert_eq!(document.rejected_text(), base);
+
+    let mut rejected = document.clone();
+    let outcome = rejected.reject_revision(1).expect("reject Alice insertion");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(rejected.raw_text(), base);
+    assert_eq!(rejected.revision_count(), 0);
+    assert!(!rejected.raw_text().contains("XX"));
+
+    let mut rejected_by_alice = document.clone();
+    let outcome = rejected_by_alice
+        .reject_by_author(&alice)
+        .expect("reject Alice");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(rejected_by_alice.raw_text(), base);
+    assert_eq!(rejected_by_alice.revision_count(), 0);
+    assert!(!rejected_by_alice.raw_text().contains("XX"));
+
+    let mut accepted = document.clone();
+    let outcome = accepted.accept_revision(1).expect("accept Alice insertion");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(accepted.raw_text(), "helloend");
+    assert_eq!(accepted.revision_count(), 0);
+    assert!(!accepted.raw_text().contains("XX"));
+
+    let mut accepted_all = document.clone();
+    let outcome = accepted_all.accept_all();
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(accepted_all.raw_text(), "helloend");
+    assert_eq!(accepted_all.revision_count(), 0);
+    assert!(!accepted_all.raw_text().contains("XX"));
+
+    // Bob inserting at the boundary of Alice's insertion stays disjoint and
+    // keeps Bob's own attribution when Alice rejects.
+    let mut disjoint = document.clone();
+    disjoint
+        .track_insertion(0, 5, "!", attribution(3, "Bob", "2026-12-23T09:02:00Z"))
+        .expect("Bob insertion at Alice insertion boundary");
+    assert_eq!(disjoint.raw_text(), "hello!end");
+    let outcome = disjoint.reject_by_author(&alice).expect("reject Alice");
+    assert_eq!(outcome.applied(), &[1]);
+    assert_eq!(outcome.cascade_removed(), &[] as &[u32]);
+    assert_eq!(disjoint.raw_text(), "!end");
+    let bob_revision = disjoint.revision(3).expect("Bob revision");
+    assert_eq!(bob_revision.author(), &bob);
+    assert_eq!(
+        bob_revision.timestamp_utc().as_str(),
+        "2026-12-23T09:02:00Z"
+    );
+    assert_eq!(bob_revision.kind(), RevisionKind::Insert);
+    assert_eq!(disjoint.revision_count(), 1);
+    assert_eq!(disjoint.accepted_text(), "!end");
 }
 
 #[test]

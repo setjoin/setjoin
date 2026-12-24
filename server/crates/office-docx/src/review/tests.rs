@@ -265,7 +265,7 @@ fn insertion_strictly_inside_revision_inherits_parent_annotation() {
         .expect("outer");
     // Raw text: a X Y b. Inserting between X and Y is strictly inside rev 1.
     document
-        .track_insertion(0, 2, "Z", bob(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 2, "Z", alice(2, "2026-12-23T09:01:00Z"))
         .expect("nested");
     assert_eq!(document.raw_text(), "aXZYb");
     assert_eq!(
@@ -301,13 +301,42 @@ fn insertion_strictly_inside_revision_inherits_parent_annotation() {
 }
 
 #[test]
-fn insertion_inside_deletion_inherits_deletion_and_renders_del_text() {
+fn cross_author_insertion_inside_revision_is_rejected_atomically() {
+    let mut document = ReviewDocument::from_text("ab").expect("document");
+    document
+        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .expect("outer");
+    let before = document.clone();
+    assert_eq!(
+        document.track_insertion(0, 2, "Z", bob(2, "2026-12-23T09:01:00Z")),
+        Err(ReviewError::OverlappingRevisions {
+            first: 1,
+            second: 2
+        })
+    );
+    assert_eq!(document, before);
+    assert_eq!(document.revision(2), None);
+    assert_eq!(document.raw_text(), "aXYb");
+    assert_eq!(document.rejected_text(), "ab");
+
+    let mut rejected = document.clone();
+    rejected.reject_revision(1).expect("reject outer");
+    assert_eq!(rejected.raw_text(), "ab");
+    assert_eq!(rejected.revision_count(), 0);
+    let mut accepted = document.clone();
+    accepted.accept_revision(1).expect("accept outer");
+    assert_eq!(accepted.raw_text(), "aXYb");
+    assert_eq!(accepted.revision_count(), 0);
+}
+
+#[test]
+fn same_author_insertion_inside_deletion_inherits_deletion_and_renders_del_text() {
     let mut document = ReviewDocument::from_text("abcd").expect("document");
     document
         .track_deletion(0, 1, 3, alice(1, "2026-12-23T09:00:00Z"))
         .expect("delete");
     document
-        .track_insertion(0, 2, "X", bob(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 2, "X", alice(2, "2026-12-23T09:01:00Z"))
         .expect("insert inside deletion");
     assert_eq!(document.raw_text(), "abXcd");
     assert_eq!(
@@ -336,6 +365,36 @@ fn insertion_inside_deletion_inherits_deletion_and_renders_del_text() {
         .contains("<w:delText xml:space=\"preserve\">X</w:delText>"));
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
     assert_eq!(parsed, document);
+}
+
+#[test]
+fn cross_author_insertion_inside_deletion_is_rejected_atomically() {
+    let mut document = ReviewDocument::from_text("abcd").expect("document");
+    document
+        .track_deletion(0, 1, 3, alice(1, "2026-12-23T09:00:00Z"))
+        .expect("delete");
+    let before = document.clone();
+    assert_eq!(
+        document.track_insertion(0, 2, "X", bob(2, "2026-12-23T09:01:00Z")),
+        Err(ReviewError::OverlappingRevisions {
+            first: 1,
+            second: 2
+        })
+    );
+    assert_eq!(document, before);
+    assert_eq!(document.revision(2), None);
+    assert_eq!(document.raw_text(), "abcd");
+    assert_eq!(document.accepted_text(), "ad");
+    assert_eq!(document.rejected_text(), "abcd");
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(1).expect("accept deletion");
+    assert_eq!(accepted.raw_text(), "ad");
+    assert_eq!(accepted.revision_count(), 0);
+    let mut accept_all = document.clone();
+    accept_all.accept_all();
+    assert_eq!(accept_all.raw_text(), "ad");
+    assert_eq!(accept_all.revision_count(), 0);
 }
 
 #[test]
@@ -570,12 +629,12 @@ fn reject_by_author_cascades_only_nested_revisions_and_reports_them() {
         .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
         .expect("alice insert");
     document
-        .track_insertion(0, 2, "Z", bob(2, "2026-12-23T09:01:00Z"))
-        .expect("bob nested insert");
+        .track_deletion(0, 1, 2, bob(2, "2026-12-23T09:01:00Z"))
+        .expect("bob delete inside alice insert");
     document
         .track_insertion(0, 0, "P", alice(3, "2026-12-23T09:02:00Z"))
         .expect("alice separate insert");
-    assert_eq!(document.raw_text(), "PaXZYb");
+    assert_eq!(document.raw_text(), "PaXYb");
     let outcome = document
         .reject_by_author(&Author::new("Alice").expect("author"))
         .expect("reject alice");
@@ -637,8 +696,8 @@ fn reject_outer_insertion_removes_nested_revisions() {
         .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
         .expect("outer");
     document
-        .track_insertion(0, 2, "Z", bob(2, "2026-12-23T09:01:00Z"))
-        .expect("inner");
+        .track_deletion(0, 1, 2, bob(2, "2026-12-23T09:01:00Z"))
+        .expect("delete inserted text");
     let outcome = document.reject_revision(1).expect("reject outer");
     assert_eq!(outcome.applied(), &[1]);
     assert_eq!(outcome.cascade_removed(), &[2]);
@@ -1516,4 +1575,50 @@ fn canonical_roundtrip_pins_wrapper_order_and_attributes() {
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
     assert_eq!(parsed, document);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
+}
+
+fn nested_revision_xml(depth: usize, author: &str) -> String {
+    let mut xml = String::from("<w:p>");
+    for id in 1..=depth {
+        xml.push_str(&format!(
+            "<w:ins w:id=\"{id}\" w:author=\"{author}\" w:date=\"2026-12-23T09:00:00Z\">"
+        ));
+    }
+    xml.push_str("<w:r><w:t>x</w:t></w:r>");
+    for _ in 0..depth {
+        xml.push_str("</w:ins>");
+    }
+    xml.push_str("</w:p>");
+    xml
+}
+
+#[test]
+fn parser_and_serializer_enforce_revision_nesting_depth_limit() {
+    let limit = super::ooxml::MAX_REVIEW_NESTING_DEPTH;
+    assert_eq!(limit, 64);
+
+    let at_limit = parse(&nested_revision_xml(limit, "Alice"), "").expect("nesting at limit");
+    assert_eq!(at_limit.revision_count(), limit);
+    let fragments = at_limit.to_ooxml_fragments().expect("serialize at limit");
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse at limit"),
+        at_limit
+    );
+
+    assert_eq!(
+        parse(&nested_revision_xml(limit + 1, "Alice"), ""),
+        Err(ReviewError::RevisionNestingTooDeep { limit })
+    );
+
+    let mut document = ReviewDocument::from_text("ab").expect("document");
+    for index in 1..=(limit + 1) {
+        let id = u32::try_from(index).expect("revision id fits in u32");
+        document
+            .track_insertion(0, index, "XY", alice(id, "2026-12-23T09:00:00Z"))
+            .expect("same-author nested insertion");
+    }
+    assert_eq!(
+        document.to_ooxml_fragments(),
+        Err(ReviewError::RevisionNestingTooDeep { limit })
+    );
 }

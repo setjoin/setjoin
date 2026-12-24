@@ -16,17 +16,22 @@
 //! * Revision ranges are contiguous within one paragraph and form a laminar
 //!   family: any two ranges are disjoint or one contains the other. Crossing
 //!   ranges are rejected atomically with [`ReviewError::OverlappingRevisions`].
-//! * Inserting text strictly inside an existing revision range inherits that
-//!   range's annotations, so nested revisions stay contiguous and laminar.
+//! * Inserting text strictly inside an existing revision range is allowed only
+//!   when every enclosing revision has the same author; the new text inherits
+//!   only those same-author annotations, so nested revisions stay contiguous
+//!   and laminar. Inserting strictly inside another author's revision is
+//!   rejected atomically with [`ReviewError::OverlappingRevisions`] and leaves
+//!   the document unchanged; newly inserted text is never annotated with
+//!   another author's insertion or deletion revisions.
 //! * Root comments own a non-empty anchored range. Replies inherit the thread
 //!   anchor and resolved state; resolving/reopening applies to the whole
 //!   thread. Comment markers are never deleted by accept/reject, so sibling
 //!   comments and threads are preserved; a range whose text is removed
 //!   collapses to an empty anchor instead of vanishing.
-//! * Rejecting one author's revision leaves every revision of another author
-//!   intact. A nested revision whose text is removed by accepting/rejecting an
-//!   enclosing revision is removed transparently and reported in
-//!   [`ApplyOutcome::cascade_removed`].
+//! * Rejecting one author's revision preserves another author's disjoint
+//!   revisions. A nested revision whose entire text is removed by
+//!   accepting/rejecting an enclosing revision is removed transparently and
+//!   reported in [`ApplyOutcome::cascade_removed`].
 //! * OOXML fragments are canonical and deterministic: XML escaping is applied
 //!   to text and attributes, `w:ins`/`w:del` wrappers are nested from validated
 //!   ranges and carry `w:id`/`w:author`/`w:date`, root comments emit
@@ -34,6 +39,9 @@
 //!   and parsing rejects malformed XML, unknown elements/attributes, duplicate
 //!   ids, missing/extra markers or references, reply markers, empty revisions,
 //!   and non-laminar annotations instead of silently dropping revisions.
+//!   Parsing and serialization also enforce a maximum `w:ins`/`w:del` nesting
+//!   depth of 64, returning [`ReviewError::RevisionNestingTooDeep`] instead of
+//!   overflowing the stack.
 //! * Thread metadata is serialized on `w:comment` as auxiliary `w:parent` and
 //!   `w:resolved` attributes; the fragment model is deterministic and
 //!   round-trips, but native Microsoft Word reopen of threaded extensions is

@@ -54,8 +54,12 @@ pub enum ReviewError {
     WrongRevisionKind { id: u32 },
     /// A revision's annotated characters are not contiguous within a paragraph.
     NonContiguousRevision(u32),
-    /// Two revision ranges cross: neither is disjoint nor nested.
+    /// Two revision ranges cross, or a new insertion would fall strictly
+    /// inside a revision authored by a different author and inherit its
+    /// annotations.
     OverlappingRevisions { first: u32, second: u32 },
+    /// `w:ins`/`w:del` nesting exceeds the supported depth bound.
+    RevisionNestingTooDeep { limit: usize },
     /// A reply references a comment id that does not exist.
     UnknownCommentParent { comment_id: u32, parent_id: u32 },
     /// Comment parent links contain a cycle.
@@ -155,7 +159,11 @@ impl fmt::Display for ReviewError {
             }
             Self::OverlappingRevisions { first, second } => write!(
                 f,
-                "revisions {first} and {second} partially overlap; revisions must be disjoint or nested"
+                "revisions {first} and {second} are not disjoint; revisions must be disjoint or nested within the same author"
+            ),
+            Self::RevisionNestingTooDeep { limit } => write!(
+                f,
+                "revision nesting exceeds the maximum depth of {limit}"
             ),
             Self::UnknownCommentParent {
                 comment_id,

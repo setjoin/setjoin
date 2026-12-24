@@ -15,6 +15,10 @@ use crate::package::WML_NS;
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
+/// Maximum nesting depth of `w:ins`/`w:del` wrappers accepted by the parser
+/// and emitted by the serializer.
+pub(super) const MAX_REVIEW_NESTING_DEPTH: usize = 64;
+
 fn parse_xml_fragment<'a>(
     fragment: &'static str,
     xml: &'a str,
@@ -194,6 +198,13 @@ struct DocBuilder {
     order: usize,
 }
 
+#[derive(Default)]
+struct ActiveRevisions {
+    insertions: Vec<u32>,
+    deletions: Vec<u32>,
+    depth: usize,
+}
+
 impl DocBuilder {
     fn next_order(&mut self) -> usize {
         let order = self.order;
@@ -207,8 +218,7 @@ impl DocBuilder {
         paragraph_index: usize,
         tokens: &mut Vec<Token>,
         char_count: &mut usize,
-        active_ins: &mut Vec<u32>,
-        active_del: &mut Vec<u32>,
+        active: &mut ActiveRevisions,
     ) -> Result<(), ReviewError> {
         for child in parent.children() {
             if child.is_text() {
@@ -236,6 +246,11 @@ impl DocBuilder {
             let local = child.tag_name().name();
             match local {
                 "ins" | "del" => {
+                    if active.depth >= MAX_REVIEW_NESTING_DEPTH {
+                        return Err(ReviewError::RevisionNestingTooDeep {
+                            limit: MAX_REVIEW_NESTING_DEPTH,
+                        });
+                    }
                     let kind = if local == "ins" {
                         RevisionKind::Insert
                     } else {
@@ -259,22 +274,18 @@ impl DocBuilder {
                     );
                     let before = *char_count;
                     if kind == RevisionKind::Insert {
-                        active_ins.push(id);
+                        active.insertions.push(id);
                     } else {
-                        active_del.push(id);
+                        active.deletions.push(id);
                     }
-                    let result = self.parse_children(
-                        child,
-                        paragraph_index,
-                        tokens,
-                        char_count,
-                        active_ins,
-                        active_del,
-                    );
+                    active.depth += 1;
+                    let result =
+                        self.parse_children(child, paragraph_index, tokens, char_count, active);
+                    active.depth -= 1;
                     if kind == RevisionKind::Insert {
-                        active_ins.pop();
+                        active.insertions.pop();
                     } else {
-                        active_del.pop();
+                        active.deletions.pop();
                     }
                     result?;
                     if *char_count == before {
@@ -314,7 +325,7 @@ impl DocBuilder {
                         match run_child.tag_name().name() {
                             "t" | "delText" => {
                                 let is_del_text = run_child.tag_name().name() == "delText";
-                                let expect_del_text = !active_del.is_empty();
+                                let expect_del_text = !active.deletions.is_empty();
                                 if is_del_text != expect_del_text {
                                     return Err(malformed(
                                         "document",
@@ -329,8 +340,9 @@ impl DocBuilder {
                                 let text = parse_text_only(run_child, "document")?;
                                 validate_text(&text)?;
                                 let insertions: BTreeSet<u32> =
-                                    active_ins.iter().copied().collect();
-                                let deletions: BTreeSet<u32> = active_del.iter().copied().collect();
+                                    active.insertions.iter().copied().collect();
+                                let deletions: BTreeSet<u32> =
+                                    active.deletions.iter().copied().collect();
                                 for ch in text.chars() {
                                     tokens.push(Token::Char {
                                         ch,
@@ -440,16 +452,14 @@ fn parse_document_fragment(xml: &str) -> Result<ParsedDocumentParts, ReviewError
         check_attributes(child, "document", &[], false)?;
         let mut tokens = Vec::new();
         let mut char_count = 0usize;
-        let mut active_ins = Vec::new();
-        let mut active_del = Vec::new();
+        let mut active = ActiveRevisions::default();
         let paragraph_index = paragraphs.len();
         builder.parse_children(
             child,
             paragraph_index,
             &mut tokens,
             &mut char_count,
-            &mut active_ins,
-            &mut active_del,
+            &mut active,
         )?;
         paragraphs.push(Paragraph { tokens });
     }
@@ -821,6 +831,7 @@ impl SpanContext<'_> {
         hi_exclusive: usize,
         children: &[usize],
         active_deleted: bool,
+        depth: usize,
         out: &mut String,
     ) -> Result<(), ReviewError> {
         let mut index = lo;
@@ -838,13 +849,25 @@ impl SpanContext<'_> {
                     ));
                 }
                 if child.start == index {
+                    if depth >= MAX_REVIEW_NESTING_DEPTH {
+                        return Err(ReviewError::RevisionNestingTooDeep {
+                            limit: MAX_REVIEW_NESTING_DEPTH,
+                        });
+                    }
                     let revision = self
                         .revisions
                         .get(&child.id)
                         .ok_or(ReviewError::RevisionNotFound(child.id))?;
                     let deleted = active_deleted || child.kind == RevisionKind::Delete;
                     emit_revision_open(out, revision);
-                    self.emit(child.start, child.end + 1, &child.children, deleted, out)?;
+                    self.emit(
+                        child.start,
+                        child.end + 1,
+                        &child.children,
+                        deleted,
+                        depth + 1,
+                        out,
+                    )?;
                     emit_revision_close(out, revision);
                     index = child.end + 1;
                     child_cursor += 1;
@@ -1005,7 +1028,7 @@ fn serialize_paragraph(
         nodes: &nodes,
         revisions: &document.revisions,
     };
-    context.emit(0, paragraph.tokens.len(), &roots, false, out)?;
+    context.emit(0, paragraph.tokens.len(), &roots, false, 0, out)?;
     out.push_str("</w:p>");
     Ok(())
 }

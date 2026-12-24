@@ -217,9 +217,13 @@ impl ReviewDocument {
 
     /// Add a tracked insertion of `text` at `char_index` in `paragraph`.
     ///
-    /// Text inserted strictly inside an existing revision range inherits that
-    /// range's annotations, so nested revisions remain contiguous and
-    /// laminar. Inserting at a boundary is disjoint from the adjacent revision.
+    /// Text inserted strictly inside an existing revision range authored by the
+    /// same author inherits that range's annotations, so nested revisions
+    /// remain contiguous and laminar. Inserting strictly inside a revision
+    /// range authored by a different author is rejected atomically with
+    /// [`ReviewError::OverlappingRevisions`], so newly inserted cross-author
+    /// text never inherits another author's annotations. Inserting at a
+    /// boundary is disjoint from the adjacent revision.
     pub fn track_insertion(
         &mut self,
         paragraph: usize,
@@ -290,14 +294,32 @@ impl ReviewDocument {
             }
             insert_at = Some(tokens.len());
         }
-        let mut insertions = match (&previous_ins, &next_ins) {
+        let inherited_insertions: BTreeSet<RevisionId> = match (&previous_ins, &next_ins) {
             (Some(previous), Some(next)) => previous.intersection(next).copied().collect(),
             _ => BTreeSet::new(),
         };
-        let deletions = match (&previous_del, &next_del) {
+        let inherited_deletions: BTreeSet<RevisionId> = match (&previous_del, &next_del) {
             (Some(previous), Some(next)) => previous.intersection(next).copied().collect(),
             _ => BTreeSet::new(),
         };
+        let shared_annotations: BTreeSet<RevisionId> = inherited_insertions
+            .iter()
+            .chain(inherited_deletions.iter())
+            .copied()
+            .collect();
+        for enclosing in &shared_annotations {
+            let Some(revision) = self.revisions.get(enclosing) else {
+                return Err(ReviewError::RevisionNotFound(*enclosing));
+            };
+            if revision.author() != attribution.author() {
+                return Err(ReviewError::OverlappingRevisions {
+                    first: (*enclosing).min(id),
+                    second: (*enclosing).max(id),
+                });
+            }
+        }
+        let mut insertions = inherited_insertions;
+        let deletions = inherited_deletions;
         insertions.insert(id);
         let new_tokens: Vec<Token> = text
             .chars()
