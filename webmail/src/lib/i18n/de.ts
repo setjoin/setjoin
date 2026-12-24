@@ -4732,14 +4732,46 @@ const de: Record<string, string> = {
 
   // ── F3: simulate ────────────────────────────────────────────────────────
   "admin.conditional_access.simulate.empty":
-    "Erstellen Sie links einen Kontext und führen Sie eine Simulation durch, um zu sehen, welche Richtlinie greifen würde.",
+    "Erstellen Sie einen Kontext und führen Sie eine Simulation durch, um zu sehen, welche Richtlinie greifen würde.",
   "admin.conditional_access.simulate.run": "Simulation ausführen",
   "admin.conditional_access.simulate.running": "Wird ausgeführt…",
   "admin.conditional_access.simulate.more_conditions": "Weitere Bedingungen",
+  "admin.conditional_access.simulate.form_label": "Simulationskontext",
+  "admin.conditional_access.simulate.results_label": "Richtlinienauswertung",
   "admin.conditional_access.simulate.seed_from_signin":
     "Aus Anmeldung befüllen",
+  "admin.conditional_access.simulate.seed_correlation_label":
+    "Korrelations-ID der Anmeldung",
+  "admin.conditional_access.simulate.seed_not_found":
+    "Keine Anmeldung passt zu dieser Korrelations-ID.",
+  "admin.conditional_access.simulate.seed_error":
+    "Anmeldung konnte nicht geladen werden. Erneut versuchen.",
+  "admin.conditional_access.simulate.seed_invalid":
+    "Die Anmeldungssuche hat keinen lesbaren Datensatz geliefert.",
+  "admin.conditional_access.simulate.seeded_title":
+    "Aus Anmeldung {id} befüllt",
+  "admin.conditional_access.simulate.seed_missing":
+    "Nicht in dieser Anmeldung enthalten (leer gelassen): {fields}",
   "admin.conditional_access.simulate.seed_toast":
     "Kontext aus Anmeldung {id} geladen.",
+  "admin.conditional_access.simulate.user_id": "Benutzer-ID (numerisch)",
+  "admin.conditional_access.simulate.user_id_invalid":
+    "Geben Sie eine positive numerische Benutzer-ID ein oder lassen Sie das Feld leer.",
+  "admin.conditional_access.simulate.protocol": "Protokoll",
+  "admin.conditional_access.simulate.user_agent": "User-Agent",
+  "admin.conditional_access.simulate.auth_method": "Authentifizierungsmethode",
+  "admin.conditional_access.simulate.not_specified": "Nicht angegeben",
+  "admin.conditional_access.simulate.inputs": "Simulierte Eingaben",
+  "admin.conditional_access.simulate.no_inputs":
+    "Keine ausdrücklichen Eingaben — Server-Standardwerte wurden verwendet.",
+  "admin.conditional_access.simulate.incomplete":
+    "Die Simulation hat ein unvollständiges Ergebnis geliefert.",
+  "admin.conditional_access.simulate.missing_policy_trace":
+    "Die passende Richtlinie war nicht in der Auswertung enthalten.",
+  "admin.conditional_access.simulate.report_only":
+    "Nur-Bericht-Ergebnis — keine wirksame Richtlinie passt:",
+  "admin.conditional_access.simulate.announce_report_only":
+    "Nur Bericht: {outcome} für {policy}.",
   "admin.conditional_access.simulate.nomatch":
     "Keine Richtlinie würde auf diesen Kontext zutreffen — die Anmeldung wäre standardmäßig erlaubt.",
   "admin.conditional_access.simulate.load_error":
@@ -4757,6 +4789,25 @@ const de: Record<string, string> = {
   "admin.conditional_access.trace.condition.factors": "Faktoren",
   "admin.conditional_access.trace.condition.acr": "ACR-Ebene",
   "admin.conditional_access.trace.condition.scope": "Bereich",
+  "admin.conditional_access.trace.condition.device_trust": "Gerätevertrauen",
+  "admin.conditional_access.trace.condition.ip_reputation": "IP-Reputation",
+  "admin.conditional_access.trace.condition.geo_risk_tier": "Geo-Risikostufe",
+  "admin.conditional_access.trace.condition.user_group": "Benutzergruppe",
+  "admin.conditional_access.trace.condition.auth_method": "Authentifizierungsmethode",
+  "admin.conditional_access.trace.condition.time_of_day": "Tageszeit",
+  "admin.conditional_access.trace.condition.location_in": "Standort",
+  "admin.conditional_access.trace.condition.device_platform": "Geräteplattform",
+  "admin.conditional_access.trace.condition.device_bound": "Gerätegebunden",
+  "admin.conditional_access.trace.condition.require_approved_client_app": "Genehmigte Client-App",
+  "admin.conditional_access.trace.policy_fallback": "Richtlinie #{id}",
+
+  // ── T42: sign-in/decision semantics shared by why + simulate ─────────────
+  "admin.conditional_access.decision.allow": "Zulässig",
+  "admin.conditional_access.decision.block": "Blockiert",
+  "admin.conditional_access.decision.step_up": "Erweiterte Authentifizierung erforderlich",
+  "admin.conditional_access.decision.notify": "Nur benachrichtigen",
+  "admin.conditional_access.decision.unknown":
+    "Unbekannter Entscheidungswert von einem neueren Server.",
 
   // ── F3: coverage ─────────────────────────────────────────────────────────
   "admin.conditional_access.coverage.all_clear":
@@ -4792,6 +4843,13 @@ const de: Record<string, string> = {
     'Kein Benutzer entspricht „{q}". Überprüfen Sie die Adresse oder ID.',
   "admin.conditional_access.why.zero_signins":
     "Keine Anmeldungen für {user} in den letzten {window}.",
+  "admin.conditional_access.why.applied": "Angewandte Suche",
+  "admin.conditional_access.why.invalid_response": "Die Suche hat keine gültige Liste der Anmeldungen geliefert.",
+  "admin.conditional_access.why.window_limit": "Das Limit von 30 Tagen ist erreicht. Ändern oder löschen Sie die Suchfelder, um einen anderen Zeitraum zu prüfen.",
+  "admin.conditional_access.why.sign_ins": "Anmeldungen",
+  "admin.conditional_access.why.policy_trace": "Richtlinienauswertung",
+  "admin.conditional_access.why.no_trace":
+    "Für diese Anmeldung wurden keine Auswertungsschritte aufgezeichnet.",
   "admin.conditional_access.why.widen": "Zeitfenster erweitern",
   "admin.conditional_access.why.load_error":
     "Anmeldungs-Trace konnte nicht geladen werden. Erneut versuchen.",
@@ -4803,6 +4861,7 @@ const de: Record<string, string> = {
   "admin.conditional_access.why.correlation_label":
     "Korrelations-ID (optional)",
   "admin.conditional_access.why.lookup_btn": "Nachschlagen",
+  "admin.conditional_access.why.clear": "Bedingungen löschen",
   "admin.conditional_access.why.window.24h": "Letzte 24 Stunden",
   "admin.conditional_access.why.window.7d": "Letzte 7 Tage",
   "admin.conditional_access.why.window.30d": "Letzte 30 Tage",
@@ -5211,6 +5270,22 @@ const de: Record<string, string> = {
   "tou_admin.deleted_toast": "Dokument gelöscht.",
 
   // ── User risk dashboard (CA-3b T13) ──
+  "risk.review.receipts_label": "Ergebnisse des Zurücksetzens und verbleibender Prüfbereich",
+  "risk.review.receipts_heading": "Ergebnisse des Zurücksetzens",
+  "risk.review.scope_page": "Bestätigter Umfang: {count} ausgewählte Benutzer auf Seite {page} zum Bestätigungszeitpunkt.",
+  "risk.review.scope_all": "Bestätigter Umfang: alle {count} passenden Benutzer zum Bestätigungszeitpunkt.",
+  "risk.review.summary": "{succeeded} von {total} Zurücksetzungen bestätigt; {notConfirmed} nicht bestätigt; {retained} für eine neue Bestätigung ausgewählt geblieben.",
+  "risk.review.target_success": "{email}: Zurücksetzen bestätigt (HTTP 204).",
+  "risk.review.target_failed": "{email}: Zurücksetzen fehlgeschlagen (HTTP {status}).",
+  "risk.review.target_denied": "{email}: Berechtigung verweigert (HTTP {status}); von diesem Stapel nicht zurückgesetzt.",
+  "risk.review.target_not_found": "{email}: Benutzerrisikodatensatz nicht gefunden (HTTP 404).",
+  "risk.review.target_nonstandard": "{email}: unerwartete HTTP-Antwort {status} statt 204; Zurücksetzen unbestätigt.",
+  "risk.review.target_unknown": "{email}: Ergebnis des Zurücksetzens unbestätigt (Netzwerkfehler, Zeitüberschreitung oder Gateway-Unsicherheit).",
+  "risk.review.target_skipped": "{email}: nach verweigerter Berechtigung nicht versucht.",
+  "risk.review.limitation_absence": "Ein frisch gelesenes Listenlimit kann begrenzt sein und ausgeblendete behobene Einträge enthalten; ein fehlendes Ziel ist daher kein Erfolgsnachweis. Nur weiterhin unverändert gelistete und berechtigte Ziele bleiben für eine neue Bestätigung ausgewählt.",
+  "risk.review.announce": "Stapel-Zurücksetzen abgeschlossen: {succeeded} von {total} bestätigt; {notConfirmed} unbestätigt.",
+  "risk.review.toast_success": "{count} Zurücksetzung(en) bestätigt.",
+  "risk.review.toast_partial": "Stapel mit unbestätigten Zielen abgeschlossen.",
   "risk.title": "Benutzerrisiko",
   "risk.honesty":
     "Deterministische lokale Heuristik (Geschwindigkeit fehlgeschlagener Authentifizierungen + Länder-Paar-Unmöglichkeitsreise über die Anmeldeverlauf). Ländergranular, kein GPS; kein Microsoft Entra ML.",

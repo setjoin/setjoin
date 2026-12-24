@@ -4663,13 +4663,43 @@ const en: Record<string, string> = {
 
   // ── F3: simulate ────────────────────────────────────────────────────────
   "admin.conditional_access.simulate.empty":
-    "Build a context on the left and run a simulation to see which policy would apply.",
+    "Build a context and run a simulation to see which policy would apply.",
   "admin.conditional_access.simulate.run": "Run simulation",
   "admin.conditional_access.simulate.running": "Running…",
   "admin.conditional_access.simulate.more_conditions": "More conditions",
+  "admin.conditional_access.simulate.form_label": "Simulation context",
+  "admin.conditional_access.simulate.results_label": "Policy evaluation results",
   "admin.conditional_access.simulate.seed_from_signin": "Seed from a sign-in",
+  "admin.conditional_access.simulate.seed_correlation_label": "Sign-in correlation ID",
+  "admin.conditional_access.simulate.seed_not_found":
+    "No sign-in record matched that correlation ID.",
+  "admin.conditional_access.simulate.seed_error":
+    "Couldn't load the sign-in record. Retry.",
+  "admin.conditional_access.simulate.seed_invalid":
+    "The sign-in lookup did not return a readable record.",
+  "admin.conditional_access.simulate.seeded_title": "Seeded from sign-in {id}",
+  "admin.conditional_access.simulate.seed_missing":
+    "Not in this sign-in record (left blank): {fields}",
   "admin.conditional_access.simulate.seed_toast":
     "Loaded context from sign-in {id}.",
+  "admin.conditional_access.simulate.user_id": "User ID (numeric)",
+  "admin.conditional_access.simulate.user_id_invalid":
+    "Enter a positive numeric user ID, or leave it blank.",
+  "admin.conditional_access.simulate.protocol": "Protocol",
+  "admin.conditional_access.simulate.user_agent": "User agent",
+  "admin.conditional_access.simulate.auth_method": "Authentication method",
+  "admin.conditional_access.simulate.not_specified": "Not specified",
+  "admin.conditional_access.simulate.inputs": "Simulated inputs",
+  "admin.conditional_access.simulate.no_inputs":
+    "No explicit inputs — server defaults were used.",
+  "admin.conditional_access.simulate.incomplete":
+    "The simulation returned an incomplete result.",
+  "admin.conditional_access.simulate.missing_policy_trace":
+    "The matched policy was not included in the evaluation trace.",
+  "admin.conditional_access.simulate.report_only":
+    "Report-only finding — no enforced policy matched:",
+  "admin.conditional_access.simulate.announce_report_only":
+    "Report-only: {outcome} for {policy}.",
   "admin.conditional_access.simulate.nomatch":
     "No policy would apply to this context — the sign-in would be allowed by default.",
   "admin.conditional_access.simulate.load_error":
@@ -4687,6 +4717,25 @@ const en: Record<string, string> = {
   "admin.conditional_access.trace.condition.factors": "Factors",
   "admin.conditional_access.trace.condition.acr": "ACR level",
   "admin.conditional_access.trace.condition.scope": "Scope",
+  "admin.conditional_access.trace.condition.device_trust": "Device trust",
+  "admin.conditional_access.trace.condition.ip_reputation": "IP reputation",
+  "admin.conditional_access.trace.condition.geo_risk_tier": "Geo risk tier",
+  "admin.conditional_access.trace.condition.user_group": "User group",
+  "admin.conditional_access.trace.condition.auth_method": "Authentication method",
+  "admin.conditional_access.trace.condition.time_of_day": "Time of day",
+  "admin.conditional_access.trace.condition.location_in": "Location",
+  "admin.conditional_access.trace.condition.device_platform": "Device platform",
+  "admin.conditional_access.trace.condition.device_bound": "Device-bound",
+  "admin.conditional_access.trace.condition.require_approved_client_app": "Approved client app",
+  "admin.conditional_access.trace.policy_fallback": "Policy #{id}",
+
+  // ── T42: sign-in/decision semantics shared by why + simulate ─────────────
+  "admin.conditional_access.decision.allow": "Allowed",
+  "admin.conditional_access.decision.block": "Blocked",
+  "admin.conditional_access.decision.step_up": "Step-up required",
+  "admin.conditional_access.decision.notify": "Notify only",
+  "admin.conditional_access.decision.unknown":
+    "Unrecognised decision value from a newer server.",
 
   // ── F3: coverage ─────────────────────────────────────────────────────────
   "admin.conditional_access.coverage.all_clear":
@@ -4720,6 +4769,13 @@ const en: Record<string, string> = {
     'No user matches "{q}". Check the address or ID.',
   "admin.conditional_access.why.zero_signins":
     "No sign-ins for {user} in the last {window}.",
+  "admin.conditional_access.why.applied": "Applied search",
+  "admin.conditional_access.why.invalid_response": "The lookup did not return a valid list of sign-ins.",
+  "admin.conditional_access.why.window_limit": "30-day limit reached. Change or clear the search fields to check another period.",
+  "admin.conditional_access.why.sign_ins": "Sign-in records",
+  "admin.conditional_access.why.policy_trace": "Policy evaluation trace",
+  "admin.conditional_access.why.no_trace":
+    "No evaluation steps were recorded for this sign-in.",
   "admin.conditional_access.why.widen": "Widen the window",
   "admin.conditional_access.why.load_error":
     "Couldn't load the sign-in trace. Retry.",
@@ -4729,6 +4785,7 @@ const en: Record<string, string> = {
   "admin.conditional_access.why.window_label": "Time window",
   "admin.conditional_access.why.correlation_label": "Correlation ID (optional)",
   "admin.conditional_access.why.lookup_btn": "Look up",
+  "admin.conditional_access.why.clear": "Clear conditions",
   "admin.conditional_access.why.window.24h": "Last 24 hours",
   "admin.conditional_access.why.window.7d": "Last 7 days",
   "admin.conditional_access.why.window.30d": "Last 30 days",
@@ -5076,6 +5133,22 @@ const en: Record<string, string> = {
   "tou_admin.deleted_toast": "Document deleted.",
 
   // ── User risk dashboard (CA-3b T13) ──
+  "risk.review.receipts_label": "Reset results and remaining review scope",
+  "risk.review.receipts_heading": "Reset results",
+  "risk.review.scope_page": "Confirmed scope: {count} selected users on page {page} at confirmation time.",
+  "risk.review.scope_all": "Confirmed scope: all {count} matching users at confirmation time.",
+  "risk.review.summary": "{succeeded} of {total} reset confirmed; {notConfirmed} not confirmed; {retained} kept selected for a new confirmation.",
+  "risk.review.target_success": "{email}: reset confirmed (HTTP 204).",
+  "risk.review.target_failed": "{email}: reset failed (HTTP {status}).",
+  "risk.review.target_denied": "{email}: permission denied (HTTP {status}); not reset by this batch.",
+  "risk.review.target_not_found": "{email}: user risk record not found (HTTP 404).",
+  "risk.review.target_nonstandard": "{email}: unexpected HTTP {status} instead of 204; reset unconfirmed.",
+  "risk.review.target_unknown": "{email}: reset outcome unconfirmed (network error, timeout, or gateway uncertainty).",
+  "risk.review.target_skipped": "{email}: not attempted after permission was denied.",
+  "risk.review.limitation_absence": "A fresh list read can be capped and hides remediated entries, so an absent target is not proof of success. Only targets still listed unchanged and authorized remain selected for a new confirmation.",
+  "risk.review.announce": "Batch reset finished: {succeeded} of {total} confirmed; {notConfirmed} unconfirmed.",
+  "risk.review.toast_success": "{count} reset(s) confirmed.",
+  "risk.review.toast_partial": "Batch finished with unconfirmed targets.",
   "risk.title": "User risk",
   "risk.honesty":
     "Deterministic local heuristic (failed-auth velocity + country-pair impossible-travel over sign-in history). Country-granular, not GPS; not Microsoft Entra ML.",
