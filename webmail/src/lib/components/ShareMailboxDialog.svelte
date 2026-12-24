@@ -11,6 +11,8 @@
 
 <script lang="ts">
 	import { Dialog, Button, Input, Select, showToast } from '$lib/components/ui';
+	import { user } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
 	import {
 		getSharingOverview,
@@ -42,6 +44,9 @@
 	let busy = $state(false);
 	let actionError = $state('');
 	let announce = $state('');
+	let mailboxLabel = $derived(
+		$user?.email?.trim() || $jmapSession?.username?.trim() || ''
+	);
 
 	$effect(() => {
 		if (open) void refresh();
@@ -60,8 +65,32 @@
 	}
 
 	const permissionOptions = $derived(
-		PERMISSIONS.map((p) => ({ value: p, label: t(`sharing.perm.${p}`) }))
+		PERMISSIONS.map((p) => ({ value: p, label: permissionLabel(p) }))
 	);
+
+	function permissionLabel(permission: string): string {
+		const key = `sharing.perm.${permission}`;
+		const translated = t(key);
+		return translated === key ? permission : translated;
+	}
+
+	function permissionHelp(permission: string): string {
+		const key = `sharing.perm_help.${permission}`;
+		const translated = t(key);
+		return translated === key ? '' : translated;
+	}
+
+	function revokeDelegateLabel(d: SharingDelegate): string {
+		const permission = permissionLabel(d.permission);
+		if (mailboxLabel) {
+			return t('sharing.revoke_aria', {
+				delegate: d.email,
+				permission,
+				mailbox: mailboxLabel,
+			});
+		}
+		return [t('sharing.revoke'), d.email, permission, t('sharing.my_mailbox')].join(' — ');
+	}
 
 	async function add() {
 		const email = newEmail.trim();
@@ -123,9 +152,15 @@
 					<li class="smd__row">
 						<div class="smd__person">
 							<span class="smd__email">{d.email}</span>
-							<span class="smd__level">{t(`sharing.perm.${d.permission}`)}</span>
+							<span class="smd__level">{permissionLabel(d.permission)} <code>{d.permission}</code></span>
 						</div>
-						<Button variant="ghost" size="sm" disabled={busy} onclick={() => revoke(d)}>
+						<Button
+							variant="ghost"
+							size="sm"
+							disabled={busy}
+							aria-label={revokeDelegateLabel(d)}
+							onclick={() => revoke(d)}
+						>
 							{t('sharing.revoke')}
 						</Button>
 					</li>
@@ -146,7 +181,12 @@
 					{t('sharing.add_delegate')}
 				</Button>
 			</div>
-			<p class="smd__helper">{t(`sharing.perm_help.${newPermission}`)}</p>
+			<p class="smd__helper" data-testid="smd-permission-helper">
+				{#if permissionHelp(newPermission)}
+					<span>{permissionHelp(newPermission)}</span>
+				{/if}
+				<code>{newPermission}</code>
+			</p>
 			{#if actionError}
 				<p class="smd__error" role="alert">{actionError}</p>
 			{/if}

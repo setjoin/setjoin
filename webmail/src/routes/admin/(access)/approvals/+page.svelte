@@ -1,9 +1,9 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Card, Button, ListSkeleton, Spinner, Tabs, showToast } from '$lib/components/ui';
+	import { Card, Button, Dialog, ListSkeleton, Spinner, Tabs, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { classifyAdminUnavailable } from '$lib/admin/unavailable';
@@ -97,29 +97,78 @@
 	let dragSrcIdx = $state<number | null>(null);
 	let reordering = $state(false);
 
-	async function movePolicy(from: number | null, to: number) {
+	type MoveDirection = 'up' | 'down';
+
+	interface MoveFocusRequest {
+		policyId: number;
+		direction: MoveDirection;
+	}
+
+	async function focusMovedRow(request: MoveFocusRequest) {
+		await tick();
+		const rowButton = (direction: MoveDirection) =>
+			document.querySelector<HTMLButtonElement>(
+				`button[data-policy-id="${request.policyId}"][data-move="${direction}"]`
+			);
+		const preferred = rowButton(request.direction);
+		if (preferred && !preferred.disabled) {
+			preferred.focus();
+			return;
+		}
+		const fallbackDirection: MoveDirection = request.direction === 'up' ? 'down' : 'up';
+		const fallback = rowButton(fallbackDirection);
+		if (fallback && !fallback.disabled) {
+			fallback.focus();
+			return;
+		}
+		// The row may be gone or its move buttons disabled after a failure reload;
+		// keep keyboard focus in the policy table region instead of dropping to body.
+		document.querySelector<HTMLElement>('[data-policy-table]')?.focus();
+	}
+
+	async function movePolicy(from: number | null, to: number, direction: MoveDirection | null = null) {
 		dragSrcIdx = null;
-		if (!canManage || activeTab === 'audit' || reordering || from === null ||
+		const tab = activeTab;
+		if (!canManage || tab === 'audit' || reordering || from === null ||
 			from === to || !policies[from] || !policies[to]) return;
 		const generation = loadGeneration;
 		const reordered = [...policies];
 		const [moved] = reordered.splice(from, 1);
 		reordered.splice(to, 0, moved);
+		const focusRequest: MoveFocusRequest | null = direction
+			? { policyId: moved.id, direction }
+			: null;
 		reordering = true;
 		error = '';
 		announcement = '';
 		try {
 			// The server checks the entire consumer set, including disabled rows.
-			await adminReorderApprovalPolicies(activeTab, reordered.map((p) => p.id));
+			await adminReorderApprovalPolicies(tab, reordered.map((p) => p.id));
 			if (generation !== loadGeneration) return;
 			policies = reordered;
-			announcement = t('admin.approvals.order_announce', {
+			announcement = `${moved.name}: ${t('admin.approvals.order_announce', {
 				pos: String(to + 1), total: String(policies.length),
-			});
+			})}`;
 		} catch (e) {
-			if (generation === loadGeneration) error = parseError(e).message;
+			if (generation === loadGeneration) {
+				error = parseError(e).message;
+				// The server may have partially applied the reorder before failing;
+				// reload the authoritative order instead of keeping a stale local list.
+				try {
+					const rows = await adminListApprovalPolicies(tab);
+					if (generation === loadGeneration) policies = rows;
+				} catch (reloadError) {
+					if (generation === loadGeneration) {
+						if (classifyAdminUnavailable(reloadError)) unavailable = reloadError;
+						else error = parseError(reloadError).message;
+					}
+				}
+			}
 		} finally {
 			reordering = false;
+		}
+		if (focusRequest && generation === loadGeneration) {
+			await focusMovedRow(focusRequest);
 		}
 	}
 
@@ -153,6 +202,11 @@
 		deleteTarget = p;
 	}
 
+	function closeDeleteDialog() {
+		if (deleting) return;
+		deleteTarget = null;
+	}
+
 	async function doDelete() {
 		if (!deleteTarget) return;
 		deleting = true;
@@ -184,7 +238,7 @@
 			<h1 class="ap-title">{t('admin.approvals.title')}</h1>
 			<p class="ap-subtitle">{t('admin.approvals.subtitle')}</p>
 		</div>
-		{#if canManage && activeTab !== 'audit' && !unavailable && !loading && !readFailed}
+		{#if canManage && activeTab !== 'audit' && !unavailable && !loading && !readFailed && policies.length > 0}
 			<Button variant="primary" disabled={reordering} onclick={openCreate}>
 				<Icon name="Plus" size={16} />
 				{t('admin.approvals.add_policy')}
@@ -224,7 +278,7 @@
 			<Card flush>
 				<!-- Allow keyboard scrolling when the full table exceeds the viewport. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-				<div class="ap-table-scroll" role="region" tabindex="0" aria-label={t('admin.approvals.title')}>
+				<div class="ap-table-scroll" role="region" tabindex="0" aria-label={t('admin.approvals.title')} data-policy-table>
 					<table class="ap-table">
 						<thead>
 							<tr>
@@ -271,25 +325,29 @@
 											<button
 												type="button"
 												class="ap-icon-btn"
-												aria-label={t('admin.approvals.move_up')}
+												data-policy-id={policy.id}
+												data-move="up"
+												aria-label={`${t('admin.approvals.move_up')} — ${policy.name}`}
 												disabled={reordering || idx === 0}
-												onclick={() => movePolicy(idx, idx - 1)}
+												onclick={() => movePolicy(idx, idx - 1, 'up')}
 											>
 												<Icon name="ChevronUp" size={16} />
 											</button>
 											<button
 												type="button"
 												class="ap-icon-btn"
-												aria-label={t('admin.approvals.move_down')}
+												data-policy-id={policy.id}
+												data-move="down"
+												aria-label={`${t('admin.approvals.move_down')} — ${policy.name}`}
 												disabled={reordering || idx === policies.length - 1}
-												onclick={() => movePolicy(idx, idx + 1)}
+												onclick={() => movePolicy(idx, idx + 1, 'down')}
 											>
 												<Icon name="ChevronDown" size={16} />
 											</button>
 											<button
 												type="button"
 												class="ap-icon-btn"
-												aria-label={t('admin.approvals.edit')}
+												aria-label={`${t('admin.approvals.edit')} — ${policy.name}`}
 												disabled={reordering}
 												onclick={() => openEdit(policy)}
 											>
@@ -298,7 +356,7 @@
 											<button
 												type="button"
 												class="ap-icon-btn ap-icon-btn--danger"
-												aria-label={t('admin.approvals.delete')}
+												aria-label={`${t('admin.approvals.delete')} — ${policy.name}`}
 												disabled={reordering}
 												onclick={() => confirmDelete(policy)}
 											>
@@ -371,33 +429,30 @@
 	/>
 {/if}
 
-<!-- Inline delete confirmation — Escape closes, confirm button gets initial focus -->
-{#if deleteTarget}
-	<div
-		class="ap-confirm-overlay"
-		role="dialog"
-		aria-modal="true"
-		aria-label="Confirm delete"
-		tabindex="-1"
-		onkeydown={(e) => { if (e.key === 'Escape' && !deleting) deleteTarget = null; }}
-	>
-		<Card>
-			<p class="ap-confirm-msg">
-				{t('admin.approvals.delete_confirm').replace('{name}', deleteTarget.name)}
-			</p>
-			{#if deleteError}<p class="ap-error" role="alert">{deleteError}</p>{/if}
-			<div class="ap-confirm-actions">
-				<Button variant="ghost" onclick={() => (deleteTarget = null)} disabled={deleting}>
-					{t('admin.approvals.editor.cancel')}
-				</Button>
-				<Button variant="danger" onclick={doDelete} disabled={deleting} autofocus>
-					{#if deleting}<Spinner />{/if}
-					{t('admin.approvals.delete')}
-				</Button>
-			</div>
-		</Card>
-	</div>
-{/if}
+<!-- Delete confirmation reuses the shared Dialog focus trap: the dialog itself
+     (not Delete) receives initial focus, Tab stays inside, and Escape/Cancel close
+     without mutating while returning focus to the invoking row action. -->
+<Dialog
+	open={deleteTarget !== null}
+	title={t('admin.approvals.delete_title')}
+	onClose={closeDeleteDialog}
+>
+	{#if deleteTarget}
+		<p class="ap-confirm-msg">
+			{t('admin.approvals.delete_confirm').replace('{name}', deleteTarget.name)}
+		</p>
+	{/if}
+	{#if deleteError}<p class="ap-error" role="alert">{deleteError}</p>{/if}
+	{#snippet footer()}
+		<Button variant="ghost" onclick={closeDeleteDialog} disabled={deleting}>
+			{t('admin.approvals.editor.cancel')}
+		</Button>
+		<Button variant="danger" onclick={doDelete} disabled={deleting}>
+			{#if deleting}<Spinner />{/if}
+			{t('admin.approvals.delete')}
+		</Button>
+	{/snippet}
+</Dialog>
 
 <style>
 	.ap-page {
@@ -595,23 +650,9 @@
 		clip-path: inset(50%);
 		white-space: nowrap;
 	}
-	.ap-confirm-overlay {
-		position: fixed;
-		inset: 0;
-		background: rgb(0, 0, 0, 0.4);
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		z-index: 50;
-	}
 	.ap-confirm-msg {
 		font-size: var(--text-sm);
 		color: var(--text-primary);
 		margin: 0 0 var(--space-4);
-	}
-	.ap-confirm-actions {
-		display: flex;
-		justify-content: flex-end;
-		gap: var(--space-2);
 	}
 </style>

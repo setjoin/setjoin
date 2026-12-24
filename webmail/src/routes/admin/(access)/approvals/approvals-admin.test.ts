@@ -125,7 +125,7 @@ describe('approvals admin page', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		setApprovalPerms();
 		render(ApprovalsPage);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit — Finance review' }));
 		const editor = within(screen.getByRole('dialog', { name: 'Edit policy' }));
 		await fireEvent.input(editor.getByLabelText('Name'), { target: { value: 'Finance exception' } });
 		await fireEvent.click(editor.getByRole('button', { name: 'Save' }));
@@ -151,7 +151,7 @@ describe('approvals admin page', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		setApprovalPerms();
 		render(ApprovalsPage);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit — Block all JIT' }));
 		const editor = within(screen.getByRole('dialog', { name: 'Edit policy' }));
 		expect(editor.getByRole('spinbutton', { name: 'Specific user' })).toHaveValue(12);
 		await fireEvent.click(editor.getByRole('radio', { name: 'Role group' }));
@@ -251,7 +251,7 @@ describe('approvals admin page', () => {
 		setApprovalPerms();
 		render(ApprovalsPage);
 		const row = await screen.findByRole('row', { name: /Finance review/ });
-		await fireEvent.click(within(row).getByRole('button', { name: 'Delete' }));
+		await fireEvent.click(within(row).getByRole('button', { name: 'Delete — Finance review' }));
 		const dialog = within(screen.getByRole('dialog', { name: 'Confirm delete' }));
 		await fireEvent.click(dialog.getByRole('button', { name: 'Delete' }));
 		expect(await dialog.findByRole('alert')).toHaveTextContent('Policy still in use');
@@ -263,7 +263,7 @@ describe('approvals admin page', () => {
 		await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
 		expect(row).toBeVisible();
 		expect(screen.queryByRole('alert')).toBeNull();
-		await fireEvent.click(within(row).getByRole('button', { name: 'Delete' }));
+		await fireEvent.click(within(row).getByRole('button', { name: 'Delete — Finance review' }));
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
@@ -283,14 +283,14 @@ describe('approvals admin page', () => {
 		await fireEvent.click(screen.getByRole('tab', { name: 'Guest invitation' }));
 		await screen.findByRole('alert');
 		expect(screen.queryByText('Block all JIT')).toBeNull();
-		expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+		expect(screen.queryByRole('button', { name: /^Edit — / })).toBeNull();
 		await fireEvent.click(screen.getByRole('tab', { name: 'Drive export' }));
 		await screen.findByText('Review export');
 		deliverLate(Response.json([{ ...POLICIES[0], consumerType: 'mail.external_send', name: 'Review send' }]));
 		// Let the deferred fetch, JSON decoding and DOM updates drain together.
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));
 		expect(screen.queryByText('Review send')).toBeNull();
-		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit — Review export' }));
 		const editor = within(screen.getByRole('dialog', { name: 'Edit policy' }));
 		expect(editor.getByLabelText('Name')).toHaveValue('Review export');
 		expect(editor.getByText('drive.export')).toBeVisible();
@@ -303,7 +303,7 @@ describe('approvals admin page', () => {
 		vi.stubGlobal('fetch', fetchMock);
 		setApprovalPerms();
 		render(ApprovalsPage);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit — Block all JIT' }));
 		const dialog = within(screen.getByRole('dialog', { name: 'Edit policy' }));
 		expect(dialog.getByRole('alert')).toHaveTextContent('Select a valid approver');
 		expect(dialog.getByRole('button', { name: 'Save' })).toBeDisabled();
@@ -421,16 +421,18 @@ describe('approvals admin page', () => {
 	it('posts the complete permutation once, including disabled rows, and only presents an acknowledged reorder', async () => {
 		let finish!: (response: Response) => void;
 		const first = new Promise<Response>((resolve) => { finish = resolve; });
+		const serverPolicies = [POLICIES[0], { ...POLICIES[1], enabled: false }];
 		const fetchMock = vi.fn<typeof fetch>()
-			.mockResolvedValueOnce(Response.json([POLICIES[0], { ...POLICIES[1], enabled: false }]))
+			.mockResolvedValueOnce(Response.json(serverPolicies))
 			.mockReturnValueOnce(first)
+			.mockResolvedValueOnce(Response.json(serverPolicies))
 			.mockResolvedValueOnce(new Response(null, { status: 204 }));
 		vi.stubGlobal('fetch', fetchMock);
 		setApprovalPerms();
 		render(ApprovalsPage);
 		const rows = () => screen.getAllByRole('row').slice(1);
 		await screen.findByText('Block all JIT');
-		const up = within(rows()[1]).getByRole('button', { name: 'Move up' });
+		const up = within(rows()[1]).getByRole('button', { name: 'Move up — Finance review' });
 		await fireEvent.click(up);
 		expect(rows()[0]).toHaveTextContent('Block all JIT');
 		expect(up).toBeDisabled();
@@ -442,16 +444,225 @@ describe('approvals admin page', () => {
 		expect(JSON.parse(String(init?.body))).toEqual({ consumerType: 'rbac.jit_activation', orderedIds: [2, 1] });
 		finish(Response.json({ detail: 'Order is out of date' }, { status: 400 }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Order is out of date');
+		await waitFor(() => expect(up).toBeEnabled());
 		expect(rows()[0]).toHaveTextContent('Block all JIT');
 		expect(screen.queryByText(/moved to position/)).toBeNull();
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/admin/approval-policies?consumer_type=rbac.jit_activation');
+		expect(fetchMock.mock.calls[2][1]?.method ?? 'GET').toBe('GET');
 		await fireEvent.dragStart(rows()[0]);
 		await fireEvent.dragOver(rows()[1]);
 		await fireEvent.drop(rows()[1]);
 		await waitFor(() => expect(rows()[0]).toHaveTextContent('Finance review'));
 		expect(screen.queryByRole('alert')).toBeNull();
-		expect(screen.getByText(/moved to position 2 of 2/)).toBeVisible();
-		expect(fetchMock).toHaveBeenCalledTimes(3);
-		expect(fetchMock.mock.calls[2][1]?.body).toBe(init?.body);
+		expect(screen.getByText('Block all JIT: Policy moved to position 2 of 2')).toBeVisible();
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect(fetchMock.mock.calls[3][1]?.body).toBe(init?.body);
+	});
+
+	it('announces the policy name and position and restores focus to its row move button', async () => {
+		const three = [...POLICIES, { ...POLICIES[0], id: 3, priority: 3, name: 'Manager review' }];
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json(three))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		const rows = () => screen.getAllByRole('row').slice(1);
+		await screen.findByText('Block all JIT');
+		const moveUp = within(rows()[2]).getByRole('button', { name: 'Move up — Manager review' });
+		moveUp.focus();
+		expect(document.activeElement).toBe(moveUp);
+		await fireEvent.click(moveUp);
+		await waitFor(() => expect(rows()[1]).toHaveTextContent('Manager review'));
+		const live = screen.getByText('Manager review: Policy moved to position 2 of 3');
+		expect(live).toHaveAttribute('aria-live', 'polite');
+		expect(live).toHaveAttribute('aria-atomic', 'true');
+		const movedUp = within(rows()[1]).getByRole('button', { name: 'Move up — Manager review' });
+		await waitFor(() => expect(document.activeElement).toBe(movedUp));
+		expect(document.activeElement).not.toBe(document.body);
+		const [path, init] = fetchMock.mock.calls[1];
+		expect(path).toBe('/api/admin/approval-policies/reorder');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			consumerType: 'rbac.jit_activation', orderedIds: [1, 3, 2],
+		});
+	});
+
+	it('reloads the server order and preserves row focus when a reorder fails', async () => {
+		const policyB = { ...POLICIES[0], id: 1, name: 'Policy B' };
+		const policyA = { ...POLICIES[1], id: 2, name: 'Policy A' };
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([policyB, policyA]))
+			.mockResolvedValueOnce(Response.json({ detail: 'Order is out of date' }, { status: 400 }))
+			.mockResolvedValueOnce(Response.json([policyB, policyA]));
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		const rows = () => screen.getAllByRole('row').slice(1);
+		await screen.findByText('Policy B');
+		const moveUp = within(rows()[1]).getByRole('button', { name: 'Move up — Policy A' });
+		moveUp.focus();
+		expect(document.activeElement).toBe(moveUp);
+		await fireEvent.click(moveUp);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Order is out of date');
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/admin/approval-policies?consumer_type=rbac.jit_activation');
+		expect(fetchMock.mock.calls[2][1]?.method ?? 'GET').toBe('GET');
+		await waitFor(() =>
+			expect(within(rows()[1]).getByRole('button', { name: 'Move up — Policy A' })).toBeEnabled(),
+		);
+		expect(rows()[0]).toHaveTextContent('Policy B');
+		expect(rows()[1]).toHaveTextContent('Policy A');
+		expect(screen.queryByText(/moved to position/)).toBeNull();
+		const restored = within(rows()[1]).getByRole('button', { name: 'Move up — Policy A' });
+		await waitFor(() => expect(document.activeElement).toBe(restored));
+		expect(document.activeElement).not.toBe(document.body);
+	});
+
+	it('ignores a late failure reload after switching policy tabs', async () => {
+		let deliverLate!: (response: Response) => void;
+		const late = new Promise<Response>((resolve) => { deliverLate = resolve; });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json(POLICIES))
+			.mockResolvedValueOnce(Response.json({ detail: 'Order is out of date' }, { status: 400 }))
+			.mockReturnValueOnce(late)
+			.mockResolvedValueOnce(Response.json([]));
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		await screen.findByText('Block all JIT');
+		await fireEvent.click(within(screen.getAllByRole('row')[2]).getByRole('button', {
+			name: 'Move up — Finance review',
+		}));
+		await screen.findByRole('alert');
+		await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+		await fireEvent.click(screen.getByRole('tab', { name: 'External send' }));
+		await screen.findByText('No policies yet');
+		deliverLate(Response.json(POLICIES));
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(screen.queryByText('Block all JIT')).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByText('No policies yet')).toBeVisible();
+	});
+
+	it('opens deletion with focus on the dialog, traps Tab, ignores Enter, and deletes only on an explicit Delete press', async () => {
+		const deleteRequests: string[] = [];
+		let policyReads = 0;
+		const fetchMock = vi.fn<typeof fetch>((url, init) => {
+			const method = init?.method ?? 'GET';
+			if (method === 'DELETE') {
+				deleteRequests.push(String(url));
+				return Promise.resolve(Response.json({ deleted: true }));
+			}
+			if (String(url).includes('/admin/approval-policies') && method === 'GET') {
+				policyReads += 1;
+				return Promise.resolve(Response.json(policyReads === 1 ? POLICIES : [POLICIES[0]]));
+			}
+			return Promise.resolve(Response.json([]));
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		const row = await screen.findByRole('row', { name: /Finance review/ });
+		const deleteButton = within(row).getByRole('button', { name: 'Delete — Finance review' });
+		deleteButton.focus();
+		expect(document.activeElement).toBe(deleteButton);
+
+		await fireEvent.click(deleteButton);
+		const dialog = screen.getByRole('dialog', { name: 'Confirm delete' });
+		await waitFor(() => expect(document.activeElement).toBe(dialog));
+		const confirmButton = within(dialog).getByRole('button', { name: 'Delete' });
+		expect(document.activeElement).not.toBe(confirmButton);
+
+		// The safe initial focus is the dialog itself: Enter cannot activate Delete.
+		await fireEvent.keyDown(document.activeElement as Element, { key: 'Enter' });
+		expect(deleteRequests).toEqual([]);
+
+		// Tab wraps within the dialog instead of moving to page controls behind it.
+		await fireEvent.keyDown(document, { key: 'Tab' });
+		const closeButton = within(dialog).getByRole('button', { name: 'Close' });
+		expect(document.activeElement).toBe(closeButton);
+		confirmButton.focus();
+		await fireEvent.keyDown(document, { key: 'Tab' });
+		expect(document.activeElement).toBe(closeButton);
+		await fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+		expect(document.activeElement).toBe(confirmButton);
+		expect(dialog.contains(document.activeElement)).toBe(true);
+
+		await fireEvent.click(confirmButton);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(deleteRequests).toEqual(['/api/admin/approval-policies/2']);
+		expect(screen.queryByRole('row', { name: /Finance review/ })).toBeNull();
+	});
+
+	it('cancels deletion on Escape without sending DELETE and restores focus to the row action', async () => {
+		const deleteRequests: string[] = [];
+		const fetchMock = vi.fn<typeof fetch>((url, init) => {
+			if ((init?.method ?? 'GET') === 'DELETE') {
+				deleteRequests.push(String(url));
+				return Promise.resolve(Response.json({ deleted: true }));
+			}
+			return Promise.resolve(Response.json(POLICIES));
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		const row = await screen.findByRole('row', { name: /Finance review/ });
+		const deleteButton = within(row).getByRole('button', { name: 'Delete — Finance review' });
+		deleteButton.focus();
+		await fireEvent.click(deleteButton);
+		const dialog = screen.getByRole('dialog', { name: 'Confirm delete' });
+		await waitFor(() => expect(document.activeElement).toBe(dialog));
+
+		await fireEvent.keyDown(document, { key: 'Escape' });
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(deleteRequests).toEqual([]);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(document.activeElement).toBe(deleteButton);
+		expect(row).toBeVisible();
+	});
+
+	it('closes via Cancel without deleting and restores focus to the row action', async () => {
+		const deleteRequests: string[] = [];
+		const fetchMock = vi.fn<typeof fetch>((url, init) => {
+			if ((init?.method ?? 'GET') === 'DELETE') {
+				deleteRequests.push(String(url));
+				return Promise.resolve(Response.json({ deleted: true }));
+			}
+			return Promise.resolve(Response.json(POLICIES));
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+		const row = await screen.findByRole('row', { name: /Finance review/ });
+		const deleteButton = within(row).getByRole('button', { name: 'Delete — Finance review' });
+		deleteButton.focus();
+		await fireEvent.click(deleteButton);
+		const dialog = screen.getByRole('dialog', { name: 'Confirm delete' });
+		await waitFor(() => expect(document.activeElement).toBe(dialog));
+		const cancelButton = within(dialog).getByRole('button', { name: 'Cancel' });
+		cancelButton.focus();
+		await fireEvent.click(cancelButton);
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(deleteRequests).toEqual([]);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(document.activeElement).toBe(deleteButton);
+		expect(row).toBeVisible();
+	});
+
+	it('offers exactly one Add policy action when the current policy list is empty', async () => {
+		const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(Response.json([])));
+		vi.stubGlobal('fetch', fetchMock);
+		setApprovalPerms();
+		render(ApprovalsPage);
+
+		await screen.findByText('No policies yet');
+		const addButtons = screen.getAllByRole('button', { name: 'Add policy' });
+		expect(addButtons).toHaveLength(1);
+
+		await fireEvent.click(addButtons[0]);
+		expect(screen.getByRole('dialog', { name: 'New policy' })).toBeVisible();
 	});
 
 });

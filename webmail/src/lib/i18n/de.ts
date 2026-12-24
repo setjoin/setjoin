@@ -35,6 +35,10 @@ const de: Record<string, string> = {
     "Sie müssen Ihr Passwort ändern, bevor Sie fortfahren",
   "login.session_expired_notice":
     "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.",
+  "login.return_to_invalid":
+    "Dieser Link kann nicht automatisch erneut geöffnet werden. Melden Sie sich an und öffnen Sie anschließend den ursprünglichen Link Ihres Agenten erneut.",
+  "login.sso_return_unavailable":
+    "Der Browserspeicher ist nicht verfügbar, daher kann die Anmeldung per Single Sign-On diesen Rücksprunglink nicht speichern. Klicken Sie dieselbe SSO-Option erneut an, um ohne den Rücksprunglink fortzufahren (oder melden Sie sich mit Ihrem Passwort an), und öffnen Sie anschließend den ursprünglichen Link Ihres Agenten erneut.",
 
   // ── Gast-Einladung annehmen ──
   "guest_accept.page_title": "Gast-Einladung annehmen · setjoin",
@@ -2178,6 +2182,7 @@ const de: Record<string, string> = {
   "admin.agent_access.feature.reason_placeholder": "z. B. Freigegebene Agenten-Workflows aktivieren",
   "admin.agent_access.feature.toggle_on": "Agent-Zugriff aktivieren",
   "admin.agent_access.feature.toggle_off": "Agent-Zugriff deaktivieren",
+  "admin.agent_access.feature.toggle_label": "Agent-Zugriff",
   "admin.agent_access.feature.saved": "Agent-Zugriffsfunktion aktualisiert.",
   "admin.agent_access.feature.cancelled_notice":
     "{count} offene Bestätigungsanfrage(n) sofort abgebrochen.",
@@ -2278,6 +2283,9 @@ const de: Record<string, string> = {
   "admin.agent_access.common.refresh": "Aktualisieren",
   "admin.agent_access.common.loading": "Lädt…",
   "admin.agent_access.common.cancel": "Abbrechen",
+  "admin.agent_access.common.showing_range": "Anzeige {start}–{end} von {total}",
+  "admin.agent_access.common.previous": "Zurück",
+  "admin.agent_access.common.next": "Weiter",
   "admin.sidebar.content_search": "Inhaltssuche",
   "admin.sidebar.mam_devices": "MAM-Geräte",
   "admin.sidebar.mam_policies": "MAM-Richtlinien",
@@ -6119,6 +6127,7 @@ const de: Record<string, string> = {
     "Richtlinie auf Position {pos} von {total} verschoben",
   "admin.approvals.edit": "Bearbeiten",
   "admin.approvals.delete": "Löschen",
+  "admin.approvals.delete_title": "Löschen bestätigen",
   "admin.approvals.delete_confirm": 'Richtlinie „{name}" löschen?',
   "admin.approvals.deleted": "Richtlinie gelöscht",
   "admin.approvals.saved": "Richtlinie gespeichert",
@@ -6364,10 +6373,17 @@ const de: Record<string, string> = {
   "sharing.mail_section": "Wer meine E-Mails sehen kann",
   "sharing.only_you": "Nur Sie können das sehen",
   "sharing.revoke": "Zugriff entfernen",
+  "sharing.revoke_aria":
+    "Zugriff entfernen — {delegate} — {permission} — Postfach {mailbox}",
+  "sharing.my_mailbox": "Mein Postfach",
   "sharing.revoked_announce": "Zugriff entfernt",
   "sharing.default_banner":
     "{audience} kann Ihren Kalender standardmäßig sehen ({level}) — ändern Sie dies in der Kalenderfreigabe",
   "sharing.my_default_row": "Mein Standard — {audience}",
+  "sharing.default_revoke_title": "Standardmäßige Kalenderfreigabe entfernen?",
+  "sharing.default_revoke_body":
+    "Dadurch wird Ihre standardmäßige Kalenderfreigabe für {audience} mit der Stufe {level} entfernt. Personen, die sich auf diese Standardfreigabe verlassen, verlieren diesen Kalenderzugriff. Sie können später in der Kalenderfreigabe eine neue Standardfreigabe festlegen.",
+  "sharing.default_revoke_confirm": "Standardzugriff entfernen",
   "sharing.delegate_access": "Zugriff delegieren",
   "sharing.delegate_title": "Postfachzugriff delegieren",
   "sharing.delegate_intro":
@@ -8663,7 +8679,12 @@ const de: Record<string, string> = {
     "Diese Bestätigungsanfrage existiert nicht oder gehört zu einem anderen Konto.",
   "agent.confirm.auth_required":
     "Bitte melden Sie sich an, um diese Agenten-Aktion zu bestätigen oder abzulehnen.",
+  "agent.sign_in": "Anmelden",
   "agent.confirm.load_error": "Bestätigungsdetails konnten nicht geladen werden.",
+  "agent.confirm.outcome_unknown_title": "Ergebnis unbekannt",
+  "agent.confirm.outcome_unknown_body":
+    "Es konnte nicht bestätigt werden, ob diese Aktion ausgeführt wurde. Aktualisieren Sie den Status, bevor Sie es erneut versuchen; genehmigen Sie die Aktion nicht erneut und lehnen Sie sie nicht ein zweites Mal ab.",
+  "agent.confirm.refresh_status": "Status aktualisieren",
   "agent.confirm.status.pending": "Bestätigung ausstehend",
   "agent.confirm.status.executed": "Ausgeführt",
   "agent.confirm.status.rejected": "Abgelehnt",
@@ -8672,10 +8693,29 @@ const de: Record<string, string> = {
   "agent.confirm.status.failed": "Fehlgeschlagen",
   "agent.confirm.status.awaiting_org_approval": "Wartet auf Organisationsfreigabe",
   "agent.confirm.status.executing": "Wird ausgeführt",
+  "agent.confirm.status.unknown": "Ergebnis unbekannt",
   "agent.confirm.result_title": "Ausführungsergebnis",
   "agent.confirm.error_title": "Fehlerdetails",
 
   // ── OAuth 2.1 Browser-Einwilligung (/agent/oauth/authorize) ──
+  "agent.consent_review.group_read": "Lesezugriff",
+  "agent.consent_review.group_write_local": "Lokale Daten ändern",
+  "agent.consent_review.group_act": "Aktionen mit Bestätigung",
+  "agent.consent_review.scope_mail_read": "E-Mails lesen",
+  "agent.consent_review.scope_calendar_read": "Kalender lesen",
+  "agent.consent_review.scope_drive_read": "Dateien lesen",
+  "agent.consent_review.scope_chat_read": "Nachrichten lesen",
+  "agent.consent_review.scope_mail_write_local": "Entwürfe bearbeiten und E-Mails organisieren",
+  "agent.consent_review.scope_calendar_write_local":
+    "Termine im eigenen Kalender ohne Teilnehmende erstellen oder bearbeiten; freigegebene oder delegierte Kalender erfordern calendar:act",
+  "agent.consent_review.scope_drive_write_local":
+    "Dateiinhalte erstellen oder schreiben (Entwurfsdateien)",
+  "agent.consent_review.scope_mail_act": "Senden oder Verschieben in den Papierkorb anfragen",
+  "agent.consent_review.scope_calendar_act":
+    "Einladungen, Änderungen an freigegebenen oder delegierten Kalendern sowie Löschen/Absagen von Terminen anfragen",
+  "agent.consent_review.scope_drive_act":
+    "Teilen von Bereichen oder Ordnern oder Löschen von Dateien anfragen",
+  "agent.consent_review.scope_chat_act": "Veröffentlichen, Bearbeiten oder Löschen von Nachrichten anfragen",
   "agent.oauth.title": "KI-Agentenzugriff autorisieren",
   "agent.oauth.subtitle":
     "Prüfen Sie die angeforderten Berechtigungen, bevor Sie diesem Client eine delegierte OAuth-2.1-Berechtigung erteilen.",
@@ -8701,6 +8741,9 @@ const de: Record<string, string> = {
   "agent.oauth.invalid_body": "Fehlende oder ungültige OAuth-2.1-Autorisierungsparameter.",
   "agent.oauth.load_error": "OAuth-Autorisierungsanfrage konnte nicht geprüft werden.",
   "agent.oauth.approve_error": "OAuth-Autorisierung konnte nicht abgeschlossen werden.",
+  "agent.oauth.outcome_unknown_title": "Autorisierungsergebnis unbekannt",
+  "agent.oauth.outcome_unknown_body":
+    "Wir konnten nicht bestätigen, ob diese Autorisierung erteilt wurde. Prüfen Sie die verbundenen Agenten in den Einstellungen oder öffnen Sie den ursprünglichen Link Ihres Agenten erneut, bevor Sie es noch einmal versuchen.",
 
   // ── Verbundene Agenten (#726) ──
   "agent.settings.title": "Verbundene Agenten",
@@ -8741,6 +8784,8 @@ const de: Record<string, string> = {
     "Kopieren Sie diesen Token jetzt. Nach dem Verlassen oder Aktualisieren der Seite ist er nicht mehr einsehbar.",
   "agent.settings.token_copy": "Token kopieren",
   "agent.settings.token_copied": "Agenten-Token in die Zwischenablage kopiert.",
+  "agent.settings.token_copy_failed":
+    "Der Token konnte nicht kopiert werden. Markieren Sie den Token oben und kopieren Sie ihn manuell.",
   "agent.settings.token_dismiss": "Fertig",
   "agent.settings.grants_title": "Agenten-Berechtigungen",
   "agent.settings.grants_empty": "Noch keine Agenten-Berechtigungen.",
@@ -8769,6 +8814,8 @@ const de: Record<string, string> = {
   "agent.settings.audit_readonly_note":
     "Schreibgeschütztes Metadatenprotokoll. Nachrichten- und Dateiinhalte werden hier nicht gespeichert.",
   "agent.settings.audit_empty": "Keine kürzlichen Agentenaktivitäten aufgezeichnet.",
+  "agent.settings.audit_load_error": "Agentenaktivitäten konnten nicht geladen werden.",
+  "agent.settings.audit_last_success": "Angezeigt wird der letzte erfolgreiche Abruf vom {time}.",
   "agent.settings.audit_time": "Zeit",
   "agent.settings.audit_surface": "Schnittstelle",
   "agent.settings.audit_action": "Werkzeug / Aktion",
