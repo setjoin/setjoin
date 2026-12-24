@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { flushSync } from 'svelte';
-import type { Email, Mailbox } from '$lib/types/jmap';
+import type { Email, Mailbox, SavedSearch } from '$lib/types/jmap';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 
 // ── JMAP client / websocket mocks ──
@@ -529,16 +529,490 @@ describe('InboxStore — saved-search folders', () => {
 
 		await s.saveSearch('Finance mail');
 
-		expect(savedSearchSet).toHaveBeenCalledWith('Finance mail', 'tag:finance');
+		expect(savedSearchSet).toHaveBeenCalledWith('Finance mail', 'tag:finance', expect.any(Function));
 		expect(savedSearchList).toHaveBeenCalledOnce();
 		expect(s.savedSearches.map((x) => x.name)).toEqual(['Finance mail']);
+	});
+	it('keeps the confirmed saved search reopenable when the list read fails', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const created = { id: '2', name: 'Tagged', query: 'tag:finance', position: 1 };
+		savedSearchSet.mockResolvedValueOnce(created);
+		savedSearchList.mockRejectedValueOnce(new Error('list unavailable'));
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		await s.saveSearch('Tagged', 'tag:finance');
+
+		expect(savedSearchSet).toHaveBeenCalledOnce();
+		expect(savedSearchList).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([existing, created]);
+		s.view = 'inbox';
+		s.tagFilter = 'mb-finance';
+		s.selectSavedSearch(s.savedSearches[1]);
+		expect(s.rawSearch).toBe('tag:finance');
+		expect(s.view).toBe('all');
+		expect(s.tagFilter).toBeNull();
+	});
+
+	it('does not install a late confirmed save after invalidation when the list read fails', async () => {
+		const created = { id: '2', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let current = true;
+		let rejectList!: (reason: Error) => void;
+		savedSearchSet.mockResolvedValueOnce(created);
+		savedSearchList.mockImplementationOnce(
+			() => new Promise((_resolve, reject) => { rejectList = reject; }),
+		);
+		const s = new InboxStore();
+
+		const pending = s.saveSearch('Tagged', 'tag:finance', () => current);
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalled());
+
+		current = false;
+		rejectList(new Error('list unavailable'));
+		await pending;
+
+		expect(savedSearchSet).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([]);
 	});
 
 	it('deleteSavedSearch deletes by id, then reloads the list', async () => {
 		const s = new InboxStore();
 		await s.deleteSavedSearch('9');
-		expect(savedSearchDelete).toHaveBeenCalledWith('9');
+		expect(savedSearchDelete).toHaveBeenCalledWith('9', expect.any(Function));
+		expect(savedSearchList).toHaveBeenCalledWith(expect.any(Function));
 		expect(savedSearchList).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the latest refresh when two concurrent deletes resolve their refreshes in reverse', async () => {
+		const first = { id: '7', name: 'Unread', query: 'is:unread', position: 0 };
+		const second = { id: '8', name: 'Attachments', query: 'has:attachment', position: 1 };
+		const unrelated = { id: '9', name: 'Finance', query: 'tag:finance', position: 2 };
+		let confirmFirst!: () => void;
+		let confirmSecond!: () => void;
+		savedSearchDelete
+			.mockImplementationOnce(() => new Promise<void>((resolve) => { confirmFirst = () => resolve(); }))
+			.mockImplementationOnce(() => new Promise<void>((resolve) => { confirmSecond = () => resolve(); }));
+		let firstRefresh!: (rows: SavedSearch[]) => void;
+		let secondRefresh!: (rows: SavedSearch[]) => void;
+		savedSearchList
+			.mockImplementationOnce(() => new Promise<SavedSearch[]>((resolve) => { firstRefresh = resolve; }))
+			.mockImplementationOnce(() => new Promise<SavedSearch[]>((resolve) => { secondRefresh = resolve; }));
+		const s = new InboxStore();
+		s.savedSearches = [first, second, unrelated];
+
+		const pendingFirst = s.deleteSavedSearch('7');
+		const pendingSecond = s.deleteSavedSearch('8');
+		await vi.waitFor(() => expect(savedSearchDelete).toHaveBeenCalledTimes(2));
+		expect(savedSearchDelete).toHaveBeenNthCalledWith(1, '7', expect.any(Function));
+		expect(savedSearchDelete).toHaveBeenNthCalledWith(2, '8', expect.any(Function));
+
+		confirmFirst();
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledTimes(1));
+		confirmSecond();
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledTimes(2));
+		expect(savedSearchList).toHaveBeenNthCalledWith(1, expect.any(Function));
+		expect(savedSearchList).toHaveBeenNthCalledWith(2, expect.any(Function));
+
+		secondRefresh([unrelated]);
+		await pendingSecond;
+		firstRefresh([second, unrelated]);
+		await pendingFirst;
+
+		expect(s.savedSearches).toEqual([unrelated]);
+	});
+
+	it('keeps unrelated saved searches when the post-delete refresh fails', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const removed = { id: '2', name: 'Tagged', query: 'tag:finance', position: 1 };
+		const keep = { id: '3', name: 'Starred', query: 'is:starred', position: 2 };
+		savedSearchList.mockRejectedValueOnce(new Error('list unavailable'));
+		const s = new InboxStore();
+		s.savedSearches = [existing, removed, keep];
+
+		await s.deleteSavedSearch('2');
+
+		expect(savedSearchDelete).toHaveBeenCalledWith('2', expect.any(Function));
+		expect(savedSearchList).toHaveBeenCalledWith(expect.any(Function));
+		expect(s.savedSearches).toEqual([existing, keep]);
+	});
+
+	it('rejects a stale delete receipt without editing saved searches', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		let current = true;
+		let confirmDelete!: () => void;
+		savedSearchDelete.mockImplementationOnce(() => new Promise<void>((resolve) => { confirmDelete = () => resolve(); }));
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const pending = s.deleteSavedSearch('1', () => current);
+		await vi.waitFor(() => expect(savedSearchDelete).toHaveBeenCalledWith('1', expect.any(Function)));
+		const stillCurrent = savedSearchDelete.mock.calls[0][1] as () => boolean;
+		expect(stillCurrent()).toBe(true);
+		current = false;
+		expect(stillCurrent()).toBe(false);
+		confirmDelete();
+		await pending;
+
+		expect(s.savedSearches).toEqual([existing]);
+	});
+
+	it('rejects a stale post-delete list without editing saved searches', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const stale = { id: '2', name: 'Stale', query: 'has:attachment', position: 1 };
+		let current = true;
+		let resolveList!: (rows: SavedSearch[]) => void;
+		savedSearchList.mockImplementationOnce(() => new Promise<SavedSearch[]>((resolve) => { resolveList = resolve; }));
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const pending = s.deleteSavedSearch('1', () => current);
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledWith(expect.any(Function)));
+		current = false;
+		resolveList([stale]);
+		await pending;
+
+		expect(savedSearchDelete).toHaveBeenCalledWith('1', expect.any(Function));
+		expect(s.savedSearches).toEqual([existing]);
+	});
+
+	it('does not remove a saved search when a stale post-delete refresh fails', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		let current = true;
+		let rejectList!: (reason: Error) => void;
+		savedSearchList.mockImplementationOnce(
+			() => new Promise<SavedSearch[]>((_resolve, reject) => { rejectList = reject; }),
+		);
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const pending = s.deleteSavedSearch('1', () => current);
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledWith(expect.any(Function)));
+		current = false;
+		rejectList(new Error('list unavailable'));
+		await pending;
+
+		expect(s.savedSearches).toEqual([existing]);
+	});
+
+	it('keeps the latest list when concurrent create and delete refreshes resolve in reverse', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const created = { id: '2', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let confirmCreate!: (row: SavedSearch) => void;
+		let confirmDelete!: () => void;
+		savedSearchSet.mockImplementationOnce(() => new Promise<SavedSearch>((resolve) => { confirmCreate = (row) => resolve(row); }));
+		savedSearchDelete.mockImplementationOnce(() => new Promise<void>((resolve) => { confirmDelete = () => resolve(); }));
+		let createRefresh!: (rows: SavedSearch[]) => void;
+		let deleteRefresh!: (rows: SavedSearch[]) => void;
+		savedSearchList
+			.mockImplementationOnce(() => new Promise<SavedSearch[]>((resolve) => { createRefresh = resolve; }))
+			.mockImplementationOnce(() => new Promise<SavedSearch[]>((resolve) => { deleteRefresh = resolve; }));
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const createPending = s.saveSearch('Tagged', 'tag:finance');
+		const deletePending = s.deleteSavedSearch('1');
+		await vi.waitFor(() => expect(savedSearchSet).toHaveBeenCalledOnce());
+		await vi.waitFor(() => expect(savedSearchDelete).toHaveBeenCalledOnce());
+		expect(savedSearchSet).toHaveBeenCalledWith('Tagged', 'tag:finance', expect.any(Function));
+		expect(savedSearchDelete).toHaveBeenCalledWith('1', expect.any(Function));
+
+		confirmCreate(created);
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledTimes(1));
+		confirmDelete();
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledTimes(2));
+		expect(savedSearchList).toHaveBeenNthCalledWith(1, expect.any(Function));
+		expect(savedSearchList).toHaveBeenNthCalledWith(2, expect.any(Function));
+
+		deleteRefresh([created]);
+		await deletePending;
+		createRefresh([existing, created]);
+		await createPending;
+
+		expect(s.savedSearches).toEqual([created]);
+	});
+
+	it('does not dispatch saved-search mutations in shared context', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const s = new InboxStore();
+		s.accountOverride = 'shared-1';
+		s.savedSearches = [existing];
+
+		await s.saveSearch('Tagged', 'tag:finance');
+		await s.deleteSavedSearch('1');
+		await s.loadSavedSearches();
+
+		expect(savedSearchSet).not.toHaveBeenCalled();
+		expect(savedSearchDelete).not.toHaveBeenCalled();
+		expect(savedSearchList).not.toHaveBeenCalled();
+		expect(s.savedSearches).toEqual([existing]);
+	});
+
+	it('retires an in-flight saved-search read when resetSavedSearches runs', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const stale = { id: '2', name: 'Stale', query: 'has:attachment', position: 1 };
+		let resolveList!: (rows: SavedSearch[]) => void;
+		savedSearchList.mockImplementationOnce(() => new Promise<SavedSearch[]>((resolve) => { resolveList = resolve; }));
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const pending = s.loadSavedSearches();
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledWith(expect.any(Function)));
+		s.resetSavedSearches();
+		expect(s.savedSearches).toEqual([]);
+		resolveList([stale]);
+		await pending;
+
+		expect(s.savedSearches).toEqual([]);
+	});
+
+	it('retires an old saved-search read when a later confirmation arrives', async () => {
+		const removed = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const remaining = { id: '2', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let rejectFirstRead!: (reason: Error) => void;
+		savedSearchList
+			.mockImplementationOnce(
+				() => new Promise<SavedSearch[]>((_resolve, reject) => { rejectFirstRead = reject; }),
+			)
+			.mockResolvedValueOnce([remaining]);
+		const s = new InboxStore();
+		s.savedSearches = [removed, remaining];
+
+		const firstRead = s.loadSavedSearches();
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledTimes(1));
+		await s.deleteSavedSearch('1');
+		expect(savedSearchDelete).toHaveBeenCalledWith('1', expect.any(Function));
+		expect(savedSearchList).toHaveBeenNthCalledWith(1, expect.any(Function));
+		expect(savedSearchList).toHaveBeenNthCalledWith(2, expect.any(Function));
+		expect(s.savedSearches).toEqual([remaining]);
+
+		rejectFirstRead(new Error('stale list failure'));
+		await firstRead;
+
+		expect(s.savedSearches).toEqual([remaining]);
+	});
+
+	it('ignores a stale delete receipt after reset when the same id is replaced', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const replacement = { id: '1', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let confirmDelete!: () => void;
+		savedSearchDelete.mockImplementationOnce(() => new Promise<void>((resolve) => { confirmDelete = () => resolve(); }));
+		savedSearchSet.mockResolvedValueOnce(replacement);
+		savedSearchList.mockResolvedValueOnce([replacement]);
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const deletePending = s.deleteSavedSearch('1');
+		await vi.waitFor(() => expect(savedSearchDelete).toHaveBeenCalledWith('1', expect.any(Function)));
+
+		s.resetSavedSearches();
+		await s.saveSearch('Tagged', 'tag:finance');
+		expect(savedSearchSet).toHaveBeenCalledWith('Tagged', 'tag:finance', expect.any(Function));
+		expect(savedSearchList).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([replacement]);
+
+		confirmDelete();
+		await deletePending;
+
+		expect(savedSearchList).toHaveBeenCalledOnce();
+		expect(s.savedSearches).toEqual([replacement]);
+	});
+
+	it('ignores a failed late list after reset while the same id is replaced', async () => {
+		const existing = { id: '1', name: 'Unread', query: 'is:unread', position: 0 };
+		const replacement = { id: '1', name: 'Tagged', query: 'tag:finance', position: 1 };
+		let rejectFirstRead!: (reason: Error) => void;
+		savedSearchSet.mockResolvedValueOnce(replacement);
+		savedSearchList
+			.mockImplementationOnce(
+				() => new Promise<SavedSearch[]>((_resolve, reject) => { rejectFirstRead = reject; }),
+			)
+			.mockResolvedValueOnce([replacement]);
+		const s = new InboxStore();
+		s.savedSearches = [existing];
+
+		const firstRead = s.loadSavedSearches();
+		await vi.waitFor(() => expect(savedSearchList).toHaveBeenCalledTimes(1));
+		s.resetSavedSearches();
+		await s.saveSearch('Tagged', 'tag:finance');
+		expect(savedSearchList).toHaveBeenCalledTimes(2);
+		expect(s.savedSearches).toEqual([replacement]);
+
+		rejectFirstRead(new Error('list unavailable'));
+		await firstRead;
+
+		expect(savedSearchList).toHaveBeenCalledTimes(2);
+		expect(s.savedSearches).toEqual([replacement]);
+	});
+});
+
+describe('InboxStore.loadEmails — concurrent list changes (A06 #977)', () => {
+	it('re-anchors an Inbox page whose total moved after another client inserted mail (no duplicate rows)', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 3, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['e0', 'e1'], total: 4, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e0'), em('e1')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		// The stale second page is discarded and the list restarts at offset 0.
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(emailQuery.mock.calls[2][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['e0', 'e1']);
+		expect(s.currentPosition).toBe(2);
+		expect(s.totalEmails).toBe(4);
+		expect(s.hasMore).toBe(true);
+	});
+
+	it('re-anchors when a concurrent move removes an earlier row (the skipped row is fetched again)', async () => {
+		// Page 1 was [e1, e2] of 4; another client moves e1 out, so page 2 at
+		// offset 2 is [e4] of 3. Appending would show e1 and never load e3.
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e4'], total: 3, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3', 'e4'], total: 3, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e2'), em('e3'), em('e4')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(s.emails.map((e) => e.id)).toEqual(['e2', 'e3', 'e4']);
+		expect(s.currentPosition).toBe(3);
+		expect(s.totalEmails).toBe(3);
+		expect(s.hasMore).toBe(false);
+	});
+
+	it('re-anchors when the server query state moved even though the total did not', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e3', 'e4'], total: 4, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['e0', 'e2'], total: 4, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e0'), em('e2')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(s.emails.map((e) => e.id)).toEqual(['e0', 'e2']);
+	});
+
+	it('appends a normal next page when total, query state and IDs are unchanged', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 5, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e3', 'e4'], total: 5, position: 2, queryState: 'q1' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e3'), em('e4')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(2);
+		expect(emailQuery.mock.calls[1][3]).toBe(2);
+		expect(s.emails.map((e) => e.id)).toEqual(['e1', 'e2', 'e3', 'e4']);
+		expect(s.currentPosition).toBe(4);
+		expect(s.hasMore).toBe(true);
+	});
+
+	it('keeps a shared mailbox re-anchor on the delegated account', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['s1', 's2'], total: 2, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['s2'], total: 3, position: 2, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['s2', 's3'], total: 3, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('s1'), em('s2')])
+			.mockResolvedValueOnce([em('s2'), em('s3')]);
+		const s = new InboxStore();
+		s.accountOverride = 'shared-1';
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(emailQuery.mock.calls.every((call) => call[5] === 'shared-1')).toBe(true);
+		expect(s.emails.map((e) => e.id)).toEqual(['s2', 's3']);
+		expect(s.currentPosition).toBe(2);
+	});
+
+	it('re-anchors when a page repeats an id even though total and query state are unchanged', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e2', 'e3'], total: 4, position: 2, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['e1', 'e2'], total: 4, position: 0, queryState: 'q1' });
+		emailGet
+			.mockResolvedValueOnce([em('e1'), em('e2')])
+			.mockResolvedValueOnce([em('e1'), em('e2')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'inbox';
+
+		await s.loadEmails();
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(3);
+		expect(emailQuery.mock.calls[2][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['e1', 'e2']);
+		expect(s.currentPosition).toBe(2);
+		expect(s.totalEmails).toBe(4);
+		expect(s.hasMore).toBe(true);
+	});
+
+	it('pages the archive view with the combined filter and re-anchors a moved window', async () => {
+		emailQuery
+			.mockResolvedValueOnce({ ids: ['a1', 'a2'], total: 5, position: 0, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['a3', 'a4'], total: 5, position: 2, queryState: 'q1' })
+			.mockResolvedValueOnce({ ids: ['a5', 'a1'], total: 5, position: 4, queryState: 'q2' })
+			.mockResolvedValueOnce({ ids: ['a0', 'a1', 'a2'], total: 5, position: 0, queryState: 'q2' });
+		emailGet
+			.mockResolvedValueOnce([em('a1'), em('a2')])
+			.mockResolvedValueOnce([em('a3'), em('a4')])
+			.mockResolvedValueOnce([em('a0'), em('a1'), em('a2')]);
+		const s = new InboxStore();
+		s.mailboxes = MAILBOXES;
+		s.view = 'archive';
+
+		await s.loadEmails();
+		expect(emailQuery.mock.calls[0][0]).toEqual({ inArchive: true, inAllMail: true });
+		await s.loadEmails(false);
+		expect(emailQuery.mock.calls[1][0]).toEqual({ inArchive: true, inAllMail: true });
+		expect(emailQuery.mock.calls[1][3]).toBe(2);
+		expect(s.emails.map((e) => e.id)).toEqual(['a1', 'a2', 'a3', 'a4']);
+		expect(s.currentPosition).toBe(4);
+		expect(s.hasMore).toBe(true);
+
+		await s.loadEmails(false);
+
+		expect(emailQuery).toHaveBeenCalledTimes(4);
+		expect(emailQuery.mock.calls[2][0]).toEqual({ inArchive: true, inAllMail: true });
+		expect(emailQuery.mock.calls[2][3]).toBe(4);
+		expect(emailQuery.mock.calls[3][0]).toEqual({ inArchive: true, inAllMail: true });
+		expect(emailQuery.mock.calls[3][3]).toBeUndefined();
+		expect(s.emails.map((e) => e.id)).toEqual(['a0', 'a1', 'a2']);
+		expect(s.currentPosition).toBe(3);
+		expect(s.totalEmails).toBe(5);
+		expect(s.hasMore).toBe(true);
 	});
 });
 

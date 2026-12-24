@@ -192,7 +192,21 @@ export function createSettingsResource<TData>(
 			if (saveController !== controller) return { ok: false }; // superseded
 			if (request.parse === 'json') {
 				const decoded = (await res.json()) as TResult;
+				// Decoding may outlive supersede/cleanup/unmount; the stale success
+				// must not be reported as the lane's current result.
+				if (
+					saveController !== controller ||
+					controller.signal.aborted ||
+					request.signal?.aborted === true
+				) {
+					return { ok: false };
+				}
 				return { ok: true, data: decoded };
+			}
+			// The no-content path still must not report success when the call was
+			// cancelled while the response was in flight.
+			if (controller.signal.aborted || request.signal?.aborted === true) {
+				return { ok: false };
 			}
 			return { ok: true, data: undefined as TResult };
 		} catch (err) {

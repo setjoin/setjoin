@@ -169,15 +169,31 @@ export function resolveViewMailbox(view: ViewId, mailboxes: Mailbox[]): Mailbox 
 }
 
 /**
+ * Whether a selected mailbox is an explicit destination that replaces the All
+ * Mail scope (e.g. `in:Trash` or `in:Spam`).
+ *
+ * `role` is derived from the tag name only, so an ordinary user label named
+ * "Archive" reports role="archive" even though it is not a system location.
+ * `tag_type='user'` is visible as mayRename/mayDelete on the JMAP Mailbox; and
+ * Archive itself is not a destination here — the Archive view is `inArchive`
+ * (the absence of a location tag), never a mailbox. Such labels must narrow
+ * All Mail instead of escaping its scope.
+ */
+function isExplicitAllMailDestination(mailbox: Mailbox | undefined): boolean {
+	if (!mailbox?.role || !(LOCATION_ROLES as readonly string[]).includes(mailbox.role)) return false;
+	if (mailbox.role === 'archive') return false;
+	return !(mailbox.myRights?.mayRename === true || mailbox.myRights?.mayDelete === true);
+}
+
+/**
  * Compute the JMAP Email/query filter implementing mail-kit *4 precedence:
  *
  * 1. Search-operator `tag:<name>` (`searchFilter.inMailbox`) wins over everything.
  * 2. Sidebar tag filter (`tagFilter`) wins over the view, **except** that it
  *    does **not** override the Trash view (Trash always shows its own mailbox).
  * 3. Otherwise, resolve the view to a mailbox via `resolveViewMailbox`.
- * 4. All Mail view (`all`) emits **no** `inMailbox` — the coordinator’s
- *    `loadEmails` path treats a missing `inMailbox` as an unfiltered query
- *    (the server-side Trash/Spam exclusion is handled by the reducer).
+ * 4. All Mail uses its own server scope. Labels narrow it, while an explicit
+ *    location (including Trash or Spam) selects that destination instead.
  * 5. Bare text and `from:` search fragments are AND-merged into the filter.
  */
 export function computeListFilter(input: ListFilterInput): Record<string, unknown> {
@@ -187,6 +203,8 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 	// Archive (A2) is filtered by tag-absence, not a backing mailbox, so it cannot
 	// set inMailbox. It applies only when neither a search tag: nor a sidebar tag
 	// filter overrides the view (both take precedence, like every other view).
+	// It also keeps the All Mail scope so quarantined mail (which has no location
+	// tag) cannot surface here while All Mail excludes it.
 	let inArchive = false;
 	// Starred: an always-on flag view, backed by the `$flagged` keyword (not a
 	// location mailbox). Like archive, it applies only when neither search nor a
@@ -214,8 +232,19 @@ export function computeListFilter(input: ListFilterInput): Record<string, unknow
 		filter.inMailbox = inMailbox;
 	}
 
+	if (view === 'all') {
+		if (!isExplicitAllMailDestination(mailboxes.find(m => m.id === inMailbox))) {
+			filter.inAllMail = true;
+		}
+	}
+
 	if (inArchive) {
 		filter.inArchive = true;
+		// The Archive view is a slice of the visible mailbox: quarantine removes the
+		// location tag, so absence-of-location alone would surface quarantined mail in
+		// Archive while All Mail hides it. Pair it with the same All Mail scope
+		// (system Trash/Spam/Quarantined tags, quarantine group and active ledger).
+		filter.inAllMail = true;
 	}
 
 	// Starred view → `$flagged` keyword. Set BEFORE the SEARCH_KEYS loop so an

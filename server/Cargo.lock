@@ -6279,9 +6279,14 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
+ "flate2",
  "httpdate",
  "proptest",
+ "quick-xml",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "zip",
 ]
 
 [[package]]
@@ -6295,6 +6300,17 @@ dependencies = [
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "setjoin-office-docx"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
@@ -6362,6 +6378,17 @@ dependencies = [
  "tokio-util",
  "url",
  "x509-parser 0.18.1",
+]
+
+[[package]]
+name = "setjoin-presentation-format"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "sha2 0.10.9",
+ "zip",
 ]
 
 [[package]]
@@ -6498,6 +6525,17 @@ dependencies = [
  "regex",
  "setjoin-mime",
  "setjoin-pg",
+]
+
+[[package]]
+name = "setjoin-spreadsheet"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "proptest",
+ "roxmltree",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

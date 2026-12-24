@@ -343,3 +343,15 @@ saved dump. Plain `pg_restore --clean` cannot remove inherited partition
 constraints here. Keep the product's exclusive-lock atomic schema reset.
 The direct database harness retains its private dump on cleanup failure
 and reports `MCTL3_RETAINED_SNAPSHOT`.
+
+### All Mail rehearsal
+
+The V009 preimage checks the [V010 All Mail query](../../../sql/DOX.md#all-mail-v010)
+against both the [pinned predecessor](tests/v009_email_query_predecessor.sql) and
+the current body. [The upgrade fixture](tests/all_mail_upgrade.py) compares
+routine identity and grants, keeps the legacy reader intact and exercises
+[scoped mail examples](tests/v010_all_mail_probes.sql). It checks the
+pre-ledger failure, rollback, successful apply and subsequent no-op.
+[Admission probes](tests/all_mail_admission.py) use a disposable database and
+roll back each case. Each negative case must reach the migration and match
+its expected refusal. A failed setup or changed catalog fails the test.

@@ -59,6 +59,36 @@ describe('Input', () => {
 		expect(field).toHaveAttribute('aria-invalid', 'true');
 	});
 
+	it('preserves a caller-provided aria-invalid when no field error is shown', async () => {
+		const { rerender } = render(Input, {
+			props: {
+				label: 'Delegate',
+				'aria-invalid': 'true' as const
+			}
+		});
+		const field = screen.getByLabelText('Delegate');
+		expect(field).toHaveAttribute('aria-invalid', 'true');
+		await rerender({ error: 'Choose a delegate.' });
+		expect(field).toHaveAttribute('aria-invalid', 'true');
+	});
+
+	it('uses the error border for a caller-provided aria-invalid="true"', async () => {
+		const { rerender } = render(Input, {
+			props: {
+				label: 'Delegate',
+				hint: 'Pick one.',
+				'aria-invalid': 'true' as const
+			}
+		});
+		const field = screen.getByLabelText('Delegate');
+		expect(field).toHaveAttribute('aria-invalid', 'true');
+		expect(field.classList.contains('sj-input--error')).toBe(true);
+		expect(field).toHaveAttribute('aria-describedby', `${field.id}-hint`);
+		await rerender({ 'aria-invalid': 'false' });
+		expect(field).not.toHaveAttribute('aria-invalid', 'true');
+		expect(field.classList.contains('sj-input--error')).toBe(false);
+	});
+
 	it('applies lg and mono classes', () => {
 		render(Input, { props: { label: 'IMAP host', size: 'lg', mono: true } });
 		const input = screen.getByLabelText('IMAP host');

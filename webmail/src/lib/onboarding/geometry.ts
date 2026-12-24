@@ -25,6 +25,7 @@ export interface CoachmarkPosition {
 	placement: CoachmarkPlacement;
 	top: number;
 	left: number;
+	arrowOffset: number;
 }
 
 const DEFAULT_ORDER: CoachmarkPlacement[] = ['bottom', 'top', 'right', 'left'];
@@ -106,6 +107,8 @@ export function positionCoachmark(
 	card: Size,
 	viewport: ViewportRect,
 	options: {
+		/** The pointer may target an actionable element within a larger protected row. */
+		arrowTarget?: RectLike;
 		preferred?: CoachmarkPlacement;
 		allowed?: CoachmarkPlacement[];
 		gap?: number;
@@ -115,9 +118,10 @@ export function positionCoachmark(
 	const gap = options.gap ?? 14;
 	const margin = options.margin ?? 8;
 	const allowed = options.allowed ?? DEFAULT_ORDER;
-	const ordered = options.preferred
-		? [options.preferred, ...allowed.filter((side) => side !== options.preferred)]
-		: allowed;
+	const ordered =
+		options.preferred && allowed.includes(options.preferred)
+			? [options.preferred, ...allowed.filter((side) => side !== options.preferred)]
+			: [...allowed];
 
 	let best = ordered[0] ?? 'bottom';
 	let bestScore = Number.NEGATIVE_INFINITY;
@@ -137,10 +141,20 @@ export function positionCoachmark(
 	const minTop = viewport.top + margin;
 	const maxLeft = Math.max(minLeft, viewport.left + viewport.width - card.width - margin);
 	const maxTop = Math.max(minTop, viewport.top + viewport.height - card.height - margin);
+	const left = clamp(raw.left, minLeft, maxLeft);
+	const top = clamp(raw.top, minTop, maxTop);
+	const arrowInset = 16;
+	const horizontal = best === 'top' || best === 'bottom';
+	const anchor = options.arrowTarget ?? target;
+	const arrowCenter = horizontal
+		? anchor.left + anchor.width / 2 - left
+		: anchor.top + anchor.height / 2 - top;
+	const arrowLimit = horizontal ? card.width : card.height;
 	return {
 		placement: best,
-		left: clamp(raw.left, minLeft, maxLeft),
-		top: clamp(raw.top, minTop, maxTop),
+		left,
+		top,
+		arrowOffset: clamp(arrowCenter, arrowInset, Math.max(arrowInset, arrowLimit - arrowInset)),
 	};
 }
 

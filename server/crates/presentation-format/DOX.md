@@ -1,0 +1,200 @@
+# Presentation format — PPTX narrow slice (#996)
+
+`setjoin-presentation-format` is the pure OOXML PresentationML seam for the
+first independently verifiable slice of `#996`, following the accepted
+ARCH-043 direction (2026-12-23; that ADR is in the orchestrator's root working
+tree, not this baseline worktree). It has no database, authentication,
+migration, runtime, network or file-system dependency and is not wired into
+`setjoind`, Drive, WOPI or any feature flag.
+
+## Status and non-claims
+
+Candidate narrow slice only. Synthetic fixtures and unit/property tests pass;
+the issue's native PowerPoint LTSC 2024 re-open, round-trip, playback, timing,
+media and dual-screen acceptance remains **未验 / NOT RUN**. The whole ticket is
+not complete and no deployment or rollout decision is made here.
+
+## Editable slice
+
+`open(Vec<u8>) -> OpenOutcome` returns `Editable(PresentationDocument)` only
+when the package passes every gate below. Any other input returns
+`ReadOnly(ReadOnlyPresentation)` with the **unchanged original bytes**, their
+SHA-256 and one or more `ReadOnlyReason`s. There is no write path on the
+read-only type, so unsupported input is refused before any mutation and remains
+recoverable. `PresentationDocument::original_bytes()` keeps the opened bytes for
+the whole edit session.
+
+Admitted package parts (everything else is `UnsupportedPart`):
+
+- `[Content_Types].xml`, `_rels/.rels`, `ppt/presentation.xml` and its `.rels`;
+- `ppt/slides/slideN.xml`, its `.rels`, `ppt/slideLayouts/slideLayoutN.xml`,
+  its `.rels`, `ppt/slideMasters/slideMasterN.xml`, its `.rels` and
+  `ppt/theme/themeN.xml`;
+- `ppt/presProps.xml`, `ppt/viewProps.xml`, `ppt/tableStyles.xml`,
+  `docProps/core.xml` and `docProps/app.xml`, all preserved verbatim.
+
+Slides may contain only `p:sp` text shapes (simple or rich paragraphs) plus a
+background and `clrMapOvr`. A `p:sp` may be an ordinary text box or bind to a
+layout placeholder through exactly one `p:ph` inside `p:nvSpPr/p:nvPr`. Only
+text placeholder roles are admitted: `title`, `body`, `ctrTitle`, `subTitle`,
+`dt`, `ftr`, `sldNum`, `hdr` and `obj`; `p:ph` accepts only the validated
+`type`, `idx`, `orient`, `sz` and `hasCustomPrompt` attributes, and `p:nvPr`
+admits no other child. Picture, chart, table, SmartArt, media and image
+placeholder types, duplicate/invalid bindings and unknown `p:nvPr` content are
+`UnsupportedSlide` read-only. The binding is exposed as
+`ShapeSnapshot::placeholder` and is never rewritten by an edit. Layouts and
+masters remain preserved verbatim, not edited; a non-text placeholder inside a
+layout does not make an otherwise text-only deck read-only because layout
+content is not part of the edit surface.
+
+No pictures, groups, tables, charts, SmartArt,
+media, OLE, comments, notes, thumbnail/printer settings, custom XML, macros,
+digital signatures, animations, transitions, unknown presentation children or
+unknown extension lists. External relationships, broken/unsupported
+relationships, non-UTF-8 XML, DTDs, comments/PIs and inconsistent slides or
+sections are read-only; inconsistent slides include multiple `p:sldId`
+entries resolving to the same slide part. `pptm`/VBA and OLE compound
+containers are read-only
+(`MacroEnabled`, `EncryptedOrLegacy`); a non-ZIP or non-presentation package is
+`Archive`/`NotPresentation`. Limits: 32 MiB compressed, 64 MiB decompressed,
+1024 ZIP entries, 100:1 ratio above 64 KiB, 16 MiB per XML part, 250,000 XML
+nodes, depth 64, 1000 slides. Duplicate, unsafe or non-canonical ZIP entry
+names and encrypted ZIP entries are refused. ZIP and XML parsing therefore
+cannot be treated as unbounded work; all failures return the original, never a
+partial write.
+
+## Edits, identity and associations
+
+- **Identity.** `SlideId` is `p:sldId/@id`; `ObjectId` is a top-level
+  `p:cNvPr/@id`; `(SlideId, ObjectId)` addresses a top-level `p:sp`. Names
+  (`p:cNvPr/@name`) are preserved. Reorder, hide and paragraph edits never
+  rewrite existing slide or object IDs. `duplicate_slide` mints a fresh slide
+  ID, slide part, content-type override and presentation relationship and
+  inserts the copy after the source; the source part is byte-identical. The
+  copy's shape IDs are the copied objects inside the new slide identity
+  (OOXML shape IDs are slide-scoped).
+- **Sections.** PowerPoint 2010 `p14:sectionLst` is admitted only when its
+  ordered `p14:sldIdLst` lists exactly partition the slide list in display
+  order. Section order, names and IDs are preserved. `add_slide` appends to the
+  last section; `duplicate_slide` inserts the copy after its source in the same
+  section; `move_slide(from, to)` places the moved slide into the destination
+  gap's section (first section for index 0, otherwise the section of the slide
+  immediately before the gap) and re-sorts membership to remain a contiguous
+  partition. Empty sections may remain.
+- **New slides and layouts.** `add_slide` appends after the last slide and,
+  when sections exist, to the last section. It uses the first slide's layout:
+  when that layout exposes content text placeholders (`title`, `body`,
+  `ctrTitle`, `subTitle`, `obj`; an omitted `type` is materialized as `obj`),
+  the new slide materializes them in layout order as empty, editable
+  placeholder-bound `p:sp` shapes with object ids starting at 2 and inherited
+  geometry/style. Date/footer/slide-number/header chrome is never cloned.
+  When the layout has no content text placeholder, has any placeholder that is
+  not a text `p:sp` (picture/chart/table/...), or has a binding outside the
+  validated text placeholder slice, `add_slide` falls back to the previous
+  single empty text box (`TextBox 1`, object 2). Layouts, masters and themes
+  are never rewritten. `duplicate_slide` keeps placeholder bindings because it
+  copies the slide bytes.
+- **Hidden slides.** `set_slide_hidden` changes only `p:sld/@show`
+  (`0`/`false`/`off` hidden, `1`/`true`/`on` visible). An equivalent boolean
+  spelling is a no-op that adds no revision and changes no byte; a changed
+  value is written canonically as `0` or `1`.
+- **Text.** `set_paragraph_text(slide, object, paragraph, text)` accepts a
+  paragraph with exactly one plain `a:r` (one text-only `a:t`, optional
+  `a:rPr`) plus optional `pPr`/`endParaRPr`, or an empty paragraph (no runs,
+  fields or breaks); a non-empty text inserts its first run in place, while an
+  empty string on an empty paragraph is a no-op that inserts no run and adds
+  no revision. The inserted run
+  carries no explicit formatting, inherits layout/paragraph style and reuses
+  the paragraph's own DrawingML prefix. The method replaces/inserts only the
+  target `a:t`, keeps run formatting, object identity and placeholder binding,
+  escapes XML text, uses `&#13;` for CR and adds or upgrades
+  `xml:space="preserve"` when whitespace needs it. Multi-run paragraphs are
+  refused by this method with `UnsupportedParagraph`.
+- **Mixed runs.** `set_paragraph_runs(slide, object, paragraph, run_texts)`
+  rewrites every plain `a:r` of a paragraph, taking one text per run in
+  paragraph order exactly as `ParagraphSnapshot::run_texts` lists them. Each
+  `a:t` is rewritten in place; every `a:rPr`, paragraph property, end marker,
+  placeholder binding and other byte is untouched. An empty paragraph accepts
+  one text for its first run, or an empty slice as a no-op. A wrong count is
+  `ParagraphRunCountMismatch`; invalid XML 1.0 characters are `InvalidText`;
+  paragraphs containing `a:fld`, `a:br` or other content remain
+  `UnsupportedParagraph`. Snapshots expose `editable` (single text or first-run
+  insertion), `run_editable` and `run_texts` (empty for field/break/empty
+  paragraphs). A refused or identical edit adds no history revision and changes
+  no byte.
+- **Undo/redo.** Each successful, changed edit commits a validated snapshot of
+  the whole OPC part map. `undo`/`redo` restore slide order, section lists,
+  relationships, content types, slide/object IDs and untouched bytes together;
+  a new edit after undo discards the redo branch. Snapshots are whole-package
+  copies: simple for this slice, not a memory strategy for huge decks.
+- **Relationship IDs.** New slides use the lowest unused `rIdN` in
+  `ppt/_rels/presentation.xml.rels`, including after a hostile
+  `rId4294967295`; if no ID remains, `add_slide`/`duplicate_slide` return
+  `EditError::RelationshipIdSpaceExhausted` and never hang during `open`.
+- **Save.** `to_bytes` re-validates, then emits a deterministic ZIP (sorted
+  names, fixed 1980-01-01 timestamps, deflate). Untouched part payloads are
+  byte-identical to the opened archive; `p:sldIdLst`/`p14:sldIdLst` formatting
+  may be normalized. Known limitation: `docProps/app.xml` extended properties
+  are preserved verbatim and its slide counts are not refreshed; it is not part
+  of the acceptance evidence.
+
+## Verification
+
+```powershell
+cd server
+cargo test --locked -p setjoin-presentation-format
+cargo clippy --locked -p setjoin-presentation-format --all-targets -- -D warnings -D clippy::disallowed_methods
+```
+
+`src/tests/` builds a synthetic four-slide deck (two sections, one hidden
+slide, theme, stable shape IDs, one rich paragraph) and a synthetic three-slide
+placeholder deck (two sections, one hidden slide, a "Title and Content" layout
+with title/body/date/footer/slide-number placeholders, empty PowerPoint-style
+placeholder paragraphs, a mixed two-run paragraph, a line break and a
+slide-number field). It checks open topology, add/duplicate/reorder/hide/text
+round trips, placeholder admission and bindings, mixed-run editing, first-run
+insertion into empty placeholders, layout-materialized new slides and the
+text-box fallback, section semantics, byte-preserving untouched parts (theme,
+master, layout, core/app, unedited slides), undo/redo of every revision and
+read-only gates. `src/proptest_test.rs` adds deterministic proptest suites (256
+cases each, fixed seed, no persistence): arbitrary bytes never panic and keep
+the original when read-only; random single-text edits round-trip or change
+nothing; random mixed-run edits round-trip or change nothing; random edit
+sequences save/reopen and undo/redo every revision. Setting
+`SETJOIN_PPTX_EVIDENCE_DIR` makes the test suite write `fixture-original.pptx`,
+`edited-slice.pptx`, `placeholder-original.pptx` and `placeholder-edited.pptx`
+for external inspection.
+
+Independent synthetic checks (not native PowerPoint): `zipfile` + `lxml` +
+`python-pptx 1.0.2` reopen the saved outputs and check ZIP CRC, all XML parts,
+internal relationship targets, content types, sections, hidden flags, theme/
+layout/master digests, placeholder ids/types/bindings and run formatting. The
+standard deck is seen as six slides in the expected order; the placeholder deck
+is seen as a three-slide source and a five-slide edited result with copied,
+materialized and empty placeholders in the expected order. This only supports
+structural validity; it does not qualify native PowerPoint.
+
+## Out of scope / not yet verified
+
+- Native PowerPoint LTSC 2024 open, edit, save and re-open; dual-screen
+  playback, timings, transitions, embedded media, animations and presenter
+  privacy. **未验** (no authorization in this slice).
+- Real user files, legacy `.ppt`, encrypted-protected packages, macro-enabled
+  documents, notes/comments, embedded objects, charts, pictures, tables,
+  groups, SmartArt, fonts, non-text placeholders, layout/master editing,
+  selecting a layout other than the first slide's for a new slide, date/footer/
+  slide-number field insertion, slide deletion, slide size changes, conflict
+  copies or Drive versioning.
+- Text edits still refuse paragraphs with line breaks or fields; mixed runs are
+  edited one text per existing plain run, not by adding/removing runs or
+  changing run formatting. `add_slide` materialization is derived only from the
+  first slide's layout, reuses the layout's geometry/style by inheritance and
+  has not been rendered by native PowerPoint; layouts with non-text placeholders
+  fall back to a text box. Exotic `p:ph` attributes outside the validated set
+  are refused read-only rather than guessed.
+- Runtime/UI wiring, read-only prompt presentation, download/recovery UX,
+  authentication, tenancy, persistence and deployment. These would be a
+  separate reviewed change; none is part of this crate.
+
+Consumers must keep the original alongside any edited copy and surface
+`ReadOnlyPresentation::reasons()` before offering an edit action.
