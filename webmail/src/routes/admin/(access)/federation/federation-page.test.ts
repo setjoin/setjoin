@@ -20,6 +20,11 @@ function grant() {
 		'urn:setjoin:params:jmap:mail': { admin: { consoles: ['system'], permissions: ['federation.manage'] } }
 	} } as never);
 }
+function revoke() {
+	jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: {
+		'urn:setjoin:params:jmap:mail': { admin: { consoles: ['system'], permissions: [] } }
+	} } as never);
+}
 
 describe('federation administration', () => {
 	beforeEach(() => { resetStores(); vi.clearAllMocks(); api.list.mockResolvedValue(peers); api.upsert.mockResolvedValue(undefined); api.remove.mockResolvedValue(undefined); });
@@ -64,6 +69,42 @@ describe('federation administration', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 		expect(await screen.findByText('on.example.test')).toBeVisible();
 		expect(api.list).toHaveBeenCalledTimes(2);
+	});
+
+	it('reloads peers automatically when federation permission is restored', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		expect(await screen.findByText('on.example.test')).toBeInTheDocument();
+		expect(api.list).toHaveBeenCalledTimes(1);
+
+		revoke();
+		await waitFor(() => expect(screen.queryByText('on.example.test')).not.toBeInTheDocument());
+		expect(screen.queryByRole('button', { name: 'Add peer' })).not.toBeInTheDocument();
+
+		grant();
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		expect(await screen.findByText('on.example.test')).toBeInTheDocument();
+		expect(screen.getByText('off.example.test')).toBeInTheDocument();
+	});
+
+	it('offers Retry when reloading after permission restoration fails or returns no peers', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); grant();
+		await screen.findByText('on.example.test');
+
+		revoke();
+		await waitFor(() => expect(screen.queryByText('on.example.test')).not.toBeInTheDocument());
+
+		api.list.mockRejectedValueOnce(new Error('federation unavailable after restore'));
+		grant();
+		expect(await screen.findByRole('alert')).toHaveTextContent('federation unavailable after restore');
+
+		api.list.mockResolvedValueOnce([]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('No federated peers yet')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+		api.list.mockResolvedValueOnce(peers);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(await screen.findByText('on.example.test')).toBeInTheDocument();
 	});
 	it('labels each peer toggle with its domain and state, and keeps peers intact when a change fails', async () => {
 		const alpha = {

@@ -45,6 +45,7 @@
     let assignmentRequestId = 0;
     let lastAttemptQuery = '';
     let lastAttemptOffset = 0;
+    let lastAttemptMode: UserLoadMode = 'replace';
     let assignmentStates = $state<Record<number, AssignmentReceipt>>({});
 
     let showCreate = $state(false);
@@ -60,6 +61,7 @@
     let editLdapOu = $state('');
     let editError = $state('');
     let savingEdit = $state(false);
+    let editEpoch = 0;
 
     let showDeleteConfirm = $state(false);
     let deleteTargetId = $state<number | null>(null);
@@ -96,6 +98,7 @@
         if (mode === 'replace') assignmentStates = {};
         lastAttemptQuery = query;
         lastAttemptOffset = offset;
+        lastAttemptMode = mode;
         usersLoadError = '';
         usersRefreshError = '';
         usersLoading = true;
@@ -118,14 +121,18 @@
         } catch (e) {
             if (requestId !== usersRequestId) return false;
             const code = (e as { status?: number } | null)?.status;
+            const message = parseError(e).message;
             if (code === 401 || code === 403) {
                 users = [];
                 assignmentStates = {};
                 hasMoreUsers = false;
                 userOffset = 0;
+                usersLoadError = message;
+            } else if (mode === 'replace') {
+                usersLoadError = message;
+            } else {
+                usersRefreshError = message;
             }
-            if (mode === 'replace') usersLoadError = parseError(e).message;
-            else usersRefreshError = parseError(e).message;
             return false;
         } finally {
             if (requestId === usersRequestId) usersLoading = false;
@@ -147,7 +154,7 @@
     }
 
     async function retryUsers() {
-        await loadUsers(lastAttemptQuery, lastAttemptOffset);
+        await loadUsers(lastAttemptQuery, lastAttemptOffset, lastAttemptMode);
     }
 
     const assigning = $derived(Object.values(assignmentStates).some((item) => item.phase === 'pending'));
@@ -196,6 +203,8 @@
     }
 
     function startEdit(node: TreeNode) {
+        if (savingEdit) return;
+        editEpoch += 1;
         editingId = node.id;
         editName = node.name;
         editLdapOu = node.ldapOu;
@@ -204,12 +213,15 @@
 
     function cancelEdit() {
         if (savingEdit) return;
+        editEpoch += 1;
         editingId = null;
         editError = '';
     }
 
     async function saveEdit() {
         if (!canWrite || !editingId || savingEdit) return;
+        const targetId = editingId;
+        const epoch = editEpoch;
         const name = editName.trim();
         if (!name) {
             editError = t('admin.membership_review.department_name_required');
@@ -218,11 +230,13 @@
         editError = '';
         savingEdit = true;
         try {
-            await adminDeptUpdate(editingId, { name, ldapOu: editLdapOu.trim() });
+            await adminDeptUpdate(targetId, { name, ldapOu: editLdapOu.trim() });
+            if (editingId !== targetId || editEpoch !== epoch) return;
             editingId = null;
             await refreshTree();
             showToast('Department saved');
         } catch (e) {
+            if (editingId !== targetId || editEpoch !== epoch) return;
             editError = parseError(e).message;
         } finally {
             savingEdit = false;
@@ -392,7 +406,7 @@
                                         </div>
                                     {:else}
                                         <div class="sj-actions">
-                                            <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => startEdit(node)}>Edit</Button>
+                                            <Button variant="ghost" size="sm" disabled={!canWrite || savingEdit} onclick={() => startEdit(node)}>Edit</Button>
                                             <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => openCreate(node.id)}>Add sub</Button>
                                             <Button variant="ghost" size="sm" disabled={!canWrite} onclick={() => removeDept(node.id)}>Delete</Button>
                                         </div>
@@ -449,7 +463,7 @@
                             <tr>
                                 <td colspan="3"><span role="status">{t('admin.membership_review.members_loading')}</span></td>
                             </tr>
-                        {:else if users.length === 0 && usersLoadError}
+                        {:else if users.length === 0 && (usersLoadError || usersRefreshError)}
                             <tr>
                                 <td colspan="3">{t('admin.membership_review.members_load_failed')}</td>
                             </tr>

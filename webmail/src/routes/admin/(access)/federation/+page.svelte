@@ -38,6 +38,8 @@
 	let loadRequest = 0;
 	let accessRevision = 0;
 	let lastCanManage = false;
+	let accessLost = false;
+	let disposed = false;
 
 	let canManage = $derived(hasPermission($adminPermissions, 'federation.manage'));
 
@@ -68,6 +70,7 @@
 	$effect(() => {
 		const allowed = canManage;
 		if (lastCanManage && !allowed) {
+			accessLost = true;
 			accessRevision += 1;
 			loadRequest += 1;
 			peers = [];
@@ -86,6 +89,11 @@
 			deleteError = '';
 			togglingDomain = null;
 			switchRevisions.clear();
+		} else if (accessLost && allowed) {
+			if (!disposed && !loading) {
+				accessLost = false;
+				void load();
+			}
 		}
 		lastCanManage = allowed;
 	});
@@ -99,6 +107,7 @@
 	onMount(() => {
 		void load();
 		return () => {
+			disposed = true;
 			accessRevision += 1;
 			loadRequest += 1;
 		};
@@ -286,6 +295,7 @@
 				{#if canManage}
 					<Button variant="primary" disabled={!!togglingDomain || saving || deleting} onclick={openAdd}>{t('admin.federation.add_peer')}</Button>
 				{/if}
+				<Button variant="ghost" type="button" onclick={load} disabled={loading || !!togglingDomain || saving || deleting}>{t('common.retry')}</Button>
 			</div>
 		</Card>
 	{:else if loaded}

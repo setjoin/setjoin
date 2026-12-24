@@ -213,6 +213,56 @@ describe('admin department workflows', () => {
 		expect(api.remove).toHaveBeenLastCalledWith(1);
 	});
 
+	it('disables and guards other-row Edit actions during a pending save and fences save results', async () => {
+		const firstSave = deferred<void>();
+		api.update.mockReturnValueOnce(firstSave.promise);
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('Platform')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+		await fireEvent.input(screen.getByPlaceholderText('Name'), { target: { value: 'Engineering 2' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		expect(api.update).toHaveBeenCalledWith(1, expect.objectContaining({ name: 'Engineering 2' }));
+
+		const rows = [...container.querySelectorAll('table.sj-table tbody tr')];
+		const platformRow = rows.find((row) => row.textContent?.includes('Platform')) as HTMLElement;
+		const engineeringRow = rows.find((row) => row.textContent?.includes('Engineering')) as HTMLElement;
+		const otherEdit = within(platformRow).getByRole('button', { name: 'Edit' }) as HTMLButtonElement;
+		expect(otherEdit).toBeDisabled();
+		// Even bypassing the disabled attribute, the click handler refuses to switch editors.
+		otherEdit.disabled = false;
+		otherEdit.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		await Promise.resolve();
+		expect(within(platformRow).queryByPlaceholderText('Name')).not.toBeInTheDocument();
+		expect(within(engineeringRow).getByDisplayValue('Engineering 2')).toBeInTheDocument();
+
+		firstSave.reject(new Error('edit save rejected'));
+		const error = await screen.findByRole('alert');
+		expect(error).toHaveTextContent('edit save rejected');
+		expect(within(engineeringRow).getByRole('alert')).toBe(error);
+		expect(within(platformRow).queryByRole('alert')).not.toBeInTheDocument();
+		expect(within(platformRow).queryByPlaceholderText('Name')).not.toBeInTheDocument();
+		expect(within(engineeringRow).getByDisplayValue('Engineering 2')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		const secondSave = deferred<void>();
+		api.update.mockReturnValueOnce(secondSave.promise);
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+		await fireEvent.input(screen.getByPlaceholderText('Name'), { target: { value: 'Engineering 3' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		const platformEdit = within(platformRow).getByRole('button', { name: 'Edit' }) as HTMLButtonElement;
+		expect(platformEdit).toBeDisabled();
+		platformEdit.disabled = false;
+		platformEdit.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		await Promise.resolve();
+		expect(within(platformRow).queryByPlaceholderText('Name')).not.toBeInTheDocument();
+
+		secondSave.resolve();
+		await waitFor(() => expect(screen.queryByPlaceholderText('Name')).not.toBeInTheDocument());
+		expect(within(platformRow).queryByPlaceholderText('Name')).not.toBeInTheDocument();
+		expect(within(platformRow).getByRole('button', { name: 'Edit' })).toBeEnabled();
+	});
+
 	it('surfaces independent tree and user-directory failures', async () => {
 		api.tree.mockRejectedValueOnce(new Error('tree unavailable'));
 		api.users.mockRejectedValueOnce(new Error('directory unavailable'));
@@ -368,6 +418,49 @@ describe('admin department workflows', () => {
 		expect(screen.getByRole('combobox')).toHaveValue('1');
 		expect(container.querySelector('.sj-current-dept')?.textContent?.trim()).toBe('/Engineering');
 		expect(api.users).toHaveBeenCalledTimes(2);
+	});
+
+	it('preserves assignment receipts when retrying a failed post-assignment refresh and flags divergence', async () => {
+		const retryRefresh = deferred<typeof users>();
+		api.users
+			.mockResolvedValueOnce(users)
+			.mockRejectedValueOnce(new Error('directory refresh unavailable'))
+			.mockReturnValueOnce(retryRefresh.promise);
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('Dev User')).toBeInTheDocument());
+
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: '2' } });
+		expect(await screen.findByText('directory refresh unavailable')).toBeInTheDocument();
+		expect(screen.getByText(/Department assigned\./)).toBeInTheDocument();
+		expect(api.users).toHaveBeenCalledTimes(2);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(api.users).toHaveBeenCalledTimes(3);
+		expect(api.users).toHaveBeenLastCalledWith(undefined, 100, 0);
+		// The saved receipt survives the retry fetch; replacement mode would
+		// clear it before reconciliation and miss the divergence below.
+		expect(screen.getByText(/Department assigned\./)).toBeInTheDocument();
+
+		// The server still reports the original department after the retry.
+		retryRefresh.resolve([{ ...users[0], departmentId: 1 }]);
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('The directory returned a different department'));
+		expect(screen.getByText('The directory returned a different department. Check the current assignment.')).toBeInTheDocument();
+		expect(screen.getByRole('combobox')).toHaveValue('1');
+	});
+
+	it.each([401, 403])('surfaces a %i during assignment refresh without claiming no members match', async (status) => {
+		const authError = Object.assign(new Error('directory authorization failed'), { status });
+		api.users
+			.mockResolvedValueOnce(users)
+			.mockRejectedValueOnce(authError);
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('Dev User')).toBeInTheDocument());
+
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: '2' } });
+		expect(await screen.findByText('directory authorization failed')).toBeInTheDocument();
+		expect(screen.queryByText('No matching members.')).not.toBeInTheDocument();
+		expect(screen.getByText('Members could not be loaded.')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
 	});
 
 	it('clears pending mutation state instead of committing a late response after write permission is revoked', async () => {
