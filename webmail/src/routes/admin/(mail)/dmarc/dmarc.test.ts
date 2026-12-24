@@ -805,8 +805,11 @@ describe('admin DMARC monitor page', () => {
 		);
 		expect(trendData.length).toBeGreaterThan(0);
 		for (const dataList of trendData) {
-			expect(dataList).toHaveTextContent(/2026-09-14.*5.*2.*1/);
-			expect(dataList).toHaveTextContent(/2026-09-15.*1.*0.*0/);
+			const rows = [...dataList.querySelectorAll('tr')].map((row) =>
+				[...row.querySelectorAll('th, td')].map((cell) => cell.textContent?.trim()),
+			);
+			expect(rows).toContainEqual(['2026-09-14', '5', '2', '1']);
+			expect(rows).toContainEqual(['2026-09-15', '1', '0', '0']);
 		}
 	});
 
