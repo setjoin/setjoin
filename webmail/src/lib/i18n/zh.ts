@@ -8288,6 +8288,7 @@ const zh: Record<string, string> = {
   "identity.page.applying": "正在应用…",
   "identity.page.bulkAcceptButton": "全部采用远端",
   "identity.page.bulkKeepButton": "全部保留本地",
+  "identity.page.bulkConflictsStale": "此对话框打开期间冲突列表已发生变化。请先取消并重新核对最新列表后再执行批量操作。",
 
 };
 

@@ -397,7 +397,9 @@ describe('admin identity workflows', () => {
 		expect(screen.getByText('alice@example.test')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Accept AD' }));
 		await waitFor(() => expect(api.resolve).toHaveBeenCalledWith(8, 'accept_remote'));
-		await fireEvent.click(screen.getByRole('button', { name: 'Keep all local' }));
+		const keepAllLocalBtn = screen.getByRole('button', { name: 'Keep all local' });
+		await waitFor(() => expect(keepAllLocalBtn).toBeEnabled());
+		await fireEvent.click(keepAllLocalBtn);
 		const bulkDialog = await screen.findByRole('dialog');
 		expect(api.resolveAll).not.toHaveBeenCalled();
 		await fireEvent.click(within(bulkDialog).getByRole('button', { name: 'Keep all local' }));
@@ -443,6 +445,64 @@ describe('admin identity workflows', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Accept all remote' }));
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(api.resolveAll).toHaveBeenCalledTimes(2);
+	});
+
+	it('blocks bulk conflict confirmation while an individual resolution is in flight', async () => {
+		let finishSingle!: () => void;
+		api.resolve.mockImplementationOnce(() => new Promise<void>((resolve) => { finishSingle = resolve; }));
+		api.conflicts.mockResolvedValue([
+			{ id: 8, email: 'alice@example.test', field: 'display_name', localValue: 'Alice Local', remoteValue: 'Alicia Remote' },
+			{ id: 9, email: 'bob@example.test', field: 'department', localValue: 'Finance', remoteValue: 'Engineering' },
+		]);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Active directory' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /pending conflicts/ }));
+		const aliceRow = (await screen.findByText('alice@example.test')).closest('tr');
+		expect(aliceRow).toBeTruthy();
+		await fireEvent.click(within(aliceRow!).getByRole('button', { name: 'Accept AD' }));
+		expect(api.resolve).toHaveBeenCalledWith(8, 'accept_remote');
+		expect(screen.getByRole('button', { name: 'Accept all remote' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Keep all local' })).toBeDisabled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+		finishSingle();
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Accept all remote' })).toBeEnabled());
+	});
+
+	it('disables individual conflict actions while bulk confirmation is open and blocks bulk actions while refresh is in flight', async () => {
+		const initialRows = [
+			{ id: 8, email: 'alice@example.test', field: 'display_name', localValue: 'Alice Local', remoteValue: 'Alicia Remote' },
+			{ id: 9, email: 'bob@example.test', field: 'department', localValue: 'Finance', remoteValue: 'Engineering' },
+		];
+		let finishRefresh!: (rows: typeof initialRows) => void;
+		api.conflicts.mockResolvedValueOnce(initialRows);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Active directory' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /pending conflicts/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Accept all remote' }));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent('Currently listed: 2');
+		expect(dialog).toHaveTextContent('alice@example.test');
+		expect(within(dialog).getByRole('button', { name: 'Accept all remote' })).toBeEnabled();
+
+		// Individual row resolution buttons remain locked while bulk confirmation is open.
+		const aliceRow = within(screen.getByRole('table')).getByText('alice@example.test').closest('tr');
+		expect(aliceRow).toBeTruthy();
+		expect(within(aliceRow!).getByRole('button', { name: 'Keep local' })).toBeDisabled();
+		expect(within(aliceRow!).getByRole('button', { name: 'Accept AD' })).toBeDisabled();
+		expect(api.resolveAll).not.toHaveBeenCalled();
+
+		// Close dialog, resolve one row, and hold its post-mutation conflict refresh open.
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		api.conflicts.mockImplementationOnce(() => new Promise((resolve) => { finishRefresh = resolve; }));
+		await fireEvent.click(within(aliceRow!).getByRole('button', { name: 'Accept AD' }));
+		await waitFor(() => expect(api.conflicts).toHaveBeenCalledTimes(2));
+		expect(screen.getByRole('button', { name: 'Accept all remote' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Keep all local' })).toBeDisabled();
+
+		finishRefresh([initialRows[1]]);
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Accept all remote' })).toBeEnabled());
 	});
 
 	it('edits and persists SAML group mappings', async () => {
@@ -3276,7 +3336,7 @@ describe('admin identity workflows', () => {
 		const enKeys = identityKeys(en);
 		expect(enKeys.length).toBeGreaterThan(500);
 		expect(enKeys.filter((key) => key.startsWith('identity.console.')).length).toBe(457);
-		expect(enKeys.filter((key) => key.startsWith('identity.page.')).length).toBe(94);
+		expect(enKeys.filter((key) => key.startsWith('identity.page.')).length).toBe(95);
 		expect(identityKeys(zh)).toEqual(enKeys);
 		expect(identityKeys(de)).toEqual(enKeys);
 		for (const key of enKeys) {

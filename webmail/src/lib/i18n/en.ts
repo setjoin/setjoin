@@ -8673,6 +8673,7 @@ const en: Record<string, string> = {
   "identity.page.applying": "Applying…",
   "identity.page.bulkAcceptButton": "Accept all remote",
   "identity.page.bulkKeepButton": "Keep all local",
+  "identity.page.bulkConflictsStale": "The conflict list changed while this dialog was open. Cancel and review the updated list before applying a bulk action.",
 
 };
 

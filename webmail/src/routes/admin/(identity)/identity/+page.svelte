@@ -48,6 +48,7 @@
 	let showAdvanced = $state(false);
 	let showConflicts = $state(false);
 	let bulkConflictDecision = $state<'accept_remote' | 'keep_local' | null>(null);
+	let bulkConflictSnapshot = $state<SyncConflict[]>([]);
 	let bulkConflictBusy = $state(false);
 	let bulkConflictError = $state('');
 	let conflictsError = $state('');
@@ -341,8 +342,19 @@
 			authBusy = next;
 		}
 	}
+	function conflictSnapshotSignature(rows: SyncConflict[]): string {
+		return JSON.stringify(rows.map((r) => [r.id, r.email, r.field, r.localValue, r.remoteValue]));
+	}
+	const bulkConflictStale = $derived(
+		bulkConflictDecision !== null && (
+			conflictsBusy
+			|| resolvingConflictIds.length > 0
+			|| Boolean(conflictsError)
+			|| conflictSnapshotSignature(conflicts) !== conflictSnapshotSignature(bulkConflictSnapshot)
+		)
+	);
 	async function resolveConflict(id: number, resolution: 'keep_local' | 'accept_remote') {
-		if (!canWrite || resolvingConflictIds.includes(id)) return;
+		if (!canWrite || bulkConflictBusy || bulkConflictDecision !== null || conflictsBusy || resolvingConflictIds.includes(id)) return;
 		resolvingConflictIds = [...resolvingConflictIds, id];
 		error = '';
 		try {
@@ -356,24 +368,27 @@
 		}
 	}
 	function openBulkConflictConfirmation(direction: 'accept_remote' | 'keep_local') {
-		if (!hasPermission($adminPermissions, 'identity.write') || conflicts.length === 0) return;
+		if (!hasPermission($adminPermissions, 'identity.write') || conflicts.length === 0 || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictBusy || Boolean(conflictsError)) return;
 		bulkConflictError = '';
+		bulkConflictSnapshot = [...conflicts];
 		bulkConflictDecision = direction;
 	}
 	function closeBulkConflictConfirmation() {
 		if (bulkConflictBusy) return;
 		bulkConflictError = '';
+		bulkConflictSnapshot = [];
 		bulkConflictDecision = null;
 	}
 	async function confirmBulkConflictDecision() {
 		const direction = bulkConflictDecision;
-		if (!direction || bulkConflictBusy || !hasPermission($adminPermissions, 'identity.write')) return;
+		if (!direction || bulkConflictBusy || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictStale || bulkConflictSnapshot.length === 0 || !hasPermission($adminPermissions, 'identity.write')) return;
 		bulkConflictBusy = true;
 		bulkConflictError = '';
 		try {
 			await adminADResolveAllConflicts(direction);
 			await loadConflicts();
 			await loadADHealth();
+			bulkConflictSnapshot = [];
 			bulkConflictDecision = null;
 		} catch (e) {
 			bulkConflictError = parseError(e).message;
@@ -562,7 +577,7 @@
 								</div>
 							{:else if conflicts.length > 0}
 								<div class="sj-conflicts">
-									<div class="sj-btn-row"><Button variant="secondary" size="sm" onclick={() => openBulkConflictConfirmation('accept_remote')} disabled={!canWrite || conflicts.length === 0}>{t('identity.page.acceptAllRemote')}</Button><Button variant="secondary" size="sm" onclick={() => openBulkConflictConfirmation('keep_local')} disabled={!canWrite || conflicts.length === 0}>{t('identity.page.keepAllLocal')}</Button></div>
+									<div class="sj-btn-row"><Button variant="secondary" size="sm" onclick={() => openBulkConflictConfirmation('accept_remote')} disabled={!canWrite || conflicts.length === 0 || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictBusy || bulkConflictDecision !== null}>{t('identity.page.acceptAllRemote')}</Button><Button variant="secondary" size="sm" onclick={() => openBulkConflictConfirmation('keep_local')} disabled={!canWrite || conflicts.length === 0 || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictBusy || bulkConflictDecision !== null}>{t('identity.page.keepAllLocal')}</Button></div>
 									<Table columns={CONFLICT_COLUMNS} rows={conflicts as unknown as Record<string, unknown>[]}>
 										{#snippet cell(row2, col)}
 											{@const c = row2 as unknown as SyncConflict}
@@ -570,7 +585,7 @@
 											{:else if col.key === 'field'}<code>{c.field}</code>
 											{:else if col.key === 'local'}<span class="sj-ellipsis">{c.localValue}</span>
 											{:else if col.key === 'remote'}<span class="sj-ellipsis">{c.remoteValue}</span>
-											{:else if col.key === 'actions'}<div class="sj-actions"><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'keep_local')} disabled={!canWrite || resolvingConflictIds.includes(c.id)}>{t('identity.page.keepLocal')}</Button><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'accept_remote')} disabled={!canWrite || resolvingConflictIds.includes(c.id)}>{t('identity.page.acceptAd')}</Button></div>
+											{:else if col.key === 'actions'}<div class="sj-actions"><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'keep_local')} disabled={!canWrite || conflictsBusy || bulkConflictBusy || bulkConflictDecision !== null || resolvingConflictIds.includes(c.id)}>{t('identity.page.keepLocal')}</Button><Button variant="ghost" size="sm" onclick={() => resolveConflict(c.id, 'accept_remote')} disabled={!canWrite || conflictsBusy || bulkConflictBusy || bulkConflictDecision !== null || resolvingConflictIds.includes(c.id)}>{t('identity.page.acceptAd')}</Button></div>
 											{/if}
 										{/snippet}
 									</Table>
@@ -794,10 +809,10 @@
 					{/if}
 				</p>
 				<p>
-					<strong>{t('identity.page.bulkAffectedRange')}</strong> {t('identity.page.bulkRangeDetails', { count: conflicts.length })}
+					<strong>{t('identity.page.bulkAffectedRange')}</strong> {t('identity.page.bulkRangeDetails', { count: bulkConflictSnapshot.length })}
 				</p>
 				<ul class="sj-bulk-list">
-					{#each conflicts as conflict (conflict.id)}
+					{#each bulkConflictSnapshot as conflict (conflict.id)}
 						<li>
 							<strong>{conflict.email}</strong> · <code>{conflict.field}</code>
 							<dl>
@@ -807,10 +822,11 @@
 						</li>
 					{/each}
 				</ul>
+				{#if bulkConflictStale}<div class="alert alert-danger" role="alert">{t('identity.page.bulkConflictsStale')}</div>{/if}
 				{#if bulkConflictError}<div class="alert alert-danger" role="alert">{bulkConflictError}</div>{/if}
 				<div class="sj-btn-row">
 					<Button variant="secondary" size="sm" onclick={closeBulkConflictConfirmation} disabled={bulkConflictBusy}>{t('identity.page.cancel')}</Button>
-					<Button variant="primary" size="sm" onclick={confirmBulkConflictDecision} disabled={bulkConflictBusy}>
+					<Button variant="primary" size="sm" onclick={confirmBulkConflictDecision} disabled={bulkConflictBusy || conflictsBusy || resolvingConflictIds.length > 0 || bulkConflictStale || bulkConflictSnapshot.length === 0}>
 						{bulkConflictBusy ? t('identity.page.applying') : direction === 'accept_remote' ? t('identity.page.bulkAcceptButton') : t('identity.page.bulkKeepButton')}
 					</Button>
 				</div>

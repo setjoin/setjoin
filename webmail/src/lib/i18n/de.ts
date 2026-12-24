@@ -8875,6 +8875,7 @@ const de: Record<string, string> = {
   "identity.page.applying": "Wird angewendet…",
   "identity.page.bulkAcceptButton": "Alle remote übernehmen",
   "identity.page.bulkKeepButton": "Alle lokal behalten",
+  "identity.page.bulkConflictsStale": "Die Konfliktliste hat sich geändert, während dieser Dialog geöffnet war. Bitte abbrechen und die aktualisierte Liste prüfen, bevor eine Massenaktion ausgeführt wird.",
 
 };
 
