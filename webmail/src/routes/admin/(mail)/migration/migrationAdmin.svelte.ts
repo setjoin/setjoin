@@ -799,12 +799,19 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			} catch (err) {
 				if (disposed || seq !== startSeq || startController !== own) return;
 				if (isAbortError(err) && own.signal.aborted) return;
+				const status = statusOf(err);
+				const definiteReject = status !== null && status >= 400 && status < 500;
 				if (!contextStillMatches()) {
-					discardLateStart();
+					if (definiteReject) {
+						discardLateStart();
+					} else {
+						start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status, errorKey: 'start.unconfirmed' };
+						retryGate = 'unconfirmed';
+						retryArmed = false;
+					}
 					return;
 				}
-				const status = statusOf(err);
-				if (status !== null && status >= 400 && status < 500) {
+				if (definiteReject) {
 					start = { ...idleStart(), phase: 'rejected', expected: snapshot.length, status, errorKey: 'start.rejected' };
 					retryGate = 'none';
 					retryArmed = false;
@@ -832,6 +839,12 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				body = undefined;
 			}
 			if (disposed || seq !== startSeq || startController !== own) return;
+			if (!contextStillMatches()) {
+				if (res.ok) refreshAfter = true;
+				discardLateStart();
+				if (refreshAfter) await refreshJobs();
+				return;
+			}
 			const receipt = res.ok ? parseStartReceipt(body) : null;
 			if (receipt) {
 				const partial = receipt.ids.length !== snapshot.length;
