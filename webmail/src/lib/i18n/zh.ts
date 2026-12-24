@@ -2191,6 +2191,7 @@ const zh: Record<string, string> = {
   "admin.domains.verify": "验证",
   "admin.domains.verified": "已验证",
   "admin.domains.unverified": "未验证",
+  "admin.domains.permission_lost": "已失去 domains.write 权限，此操作不再可用。",
 
   // admin.departments
   "admin.departments": "部门",

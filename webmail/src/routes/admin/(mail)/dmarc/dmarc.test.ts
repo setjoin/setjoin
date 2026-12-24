@@ -409,45 +409,76 @@ describe('admin DMARC monitor page', () => {
 		expect(calls.filter((path) => path.includes('/failures'))).toHaveLength(2);
 	});
 
-	it('aborts a superseded live request and ignores its late response', async () => {
-		const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(31 as never);
-		vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
-		const liveCalls: Array<{ resolve: (value: Response) => void; signal?: AbortSignal }> = [];
-		api.adminFetch.mockImplementation((path: string, opts?: { signal?: AbortSignal }) => {
-			if (path.includes('/live')) {
-				return new Promise<Response>((resolve) => {
-					liveCalls.push({ resolve, signal: opts?.signal });
-				});
+	it.each(['live', 'failures', 'trend'] as const)(
+		'keeps a slow in-flight %s request alive across a 30s auto-refresh tick and completes it when it resolves',
+		async (slowKey) => {
+			const setInt = vi.spyOn(globalThis, 'setInterval').mockReturnValue(31 as never);
+			vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});
+			const slow = deferred();
+			const slowSignals: Array<AbortSignal | undefined> = [];
+			const calls: string[] = [];
+			const endpointFor = { live: '/live', failures: '/failures', trend: '/trend' } as const;
+			api.adminFetch.mockImplementation((path: string, opts?: { signal?: AbortSignal }) => {
+				calls.push(path);
+				if (path.includes('/live')) {
+					if (slowKey === 'live') {
+						slowSignals.push(opts?.signal);
+						return slow.promise;
+					}
+					return Promise.resolve(res(statsPayload));
+				}
+				if (path.includes('/failures')) {
+					if (slowKey === 'failures') {
+						slowSignals.push(opts?.signal);
+						return slow.promise;
+					}
+					return Promise.resolve(res(failuresPayload));
+				}
+				if (path.includes('/trend')) {
+					if (slowKey === 'trend') {
+						slowSignals.push(opts?.signal);
+						return slow.promise;
+					}
+					return Promise.resolve(res(trendPayload));
+				}
+				throw new Error(`unexpected adminFetch path: ${path}`);
+			});
+			const { container } = render(DmarcPage);
+			await waitFor(() => expect(slowSignals).toHaveLength(1));
+
+			await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
+			const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
+			tick();
+
+			// The poll refreshes the idle sibling sections but skips the slow one.
+			await waitFor(() => {
+				for (const key of ['live', 'failures', 'trend'] as const) {
+					const count = calls.filter((path) => path.includes(endpointFor[key])).length;
+					expect(count, key).toBe(key === slowKey ? 1 : 2);
+				}
+			});
+			expect(slowSignals).toHaveLength(1);
+			expect(slowSignals[0]?.aborted).toBe(false);
+
+			// The slow request is still allowed to complete normally.
+			const payload =
+				slowKey === 'live' ? statsPayload : slowKey === 'failures' ? failuresPayload : trendPayload;
+			slow.resolve(res(payload));
+			const slowScope = within(section(container, slowKey));
+			if (slowKey === 'live') {
+				await waitFor(() => expect(slowScope.getByText('example.com')).toBeInTheDocument());
+			} else if (slowKey === 'failures') {
+				await waitFor(() => expect(slowScope.getByText('spoof@bad.example')).toBeInTheDocument());
+			} else {
+				await waitFor(() =>
+					expect(slowScope.getByTitle('2026-09-14: Pass 5, Fail 2, None 1')).toBeInTheDocument(),
+				);
 			}
-			if (path.includes('/failures')) return Promise.resolve(res(failuresPayload));
-			if (path.includes('/trend')) return Promise.resolve(res(trendPayload));
-			throw new Error(`unexpected adminFetch path: ${path}`);
-		});
-		const { container } = render(DmarcPage);
-		await waitFor(() => expect(liveCalls).toHaveLength(1));
-
-		await fireEvent.click(screen.getByRole('checkbox', { name: 'Auto-refresh' }));
-		const tick = setInt.mock.calls.find((c) => c[1] === 30000)![0] as () => void;
-		tick();
-		await waitFor(() => expect(liveCalls).toHaveLength(2));
-
-		// Starting the newer live read aborts the older one.
-		expect(liveCalls[0].signal?.aborted).toBe(true);
-		expect(liveCalls[1].signal?.aborted).toBe(false);
-
-		// Newer response wins; an older response arriving last is ignored.
-		liveCalls[1].resolve(res(secondStats));
-		await waitFor(() => expect(within(section(container, 'live')).getByText('21')).toBeInTheDocument());
-		liveCalls[0].resolve(res(statsPayload));
-		await Promise.resolve();
-		await Promise.resolve();
-
-		const liveScope = within(section(container, 'live'));
-		expect(liveScope.getByText('21')).toBeInTheDocument();
-		expect(liveScope.getByText('second.example')).toBeInTheDocument();
-		expect(liveScope.queryByText('12')).not.toBeInTheDocument();
-		expect(liveScope.queryByText('example.com')).not.toBeInTheDocument();
-	});
+			expect(slowScope.queryByRole('alert')).not.toBeInTheDocument();
+			expect(slowScope.queryByText(/Loading /)).not.toBeInTheDocument();
+			expect(slowScope.getByText(/Last successful read/)).toBeInTheDocument();
+		},
+	);
 
 	it('clears the poll timer and aborts in-flight requests on unmount', async () => {
 		const clearInt = vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {});

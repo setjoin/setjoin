@@ -388,6 +388,69 @@ describe('admin domains workflows', () => {
 		expect(screen.getByRole('button', { name: 'Delete example.test' })).toBeDisabled();
 	});
 
+	it('disables save and shows a permission-lost alert when domains.write is revoked while the save dialog is open', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('example.test')).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Add domain' }));
+		const dialog = currentDialog();
+		await fireEvent.input(within(dialog).getByLabelText('Domain name'), { target: { value: 'new.test' } });
+
+		allowWrite([]);
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent(/domains\.write permission was lost/i);
+		const saveButton = within(dialog).getByRole('button', { name: 'Save' });
+		expect(saveButton).toBeDisabled();
+		await fireEvent.click(saveButton);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(api.create).not.toHaveBeenCalled();
+		expect(api.update).not.toHaveBeenCalled();
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+	});
+
+	it('disables confirm and shows a permission-lost alert when domains.write is revoked while the delete dialog is open', async () => {
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('example.test')).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete example.test' }));
+		const dialog = currentDialog();
+
+		allowWrite([]);
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent(/domains\.write permission was lost/i);
+		const deleteButton = within(dialog).getByRole('button', { name: 'Delete' });
+		expect(deleteButton).toBeDisabled();
+		await fireEvent.click(deleteButton);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(api.remove).not.toHaveBeenCalled();
+		expect(screen.getByRole('dialog')).toBeInTheDocument();
+		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+	});
+
+	it('keeps retry and cancel operable when an unconfirmed delete triggers a stalled list refresh', async () => {
+		const stalledList = deferred<typeof domain[]>();
+		api.list
+			.mockResolvedValueOnce([domain])
+			.mockImplementationOnce(() => stalledList.promise);
+		api.remove.mockRejectedValueOnce(typedError('domain delete failed', 500));
+		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
+		await waitFor(() => expect(screen.getByText('example.test')).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete example.test' }));
+		const dialog = currentDialog();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+		await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+		await waitFor(() =>
+			expect(within(currentDialog()).getByRole('alert')).toHaveTextContent(/outcome is unconfirmed/i),
+		);
+		// The delete write has settled; the stalled follow-up list refresh must not
+		// keep the dialog controls disabled.
+		expect(within(dialog).getByRole('button', { name: 'Retry delete' })).toBeEnabled();
+		expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		stalledList.resolve([domain]);
+	});
+
 	it('exposes each domain policy field, per-domain action name and narrow card labels', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); allowWrite();
 		await waitFor(() => expect(screen.getByText('example.test')).toBeInTheDocument());

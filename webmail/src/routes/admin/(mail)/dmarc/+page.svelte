@@ -58,6 +58,7 @@
 	// aborts the older one, and only the latest read may write section state.
 	const requestSeq: Record<SectionKey, number> = { live: 0, failures: 0, trend: 0 };
 	const controllers: Partial<Record<SectionKey, AbortController>> = {};
+	const inFlight: Record<SectionKey, boolean> = { live: false, failures: false, trend: false };
 	let disposed = false;
 
 	onMount(() => {
@@ -75,13 +76,14 @@
 			controllers[key]?.abort();
 			delete controllers[key];
 		}
+		for (const key of Object.keys(inFlight) as SectionKey[]) inFlight[key] = false;
 	});
 
 	function toggle() {
 		autoRefresh = !autoRefresh;
 		if (autoRefresh) {
 			timer = setInterval(() => {
-				void loadAll();
+				void loadAll(true);
 			}, 30000);
 		} else if (timer) {
 			clearInterval(timer);
@@ -89,8 +91,8 @@
 		}
 	}
 
-	async function loadAll() {
-		await Promise.allSettled([loadLive(), loadFailures(), loadTrend()]);
+	async function loadAll(poll = false) {
+		await Promise.allSettled([loadLive(poll), loadFailures(poll), loadTrend(poll)]);
 	}
 
 	function isRecord(value: unknown): value is Record<string, unknown> {
@@ -217,11 +219,16 @@
 		state: SectionState<T>,
 		path: string,
 		pick: (body: unknown) => T,
+		poll = false,
 	): Promise<void> {
+		// A background poll must not restart a slow read that is still in flight;
+		// let it either complete or fail on its own instead of looping forever.
+		if (poll && inFlight[key]) return;
 		const seq = ++requestSeq[key];
 		controllers[key]?.abort();
 		const abort = new AbortController();
 		controllers[key] = abort;
+		inFlight[key] = true;
 		state.loading = true;
 		state.error = '';
 		try {
@@ -237,18 +244,21 @@
 			if (seq !== requestSeq[key] || disposed || abort.signal.aborted) return;
 			state.error = parseError(e).message || t('errors.generic');
 		} finally {
-			if (seq === requestSeq[key] && !disposed) state.loading = false;
+			if (seq === requestSeq[key]) {
+				inFlight[key] = false;
+				if (!disposed) state.loading = false;
+			}
 		}
 	}
 
-	async function loadLive() {
-		await loadSection('live', liveState, '/admin/dmarc/live', pickLive);
+	async function loadLive(poll = false) {
+		await loadSection('live', liveState, '/admin/dmarc/live', pickLive, poll);
 	}
-	async function loadFailures() {
-		await loadSection('failures', failuresState, '/admin/dmarc/failures?limit=100', pickFailures);
+	async function loadFailures(poll = false) {
+		await loadSection('failures', failuresState, '/admin/dmarc/failures?limit=100', pickFailures, poll);
 	}
-	async function loadTrend() {
-		await loadSection('trend', trendState, '/admin/dmarc/trend', pickTrend);
+	async function loadTrend(poll = false) {
+		await loadSection('trend', trendState, '/admin/dmarc/trend', pickTrend, poll);
 	}
 
 	// Derived read views for the template. `stats`, `failures` and `trendRows`
@@ -300,7 +310,7 @@
 				<Button
 					variant="secondary"
 					size="sm"
-					onclick={loadLive}
+					onclick={() => void loadLive()}
 					aria-label={`${t('common.retry')} ${t('admin.dmarc.section.live')}`}
 				>{t('common.retry')}</Button>
 			</div>
@@ -352,7 +362,7 @@
 							<Button
 								variant="secondary"
 								size="sm"
-								onclick={loadTrend}
+								onclick={() => void loadTrend()}
 								aria-label={`${t('common.retry')} ${t('admin.dmarc.section.trend')}`}
 							>{t('common.retry')}</Button>
 						</div>
@@ -416,7 +426,7 @@
 							<Button
 								variant="secondary"
 								size="sm"
-								onclick={loadFailures}
+								onclick={() => void loadFailures()}
 								aria-label={`${t('common.retry')} ${t('admin.dmarc.section.failures')}`}
 							>{t('common.retry')}</Button>
 						</div>

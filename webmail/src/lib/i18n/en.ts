@@ -2305,6 +2305,8 @@ const en: Record<string, string> = {
   "admin.domains.verify": "Verify",
   "admin.domains.verified": "Verified",
   "admin.domains.unverified": "Unverified",
+  "admin.domains.permission_lost":
+    "The domains.write permission was lost. This action is no longer available.",
 
   // admin.departments
   "admin.departments": "Departments",

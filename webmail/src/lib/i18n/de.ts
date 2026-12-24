@@ -2317,6 +2317,8 @@ const de: Record<string, string> = {
   "admin.domains.verify": "Verifizieren",
   "admin.domains.verified": "Verifiziert",
   "admin.domains.unverified": "Nicht verifiziert",
+  "admin.domains.permission_lost":
+    "Die Berechtigung domains.write wurde entzogen. Diese Aktion ist nicht mehr verfügbar.",
 
   // admin.departments
   "admin.departments": "Abteilungen",

@@ -137,7 +137,14 @@
 	}
 
 	async function doDeleteDomain() {
-		if (deleting || !deleteTargetId || !canWrite) return;
+		if (deleting) return;
+		if (!canWrite) {
+			deleteError = t('admin.domains.permission_lost');
+			deleteOutcome = 'not_deleted';
+			return;
+		}
+		if (!deleteTargetId) return;
+		let refresh = false;
 		deleting = true;
 		deleteError = '';
 		deleteOutcome = '';
@@ -146,7 +153,7 @@
 			showDeleteConfirm = false;
 			deleteTargetId = 0;
 			deleteTargetName = '';
-			await load();
+			refresh = true;
 		} catch (e) {
 			const status = errorStatus(e);
 			deleteError = parseError(e).message || t('errors.request_failed');
@@ -157,15 +164,20 @@
 				// outcome unknown: the server may have committed the delete. Do not
 				// claim the domain survived; re-read the authoritative list instead.
 				deleteOutcome = 'unconfirmed';
-				await load();
+				refresh = true;
 			}
 		} finally {
 			deleting = false;
 		}
+		if (refresh) await load();
 	}
 
 	async function save() {
-		if (saving || !canWrite) return;
+		if (saving) return;
+		if (!canWrite) {
+			formError = t('admin.domains.permission_lost');
+			return;
+		}
 		const name = canonicalDomainName(formName);
 		const nameProblem = domainNameProblem(formName);
 		const size = parseMessageBytes(formMaxMessageBytes);
@@ -309,7 +321,9 @@
 	{#if showForm}
 	<Dialog open={showForm} title={editing ? 'Edit domain' : 'Add domain'} onClose={closeForm}>
 		{#snippet children()}
-			{#if formError}
+			{#if !canWrite}
+				<div class="alert alert-danger" role="alert">{t('admin.domains.permission_lost')}</div>
+			{:else if formError}
 				<div class="alert alert-danger" role="alert">{formError}</div>
 			{/if}
 			<div class="sj-form">
@@ -346,7 +360,7 @@
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" onclick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
+			<Button variant="primary" onclick={save} disabled={saving || !canWrite}>{saving ? 'Saving…' : 'Save'}</Button>
 			<Button variant="ghost" onclick={closeForm} disabled={saving}>Cancel</Button>
 		{/snippet}
 	</Dialog>
@@ -356,7 +370,9 @@
 	<Dialog open={showDeleteConfirm} title="Delete domain" onClose={closeDeleteDialog}>
 		{#snippet children()}
 			<p>Delete {deleteTargetName}? All users and mail under this domain will be affected.</p>
-			{#if deleteError}
+			{#if !canWrite}
+				<div class="alert alert-danger" role="alert">{t('admin.domains.permission_lost')}</div>
+			{:else if deleteError}
 				{#if deleteOutcome === 'unconfirmed'}
 					<div class="alert alert-danger" role="alert">Could not confirm whether {deleteTargetName} was deleted: {deleteError}. The outcome is unconfirmed — check the current domain list before trying again.</div>
 				{:else}
@@ -365,7 +381,7 @@
 			{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="danger" onclick={doDeleteDomain} disabled={deleting}>{deleting ? 'Deleting…' : deleteError ? 'Retry delete' : 'Delete'}</Button>
+			<Button variant="danger" onclick={doDeleteDomain} disabled={deleting || !canWrite}>{deleting ? 'Deleting…' : deleteError ? 'Retry delete' : 'Delete'}</Button>
 			<Button variant="ghost" onclick={closeDeleteDialog} disabled={deleting}>Cancel</Button>
 		{/snippet}
 	</Dialog>
