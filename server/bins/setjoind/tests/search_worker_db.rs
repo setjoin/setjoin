@@ -982,6 +982,28 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
     assert_eq!(mail_json["total"], 1);
     assert_eq!(mail_json["ids"], serde_json::json!([keep_id.to_string()]));
 
+    // The positive run above proves acceleration is enabled. An All Mail
+    // discriminator, even false or malformed, belongs to the scoped query.
+    for marker in [
+        serde_json::json!(true),
+        serde_json::json!(false),
+        serde_json::json!(null),
+        serde_json::json!("true"),
+        serde_json::json!(1),
+    ] {
+        for labeled in [false, true] {
+            let mut filter = serde_json::json!({"text":keep_token,"inAllMail":marker});
+            if labeled {
+                filter["inMailbox"] = serde_json::json!(inbox_tag.to_string());
+            }
+            let encoded = filter.to_string();
+            assert!(facade
+                .try_mail_query(&mb_auth, Some(&encoded), None, 0, 20)
+                .await
+                .is_none());
+        }
+    }
+
     // Adding a snooze tag must exclude the message from the 'location' inMailbox view!
     owner_client
         .execute(

@@ -167,6 +167,25 @@ describe('WelcomeTour', () => {
 		expect(document.querySelector('[data-tour="compose"]')?.getAttribute('aria-describedby')).toContain('sj-tour-body');
 	});
 
+	it('moves the description and highlight together when a different menu appears after resize', async () => {
+		const old = document.querySelector<HTMLElement>('[data-tour="apps"]')!;
+		old.setAttribute('aria-describedby', 'original');
+		const burger = addAnchor('apps');
+		burger.hidden = true;
+		burger.setAttribute('aria-describedby', 'menu-help');
+		renderTour();
+		await start();
+		expect(old).toHaveAttribute('aria-describedby', 'original sj-tour-body');
+		old.hidden = true;
+		burger.hidden = false;
+		window.dispatchEvent(new Event('resize'));
+		await pump(3);
+		expect(old).toHaveAttribute('aria-describedby', 'original');
+		expect(burger).toHaveAttribute('aria-describedby', 'menu-help sj-tour-body');
+		await fireEvent.click(screen.getByRole('button', { name: 'Skip' }));
+		expect(burger).toHaveAttribute('aria-describedby', 'menu-help');
+	});
+
 	it('host blocking suspends, clears the card, and resumes at the next step', async () => {
 		const view = renderTour();
 		await start();
@@ -212,7 +231,7 @@ describe('WelcomeTour', () => {
 		await pump(2);
 		await fireEvent.click(screen.getByRole('button', { name: 'Done' }));
 		expect(toasts.at(-1)?.message).toBe(
-			'Welcome tour complete. Replay it anytime from Appearance.',
+			'Welcome tour complete. Open the command palette (Ctrl/Cmd+K) and choose Show welcome tour.',
 		);
 		expect(toasts.at(-1)?.durationMs).toBe(4000);
 	});
