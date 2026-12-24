@@ -1,0 +1,107 @@
+//! Independent-copy save: rebuild only `word/document.xml`, raw-copy every
+//! other entry, and never overwrite an existing destination file.
+
+use std::fs::OpenOptions;
+use std::io::{Cursor, Write};
+use std::path::Path;
+
+use zip::{ZipArchive, ZipWriter};
+
+use crate::error::{SaveCopyError, SaveError};
+use crate::package::DOCUMENT_PART;
+use crate::{Document, Limits};
+
+/// Rebuild the DOCX ZIP with `document_xml` replacing `word/document.xml`.
+///
+/// Every other entry is raw-copied: its compressed bytes, CRC, timestamps and
+/// extra fields are unchanged. `word/document.xml` keeps its compression
+/// method and entry metadata as reported by `zip`'s options helper.
+pub(crate) fn rewrite_package(
+    original: &[u8],
+    document_xml: &[u8],
+    limits: &Limits,
+) -> Result<Vec<u8>, SaveError> {
+    let mut source = ZipArchive::new(Cursor::new(original))
+        .map_err(|error| SaveError::Package(format!("reopen original package: {error}")))?;
+    let comment = source.comment().to_vec();
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    if !comment.is_empty() {
+        writer
+            .set_raw_comment(comment.into_boxed_slice())
+            .map_err(|error| SaveError::Package(format!("copy archive comment: {error}")))?;
+    }
+    for index in 0..source.len() {
+        let file = source
+            .by_index_raw(index)
+            .map_err(|error| SaveError::Package(format!("entry {index}: {error}")))?;
+        let name = file
+            .name()
+            .map_err(|error| SaveError::Package(format!("entry {index} name: {error}")))?
+            .into_owned();
+        if name == DOCUMENT_PART {
+            let options = file.options();
+            drop(file);
+            writer
+                .start_file(name, options)
+                .map_err(|error| SaveError::Package(format!("start document part: {error}")))?;
+            writer
+                .write_all(document_xml)
+                .map_err(|error| SaveError::Package(format!("write document part: {error}")))?;
+        } else {
+            writer
+                .raw_copy_file(file)
+                .map_err(|error| SaveError::Package(format!("copy entry {name}: {error}")))?;
+        }
+    }
+    let cursor = writer
+        .finish()
+        .map_err(|error| SaveError::Package(format!("finish package: {error}")))?;
+    let bytes = cursor.into_inner();
+    if bytes.len() > limits.max_package_bytes {
+        return Err(SaveError::PackageTooLarge {
+            bytes: bytes.len(),
+            limit: limits.max_package_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Save an independent copy to a path that must not already exist.
+///
+/// The engine never writes to the original input: this function only creates
+/// `destination` with `create_new(true)`. If the destination exists (including
+/// when it is the original document) the call fails before writing. If writing
+/// the newly created file fails, the partial file created by this call is
+/// removed; files that already existed are never modified.
+pub(crate) fn save_as_new_file(
+    document: &Document,
+    destination: &Path,
+) -> Result<usize, SaveCopyError> {
+    let bytes = document.save()?;
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(SaveCopyError::DestinationExists(destination.to_path_buf()));
+        }
+        Err(error) => {
+            return Err(SaveCopyError::Io {
+                path: destination.to_path_buf(),
+                detail: error.to_string(),
+            });
+        }
+    };
+    let write_result = file.write_all(&bytes).and_then(|()| file.flush());
+    if let Err(error) = write_result {
+        drop(file);
+        let _ = std::fs::remove_file(destination);
+        return Err(SaveCopyError::Io {
+            path: destination.to_path_buf(),
+            detail: error.to_string(),
+        });
+    }
+    Ok(bytes.len())
+}

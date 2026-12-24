@@ -1,0 +1,457 @@
+//! First narrow, independently verifiable Setjoin DOCX slice (B01 / #993).
+//!
+//! The crate edits **only** the explicitly supported body subset described
+//! below. It is a pure library: no authentication, database, migrations,
+//! Drive authority, feature toggle, deployment or runtime wiring. The accepted
+//! direction is ADR-043: Setjoin owns document semantics, generic libraries
+//! may supply ZIP/XML primitives, and content whose preservation cannot be
+//! shown stays read-only.
+//!
+//! # Supported subset
+//!
+//! * A `word/document.xml` root `w:document` with exactly one `w:body`.
+//! * Body children: `w:p` paragraphs and an optional final `w:sectPr`.
+//! * Paragraph children: optional leading `w:pPr` (whitelisted formatting
+//!   properties only; lists, frames, tracked changes and paragraph-level
+//!   section breaks are read-only because they are outside this slice), then
+//!   `w:r` runs.
+//! * Run children: optional leading `w:rPr`, then `w:t` text, `w:tab`, plain
+//!   `w:br` (no attributes) and `w:cr`.
+//! * The root must bind WordprocessingML to an explicit XML prefix, as Word
+//!   writes `w:`. A default-namespace-only root is read-only because
+//!   WordprocessingML attributes would be unqualified; a default namespace
+//!   root that also declares a non-empty prefix bound to the namespace is
+//!   accepted and generated content uses that prefix.
+//! * `w:t` may carry `xml:space="preserve"`; significant leading/trailing
+//!   whitespace without it is read-only because its interpretation is
+//!   ambiguous. Spaces, U+3000, non-breaking spaces and other text characters
+//!   round-trip as text. Editing accepts `\t` (written as `w:tab`), `\n`
+//!   (written as `w:br`) and normalizes `\r\n`/`\r` to a break.
+//! * `w:pPr` and `w:rPr` are preserved as raw validated XML fragments, so
+//!   paragraph style ids, run style ids, bold/italic/underline/colour/size,
+//!   font slots and properties this crate does not interpret survive edits.
+//! * Structure can be edited as well as text: [`Document::insert_paragraph`] /
+//!   [`Document::delete_paragraph`], [`Document::insert_run`] /
+//!   [`Document::delete_run`], and [`Document::set_paragraph_runs`] for
+//!   explicit mixed-format rewrites. New paragraphs expose only a `w:pStyle`
+//!   reference ([`ParagraphFormat`]). New runs accept [`RunDraft`]s: plain,
+//!   [`RunFormat::Keep`] to copy a sibling run's raw `w:rPr` losslessly, or
+//!   [`RunFormat::Styled`] to render the exposed [`RunStyle`] subset. Existing
+//!   runs, raw `w:pPr`/`w:rPr`, adjacent separators and a final `w:sectPr` are
+//!   preserved; separators carrying comments or processing instructions are
+//!   never duplicated or dropped by structural edits.
+//! * Package parts outside the allowlisted metadata/styles/theme/settings set,
+//!   macro or template content, tracked changes, editing restrictions,
+//!   external/unsupported relationships and any non-whitelisted body,
+//!   paragraph or run element make the document read-only **before** an edit
+//!   or save is possible.
+//!
+//! # Save semantics
+//!
+//! [`Document::save`] returns an independent DOCX copy as bytes. An unedited
+//! document saves to the exact input bytes. After edits, only
+//! `word/document.xml` is rebuilt; untouched paragraphs, separators,
+//! `w:sectPr` and all other ZIP entries are preserved. Other entries are
+//! raw-copied with their compressed bytes and metadata (except that a rebuilt
+//! `word/document.xml` keeps its compression method/time/permissions but not
+//! entry-local comments/extra fields). [`Document::save_as_new_file`] writes
+//! such bytes to a destination that must not exist; it refuses to overwrite
+//! the original or any other existing path.
+//!
+//! The input `&[u8]` is never modified. Read-only documents reject both edits
+//! and saves; rejected edits leave the in-memory model unchanged; rejected
+//! saves produce no output and leave the input and destination untouched.
+//!
+//! # Explicitly not covered or verified
+//!
+//! Paragraph or run moves/reordering, style-definition/theme edits, changes to
+//! an existing paragraph's properties or an existing run's formatting (replace
+//! runs with explicit or kept formatting instead), and non-body parts remain
+//! outside this slice. Tables, images/drawings, headers/footers,
+//! footnotes/endnotes, comments, hyperlinks, fields, content controls,
+//! bookmarks, lists/numbering, tracked revisions, text boxes, equations,
+//! embedded objects, macros, custom XML, pagination/layout, font shaping,
+//! print and spreadsheet/presentation formats open read-only where they
+//! appear. This crate does **not** claim native Microsoft Word / Office LTSC
+//! 2024 reopen or rendering qualification; that real-machine comparison
+//! remains unverified and requires separately approved isolation. No runtime
+//! or Drive version integration is wired here.
+
+#![forbid(unsafe_code)]
+
+mod error;
+mod model;
+mod package;
+mod save;
+mod wordml;
+
+#[cfg(test)]
+mod proptest_test;
+
+use std::path::Path;
+
+pub use error::{EditError, OpenError, ReadOnlyReason, SaveCopyError, SaveError};
+pub use model::{Paragraph, ParagraphFormat, Run, RunDraft, RunFonts, RunFormat, RunStyle};
+
+use model::{parse_edit_text, EditableDocument};
+use package::DOCUMENT_PART;
+
+/// Resource bounds applied when opening and saving a package.
+///
+/// The defaults are intentionally small for a first slice. Callers may use
+/// [`Document::open_with_limits`] to tighten them (tests do); the same limits
+/// govern edited document XML and the written package size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// Maximum compressed input size and maximum produced package size.
+    pub max_package_bytes: usize,
+    /// Maximum number of ZIP entries.
+    pub max_entries: usize,
+    /// Maximum summed declared uncompressed size of all entries; also the
+    /// shared budget for actual decompressed bytes read while inspecting parts.
+    pub max_total_uncompressed_bytes: usize,
+    /// Maximum size of `word/document.xml`, read or rendered.
+    pub max_document_xml_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_package_bytes: 32 * 1024 * 1024,
+            max_entries: 512,
+            max_total_uncompressed_bytes: 64 * 1024 * 1024,
+            max_document_xml_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// An opened DOCX document: either editable within the narrow subset, or
+/// read-only with the complete set of reasons that kept it out of the subset.
+///
+/// A read-only document exposes no paragraph model: callers must show the
+/// reasons and keep the original rather than displaying a partial body as if
+/// it were complete.
+#[derive(Debug, Clone)]
+pub struct Document {
+    original: Vec<u8>,
+    limits: Limits,
+    reasons: Vec<ReadOnlyReason>,
+    editable: Option<EditableDocument>,
+}
+
+impl Document {
+    /// Open bytes as a DOCX using [`Limits::default`].
+    pub fn open(bytes: &[u8]) -> Result<Self, OpenError> {
+        Self::open_with_limits(bytes, &Limits::default())
+    }
+
+    /// Open bytes as a DOCX with explicit resource bounds.
+    pub fn open_with_limits(bytes: &[u8], limits: &Limits) -> Result<Self, OpenError> {
+        let inspection = package::inspect(bytes, limits)?;
+        if !inspection.reasons.is_empty() {
+            return Ok(Self {
+                original: bytes.to_vec(),
+                limits: limits.clone(),
+                reasons: inspection.reasons,
+                editable: None,
+            });
+        }
+        let document_xml = inspection
+            .document_xml
+            .ok_or_else(|| OpenError::MissingPart(DOCUMENT_PART.to_string()))?;
+        let text = std::str::from_utf8(&document_xml).map_err(|_| OpenError::DocumentXmlNotUtf8)?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let parsed = wordml::parse_document_xml(text)?;
+        if !parsed.reasons.is_empty() {
+            return Ok(Self {
+                original: bytes.to_vec(),
+                limits: limits.clone(),
+                reasons: parsed.reasons,
+                editable: None,
+            });
+        }
+        let editable = parsed.editable.ok_or_else(|| {
+            OpenError::InvalidDocument("no editable body model produced".to_string())
+        })?;
+        Ok(Self {
+            original: bytes.to_vec(),
+            limits: limits.clone(),
+            reasons: Vec::new(),
+            editable: Some(editable),
+        })
+    }
+
+    /// True only when every content check is inside the supported subset.
+    pub fn is_editable(&self) -> bool {
+        self.editable.is_some()
+    }
+
+    /// Reasons the document is read-only; empty for editable documents.
+    pub fn read_only_reasons(&self) -> &[ReadOnlyReason] {
+        &self.reasons
+    }
+
+    /// Paragraphs of an editable document, or `None` for a read-only one.
+    pub fn paragraphs(&self) -> Option<&[Paragraph]> {
+        self.editable
+            .as_ref()
+            .map(|document| document.paragraphs.as_slice())
+    }
+
+    /// Whether any text or structural edit has been applied since opening.
+    ///
+    /// Set by [`set_run_text`](Self::set_run_text),
+    /// [`set_paragraph_text`](Self::set_paragraph_text), and the structural
+    /// insert, delete and rewrite methods; freshly opened and read-only
+    /// documents report `false`.
+    pub fn is_modified(&self) -> bool {
+        self.editable
+            .as_ref()
+            .is_some_and(|document| document.changed)
+    }
+
+    /// Replace one run's text, preserving its raw `w:rPr` and the raw
+    /// paragraph/run start tags. `\n` becomes `w:br`, `\t` becomes `w:tab`.
+    ///
+    /// The edit is atomic: every error returns with the model unchanged.
+    pub fn set_run_text(
+        &mut self,
+        paragraph: usize,
+        run: usize,
+        text: &str,
+    ) -> Result<(), EditError> {
+        self.ensure_editable()?;
+        let items = parse_edit_text(text)?;
+        let Some(editable) = self.editable.as_mut() else {
+            return Err(EditError::ReadOnly {
+                reasons: self.reasons.clone(),
+            });
+        };
+        let paragraph_count = editable.paragraphs.len();
+        let target =
+            editable
+                .paragraphs
+                .get_mut(paragraph)
+                .ok_or(EditError::ParagraphOutOfRange {
+                    index: paragraph,
+                    count: paragraph_count,
+                })?;
+        let run_count = target.runs.len();
+        let target_run = target.runs.get_mut(run).ok_or(EditError::RunOutOfRange {
+            paragraph,
+            index: run,
+            count: run_count,
+        })?;
+        target_run.items = items;
+        target_run.dirty = true;
+        target.dirty = true;
+        editable.changed = true;
+        Ok(())
+    }
+
+    /// Replace a whole paragraph's text while preserving formatting.
+    ///
+    /// * An empty paragraph gains one unstyled run.
+    /// * A one-run paragraph updates that run and keeps its `w:rPr`.
+    /// * A paragraph whose runs all carry byte-identical raw `w:rPr` is
+    ///   collapsed into its first run with that formatting (visually
+    ///   identical).
+    /// * A paragraph with differently formatted runs returns
+    ///   [`EditError::MixedRunStyles`] and is left unchanged; edit those runs
+    ///   individually with [`Document::set_run_text`] so no style is silently
+    ///   flattened.
+    ///
+    /// The edit is atomic: every error returns with the model unchanged.
+    pub fn set_paragraph_text(&mut self, paragraph: usize, text: &str) -> Result<(), EditError> {
+        self.ensure_editable()?;
+        let items = parse_edit_text(text)?;
+        let Some(editable) = self.editable.as_mut() else {
+            return Err(EditError::ReadOnly {
+                reasons: self.reasons.clone(),
+            });
+        };
+        let w_prefix = editable.w_prefix.clone();
+        let paragraph_count = editable.paragraphs.len();
+        let target =
+            editable
+                .paragraphs
+                .get_mut(paragraph)
+                .ok_or(EditError::ParagraphOutOfRange {
+                    index: paragraph,
+                    count: paragraph_count,
+                })?;
+        match target.runs.len() {
+            0 => {
+                target.runs.push(Run::new_unstyled(&w_prefix, items));
+                target.dirty = true;
+            }
+            1 => {
+                let target_run = target
+                    .runs
+                    .first_mut()
+                    .ok_or(EditError::MixedRunStyles { paragraph })?;
+                target_run.items = items;
+                target_run.dirty = true;
+                target.dirty = true;
+            }
+            _ => {
+                let first_rpr = target
+                    .runs
+                    .first()
+                    .map(|run| run.rpr_raw.clone())
+                    .ok_or(EditError::MixedRunStyles { paragraph })?;
+                if target.runs.iter().any(|run| run.rpr_raw != first_rpr) {
+                    return Err(EditError::MixedRunStyles { paragraph });
+                }
+                let mut first = target
+                    .runs
+                    .first()
+                    .cloned()
+                    .ok_or(EditError::MixedRunStyles { paragraph })?;
+                first.items = items;
+                first.dirty = true;
+                target.runs.clear();
+                target.runs.push(first);
+                target.dirty = true;
+            }
+        }
+        editable.changed = true;
+        Ok(())
+    }
+
+    /// Insert a new paragraph before `index`; `index == paragraphs().len()`
+    /// appends after the last paragraph and before the final `w:sectPr`.
+    ///
+    /// The paragraph is authored from `runs` and the exposed `format`. Every
+    /// existing paragraph, separator, `w:sectPr` and the document head/tail
+    /// keep their raw bytes. `RunFormat::Keep` is rejected because a new
+    /// paragraph has no original runs to copy formatting from. An adjacent
+    /// pure-whitespace separator is reused for readability; separators that
+    /// carry comments or processing instructions are never duplicated.
+    ///
+    /// The edit is atomic: every error returns with the model unchanged.
+    pub fn insert_paragraph(
+        &mut self,
+        index: usize,
+        runs: &[RunDraft],
+        format: &ParagraphFormat,
+    ) -> Result<(), EditError> {
+        self.editable_mut()?.insert_paragraph(index, runs, format)
+    }
+
+    /// Delete the paragraph at `index` together with its separator.
+    ///
+    /// The final `w:sectPr` is kept. Deleting the last remaining paragraph
+    /// leaves an editable body with zero paragraphs, which can be saved and
+    /// edited again.
+    ///
+    /// The edit is atomic: every error returns with the model unchanged.
+    pub fn delete_paragraph(&mut self, index: usize) -> Result<(), EditError> {
+        self.editable_mut()?.delete_paragraph(index)
+    }
+
+    /// Insert one run at `run_index` within `paragraph`; `run_index ==
+    /// runs().len()` appends after the last run.
+    ///
+    /// `RunFormat::Keep` indexes the paragraph's existing runs as they were
+    /// before this edit, so a new run can copy a sibling run's raw `w:rPr`.
+    /// Existing runs and the paragraph's raw `w:pPr` and start tag are
+    /// preserved.
+    ///
+    /// The edit is atomic: every error returns with the model unchanged.
+    pub fn insert_run(
+        &mut self,
+        paragraph: usize,
+        run_index: usize,
+        draft: &RunDraft,
+    ) -> Result<(), EditError> {
+        self.editable_mut()?.insert_run(paragraph, run_index, draft)
+    }
+
+    /// Delete the run at `run_index` within `paragraph`.
+    ///
+    /// A paragraph may be left with zero runs; it stays editable, and a later
+    /// insert/rewrite can add runs again.
+    ///
+    /// The edit is atomic: every error returns with the model unchanged.
+    pub fn delete_run(&mut self, paragraph: usize, run_index: usize) -> Result<(), EditError> {
+        self.editable_mut()?.delete_run(paragraph, run_index)
+    }
+
+    /// Replace all runs of a paragraph while keeping its raw `w:pPr` and raw
+    /// paragraph start tag. This is the explicit mixed-format path:
+    ///
+    /// * [`RunFormat::Keep`] copies the raw `w:rPr` of the paragraph's original
+    ///   run at that index, losslessly preserving properties `RunStyle` does
+    ///   not expose (`w:lang`, `w:szCs`, ...). Indices refer to the runs before
+    ///   this edit and may be reused.
+    /// * [`RunFormat::Plain`] writes no `w:rPr`.
+    /// * [`RunFormat::Styled`] writes a fresh `w:rPr` rendered only from the
+    ///   exposed [`RunStyle`] subset.
+    ///
+    /// Passing an empty slice clears the paragraph to zero runs. Unlike
+    /// [`set_paragraph_text`](Self::set_paragraph_text), this method never
+    /// guesses run boundaries or formatting: every written run is named by the
+    /// caller. The edit is atomic: every error leaves the original runs
+    /// unchanged.
+    pub fn set_paragraph_runs(
+        &mut self,
+        paragraph: usize,
+        runs: &[RunDraft],
+    ) -> Result<(), EditError> {
+        self.editable_mut()?.set_paragraph_runs(paragraph, runs)
+    }
+
+    /// Produce an independent DOCX copy.
+    ///
+    /// A document with no edits returns the exact input bytes. A read-only
+    /// document cannot be saved. Edited output is rejected if its rendered
+    /// `word/document.xml` or final package exceeds the configured limits.
+    /// This method never mutates the input or any file.
+    pub fn save(&self) -> Result<Vec<u8>, SaveError> {
+        let Some(editable) = self.editable.as_ref() else {
+            return Err(SaveError::ReadOnly {
+                reasons: self.reasons.clone(),
+            });
+        };
+        if !editable.changed {
+            return Ok(self.original.clone());
+        }
+        let document_xml = editable.render();
+        if document_xml.len() > self.limits.max_document_xml_bytes {
+            return Err(SaveError::DocumentTooLarge {
+                bytes: document_xml.len(),
+                limit: self.limits.max_document_xml_bytes,
+            });
+        }
+        save::rewrite_package(&self.original, document_xml.as_bytes(), &self.limits)
+    }
+
+    /// Save an independent copy to a **new** destination path.
+    ///
+    /// The destination must not exist. Saving over the original, or over any
+    /// other existing file, is refused with [`SaveCopyError::DestinationExists`]
+    /// before any write. A file created by a failed write is removed. The
+    /// original file and any pre-existing destination are never modified.
+    pub fn save_as_new_file(&self, destination: &Path) -> Result<usize, SaveCopyError> {
+        save::save_as_new_file(self, destination)
+    }
+
+    fn ensure_editable(&self) -> Result<(), EditError> {
+        if self.editable.is_none() {
+            return Err(EditError::ReadOnly {
+                reasons: self.reasons.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn editable_mut(&mut self) -> Result<&mut EditableDocument, EditError> {
+        match self.editable.as_mut() {
+            Some(editable) => Ok(editable),
+            None => Err(EditError::ReadOnly {
+                reasons: self.reasons.clone(),
+            }),
+        }
+    }
+}

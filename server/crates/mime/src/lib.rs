@@ -6,6 +6,7 @@ mod addr;
 mod bytes;
 mod date;
 mod media;
+pub mod office;
 mod rewrite;
 mod transfer;
 mod walk;
