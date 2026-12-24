@@ -186,6 +186,54 @@ describe('client updates page', () => {
 		expect(summaryCalls).toBe(1);
 	});
 
+	it('keeps Load more available when a device-only retry returns a full page equal to the cached summary total', async () => {
+		let failDevices = true;
+		let summaryCalls = 0;
+		const deviceRequests: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') {
+				summaryCalls += 1;
+				return response(summaryOnly(50));
+			}
+			deviceRequests.push(path);
+			if (failDevices) throw new Error('devices offline');
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			if (offset === 0) {
+				return response({
+					devices: Array.from({ length: 50 }, (_, index) => device(index + 1)),
+					limit: 50,
+					offset: 0,
+				});
+			}
+			return response({ devices: [device(51)], limit: 50, offset });
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Total devices')).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('50');
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Could not load the device list.');
+		expect(summaryCalls).toBe(1);
+
+		failDevices = false;
+		await fireEvent.click(within(alert).getByRole('button', { name: 'Retry device list' }));
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		expect(screen.getByText('Device 50')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–50')).toBeInTheDocument();
+		expect(screen.queryByText('Showing 1–50 of 50')).not.toBeInTheDocument();
+		expect(summaryCalls).toBe(1);
+		const loadMore = screen.getByRole('button', { name: 'Load more' });
+		expect(loadMore).toBeEnabled();
+		await fireEvent.click(loadMore);
+		expect(await screen.findByText('Device 51')).toBeInTheDocument();
+		expect(screen.getByText('Showing 1–51')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+		expect(deviceRequests).toEqual([
+			'/admin/updates/devices?limit=50&offset=0',
+			'/admin/updates/devices?limit=50&offset=0',
+			'/admin/updates/devices?limit=50&offset=50',
+		]);
+	});
+
 	it('treats a malformed devices response as an error rather than an empty fleet', async () => {
 		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
 			? response(summaryOnly(2))

@@ -131,6 +131,7 @@
 		if (!reset && (devicesLoading || loadingMore)) return;
 		const request = ++devicesRequest;
 		const offset = reset ? 0 : nextDevicesOffset;
+		const pairedSummary = summaryLoading;
 		if (reset) {
 			devicesLoading = true;
 			loadingMore = false;
@@ -174,7 +175,17 @@
 				devices = unique;
 				devicesLoaded = true;
 				if (devicesSnapshotPending && !summaryLoading) {
-					if (!summaryError) devicesSnapshotTotal = summary?.total_devices ?? null;
+					const cachedTotal = summary?.total_devices ?? null;
+					// A device-only retry returning a full page cannot confirm a
+					// stale cached summary total at or below that page; keep the
+					// total unknown so Load more can reveal devices added since.
+					const unconfirmedFullPage = !pairedSummary
+						&& parsed.length === PAGE_SIZE
+						&& cachedTotal !== null
+						&& cachedTotal <= parsed.length;
+					if (!summaryError && !unconfirmedFullPage) {
+						devicesSnapshotTotal = cachedTotal;
+					}
 					devicesSnapshotPending = false;
 				}
 			} else {
