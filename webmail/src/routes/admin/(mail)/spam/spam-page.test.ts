@@ -461,6 +461,13 @@ describe('spam administration', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 		expect(api.fetch.mock.calls.filter(([path]) => path === '/admin/spam/models/1')).toHaveLength(1);
+		// Recover from unconfirmed outcome before testing the 500 case.
+		const staleAfterDrop = await screen.findByRole('alert');
+		expect(staleAfterDrop).toHaveTextContent(/Showing stale spam statistics/i);
+		expect(screen.getByRole('button', { name: 'Enable off@example.test' })).toBeDisabled();
+		await fireEvent.click(within(staleAfterDrop).getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Enable off@example.test' })).toBeEnabled();
 
 		api.fetch.mockRejectedValueOnce(typedError('internal error', 500));
 		await fireEvent.click(screen.getByRole('button', { name: 'Enable off@example.test' }));
@@ -544,5 +551,40 @@ describe('spam administration', () => {
 			/@media \(forced-colors: active\) \{[\s\S]*?\.sj-table-region:focus-visible \{[\s\S]*?outline:\s*2px solid Highlight/,
 		);
 		expect(source).toMatch(/\.sj-table-region\s*\{\s*overflow-x:\s*auto;/);
+	});
+
+	it('keeps the stale warning visible and row actions blocked after closing an unconfirmed mutation dialog until refresh succeeds', async () => {
+		let failToggle = true;
+		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/spam') return response(stats);
+			if (path === '/admin/spam/models/1/disable' && init?.method === 'POST') {
+				if (failToggle) throw new Error('connection dropped');
+				return response({ ok: true });
+			}
+			return response({ detail: 'unexpected' }, false, 404);
+		});
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		expect(await screen.findByText('active@example.test')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Disable active@example.test' }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Disable' }));
+		expect(await within(dialog).findByRole('alert')).toHaveTextContent(/Not confirmed for active@example\.test/i);
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+		const pageAlert = await screen.findByRole('alert');
+		expect(pageAlert).toHaveTextContent(/Showing stale spam statistics/i);
+		expect(pageAlert).toHaveTextContent(/Not confirmed for active@example\.test/i);
+		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Reset active@example.test' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Enable off@example.test' })).toBeDisabled();
+
+		failToggle = false;
+		await fireEvent.click(within(pageAlert).getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Disable active@example.test' })).toBeEnabled();
 	});
 });

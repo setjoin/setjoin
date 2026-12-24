@@ -53,6 +53,7 @@
 	let readError = $state('');
 	let lastSuccessAt = $state<number | null>(null);
 	let mutationNeedsRefresh = $state(false);
+	let mutationUnconfirmed = $state(false);
 	let pendingAction = $state<PendingSpamAction | null>(null);
 	let actionError = $state('');
 	let actionBusy = $state(false);
@@ -176,6 +177,7 @@
 			readError = '';
 			lastSuccessAt = Date.now();
 			mutationNeedsRefresh = false;
+			mutationUnconfirmed = false;
 		} catch (error) {
 			if (seq !== loadSeq) return;
 			readError = error instanceof Error && error.message ? error.message : t('errors.request_failed');
@@ -242,15 +244,31 @@
 			}
 			if (!res.ok) {
 				const detail = await errorDetail(res);
-				actionError = actionErrorMessage(target.email, res.status, detail);
+				const message = actionErrorMessage(target.email, res.status, detail);
+				actionError = message;
+				if (res.status >= 500) {
+					mutationNeedsRefresh = true;
+					mutationUnconfirmed = true;
+					readError = message;
+				}
 				return;
 			}
 			pendingAction = null;
 			actionError = '';
 			await loadStats();
-			if (readError) mutationNeedsRefresh = true;
+			if (readError) {
+				mutationNeedsRefresh = true;
+				mutationUnconfirmed = false;
+			}
 		} catch (err) {
-			actionError = actionErrorMessage(target.email, errorStatus(err), parseError(err).message);
+			const status = errorStatus(err);
+			const message = actionErrorMessage(target.email, status, parseError(err).message);
+			actionError = message;
+			if (!(status !== undefined && status >= 400 && status < 500)) {
+				mutationNeedsRefresh = true;
+				mutationUnconfirmed = true;
+				readError = message;
+			}
 		} finally {
 			actionBusy = false;
 		}
@@ -277,7 +295,7 @@
 		<div class="alert alert-danger sj-section-error" role="alert">
 			{#if statsStale}
 				<span>
-					{t(mutationNeedsRefresh ? 'admin.spam.mutation_stale' : 'admin.spam.stale', {
+					{t(mutationNeedsRefresh && !mutationUnconfirmed ? 'admin.spam.mutation_stale' : 'admin.spam.stale', {
 						time: lastSuccessAt !== null ? formatTime(lastSuccessAt) : '',
 						error: readError,
 					})}
@@ -388,7 +406,7 @@
 										</tr>
 									</thead>
 									<tbody>
-										{#each d.top_users ?? [] as u}
+										{#each d.top_users ?? [] as u (u.user_id)}
 											<tr>
 												<td>{u.email} {u.disabled ? t('admin.spam.model_disabled') : ''}</td>
 												<td>{u.sample_count}</td>
