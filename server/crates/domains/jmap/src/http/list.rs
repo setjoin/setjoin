@@ -249,6 +249,23 @@ mod tests {
     }
 
     #[test]
+    fn all_mail_never_uses_the_exact_inbox_fast_path() {
+        assert!(query(r#"{"accountId":"12","filter":{"inMailbox":"77"}}"#).is_some());
+        for filter in [
+            r#"{"inAllMail":true}"#,
+            r#"{"inAllMail":true,"inMailbox":"77"}"#,
+            r#"{"inAllMail":true,"inMailbox":"77","hasKeyword":"$seen"}"#,
+            r#"{"inAllMail":true,"text":"compass"}"#,
+            r#"{"inAllMail":false,"inMailbox":"77"}"#,
+            r#"{"inAllMail":"true","inMailbox":"77"}"#,
+            r#"{"inAllMail":null,"inMailbox":"77"}"#,
+        ] {
+            let args = format!(r#"{{"accountId":"12","filter":{filter}}}"#);
+            assert!(query(&args).is_none(), "{filter}");
+        }
+    }
+
+    #[test]
     fn any_other_query_shape_goes_to_go() {
         for args in [
             r#"{"accountId":"12","filter":{"inMailbox":"77","text":"x"}}"#,

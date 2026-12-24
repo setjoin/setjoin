@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { formatRange, pageCount } from './pagination';
+	import { formatNumber, t } from '$lib/i18n';
+	import { pageCount, rangeBounds } from './pagination';
 
 	let {
 		page,
@@ -21,11 +22,21 @@
 
 	const uid = $props.id();
 	const pages = $derived(pageCount(total, pageSize));
+	const bounds = $derived(rangeBounds(page, pageSize, total));
+	const rangeLabel = $derived(
+		bounds.empty
+			? t('pagination.empty_range')
+			: t('pagination.range', {
+				start: formatNumber(bounds.start),
+				end: formatNumber(bounds.end),
+				total: formatNumber(bounds.total),
+			}),
+	);
 </script>
 
 <div class="sj-pagination">
-	<span class="sj-pagination__range">{formatRange(page, pageSize, total)}</span>
-	<label class="sj-pagination__label" for="{uid}-size">Rows per page</label>
+	<span class="sj-pagination__range">{rangeLabel}</span>
+	<label class="sj-pagination__label" for="{uid}-size">{t('pagination.rows_per_page')}</label>
 	<select
 		id="{uid}-size"
 		class="sj-pagination__select"
@@ -39,7 +50,7 @@
 	<button
 		type="button"
 		class="sj-pagination__btn"
-		aria-label="Previous page"
+		aria-label={t('pagination.previous_page')}
 		disabled={page <= 1}
 		onclick={() => onPageChange?.(page - 1)}
 	>
@@ -50,7 +61,7 @@
 	<button
 		type="button"
 		class="sj-pagination__btn"
-		aria-label="Next page"
+		aria-label={t('pagination.next_page')}
 		disabled={page >= pages}
 		onclick={() => onPageChange?.(page + 1)}
 	>

@@ -1497,7 +1497,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
 - `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue, personal preview and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md) and [personal rule diagnostics with live fixture coverage](crates/domains/rules/DOX.md#personal-rule-diagnostics).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
-- `crates/mime` (`setjoin-mime`, #348) — shared MIME parser and quoted-printable encoder. See [contract](crates/mime/DOX.md).
+- `crates/mime` (`setjoin-mime`, #348) — shared MIME parser and quoted-printable encoder, plus the candidate pure [Office package preflight](crates/mime/DOX.md#office-package-preflight-992). See [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
 - `bins/auth` (`setjoin-auth`, #112) — identity HTTP library and [sign-in documents](bins/auth/DOX.md#sign-in-documents) for dedicated and combined hosts with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
 - `bins/setjoind` (#543, #685) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal, socket handoff, graceful drain and [rule rescue and preview integration tests](bins/setjoind/DOX.md#verification). See the [contract](bins/setjoind/DOX.md).

@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
-import { renderAsUser, resetStores } from '$lib/test-utils';
+import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { setLocale } from '$lib/i18n';
 import { jmapSession } from '$lib/stores/session';
+import { setDeviceAccess } from './deviceTestSession';
 
 const api = vi.hoisted(() => ({
 	listDevices: vi.fn(),
@@ -48,22 +49,33 @@ describe('/admin/mam/devices', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		resetStores();
+		mockSessionLoad();
 		api.listDevices.mockResolvedValue({ devices, total: devices.length });
-		api.lockDevice.mockResolvedValue({});
-		api.unlockDevice.mockResolvedValue({});
+		api.lockDevice.mockResolvedValue({ status: 'locked', device_id: '11' });
+		api.unlockDevice.mockResolvedValue({ status: 'unlocked', device_id: '11' });
 	});
 
-	it('exposes a named scroll region with distinct localized selection and action columns', async () => {
-		await renderAsUser(Page, {}, { isAdmin: true });
-		await waitFor(() => expect(screen.getByText('Alice Laptop')).toBeInTheDocument());
+	afterEach(() => {
+		resetStores();
+		vi.unstubAllGlobals();
+	});
 
-		const region = screen.getByRole('region', { name: 'MAM Devices' });
+	async function renderDevices() {
+		await renderAsUser(Page, {}, { isAdmin: true });
+		setDeviceAccess();
+		await waitFor(() => expect(screen.getByText(/Alice Laptop/)).toBeInTheDocument());
+	}
+
+	it('exposes a named scroll region with distinct localized selection and action columns', async () => {
+		await renderDevices();
+
+		const region = screen.getByRole('region', { name: 'Registered devices' });
 		expect(region).toHaveAttribute('tabindex', '0');
 		expect(within(region).getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
 
-		const selectAll = within(region).getByRole('checkbox', { name: 'Select all rows on this page' });
-		const first = within(region).getByRole('checkbox', { name: 'Select row Alice Laptop' });
-		const second = within(region).getByRole('checkbox', { name: 'Select row #12' });
+		const selectAll = within(region).getByRole('checkbox', { name: 'Select all visible devices' });
+		const first = within(region).getByRole('checkbox', { name: 'Select device Alice Laptop (11)' });
+		const second = within(region).getByRole('checkbox', { name: 'Select device Unnamed device (12)' });
 
 		await fireEvent.click(selectAll);
 		expect(selectAll).toBeChecked();
@@ -80,13 +92,12 @@ describe('/admin/mam/devices', () => {
 	it('localizes the region, select-all, row selection, and actions names in zh', async () => {
 		setLocale('zh');
 		try {
-			await renderAsUser(Page, {}, { isAdmin: true });
-			await waitFor(() => expect(screen.getByText('Alice Laptop')).toBeInTheDocument());
+			await renderDevices();
 
-			const region = screen.getByRole('region', { name: 'MAM 设备' });
+			const region = screen.getByRole('region', { name: '已注册设备' });
 			expect(within(region).getByRole('columnheader', { name: '操作' })).toBeInTheDocument();
-			expect(within(region).getByRole('checkbox', { name: '选择当前页全部行' })).toBeInTheDocument();
-			expect(within(region).getByRole('checkbox', { name: '选择行 Alice Laptop' })).toBeInTheDocument();
+			expect(within(region).getByRole('checkbox', { name: '选择所有可见设备' })).toBeInTheDocument();
+			expect(within(region).getByRole('checkbox', { name: '选择设备 Alice Laptop (11)' })).toBeInTheDocument();
 		} finally {
 			setLocale('en');
 		}
@@ -95,36 +106,36 @@ describe('/admin/mam/devices', () => {
 	it('localizes the region, select-all, row selection, and actions names in de', async () => {
 		setLocale('de');
 		try {
-			await renderAsUser(Page, {}, { isAdmin: true });
-			await waitFor(() => expect(screen.getByText('Alice Laptop')).toBeInTheDocument());
+			await renderDevices();
 
-			const region = screen.getByRole('region', { name: 'MAM-Geräte' });
+			const region = screen.getByRole('region', { name: 'Registrierte Geräte' });
 			expect(within(region).getByRole('columnheader', { name: 'Aktionen' })).toBeInTheDocument();
-			expect(within(region).getByRole('checkbox', { name: 'Alle Zeilen auf dieser Seite auswählen' })).toBeInTheDocument();
-			expect(within(region).getByRole('checkbox', { name: 'Zeile Alice Laptop auswählen' })).toBeInTheDocument();
+			expect(within(region).getByRole('checkbox', { name: 'Alle sichtbaren Geräte auswählen' })).toBeInTheDocument();
+			expect(within(region).getByRole('checkbox', { name: 'Gerät auswählen Alice Laptop (11)' })).toBeInTheDocument();
 		} finally {
 			setLocale('en');
 		}
 	});
 
 	it('scopes select-all and bulk actions to the filtered devices', async () => {
-		await renderAsUser(Page, {}, { isAdmin: true });
-		await waitFor(() => expect(screen.getByText('Alice Laptop')).toBeInTheDocument());
+		await renderDevices();
 
 		jmapSession.update(($session) => ({
 			...$session!,
 			capabilities: {
 				...($session?.capabilities ?? {}),
-				'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['mam.write'] } },
+				'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['mam.read', 'mam.write'] } },
 			},
 		}));
 
-		await fireEvent.change(screen.getByLabelText('Platform'), { target: { value: 'macos' } });
-		expect(screen.queryByText('#12')).toBeNull();
-		const region = screen.getByRole('region', { name: 'MAM Devices' });
-		const selectAll = within(region).getByRole('checkbox', { name: 'Select all rows on this page' });
-		const first = within(region).getByRole('checkbox', { name: 'Select row Alice Laptop' });
-		expect(within(region).queryByRole('checkbox', { name: 'Select row #12' })).toBeNull();
+		const platformFilter = screen.getByLabelText('Platform');
+		await waitFor(() => expect(platformFilter).not.toBeDisabled());
+		await fireEvent.change(platformFilter, { target: { value: 'macos' } });
+		await waitFor(() => expect(screen.queryByText(/Unnamed device/)).toBeNull());
+		const region = screen.getByRole('region', { name: 'Registered devices' });
+		const selectAll = within(region).getByRole('checkbox', { name: 'Select all visible devices' });
+		const first = within(region).getByRole('checkbox', { name: 'Select device Alice Laptop (11)' });
+		expect(within(region).queryByRole('checkbox', { name: 'Select device Unnamed device (12)' })).toBeNull();
 
 		await fireEvent.click(selectAll);
 		expect(selectAll).toBeChecked();
@@ -134,9 +145,11 @@ describe('/admin/mam/devices', () => {
 		const lockAll = screen.getByRole('button', { name: 'Lock all' });
 		await waitFor(() => expect(lockAll).not.toBeDisabled());
 		await fireEvent.click(lockAll);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm lock' }));
 		await waitFor(() => expect(api.lockDevice).toHaveBeenCalledTimes(1));
-		expect(api.lockDevice).toHaveBeenCalledWith(11);
-		expect(api.lockDevice).not.toHaveBeenCalledWith(12);
+		expect(api.lockDevice.mock.calls[0][0]).toBe(11);
+		expect(api.lockDevice.mock.calls.some((call) => call[0] === 12)).toBe(false);
 		expect(api.listDevices).toHaveBeenCalledTimes(2);
 	});
 });

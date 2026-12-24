@@ -177,6 +177,108 @@ describe('EmailActionStore.dispatch — trash', () => {
 		expect(host.selectedEmail).toBeNull();
 		expect(snap!.prevMailboxIds).toEqual({ 'mb-inbox': true });
 	});
+
+	it('rejects a move when the trash mailbox is missing, before loading or clearing selection', async () => {
+		const target = em('e1', { mailboxIds: { 'mb-inbox': true } });
+		const host = makeHost({
+			mailboxes: MAILBOXES.filter((m) => m.role !== 'trash'),
+			selectedEmail: target,
+		});
+		const store = new EmailActionStore(host as never);
+
+		await expect(store.dispatch({ type: 'trash', email: target })).rejects.toThrow();
+
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(target);
+	});
+
+	it('rejects a move when the trash destination is duplicate or ambiguous', async () => {
+		const target = em('e1', { mailboxIds: { 'mb-inbox': true } });
+		const host = makeHost({
+			mailboxes: [...MAILBOXES, mb('mb-trash-2', { role: 'trash', name: 'Trash' })],
+			selectedEmail: target,
+		});
+		const store = new EmailActionStore(host as never);
+
+		await expect(store.dispatch({ type: 'trash', email: target })).rejects.toThrow();
+
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(target);
+	});
+
+	it('rejects moving an already-trashed row that also carries another label, without loading or clearing selection', async () => {
+		const trash = mb('mb-bin', { role: 'trash', name: 'Wastebasket' });
+		const target = em('e1', { mailboxIds: { 'mb-bin': true, 'mb-finance': true } });
+		const host = makeHost({
+			mailboxes: [...MAILBOXES.filter((m) => m.role !== 'trash'), trash],
+			selectedEmail: target,
+		});
+		const store = new EmailActionStore(host as never);
+
+		await expect(store.dispatch({ type: 'trash', email: target })).rejects.toThrow();
+
+		expect(loadSession).not.toHaveBeenCalled();
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(target);
+	});
+
+	it('replaces location labels with Trash while retaining unrelated labels', async () => {
+		const target = em('e1', { mailboxIds: { 'mb-inbox': true, 'mb-finance': true } });
+		const host = makeHost({ selectedEmail: target });
+		const store = new EmailActionStore(host as never);
+
+		const snap = asSnap(await store.dispatch({ type: 'trash', email: target }));
+
+		const patch = emailSet.mock.calls[0][1] as Record<string, { mailboxIds: Record<string, boolean> }>;
+		expect(patch['e1'].mailboxIds).toEqual({ 'mb-trash': true, 'mb-finance': true });
+		expect(host.selectedEmail).toBeNull();
+		expect(snap!.prevMailboxIds).toEqual({ 'mb-inbox': true, 'mb-finance': true });
+	});
+
+	it.each([
+		{
+			scenario: 'the destination disappears',
+			reason: 'destination_missing',
+			mailboxes: () => MAILBOXES.filter((m) => m.role !== 'trash'),
+		},
+		{
+			scenario: 'the destination is renamed',
+			reason: 'destination_ambiguous',
+			mailboxes: () => MAILBOXES.map((m) =>
+				m.role === 'trash' ? { ...m, id: 'mb-trash-renamed' } : m,
+			),
+		},
+		{
+			scenario: 'a competing Trash role appears',
+			reason: 'destination_ambiguous',
+			mailboxes: () => [...MAILBOXES, mb('mb-trash-2', { role: 'trash', name: 'Trash' })],
+		},
+		{
+			scenario: 'a mailbox ID is duplicated anywhere',
+			reason: 'invalid_target',
+			mailboxes: () => [...MAILBOXES, mb('mb-finance', { name: 'Finance duplicate' })],
+		},
+	] as const)('rejects with $reason after discovery when $scenario', async ({ reason, mailboxes }) => {
+		const target = em('e1', { mailboxIds: { 'mb-inbox': true, 'mb-finance': true } });
+		const host = makeHost({ selectedEmail: target });
+		const store = new EmailActionStore(host as never);
+		let finish!: () => void;
+		loadSession.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+		const pending = store.dispatch({ type: 'trash', email: target });
+		await vi.waitFor(() => expect(loadSession).toHaveBeenCalledTimes(1));
+		host.mailboxes = [...mailboxes()];
+		finish();
+		await expect(pending).rejects.toMatchObject({ reason });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(host.loadEmails).not.toHaveBeenCalled();
+		expect(host.selectedEmail).toBe(target);
+		expect(target.mailboxIds).toEqual({ 'mb-inbox': true, 'mb-finance': true });
+	});
 });
 
 describe('EmailActionStore.dispatch — snooze', () => {
@@ -456,14 +558,15 @@ describe('EmailActionStore uncovered mutation and recovery paths', () => {
 		await expect(store.undo({ emailId: 'e3', prevMailboxIds: { inbox: true } })).resolves.toBeUndefined();
 	});
 
-	it('uses prior snooze locations when Inbox is absent and tolerates Trash/Spam/Inbox absence', async () => {
+	it('uses prior snooze locations, reports missing Trash and tolerates Spam and Inbox absence', async () => {
 		const target = em('e1', { mailboxIds: { archive: true } });
 		const host = makeHost({ mailboxes: [] });
 		const store = new EmailActionStore(host as never);
 		const snooze = asSnap(await store.dispatch({ type: 'snooze', email: target, date: new Date('2026-08-01T00:00:00Z') }));
 		expect(snooze?.prevMailboxIds).toEqual({ archive: true });
 		emailSet.mockClear();
-		expect(await store.dispatch({ type: 'trash', email: target })).toMatchObject({ prevMailboxIds: { archive: true } });
+		await expect(store.dispatch({ type: 'trash', email: target })).rejects.toMatchObject({ reason: 'destination_missing' });
+		expect(target.mailboxIds).toEqual({ archive: true });
 		expect(emailSet).not.toHaveBeenCalled();
 		expect(await store.dispatch({ type: 'blockSender', email: target })).toBeNull();
 		expect(await store.dispatch({ type: 'notSpam', email: target })).toBeNull();

@@ -302,10 +302,6 @@
 </script>
 
 
-{#if view !== 'form'}
-	<h1 class="sr-only">{t('meet.guestJoin.heading')}</h1>
-{/if}
-
 {#if view === 'form'}
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-inner">
@@ -330,7 +326,12 @@
 			</Card>
 		</div>
 	</div>
-{:else if view === 'waiting' && requestId != null}
+{:else}
+	<!-- One page-level level-1 heading in every non-form view; the form view's
+		level-1 heading is its Card title, so these branches never render both. -->
+	<h1 class="sr-only">{t('meet.guestJoin.heading')}</h1>
+
+	{#if view === 'waiting' && requestId != null}
 	<div class="sj-guestjoin-page">
 		<div class="sj-guestjoin-inner">
 			{#if pendingAdmittedToken}
@@ -425,6 +426,7 @@
 			onStopCaptions={() => {}}
 		/>
 	</div>
+	{/if}
 {/if}
 
 <style>

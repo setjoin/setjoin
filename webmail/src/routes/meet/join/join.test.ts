@@ -130,6 +130,11 @@ async function fillNameAndSubmit(name = 'Alex Guest'): Promise<void> {
 	await fireEvent.click(screen.getByText('Ask to join'));
 }
 
+function expectSinglePageHeading(): void {
+	expect(screen.getByRole('heading', { level: 1, name: 'Join meeting' })).toBeInTheDocument();
+	expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+}
+
 beforeEach(() => {
 	(page as unknown as { params: Record<string, string> }).params = { slug: 'meet-slug-1' };
 	authenticated.set(false);
@@ -190,6 +195,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		await vi.waitFor(() => expect(roomState.lastRoom).toBeDefined());
 		expect(roomState.lastRoom!.connect).toHaveBeenCalledWith(`ws://${location.host}/rtc`, 'tok');
 		await vi.waitFor(() => expect(screen.getByText("Guests in this meeting can't see chat")).toBeTruthy());
+		expectSinglePageHeading();
 		// no host controls for a guest: no lock/end-for-all surface
 		expect(screen.queryByText('Lock meeting')).toBeNull();
 		expect(screen.queryByText('End meeting for all')).toBeNull();
@@ -212,6 +218,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		roomState.lastRoom!.emit('disconnected', 'PARTICIPANT_REMOVED');
 
 		await vi.waitFor(() => expect(screen.getByText('You were removed from the meeting.')).toBeTruthy());
+		expectSinglePageHeading();
 	});
 
 	it('a Disconnected classified as expired (meeting ended) shows the ended terminal state', async () => {
@@ -226,6 +233,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 		roomState.lastRoom!.emit('disconnected', 'ROOM_DELETED');
 
 		await vi.waitFor(() => expect(screen.getByText('The meeting has ended.')).toBeTruthy());
+		expectSinglePageHeading();
 	});
 
 	// med-shard3-021 (CWE-359): a post-disconnect reconnect poll carries the
@@ -248,6 +256,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 				screen.getByText('This meeting is being recorded. If you join, your voice and video will be part of the recording.'),
 			).toBeTruthy(),
 		);
+		expectSinglePageHeading();
 		// the gate sits BEFORE the reconnect's MeetRoom.connect — exactly one
 		// connect so far (the original admission), none since the disconnect.
 		expect(roomState.lastRoom!.connect).toHaveBeenCalledTimes(1);
@@ -373,6 +382,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 
 		await fillNameAndSubmit();
 		await vi.waitFor(() => expect(screen.getByText('Your request to join was declined.')).toBeTruthy());
+		expectSinglePageHeading();
 		expect(screen.queryByText('This meeting is being recorded')).toBeNull();
 	});
 
@@ -385,6 +395,7 @@ describe('/meet/join/[slug] (guest lobby page)', () => {
 
 		await fillNameAndSubmit();
 		await vi.waitFor(() => expect(screen.getByText('Your request has expired.')).toBeTruthy());
+		expectSinglePageHeading();
 
 		await fireEvent.click(screen.getByText('Ask again'));
 		await vi.waitFor(() => expect(guestJoinRequest).toHaveBeenCalledTimes(2));

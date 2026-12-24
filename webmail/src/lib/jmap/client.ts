@@ -441,7 +441,7 @@ export type MailReadErrorPolicy = "return-empty" | "throw";
 export interface MailReadOptions {
   accountId?: string | null;
   errorPolicy?: MailReadErrorPolicy;
-  /** Metadata page reads only. Requires the caller's explicit verified mailbox. */
+  /** Guarded page reads require the caller's explicit verified mailbox. */
   stillCurrent?: () => boolean;
 }
 
@@ -504,16 +504,14 @@ export async function mailboxState(
   options?: MailReadOptions | string | null,
   signal?: AbortSignal,
 ): Promise<string> {
-  const context = mailReadContext(options);
+  const context = mailPageContext(options, signal);
   const data = await jmapCall(
     [["Mailbox/get", { accountId: context.accountId, properties: ["id"] }, "0"]],
     undefined,
     signal,
+    context.stillCurrent,
   );
-  const resp = applyMailReadErrorPolicy(
-    data.methodResponses[0][1] as JmapMethodResponse,
-    context.errorPolicy,
-  );
+  const resp = mailPageResponse(data, "Mailbox/get", context);
   return String((resp as unknown as Record<string, unknown>).state ?? "");
 }
 
@@ -531,7 +529,15 @@ function mailPageContext(options: MailReadContext, signal?: AbortSignal) {
 // errors such as cannotCalculateChanges remain typed for the re-anchor path.
 function mailPageResponse(
   data: JmapResponse,
-  method: "Email/query" | "Email/changes" | "Email/get" | "Email/deletedQuery" | "Email/recover" | "Email/purge",
+  method:
+    | "Mailbox/get"
+    | "Email/query"
+    | "Email/changes"
+    | "Email/get"
+    | "SearchSnippet/get"
+    | "Email/deletedQuery"
+    | "Email/recover"
+    | "Email/purge",
   context: ReturnType<typeof mailPageContext>,
 ): JmapMethodResponse {
   const [entry] = data.methodResponses;
@@ -556,6 +562,15 @@ function mailPageResponse(
   return response;
 }
 
+// Each ID identifies one row. Hydration may reorder or omit vanished
+// messages, but it must never introduce unrelated or duplicate rows.
+function validateMailRows(rows: unknown, ids: string[], key: "id" | "emailId"): void {
+  const pending = new Set(ids);
+  if (!Array.isArray(rows) || !rows.every(row =>
+    typeof row?.[key] === "string" && pending.delete(row[key])
+  )) throw new Error("Unconfirmed mail response");
+}
+
 export async function emailQuery(
   filter: Record<string, unknown>,
   sort: unknown,
@@ -563,7 +578,7 @@ export async function emailQuery(
   position?: number,
   signal?: AbortSignal,
   options?: MailReadOptions | string | null,
-): Promise<{ ids: string[]; total?: number; position?: number }> {
+): Promise<{ ids: string[]; total?: number; position?: number; queryState?: string }> {
   const context = mailPageContext(options, signal);
   const args: Record<string, unknown> = {
     accountId: context.accountId,
@@ -572,9 +587,33 @@ export async function emailQuery(
     limit,
   };
   if (position !== undefined) args.position = position;
-  const data = await jmapCall([["Email/query", args, "0"]], undefined, signal, context.stillCurrent);
-  const resp = mailPageResponse(data, "Email/query", context);
-  return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
+  const guardedAllMail = Boolean(context.stillCurrent) && filter.inAllMail === true;
+  for (let attempt = 0; ; attempt++) {
+    const data = await jmapCall([["Email/query", args, "0"]], undefined, signal, context.stillCurrent);
+    const resp = mailPageResponse(data, "Email/query", context);
+    if (!guardedAllMail) {
+      return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
+    }
+    const { ids, total } = resp;
+    const offset = position ?? 0;
+    const shapeOk = Array.isArray(ids) &&
+      ids.every(id => typeof id === "string" && id.trim().length > 0) &&
+      new Set(ids).size === ids.length && ids.length <= limit &&
+      Number.isSafeInteger(offset) && offset >= 0 && resp.position === offset &&
+      typeof total === "number" && Number.isSafeInteger(total) && total >= 0;
+    if (!shapeOk) throw new Error("Unconfirmed mail response");
+    const pageAgrees = ids.length === 0 ? total <= offset : offset + ids.length <= total;
+    if (!pageAgrees) {
+      // The reducer counts and pages in two READ COMMITTED statements, so a
+      // commit between them can make the arithmetic disagree even though both
+      // replies are real. Re-read once before declaring the response unconfirmed.
+      if (attempt === 0) continue;
+      throw new Error("Unconfirmed mail response");
+    }
+    const page = resp as JmapMethodResponse & { queryState?: unknown; state?: unknown };
+    const state = page.queryState ?? page.state;
+    return { ids, total, position: offset, ...(typeof state === "string" && { queryState: state }) };
+  }
 }
 
 // Bounded Email/changes page for the E4-I offline coordinator's delta step
@@ -691,6 +730,7 @@ export async function emailGetWithState(
     context.stillCurrent,
   );
   const resp = mailPageResponse(data, "Email/get", context);
+  if (context.stillCurrent) validateMailRows(resp.list, ids, "id");
   // `state` is a plain RFC 8620 Email/get response field; the shared response
   // type does not carry it yet (unvalidated wire cast, same as emailChanges).
   const raw = resp as unknown as Record<string, unknown>;
@@ -723,19 +763,23 @@ export async function searchSnippetGet(
   filter: Record<string, unknown>,
   ids: string[],
   options?: MailReadOptions | string | null,
+  signal?: AbortSignal,
 ): Promise<SearchSnippet[]> {
-  const context = mailReadContext(options);
+  const context = mailPageContext(options, signal);
   const data = await jmapCall([
     [
       "SearchSnippet/get",
       { accountId: context.accountId, filter, emailIds: ids },
       "0",
     ],
-  ]);
-  const resp = applyMailReadErrorPolicy(
-    data.methodResponses[0][1] as JmapMethodResponse,
-    context.errorPolicy,
-  );
+  ], undefined, signal, context.stillCurrent);
+  const resp = mailPageResponse(data, "SearchSnippet/get", context);
+  if (context.stillCurrent) {
+    validateMailRows(resp.list, ids, "emailId");
+    if (!(resp.list as SearchSnippet[]).every(row =>
+      typeof row.subject === "string" && typeof row.preview === "string"
+    )) throw new Error("Unconfirmed mail response");
+  }
   return (resp.list as SearchSnippet[]) ?? [];
 }
 

@@ -66,7 +66,7 @@
 						</span>
 					{/if}
 				</button>
-				<IconButton label={t('compose.close')} variant="ghost" size="sm" onclick={() => composeStore.close(s.id)}>
+				<IconButton label={t('compose.close')} variant="ghost" size="sm" onclick={() => composeStore.requestClose(s.id)}>
 					<Icon name="X" size={14} />
 				</IconButton>
 			</div>

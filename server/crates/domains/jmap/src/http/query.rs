@@ -88,6 +88,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_mail_reaches_the_scoped_query_with_its_original_json_type() {
+        for filter in [
+            r#"{"inAllMail":true}"#,
+            r#"{"inAllMail":true,"inMailbox":"77"}"#,
+            r#"{"inAllMail":true,"inMailbox":"77","hasKeyword":"$seen"}"#,
+            r#"{"inAllMail":true,"text":"compass"}"#,
+            r#"{"inAllMail":false}"#,
+            r#"{"inAllMail":"false"}"#,
+            r#"{"inAllMail":null}"#,
+            r#"{"inAllMail":1}"#,
+            r#"{"inAllMail":[]}"#,
+            r#"{"inAllMail":{}}"#,
+        ] {
+            let args = format!(r#"{{"accountId":"12","filter":{filter},"position":3,"limit":7}}"#);
+            let request = classify_call(&args, "scope").unwrap();
+            assert_eq!(request.client_id, "scope");
+            assert_eq!(
+                request.args,
+                QueryArgs::Valid {
+                    raw_account_id: "12".into(),
+                    filter: Some(filter.into()),
+                    sort: None,
+                    position: Ok(3),
+                    limit: 7,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn filter_and_sort_pass_through_and_extra_keys_ignored() {
         let r = classify_call(
             r#"{"accountId":"0012","filter":{"text":"a  b","minSize":12345678901234567890},"sort":null,"position":null,"limit":null,"calculateTotal":true,"collapseThreads":true,"anchor":"1"}"#,

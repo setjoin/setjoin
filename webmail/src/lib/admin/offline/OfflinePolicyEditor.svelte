@@ -1,60 +1,38 @@
-<!--
-  OfflinePolicyEditor — CRUD list + inline form for offline_policies.
-  Includes PrecedenceExplainer above the list.
-  Props:
-    policies  — current list (parent refetches on onSaved)
-    loading   — parent is fetching the list
-    error     — load error string ('' = none)
-    onRetry   — retry load callback
-    onSaved   — called after create/update/delete so parent refetches
--->
+<!-- Policy management is mounted only for the parent’s current, verified list. -->
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { onDestroy, tick } from 'svelte';
 	import { t, locale } from '$lib/i18n';
-	import { parseError } from '$lib/errors';
+	import { Card, Button, Badge, Switch, Input, Select, EmptyState, Spinner, Dialog } from '$lib/components/ui';
 	import {
-		Card, Button, Badge, Switch, Input, Select, EmptyState,
-		Spinner, Dialog, showToast
-	} from '$lib/components/ui';
-	import {
-		adminOfflinePolicyCreate,
-		adminOfflinePolicyUpdate,
-		adminOfflinePolicyDelete,
-		type OfflinePolicy,
-		type OfflinePolicyInput
+		adminOfflinePolicyCreate, adminOfflinePolicyUpdate, adminOfflinePolicyDelete,
+		type OfflinePolicy, type OfflinePolicyInput
 	} from '$lib/admin/client';
+	import type { PolicyInstance, PolicyOperation, PolicyResult } from './policyOperations';
+	import { validatePolicyDraft } from './policyDraft';
+	import PolicyUserSearch from './PolicyUserSearch.svelte';
 	import PrecedenceExplainer from './PrecedenceExplainer.svelte';
-	import PrincipalPicker from '$lib/components/admin/PrincipalPicker.svelte';
 	import OfflinePolicyPreview from './OfflinePolicyPreview.svelte';
 	import { AUTOMATIC_NETWORK_VALUES, ATTACHMENT_PREFETCH_VALUES } from '$lib/offline/e5Settings';
-	import { adminFetch } from '$lib/admin/transport';
+	import { loadOfflinePreview } from './previewRequest';
 
-	let { policies, loading, error, onRetry, onSaved }: {
-		policies: OfflinePolicy[];
-		loading: boolean;
-		error: string;
-		onRetry?: () => void;
-		onSaved?: () => void;
+	type DraftField = 'name' | 'scopeId' | 'days' | 'priority';
+
+	let { policies, loading, error, onRetry, onDenied, instance, canSearch }: {
+		policies: OfflinePolicy[]; loading: boolean; error: string;
+		onRetry?: () => void; onDenied?: () => void;
+		instance?: PolicyInstance; canSearch?: () => boolean;
 	} = $props();
 
-	$locale; // reactive on locale switch
+	$locale;
+	const uid = $props.id();
+	const deleteCancelId = `${uid}-delete-cancel`;
 
-	// ── Derived ─────────────────────────────────────────────────────────────
-	// The global base layer: scope_type='global' && scope_id=null (seeded by V038)
-	const basePol = $derived(
-		policies.find((p) => p.scope_type === 'global' && p.scope_id === null) ?? null
-	);
-	const scopedPols = $derived(
-		policies.filter((p) => !(p.scope_type === 'global' && p.scope_id === null))
-	);
-	// ── Form state ──────────────────────────────────────────────────────────
 	let formOpen = $state(false);
-	let editId = $state<number | null>(null);         // null = new policy
-	let isBaseEdit = $state(false);                   // editing the immutable base row
-
+	let editId = $state<number | null>(null);
 	let formName = $state('');
-	let formScopeType = $state('global');
+	let formScopeType = $state<OfflinePolicyInput['scope_type']>('global');
 	let formScopeId = $state('');
 	let formEnabled = $state(true);
 	let backgroundAllowed = $state(true);
@@ -62,365 +40,396 @@
 	let attachmentLimit = $state<OfflinePolicyInput['attachment_prefetch_max']>('never');
 	let formMaxDays = $state('30');
 	let formRequireApproval = $state(false);
-	let formWipe = $state('admin_default');
+	let formWipe = $state<OfflinePolicyInput['wipe_on_logout']>('admin_default');
 	let formPriority = $state('0');
-
+	let fieldErrors = $state<Partial<Record<DraftField, string>>>({});
 	let saving = $state(false);
 	let saveError = $state('');
-
-	// ── Delete dialog state ──────────────────────────────────────────────────
 	let deleteTarget = $state<OfflinePolicy | null>(null);
 	let deleteDialogOpen = $state(false);
+	let deleteError = $state('');
 	let deleting = $state(false);
 
-	// ── Announce live region ─────────────────────────────────────────────────
-	let liveMsg = $state('');
+	const byPriority = (a: OfflinePolicy, b: OfflinePolicy): number => b.priority - a.priority || a.id - b.id;
+	const globalPolicies = $derived(policies.filter((p) => p.scope_type === 'global').sort(byPriority));
+	const scopedPolicies = $derived(policies.filter((p) => p.scope_type !== 'global'));
+	const visiblePolicies = $derived([...globalPolicies, ...scopedPolicies]);
+	const globalCount = $derived(globalPolicies.length);
+	const editPolicy = $derived(editId !== null ? (policies.find((p) => p.id === editId) ?? null) : null);
+	const lockScope = $derived(editPolicy?.scope_type === 'global' && globalCount <= 1);
+	const deleteLocked = $derived(deleteTarget?.scope_type === 'global' && globalCount <= 1);
 
-	// ── Helpers ─────────────────────────────────────────────────────────────
+	let formElement = $state<HTMLFormElement>();
+	let formTrigger: HTMLElement | undefined;
+
+	function focusForm(selector: string) {
+		void tick().then(() => {
+			if (isAuthorized() && formOpen) formElement?.querySelector<HTMLElement>(selector)?.focus();
+		});
+	}
+	let currentDraft = new AbortController();
+	let draftSignal = $state.raw(currentDraft.signal);
+
+	function rotateDraft() {
+		const previous = currentDraft;
+		currentDraft = new AbortController();
+		draftSignal = currentDraft.signal;
+		previous.abort();
+	}
+	onDestroy(() => currentDraft.abort());
+
+	const searchAvailable = $derived(!!instance && instance.isCurrent() && !!canSearch && canSearch());
+	const searchSignal = $derived(instance ? AbortSignal.any([draftSignal, instance.signal]) : draftSignal);
+
+	function isAuthorized(): boolean { return !!instance && instance.isCurrent() && !loading && !error; }
+	function idleAllowed(): boolean { return !saving && !deleting && isAuthorized(); }
+	const controlsDisabled = $derived(!idleAllowed());
+	function isSoleGlobal(p: OfflinePolicy): boolean { return p.scope_type === 'global' && globalCount <= 1; }
+	function searchCurrent(): boolean {
+		return !!instance && instance.isCurrent() && canSearch?.() === true
+			&& formOpen && formScopeType === 'user' && !loading && !error && !saving && !deleting;
+	}
+	function selectUser(id: string) {
+		if (!searchCurrent()) return;
+		formScopeId = id; fieldErrors = {}; saveError = '';
+		rotateDraft();
+	}
+	function denySearch() {
+		const inst = instance;
+		if (!inst?.isCurrent() || !searchCurrent()) return;
+		rotateDraft();
+		onDenied?.();
+	}
+
 	function scopeLabel(p: OfflinePolicy): string {
-		if (p.scope_type === 'global') return t('admin.offline.scope.global');
-		const base = p.scope_type === 'group'
-			? t('admin.offline.scope.group')
-			: t('admin.offline.scope.user');
+		if (p.scope_type === 'global') {
+			return p.scope_id != null ? `${t('admin.offline.scope.global')} #${p.scope_id}` : t('admin.offline.scope.global');
+		}
+		const base = p.scope_type === 'group' ? t('admin.offline.scope.group') : t('admin.offline.scope.user');
 		return p.scope_id != null ? `${base} #${p.scope_id}` : base;
 	}
 
-	function fallbackFor(target: OfflinePolicy): string {
-		const rest = [...policies]
-			.filter((p) => p.id !== target.id)
-			.sort((a, b) => b.priority - a.priority);
-		return rest[0]?.name ?? t('admin.offline.base_layer');
+	const invalidKeys: Record<DraftField, string> = {
+		name: 'admin.offline.invalid.name', scopeId: 'admin.offline.invalid.id',
+		days: 'admin.offline.invalid.days', priority: 'admin.offline.invalid.priority',
+	};
+	function fieldError(field: DraftField): string | undefined { const key = fieldErrors[field]; return key ? t(key) : undefined; }
+	function setFieldError(field: DraftField) {
+		const next: Partial<Record<DraftField, string>> = {};
+		next[field] = invalidKeys[field];
+		fieldErrors = next;
+	}
+	function classifyFailure(failure: unknown): PolicyResult {
+		const status = typeof failure === 'object' && failure !== null && 'status' in failure ? failure.status : undefined;
+		if (status === 401 || status === 403) return { kind: 'denied' };
+		if (status === 404) return { kind: 'missing' };
+		if (status === 400 || status === 409) return { kind: 'rejected' };
+		return { kind: 'unknown' };
 	}
 
-	function openNew() {
-		editId = null;
-		isBaseEdit = false;
-		formName = '';
-		formScopeType = 'global';
-		formScopeId = '';
-		formEnabled = true;
-		formMaxDays = '30';
-		backgroundAllowed = true;
-		networkLimit = 'unmetered';
-		attachmentLimit = 'never';
-		formRequireApproval = false;
-		formWipe = 'admin_default';
-		formPriority = '0';
-		saveError = '';
-		formOpen = true;
+	function openNew(trigger: HTMLElement) {
+		if (!idleAllowed() || formOpen || deleteDialogOpen) return;
+		formTrigger = trigger;
+		rotateDraft();
+		editId = null; formName = ''; formScopeType = 'global'; formScopeId = '';
+		formEnabled = true; formMaxDays = '30'; backgroundAllowed = true; networkLimit = 'unmetered';
+		attachmentLimit = 'never'; formRequireApproval = false; formWipe = 'admin_default'; formPriority = '0';
+		fieldErrors = {}; saveError = ''; formOpen = true;
+		focusForm('input');
 	}
-
-	function openEdit(p: OfflinePolicy) {
-		editId = p.id;
-		isBaseEdit = p.scope_type === 'global' && p.scope_id === null;
-		formName = p.name;
-		formScopeType = p.scope_type;
+	function openEdit(p: OfflinePolicy, trigger: HTMLElement) {
+		if (!idleAllowed() || formOpen || deleteDialogOpen) return;
+		formTrigger = trigger;
+		rotateDraft();
+		editId = p.id; formName = p.name; formScopeType = p.scope_type;
 		formScopeId = p.scope_id != null ? String(p.scope_id) : '';
-		formEnabled = p.enabled;
-		formMaxDays = String(p.max_offline_days);
-		backgroundAllowed = p.background_sync_allowed;
-		networkLimit = p.automatic_network_max;
-		attachmentLimit = p.attachment_prefetch_max;
-		formRequireApproval = p.require_approval;
-		formWipe = p.wipe_on_logout;
-		formPriority = String(p.priority);
-		saveError = '';
-		formOpen = true;
+		formEnabled = p.enabled; formMaxDays = String(p.max_offline_days);
+		backgroundAllowed = p.background_sync_allowed; networkLimit = p.automatic_network_max;
+		attachmentLimit = p.attachment_prefetch_max; formRequireApproval = p.require_approval;
+		formWipe = p.wipe_on_logout; formPriority = String(p.priority);
+		fieldErrors = {}; saveError = ''; formOpen = true;
+		focusForm('input');
+	}
+	function closeForm() {
+		if (saving || deleting) return;
+		formOpen = false; fieldErrors = {}; saveError = '';
+		rotateDraft();
+		void tick().then(() => {
+			if (isAuthorized() && !formOpen) formTrigger?.focus();
+		});
 	}
 
-	function closeForm() {
-		formOpen = false;
-		saveError = '';
+	async function runPolicyWrite(
+		kind: 'save' | 'delete',
+		execute: (op: PolicyOperation) => Promise<PolicyResult>,
+		onRejected: () => void,
+		onAccepted: () => void
+	): Promise<void> {
+		const inst = instance;
+		if (!inst || !inst.isCurrent()) return;
+		rotateDraft();
+		const op = inst.begin();
+		if (!op) return;
+		if (kind === 'save') saving = true;
+		else deleting = true;
+
+		let result: PolicyResult;
+		try {
+			result = await execute(op);
+		} catch (failure) {
+			result = classifyFailure(failure);
+		}
+		if (!op.current()) return;
+		saving = false;
+		deleting = false;
+		if (result.kind === 'rejected') {
+			rotateDraft();
+			onRejected();
+		} else {
+			onAccepted();
+		}
+		op.finish(result);
 	}
 
 	async function save() {
-		saving = true;
-		saveError = '';
-		try {
-			const body: OfflinePolicyInput = {
-				name: formName,
-				scope_type: formScopeType as OfflinePolicyInput['scope_type'],
-				scope_id: formScopeId ? Number(formScopeId) : null,
-				enabled: formEnabled,
-				max_offline_days: Math.max(0, parseInt(formMaxDays) || 0),
-				require_approval: formRequireApproval,
-				background_sync_allowed: backgroundAllowed,
-				automatic_network_max: networkLimit,
-				attachment_prefetch_max: attachmentLimit,
-				wipe_on_logout: formWipe as OfflinePolicyInput['wipe_on_logout'],
-				priority: parseInt(formPriority) || 0,
-			};
-			if (editId !== null) {
-				await adminOfflinePolicyUpdate(editId, body);
-			} else {
-				await adminOfflinePolicyCreate(body);
-			}
-			liveMsg = t('admin.offline.saved_announce', { name: formName });
-			formOpen = false;
-			onSaved?.();
-		} catch (e) {
-			saveError = t('admin.offline.save_error', { message: parseError(e).message });
-		} finally {
-			saving = false;
+		if (!formOpen || saving || deleting || loading || error) return;
+		const inst = instance;
+		if (!inst || !inst.isCurrent()) return;
+		rotateDraft(); fieldErrors = {}; saveError = '';
+		if (lockScope && formScopeType !== 'global') {
+			saveError = t('admin.offline.finalGlobal');
+			return;
 		}
+		const validation = validatePolicyDraft({
+			name: formName, scope: formScopeType, scopeId: formScopeId, days: formMaxDays, priority: formPriority,
+		});
+		if (!validation.ok) {
+			setFieldError(validation.field);
+			focusForm('[aria-invalid="true"]');
+			return;
+		}
+		const targetId = editId;
+		const targetName = validation.name;
+		const body: OfflinePolicyInput = {
+			name: targetName, scope_type: formScopeType, scope_id: validation.scope_id, enabled: formEnabled,
+			max_offline_days: validation.max_offline_days, require_approval: formRequireApproval,
+			background_sync_allowed: backgroundAllowed, automatic_network_max: networkLimit,
+			attachment_prefetch_max: attachmentLimit, wipe_on_logout: formWipe, priority: validation.priority,
+		};
+		await runPolicyWrite('save', async (op) => {
+			const response = targetId === null
+				? await adminOfflinePolicyCreate(body, op.current)
+				: await adminOfflinePolicyUpdate(targetId, body, op.current);
+			return { kind: 'saved', id: targetId ?? response.id, name: targetName };
+		}, () => {
+			saveError = t('admin.offline.receipt.refused');
+			focusForm('[role="alert"]');
+		}, () => {
+			formOpen = false; fieldErrors = {}; saveError = '';
+		});
 	}
 
 	function openDelete(p: OfflinePolicy) {
-		deleteTarget = p;
-		deleteDialogOpen = true;
+		if (!idleAllowed() || isSoleGlobal(p) || formOpen || deleteDialogOpen) return;
+		deleteTarget = p; deleteError = ''; deleteDialogOpen = true;
+		rotateDraft();
 	}
-
+	function cancelDelete() {
+		if (deleting) return;
+		deleteDialogOpen = false; deleteTarget = null; deleteError = '';
+		rotateDraft();
+	}
 	async function confirmDelete() {
-		if (!deleteTarget) return;
-		deleting = true;
-		try {
-			await adminOfflinePolicyDelete(deleteTarget.id);
-			liveMsg = t('admin.offline.deleted_announce', { scope: scopeLabel(deleteTarget) });
-			deleteDialogOpen = false;
-			deleteTarget = null;
-			onSaved?.();
-		} catch (e) {
-			showToast(parseError(e).message);
-		} finally {
-			deleting = false;
-		}
+		const target = deleteTarget;
+		if (!target || !deleteDialogOpen || deleting || saving || loading || error) return;
+		if (target.scope_type === 'global' && globalCount <= 1) return;
+		await runPolicyWrite('delete', async (op) => {
+			await adminOfflinePolicyDelete(target.id, op.current);
+			return { kind: 'deleted', id: target.id, name: target.name };
+		}, () => { deleteError = t('admin.offline.receipt.refused'); }, () => {
+			deleteDialogOpen = false; deleteTarget = null; deleteError = '';
+		});
 	}
 
-	// preview chip for max_offline_days
-	const maxDaysNum = $derived(parseInt(formMaxDays) || 0);
-	const windowPreview = $derived(
-		maxDaysNum === 0
-			? t('admin.offline.no_cache_label')
-			: t('admin.offline.window_preview', { n: String(maxDaysNum) })
-	);
-
-	const wipeOptions = $derived([
-		{ value: 'always',        label: t('admin.offline.wipe.always') },
-		{ value: 'admin_default', label: t('admin.offline.wipe.admin_default') },
-		{ value: 'never',         label: t('admin.offline.wipe.never') },
-	]);
-	const wipeHints: Record<string, string> = $derived({
-		always:        t('admin.offline.wipe.always_hint'),
-		admin_default: t('admin.offline.wipe.admin_default_hint'),
-		never:         t('admin.offline.wipe.never_hint'),
+	$effect(() => {
+		if (!deleteDialogOpen || !deleteTarget) return;
+		const pending = deleting;
+		let cancelled = false;
+		void tick().then(() => {
+			if (cancelled || !deleteDialogOpen || !isAuthorized()) return;
+			const cancel = document.getElementById(deleteCancelId);
+			(pending ? cancel?.closest<HTMLElement>('[role="dialog"]') : cancel)?.focus();
+		});
+		return () => { cancelled = true; };
 	});
 
+	function edited(event: Event) {
+		if (event.target instanceof Element && event.target.closest('[data-user-lookup]')) return;
+		fieldErrors = {};
+		saveError = '';
+		rotateDraft();
+	}
+
+	const windowPreview = $derived.by(() => {
+		$locale;
+		const days = Number(formMaxDays);
+		if (!/^(0|[1-9][0-9]*)$/.test(formMaxDays) || days > 365) return '';
+		return days === 0 ? t('admin.offline.no_cache_label')
+			: t('admin.offline.window_preview', { n: String(days) });
+	});
+	const wipeOptions = $derived([
+		{ value: 'always', label: t('admin.offline.wipe.always') },
+		{ value: 'admin_default', label: t('admin.offline.wipe.admin_default') },
+		{ value: 'never', label: t('admin.offline.wipe.never') },
+	]);
+	const wipeHints: Record<string, string> = $derived({
+		always: t('admin.offline.wipe.always_hint'),
+		admin_default: t('admin.offline.wipe.admin_default_hint'),
+		never: t('admin.offline.wipe.never_hint'),
+	});
 	const scopeOptions = $derived([
 		{ value: 'global', label: t('admin.offline.scope.global') },
-		{ value: 'group',  label: t('admin.offline.scope.group') },
-		{ value: 'user',   label: t('admin.offline.scope.user') },
+		{ value: 'group', label: t('admin.offline.scope.group') },
+		{ value: 'user', label: t('admin.offline.scope.user') },
 	]);
+	const deleteReviewText = $derived(
+		deleteTarget ? t('admin.offline.remove.review', { name: deleteTarget.name, id: String(deleteTarget.id) }) : ''
+	);
+	const deleteScopeText = $derived(deleteTarget ? scopeLabel(deleteTarget) : '');
+	const deleteIdText = $derived(deleteTarget ? String(deleteTarget.id) : '');
 
-	async function loadSyncPolicyPreview(target: { targetUserId: string; deviceId: string }): Promise<unknown> {
-		const res = await adminFetch('/admin/offline/policy-preview', {
-			method: 'POST',
-			allowStatuses: [401, 403],
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ targetUserId: target.targetUserId, deviceId: target.deviceId }),
+	function loadSyncPolicyPreview(
+		target: { targetUserId: string; deviceId: string }, signal: AbortSignal, current: () => boolean
+	) {
+		const lifetime = instance;
+		if (!lifetime?.isCurrent()) throw new DOMException('Operation expired', 'AbortError');
+		return loadOfflinePreview(target, AbortSignal.any([signal, lifetime.signal]), current, () => {
+			if (lifetime.isCurrent()) onDenied?.();
 		});
-		if (!res.ok) {
-			if (res.status === 403 || res.status === 401) throw { forbidden: true };
-			throw { forbidden: false };
-		}
-		return res.json();
 	}
 </script>
 
-<!-- Polite live-region for save/delete announcements -->
-<div role="status" aria-live="polite" class="sr-only">{liveMsg}</div>
-
-<!-- Precedence explainer above the list -->
 <PrecedenceExplainer />
 
-<OfflinePolicyPreview load={loadSyncPolicyPreview} />
-
-<!-- Error banner -->
 {#if error}
 	<div role="alert" class="sj-ope__error">
 		<span>{error}</span>
 		{#if onRetry}
-			<Button variant="secondary" size="sm" onclick={onRetry}>{t('common.retry')}</Button>
+			<Button variant="secondary" onclick={onRetry}>{t('common.retry')}</Button>
 		{/if}
 	</div>
-{/if}
-
-<!-- Policy list header -->
-<div class="sj-ope__header">
-	<h2 class="sj-ope__title">{t('admin.offline.tab.policies')}</h2>
-	<Button disabled={loading} onclick={openNew}>{t('admin.offline.policies.new')}</Button>
-</div>
-
-<!-- Loading skeletons -->
-{#if loading}
+{:else if loading}
 	<div class="sj-ope__skeletons" aria-hidden="true">
-		{#each [1, 2, 3] as _}
-			<div class="sj-ope__skeleton"></div>
-		{/each}
+		{#each [1, 2, 3] as row (row)}<div class="sj-ope__skeleton"></div>{/each}
 	</div>
-{:else}
-	<!-- Policy list -->
+{:else if instance?.isCurrent()}
+	<OfflinePolicyPreview load={loadSyncPolicyPreview} isCurrent={instance.isCurrent} />
+	<div class="sj-ope__header">
+		<h2 class="sj-ope__title">{t('admin.offline.tab.policies')}</h2>
+		<Button disabled={controlsDisabled || formOpen || deleteDialogOpen} onclick={(e) => openNew(e.currentTarget)}>{t('admin.offline.policies.new')}</Button>
+	</div>
+
 	<div class="sj-ope__list">
-		<!-- Base layer row (always pinned first) -->
-		{#if basePol}
-			<div class="sj-ope__row sj-ope__row--base">
-				<div class="sj-ope__row-info">
-					<span class="sj-ope__row-name" title={basePol.name}>{basePol.name}</span>
-					<Badge variant="neutral" label={t('admin.offline.base_layer')} />
-					{#if !basePol.enabled}<Badge variant="warning" label={t('admin.offline.policy.off')} />{/if}
+		{#if policies.length === 0}
+			<EmptyState title={t('admin.offline.emptyList')} />
+		{:else}
+			{#each visiblePolicies as pol (pol.id)}
+				<div class="sj-ope__row">
+					<div class="sj-ope__row-info">
+						<span class="sj-ope__row-name">{pol.name}</span>
+						<Badge variant="neutral" label={`ID ${pol.id}`} />
+						<Badge variant="neutral" label={scopeLabel(pol)} />
+						{#if !pol.enabled}<Badge variant="warning" label={t('admin.offline.policy.off')} />{/if}
+					</div>
+					<div class="sj-ope__row-actions">
+						<Button variant="ghost" size="sm" disabled={controlsDisabled || formOpen || deleteDialogOpen}
+							aria-label={t('admin.common.edit') + ' ' + pol.name + ' (ID ' + pol.id + ')'}
+							onclick={(e) => openEdit(pol, e.currentTarget)}>
+							{t('admin.common.edit')}
+						</Button>
+						{#if !isSoleGlobal(pol)}
+							<Button variant="ghost" size="sm" disabled={controlsDisabled || formOpen || deleteDialogOpen}
+								aria-label={t('admin.offline.delete.aria', { name: pol.name }) + ' (ID ' + pol.id + ')'}
+								onclick={() => openDelete(pol)}>
+								{t('admin.offline.delete.confirm')}
+							</Button>
+						{/if}
+					</div>
 				</div>
-				<Button variant="ghost" size="sm" onclick={() => openEdit(basePol!)}>{t('admin.common.edit')}</Button>
-				<!-- ponytail: no delete button for base — deleting would strand the resolver -->
-			</div>
-		{/if}
-
-		<!-- Scoped policies -->
-		{#each scopedPols as pol (pol.id)}
-			<div class="sj-ope__row">
-				<div class="sj-ope__row-info">
-					<span class="sj-ope__row-name" title={pol.name}>{pol.name}</span>
-					<Badge variant="neutral" label={scopeLabel(pol)} />
-					{#if !pol.enabled}<Badge variant="warning" label={t('admin.offline.policy.off')} />{/if}
-				</div>
-				<div class="sj-ope__row-actions">
-					<Button variant="ghost" size="sm" onclick={() => openEdit(pol)}>{t('admin.common.edit')}</Button>
-					<Button
-						variant="ghost"
-						size="sm"
-						aria-label={t('admin.offline.delete.aria', { name: pol.name })}
-						onclick={() => openDelete(pol)}
-					>{t('admin.offline.delete.confirm')}</Button>
-				</div>
-			</div>
-		{/each}
-
-		<!-- Empty state (only base exists) — header already has the New policy button -->
-		{#if scopedPols.length === 0}
-			<EmptyState title={t('admin.offline.policies.empty')} />
+			{/each}
+			{#if scopedPolicies.length === 0}
+				<EmptyState title={t('admin.offline.policies.empty')} />
+			{/if}
 		{/if}
 	</div>
 {/if}
 
-<!-- Inline form panel -->
-{#if formOpen}
+{#if formOpen && isAuthorized()}
 	<div class="sj-ope__form-wrap">
-		<Card title={editId === null ? t('admin.offline.policies.new') : formName}>
-			<form
-				class="sj-ope__form"
-				onsubmit={(e) => { e.preventDefault(); save(); }}
-			>
-				<!-- 1. Identity row: name + scope -->
-				<Input
-					label={t('admin.offline.field.name')}
-					bind:value={formName}
-					required
-					disabled={saving}
-				/>
-
-				<Select
-					label={t('admin.offline.field.scope')}
-					options={scopeOptions}
-					bind:value={formScopeType}
-					disabled={saving || isBaseEdit}
-				/>
-
-				{#if formScopeType === 'user'}
-					<!-- ponytail: rung 2 — PrincipalPicker already has chips+typeahead+combobox a11y -->
-					<PrincipalPicker
-						kind="user"
-						value={formScopeId ? [Number(formScopeId)] : []}
-						onChange={(ids) => { formScopeId = ids.length > 0 ? String(ids[ids.length - 1]) : ''; }}
-					/>
-				{:else if formScopeType === 'group'}
-					<PrincipalPicker
-						kind="group"
-						value={formScopeId ? [Number(formScopeId)] : []}
-						onChange={(ids) => { formScopeId = ids.length > 0 ? String(ids[ids.length - 1]) : ''; }}
+		<Card title={editPolicy?.name || t('admin.offline.policies.new')}>
+			<form class="sj-ope__form" bind:this={formElement} oninput={edited} onchange={edited} novalidate onsubmit={(e) => { e.preventDefault(); void save(); }}>
+				<Input label={t('admin.offline.field.name')} bind:value={formName} error={fieldError('name')} disabled={controlsDisabled} />
+				<Select label={t('admin.offline.field.scope')} options={scopeOptions} bind:value={formScopeType}
+					onchange={() => { formScopeId = ''; }}
+					disabled={controlsDisabled || lockScope} />
+				{#if lockScope}
+					<p class="sj-ope__hint">{t('admin.offline.finalGlobal')}</p>
+				{/if}
+				{#if formScopeType === 'user' || formScopeType === 'group'}
+					<Input
+						label={formScopeType === 'user' ? t('admin.offline.target.user') : t('admin.offline.target.group')}
+						type="text" inputmode="numeric" bind:value={formScopeId}
+						hint={t('admin.offline.target.hint')} error={fieldError('scopeId')} disabled={controlsDisabled}
 					/>
 				{/if}
-
-				<!-- 2. Grant row: enabled switch -->
-				<div class="sj-ope__field">
-					<Switch
-						label={t('admin.offline.field.enabled')}
-						description={t('admin.offline.enabled_caption')}
-						bind:checked={formEnabled}
-						disabled={saving}
+				{#if formScopeType === 'user' && searchAvailable}
+					<div data-user-lookup>
+						{#key searchSignal}
+							<PolicyUserSearch
+						isCurrent={searchCurrent} onSelect={selectUser} onDenied={denySearch}
+						disabled={controlsDisabled} signal={searchSignal}
 					/>
+						{/key}
+					</div>
+				{/if}
+				<div class="sj-ope__field">
+					<Switch label={t('admin.offline.field.enabled')} description={t('admin.offline.enabled_caption')}
+						bind:checked={formEnabled} disabled={controlsDisabled} />
 				</div>
-
-				<!-- 3. Window row: max_offline_days -->
 				<div class="sj-ope__field">
-					<Input
-						label={t('admin.offline.field.max_days')}
-						type="number"
-						min="0"
-						max="365"
-						step="1"
-						bind:value={formMaxDays}
-						hint={t('admin.offline.max_days_hint')}
-						disabled={saving}
-					/>
+					<Input label={t('admin.offline.field.max_days')} type="text" inputmode="numeric"
+						bind:value={formMaxDays} hint={t('admin.offline.max_days_hint')} error={fieldError('days')}
+						disabled={controlsDisabled} />
 					<span class="sj-ope__preview">{windowPreview}</span>
 				</div>
-
-				<Switch label={t('admin.offline.field.background_allowed')} bind:checked={backgroundAllowed} disabled={saving} />
-				<Select
-					label={t('admin.offline.field.network_limit')}
+				<Switch label={t('admin.offline.field.background_allowed')} bind:checked={backgroundAllowed} disabled={controlsDisabled} />
+				<Select label={t('admin.offline.field.network_limit')}
 					options={AUTOMATIC_NETWORK_VALUES.map(value => ({ value, label: t(`offline.e5.settings.net.${value}`) }))}
-					bind:value={networkLimit}
-					disabled={saving}
-				/>
-				<Select
-					label={t('admin.offline.field.attachment_limit')}
+					bind:value={networkLimit} disabled={controlsDisabled} />
+				<Select label={t('admin.offline.field.attachment_limit')}
 					options={ATTACHMENT_PREFETCH_VALUES.map(value => ({ value, label: t(`offline.e5.settings.att.${value}`) }))}
-					bind:value={attachmentLimit}
-					disabled={saving}
-				/>
-
-				<!-- 4. Approval row -->
+					bind:value={attachmentLimit} disabled={controlsDisabled} />
 				<div class="sj-ope__field">
-					<Switch
-						label={t('admin.offline.field.require_approval')}
-						description={t('admin.offline.require_approval_caption')}
-						bind:checked={formRequireApproval}
-						disabled={saving}
-					/>
+					<Switch label={t('admin.offline.field.require_approval')} description={t('admin.offline.require_approval_caption')}
+						bind:checked={formRequireApproval} disabled={controlsDisabled} />
 				</div>
-
-				<!-- 5. Logout row: wipe_on_logout -->
 				<div class="sj-ope__field">
-					<Select
-						label={t('admin.offline.field.wipe')}
-						options={wipeOptions}
-						bind:value={formWipe}
-						disabled={saving}
-					/>
+					<Select label={t('admin.offline.field.wipe')} options={wipeOptions} bind:value={formWipe} disabled={controlsDisabled} />
 					<p class="sj-ope__hint">{wipeHints[formWipe] ?? ''}</p>
 				</div>
-
-				<!-- 6. Priority row -->
-				<Input
-					label={t('admin.offline.field.priority')}
-					type="number"
-					min="0"
-					max="9999"
-					step="1"
-					bind:value={formPriority}
-					hint={t('admin.offline.priority_hint')}
-					disabled={saving}
-				/>
-
-				<!-- Save error -->
+				<Input label={t('admin.offline.field.priority')} type="text" inputmode="numeric"
+					bind:value={formPriority} hint={t('admin.offline.priority_hint')} error={fieldError('priority')}
+					disabled={controlsDisabled} />
 				{#if saveError}
-					<p role="alert" class="sj-ope__save-error">{saveError}</p>
+					<p role="alert" tabindex="-1" class="sj-ope__save-error">{saveError}</p>
 				{/if}
-
 				<div class="sj-ope__form-footer">
-					<Button variant="secondary" type="button" onclick={closeForm} disabled={saving}>
+					<Button variant="secondary" type="button" onclick={closeForm} disabled={saving || deleting}>
 						{t('common.cancel')}
 					</Button>
-					<Button variant="primary" type="submit" disabled={saving}>
-						{#if saving}<Spinner size={16} />{/if}
+					<Button variant="primary" type="submit" disabled={controlsDisabled}
+						aria-busy={saving} aria-label={t('admin.common.save')}>
+						{#if saving}<span aria-hidden="true"><Spinner size={16} /></span>{/if}
 						{t('admin.common.save')}
 					</Button>
 				</div>
@@ -429,33 +438,24 @@
 	</div>
 {/if}
 
-<!-- Delete confirm dialog -->
-{#if deleteTarget}
-	<Dialog
-		open={deleteDialogOpen}
-		title={t('admin.offline.delete.title')}
-		onClose={() => { deleteDialogOpen = false; deleteTarget = null; }}
-	>
+{#if deleteDialogOpen && deleteTarget && isAuthorized()}
+	<Dialog open={deleteDialogOpen} title={t('admin.offline.delete.title')} onClose={deleting ? undefined : cancelDelete}>
 		{#snippet children()}
-			<p>
-				{t('admin.offline.delete.body', {
-					scope: scopeLabel(deleteTarget!),
-					fallback: fallbackFor(deleteTarget!),
-				})}
-			</p>
+			<p>{deleteReviewText}</p>
+			<p class="sj-ope__hint">{deleteScopeText} · ID {deleteIdText}</p>
+			<p>{t('admin.offline.remove.impact')}</p>
+			{#if deleteLocked}
+				<p role="alert" class="sj-ope__save-error">{t('admin.offline.finalGlobal')}</p>
+			{/if}
+			{#if deleteError}
+				<p role="alert" class="sj-ope__save-error">{deleteError}</p>
+			{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button
-				variant="secondary"
-				onclick={() => { deleteDialogOpen = false; deleteTarget = null; }}
-				disabled={deleting}
-			>{t('common.cancel')}</Button>
-			<Button
-				variant="danger"
-				onclick={confirmDelete}
-				disabled={deleting}
-			>
-				{#if deleting}<Spinner size={16} />{/if}
+			<Button id={deleteCancelId} variant="secondary" onclick={cancelDelete} disabled={deleting}>{t('common.cancel')}</Button>
+			<Button variant="danger" onclick={confirmDelete} disabled={controlsDisabled || deleteLocked}
+				aria-busy={deleting} aria-label={t('admin.offline.delete.confirm')}>
+				{#if deleting}<span aria-hidden="true"><Spinner size={16} /></span>{/if}
 				{t('admin.offline.delete.confirm')}
 			</Button>
 		{/snippet}
@@ -466,24 +466,26 @@
 	.sj-ope__error {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 10px 14px;
+		gap: var(--space-2);
+		padding: var(--space-3) var(--space-4);
 		background: var(--danger-bg);
 		color: var(--danger-fg);
 		border-radius: var(--radius-sm);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
-		margin-block: 8px;
+		margin-block: var(--space-2);
 	}
 	.sj-ope__header {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
-		padding: 12px 0 8px;
+		padding: var(--space-3) 0 var(--space-2);
 		font-family: var(--font-sans);
 	}
 	.sj-ope__title {
 		margin: 0;
+		overflow-wrap: anywhere;
 		font-size: var(--text-md);
 		font-weight: var(--weight-semibold);
 		color: var(--text-primary);
@@ -491,11 +493,11 @@
 	.sj-ope__skeletons {
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
-		padding: 8px 0;
+		gap: var(--space-2);
+		padding: var(--space-2) 0;
 	}
 	.sj-ope__skeleton {
-		height: 44px;
+		height: var(--touch-target-min);
 		border-radius: var(--radius-sm);
 		background: var(--surface-hover);
 		animation: sj-shimmer 1.4s ease-in-out infinite;
@@ -512,70 +514,67 @@
 	.sj-ope__list {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: var(--space-1);
 	}
 	.sj-ope__row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
-		gap: 8px;
-		padding: 10px 12px;
+		gap: var(--space-2);
+		padding: var(--space-3) var(--space-3);
 		border: 1px solid var(--border-subtle);
 		border-radius: var(--radius-sm);
 		background: var(--surface-card);
 		font-family: var(--font-sans);
 	}
-	.sj-ope__row--base {
-		border-color: var(--accent);
-		background: var(--accent-subtle);
-	}
 	.sj-ope__row-info {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 8px;
+		gap: var(--space-2);
 		min-width: 0;
 	}
 	.sj-ope__row-name {
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		max-width: 200px;
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 	.sj-ope__row-actions {
 		display: flex;
-		gap: 4px;
+		flex-wrap: wrap;
+		gap: var(--space-1);
 	}
 	.sj-ope__form-wrap {
-		margin-block-start: 12px;
+		margin-block-start: var(--space-3);
 	}
 	.sj-ope__form {
 		display: flex;
 		flex-direction: column;
-		gap: 14px;
+		gap: var(--space-4);
 		max-width: 560px;
 	}
 	.sj-ope__field {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: var(--space-1);
 	}
 	.sj-ope__preview {
-		font-size: var(--text-xs);
-		color: var(--text-caption);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 		font-family: var(--font-sans);
 	}
 	.sj-ope__hint {
 		margin: 0;
-		font-size: var(--text-xs);
-		color: var(--text-caption);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 		font-family: var(--font-sans);
 	}
 	.sj-ope__save-error {
 		margin: 0;
-		padding: 8px 10px;
+		padding: var(--space-2) var(--space-3);
 		border-radius: var(--radius-sm);
 		background: var(--danger-bg);
 		color: var(--danger-fg);
@@ -584,8 +583,20 @@
 	}
 	.sj-ope__form-footer {
 		display: flex;
-		gap: 8px;
+		flex-wrap: wrap;
+		gap: var(--space-2);
 		justify-content: flex-end;
-		padding-block-start: 4px;
+		padding-block-start: var(--space-1);
+	}
+
+	@media (pointer: coarse), (max-width: 767px) {
+		.sj-ope__list :global(button),
+		.sj-ope__header :global(button),
+		.sj-ope__form :global(button),
+		.sj-ope__form :global(input),
+		.sj-ope__form :global(select) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
 	}
 </style>
