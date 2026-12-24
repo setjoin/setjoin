@@ -5,8 +5,8 @@
 - 目标票：[#1005 交付内部协作权限与隔离验收表](https://github.com/setjoin/setjoin/issues/1005)
 - 范围索引：[#967 Teams 与 Skype for Business](https://github.com/setjoin/setjoin/issues/967)（G01）
 - 方向来源：[#957 Teams](https://github.com/setjoin/setjoin/issues/957)、[#954 Skype for Business](https://github.com/setjoin/setjoin/issues/954)、[#960 全阶段规格](https://github.com/setjoin/setjoin/issues/960)、[#948 总图](https://github.com/setjoin/setjoin/issues/948)
-- 静态基线：`origin/main` `5f2985c2619f`（工作分支 `dsh/g01-stage0-matrix`）
-- 复核说明（2026-12-24）：复核仍固定基线 `5f2985c2619f`（未提交、未改基线）。复核时 `origin/main` 为 `df148080a179`；比固定基线多出的 4 个提交未改动本表引用的 Chat/Meet/Drive/SQL/规范/ADR 文件（仅 `jmap` 邮件相关文件、`sql/reducers/README.md` 等），故下列行号仍按 `5f2985c2619f` 固定。若改基线，需整体重跑引用核对。
+- 静态基线：`5f2985c2619f`（静态引用核对基线）；PR 基线：`48dd2ba470d9`（本分支 `dsh/g01-stage0-matrix`）
+- 复核说明（2026-12-24）：引用行号固定自 `5f2985c2619f`，经 `48dd2ba470d9` 核对本表引用的 Chat/Meet/Drive/SQL/规范/ADR 文件未受改动（其间提交未修改本表引用范围）。后续如继续合入改动本表引用文件的提交，需整体重跑引用核对。
 - 交付性质：候选权限/隔离设计、验收矩阵和签审清单，供负责人审阅。**不授权**实施、动态试点、登录、入会、开关变更、部署、迁移或发布。
 
 ## 0. 先读：状态、授权与阶段
@@ -29,7 +29,7 @@
 | 在隔离工作树写候选设计文档；引用稳定代码路径与行号 | 修改产品代码、开关、导航、既有设计草案或部署配置 |
 | 起草验收矩阵、证据模板、停止线与签审清单 | 运行试点或动态对比，包括"仅合成"的动态运行 |
 | 只读 GitHub 查询公开票面 | 接触真实用户、生产数据、真实号码、紧急路由或外部通信 |
-| 报告发现的目标差异和待核项 | commit、push 或任何 GitHub 写入 |
+| 报告发现的目标差异和待核项 | 在未经批准下改动产品代码、部署配置或推进动态试点 |
 
 ### 0.3 阶段与独立批准（来自 #960）
 
@@ -420,7 +420,7 @@
 
 ### 7.1 隔离方案（后续阶段候选；本票不执行）
 
-Stage 0 当前实际隔离：只在独立工作树 `worktrees/g01-stage0` 中读写文档与只读查询；未启动服务、未建数据库、未登录产品、未连接真实数据。证据报告写在工作区的 `workstreams/g01.md`（首轮）与 `workstreams/g01-cont.md`（2026-12-24 复核与最终候选说明；工作区外证据目录）。
+Stage 0 当前实际隔离：仅在独立候选文档分支上做文档编辑与只读代码查询；未启动服务、未建数据库、未登录产品、未连接真实数据。
 
 若负责人后来批准动态阶段，建议采用以下**候选**隔离，且每次开工前由安全/工程负责人确认：
 
@@ -434,13 +434,13 @@ Stage 0 当前实际隔离：只在独立工作树 `worktrees/g01-stage0` 中读
 | 资源台账与清理 | 启动前登记 task/run、路径、PID、容器/网络、镜像、卷、服务、保留期；结束按 [TASK_EXECUTION_AND_CLEANUP](../guides/TASK_EXECUTION_AND_CLEANUP.md) 精确清理；不清理未知/共享资源 |
 | 隔离自证 | 运行前保存环境清单、构建/配置/开关指纹、数据摘要、网络阻断探针、账户/租户 ID 清单；运行后核对无外部出站、无生产对象；任何可疑互通立即停止 |
 
-**证明责任**：不能只用"部署在隔离环境"口头说明；每个动态阶段需有可复核的环境清单、配置快照、网络/数据边界证据、清理记录。服务端无法按用户/频道/会议/文件限域时，不开展该范围的试点（#957、#960、草案）。
+**证明责任**：不能只用"部署在隔离环境"口头说明；每个动态阶段需有可复核的环境清单、配置快照、网络/数据边界证据、清理记录。服务端无法按用户/频道/会议/文件限域时，不开展该范围的试点（#957、#960）。
 
 ### 7.2 证据留存
 
 | 证据项 | 最小内容（候选） | 当前状态 |
 | --- | --- | --- |
-| 本静态交付 | 本文件；基线 commit `5f2985c2619f`；变更路径；`git diff --check` 结果；工作区报告 | **已有**（见工作区 `workstreams/g01.md` 与 `workstreams/g01-cont.md`） |
+| 本静态交付 | 本文件；引用基线 `5f2985c2619f`（PR 基线 `48dd2ba470d9`）；变更路径；`check-agent-docs.sh` 与链接/行号核验结果 | **已有**（见本文件及 PR 核验记录） |
 | 静态引用 | 每个判断的行号、文件摘要、读取日期；不把草稿当权威 | 本文件已带 |
 | 动态场景回执（后续） | 用例编号、业务票/范围、构建 commit、客户端/服务端版本、语言/区域、开关快照、角色/合成身份、输入摘要、操作、预期、观察、结果码、失败边界、差异、时间戳、复核人、有效期 | **未开始**（NOT RUN） |
 | 原版对照（后续） | 参考端与候选端构建、环境/许可、合成样本及摘要、相同操作、对照值、差异与容忍、证据引用、复核人/有效期 | **未开始**（NOT RUN） |
@@ -453,7 +453,7 @@ Stage 0 当前实际隔离：只在独立工作树 `worktrees/g01-stage0` 中读
 - 所有验收标准都要有自动化/发布阻断环境测试/带负责人和到期日的例外之一（`AI_ASSISTED_TESTING.md:20-36`）；缺失、跳过、重试后通过不算通过（`AI_ASSISTED_TESTING.md:183-194`）；不能用安装状态、单张截图、模拟界面或工单勾选判定通过（#1005）。
 - 独立 oracle：规格/ADR/协议/安全不变量/独立审查；同实现者自证不能代替（`AI_ASSISTED_TESTING.md:164-173`）。
 - 证据分层：公开 issue 只放脱敏结论；原始证据/配置/日志放受控存储，仅授权复核人可访问；不含密码、令牌、真实内容、真实个人数据。
-- 管理操作审计（actor、对象 ID、动作、时间、结果）与验收证据分开保存；不复制正文/令牌/受限内容（#960、草案）。
+- 管理操作审计（actor、对象 ID、动作、时间、结果）与验收证据分开保存；不复制正文/令牌/受限内容（#960）。
 - 记录撤回/过期：过期、撤回、环境不符、缺独立复核的证据不能升级（#960）；G03 #1122 要求证据可写、审阅、撤回、过期，且跨范围不能复用。
 - 保留期限、访问名单、销毁/复审责任由负责人签认（当前**待裁定**；见 7.4/8）。
 
@@ -583,6 +583,6 @@ Stage 0 当前实际隔离：只在独立工作树 `worktrees/g01-stage0` 中读
 - 标准/指南：[AI_ASSISTED_TESTING](../standards/AI_ASSISTED_TESTING.md)、[TASK_EXECUTION_AND_CLEANUP](../guides/TASK_EXECUTION_AND_CLEANUP.md)、[CODE_QUALITY](../standards/CODE_QUALITY.md)。
 - 路由全量：`server/crates/edge-contract/src/route_catalog.rs`；`server/crates/edge-contract/src/generated.rs`。
 - 主要 reducer/helper：`sql/reducers/chat_scope_helper.sql`、`drive_scope_helper.sql`、`meeting_scope_helper.sql`、`chat_channel_join.sql`、`chat_member_add.sql`、`chat_member_remove.sql`、`chat_message.sql`、`chat_search.sql`、`chat_changes.sql`、`chat_presence.sql`、`notify_chat_state.sql`、`notify_meet_state.sql`、`meeting_join.sql`、`meeting_control.sql`、`meeting_read.sql`、`meeting_create.sql`、`meeting_recording.sql`、`meeting_breakout.sql`、`meeting_lobby.sql`、`drive_search_nodes.sql`、`drive_effective_access.sql`、`rust_drive_content_meta.sql`、`drive_acl_mutation.sql`、`scope_revocations.sql`。
-- 主要适配器/网关：`server/crates/http-adapters/src/{chat_channels,chat_b,chat,chat_compliance,drive_core,drive}.rs`、`drive/{b,content,acl}.rs`、`jmap/sync_store.rs`、`jmap/src/{sync_hub.rs,http/push.rs,http/sse.rs,http/presence.rs}`（路径以本文件正文为准）、`server/crates/domains/meet/src/{http/mod.rs,http/b.rs,http/c.rs,livekit.rs,worker.rs}`、`server/crates/domains/chat/src/{channels.rs,members.rs}`、`server/crates/domains/drive/src/{part_b.rs,core.rs}`、`server/crates/domains/jmap/src/http/presence.rs`。
+- 主要适配器/网关：`server/crates/http-adapters/src/{chat_channels,chat_b,chat,chat_compliance,drive_core,drive}.rs`、`drive/{b,content,acl}.rs`、`jmap/sync_store.rs`、`jmap/src/{sync_hub.rs,http/push.rs,http/sse.rs,http/presence.rs}`（路径以本文件正文为准）、`server/crates/domains/meet/src/{http/mod.rs,http/b.rs,http/c.rs,livekit.rs,worker.rs}`、`server/crates/domains/chat/src/{channels.rs,members.rs}`、`server/crates/domains/drive/src/{part_b.rs,core.rs}`。
 
 **复核方法**：审阅者先核对 §0 的状态与授权；再抽查 §3 的入口→授权源→代码行；按 §4 合成身份推演应允许/拒绝；对 §5 的 E-01..E-08 给出去留与承接票；最后在 §8 签署。未签署前本表仅为候选，不得作为任何通过或发布依据。
