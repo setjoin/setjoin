@@ -154,6 +154,7 @@ describe("Office provider qualification UI", () => {
     api.get.mockResolvedValue(structuredClone(state));
     api.configure.mockResolvedValue(structuredClone(configureResult));
     api.qualify.mockResolvedValue(structuredClone(qualifyResult));
+    api.activate.mockReset();
   });
   it("shows inactive routing and separates managed installation", async () => {
     await renderAsUser(Page, {}, { isAdmin: true });
@@ -660,7 +661,7 @@ describe("Office provider qualification UI", () => {
         qualifications: [validQualification],
       })
       .mockRejectedValueOnce(new Error("read failed"));
-    api.activate.mockResolvedValue({ providerId: "collabora", generation: 3, routeState: "active_for_scope", qualificationId, scope: { type: "all" } });
+    api.activate.mockResolvedValueOnce({ providerId: "collabora", generation: 3, routeState: "active_for_scope", qualificationId, scope: { type: "all" } });
     await renderAsUser(Page, {}, { isAdmin: true });
     grant(["office.manage"]);
     await fireEvent.click(await screen.findByRole("button", { name: "Activate routing" }));
