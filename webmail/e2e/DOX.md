@@ -269,9 +269,9 @@ the dialog and the results panel; `Retry remaining` re-reads the job list
 before a new confirmation and never re-posts a confirmed id. Permission-loss
 retry gating, stale-list confirmed-id fencing, the retry checking state and
 keyboard-focus restoration are covered by the T55 Vitest state-machine/page
-suites; they are not yet separate static-browser cases. The single
-integration owner adds this spec to the `admin-chromium` PR project roster
-alongside the other shared browser-config entries.
+suites; they are not yet separate static-browser cases. The spec is registered
+in the `admin-chromium` PR project roster alongside the other shared
+browser-config entries.
 
 ## Migration receipts
 

@@ -70,6 +70,7 @@ export default defineConfig({
 				'exchange-replacement.spec.ts',
 				'assessment-history.spec.ts',
 				'mailbox-scopes.spec.ts',
+				'migration-admin.spec.ts',
 				'mam-selection.spec.ts',
 			],
 			use: { ...devices['Desktop Chrome'] },
