@@ -2201,6 +2201,12 @@ describe('jmap client', () => {
 				notRemoved: { '7': { type: 'invalidArguments', description: 'cannot remove the owner' } }
 			}, '0']], () => taskListMemberSet('20', [], ['7'])))
 				.rejects.toMatchObject({ name: 'JmapMethodError', message: 'cannot remove the owner' });
+			await expect(withReply([['TaskListMember/set', {
+				members: roster,
+				notAdded: { 'guest@example.test': { type: 'invalidArguments', description: 'not an internal user' } },
+				notRemoved: {}
+			}, '0']], () => taskListMemberSet('20', ['guest@example.test'], [])))
+				.rejects.toThrow('Unconfirmed task list member operation');
 			const fetchMock = vi.fn();
 			vi.stubGlobal('fetch', fetchMock);
 			await expect(taskListMemberSet('20', [], []))
@@ -2252,10 +2258,10 @@ describe('jmap client', () => {
 			};
 			await expect(withReply([['TaskListMember/set', response, '0']],
 				() => taskListMemberSet('20', ['guest@example.test'], [])))
-				.rejects.toThrow();
+				.rejects.toThrow('Mismatched task scope');
 			await expect(withReply([['TaskListMember/set', response, '0']],
 				() => taskListMemberSet('20', [], ['7'])))
-				.rejects.toThrow();
+				.rejects.toThrow('Mismatched task scope');
 		});
 
 		it.each([
@@ -2304,6 +2310,44 @@ describe('jmap client', () => {
 			]) {
 				await expect(withReply(responses, () => taskCommentCreate('11', 'Looks good')))
 					.rejects.toThrow();
+			}
+		});
+
+		it('taskCommentCreate binds its request and receipt to the account captured before await', async () => {
+			for (const receiptAccountId of ['71', '72']) {
+				resetJmapAuthContext();
+				const sessionA = {
+					apiUrl: '/jmap',
+					accounts: { '71': {} },
+					primaryAccounts: { 'urn:ietf:params:jmap:mail': '71' }
+				};
+				const sessionB = {
+					apiUrl: '/jmap',
+					accounts: { '72': {} },
+					primaryAccounts: { 'urn:ietf:params:jmap:mail': '72' }
+				};
+				let releaseTaskReply!: (value: unknown) => void;
+				const taskReply = new Promise((resolve) => { releaseTaskReply = resolve; });
+				const fetchMock = vi.fn()
+					.mockResolvedValueOnce({ ok: true, status: 200, json: async () => sessionA })
+					.mockResolvedValueOnce({ ok: true, status: 200, json: () => taskReply })
+					.mockResolvedValueOnce({ ok: true, status: 200, json: async () => sessionB });
+				vi.stubGlobal('fetch', fetchMock);
+				await loadSession();
+				const pending = taskCommentCreate('11', 'Looks good');
+				await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+				expect(JSON.parse(fetchMock.mock.calls[1][1].body).methodCalls[0][1].accountId).toBe('71');
+				await loadSession();
+				expect(await getAccountId()).toBe('72');
+				releaseTaskReply({
+					sessionState: 's1',
+					methodResponses: [['TaskComment/set', { accountId: receiptAccountId, id: '42' }, '0']]
+				});
+				if (receiptAccountId === '71') {
+					await expect(pending).resolves.toBeUndefined();
+				} else {
+					await expect(pending).rejects.toThrow('Mismatched task scope');
+				}
 			}
 		});
 

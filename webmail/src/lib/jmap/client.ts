@@ -1784,11 +1784,13 @@ export async function taskListMemberSet(
   }
   const data = await callTaskMethod(["TaskListMember/set", { listId, add, remove }, "0"]);
   const response = taskResponse(data, "TaskListMember/set", listId);
+  const echoedListId = (response as JmapMethodResponse & { listId?: unknown }).listId;
+  if (echoedListId !== listId) {
+    throw new Error("Unconfirmed task list member operation");
+  }
   const error = taskListMemberFailure(response.notAdded) ?? taskListMemberFailure(response.notRemoved);
   if (error) throw error;
-  const echoedListId = (response as JmapMethodResponse & { listId?: unknown }).listId;
-  if (echoedListId !== listId ||
-      !isPlainEmptyObject(response.notAdded) ||
+  if (!isPlainEmptyObject(response.notAdded) ||
       !isPlainEmptyObject(response.notRemoved)) {
     throw new Error("Unconfirmed task list member operation");
   }
