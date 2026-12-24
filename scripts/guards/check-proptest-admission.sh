@@ -38,6 +38,7 @@ required_crates = [
     "crates/mime",
     "crates/certificates",
     "crates/calendar-format",
+    "crates/presentation-format",
     "crates/spreadsheet",
     "crates/contracts",
     "crates/protocols/smtp",
@@ -192,4 +193,4 @@ if [[ "${1:-}" == "--self-test" ]]; then
 fi
 
 check_admission
-echo "proptest-admission: PASS (catalog, lockfile, and 12 required parser boundaries verified)"
+echo "proptest-admission: PASS (catalog, lockfile, and 13 required parser boundaries verified)"
