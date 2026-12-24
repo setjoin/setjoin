@@ -489,6 +489,31 @@ describe('T48 account administration review', () => {
 		expect(within(dialog).getByRole('button', { name: 'Add' })).toBeDisabled();
 	});
 
+	it('clears previously loaded aliases immediately when switching users and keeps them absent if the new load fails', async () => {
+		const bobLoad = deferred<Array<{ id: number; email: string; isPrimary: boolean }>>();
+		api.aliases.mockImplementation((id: number) => id === 5
+			? Promise.resolve([{ id: 12, email: 'alice-loaded@example.test', isPrimary: false }])
+			: bobLoad.promise);
+		await renderPage();
+
+		let dialog = await openAliases(0);
+		expect(dialog).toHaveAccessibleName('Aliases — alice@example.test');
+		expect(await within(dialog).findByText('alice-loaded@example.test')).toBeInTheDocument();
+		await closeFooter(dialog);
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+		dialog = await openAliases(1);
+		expect(dialog).toHaveAccessibleName('Aliases — bob@example.test');
+		expect(await within(dialog).findByText('Loading aliases…')).toBeInTheDocument();
+		expect(within(dialog).queryByText('alice-loaded@example.test')).not.toBeInTheDocument();
+
+		bobLoad.reject(new Error('bob alias directory offline'));
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent('bob alias directory offline');
+		expect(within(dialog).queryByText('alice-loaded@example.test')).not.toBeInTheDocument();
+		expect(within(dialog).getByRole('button', { name: 'Add' })).toBeDisabled();
+	});
+
 	it('ends alias loading on failure, keeps the dialog open and retries the same user', async () => {
 		api.aliases
 			.mockRejectedValueOnce(new Error('alias directory offline'))
@@ -1108,10 +1133,10 @@ describe('T48 account administration review', () => {
 			return purgePreview;
 		});
 		api.retained.mockResolvedValue([mailbox]);
-		const all = [alice, bobUnassigned, carolCandidate, danaProtected, eveWithMailbox];
+		const all = [alice, bobUnassigned, danaProtected];
 		api.list.mockImplementation((q?: string, limit?: number) => {
 			if (limit === 50) {
-				if (q === 'carol') return Promise.resolve([carolCandidate, danaProtected, eveWithMailbox].map(cloneUser));
+				if (q === 'carol') return Promise.resolve([carolCandidate, danaProtected].map(cloneUser));
 				if (q === 'eve') return Promise.resolve([eveWithMailbox, danaProtected].map(cloneUser));
 				return Promise.resolve(all.map(cloneUser));
 			}
