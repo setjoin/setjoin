@@ -71,8 +71,7 @@ for the policy list, sync preview and pending-device queue. The identity
 subpages own their H1 through the console; the legacy `/admin/identity`
 root keeps its own H1 and renders the console at level 2. The inbox list
 and empty state expose a hidden Mail H1 and hand the single H1 to the
-opened message subject. Drive, Chat, Meet and the guest-join page keep a
-hidden page heading; guest join promotes its form card title instead.
+opened message subject. Drive, Chat and Meet keep a hidden page heading; guest join promotes its form card title instead.
 Do not skip heading levels between sections and cards.
 
 - Prefer `<button>` over clickable `<div>`. If a `<div>` must be clickable, add `role="button" tabindex="0"` and a keypress handler.
