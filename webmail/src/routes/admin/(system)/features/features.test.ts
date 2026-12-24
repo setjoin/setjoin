@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
@@ -459,6 +462,104 @@ describe('admin feature registry UI', () => {
 
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/partially applied.*feature\.spf/));
 		expect(screen.getByRole('dialog', { name: 'Apply Enterprise preset?' })).toBeInTheDocument();
+	});
+
+	it('drops already-confirmed keys from the preset preview after a partial failure so retry never rewrites them', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener'
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				defaultEnabled: true
+			})
+		];
+		let spfAttempts = 0;
+		api.set.mockImplementation(async (key: string, enabled: boolean) => {
+			if (key === 'feature.spf' && spfAttempts === 0) {
+				spfAttempts += 1;
+				throw new Error('spf rejected');
+			}
+			rows = rows.map((row) =>
+				row.key === key
+					? { ...row, enabled, storedEnabled: enabled, gatewayEffective: enabled }
+					: row
+			);
+		});
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('button', { name: 'Enterprise' }));
+		const dialog = screen.getByRole('dialog', { name: 'Apply Enterprise preset?' });
+		await fillAuditReason();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (2 on, 0 off)' }));
+
+		await waitFor(() =>
+			expect(within(dialog).getByRole('alert')).toHaveTextContent(/partially applied.*feature\.spf/)
+		);
+		expect(api.set).toHaveBeenCalledTimes(2);
+		expect(api.set).toHaveBeenCalledWith('feature.imap', true, 'approved test change');
+		expect(api.set).toHaveBeenCalledWith('feature.spf', true, 'approved test change');
+		expect(within(dialog).getByText('Actions: Enable SPF')).toBeVisible();
+		expect(within(dialog).getByText('Will enable (1)')).toBeVisible();
+		expect(within(dialog).getByText('Unchanged (1)')).toBeVisible();
+		expect(within(dialog).getAllByText('IMAP')).toHaveLength(1);
+		expect(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' })).toBeEnabled();
+
+		api.set.mockClear();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (1 on, 0 off)' }));
+
+		await waitFor(() => expect(api.set).toHaveBeenCalledWith('feature.spf', true, 'approved test change'));
+		expect(api.set).toHaveBeenCalledTimes(1);
+		expect(api.set).not.toHaveBeenCalledWith('feature.imap', true, expect.anything());
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+	});
+
+	it('closes the preset dialog when reconciliation shows every target already applied', async () => {
+		rows = [
+			toggle({
+				key: 'feature.imap',
+				category: 'protocol',
+				description: 'IMAP listener'
+			}),
+			toggle({
+				key: 'feature.spf',
+				description: 'Sender policy checks',
+				defaultEnabled: true
+			})
+		];
+		api.set.mockImplementation(async (key: string, enabled: boolean) => {
+			rows = rows.map((row) =>
+				row.key === key
+					? { ...row, enabled, storedEnabled: enabled, gatewayEffective: enabled }
+					: row
+			);
+			if (key === 'feature.spf') throw new Error('response lost');
+		});
+		await renderConfigured();
+		await fireEvent.click(screen.getByRole('button', { name: 'Enterprise' }));
+		const dialog = screen.getByRole('dialog', { name: 'Apply Enterprise preset?' });
+		await fillAuditReason();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Apply (2 on, 0 off)' }));
+
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('gives the clickable feature label a 44px minimum touch target', async () => {
+		await renderConfigured();
+		const visibleName = screen.getByText('IMAP');
+		expect(visibleName.tagName).toBe('LABEL');
+		expect(visibleName).toHaveClass('sj-feature-label');
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), '+page.svelte'),
+			'utf-8'
+		);
+		const labelRule = src.match(/\.sj-feature-label\s*\{([^}]*)\}/s)?.[1] ?? '';
+		expect(labelRule).toMatch(/display:\s*inline-flex/);
+		expect(labelRule).toMatch(/align-items:\s*center/);
+		expect(labelRule).toMatch(/min-height:\s*var\(--touch-target-min\)/);
 	});
 
 	it('shows load failures and keeps controls disabled without permission', async () => {

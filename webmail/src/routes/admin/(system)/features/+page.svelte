@@ -247,10 +247,10 @@
 			featureDescription(row).toLowerCase().includes(query);
 	}
 
-	function presetPlan(name: string): PresetPlan {
+	function presetPlan(name: string, source: SwitchRow[] = toggles): PresetPlan {
 		const plan: PresetPlan = { changes: [], enable: [], disable: [], unchanged: [] };
 		for (const [key, enabled] of Object.entries(PRESETS[name] ?? {})) {
-			const row = toggles.find(candidate => candidate.key === key);
+			const row = source.find(candidate => candidate.key === key);
 			if (!row || row.category === 'unknown') continue;
 			const known = row as AdminSwitch;
 			const current = known.storedEnabled ?? known.defaultEnabled;
@@ -530,6 +530,15 @@
 			registry = fresh;
 			switchRevision += 1;
 			if (failed.length > 0) {
+				const remaining = presetPlan(name, fresh.rows);
+				if (remaining.changes.length === 0) {
+					presetTarget = '';
+					presetPreview = null;
+					showToast(t('admin.features.preset_success', { name }));
+					void restoreFocus();
+					return;
+				}
+				presetPreview = remaining;
 				presetError = t('admin.features.preset_partial', { name, keys: failed.join(', ') });
 				return;
 			}
@@ -1314,6 +1323,10 @@
 		min-width: 0;
 	}
 	.sj-feature-label {
+		display: inline-flex;
+		align-items: center;
+		min-height: var(--touch-target-min);
+		min-width: var(--touch-target-min);
 		font-size: var(--text-sm);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
