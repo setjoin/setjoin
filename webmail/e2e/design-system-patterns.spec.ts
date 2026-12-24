@@ -1988,18 +1988,37 @@ test.describe('Team actions (#901) @admin', () => {
 	test('a decision and an older poll cannot replace another approval draft', async ({ page, baseURL }) => {
 		await page.setViewportSize({ width: 1440, height: 900 });
 		await page.clock.install();
+		await page.addInitScript(() => {
+			const tracker = { started: 0, parsed: 0 };
+			(window as typeof window & { __approvalsReads?: typeof tracker }).__approvalsReads = tracker;
+			const originalFetch = window.fetch.bind(window);
+			window.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+				const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+				const approvals = new URL(url, location.href).pathname === '/api/me/approvals';
+				if (approvals) tracker.started += 1;
+				const response = await originalFetch(input, init);
+				if (approvals) {
+					const json = response.json.bind(response);
+					response.json = async () => {
+						const value = await json();
+						tracker.parsed += 1;
+						return value;
+					};
+				}
+				return response;
+			};
+		});
+		const reads = () => page.evaluate(() => {
+			const state = (window as typeof window & { __approvalsReads?: { started: number; parsed: number } }).__approvalsReads;
+			return state ? { started: state.started, parsed: state.parsed } : { started: 0, parsed: 0 };
+		});
 		const { initial, after } = teamRequests();
 		const command = Promise.withResolvers<void>();
 		const poll = Promise.withResolvers<void>();
 		const writes: unknown[] = [];
-		let holdPoll = false;
 		let done = false;
 		await teamPage(page, baseURL, 'approvals', async (method, path, body) => {
-			if (method === 'GET' && path === '/api/me/approvals') {
-				const json = done ? after : initial;
-				if (holdPoll) await poll.promise;
-				return { json };
-			}
+			if (method === 'GET' && path === '/api/me/approvals') return { json: done ? after : initial };
 			if (method === 'POST' && path === '/api/me/approvals/101/decide') {
 				writes.push(body);
 				await command.promise;
@@ -2010,17 +2029,34 @@ test.describe('Team actions (#901) @admin', () => {
 		});
 		const first = page.getByRole('option', { name: /First workshop/ });
 		const second = page.getByRole('option', { name: /Second workshop/ });
+		const pendingTab = page.getByRole('tab', { name: /Pending/ });
+		const railApprovals = page.getByRole('button', { name: /^Approvals/ });
 		await expect(page.getByRole('option')).toHaveCount(2);
+		await expect(pendingTab.locator('.tab__count')).toHaveText('2');
+		await expect(railApprovals).toHaveAccessibleName('Approvals, 2 pending');
+		await expect(railApprovals.locator('.sj-rail-badge')).toHaveText('2');
 		await expect(page.getByText('Self control')).toHaveCount(0);
 		const comment = page.getByRole('textbox', { name: 'Comment' });
 		await second.click();
 		await comment.fill('Keep the second draft');
 		await first.click();
 		await comment.fill('First decision');
-		holdPoll = true;
-		const old = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/me/approvals');
+		// Flush the initial lazy rail-badge probes before arming the stale poll gate.
+		await page.clock.runFor(2_000);
+		await expect.poll(async () => {
+			const state = await reads();
+			return state.parsed === state.started;
+		}).toBe(true);
+		const pollHeld = Promise.withResolvers<void>();
+		await page.route((url) => url.pathname === '/api/me/approvals', async (route) => {
+			if (route.request().method() !== 'GET') return route.fallback();
+			if (done) return route.fulfill({ json: after });
+			pollHeld.resolve();
+			await poll.promise;
+			return route.fulfill({ json: initial, headers: { 'x-approvals-stale': '1' } });
+		});
 		await page.clock.fastForward(60_000);
-		await old;
+		await pollHeld.promise;
 		const ack = page.waitForResponse((response) => response.url().endsWith('/api/me/approvals/101/decide'));
 		const approve = page.getByRole('button', { name: 'Approve: First workshop request' });
 		await approve.click();
@@ -2032,11 +2068,26 @@ test.describe('Team actions (#901) @admin', () => {
 		command.resolve();
 		expect((await ack).status()).toBe(200);
 		await expect(page.getByRole('status', { name: 'Request approved: First workshop request' })).toBeVisible();
-		const late = page.waitForResponse((response) => response.url().endsWith('/api/me/approvals'));
+		const staleReads = await reads();
+		const staleResponse = page.waitForResponse((response) =>
+			response.url().endsWith('/api/me/approvals') &&
+			response.headers()['x-approvals-stale'] === '1');
 		poll.resolve();
-		await late;
+		const response = await staleResponse;
+		expect(response.status()).toBe(200);
+		await response.finished();
+		// Wait for the page-side body parse and its follow-up microtasks/render
+		// before asserting the stale read was ignored.
+		await expect.poll(async () => {
+			const state = await reads();
+			return state.parsed >= staleReads.started;
+		}).toBe(true);
+		await page.evaluate(() => new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(() => resolve()))));
 		await expect(first).toHaveCount(0);
 		await expect(page.getByRole('option')).toHaveCount(1);
+		await expect(pendingTab.locator('.tab__count')).toHaveText('1');
+		await expect(railApprovals).toHaveAccessibleName('Approvals, 1 pending');
+		await expect(railApprovals.locator('.sj-rail-badge')).toHaveText('1');
 		await expect(comment).toHaveValue('Keep the second draft');
 		expect(writes).toEqual([{ decision: 'approve', comment: 'First decision' }]);
 	});
