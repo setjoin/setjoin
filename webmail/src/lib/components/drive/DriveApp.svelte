@@ -156,11 +156,17 @@
 			confirmedFolderTrail = [];
 			pendingFolderTarget = null;
 			folderNavError = '';
+			accessNode = null;
 			destroyTarget = null;
 			destroyError = '';
+			destroyBusy = false;
+			creatingFolder = false;
+			showNewFolderDialog = false;
+			newFolderError = '';
 		}
 		listingGen += 1;
 		const navListingGen = listingGen;
+		const navSpaceId = item.spaceId;
 		fileVersionGen += 1;
 		selectedFile = null;
 		versions = [];
@@ -187,6 +193,7 @@
 				if (found) await selectFile(found);
 			}
 		} catch (e) {
+			if (selectedSpaceId !== navSpaceId || listingGen !== navListingGen) return;
 			if (isUnauthorizedError(e)) handleSessionExpired();
 			else bannerError = driveErrorMessage(e);
 		}
@@ -301,6 +308,9 @@
 		destroyTarget = null;
 		destroyBusy = false;
 		destroyError = '';
+		creatingFolder = false;
+		showNewFolderDialog = false;
+		newFolderError = '';
 		trashedNoticeAction = false;
 		searchQuery = '';
 		driveSearch.clear();
@@ -793,12 +803,14 @@
 			trashedNoticeAction = true;
 			await loadListing();
 		} catch (e) {
+			if (selectedSpaceId !== targetSpaceId) return;
 			if (isUnauthorizedError(e)) {
 				handleSessionExpired();
 				return;
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
+				if (selectedSpaceId !== targetSpaceId || bannerError) return;
 				bannerError = t('drive.errors.unknownOutcome');
 				return;
 			}
@@ -815,12 +827,14 @@
 			trashedNoticeAction = false;
 			await loadListing();
 		} catch (e) {
+			if (selectedSpaceId !== targetSpaceId) return;
 			if (isUnauthorizedError(e)) {
 				handleSessionExpired();
 				return;
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
+				if (selectedSpaceId !== targetSpaceId || bannerError) return;
 				bannerError = t('drive.errors.unknownOutcome');
 				return;
 			}
@@ -851,18 +865,25 @@
 			destroyTarget = null;
 			await loadListing();
 		} catch (e) {
+			if (selectedSpaceId !== targetSpaceId) return;
 			if (isUnauthorizedError(e)) {
 				handleSessionExpired();
 				return;
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
+				if (selectedSpaceId !== targetSpaceId) return;
+				if (!listing.some((item) => item.id === target.id)) {
+					destroyTarget = null;
+					destroyError = '';
+					return;
+				}
 				destroyError = t('drive.errors.unknownOutcome');
 				return;
 			}
 			destroyError = driveErrorMessage(e);
 		} finally {
-			destroyBusy = false;
+			if (selectedSpaceId === targetSpaceId) destroyBusy = false;
 		}
 	}
 
@@ -906,6 +927,7 @@
 			newFolderError = '';
 			await loadListing();
 		} catch (e) {
+			if (selectedSpaceId !== targetSpaceId) return;
 			if (isUnauthorizedError(e)) {
 				showNewFolderDialog = false;
 				handleSessionExpired();
@@ -913,12 +935,13 @@
 			}
 			if (isUnknownOutcomeError(e)) {
 				await loadListing();
+				if (selectedSpaceId !== targetSpaceId) return;
 				newFolderError = t('drive.errors.unknownOutcome');
 				return;
 			}
 			newFolderError = driveErrorMessage(e);
 		} finally {
-			creatingFolder = false;
+			if (selectedSpaceId === targetSpaceId) creatingFolder = false;
 		}
 	}
 
