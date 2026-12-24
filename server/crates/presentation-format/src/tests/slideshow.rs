@@ -1,0 +1,1076 @@
+//! Slideshow state machine and dual-screen privacy isolation tests.
+//! Every audience frame emitted by every transition is scanned for the
+//! synthetic canary speaker notes.
+use std::time::Duration;
+
+use crate::tests::standard_deck;
+use crate::{
+    AudienceContent, AudienceDisplay, AudienceFrame, DisplayEvent, DisplayId, ExitReason,
+    FocusTarget, KeyboardCommand, OutputLayout, PresentationKey, PresenterDisplay, ShieldReason,
+    SlideId, SlideshowController, SlideshowDeck, SlideshowError, SlideshowPhase, SlideshowSlide,
+    SlideshowTransition,
+};
+
+const CANARY: &str = "SECRET-CANARY-NOTES-XYZ";
+const P: DisplayId = DisplayId(1);
+const A: DisplayId = DisplayId(2);
+const B: DisplayId = DisplayId(3);
+
+fn slide(id: u32, hidden: bool, title: &str) -> SlideshowSlide {
+    SlideshowSlide::new(
+        SlideId(id),
+        hidden,
+        vec![title.to_owned(), format!("public body {id}")],
+        format!("{CANARY}-{id}"),
+    )
+}
+
+/// 0 visible, 1 hidden, 2 hidden, 3 visible, 4 visible, 5 hidden.
+fn deck() -> SlideshowDeck {
+    SlideshowDeck::new(vec![
+        slide(256, false, "Slide 0"),
+        slide(257, true, "Slide 1"),
+        slide(258, true, "Slide 2"),
+        slide(259, false, "Slide 3"),
+        slide(260, false, "Slide 4"),
+        slide(261, true, "Slide 5"),
+    ])
+}
+
+fn new_controller() -> SlideshowController {
+    SlideshowController::new(deck(), FocusTarget::new("deck-launcher"))
+}
+
+fn assert_no_canary(frames: &[AudienceFrame]) {
+    for frame in frames {
+        let debug = format!("{frame:?}");
+        assert!(
+            !debug.contains(CANARY),
+            "speaker-notes canary leaked into an audience frame: {debug}"
+        );
+        assert!(
+            !debug.contains("SpeakerNotes"),
+            "audience frame exposes a notes field: {debug}"
+        );
+        if let AudienceContent::Slide(slide) = frame.content() {
+            for line in &slide.lines {
+                assert!(!line.contains(CANARY), "canary appeared in public lines");
+            }
+        }
+    }
+}
+
+fn assert_sequence_monotonic(transition: &SlideshowTransition) {
+    let mut last = 0u64;
+    for frame in &transition.audience_frames {
+        assert!(frame.sequence() > last, "audience frame sequence must rise");
+        last = frame.sequence();
+    }
+    for frame in &transition.presenter_frames {
+        assert!(
+            frame.sequence() > last,
+            "presenter frame sequence must rise"
+        );
+        last = frame.sequence();
+    }
+}
+
+fn setup_dual(controller: &mut SlideshowController) {
+    let attached = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: true,
+    });
+    assert!(attached.is_empty());
+    assert_eq!(attached.layout, OutputLayout::Inactive);
+    let attached = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: false,
+    });
+    assert!(attached.is_empty());
+    assert_eq!(attached.layout, OutputLayout::Inactive);
+}
+
+fn enter_dual(controller: &mut SlideshowController) -> SlideshowTransition {
+    setup_dual(controller);
+    controller.enter_fullscreen().expect("enter fullscreen")
+}
+
+#[test]
+fn deck_projects_snapshot_and_notes_are_bounds_checked() {
+    let document = standard_deck();
+    let snapshot = document.snapshot();
+    let mut deck = SlideshowDeck::from_snapshot(&snapshot);
+    assert_eq!(deck.len(), snapshot.slides.len());
+    assert!(!deck.is_empty());
+    for (index, slide) in snapshot.slides.iter().enumerate() {
+        let projected = deck.slide(index).expect("projected slide");
+        assert_eq!(projected.id, slide.id);
+        assert_eq!(projected.hidden, slide.hidden);
+        assert_eq!(projected.notes.as_str(), "");
+        assert!(projected.notes.is_empty());
+        assert!(!projected.lines.is_empty());
+    }
+    deck.set_speaker_notes(0, CANARY).expect("notes update");
+    assert_eq!(deck.slide(0).expect("slide").notes.as_str(), CANARY);
+    assert_eq!(
+        deck.set_speaker_notes(deck.len(), CANARY),
+        Err(SlideshowError::SlideIndexOutOfRange {
+            index: deck.len(),
+            slides: deck.len(),
+        })
+    );
+}
+
+#[test]
+fn enter_fullscreen_emits_typed_frames_and_captures_focus() {
+    let mut controller = new_controller();
+    let transition = enter_dual(&mut controller);
+    assert_eq!(transition.phase, SlideshowPhase::Fullscreen);
+    assert_eq!(
+        transition.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(transition.current_slide, Some(0));
+    assert!(transition.focus_restored.is_none());
+    assert!(transition.exit_reason.is_none());
+    assert_eq!(transition.audience_frames.len(), 1);
+    assert_eq!(transition.presenter_frames.len(), 1);
+
+    let audience_frame = &transition.audience_frames[0];
+    assert_eq!(audience_frame.destination(), AudienceDisplay::new(A));
+    let audience_slide = audience_frame.slide().expect("visible slide frame");
+    assert_eq!(audience_slide.index, 0);
+    assert_eq!(audience_slide.slide_id, SlideId(256));
+    assert_eq!(audience_slide.lines[0], "Slide 0");
+    assert_no_canary(&transition.audience_frames);
+    assert_sequence_monotonic(&transition);
+
+    let presenter_frame = &transition.presenter_frames[0];
+    assert_eq!(presenter_frame.destination(), PresenterDisplay::new(P));
+    assert_eq!(presenter_frame.current_slide().index, 0);
+    assert_eq!(
+        presenter_frame.speaker_notes().as_str(),
+        format!("{CANARY}-256")
+    );
+    assert!(format!("{presenter_frame:?}").contains(CANARY));
+    assert_eq!(
+        presenter_frame
+            .next_slide_preview()
+            .map(|preview| preview.index),
+        Some(3)
+    );
+    assert_eq!(presenter_frame.timer().elapsed(), Duration::ZERO);
+    assert!(presenter_frame.timer().is_running());
+    assert_eq!(presenter_frame.metadata().session_serial, 1);
+    assert!(presenter_frame.metadata().fullscreen);
+    assert_eq!(
+        presenter_frame.metadata().audience_display,
+        Some(AudienceDisplay::new(A))
+    );
+    assert!(presenter_frame.sequence() > audience_frame.sequence());
+
+    let focus = controller.focus_restoration();
+    assert_eq!(focus.captured, Some(FocusTarget::new("deck-launcher")));
+    assert!(focus.last_restored.is_none());
+    assert_eq!(
+        controller.enter_fullscreen(),
+        Err(SlideshowError::AlreadyPresenting)
+    );
+}
+
+#[test]
+fn next_and_previous_skip_hidden_slides_and_resolve_preview() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    assert_eq!(controller.next_preview_index(), Some(3));
+
+    let next = controller.next_slide().expect("next");
+    assert_eq!(next.current_slide, Some(3));
+    assert_eq!(next.audience_frames[0].slide().expect("slide").index, 3);
+    assert_eq!(
+        next.presenter_frames[0]
+            .next_slide_preview()
+            .map(|preview| preview.index),
+        Some(4)
+    );
+    assert_eq!(controller.next_preview_index(), Some(4));
+    assert_no_canary(&next.audience_frames);
+    assert_sequence_monotonic(&next);
+
+    let next = controller.next_slide().expect("next visible");
+    assert_eq!(next.current_slide, Some(4));
+    assert!(next.presenter_frames[0].next_slide_preview().is_none());
+    assert_eq!(controller.next_preview_index(), None);
+
+    let at_end = controller.next_slide().expect("next clamps");
+    assert!(at_end.is_empty());
+    assert_eq!(at_end.current_slide, Some(4));
+    assert_no_canary(&at_end.audience_frames);
+
+    let previous = controller.previous_slide().expect("previous");
+    assert_eq!(previous.current_slide, Some(3));
+    assert_eq!(previous.audience_frames[0].slide().expect("slide").index, 3);
+    assert_eq!(controller.next_preview_index(), Some(4));
+    assert_no_canary(&previous.audience_frames);
+
+    let previous = controller.previous_slide().expect("previous skips hidden");
+    assert_eq!(previous.current_slide, Some(0));
+    assert_eq!(previous.audience_frames[0].slide().expect("slide").index, 0);
+    assert_no_canary(&previous.audience_frames);
+
+    let at_start = controller.previous_slide().expect("previous clamps");
+    assert!(at_start.is_empty());
+    assert_eq!(at_start.current_slide, Some(0));
+}
+
+#[test]
+fn jump_to_is_bounds_checked_and_refuses_hidden_slides() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+
+    assert_eq!(
+        controller.jump_to(6),
+        Err(SlideshowError::SlideIndexOutOfRange {
+            index: 6,
+            slides: 6,
+        })
+    );
+    assert_eq!(
+        controller.jump_to(1),
+        Err(SlideshowError::SlideHidden { index: 1 })
+    );
+    assert_eq!(
+        controller.jump_to(2),
+        Err(SlideshowError::SlideHidden { index: 2 })
+    );
+    assert_eq!(
+        controller.jump_to(5),
+        Err(SlideshowError::SlideHidden { index: 5 })
+    );
+    assert_eq!(controller.current_index(), Some(0));
+
+    let jump = controller.jump_to(3).expect("visible jump");
+    assert_eq!(jump.current_slide, Some(3));
+    assert_eq!(jump.audience_frames[0].slide().expect("slide").index, 3);
+    assert_eq!(
+        jump.presenter_frames[0].speaker_notes().as_str(),
+        format!("{CANARY}-259")
+    );
+    assert_no_canary(&jump.audience_frames);
+
+    let same = controller.jump_to(3).expect("same-slide noop");
+    assert!(same.is_empty());
+    assert_eq!(same.current_slide, Some(3));
+
+    let first = controller.first_slide().expect("first visible");
+    assert_eq!(first.current_slide, Some(0));
+    assert_eq!(first.audience_frames[0].slide().expect("slide").index, 0);
+    let last = controller.last_slide().expect("last visible");
+    assert_eq!(last.current_slide, Some(4));
+    assert_eq!(last.audience_frames[0].slide().expect("slide").index, 4);
+    assert_no_canary(&last.audience_frames);
+
+    let mut idle = new_controller();
+    assert_eq!(idle.jump_to(0), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.next_slide(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.previous_slide(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.first_slide(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.last_slide(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.exit_fullscreen(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.pause_timer(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.resume_timer(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.toggle_timer(), Err(SlideshowError::NotPresenting));
+    assert_eq!(idle.reset_timer(), Err(SlideshowError::NotPresenting));
+}
+
+#[test]
+fn decks_without_visible_slides_refuse_fullscreen() {
+    let empty = SlideshowDeck::new(Vec::new());
+    let mut controller = SlideshowController::new(empty, FocusTarget::new("launcher"));
+    assert_eq!(
+        controller.enter_fullscreen(),
+        Err(SlideshowError::NoVisibleSlides)
+    );
+    assert!(!controller.is_presenting());
+
+    let hidden = SlideshowDeck::new(vec![
+        slide(256, true, "Hidden 0"),
+        slide(257, true, "Hidden 1"),
+    ]);
+    let mut controller = SlideshowController::new(hidden, FocusTarget::new("launcher"));
+    assert_eq!(
+        controller.enter_fullscreen(),
+        Err(SlideshowError::NoVisibleSlides)
+    );
+    assert!(!controller.is_presenting());
+}
+
+#[test]
+fn keyboard_keys_map_to_commands_and_drive_the_session() {
+    assert_eq!(
+        PresentationKey::F5.command(),
+        KeyboardCommand::EnterFullscreen
+    );
+    assert_eq!(PresentationKey::Escape.command(), KeyboardCommand::Escape);
+    assert_eq!(
+        PresentationKey::ArrowRight.command(),
+        KeyboardCommand::NextSlide
+    );
+    assert_eq!(
+        PresentationKey::ArrowLeft.command(),
+        KeyboardCommand::PreviousSlide
+    );
+    assert_eq!(PresentationKey::Space.command(), KeyboardCommand::NextSlide);
+    assert_eq!(
+        PresentationKey::PageDown.command(),
+        KeyboardCommand::NextSlide
+    );
+    assert_eq!(
+        PresentationKey::PageUp.command(),
+        KeyboardCommand::PreviousSlide
+    );
+    assert_eq!(PresentationKey::Home.command(), KeyboardCommand::FirstSlide);
+    assert_eq!(PresentationKey::End.command(), KeyboardCommand::LastSlide);
+    assert_eq!(
+        PresentationKey::P.command(),
+        KeyboardCommand::ToggleTimerPause
+    );
+    assert_eq!(PresentationKey::R.command(), KeyboardCommand::ResetTimer);
+
+    let mut controller = new_controller();
+    setup_dual(&mut controller);
+    let enter = controller
+        .handle_key(PresentationKey::F5)
+        .expect("F5 enters");
+    assert_eq!(enter.phase, SlideshowPhase::Fullscreen);
+    assert_eq!(enter.current_slide, Some(0));
+
+    let next = controller
+        .handle_key(PresentationKey::ArrowRight)
+        .expect("next");
+    assert_eq!(next.current_slide, Some(3));
+    let next = controller
+        .handle_key(PresentationKey::Space)
+        .expect("space next");
+    assert_eq!(next.current_slide, Some(4));
+    let previous = controller
+        .handle_key(PresentationKey::ArrowLeft)
+        .expect("left previous");
+    assert_eq!(previous.current_slide, Some(3));
+    let first = controller.handle_key(PresentationKey::Home).expect("home");
+    assert_eq!(first.current_slide, Some(0));
+    let last = controller.handle_key(PresentationKey::End).expect("end");
+    assert_eq!(last.current_slide, Some(4));
+    let previous = controller
+        .handle_key(PresentationKey::PageUp)
+        .expect("page up");
+    assert_eq!(previous.current_slide, Some(3));
+    let next = controller
+        .handle_key(PresentationKey::PageDown)
+        .expect("page down");
+    assert_eq!(next.current_slide, Some(4));
+
+    let paused = controller.handle_key(PresentationKey::P).expect("pause");
+    assert!(paused.timer.is_paused());
+    let ticked = controller.tick(Duration::from_secs(3));
+    assert_eq!(ticked.timer.elapsed(), Duration::ZERO);
+    assert!(ticked.presenter_frames.is_empty());
+    let resumed = controller.handle_key(PresentationKey::P).expect("resume");
+    assert!(resumed.timer.is_running());
+    let ticked = controller.tick(Duration::from_secs(2));
+    assert_eq!(ticked.timer.elapsed(), Duration::from_secs(2));
+    assert_eq!(ticked.presenter_frames.len(), 1);
+    assert_eq!(
+        ticked.presenter_frames[0].timer().elapsed(),
+        Duration::from_secs(2)
+    );
+    let reset = controller.handle_key(PresentationKey::R).expect("reset");
+    assert_eq!(reset.timer.elapsed(), Duration::ZERO);
+    assert_eq!(reset.presenter_frames.len(), 1);
+
+    let jump = controller
+        .handle_command(KeyboardCommand::JumpToSlide(3))
+        .expect("jump command");
+    assert_eq!(jump.current_slide, Some(3));
+    assert_eq!(
+        controller.handle_command(KeyboardCommand::JumpToSlide(9)),
+        Err(SlideshowError::SlideIndexOutOfRange {
+            index: 9,
+            slides: 6
+        })
+    );
+    assert_no_canary(&jump.audience_frames);
+
+    let escape = controller
+        .handle_key(PresentationKey::Escape)
+        .expect("escape exits");
+    assert_eq!(escape.phase, SlideshowPhase::Idle);
+    assert_eq!(escape.exit_reason, Some(ExitReason::Escape));
+    assert_eq!(
+        escape.focus_restored,
+        Some(FocusTarget::new("deck-launcher"))
+    );
+    assert_no_canary(&escape.audience_frames);
+    assert!(escape.audience_frames.iter().all(|frame| matches!(
+        frame.content(),
+        AudienceContent::Blank(ShieldReason::ExitedSlideshow)
+    )));
+    assert_eq!(
+        controller.handle_key(PresentationKey::Escape),
+        Err(SlideshowError::NotPresenting)
+    );
+}
+
+#[test]
+fn focus_restoration_tracks_exit_escape_and_cancel_once() {
+    let mut controller = new_controller();
+    setup_dual(&mut controller);
+    controller.set_focus_target(FocusTarget::new("first-launcher"));
+
+    let enter = controller.enter_fullscreen().expect("enter");
+    assert!(enter.focus_restored.is_none());
+    assert_eq!(
+        controller.focus_restoration().captured,
+        Some(FocusTarget::new("first-launcher"))
+    );
+    controller.set_focus_target(FocusTarget::new("second-launcher"));
+    let escape = controller
+        .handle_command(KeyboardCommand::Escape)
+        .expect("escape");
+    assert_eq!(escape.exit_reason, Some(ExitReason::Escape));
+    assert_eq!(
+        escape.focus_restored,
+        Some(FocusTarget::new("first-launcher"))
+    );
+    assert_eq!(
+        controller.focus_restoration().last_restored,
+        Some(FocusTarget::new("first-launcher"))
+    );
+    assert_eq!(controller.focus_restoration().captured, None);
+
+    let enter = controller.enter_fullscreen().expect("re-enter");
+    assert!(enter.focus_restored.is_none());
+    assert_eq!(
+        controller.focus_restoration().captured,
+        Some(FocusTarget::new("second-launcher"))
+    );
+    let cancelled = controller.cancel().expect("cancel");
+    assert_eq!(cancelled.exit_reason, Some(ExitReason::Cancelled));
+    assert_eq!(
+        cancelled.focus_restored,
+        Some(FocusTarget::new("second-launcher"))
+    );
+    assert_eq!(
+        controller.focus_restoration().last_restored,
+        Some(FocusTarget::new("second-launcher"))
+    );
+    assert_eq!(
+        controller.exit_fullscreen(),
+        Err(SlideshowError::NotPresenting)
+    );
+    assert_eq!(
+        controller.focus_restoration().last_restored,
+        Some(FocusTarget::new("second-launcher"))
+    );
+
+    let _ = controller.enter_fullscreen().expect("third enter");
+    let exited = controller
+        .handle_command(KeyboardCommand::Exit)
+        .expect("exit command");
+    assert_eq!(exited.exit_reason, Some(ExitReason::ExitRequested));
+    assert_eq!(
+        exited.focus_restored,
+        Some(FocusTarget::new("second-launcher"))
+    );
+}
+
+#[test]
+fn timer_elapsed_pause_resume_reset_and_new_session_reset() {
+    let mut controller = new_controller();
+    let enter = enter_dual(&mut controller);
+    assert_eq!(enter.timer.elapsed(), Duration::ZERO);
+    assert!(enter.timer.is_running());
+
+    let tick = controller.tick(Duration::from_millis(1500));
+    assert_eq!(tick.timer.elapsed(), Duration::from_millis(1500));
+    assert!(tick.timer.is_running());
+    assert_eq!(tick.presenter_frames.len(), 1);
+    assert_eq!(
+        tick.presenter_frames[0].timer().elapsed(),
+        Duration::from_millis(1500)
+    );
+    assert!(tick.audience_frames.is_empty());
+    assert_eq!(
+        tick.presenter_frames[0].speaker_notes().as_str(),
+        format!("{CANARY}-256")
+    );
+
+    let zero_tick = controller.tick(Duration::ZERO);
+    assert!(zero_tick.is_empty());
+
+    let paused = controller.pause_timer().expect("pause");
+    assert!(paused.timer.is_paused());
+    assert_eq!(paused.timer.elapsed(), Duration::from_millis(1500));
+    assert_eq!(paused.presenter_frames.len(), 1);
+    let stalled = controller.tick(Duration::from_secs(9));
+    assert_eq!(stalled.timer.elapsed(), Duration::from_millis(1500));
+    assert!(stalled.presenter_frames.is_empty());
+
+    let resumed = controller.resume_timer().expect("resume");
+    assert!(resumed.timer.is_running());
+    assert_eq!(resumed.presenter_frames.len(), 1);
+    let tick = controller.tick(Duration::from_millis(500));
+    assert_eq!(tick.timer.elapsed(), Duration::from_secs(2));
+
+    let toggled = controller.toggle_timer().expect("toggle");
+    assert!(toggled.timer.is_paused());
+    let toggled = controller.toggle_timer().expect("toggle back");
+    assert!(toggled.timer.is_running());
+
+    let reset = controller.reset_timer().expect("reset");
+    assert_eq!(reset.timer.elapsed(), Duration::ZERO);
+    assert!(reset.timer.is_running());
+    assert_eq!(reset.presenter_frames.len(), 1);
+    let reset_again = controller.reset_timer().expect("reset noop");
+    assert!(reset_again.presenter_frames.is_empty());
+
+    let _ = controller.tick(Duration::from_secs(4));
+    let exited = controller.exit_fullscreen().expect("exit");
+    assert!(exited.timer.is_paused());
+    assert_eq!(exited.timer.elapsed(), Duration::from_secs(4));
+    let reentered = controller.enter_fullscreen().expect("re-enter");
+    assert_eq!(reentered.timer.elapsed(), Duration::ZERO);
+    assert!(reentered.timer.is_running());
+    assert_eq!(reentered.presenter_frames[0].metadata().session_serial, 2);
+}
+
+#[test]
+fn single_screen_fallback_never_renders_presenter_view_on_audience_surface() {
+    let mut controller = new_controller();
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: true,
+    });
+    let enter = controller.enter_fullscreen().expect("enter single screen");
+    assert_eq!(
+        enter.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert_eq!(enter.audience_frames.len(), 1);
+    assert_eq!(
+        enter.audience_frames[0].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(enter.audience_frames[0].slide().expect("slide").index, 0);
+    assert!(enter.presenter_frames.is_empty());
+    assert_no_canary(&enter.audience_frames);
+
+    let next = controller.next_slide().expect("next single");
+    assert!(next.presenter_frames.is_empty());
+    assert_eq!(next.audience_frames[0].slide().expect("slide").index, 3);
+    assert_no_canary(&next.audience_frames);
+
+    let tick = controller.tick(Duration::from_secs(2));
+    assert_eq!(tick.timer.elapsed(), Duration::from_secs(2));
+    assert!(tick.audience_frames.is_empty());
+    assert!(tick.presenter_frames.is_empty());
+    let paused = controller.pause_timer().expect("pause single");
+    assert!(paused.presenter_frames.is_empty());
+
+    // Attaching the projector creates dual-screen output only after shielding
+    // the old single audience display and blanking the new audience display.
+    let attached = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: false,
+    });
+    assert_eq!(
+        attached.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(attached.audience_frames.len(), 3);
+    assert_eq!(
+        attached.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayAttached)
+    );
+    assert_eq!(
+        attached.audience_frames[0].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(
+        attached.audience_frames[1].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        attached.audience_frames[1].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(attached.audience_frames[2].slide().expect("slide").index, 3);
+    assert_eq!(
+        attached.audience_frames[2].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(attached.presenter_frames.len(), 1);
+    assert_eq!(
+        attached.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+    assert!(format!("{:?}", attached.presenter_frames[0]).contains(CANARY));
+    assert_no_canary(&attached.audience_frames);
+
+    // Detaching the projector returns to single screen. The old presenter
+    // display becomes the audience display, so it is blanked before the slide.
+    let detached = controller.handle_display_event(DisplayEvent::DisplayDetached { display: A });
+    assert_eq!(
+        detached.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert!(detached.presenter_frames.is_empty());
+    assert_eq!(
+        detached.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayDetached)
+    );
+    assert_eq!(
+        detached.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(
+        detached.audience_frames[1].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        detached.audience_frames[1].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(detached.audience_frames[2].slide().expect("slide").index, 3);
+    assert_eq!(
+        detached.audience_frames[2].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_no_canary(&detached.audience_frames);
+    assert_eq!(controller.output_layout(), detached.layout);
+}
+
+#[test]
+fn detaching_primary_shields_until_primary_swap_resolves() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    let detached = controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+    assert_eq!(
+        detached.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::MissingPrimary,
+        }
+    );
+    assert!(detached.presenter_frames.is_empty());
+    assert!(!detached.audience_frames.is_empty());
+    assert!(detached
+        .audience_frames
+        .iter()
+        .all(|frame| frame.is_blank()));
+    assert_eq!(
+        detached.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(
+        detached.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayDetached)
+    );
+    assert_no_canary(&detached.audience_frames);
+    assert!(!controller.display_topology().is_attached(P));
+    assert_eq!(controller.display_topology().primary_display(), None);
+
+    // Navigation while shielded changes internal position without rendering.
+    let hidden_next = controller.next_slide().expect("next while shielded");
+    assert_eq!(hidden_next.current_slide, Some(3));
+    assert!(hidden_next.is_empty());
+
+    let resolved =
+        controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: A });
+    assert_eq!(
+        resolved.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert!(resolved.presenter_frames.is_empty());
+    assert_eq!(
+        resolved.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        resolved.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(resolved.audience_frames[1].slide().expect("slide").index, 3);
+    assert_no_canary(&resolved.audience_frames);
+}
+
+#[test]
+fn primary_swap_shields_old_audience_and_old_presenter_before_rebinding() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    let swapped =
+        controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: A });
+    assert_eq!(
+        swapped.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(A),
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert_eq!(swapped.audience_frames.len(), 3);
+    assert_eq!(
+        swapped.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::PrimaryDisplaySwapped)
+    );
+    assert_eq!(
+        swapped.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(
+        swapped.audience_frames[1].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        swapped.audience_frames[1].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(
+        swapped.audience_frames[2].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(swapped.audience_frames[2].slide().expect("slide").index, 0);
+    assert_eq!(swapped.presenter_frames.len(), 1);
+    assert_eq!(
+        swapped.presenter_frames[0].destination(),
+        PresenterDisplay::new(A)
+    );
+    assert!(swapped.presenter_frames[0].sequence() > swapped.audience_frames[2].sequence());
+    // Old presenter display P receives a blank before its audience slide; notes
+    // remain only on the new presenter display A.
+    assert!(format!("{:?}", swapped.audience_frames[1]).contains("Blank"));
+    assert_no_canary(&swapped.audience_frames);
+    assert!(format!("{:?}", swapped.presenter_frames[0]).contains(CANARY));
+
+    let next = controller.next_slide().expect("next after swap");
+    assert_eq!(
+        next.audience_frames[0].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(next.audience_frames[0].slide().expect("slide").index, 3);
+    assert_eq!(
+        next.presenter_frames[0].destination(),
+        PresenterDisplay::new(A)
+    );
+    assert_no_canary(&next.audience_frames);
+}
+
+#[test]
+fn reconnect_after_detach_shields_then_rebind_and_ambiguity_shields_all() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    controller.handle_display_event(DisplayEvent::DisplayDetached { display: A });
+    let reconnected = controller.handle_display_event(DisplayEvent::DisplayReconnected {
+        display: A,
+        primary: false,
+    });
+    assert_eq!(
+        reconnected.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(
+        reconnected.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayReconnected)
+    );
+    assert_eq!(
+        reconnected.audience_frames[0].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_eq!(
+        reconnected.audience_frames[1].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        reconnected.audience_frames[1].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(reconnected.audience_frames.len(), 3);
+    assert_eq!(
+        reconnected.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+    assert_no_canary(&reconnected.audience_frames);
+
+    // Reconnecting an already-attached display is ambiguous: shield every
+    // attached display and emit no presenter frame until resolution.
+    let ambiguous = controller.handle_display_event(DisplayEvent::DisplayReconnected {
+        display: A,
+        primary: false,
+    });
+    assert_eq!(
+        ambiguous.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(ambiguous.presenter_frames.is_empty());
+    assert!(!ambiguous.audience_frames.is_empty());
+    assert!(ambiguous
+        .audience_frames
+        .iter()
+        .all(|frame| frame.is_blank()));
+    assert_eq!(
+        ambiguous.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayAmbiguity)
+    );
+    assert!(controller.display_topology().is_ambiguous_event());
+    assert_no_canary(&ambiguous.audience_frames);
+
+    let resolved =
+        controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: P });
+    assert_eq!(
+        resolved.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(
+        resolved.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert!(!controller.display_topology().is_ambiguous_event());
+    assert_no_canary(&resolved.audience_frames);
+}
+
+#[test]
+fn ambiguous_events_and_multiple_audience_displays_shield_only() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+
+    let conflict = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: B,
+        primary: true,
+    });
+    assert_eq!(
+        conflict.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(conflict.presenter_frames.is_empty());
+    assert!(conflict
+        .audience_frames
+        .iter()
+        .all(|frame| frame.is_blank()));
+    assert_eq!(
+        conflict.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayAmbiguity)
+    );
+    assert!(!controller.display_topology().is_attached(B));
+    assert_no_canary(&conflict.audience_frames);
+
+    // A valid event clears the ambiguous decoration and re-renders safely.
+    let resolved = controller.handle_display_event(DisplayEvent::DisplayDetached { display: A });
+    assert_eq!(
+        resolved.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert_no_canary(&resolved.audience_frames);
+
+    // Rebuild dual-screen and try unknown detach / swap / duplicate attach.
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: false,
+    });
+    for event in [
+        DisplayEvent::DisplayDetached {
+            display: DisplayId(99),
+        },
+        DisplayEvent::PrimaryDisplaySwapped {
+            new_primary: DisplayId(99),
+        },
+        DisplayEvent::DisplayAttached {
+            display: A,
+            primary: false,
+        },
+        DisplayEvent::DisplayAttached {
+            display: B,
+            primary: true,
+        },
+        DisplayEvent::DisplayReconnected {
+            display: B,
+            primary: true,
+        },
+    ] {
+        let shielded = controller.handle_display_event(event);
+        assert_eq!(
+            shielded.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            }
+        );
+        assert!(shielded.presenter_frames.is_empty());
+        assert!(shielded
+            .audience_frames
+            .iter()
+            .all(|frame| frame.is_blank()));
+        assert_no_canary(&shielded.audience_frames);
+        // Resolve with a valid event before the next ambiguity probe.
+        let _ =
+            controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: P });
+    }
+
+    // A third display makes audience selection ambiguous; every attached
+    // surface is blanked, including the newly attached one.
+    let multiple = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: B,
+        primary: false,
+    });
+    assert_eq!(
+        multiple.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::MultipleAudienceDisplays,
+        }
+    );
+    assert!(multiple.presenter_frames.is_empty());
+    assert!(multiple
+        .audience_frames
+        .iter()
+        .all(|frame| frame.is_blank()));
+    let destinations: Vec<DisplayId> = multiple
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&P));
+    assert!(destinations.contains(&A));
+    assert!(destinations.contains(&B));
+    assert_no_canary(&multiple.audience_frames);
+
+    let resolved = controller.handle_display_event(DisplayEvent::DisplayDetached { display: B });
+    assert_eq!(
+        resolved.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(
+        resolved.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_no_canary(&resolved.audience_frames);
+}
+
+#[test]
+fn zero_displays_shields_until_attach_and_exit_emits_audience_blank() {
+    let mut controller = new_controller();
+    let enter = controller
+        .enter_fullscreen()
+        .expect("enter without displays");
+    assert_eq!(
+        enter.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::NoDisplays,
+        }
+    );
+    assert!(enter.is_empty());
+    assert_eq!(enter.current_slide, Some(0));
+    assert!(controller.output_layout() != OutputLayout::Inactive);
+
+    let attached = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: true,
+    });
+    assert_eq!(
+        attached.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(P),
+        }
+    );
+    assert!(attached.presenter_frames.is_empty());
+    assert_eq!(
+        attached.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(attached.audience_frames[1].slide().expect("slide").index, 0);
+    assert_no_canary(&attached.audience_frames);
+
+    let exited = controller.exit_fullscreen().expect("exit");
+    assert_eq!(exited.layout, OutputLayout::Inactive);
+    assert_eq!(exited.phase, SlideshowPhase::Idle);
+    assert_eq!(exited.current_slide, None);
+    assert_eq!(exited.exit_reason, Some(ExitReason::ExitRequested));
+    assert!(exited.presenter_frames.is_empty());
+    assert_eq!(exited.audience_frames.len(), 1);
+    assert_eq!(
+        exited.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::ExitedSlideshow)
+    );
+    assert_eq!(
+        exited.audience_frames[0].destination(),
+        AudienceDisplay::new(P)
+    );
+    assert_no_canary(&exited.audience_frames);
+
+    // Idle display events still update topology but emit nothing.
+    let idle_attach = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: false,
+    });
+    assert!(idle_attach.is_empty());
+    assert_eq!(idle_attach.layout, OutputLayout::Inactive);
+    assert_eq!(
+        controller.display_topology().attached_displays(),
+        vec![P, A]
+    );
+}
+
+#[test]
+fn exit_from_shielded_topology_blanks_every_attached_display() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+    controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+    assert_eq!(
+        controller.output_layout(),
+        OutputLayout::Shielded {
+            reason: ShieldReason::MissingPrimary,
+        }
+    );
+
+    let exited = controller.exit_fullscreen().expect("exit shielded");
+    assert_eq!(exited.layout, OutputLayout::Inactive);
+    assert_eq!(exited.phase, SlideshowPhase::Idle);
+    assert_eq!(exited.exit_reason, Some(ExitReason::ExitRequested));
+    assert_eq!(
+        exited.focus_restored,
+        Some(FocusTarget::new("deck-launcher"))
+    );
+    assert_eq!(exited.audience_frames.len(), 1);
+    assert_eq!(
+        exited.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(
+        exited.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::ExitedSlideshow)
+    );
+    assert!(exited.presenter_frames.is_empty());
+    assert_no_canary(&exited.audience_frames);
+}

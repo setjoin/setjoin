@@ -1,14 +1,19 @@
 //! Deterministic property suites for untrusted PPTX input and edit history.
 //! Fixed seed, 256 cases, no failure-persistence files.
+use std::time::Duration;
+
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
 use crate::tests::fixture::Fixture;
 use crate::tests::{entries_of, sha256, stable};
 use crate::{
-    open, EditError, ObjectId, OpenOutcome, PlaceholderKind, PlaceholderRef, PresentationDocument,
-    SlideId,
+    open, AudienceContent, DisplayEvent, DisplayId, EditError, FocusTarget, ObjectId, OpenOutcome,
+    OutputLayout, PlaceholderKind, PlaceholderRef, PresentationDocument, SlideId,
+    SlideshowController, SlideshowDeck, SlideshowSlide, SlideshowTransition,
 };
+
+const SLIDESHOW_CANARY: &str = "SECRET-CANARY-NOTES-XYZ";
 
 fn config() -> ProptestConfig {
     ProptestConfig {
@@ -74,6 +79,70 @@ fn op() -> impl Strategy<Value = Op> {
                 text: chars.into_iter().collect(),
             }),
     ]
+}
+
+#[derive(Debug, Clone)]
+enum SlideshowOp {
+    Enter,
+    Exit,
+    Escape,
+    Cancel,
+    Next,
+    Previous,
+    First,
+    Last,
+    Jump(u8),
+    PauseTimer,
+    ResumeTimer,
+    ToggleTimer,
+    ResetTimer,
+    Tick(u64),
+    Attach { display: u8, primary: bool },
+    Detach { display: u8 },
+    Swap { display: u8 },
+    Reconnect { display: u8, primary: bool },
+}
+
+fn slideshow_op() -> impl Strategy<Value = SlideshowOp> {
+    prop_oneof![
+        Just(SlideshowOp::Enter),
+        Just(SlideshowOp::Exit),
+        Just(SlideshowOp::Escape),
+        Just(SlideshowOp::Cancel),
+        Just(SlideshowOp::Next),
+        Just(SlideshowOp::Previous),
+        Just(SlideshowOp::First),
+        Just(SlideshowOp::Last),
+        (0u8..10).prop_map(SlideshowOp::Jump),
+        Just(SlideshowOp::PauseTimer),
+        Just(SlideshowOp::ResumeTimer),
+        Just(SlideshowOp::ToggleTimer),
+        Just(SlideshowOp::ResetTimer),
+        (0u64..5_000).prop_map(SlideshowOp::Tick),
+        (0u8..4, any::<bool>())
+            .prop_map(|(display, primary)| SlideshowOp::Attach { display, primary }),
+        (0u8..4).prop_map(|display| SlideshowOp::Detach { display }),
+        (0u8..4).prop_map(|display| SlideshowOp::Swap { display }),
+        (0u8..4, any::<bool>())
+            .prop_map(|(display, primary)| SlideshowOp::Reconnect { display, primary }),
+    ]
+}
+
+fn slideshow_deck() -> SlideshowDeck {
+    let hidden = [false, true, false, true, false, false];
+    let slides = hidden
+        .into_iter()
+        .enumerate()
+        .map(|(index, hidden)| {
+            SlideshowSlide::new(
+                SlideId(256 + index as u32),
+                hidden,
+                vec![format!("public line {index}")],
+                format!("{SLIDESHOW_CANARY}-{index}"),
+            )
+        })
+        .collect();
+    SlideshowDeck::new(slides)
 }
 
 proptest! {
@@ -271,5 +340,147 @@ proptest! {
         prop_assert_eq!(stable(deck.snapshot()), final_snapshot);
         prop_assert_eq!(entries_of(&deck), final_entries);
         prop_assert!(deck.validate().is_ok());
+    }
+
+    #[test]
+    fn slideshow_command_and_display_event_sequences_never_leak_notes(
+        ops in proptest::collection::vec(slideshow_op(), 0..48)
+    ) {
+        let mut controller = SlideshowController::new(
+            slideshow_deck(),
+            FocusTarget::new("proptest-launcher"),
+        );
+        for operation in ops {
+            let was_presenting = controller.is_presenting();
+            let is_display_event = matches!(
+                operation,
+                SlideshowOp::Attach { .. }
+                    | SlideshowOp::Detach { .. }
+                    | SlideshowOp::Swap { .. }
+                    | SlideshowOp::Reconnect { .. }
+            );
+            let transition: Option<SlideshowTransition> = match operation {
+                SlideshowOp::Enter => controller.enter_fullscreen().ok(),
+                SlideshowOp::Exit => controller.exit_fullscreen().ok(),
+                SlideshowOp::Escape => controller
+                    .handle_command(crate::KeyboardCommand::Escape)
+                    .ok(),
+                SlideshowOp::Cancel => controller.cancel().ok(),
+                SlideshowOp::Next => controller.next_slide().ok(),
+                SlideshowOp::Previous => controller.previous_slide().ok(),
+                SlideshowOp::First => controller.first_slide().ok(),
+                SlideshowOp::Last => controller.last_slide().ok(),
+                SlideshowOp::Jump(index) => controller.jump_to(usize::from(index)).ok(),
+                SlideshowOp::PauseTimer => controller.pause_timer().ok(),
+                SlideshowOp::ResumeTimer => controller.resume_timer().ok(),
+                SlideshowOp::ToggleTimer => controller.toggle_timer().ok(),
+                SlideshowOp::ResetTimer => controller.reset_timer().ok(),
+                SlideshowOp::Tick(millis) => {
+                    Some(controller.tick(Duration::from_millis(millis)))
+                }
+                SlideshowOp::Attach { display, primary } => {
+                    Some(controller.handle_display_event(DisplayEvent::DisplayAttached {
+                        display: DisplayId(u64::from(display)),
+                        primary,
+                    }))
+                }
+                SlideshowOp::Detach { display } => {
+                    Some(controller.handle_display_event(DisplayEvent::DisplayDetached {
+                        display: DisplayId(u64::from(display)),
+                    }))
+                }
+                SlideshowOp::Swap { display } => Some(controller.handle_display_event(
+                    DisplayEvent::PrimaryDisplaySwapped {
+                        new_primary: DisplayId(u64::from(display)),
+                    },
+                )),
+                SlideshowOp::Reconnect { display, primary } => Some(
+                    controller.handle_display_event(DisplayEvent::DisplayReconnected {
+                        display: DisplayId(u64::from(display)),
+                        primary,
+                    }),
+                ),
+            };
+            let Some(transition) = transition else {
+                prop_assert!(!is_display_event);
+                continue;
+            };
+
+            for frame in &transition.audience_frames {
+                let debug = format!("{frame:?}");
+                prop_assert!(
+                    !debug.contains(SLIDESHOW_CANARY),
+                    "canary leaked into an audience frame: {}",
+                    debug
+                );
+                prop_assert!(!debug.contains("SpeakerNotes"));
+                if let AudienceContent::Slide(slide) = frame.content() {
+                    for line in &slide.lines {
+                        prop_assert!(!line.contains(SLIDESHOW_CANARY));
+                    }
+                }
+            }
+
+            match &transition.layout {
+                OutputLayout::Inactive => {
+                    prop_assert!(transition.audience_frames.iter().all(|frame| frame.is_blank()));
+                    prop_assert!(transition.presenter_frames.is_empty());
+                }
+                OutputLayout::DualScreen {
+                    presenter,
+                    audience,
+                } => {
+                    prop_assert_ne!(presenter.id(), audience.id());
+                    for frame in &transition.audience_frames {
+                        if frame.slide().is_some() {
+                            prop_assert_eq!(frame.destination().id(), audience.id());
+                        }
+                    }
+                    for frame in &transition.presenter_frames {
+                        prop_assert_eq!(frame.destination().id(), presenter.id());
+                        let presenter_debug = format!("{frame:?}");
+                        prop_assert!(presenter_debug.contains(SLIDESHOW_CANARY));
+                        if let Some(index) = transition.current_slide {
+                            prop_assert_eq!(frame.current_slide().index, index);
+                        }
+                    }
+                }
+                OutputLayout::SingleScreenAudienceOnly { audience } => {
+                    prop_assert!(transition.presenter_frames.is_empty());
+                    for frame in &transition.audience_frames {
+                        if frame.slide().is_some() {
+                            prop_assert_eq!(frame.destination().id(), audience.id());
+                        }
+                    }
+                }
+                OutputLayout::Shielded { .. } => {
+                    prop_assert!(transition.presenter_frames.is_empty());
+                    prop_assert!(transition
+                        .audience_frames
+                        .iter()
+                        .all(|frame| frame.is_blank()));
+                }
+            }
+
+            if is_display_event && was_presenting {
+                if let Some(first) = transition.audience_frames.first() {
+                    prop_assert!(
+                        first.is_blank(),
+                        "display topology event must blank audience output first"
+                    );
+                }
+            }
+
+            if let Some(index) = controller.current_index() {
+                prop_assert!(controller.is_presenting());
+                let slide = controller
+                    .deck()
+                    .slide(index)
+                    .ok_or_else(|| TestCaseError::fail("current slide index out of range"))?;
+                prop_assert!(!slide.hidden, "current slide must never be hidden");
+            } else {
+                prop_assert!(!controller.is_presenting());
+            }
+        }
     }
 }

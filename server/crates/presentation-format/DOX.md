@@ -11,8 +11,11 @@ migration, runtime, network or file-system dependency and is not wired into
 
 Candidate narrow slice only. Synthetic fixtures and unit/property tests pass;
 the issue's native PowerPoint LTSC 2024 re-open, round-trip, playback, timing,
-media and dual-screen acceptance remains **未验 / NOT RUN**. The whole ticket is
-not complete and no deployment or rollout decision is made here.
+media and real dual-monitor window-system acceptance remains **未验 / NOT RUN**.
+The pure slideshow controller and its privacy state machine are implemented and
+unit/property tested below, but no native PowerPoint or Windows display-topology
+integration is wired into this crate. The whole ticket is not complete and no
+deployment or rollout decision is made here.
 
 ## Editable slice
 
@@ -138,6 +141,52 @@ partial write.
   are preserved verbatim and its slide counts are not refreshed; it is not part
   of the acceptance evidence.
 
+## Slideshow controller and dual-screen privacy (#1034)
+
+`SlideshowController` is a pure, deterministic session state machine over a
+`SlideshowDeck` (slides with stable `SlideId`, hidden flag, public lines and
+`SpeakerNotes`). `SlideshowDeck::from_snapshot` projects a
+`PresentationSnapshot`; notes default to empty because notes parts remain
+read-only in the PPTX slice and are supplied by the caller.
+
+- **Session and navigation.** `enter_fullscreen` starts at the first visible
+  slide, resets the presenter timer and captures a `FocusTarget`; `exit_fullscreen`,
+  `cancel` and Escape restore that capture exactly once and record the exit
+  reason. `next_slide`/`previous_slide` skip hidden slides and clamp at the
+  ends. `jump_to(index)` is bounds-checked and refuses hidden targets with
+  `SlideHidden`; `first_slide`/`last_slide` resolve visible edges. Refused
+  commands mutate nothing and emit no frames. `KeyboardCommand` and
+  `PresentationKey` map F5, Escape, arrows, Space, PageUp/PageDown, Home/End,
+  P (timer pause/resume) and R (timer reset); `JumpToSlide` is explicit.
+- **Presenter timer and preview.** `PresenterTimer` tracks elapsed time through
+  explicit `tick` calls, `pause_timer`/`resume_timer`/`toggle_timer` and
+  `reset_timer`; elapsed time saturates instead of overflowing, pauses stop
+  accumulation, and a new fullscreen session resets to zero running. The
+  presenter frame and `next_preview_index` resolve the next visible slide
+  while skipping hidden slides.
+- **Typed frames.** `AudienceFrame` contains only an `AudienceDisplay`
+  destination, a monotonic sequence and `AudienceContent` (`Blank(reason)` or
+  public `AudienceSlide` lines); its field list structurally cannot carry
+  speaker notes, presenter timer, next-slide preview or presenter metadata.
+  `PresenterFrame` carries the current public slide plus `SpeakerNotes`,
+  `SlidePreview`, `PresenterTimer` and presenter-only metadata, and is
+  addressed to a distinct `PresenterDisplay` type. No presenter frame is
+  emitted while shielded or on the single-screen fallback.
+- **Fail-closed topology.** `DisplayAttached`, `DisplayDetached`,
+  `PrimaryDisplaySwapped` and `DisplayReconnected` are all boundary events.
+  For every such event while presenting, the emitted audience frame stream
+  starts with a blank/shield frame to the previously bound audience display;
+  a newly selected audience display is likewise blanked before it receives a
+  slide. Ambiguous events (duplicate attach/reconnect, conflicting primary,
+  unknown detach/swap) and incomplete topologies (no displays, missing
+  primary, multiple audience candidates) enter `OutputLayout::Shielded`:
+  every attached display receives a blank audience frame and no presenter
+  frame is emitted until a later valid event resolves the topology. A single
+  attached primary display uses `SingleScreenAudienceOnly` (audience output
+  only, never presenter view on that display); attaching or detaching the
+  second display blanks the old and new destinations in order before
+  rebinding.
+
 ## Verification
 
 ```powershell
@@ -160,7 +209,17 @@ read-only gates. `src/proptest_test.rs` adds deterministic proptest suites (256
 cases each, fixed seed, no persistence): arbitrary bytes never panic and keep
 the original when read-only; random single-text edits round-trip or change
 nothing; random mixed-run edits round-trip or change nothing; random edit
-sequences save/reopen and undo/redo every revision. Setting
+sequences save/reopen and undo/redo every revision; and arbitrary slideshow
+command/display-event sequences assert that the synthetic canary speaker notes
+`SECRET-CANARY-NOTES-XYZ` are absent from every `AudienceFrame`, that display
+events blank audience output first, that slide frames never target the
+presenter display, and that single-screen/shielded output never carries a
+presenter frame. `src/tests/slideshow.rs` covers fullscreen enter/exit,
+hidden-skip next/previous, bounds-checked jump, keyboard mapping, focus
+restoration on exit/escape/cancel, timer elapsed/paused/reset, preview
+resolution, single-screen fallback and display attach/detach/primary-swap/
+reconnect/ambiguity transitions, scanning every emitted audience frame for the
+canary. Setting
 `SETJOIN_PPTX_EVIDENCE_DIR` makes the test suite write `fixture-original.pptx`,
 `edited-slice.pptx`, `placeholder-original.pptx` and `placeholder-edited.pptx`
 for external inspection.
@@ -177,8 +236,11 @@ structural validity; it does not qualify native PowerPoint.
 ## Out of scope / not yet verified
 
 - Native PowerPoint LTSC 2024 open, edit, save and re-open; dual-screen
-  playback, timings, transitions, embedded media, animations and presenter
-  privacy. **未验** (no authorization in this slice).
+  playback on real Windows monitors, timings, transitions, embedded media,
+  animations and window-system presenter privacy. The pure fail-closed
+  controller is unit/property tested, but no native display integration or
+  PowerPoint LTSC 2024 hardware evidence exists. **未验** (no authorization in
+  this slice).
 - Real user files, legacy `.ppt`, encrypted-protected packages, macro-enabled
   documents, notes/comments, embedded objects, charts, pictures, tables,
   groups, SmartArt, fonts, non-text placeholders, layout/master editing,

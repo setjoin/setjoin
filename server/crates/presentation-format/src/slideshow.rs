@@ -1,0 +1,1271 @@
+//! Pure slideshow session state machine and fail-closed dual-screen output
+//! separation for [#1034](https://github.com/setjoin/setjoin/issues/1034).
+//!
+//! This module has no runtime, window-system, timer-thread or file-system
+//! dependency. A caller drives it with keyboard commands, display topology
+//! events and explicit clock ticks, then forwards the emitted typed frames to
+//! its surfaces.
+//!
+//! # Privacy invariant
+//!
+//! [`AudienceFrame`] structurally contains only a destination display, a
+//! monotonic frame sequence and [`AudienceContent`] (blank/shield or public
+//! [`AudienceSlide`] lines). It has no field for speaker notes, presenter
+//! timer, next-slide preview or private presenter metadata; those live only on
+//! [`PresenterFrame`].
+//!
+//! Every display topology event ([`DisplayEvent::DisplayAttached`],
+//! [`DisplayEvent::DisplayDetached`],
+//! [`DisplayEvent::PrimaryDisplaySwapped`],
+//! [`DisplayEvent::DisplayReconnected`]) emits a blank/shield
+//! [`AudienceFrame`] to the previously bound audience destination *before* any
+//! rebind, and blank frames to newly selected destinations before any slide
+//! content. Ambiguous or incomplete topologies ([`OutputLayout::Shielded`])
+//! emit blank audience frames only and no presenter frame until a later valid
+//! topology event resolves them.
+//!
+//! A single attached primary display falls back to audience-only rendering
+//! ([`OutputLayout::SingleScreenAudienceOnly`]): the controller never emits a
+//! [`PresenterFrame`] for that surface.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::time::Duration;
+
+use crate::model::{PresentationSnapshot, SlideId};
+
+/// Speaker notes attached to a slide. The wrapper keeps private text on the
+/// presenter side of the frame boundary: no [`AudienceFrame`] field accepts a
+/// `SpeakerNotes`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpeakerNotes(String);
+
+impl SpeakerNotes {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for SpeakerNotes {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl From<String> for SpeakerNotes {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for SpeakerNotes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// One slideshow slide: stable `SlideId`, hidden flag, public visible lines and
+/// presenter-only speaker notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideshowSlide {
+    pub id: SlideId,
+    pub hidden: bool,
+    /// Public lines rendered on the audience surface.
+    pub lines: Vec<String>,
+    /// Presenter-only speaker notes; never rendered into an [`AudienceFrame`].
+    pub notes: SpeakerNotes,
+}
+
+impl SlideshowSlide {
+    pub fn new(
+        id: SlideId,
+        hidden: bool,
+        lines: Vec<String>,
+        notes: impl Into<SpeakerNotes>,
+    ) -> Self {
+        Self {
+            id,
+            hidden,
+            lines,
+            notes: notes.into(),
+        }
+    }
+}
+
+/// Immutable deck handed to [`SlideshowController`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SlideshowDeck {
+    slides: Vec<SlideshowSlide>,
+}
+
+impl SlideshowDeck {
+    pub fn new(slides: Vec<SlideshowSlide>) -> Self {
+        Self { slides }
+    }
+
+    /// Project a presentation snapshot into a deck. Public slide text is
+    /// collected from shape paragraphs; speaker notes default to empty because
+    /// the admitted `.pptx` slice does not read notes parts.
+    pub fn from_snapshot(snapshot: &PresentationSnapshot) -> Self {
+        let slides = snapshot
+            .slides
+            .iter()
+            .map(|slide| {
+                let mut lines = Vec::new();
+                for shape in &slide.shapes {
+                    for paragraph in &shape.paragraphs {
+                        lines.push(paragraph.text.clone());
+                    }
+                }
+                SlideshowSlide {
+                    id: slide.id,
+                    hidden: slide.hidden,
+                    lines,
+                    notes: SpeakerNotes::default(),
+                }
+            })
+            .collect();
+        Self { slides }
+    }
+
+    pub fn slides(&self) -> &[SlideshowSlide] {
+        &self.slides
+    }
+
+    pub fn len(&self) -> usize {
+        self.slides.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slides.is_empty()
+    }
+
+    pub fn slide(&self, index: usize) -> Option<&SlideshowSlide> {
+        self.slides.get(index)
+    }
+
+    pub fn set_speaker_notes(
+        &mut self,
+        index: usize,
+        notes: impl Into<SpeakerNotes>,
+    ) -> Result<(), SlideshowError> {
+        let Some(slide) = self.slides.get_mut(index) else {
+            return Err(SlideshowError::SlideIndexOutOfRange {
+                index,
+                slides: self.slides.len(),
+            });
+        };
+        slide.notes = notes.into();
+        Ok(())
+    }
+
+    fn first_visible(&self) -> Option<usize> {
+        self.slides.iter().position(|slide| !slide.hidden)
+    }
+
+    fn last_visible(&self) -> Option<usize> {
+        self.slides.iter().rposition(|slide| !slide.hidden)
+    }
+
+    fn next_visible_after(&self, index: usize) -> Option<usize> {
+        let start = index.saturating_add(1);
+        self.slides
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find_map(|(candidate, slide)| (!slide.hidden).then_some(candidate))
+    }
+
+    fn previous_visible_before(&self, index: usize) -> Option<usize> {
+        let end = index.min(self.slides.len());
+        self.slides
+            .get(..end)?
+            .iter()
+            .rposition(|slide| !slide.hidden)
+    }
+}
+
+/// Machine-stable slideshow refusal. A refused command never mutates the
+/// session or emits frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlideshowError {
+    NotPresenting,
+    AlreadyPresenting,
+    NoVisibleSlides,
+    SlideIndexOutOfRange { index: usize, slides: usize },
+    SlideHidden { index: usize },
+}
+
+impl fmt::Display for SlideshowError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPresenting => formatter.write_str("no fullscreen slideshow is active"),
+            Self::AlreadyPresenting => {
+                formatter.write_str("a fullscreen slideshow is already active")
+            }
+            Self::NoVisibleSlides => formatter.write_str("the deck has no visible slides"),
+            Self::SlideIndexOutOfRange { index, slides } => {
+                write!(
+                    formatter,
+                    "slide index {index} is out of range ({slides} slides)"
+                )
+            }
+            Self::SlideHidden { index } => {
+                write!(
+                    formatter,
+                    "slide index {index} is hidden and cannot be shown"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SlideshowError {}
+
+/// Opaque caller focus handle captured on fullscreen entry and returned on
+/// exit, escape or cancel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FocusTarget(String);
+
+impl FocusTarget {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Observable focus capture/restoration state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusRestoration {
+    pub captured: Option<FocusTarget>,
+    pub last_restored: Option<FocusTarget>,
+}
+
+/// Stable display identity from the platform topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DisplayId(pub u64);
+
+impl DisplayId {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for DisplayId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// Destination of an [`AudienceFrame`]. Distinct from [`PresenterDisplay`] so
+/// a presenter frame cannot be routed to an audience surface by type confusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AudienceDisplay(DisplayId);
+
+impl AudienceDisplay {
+    pub const fn new(display: DisplayId) -> Self {
+        Self(display)
+    }
+
+    pub const fn id(self) -> DisplayId {
+        self.0
+    }
+}
+
+/// Destination of a [`PresenterFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PresenterDisplay(DisplayId);
+
+impl PresenterDisplay {
+    pub const fn new(display: DisplayId) -> Self {
+        Self(display)
+    }
+
+    pub const fn id(self) -> DisplayId {
+        self.0
+    }
+}
+
+/// Platform display topology event. Every event is a fail-closed boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayEvent {
+    DisplayAttached { display: DisplayId, primary: bool },
+    DisplayDetached { display: DisplayId },
+    PrimaryDisplaySwapped { new_primary: DisplayId },
+    DisplayReconnected { display: DisplayId, primary: bool },
+}
+
+impl DisplayEvent {
+    pub const fn shield_reason(self) -> ShieldReason {
+        match self {
+            Self::DisplayAttached { .. } => ShieldReason::DisplayAttached,
+            Self::DisplayDetached { .. } => ShieldReason::DisplayDetached,
+            Self::PrimaryDisplaySwapped { .. } => ShieldReason::PrimaryDisplaySwapped,
+            Self::DisplayReconnected { .. } => ShieldReason::DisplayReconnected,
+        }
+    }
+}
+
+/// Why an audience surface is blank or shielded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShieldReason {
+    DisplayAttached,
+    DisplayDetached,
+    PrimaryDisplaySwapped,
+    DisplayReconnected,
+    DisplayRebind,
+    DisplayAmbiguity,
+    NoDisplays,
+    MissingPrimary,
+    MultipleAudienceDisplays,
+    ExitedSlideshow,
+}
+
+/// Observed display topology. Contradictory events are refused and leave the
+/// topology in an ambiguous shielded state until the next valid event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisplayTopology {
+    displays: BTreeSet<DisplayId>,
+    primary: Option<DisplayId>,
+    ambiguous_event: bool,
+}
+
+impl DisplayTopology {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn attached_displays(&self) -> Vec<DisplayId> {
+        self.displays.iter().copied().collect()
+    }
+
+    pub fn primary_display(&self) -> Option<DisplayId> {
+        self.primary
+    }
+
+    pub fn is_attached(&self, display: DisplayId) -> bool {
+        self.displays.contains(&display)
+    }
+
+    pub fn is_ambiguous_event(&self) -> bool {
+        self.ambiguous_event
+    }
+
+    fn apply(&mut self, event: DisplayEvent) -> bool {
+        let valid = match event {
+            DisplayEvent::DisplayAttached { display, primary }
+            | DisplayEvent::DisplayReconnected { display, primary } => {
+                if self.displays.contains(&display) || (primary && self.primary.is_some()) {
+                    false
+                } else {
+                    self.displays.insert(display);
+                    if primary {
+                        self.primary = Some(display);
+                    }
+                    true
+                }
+            }
+            DisplayEvent::DisplayDetached { display } => {
+                if self.displays.remove(&display) {
+                    if self.primary == Some(display) {
+                        self.primary = None;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            DisplayEvent::PrimaryDisplaySwapped { new_primary } => {
+                if self.displays.contains(&new_primary) {
+                    self.primary = Some(new_primary);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        self.ambiguous_event = !valid;
+        valid
+    }
+
+    fn layout(&self) -> OutputLayout {
+        if self.ambiguous_event {
+            return OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            };
+        }
+        match self.displays.len() {
+            0 => OutputLayout::Shielded {
+                reason: ShieldReason::NoDisplays,
+            },
+            1 => {
+                let Some(display) = self.displays.iter().next().copied() else {
+                    return OutputLayout::Shielded {
+                        reason: ShieldReason::NoDisplays,
+                    };
+                };
+                if self.primary == Some(display) {
+                    OutputLayout::SingleScreenAudienceOnly {
+                        audience: AudienceDisplay::new(display),
+                    }
+                } else {
+                    OutputLayout::Shielded {
+                        reason: ShieldReason::MissingPrimary,
+                    }
+                }
+            }
+            _ => {
+                let Some(primary) = self.primary else {
+                    return OutputLayout::Shielded {
+                        reason: ShieldReason::MissingPrimary,
+                    };
+                };
+                if !self.displays.contains(&primary) {
+                    return OutputLayout::Shielded {
+                        reason: ShieldReason::MissingPrimary,
+                    };
+                }
+                let mut others = self.displays.iter().copied().filter(|id| *id != primary);
+                let Some(audience) = others.next() else {
+                    return OutputLayout::Shielded {
+                        reason: ShieldReason::MissingPrimary,
+                    };
+                };
+                if others.next().is_some() {
+                    OutputLayout::Shielded {
+                        reason: ShieldReason::MultipleAudienceDisplays,
+                    }
+                } else {
+                    OutputLayout::DualScreen {
+                        presenter: PresenterDisplay::new(primary),
+                        audience: AudienceDisplay::new(audience),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Output routing implied by the current topology and phase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputLayout {
+    Inactive,
+    /// Primary display presents; the single non-primary display is audience.
+    DualScreen {
+        presenter: PresenterDisplay,
+        audience: AudienceDisplay,
+    },
+    /// Single-display fallback: audience-only fullscreen on the sole primary
+    /// display. No presenter frame is emitted for this surface.
+    SingleScreenAudienceOnly {
+        audience: AudienceDisplay,
+    },
+    /// Detection is incomplete, ambiguous, or shielded: audience surfaces get
+    /// blank frames only and no presenter frame is emitted.
+    Shielded {
+        reason: ShieldReason,
+    },
+}
+
+/// Public slide payload shared by audience and presenter frames. It contains
+/// only identity and public visible lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudienceSlide {
+    pub index: usize,
+    pub slide_id: SlideId,
+    pub lines: Vec<String>,
+}
+
+/// Presenter-only next-slide preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlidePreview {
+    pub index: usize,
+    pub slide_id: SlideId,
+    pub lines: Vec<String>,
+}
+
+/// Audience-visible output: either a blank/shield frame or a public slide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudienceContent {
+    Blank(ShieldReason),
+    Slide(AudienceSlide),
+}
+
+/// Typed audience output frame.
+///
+/// The field list is the structural privacy guarantee: destination display,
+/// sequence number and public content only. It cannot carry [`SpeakerNotes`],
+/// a [`PresenterTimer`], a [`SlidePreview`] or [`PresenterMetadata`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudienceFrame {
+    destination: AudienceDisplay,
+    sequence: u64,
+    content: AudienceContent,
+}
+
+impl AudienceFrame {
+    pub const fn destination(&self) -> AudienceDisplay {
+        self.destination
+    }
+
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub fn content(&self) -> &AudienceContent {
+        &self.content
+    }
+
+    pub fn is_blank(&self) -> bool {
+        matches!(self.content(), AudienceContent::Blank(_))
+    }
+
+    pub fn slide(&self) -> Option<&AudienceSlide> {
+        match self.content() {
+            AudienceContent::Slide(slide) => Some(slide),
+            AudienceContent::Blank(_) => None,
+        }
+    }
+}
+
+/// Presenter-only metadata that has no audience counterpart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenterMetadata {
+    pub session_serial: u64,
+    pub fullscreen: bool,
+    pub audience_display: Option<AudienceDisplay>,
+}
+
+/// Typed presenter output frame available only on a dual-screen presenter
+/// surface. It carries the current public slide plus speaker notes, the
+/// next-slide preview, the presenter timer and private presenter metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenterFrame {
+    destination: PresenterDisplay,
+    sequence: u64,
+    current_slide: AudienceSlide,
+    speaker_notes: SpeakerNotes,
+    next_slide_preview: Option<SlidePreview>,
+    timer: PresenterTimer,
+    metadata: PresenterMetadata,
+}
+
+impl PresenterFrame {
+    pub const fn destination(&self) -> PresenterDisplay {
+        self.destination
+    }
+
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub fn current_slide(&self) -> &AudienceSlide {
+        &self.current_slide
+    }
+
+    pub fn speaker_notes(&self) -> &SpeakerNotes {
+        &self.speaker_notes
+    }
+
+    pub fn next_slide_preview(&self) -> Option<&SlidePreview> {
+        self.next_slide_preview.as_ref()
+    }
+
+    pub const fn timer(&self) -> PresenterTimer {
+        self.timer
+    }
+
+    pub fn metadata(&self) -> &PresenterMetadata {
+        &self.metadata
+    }
+}
+
+/// Presenter timer state. Elapsed time advances only through explicit
+/// [`SlideshowController::tick`] calls while the timer is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PresenterTimer {
+    elapsed: Duration,
+    running: bool,
+}
+
+impl PresenterTimer {
+    pub const fn new() -> Self {
+        Self {
+            elapsed: Duration::ZERO,
+            running: false,
+        }
+    }
+
+    const fn started() -> Self {
+        Self {
+            elapsed: Duration::ZERO,
+            running: true,
+        }
+    }
+
+    pub const fn elapsed(self) -> Duration {
+        self.elapsed
+    }
+
+    pub const fn is_running(self) -> bool {
+        self.running
+    }
+
+    pub const fn is_paused(self) -> bool {
+        !self.running
+    }
+
+    fn tick(&mut self, delta: Duration) -> bool {
+        if !self.running || delta.is_zero() {
+            return false;
+        }
+        let next = self.elapsed.saturating_add(delta);
+        if next == self.elapsed {
+            return false;
+        }
+        self.elapsed = next;
+        true
+    }
+
+    fn pause(&mut self) -> bool {
+        if self.running {
+            self.running = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resume(&mut self) -> bool {
+        if self.running {
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+
+    fn reset(&mut self) -> bool {
+        if self.elapsed.is_zero() {
+            false
+        } else {
+            self.elapsed = Duration::ZERO;
+            true
+        }
+    }
+
+    fn stop(&mut self) {
+        self.running = false;
+    }
+}
+
+/// Fullscreen lifecycle phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlideshowPhase {
+    Idle,
+    Fullscreen,
+}
+
+/// Why fullscreen ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    ExitRequested,
+    Escape,
+    Cancelled,
+}
+
+/// State-machine-level keyboard command. `JumpToSlide` is zero-based and
+/// bounds-checked against the deck.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardCommand {
+    EnterFullscreen,
+    Exit,
+    Escape,
+    NextSlide,
+    PreviousSlide,
+    FirstSlide,
+    LastSlide,
+    JumpToSlide(usize),
+    ToggleTimerPause,
+    ResetTimer,
+}
+
+/// Raw presentation key mapped to a [`KeyboardCommand`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationKey {
+    F5,
+    Escape,
+    ArrowRight,
+    ArrowLeft,
+    Space,
+    PageDown,
+    PageUp,
+    Home,
+    End,
+    P,
+    R,
+}
+
+impl PresentationKey {
+    pub const fn command(self) -> KeyboardCommand {
+        match self {
+            Self::F5 => KeyboardCommand::EnterFullscreen,
+            Self::Escape => KeyboardCommand::Escape,
+            Self::ArrowRight | Self::Space | Self::PageDown => KeyboardCommand::NextSlide,
+            Self::ArrowLeft | Self::PageUp => KeyboardCommand::PreviousSlide,
+            Self::Home => KeyboardCommand::FirstSlide,
+            Self::End => KeyboardCommand::LastSlide,
+            Self::P => KeyboardCommand::ToggleTimerPause,
+            Self::R => KeyboardCommand::ResetTimer,
+        }
+    }
+}
+
+/// Frames and observable state produced by one command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideshowTransition {
+    pub audience_frames: Vec<AudienceFrame>,
+    pub presenter_frames: Vec<PresenterFrame>,
+    pub layout: OutputLayout,
+    pub phase: SlideshowPhase,
+    pub current_slide: Option<usize>,
+    pub focus_restored: Option<FocusTarget>,
+    pub exit_reason: Option<ExitReason>,
+    pub timer: PresenterTimer,
+}
+
+impl SlideshowTransition {
+    pub fn is_empty(&self) -> bool {
+        self.audience_frames.is_empty() && self.presenter_frames.is_empty()
+    }
+}
+
+/// Deterministic slideshow session controller.
+#[derive(Debug, Clone)]
+pub struct SlideshowController {
+    deck: SlideshowDeck,
+    focus_target: FocusTarget,
+    captured_focus: Option<FocusTarget>,
+    last_restored_focus: Option<FocusTarget>,
+    phase: SlideshowPhase,
+    current: Option<usize>,
+    timer: PresenterTimer,
+    topology: DisplayTopology,
+    bound_audience: Option<AudienceDisplay>,
+    next_frame_sequence: u64,
+    session_serial: u64,
+}
+
+impl SlideshowController {
+    pub fn new(deck: SlideshowDeck, focus_target: FocusTarget) -> Self {
+        Self {
+            deck,
+            focus_target,
+            captured_focus: None,
+            last_restored_focus: None,
+            phase: SlideshowPhase::Idle,
+            current: None,
+            timer: PresenterTimer::new(),
+            topology: DisplayTopology::new(),
+            bound_audience: None,
+            next_frame_sequence: 0,
+            session_serial: 0,
+        }
+    }
+
+    pub fn from_snapshot(snapshot: &PresentationSnapshot, focus_target: FocusTarget) -> Self {
+        Self::new(SlideshowDeck::from_snapshot(snapshot), focus_target)
+    }
+
+    pub fn set_focus_target(&mut self, focus_target: FocusTarget) {
+        self.focus_target = focus_target;
+    }
+
+    pub fn deck(&self) -> &SlideshowDeck {
+        &self.deck
+    }
+
+    pub fn phase(&self) -> SlideshowPhase {
+        self.phase
+    }
+
+    pub fn is_presenting(&self) -> bool {
+        self.phase == SlideshowPhase::Fullscreen
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        self.current
+    }
+
+    pub fn current_slide_id(&self) -> Option<SlideId> {
+        let current = self.current?;
+        self.deck.slides.get(current).map(|slide| slide.id)
+    }
+
+    pub fn current_notes(&self) -> Option<&SpeakerNotes> {
+        let current = self.current?;
+        self.deck.slides.get(current).map(|slide| &slide.notes)
+    }
+
+    /// Zero-based index of the next visible slide after the current one.
+    /// Hidden slides are skipped; `None` at the last visible slide or while
+    /// idle.
+    pub fn next_preview_index(&self) -> Option<usize> {
+        let current = self.current?;
+        self.deck.next_visible_after(current)
+    }
+
+    pub fn timer(&self) -> PresenterTimer {
+        self.timer
+    }
+
+    pub fn focus_restoration(&self) -> FocusRestoration {
+        FocusRestoration {
+            captured: self.captured_focus.clone(),
+            last_restored: self.last_restored_focus.clone(),
+        }
+    }
+
+    pub fn display_topology(&self) -> &DisplayTopology {
+        &self.topology
+    }
+
+    pub fn output_layout(&self) -> OutputLayout {
+        if self.is_presenting() {
+            self.topology.layout()
+        } else {
+            OutputLayout::Inactive
+        }
+    }
+
+    pub fn enter_fullscreen(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        if self.phase == SlideshowPhase::Fullscreen {
+            return Err(SlideshowError::AlreadyPresenting);
+        }
+        let first = self
+            .deck
+            .first_visible()
+            .ok_or(SlideshowError::NoVisibleSlides)?;
+        self.phase = SlideshowPhase::Fullscreen;
+        self.current = Some(first);
+        self.timer = PresenterTimer::started();
+        self.captured_focus = Some(self.focus_target.clone());
+        self.last_restored_focus = None;
+        self.bound_audience = None;
+        self.session_serial = self.session_serial.saturating_add(1);
+
+        let layout = self.topology.layout();
+        let mut audience_frames = Vec::new();
+        let mut presenter_frames = Vec::new();
+        match layout {
+            OutputLayout::DualScreen {
+                presenter,
+                audience,
+            } => {
+                if let Some(slide) = self.audience_slide() {
+                    self.bound_audience = Some(audience);
+                    audience_frames.push(self.audience_slide_frame(audience, slide));
+                    if let Some(frame) = self.presenter_frame(presenter) {
+                        presenter_frames.push(frame);
+                    }
+                }
+            }
+            OutputLayout::SingleScreenAudienceOnly { audience } => {
+                if let Some(slide) = self.audience_slide() {
+                    self.bound_audience = Some(audience);
+                    audience_frames.push(self.audience_slide_frame(audience, slide));
+                }
+            }
+            OutputLayout::Shielded { reason } => {
+                for display in self.topology.attached_displays() {
+                    audience_frames.push(self.blank_frame(AudienceDisplay::new(display), reason));
+                }
+            }
+            OutputLayout::Inactive => {}
+        }
+        Ok(self.make_transition(audience_frames, presenter_frames, None, None))
+    }
+
+    pub fn exit_fullscreen(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.exit_with_reason(ExitReason::ExitRequested)
+    }
+
+    pub fn cancel(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.exit_with_reason(ExitReason::Cancelled)
+    }
+
+    pub fn next_slide(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let Some(current) = self.current else {
+            return Err(SlideshowError::NotPresenting);
+        };
+        let Some(next) = self.deck.next_visible_after(current) else {
+            return Ok(self.empty_transition());
+        };
+        self.current = Some(next);
+        let (audience_frames, presenter_frames) = self.render_current();
+        Ok(self.make_transition(audience_frames, presenter_frames, None, None))
+    }
+
+    pub fn previous_slide(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let Some(current) = self.current else {
+            return Err(SlideshowError::NotPresenting);
+        };
+        let Some(previous) = self.deck.previous_visible_before(current) else {
+            return Ok(self.empty_transition());
+        };
+        self.current = Some(previous);
+        let (audience_frames, presenter_frames) = self.render_current();
+        Ok(self.make_transition(audience_frames, presenter_frames, None, None))
+    }
+
+    pub fn jump_to(&mut self, index: usize) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let Some(slide) = self.deck.slides.get(index) else {
+            return Err(SlideshowError::SlideIndexOutOfRange {
+                index,
+                slides: self.deck.slides.len(),
+            });
+        };
+        if slide.hidden {
+            return Err(SlideshowError::SlideHidden { index });
+        }
+        if self.current == Some(index) {
+            return Ok(self.empty_transition());
+        }
+        self.current = Some(index);
+        let (audience_frames, presenter_frames) = self.render_current();
+        Ok(self.make_transition(audience_frames, presenter_frames, None, None))
+    }
+
+    pub fn first_slide(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let first = self
+            .deck
+            .first_visible()
+            .ok_or(SlideshowError::NoVisibleSlides)?;
+        self.jump_to(first)
+    }
+
+    pub fn last_slide(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let last = self
+            .deck
+            .last_visible()
+            .ok_or(SlideshowError::NoVisibleSlides)?;
+        self.jump_to(last)
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: PresentationKey,
+    ) -> Result<SlideshowTransition, SlideshowError> {
+        self.handle_command(key.command())
+    }
+
+    pub fn handle_command(
+        &mut self,
+        command: KeyboardCommand,
+    ) -> Result<SlideshowTransition, SlideshowError> {
+        match command {
+            KeyboardCommand::EnterFullscreen => self.enter_fullscreen(),
+            KeyboardCommand::Exit => self.exit_fullscreen(),
+            KeyboardCommand::Escape => self.exit_with_reason(ExitReason::Escape),
+            KeyboardCommand::NextSlide => self.next_slide(),
+            KeyboardCommand::PreviousSlide => self.previous_slide(),
+            KeyboardCommand::FirstSlide => self.first_slide(),
+            KeyboardCommand::LastSlide => self.last_slide(),
+            KeyboardCommand::JumpToSlide(index) => self.jump_to(index),
+            KeyboardCommand::ToggleTimerPause => self.toggle_timer(),
+            KeyboardCommand::ResetTimer => self.reset_timer(),
+        }
+    }
+
+    /// Advance the presenter timer by `delta` while presenting and running.
+    /// Emits an updated presenter frame on dual-screen output; a single-screen
+    /// fallback or shielded topology emits no frame.
+    pub fn tick(&mut self, delta: Duration) -> SlideshowTransition {
+        let changed = self.phase == SlideshowPhase::Fullscreen && self.timer.tick(delta);
+        self.timer_transition(changed)
+    }
+
+    pub fn pause_timer(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let changed = self.timer.pause();
+        Ok(self.timer_transition(changed))
+    }
+
+    pub fn resume_timer(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let changed = self.timer.resume();
+        Ok(self.timer_transition(changed))
+    }
+
+    pub fn toggle_timer(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let changed = if self.timer.is_running() {
+            self.timer.pause()
+        } else {
+            self.timer.resume()
+        };
+        Ok(self.timer_transition(changed))
+    }
+
+    pub fn reset_timer(&mut self) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let changed = self.timer.reset();
+        Ok(self.timer_transition(changed))
+    }
+
+    /// Apply a display topology event. The returned frame stream is ordered:
+    ///
+    /// 1. a blank frame to the previously bound audience display;
+    /// 2. a blank frame to any newly selected audience display before its
+    ///    slide frame;
+    /// 3. slide frames only after those shields;
+    /// 4. presenter frames only for an unambiguous dual-screen layout.
+    pub fn handle_display_event(&mut self, event: DisplayEvent) -> SlideshowTransition {
+        let presenting = self.phase == SlideshowPhase::Fullscreen;
+        let old_bound = self.bound_audience;
+        let valid = self.topology.apply(event);
+        let mut audience_frames = Vec::new();
+        let mut presenter_frames = Vec::new();
+        if presenting {
+            let mut blanked: BTreeSet<DisplayId> = BTreeSet::new();
+            if let Some(old) = old_bound {
+                let reason = if valid {
+                    event.shield_reason()
+                } else {
+                    ShieldReason::DisplayAmbiguity
+                };
+                audience_frames.push(self.blank_frame(old, reason));
+                blanked.insert(old.id());
+                self.bound_audience = None;
+            }
+            let layout = self.topology.layout();
+            match layout {
+                OutputLayout::DualScreen {
+                    presenter,
+                    audience,
+                } => {
+                    if !blanked.contains(&audience.id()) {
+                        audience_frames
+                            .push(self.blank_frame(audience, ShieldReason::DisplayRebind));
+                        blanked.insert(audience.id());
+                    }
+                    self.bound_audience = Some(audience);
+                    if let Some(slide) = self.audience_slide() {
+                        audience_frames.push(self.audience_slide_frame(audience, slide));
+                    }
+                    if let Some(frame) = self.presenter_frame(presenter) {
+                        presenter_frames.push(frame);
+                    }
+                }
+                OutputLayout::SingleScreenAudienceOnly { audience } => {
+                    if !blanked.contains(&audience.id()) {
+                        audience_frames
+                            .push(self.blank_frame(audience, ShieldReason::DisplayRebind));
+                        blanked.insert(audience.id());
+                    }
+                    self.bound_audience = Some(audience);
+                    if let Some(slide) = self.audience_slide() {
+                        audience_frames.push(self.audience_slide_frame(audience, slide));
+                    }
+                }
+                OutputLayout::Shielded { reason } => {
+                    self.bound_audience = None;
+                    for display in self.topology.attached_displays() {
+                        if !blanked.contains(&display) {
+                            audience_frames
+                                .push(self.blank_frame(AudienceDisplay::new(display), reason));
+                            blanked.insert(display);
+                        }
+                    }
+                }
+                OutputLayout::Inactive => {}
+            }
+        }
+        self.make_transition(audience_frames, presenter_frames, None, None)
+    }
+
+    fn exit_with_reason(
+        &mut self,
+        reason: ExitReason,
+    ) -> Result<SlideshowTransition, SlideshowError> {
+        self.require_presenting()?;
+        let mut audience_frames = Vec::new();
+        let targets: Vec<AudienceDisplay> = match self.bound_audience.take() {
+            Some(bound) => vec![bound],
+            None => self
+                .topology
+                .attached_displays()
+                .into_iter()
+                .map(AudienceDisplay::new)
+                .collect(),
+        };
+        for target in targets {
+            audience_frames.push(self.blank_frame(target, ShieldReason::ExitedSlideshow));
+        }
+        self.phase = SlideshowPhase::Idle;
+        self.current = None;
+        self.timer.stop();
+        let restored = self.captured_focus.take();
+        self.last_restored_focus = restored.clone();
+        Ok(self.make_transition(audience_frames, Vec::new(), restored, Some(reason)))
+    }
+
+    fn require_presenting(&self) -> Result<(), SlideshowError> {
+        if self.is_presenting() {
+            Ok(())
+        } else {
+            Err(SlideshowError::NotPresenting)
+        }
+    }
+
+    fn render_current(&mut self) -> (Vec<AudienceFrame>, Vec<PresenterFrame>) {
+        let mut audience_frames = Vec::new();
+        let mut presenter_frames = Vec::new();
+        match self.topology.layout() {
+            OutputLayout::DualScreen {
+                presenter,
+                audience,
+            } => {
+                if let Some(slide) = self.audience_slide() {
+                    self.bound_audience = Some(audience);
+                    audience_frames.push(self.audience_slide_frame(audience, slide));
+                    if let Some(frame) = self.presenter_frame(presenter) {
+                        presenter_frames.push(frame);
+                    }
+                }
+            }
+            OutputLayout::SingleScreenAudienceOnly { audience } => {
+                if let Some(slide) = self.audience_slide() {
+                    self.bound_audience = Some(audience);
+                    audience_frames.push(self.audience_slide_frame(audience, slide));
+                }
+            }
+            OutputLayout::Shielded { .. } | OutputLayout::Inactive => {}
+        }
+        (audience_frames, presenter_frames)
+    }
+
+    fn timer_transition(&mut self, changed: bool) -> SlideshowTransition {
+        let mut presenter_frames = Vec::new();
+        if changed {
+            if let OutputLayout::DualScreen { presenter, .. } = self.topology.layout() {
+                if let Some(frame) = self.presenter_frame(presenter) {
+                    presenter_frames.push(frame);
+                }
+            }
+        }
+        self.make_transition(Vec::new(), presenter_frames, None, None)
+    }
+
+    fn empty_transition(&self) -> SlideshowTransition {
+        self.make_transition(Vec::new(), Vec::new(), None, None)
+    }
+
+    fn make_transition(
+        &self,
+        audience_frames: Vec<AudienceFrame>,
+        presenter_frames: Vec<PresenterFrame>,
+        focus_restored: Option<FocusTarget>,
+        exit_reason: Option<ExitReason>,
+    ) -> SlideshowTransition {
+        SlideshowTransition {
+            audience_frames,
+            presenter_frames,
+            layout: self.output_layout(),
+            phase: self.phase,
+            current_slide: self.current,
+            focus_restored,
+            exit_reason,
+            timer: self.timer,
+        }
+    }
+
+    fn allocate_sequence(&mut self) -> u64 {
+        self.next_frame_sequence = self.next_frame_sequence.saturating_add(1);
+        self.next_frame_sequence
+    }
+
+    fn blank_frame(&mut self, destination: AudienceDisplay, reason: ShieldReason) -> AudienceFrame {
+        let sequence = self.allocate_sequence();
+        AudienceFrame {
+            destination,
+            sequence,
+            content: AudienceContent::Blank(reason),
+        }
+    }
+
+    fn audience_slide_frame(
+        &mut self,
+        destination: AudienceDisplay,
+        slide: AudienceSlide,
+    ) -> AudienceFrame {
+        let sequence = self.allocate_sequence();
+        AudienceFrame {
+            destination,
+            sequence,
+            content: AudienceContent::Slide(slide),
+        }
+    }
+
+    fn audience_slide(&self) -> Option<AudienceSlide> {
+        let current = self.current?;
+        let slide = self.deck.slides.get(current)?;
+        Some(AudienceSlide {
+            index: current,
+            slide_id: slide.id,
+            lines: slide.lines.clone(),
+        })
+    }
+
+    fn presenter_frame(&mut self, destination: PresenterDisplay) -> Option<PresenterFrame> {
+        let current = self.current?;
+        let slide = self.deck.slides.get(current)?;
+        let current_slide = AudienceSlide {
+            index: current,
+            slide_id: slide.id,
+            lines: slide.lines.clone(),
+        };
+        let next_slide_preview = self.deck.next_visible_after(current).and_then(|index| {
+            self.deck.slides.get(index).map(|next| SlidePreview {
+                index,
+                slide_id: next.id,
+                lines: next.lines.clone(),
+            })
+        });
+        let speaker_notes = slide.notes.clone();
+        let timer = self.timer;
+        let session_serial = self.session_serial;
+        let fullscreen = self.phase == SlideshowPhase::Fullscreen;
+        let audience_display = self.bound_audience;
+        let sequence = self.allocate_sequence();
+        Some(PresenterFrame {
+            destination,
+            sequence,
+            current_slide,
+            speaker_notes,
+            next_slide_preview,
+            timer,
+            metadata: PresenterMetadata {
+                session_serial,
+                fullscreen,
+                audience_display,
+            },
+        })
+    }
+}
