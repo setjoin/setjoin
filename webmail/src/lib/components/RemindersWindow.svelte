@@ -8,6 +8,7 @@
 	import { RemindersStore } from '$lib/stores/reminders.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, REMINDERS_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
+	import { offline } from '$lib/offline/state.svelte';
 	import type { Reminder } from '$lib/jmap/client';
 
 	const store = new RemindersStore();
@@ -46,6 +47,10 @@
 	// current set once, later loads announce only keys not seen before, and a
 	// same-key refresh never rewrites the region (so it is not read twice).
 	let liveAnnouncement = $state('');
+	// Each new announcement bumps the sequence so a re-fired reminder with the
+	// same title/body replaces the keyed text node inside the persistent region
+	// instead of being swallowed as a no-op $state write.
+	let announcementSeq = $state(0);
 	let announcedIds: string[] = [];
 	let announcedInitial = false;
 
@@ -57,8 +62,21 @@
 		return `${r.id}:${r.firedAt ?? r.fireAt}`;
 	}
 
+	function publishAnnouncement(text: string) {
+		liveAnnouncement = text;
+		announcementSeq += 1;
+	}
+
 	$effect(() => {
 		const list = store.list;
+		// Privacy lock: never expose reminder titles/bodies to assistive tech
+		// (or remember them as announced) while the offline view is locked.
+		if (offline.needsUnlock) {
+			announcedIds = [];
+			announcedInitial = false;
+			liveAnnouncement = '';
+			return;
+		}
 		if (list.length === 0) {
 			announcedIds = [];
 			liveAnnouncement = '';
@@ -69,19 +87,19 @@
 		if (!announcedInitial) {
 			announcedInitial = true;
 			announcedIds = list.map(reminderKey);
-			liveAnnouncement = reminderAnnouncement(list);
+			publishAnnouncement(reminderAnnouncement(list));
 			return;
 		}
 		const fresh = list.filter((r) => !announcedIds.includes(reminderKey(r)));
 		if (fresh.length === 0) return;
 		announcedIds = [...announcedIds, ...fresh.map(reminderKey)];
-		liveAnnouncement = reminderAnnouncement(fresh);
+		publishAnnouncement(reminderAnnouncement(fresh));
 	});
 </script>
 
-<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
+<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{#key announcementSeq}{liveAnnouncement}{/key}</div>
 
-{#if store.list.length > 0}
+{#if store.list.length > 0 && !offline.needsUnlock}
 	<section class="reminders-window" aria-label={t('reminders.title')}>
 		<header class="rw-header">
 			<h2 class="rw-title">{t('reminders.title')}</h2>

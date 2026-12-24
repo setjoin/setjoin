@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { settled } from 'svelte';
 import RemindersWindow from './RemindersWindow.svelte';
+import { offline } from '$lib/offline/state.svelte';
 
 const h = vi.hoisted(() => ({
 	reminderGet: vi.fn(),
@@ -28,10 +29,22 @@ vi.mock('$lib/sync/webmail/adapters/jmapOnline', () => ({
 	createJmapRefreshAdapter: (options: unknown) => options,
 	REMINDERS_DEBOUNCE_MS: 500,
 }));
+vi.mock('$lib/offline/store', () => ({
+	isOfflineAvailable: vi.fn().mockReturnValue(true),
+	getStore: vi.fn().mockReturnValue(null),
+	MAIL_APP_KEY: 'mail',
+}));
 
 const first = { id: 'r1', sourceType: 'task', sourceId: '11', fireAt: '2026-12-24T09:00:00Z', firedAt: '2026-12-24T09:00:00Z', title: 'Prepare launch', body: 'Start the release checklist' };
 const second = { id: 'r2', sourceType: 'event', sourceId: 'e2', fireAt: '2026-12-24T09:05:00Z', firedAt: '2026-12-24T09:05:00Z', title: 'Board review', body: null };
 const third = { id: 'r3', sourceType: 'task', sourceId: '12', fireAt: '2026-12-24T09:10:00Z', firedAt: '2026-12-24T09:10:00Z', title: 'Notify support', body: null };
+
+function setPrivacyLock(locked: boolean) {
+	offline.featureEnabled = true;
+	offline.capsAllowed = true;
+	offline.workOffline = true;
+	offline.setLockState(locked ? 'locked' : 'unlocked');
+}
 
 describe('RemindersWindow U09 — item names and single live announcement', () => {
 	beforeEach(() => {
@@ -42,6 +55,10 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		h.reminderGet.mockResolvedValue([first, second]);
 		h.reminderDismiss.mockResolvedValue(undefined);
 		h.reminderSnooze.mockResolvedValue(undefined);
+		offline.featureEnabled = false;
+		offline.capsAllowed = false;
+		offline.workOffline = false;
+		offline.setLockState('unlocked');
 	});
 
 	it('distinguishes every reminder action by its reminder title and still targets that reminder', async () => {
@@ -162,5 +179,90 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 
 		expect(screen.getByRole('status')).toBe(live);
 		expect(live.textContent).toBe('');
+	});
+
+	it('withholds reminder titles and bodies from the live region and panel while privacy-locked', async () => {
+		setPrivacyLock(true);
+		const { container } = render(RemindersWindow);
+		await vi.waitFor(() => expect(h.reminderGet).toHaveBeenCalled());
+		await settled();
+		const live = screen.getByRole('status');
+		expect(container.querySelectorAll('[aria-live]')).toHaveLength(1);
+		expect(live).toHaveAttribute('aria-live', 'polite');
+		expect(live.textContent).toBe('');
+		expect(live.textContent).not.toContain('Prepare launch');
+		expect(live.textContent).not.toContain('Start the release checklist');
+		expect(live.textContent).not.toContain('Board review');
+		expect(screen.queryByText('Prepare launch')).toBeNull();
+		expect(screen.queryByText('Start the release checklist')).toBeNull();
+		expect(screen.queryByText('Board review')).toBeNull();
+		expect(screen.queryByRole('button', { name: /Prepare launch/ })).toBeNull();
+	});
+
+	it('announces reminders received while locked once unlocked, without leaking them while locked', async () => {
+		h.reminderGet.mockResolvedValueOnce([]);
+		setPrivacyLock(true);
+		render(RemindersWindow);
+		await settled();
+		const live = screen.getByRole('status');
+		expect(live.textContent).toBe('');
+
+		h.reminderGet.mockResolvedValueOnce([first, second]);
+		await h.refresh?.();
+		await settled();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.textContent).toBe('');
+		expect(screen.queryByText('Prepare launch')).toBeNull();
+		expect(screen.queryByText('Board review')).toBeNull();
+
+		offline.setLockState('unlocked');
+		await settled();
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live.textContent).toContain('Prepare launch');
+		expect(live.textContent).toContain('Start the release checklist');
+		expect(live.textContent).toContain('Board review');
+		expect(screen.getByText('Prepare launch')).toBeInTheDocument();
+	});
+
+	it('re-announces an identical re-fired reminder with a fresh DOM update inside the persistent live region', async () => {
+		h.reminderGet.mockResolvedValue([second]);
+		render(RemindersWindow);
+		await screen.findByText('Board review');
+		await settled();
+		const live = screen.getByRole('status');
+		expect(live.textContent).toContain('Board review');
+
+		h.reminderGet.mockResolvedValue([first, second]);
+		await h.refresh?.();
+		await screen.findByText('Prepare launch');
+		await settled();
+		const announced = live.textContent;
+		expect(announced).toContain('Prepare launch');
+		expect(announced).toContain('Start the release checklist');
+		expect(announced).not.toContain('Board review');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'In 5 minutes — Prepare launch' }));
+		await vi.waitFor(() => expect(h.reminderSnooze).toHaveBeenCalledWith('r1', expect.any(String)));
+		await vi.waitFor(() => expect(screen.queryByText('Prepare launch')).toBeNull());
+		await settled();
+		expect(live.textContent).toBe(announced);
+
+		const mutations: MutationRecord[] = [];
+		const observer = new MutationObserver((records) => mutations.push(...records));
+		observer.observe(live, { childList: true, subtree: true, characterData: true });
+		try {
+			const refired = { ...first, firedAt: '2026-12-24T09:15:00Z' };
+			h.reminderGet.mockResolvedValue([refired, second]);
+			await h.refresh?.();
+			await screen.findByText('Prepare launch');
+			await settled();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(screen.getAllByRole('status')).toHaveLength(1);
+			expect(screen.getByRole('status')).toBe(live);
+			expect(live.textContent).toBe(announced);
+			expect(mutations.length).toBeGreaterThan(0);
+		} finally {
+			observer.disconnect();
+		}
 	});
 });
