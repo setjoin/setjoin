@@ -1,8 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { Card, Button, Input, Select, showToast } from '$lib/components/ui';
-	import Dialog from '$lib/components/ui/Dialog.svelte';
+	import { Card, Button, Input, Select, Dialog, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import { listQuickSteps, saveQuickStep, deleteQuickStep } from '$lib/jmap/quicksteps';

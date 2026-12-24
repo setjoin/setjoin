@@ -15,9 +15,8 @@
 	} from '$lib/api/rules';
 	import {
 		Card, Button, IconButton, Input, Select, Switch, Checkbox,
-		EmptyState, Spinner, showToast
+		EmptyState, Spinner, Dialog, showToast
 	} from '$lib/components/ui';
-	import Dialog from '$lib/components/ui/Dialog.svelte';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';

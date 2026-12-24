@@ -18,6 +18,11 @@ interface EscapeLayer {
 const activeTraps: ActiveTrap[] = [];
 const escapeStack: EscapeLayer[] = [];
 
+/** Native keyboard handlers below the document listener must yield to its top layer. */
+export function hasActiveEscapeLayer(): boolean {
+	return escapeStack.length > 0;
+}
+
 /**
  * Register a transient overlay layer (e.g. Menu or SplitButton dropdown) on the
  * shared Escape stack so pressing Escape closes only the topmost layer and

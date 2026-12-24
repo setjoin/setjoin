@@ -147,3 +147,54 @@ describe('composeStore — multi-compose sessions (QoL #18)', () => {
 		expect(composeStore.collectLiveSnapshots()).toEqual([]);
 	});
 });
+
+describe('composeStore — requestClose with no mounted handler', () => {
+	beforeEach(() => composeStore.reset());
+
+	it('keeps and restores a minimized draft when no close handler is registered (lazy mount)', () => {
+		const draft = composeStore.open({ subject: 'Lazy mount draft' })!;
+		const other = composeStore.open({ subject: 'Other draft' })!;
+		composeStore.requestClose(draft);
+		const current = sessions();
+		expect(current.some((s) => s.id === draft)).toBe(true);
+		expect(current.find((s) => s.id === draft)!.minimized).toBe(false);
+		expect(current.find((s) => s.id === other)!.minimized).toBe(true);
+	});
+
+	it('keeps and restores a draft after its close handler is disposed (stale disposer)', () => {
+		const draft = composeStore.open({ subject: 'Disposed handler draft' })!;
+		composeStore.open({ subject: 'Sibling' });
+		let requests = 0;
+		const dispose = composeStore.registerCloseRequest(draft, () => {
+			requests += 1;
+		});
+		dispose();
+		composeStore.requestClose(draft);
+		const current = sessions();
+		expect(requests).toBe(0);
+		expect(current.some((s) => s.id === draft)).toBe(true);
+		expect(current.find((s) => s.id === draft)!.minimized).toBe(false);
+	});
+
+	it('keeps and restores a recovered draft with a saved-error flag on no-handler close', () => {
+		const draft = composeStore.open({ subject: 'Recovered draft', isRecoveredSnapshot: true })!;
+		composeStore.open({ subject: 'Sibling' });
+		composeStore.setMeta(draft, { saveError: true });
+		composeStore.requestClose(draft);
+		const current = sessions();
+		expect(current.some((s) => s.id === draft)).toBe(true);
+		expect(current.find((s) => s.id === draft)!.minimized).toBe(false);
+		expect(current.find((s) => s.id === draft)!.saveError).toBe(true);
+	});
+
+	it('close(id) remains the direct acknowledged close even when a handler is registered', () => {
+		const draft = composeStore.open({ subject: 'Direct close draft' })!;
+		let requests = 0;
+		composeStore.registerCloseRequest(draft, () => {
+			requests += 1;
+		});
+		composeStore.close(draft);
+		expect(requests).toBe(0);
+		expect(sessions().some((s) => s.id === draft)).toBe(false);
+	});
+});
