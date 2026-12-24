@@ -1343,6 +1343,164 @@ db_case!(
     }
 );
 
+// #924. Use the gateway, its normal app-role pool and the existing whole-effect
+// oracle. Receipt order comes from fixture::message, independently of the query.
+db_case!(all_mail_counts_and_pages_the_authorized_population, |e| {
+    let principal = e.token(e.a.user, |_| {});
+    let mb = e.a.mailbox;
+    let label = e.a.label;
+    let archive = fixture::message(&e.owner, mb, e.a.inbox, &[], true)
+        .await
+        .unwrap();
+    let mut excluded = Vec::new();
+    for name in ["Trash", "Spam"] {
+        let location: i64 = e
+            .owner
+            .query_one(
+                "SELECT id FROM tags WHERE mailbox_id=$1 AND name=$2",
+                &[&mb, &name],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let id = fixture::message(&e.owner, mb, e.a.inbox, &[location, label], false)
+            .await
+            .unwrap();
+        excluded.push(id);
+    }
+    let quarantine = fixture::message(&e.owner, mb, e.a.inbox, &[e.a.inbox], false)
+        .await
+        .unwrap();
+    e.owner
+        .query_one(
+            "SELECT quarantine_message($1,$2,'synthetic verdict','virus',NULL,false)",
+            &[&quarantine, &mb],
+        )
+        .await
+        .unwrap();
+    let deleted = fixture::message(&e.owner, mb, e.a.inbox, &[], false)
+        .await
+        .unwrap();
+    let changed = e
+        .owner
+        .execute(
+            "UPDATE messages SET is_deleted=true,deleted_at=now() WHERE mailbox_id=$1 AND id=$2",
+            &[&mb, &deleted],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let before = fixture::snapshot(&e.owner, mb).await.unwrap();
+    let audits = e.audit_rows(mb).await;
+    let raw = [
+        quarantine,
+        excluded[1],
+        excluded[0],
+        archive,
+        e.a.inbox_only,
+        e.a.two_labels,
+    ];
+    for args in [r#""filter":{}"#, r#""filter":{"inAllMail":false}"#] {
+        e.mail_call(&principal, &list_body(mb, args), Mail::Page(0, 6, &raw))
+            .await
+            .unwrap();
+    }
+    let visible = [archive, e.a.inbox_only, e.a.two_labels];
+    for (position, ids) in [(0, &visible[..2]), (2, &visible[2..]), (4, &visible[3..])] {
+        let args = format!(r#""filter":{{"inAllMail":true}},"position":{position},"limit":2"#);
+        e.mail_call(
+            &principal,
+            &list_body(mb, &args),
+            Mail::Page(position, 3, ids),
+        )
+        .await
+        .unwrap();
+    }
+    let args = format!(r#""filter":{{"inAllMail":true,"inMailbox":"{label}","text":"oracle"}}"#);
+    e.mail_call(
+        &principal,
+        &list_body(mb, &args),
+        Mail::Page(0, 1, &[e.a.two_labels]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(e.audit_rows(mb).await, audits);
+    assert_eq!(fixture::snapshot(&e.owner, mb).await.unwrap(), before);
+});
+
+db_case!(
+    all_mail_rejects_wrong_accounts_before_filter_validation,
+    |e| {
+        let principal = e.token(e.a.user, |_| {});
+        for filter in [
+            r#""filter":{"inAllMail":true}"#,
+            r#""filter":{"inAllMail":"true"}"#,
+        ] {
+            e.mail_call(
+                &principal,
+                &list_body(e.b.mailbox, filter),
+                Mail::WrongAccount,
+            )
+            .await
+            .unwrap();
+        }
+    }
+);
+
+db_case!(all_mail_invalid_values_stay_method_local_in_a_batch, |e| {
+    let principal = e.token(e.a.user, |_| {});
+    let account = e.a.mailbox.to_string();
+    let mut calls = Vec::new();
+    let mut expected = Vec::new();
+    for bad in [
+        Value::Null,
+        json!("true"),
+        json!("false"),
+        json!(0),
+        json!(1),
+        json!([]),
+        json!({}),
+    ] {
+        for filter in [
+            json!({"inAllMail":bad}),
+            json!({"inAllMail":bad,"inMailbox":e.a.inbox.to_string()}),
+            json!({"inAllMail":bad,"text":"oracle"}),
+        ] {
+            let call_id = format!("bad-{}", calls.len());
+            calls.push(json!(["Email/query",{"accountId":account,"filter":filter},call_id]));
+            let problem = wire::problem("invalidArguments", 400, "Invalid mail query filter");
+            expected.push(json!(["error", problem, call_id]));
+        }
+    }
+    let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+    let audits = e.audit_rows(e.a.mailbox).await;
+    let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
+        .await
+        .unwrap();
+    calls.push(json!(["Email/query",{"accountId":account,"filter":{"inAllMail":true}},"last"]));
+    let last = mail::query(
+        &e.a,
+        before.email_state,
+        0,
+        2,
+        &[e.a.inbox_only, e.a.two_labels],
+    );
+    expected.push(json!(["Email/query", last, "last"]));
+    let batch = json!({"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":calls});
+    let (status, body, forwarded) = e.post(&principal, &batch.to_string()).await;
+    assert_eq!((status, forwarded), (200, false));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        wire::answer(&session, None, Value::Array(expected), None)
+    );
+    assert_eq!(e.audit_rows(e.a.mailbox).await, audits);
+    assert_eq!(
+        fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap(),
+        before
+    );
+});
+
 db_case!(inbox_paging_and_keyword_filters_use_fixture_order, |e| {
     let token = e.token(e.a.user, |_| {});
     let (mb, inbox) = (e.a.mailbox, e.a.inbox);
