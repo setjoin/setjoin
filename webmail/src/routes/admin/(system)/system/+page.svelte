@@ -940,6 +940,11 @@
 		{#if healthError}
 			<div class="sj-alert-danger" role="alert" data-health-state="stale">
 				<p>{t('admin.system.health.load_failed')}</p>
+				{#if healthLoadedAt !== null}
+					<p class="sj-hc-detail" data-health-loaded-at={healthLoadedAt}>
+						{t('admin.system.health.last_success', { time: formatTimestamp(healthLoadedAt) })}
+					</p>
+				{/if}
 				<Button variant="secondary" size="sm" onclick={loadHealth}>{t('common.retry')}</Button>
 			</div>
 		{/if}
@@ -1021,7 +1026,7 @@
 				{/each}
 			</div>
 		{/if}
-		{#if healthLoadedAt}
+		{#if healthLoadedAt !== null && !healthError}
 			<p class="sj-hint" data-health-loaded-at={healthLoadedAt}>
 				{t('admin.system.health.last_success', { time: formatTimestamp(healthLoadedAt) })}
 			</p>

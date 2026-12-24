@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { adminFetch } from '$lib/admin/client';
 	import { Card, Badge, Button, Table, ListSkeleton, EmptyState } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
@@ -36,6 +37,9 @@
 	let loadMoreError = $state('');
 	let lastPageSize = $state(0);
 	let devicesExhausted = $state(false);
+	let duplicateDeviceCount = $state(0);
+	let nextDevicesOffset = 0;
+	let seenDeviceIds = new SvelteSet<number>();
 	let devicesRequest = 0;
 
 	function finiteCount(value: unknown): number | null {
@@ -118,7 +122,7 @@
 	async function loadDevices(reset: boolean) {
 		if (!reset && (devicesLoading || loadingMore)) return;
 		const request = ++devicesRequest;
-		const offset = reset ? 0 : devices.length;
+		const offset = reset ? 0 : nextDevicesOffset;
 		if (reset) {
 			devicesLoading = true;
 			devicesError = '';
@@ -141,13 +145,27 @@
 				}
 				return;
 			}
+			const seen = reset ? new SvelteSet<number>() : seenDeviceIds;
+			let duplicates = reset ? 0 : duplicateDeviceCount;
+			const unique: DeviceInfo[] = [];
+			for (const device of parsed) {
+				if (seen.has(device.id)) {
+					duplicates += 1;
+					continue;
+				}
+				seen.add(device.id);
+				unique.push(device);
+			}
+			seenDeviceIds = seen;
+			duplicateDeviceCount = duplicates;
 			if (reset) {
-				devices = parsed;
+				devices = unique;
 				devicesLoaded = true;
 			} else {
-				devices = [...devices, ...parsed];
+				devices = [...devices, ...unique];
 				devicesExhausted = parsed.length < PAGE_SIZE;
 			}
+			nextDevicesOffset = offset + parsed.length;
 			lastPageSize = parsed.length;
 			devicesError = '';
 		} catch {
@@ -240,11 +258,16 @@
 		<ListSkeleton rows={2} variant="table" label={t('loading.admin')} />
 	{:else if summary}
 		{@const current = summary}
-		{#if summaryLoadedAt}
-			<p class="sj-as-of" data-updates-loaded-at>
-				{t('admin.updates.summary_as_of', { time: formatDateTime(summaryLoadedAt) })}
-			</p>
-		{/if}
+		<div class="sj-summary-toolbar">
+			{#if summaryLoadedAt}
+				<p class="sj-as-of" data-updates-loaded-at>
+					{t('admin.updates.summary_as_of', { time: formatDateTime(summaryLoadedAt) })}
+				</p>
+			{/if}
+			<Button variant="ghost" size="sm" onclick={loadSummary} disabled={summaryLoading}>
+				{summaryLoading ? t('common.loading') : t('admin.updates.refresh_summary')}
+			</Button>
+		</div>
 		<div class="sj-summary-grid">
 			<Card>
 				{#snippet children()}
@@ -321,6 +344,11 @@
 	{#if summaryError}
 		<div class="sj-alert-danger" role="alert" data-updates-summary-error>
 			<span>{summaryError}</span>
+			{#if summary && summaryLoadedAt !== null}
+				<span data-updates-summary-stale>
+					{t('admin.updates.summary_stale', { time: formatDateTime(summaryLoadedAt) })}
+				</span>
+			{/if}
 			<Button variant="secondary" size="sm" onclick={loadSummary} disabled={summaryLoading}>
 				{t('admin.updates.retry_summary')}
 			</Button>
@@ -343,6 +371,11 @@
 				<EmptyState title={t('admin.updates.no_devices')} />
 			{:else if devices.length > 0}
 				<p class="sj-device-range" data-updates-range>{deviceRange}</p>
+				{#if duplicateDeviceCount > 0}
+					<p class="sj-device-range" data-updates-overlap>
+						{t('admin.updates.devices_overlap', { count: String(duplicateDeviceCount) })}
+					</p>
+				{/if}
 				{@const drows = devices.map(d => ({
 					_id: d.id,
 					name: d.name || `Device #${d.id}`,
@@ -419,8 +452,16 @@
 		font-size: var(--text-xs);
 		color: var(--text-caption);
 	}
+	.sj-summary-toolbar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		margin-top: var(--space-2);
+	}
 	.sj-as-of {
-		margin: var(--space-2) 0 0;
+		margin: 0;
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
 	}

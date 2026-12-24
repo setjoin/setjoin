@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { setLocale } from '$lib/i18n';
+import { formatDateTime, setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ adminFetch: api.fetch }));
@@ -47,6 +47,7 @@ describe('client updates page', () => {
 	afterEach(() => {
 		setLocale('en');
 		resetStores();
+		vi.useRealTimers();
 	});
 
 	it('renders summaries, distributions, and all device badge variants', async () => {
@@ -114,6 +115,46 @@ describe('client updates page', () => {
 		expect(await screen.findByText('Total devices')).toBeInTheDocument();
 		expect(summaryCalls).toBe(2);
 		expect(deviceCalls).toBe(1);
+	});
+
+	it('marks preserved summary values as stale with the last successful read time after a failed refresh', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		const t1 = new Date('2026-12-23T10:00:00Z').getTime();
+		const t2 = new Date('2026-12-23T12:15:00Z').getTime();
+		vi.setSystemTime(t1);
+		let failSummary = false;
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') {
+				if (failSummary) throw new Error('summary offline');
+				return response(summaryOnly(7, { by_platform: [{ platform: 'iOS', count: 7 }] }));
+			}
+			return response({ devices: [device(1)], limit: 50, offset: 0 });
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Total devices')).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-loaded-at]')?.textContent).toContain(
+			formatDateTime(t1)
+		);
+		expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('7');
+		expect(screen.getByText('Platform Distribution')).toBeInTheDocument();
+
+		failSummary = true;
+		vi.setSystemTime(t2);
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh summary' }));
+		const alert = await waitFor(() => {
+			const node = container.querySelector('[data-updates-summary-error]');
+			expect(node).toBeTruthy();
+			return node as HTMLElement;
+		});
+		const t1Text = formatDateTime(t1);
+		const t2Text = formatDateTime(t2);
+		expect(alert).toHaveTextContent(/stale/i);
+		expect(alert).toHaveTextContent(t1Text);
+		expect(alert).not.toHaveTextContent(t2Text);
+		expect(container.querySelector('[data-updates-stat="total"]')?.textContent).toBe('7');
+		expect(screen.getByText('Platform Distribution')).toBeInTheDocument();
+		expect(container.querySelector('[data-updates-loaded-at]')?.textContent).toContain(t1Text);
+		expect(container.querySelector('[data-updates-loaded-at]')?.textContent).not.toContain(t2Text);
 	});
 
 	it('shows the summary while the device list fails and retries only the device list', async () => {
@@ -303,6 +344,53 @@ describe('client updates page', () => {
 		expect(await screen.findByText('Device 51')).toBeInTheDocument();
 		expect(offsets).toEqual([0, 50, 50]);
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('deduplicates overlapping device pages, reports unique coverage, and advances the server offset by rows fetched', async () => {
+		const requested: string[] = [];
+		api.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/updates/summary') return response(summaryOnly(120));
+			requested.push(path);
+			const offset = Number(new URL(path, 'http://localhost').searchParams.get('offset'));
+			if (offset === 0) {
+				return response({
+					devices: Array.from({ length: 50 }, (_, index) => device(index + 1)),
+					limit: 50,
+					offset: 0,
+				});
+			}
+			if (offset === 50) {
+				return response({
+					devices: Array.from({ length: 50 }, (_, index) => device(index + 26)),
+					limit: 50,
+					offset: 50,
+				});
+			}
+			return response({
+				devices: Array.from({ length: 20 }, (_, index) => device(index + 101)),
+				limit: 50,
+				offset: 100,
+			});
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('Device 1')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 51')).toBeInTheDocument();
+		expect(requested[1]).toBe('/admin/updates/devices?limit=50&offset=50');
+		expect(screen.getAllByText('Device 26')).toHaveLength(1);
+		expect(screen.getAllByText('Device 1')).toHaveLength(1);
+		expect(container.querySelectorAll('tbody tr')).toHaveLength(75);
+		expect(screen.getByText('Showing 1–75 of 120')).toBeInTheDocument();
+		const overlap = container.querySelector('[data-updates-overlap]');
+		expect(overlap).toHaveTextContent(/25/);
+		expect(overlap).toHaveTextContent(/duplicate/i);
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+		expect(await screen.findByText('Device 120')).toBeInTheDocument();
+		expect(requested[2]).toBe('/admin/updates/devices?limit=50&offset=100');
+		expect(container.querySelectorAll('tbody tr')).toHaveLength(95);
+		expect(screen.getByText('Showing 1–95 of 120')).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
 	});
 
 	it('keeps loading more single-flight while a page is in flight', async () => {

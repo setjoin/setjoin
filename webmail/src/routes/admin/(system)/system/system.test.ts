@@ -333,6 +333,44 @@ describe('admin system operations', () => {
 		expect(screen.getByText('enforced')).toBeInTheDocument();
 	});
 
+	it('dates stale health checks with the last successful read time, not the failed refresh time', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		const t1 = new Date('2026-12-23T10:00:00Z').getTime();
+		const t2 = new Date('2026-12-23T11:30:00Z').getTime();
+		vi.setSystemTime(t1);
+		const defaultImpl = mocks.fetch.getMockImplementation()!;
+		let failHealth = false;
+		mocks.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/health') {
+				if (failHealth) throw new Error('health offline');
+				return defaultImpl(path);
+			}
+			return defaultImpl(path);
+		});
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		expect(await screen.findByText('enforced')).toBeInTheDocument();
+		expect(container.querySelector('[data-health-loaded-at]')?.textContent).toContain(
+			new Date(t1).toLocaleString()
+		);
+
+		failHealth = true;
+		vi.setSystemTime(t2);
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+		const stale = await waitFor(() => {
+			const node = container.querySelector('[data-health-state="stale"]');
+			expect(node).toBeTruthy();
+			return node as HTMLElement;
+		});
+		expect(stale).toHaveTextContent('Could not load health checks.');
+		expect(stale).toHaveTextContent(new Date(t1).toLocaleString());
+		expect(stale).not.toHaveTextContent(new Date(t2).toLocaleString());
+		expect(screen.getByText('enforced')).toBeInTheDocument();
+		expect(container.querySelector('[data-health-check="db_rls_posture"]')).toBeTruthy();
+		expect(container.querySelector('[data-health-loaded-at]')?.textContent).toContain(
+			new Date(t1).toLocaleString()
+		);
+	});
+
 	it('fails closed on a malformed health check entry and preserves the last confirmed health state', async () => {
 		const defaultImpl = mocks.fetch.getMockImplementation()!;
 		let malformed = true;
