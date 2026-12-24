@@ -1344,6 +1344,10 @@
 	});
 </script>
 
+{#if !store.selectedEmail}
+	<h1 class="sr-only">{t('app.mail')}</h1>
+{/if}
+
 {#snippet inboxError()}
 	{#if store.error && !store.accessRevoked}
 		<div class="sj-inbox-error" role="alert">

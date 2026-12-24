@@ -544,6 +544,14 @@ describe('Signatures settings card (Task 3)', () => {
 		});
 	});
 
+	it('owns the page with a single level-1 heading', async () => {
+		render(SignaturesPage);
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.getByRole('heading', { level: 1, name: 'Signatures' })).toBeInTheDocument();
+		await waitFor(() => expect(screen.getByText('me@corp.test')).toBeInTheDocument());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
 	it('persists all four new/reply default combinations across reloads', async () => {
 		type Role = 'new' | 'reply' | 'both' | 'none';
 		type Row = {

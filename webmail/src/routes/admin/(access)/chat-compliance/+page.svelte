@@ -243,7 +243,6 @@
 	onMount(() => loadTab(activeTab));
 </script>
 
-<svelte:head><title>{t('admin.chatCompliance.title')} · setjoin</title></svelte:head>
 
 <div class="cc-page">
 	<div class="cc-header">

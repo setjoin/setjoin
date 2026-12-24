@@ -59,7 +59,7 @@ export { nextFocusAfterChipRemoval, countActiveFilters } from './filterBar';
 export type { FilterChip, FilterFocusTarget } from './filterBar';
 export { default as ConfirmDestructive } from './ConfirmDestructive.svelte';
 export { default as Toast } from './Toast.svelte';
-export { showToast, dismissToast, clearToasts, toasts } from './toasts.svelte';
+export { showToast, dismissToast, clearToasts, toasts, TOAST_HOST_CONTEXT } from './toasts.svelte';
 export type { ToastHandle, ToastItem, ToastOptions } from './toasts.svelte';
 export { default as Spinner } from './Spinner.svelte';
 export { default as ListSkeleton } from './ListSkeleton.svelte';

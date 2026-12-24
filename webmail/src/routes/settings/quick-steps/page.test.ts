@@ -128,6 +128,20 @@ describe('Quick Steps settings page (A2)', () => {
 		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
 	});
 
+	it('owns the page with a single level-1 heading while loading, empty and populated', async () => {
+		const view = render(QuickStepsPage);
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		expect(screen.getByRole('heading', { level: 1, name: 'Quick Steps' })).toBeInTheDocument();
+		await waitFor(() => expect(screen.getByText('File receipt')).toBeInTheDocument());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+		view.unmount();
+
+		listQuickSteps.mockResolvedValueOnce([]);
+		render(QuickStepsPage);
+		await waitFor(() => expect(screen.getByText(/No quick steps yet/)).toBeInTheDocument());
+		expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+	});
+
 	it('confirms a deleted quick step with its name and action (T34-6)', async () => {
 		listQuickSteps
 			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
