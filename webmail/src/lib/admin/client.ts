@@ -2007,17 +2007,18 @@ async function identityV2ListPage<T>(
     items?: unknown;
     nextCursor?: unknown;
   };
-  if (!Array.isArray(items)) {
+  if (!Array.isArray(items) || items.length > 500) {
     throw new Error("Invalid identity list response");
   }
   if (
     nextCursor !== undefined &&
-    nextCursor !== null &&
-    typeof nextCursor !== "string"
+    (typeof nextCursor !== "string" ||
+      nextCursor.length === 0 ||
+      nextCursor.length > 4096)
   ) {
     throw new Error("Invalid identity list response");
   }
-  return typeof nextCursor === "string" && nextCursor
+  return nextCursor !== undefined
     ? { items: items as T[], nextCursor }
     : { items: items as T[] };
 }

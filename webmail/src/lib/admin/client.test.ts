@@ -559,7 +559,17 @@ describe("admin client", () => {
     });
     await expect(adminIdentitySourcesPage()).resolves.toEqual({ items: [] });
 
-    for (const invalid of [null, [], { items: null }, { items: {} }, { items: [], nextCursor: 123 }]) {
+    for (const invalid of [
+      null,
+      [],
+      { items: null },
+      { items: {} },
+      { items: Array.from({ length: 501 }, () => ({})) },
+      { items: [], nextCursor: null },
+      { items: [], nextCursor: "" },
+      { items: [], nextCursor: "a".repeat(4097) },
+      { items: [], nextCursor: 123 },
+    ]) {
       mockFetch.mockResolvedValueOnce({
         ok: true,
         status: 200,
