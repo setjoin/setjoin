@@ -61,6 +61,7 @@ const bobUnassigned: TestUser = { ...bob, mailboxId: null };
 const carolCandidate: TestUser = { ...bob, id: 7, email: 'carol@example.test', displayName: 'Carol', mailboxId: null };
 const danaProtected: TestUser = { ...bob, id: 8, email: 'dana@example.test', displayName: 'Dana', manageable: false, mailboxId: null };
 const eveWithMailbox: TestUser = { ...bob, id: 9, email: 'eve@example.test', displayName: 'Eve', mailboxId: 99 };
+const frankApprover: TestUser = { ...bob, id: 10, email: 'frank@example.test', displayName: 'Frank', mailboxId: null };
 
 function cloneUser(u: TestUser): TestUser {
 	return { ...u };
@@ -173,11 +174,11 @@ describe('T48 account administration review', () => {
 		await renderPage();
 		const expectGroups = (name: string, email: string, enabled: boolean) => {
 			const profile = screen.getByRole('group', { name: `Profile: ${name} (${email})` });
-			const access = screen.getByRole('group', { name: `Access: ${name} (${email})` });
-			const high = screen.getByRole('group', { name: `High impact: ${name} (${email})` });
 			const row = profile.closest('tr');
 			expect(row).not.toBeNull();
 			const rowEntry = row as HTMLElement;
+			const access = within(rowEntry).getByRole('group', { name: `Access: ${name} (${email})` });
+			const high = within(rowEntry).getByRole('group', { name: `High impact: ${name} (${email})` });
 			expect(within(rowEntry).getByText(name)).toHaveClass('sj-user-name');
 			expect(within(rowEntry).getByText(email)).toHaveClass('sj-user-email');
 			const status = within(rowEntry).getByRole('switch', { name: `Account enabled for ${email}` });
@@ -942,7 +943,7 @@ describe('T48 account administration review', () => {
 		api.list.mockImplementation((q?: string) => {
 			if (q === 'ali') return Promise.resolve([cloneUser(alice)]);
 			if (q === 'carol') return Promise.resolve([carolCandidate, danaProtected, eveWithMailbox].map(cloneUser));
-			if (q === 'eve') return Promise.resolve([eveWithMailbox, danaProtected].map(cloneUser));
+			if (q === 'frank') return Promise.resolve([frankApprover, danaProtected].map(cloneUser));
 			if (q === 'fail') {
 				failCalls += 1;
 				return failCalls === 1
@@ -980,10 +981,11 @@ describe('T48 account administration review', () => {
 		expect(within(approver).getByText('Alice — alice@example.test')).toBeInTheDocument();
 
 		const approverSearch = within(dialog).getByLabelText('Search purge approvers');
-		await fireEvent.input(approverSearch, { target: { value: 'eve' } });
-		await waitFor(() => expect(api.list).toHaveBeenCalledWith('eve', 50, 0), { timeout: 1200 });
-		await waitFor(() => expect(within(approver).getByText('Eve — eve@example.test')).toBeInTheDocument());
+		await fireEvent.input(approverSearch, { target: { value: 'frank' } });
+		await waitFor(() => expect(api.list).toHaveBeenCalledWith('frank', 50, 0), { timeout: 1200 });
+		await waitFor(() => expect(within(approver).getByText('Frank — frank@example.test')).toBeInTheDocument());
 		expect(within(approver).queryByText(/Dana/)).not.toBeInTheDocument();
+		expect(within(approver).queryByText(/Eve/)).not.toBeInTheDocument();
 		expect(within(reconnect).getByText('Carol — carol@example.test')).toBeInTheDocument();
 
 		await fireEvent.input(reconnectSearch, { target: { value: 'fail' } });
@@ -1057,6 +1059,18 @@ describe('T48 account administration review', () => {
 
 	it('selects reconnect and approver candidates, preserves selections across searches, and submits exact reconnect and purge payloads', async () => {
 		const mailbox = makeRetained();
+		const purgePreview = {
+			state: {
+				mailboxId: '88', binding: 'retained' as const, access: 'detached' as const, delivery: 'accepting' as const,
+				boundUserId: null, generation: '2', retainedAt: '2026-01-01T00:00:00Z',
+				retentionUntil: '2027-01-01T00:00:00Z', reason: null,
+			},
+			addresses: [], messageCount: 12, blobCount: 2, blockers: [], previewDigest: 'b'.repeat(64),
+		};
+		api.lifecyclePreview.mockImplementation(async (mailboxId: string | number) => {
+			expect(Number(mailboxId)).toBe(88);
+			return purgePreview;
+		});
 		api.retained.mockResolvedValue([mailbox]);
 		const all = [alice, bobUnassigned, carolCandidate, danaProtected, eveWithMailbox];
 		api.list.mockImplementation((q?: string, limit?: number) => {
@@ -1114,7 +1128,7 @@ describe('T48 account administration review', () => {
 		await fireEvent.click(within(purgeDialog).getByRole('button', { name: 'Request permanent purge' }));
 		await waitFor(() => expect(api.purgeSchedule).toHaveBeenCalledTimes(1));
 		expect(api.lifecyclePreview).toHaveBeenCalledWith(88);
-		expect(api.purgeSchedule).toHaveBeenCalledWith(88, '1', 'a'.repeat(64), 5, 'Retention period elapsed');
+		expect(api.purgeSchedule).toHaveBeenCalledWith(88, '2', 'b'.repeat(64), 5, 'Retention period elapsed');
 		await waitFor(() => expect(screen.queryByRole('dialog', { name: /Retained mailbox/ })).not.toBeInTheDocument());
 		expect(api.lifecycleTransition).toHaveBeenCalledTimes(1);
 	});
