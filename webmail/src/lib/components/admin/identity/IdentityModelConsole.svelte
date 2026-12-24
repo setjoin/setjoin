@@ -1655,6 +1655,11 @@
 		}
 	}
 
+	function matchesTransitionTarget(id: string): boolean {
+		return selectedId === id
+			|| (initialSection === 'transitions' && !selectedId && transitionDetail?.transitionId === id);
+	}
+
 	async function refreshTransition() {
 		const id = transitionDetail?.transitionId ?? transitionPreview?.transitionId;
 		if (!id) return;
@@ -1665,7 +1670,7 @@
 			token === mutationGeneration &&
 			generation === readGeneration &&
 			refreshSeq === transitionRefreshSeq &&
-			(initialSection === 'overview' || selectedId === id);
+			(initialSection === 'overview' || matchesTransitionTarget(id));
 		transitionError = '';
 		try {
 			const live = await adminIdentityTransitionDetail(id);
@@ -1688,7 +1693,7 @@
 		const token = beginMutation();
 		const current = () =>
 			token === mutationGeneration && generation === readGeneration &&
-			selectedId === detail.transitionId;
+			matchesTransitionTarget(detail.transitionId);
 		transitionError = '';
 		try {
 			const updated = await adminIdentityTransitionCancel(
@@ -1714,7 +1719,7 @@
 		const token = beginMutation();
 		const current = () =>
 			token === mutationGeneration && generation === readGeneration &&
-			selectedId === detail.transitionId;
+			matchesTransitionTarget(detail.transitionId);
 		transitionError = '';
 		try {
 			const updated = await adminIdentityTransitionRetry(
@@ -1740,7 +1745,7 @@
 		const token = beginMutation();
 		const current = () =>
 			token === mutationGeneration && generation === readGeneration &&
-			selectedId === detail.transitionId;
+			matchesTransitionTarget(detail.transitionId);
 		transitionError = '';
 		try {
 			const updated = await adminIdentityTransitionRollbackPreview(
@@ -1766,7 +1771,7 @@
 		reportBusy = true;
 		try {
 			const blob = await adminIdentityTransitionReport(id);
-			if (requestId !== reportRequestId || generation !== readGeneration || selectedId !== id) return;
+			if (requestId !== reportRequestId || generation !== readGeneration || !matchesTransitionTarget(id)) return;
 			const url = URL.createObjectURL(blob);
 			const anchor = document.createElement('a');
 			anchor.href = url;
@@ -1774,7 +1779,7 @@
 			anchor.click();
 			URL.revokeObjectURL(url);
 		} catch (error) {
-			if (requestId === reportRequestId && generation === readGeneration && selectedId === id) {
+			if (requestId === reportRequestId && generation === readGeneration && matchesTransitionTarget(id)) {
 				transitionError = parseError(error).message;
 			}
 		} finally {
