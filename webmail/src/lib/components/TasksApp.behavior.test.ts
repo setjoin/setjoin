@@ -528,7 +528,7 @@ describe('TasksApp behavior', () => {
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByLabelText('Assigned to me: Review policy')).toBeTruthy());
 		await fireEvent.change(screen.getByLabelText('Assigned to me: Review policy'), { target: { value: 'completed' } });
-		await vi.waitFor(() => expect(screen.getByText('status denied')).toBeTruthy());
+		await vi.waitFor(() => expect(screen.getByText('Review policy: status denied')).toBeTruthy());
 	});
 
 	it('renders ListSkeleton instead of a centered spinner on initial task load', async () => {

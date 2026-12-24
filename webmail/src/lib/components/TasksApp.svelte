@@ -925,7 +925,7 @@
 			}
 			if (current()) closeListDialog();
 		} catch {
-			if (current()) listDialogError = t('tasks.receipt.unconfirmed');
+			if (stillOpen()) listDialogError = t('tasks.receipt.unconfirmed');
 		} finally {
 			if (listDialogEpoch === epoch) listDialogSaving = false;
 		}
