@@ -29,6 +29,7 @@ const KINSOKU_NO_START: &[char] = &[
     '\u{2026}', // …
     '\u{3001}', // 、
     '\u{3002}', // 。
+    '\u{3009}', // 〉
     '\u{300b}', // 》
     '\u{300d}', // 」
     '\u{300f}', // 』
@@ -44,7 +45,6 @@ const KINSOKU_NO_START: &[char] = &[
     '\u{30fc}', // ー
     '\u{ff01}', // ！
     '\u{ff03}', // ＃
-    '\u{ff04}', // ＄
     '\u{ff05}', // ％
     '\u{ff06}', // ＆
     '\u{ff09}', // ）
@@ -63,11 +63,11 @@ const KINSOKU_NO_START: &[char] = &[
     '\u{ff3d}', // ］
     '\u{ff5d}', // ｝
     '\u{ff5e}', // ～
-    '\u{ffe5}', // ￥
 ];
 
 /// Characters that may not end a line under Kinsoku shori. Includes CJK
-/// opening brackets and quotation marks plus ASCII opening brackets.
+/// opening brackets and quotation marks plus ASCII opening brackets and
+/// full-width currency prefixes.
 const KINSOKU_NO_END: &[char] = &[
     '(', '[', '{', '\u{2018}', // ‘
     '\u{201c}', // “
@@ -83,6 +83,8 @@ const KINSOKU_NO_END: &[char] = &[
     '\u{ff08}', // （
     '\u{ff3b}', // ［
     '\u{ff5b}', // ｛
+    '\u{ff04}', // ＄
+    '\u{ffe5}', // ￥
 ];
 
 /// Whether `ch` is a wide/full-width CJK character used for East Asian font
@@ -129,9 +131,6 @@ fn is_ascii_opening(ch: char) -> bool {
 
 /// Whether a line may break between `left` and `right`.
 pub(crate) fn may_break_between(left: &Glyph, right: &Glyph, kinsoku: bool) -> bool {
-    if left.is_space {
-        return !right.is_space;
-    }
     if right.is_space {
         return false;
     }
@@ -140,6 +139,9 @@ pub(crate) fn may_break_between(left: &Glyph, right: &Glyph, kinsoku: bool) -> b
     }
     if is_ascii_closing(right.ch) || is_ascii_opening(left.ch) {
         return false;
+    }
+    if left.is_space {
+        return true;
     }
     if left.is_wide && right.is_wide {
         return true;
@@ -179,8 +181,18 @@ fn boundary_is_kinsoku_safe(glyphs: &[Glyph], end: usize, kinsoku: bool) -> bool
     if !kinsoku {
         return true;
     }
-    let ends_safely = end == 0 || !kinsoku_forbids_line_end(glyphs[end - 1].ch);
-    let starts_safely = end >= glyphs.len() || !kinsoku_forbids_line_start(glyphs[end].ch);
+    // Spaces hang at the line end or lead the next line, so a break next to
+    // them still must not expose opening/closing punctuation at the visible
+    // line edge.
+    let ends_safely = glyphs[..end]
+        .iter()
+        .rev()
+        .find(|glyph| !glyph.is_space)
+        .is_none_or(|glyph| !kinsoku_forbids_line_end(glyph.ch));
+    let starts_safely = glyphs[end..]
+        .iter()
+        .find(|glyph| !glyph.is_space)
+        .is_none_or(|glyph| !kinsoku_forbids_line_start(glyph.ch));
     ends_safely && starts_safely
 }
 
@@ -280,11 +292,16 @@ mod tests {
 
     #[test]
     fn kinsoku_character_classes_cover_common_punctuation() {
-        for ch in ['。', '、', '，', '」', '）', '！', '？', ',', '.', ')'] {
+        for ch in [
+            '。', '、', '，', '」', '）', '！', '？', '〉', ',', '.', ')',
+        ] {
             assert!(kinsoku_forbids_line_start(ch), "no-start {ch}");
         }
-        for ch in ['（', '「', '《', '【', '“', '(', '['] {
+        for ch in ['（', '「', '《', '【', '“', '(', '[', '＄', '￥'] {
             assert!(kinsoku_forbids_line_end(ch), "no-end {ch}");
+        }
+        for ch in ['＄', '￥'] {
+            assert!(!kinsoku_forbids_line_start(ch), "not no-start {ch}");
         }
         assert!(!kinsoku_forbids_line_start('中'));
         assert!(!kinsoku_forbids_line_end('中'));
@@ -314,6 +331,34 @@ mod tests {
             wrapped_ranges("中文。", 200),
             vec!["中".to_string(), "文。".to_string()]
         );
+    }
+
+    #[test]
+    fn kinsoku_line_start_rules_apply_immediately_after_a_space() {
+        assert_eq!(
+            wrapped_ranges("中文 。", 200),
+            vec!["中".to_string(), "文 。".to_string()]
+        );
+        assert_eq!(
+            wrapped_ranges("abc )", 420),
+            vec!["ab".to_string(), "c )".to_string()]
+        );
+        let space = glyph(' ', 100);
+        let closing = glyph(')', 100);
+        assert!(!may_break_between(&space, &closing, true));
+        assert!(!may_break_between(&space, &closing, false));
+    }
+
+    #[test]
+    fn kinsoku_currency_prefixes_cannot_end_a_line() {
+        assert_eq!(
+            wrapped_ranges("金额￥100", 480),
+            vec!["金额".to_string(), "￥100".to_string()]
+        );
+        assert!(kinsoku_forbids_line_end('￥'));
+        assert!(!kinsoku_forbids_line_start('￥'));
+        assert!(kinsoku_forbids_line_end('＄'));
+        assert!(!kinsoku_forbids_line_start('＄'));
     }
 
     #[test]

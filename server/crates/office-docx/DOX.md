@@ -181,8 +181,11 @@ between characters; Latin/other words break at spaces and after explicit
 boundaries and a single oversized glyph always advances. Kinsoku shori is
 enabled per paragraph (`kinsoku: bool`, default true) and exposed as
 `kinsoku_forbids_line_start` (no leading closing punctuation/brackets such as
-`。、，」）！？,.;:?!)]}`) and `kinsoku_forbids_line_end` (no trailing opening
-punctuation/brackets such as `（「《【“([{`). Trailing spaces hang outside
+`。、，」）！？〉,.;:?!)]}`) and `kinsoku_forbids_line_end` (no trailing opening
+punctuation/brackets such as `（「《【“([{` plus full-width currency prefixes
+`＄￥`). Kinsoku line-start/line-end and ASCII closing/opening rules also apply
+immediately after a space so a break at a space never starts the next line with
+forbidden punctuation. Trailing spaces hang outside
 measured line width; leading spaces count once content follows. `\n` forces a
 soft line break, `\t` advances by `LayoutConfig::default_tab_stop_twips`, and
 `\r` is ordinary text unless normalized by the caller. Alignment shifts line
@@ -230,10 +233,11 @@ footer_height)`; non-positive body width/height is `InvalidSection`.
 `HeaderFooterContent` is ordered `HeaderFooterSegment::Text` and
 `PageField` (`PageNumber`, `TotalPages`, `SectionPageNumber`, `SectionPages`),
 rendered after final pagination. Selection uses `First` for the first page of
-a section when `different_first_page` and a first binding exist, `Even` when
-`different_odd_even` and the displayed page number is even and an even binding
-exists, else `Odd` with fallback to the odd binding; an absent binding renders
-`None`. `HeaderFooterLayout` records the selected variant, rendered text and
+a section when `different_first_page`, and `Even` for an even displayed page
+when `different_odd_even`. When the enabled distinct binding is absent, that
+first/even page intentionally renders blank (`None`) rather than falling back
+to `Odd`; the odd binding is the fallback only when the corresponding distinct
+flag is off. `HeaderFooterLayout` records the selected variant, rendered text and
 box `Rect`; `PageLayout` records physical dimensions, orientation, margins,
 body rect and header/footer boxes. Continuous numbering starts at the previous
 section's last displayed number plus one; restarted numbering starts at the
@@ -313,7 +317,9 @@ keep-lines-together and keep-with-next behavior, missing-font diagnostics and
 identical pagination without substituted page breaks, loaded metric tables,
 multi-section orientation/margin/header/footer/page-number switches with
 distinct first/even/odd bindings and body/footer geometry, header/footer
-fallback, continuous and restarted numbering reflow after paragraph
+default fallback with distinct flags off and blank absent first/even
+bindings, Kinsoku space-adjacent closing punctuation and full-width currency
+prefixes, continuous and restarted numbering reflow after paragraph
 insert/delete, B01 contract save/reopen/reflow after mixed CJK/Latin paragraph
 insertion/deletion, and deterministic repeated layout. Pagination unit tests
 in `src/pagination/*` cover metric parsing, section orientation, line breaking,

@@ -313,7 +313,11 @@ pub enum HeaderFooterVariant {
     First,
     /// Even-numbered page with different-odd/even enabled.
     Even,
-    /// Default binding (odd page, or fallback for absent first/even bindings).
+    /// Default odd-page binding. Used for every page when the matching
+    /// distinct-binding flag is off. When `different_first_page` or
+    /// `different_odd_even` is enabled and the matching first/even binding is
+    /// absent, that page intentionally renders blank instead of falling back
+    /// here.
     Odd,
 }
 
@@ -385,8 +389,12 @@ pub struct Section {
     /// margin expands the body's bottom boundary.
     pub footer_height_twips: i32,
     /// Bind the first page of the section separately.
+    /// When enabled and no first binding is present, the first page renders
+    /// blank rather than falling back to the odd binding.
     pub different_first_page: bool,
     /// Bind even pages separately from odd pages.
+    /// When enabled and no even binding is present, even pages render blank
+    /// rather than falling back to the odd binding.
     pub different_odd_even: bool,
     /// Header bindings.
     pub headers: HeaderFooterBinding,

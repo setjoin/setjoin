@@ -149,6 +149,71 @@ fn kinsoku_boundaries_prevent_forbidden_line_breaks() {
 }
 
 #[test]
+fn kinsoku_enforces_closing_and_currency_rules_across_spaces() {
+    let table = metrics();
+    let cfg = config();
+
+    // "中文 。": breaking after the space would start the next line
+    // with "。", so "中" wraps alone and "文 。" stays together.
+    let mut document = LayoutDocument::new(simple_section(480, 3000));
+    document.append_paragraph(mixed_paragraph("中文 。"));
+    let layout = document.layout(&table, &cfg).expect("kinsoku space layout");
+    assert_eq!(page_line_texts(&layout, 0), vec!["中", "文 。"]);
+
+    // "abc )": ASCII closing punctuation may not start a line even after a
+    // space, so the wrap must not split after the space.
+    let mut document = LayoutDocument::new(simple_section(420, 3000));
+    document.append_paragraph(mixed_paragraph("abc )"));
+    let layout = document.layout(&table, &cfg).expect("ascii space layout");
+    assert_eq!(page_line_texts(&layout, 0), vec!["ab", "c )"]);
+    for page in &layout.pages {
+        for line in &page.lines {
+            if let Some(first) = line.text.trim_start().chars().next() {
+                assert!(
+                    !kinsoku_forbids_line_start(first),
+                    "line starts with forbidden punctuation: {:?}",
+                    line.text
+                );
+                assert_ne!(first, ')', "line starts with ASCII closing bracket");
+            }
+        }
+    }
+
+    // Full-width currency prefixes stay with the following amount instead of
+    // being stranded at the end of a line.
+    for prefix in ['￥', '＄'] {
+        assert!(kinsoku_forbids_line_end(prefix));
+        assert!(!kinsoku_forbids_line_start(prefix));
+        let text = format!("金额{prefix}100");
+        let mut document = LayoutDocument::new(simple_section(600, 3000));
+        document.append_paragraph(mixed_paragraph(&text));
+        let layout = document
+            .layout(&table, &cfg)
+            .expect("currency prefix layout");
+        assert_eq!(
+            page_line_texts(&layout, 0),
+            vec!["金额".to_string(), format!("{prefix}100")]
+        );
+        assert!(
+            !layout.pages[0]
+                .lines
+                .iter()
+                .any(|line| line.text.ends_with(prefix)),
+            "currency prefix must not end a line"
+        );
+    }
+
+    // "〉" is a closing bracket matching the "〈" opening-bracket rule.
+    assert!(kinsoku_forbids_line_start('〉'));
+    let mut document = LayoutDocument::new(simple_section(480, 3000));
+    document.append_paragraph(mixed_paragraph("中文〉"));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("rangle kinsoku layout");
+    assert_eq!(page_line_texts(&layout, 0), vec!["中", "文〉"]);
+}
+
+#[test]
 fn latin_words_wrap_at_spaces_and_oversized_words_break_cleanly() {
     let table = metrics();
     let cfg = config();
@@ -682,27 +747,134 @@ fn sections_orientation_margins_headers_footers_and_numbering() {
 }
 
 #[test]
-fn header_footer_bindings_fall_back_to_odd_and_are_absent_when_unset() {
+fn header_footer_bindings_fall_back_to_odd_only_when_distinct_flags_are_off() {
     let table = metrics();
     let cfg = config();
+
+    // With distinct-binding flags off, every page uses the default odd binding.
     let section = simple_section(2000, 480)
-        .with_different_first_page(true)
-        .with_different_odd_even(true)
-        .with_headers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd header")));
+        .with_headers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd header")))
+        .with_footers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd footer")));
     let mut document = LayoutDocument::new(section);
-    document.append_paragraph(mixed_paragraph("a\nb"));
-    document.append_paragraph(mixed_paragraph("c\nd"));
-    let layout = document
-        .layout(&table, &cfg)
-        .expect("header fallback layout");
+    document.append_paragraph(mixed_paragraph("a\nb\nc\nd"));
+    let layout = document.layout(&table, &cfg).expect("odd fallback layout");
     assert_eq!(layout.page_count(), 2);
-    for (index, page) in layout.pages.iter().enumerate() {
+    for page in &layout.pages {
         let header = page.header.as_ref().expect("odd fallback header");
         assert_eq!(header.variant, HeaderFooterVariant::Odd);
         assert_eq!(header.text, "odd header");
-        assert!(page.footer.is_none());
-        assert_eq!(page.section_page_number, index as u32 + 1);
+        let footer = page.footer.as_ref().expect("odd fallback footer");
+        assert_eq!(footer.variant, HeaderFooterVariant::Odd);
+        assert_eq!(footer.text, "odd footer");
     }
+
+    // different_first_page with an absent first binding renders the first page
+    // blank; later pages still use odd when different_odd_even is off.
+    let section = simple_section(2000, 480)
+        .with_different_first_page(true)
+        .with_headers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd header")))
+        .with_footers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd footer")));
+    let mut document = LayoutDocument::new(section);
+    document.append_paragraph(mixed_paragraph("a\nb\nc\nd"));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("blank first page layout");
+    assert_eq!(layout.page_count(), 2);
+    assert!(layout.pages[0].header.is_none());
+    assert!(layout.pages[0].footer.is_none());
+    for page in &layout.pages[1..] {
+        assert_eq!(
+            page.header.as_ref().expect("odd header").variant,
+            HeaderFooterVariant::Odd
+        );
+        assert_eq!(
+            page.footer.as_ref().expect("odd footer").variant,
+            HeaderFooterVariant::Odd
+        );
+    }
+
+    // different_odd_even with an absent even binding renders even pages blank;
+    // odd pages keep the default odd binding.
+    let section = simple_section(2000, 240)
+        .with_different_odd_even(true)
+        .with_headers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd header")))
+        .with_footers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd footer")));
+    let mut document = LayoutDocument::new(section);
+    document.append_paragraph(mixed_paragraph("a\nb\nc"));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("blank even page layout");
+    assert_eq!(layout.page_count(), 3);
+    assert_eq!(layout.pages[1].displayed_number, 2);
+    assert_eq!(layout.pages[1].section_page_number, 2);
+    assert_eq!(
+        layout.pages[0]
+            .header
+            .as_ref()
+            .expect("odd page 1 header")
+            .variant,
+        HeaderFooterVariant::Odd
+    );
+    assert_eq!(
+        layout.pages[0]
+            .footer
+            .as_ref()
+            .expect("odd page 1 footer")
+            .variant,
+        HeaderFooterVariant::Odd
+    );
+    assert!(layout.pages[1].header.is_none());
+    assert!(layout.pages[1].footer.is_none());
+    assert_eq!(
+        layout.pages[2]
+            .header
+            .as_ref()
+            .expect("odd page 3 header")
+            .variant,
+        HeaderFooterVariant::Odd
+    );
+    assert_eq!(
+        layout.pages[2]
+            .footer
+            .as_ref()
+            .expect("odd page 3 footer")
+            .variant,
+        HeaderFooterVariant::Odd
+    );
+
+    // Both distinct flags enabled with only odd bindings: first and even pages
+    // are intentionally blank, while odd pages keep the odd binding.
+    let section = simple_section(2000, 240)
+        .with_different_first_page(true)
+        .with_different_odd_even(true)
+        .with_headers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd header")))
+        .with_footers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd footer")));
+    let mut document = LayoutDocument::new(section);
+    document.append_paragraph(mixed_paragraph("a\nb\nc"));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("blank first/even layout");
+    assert_eq!(layout.page_count(), 3);
+    assert!(layout.pages[0].header.is_none());
+    assert!(layout.pages[0].footer.is_none());
+    assert!(layout.pages[1].header.is_none());
+    assert!(layout.pages[1].footer.is_none());
+    assert_eq!(
+        layout.pages[2]
+            .header
+            .as_ref()
+            .expect("odd page 3 header")
+            .variant,
+        HeaderFooterVariant::Odd
+    );
+    assert_eq!(
+        layout.pages[2]
+            .footer
+            .as_ref()
+            .expect("odd page 3 footer")
+            .variant,
+        HeaderFooterVariant::Odd
+    );
 }
 
 #[test]
@@ -1081,7 +1253,11 @@ fn layout_is_deterministic_across_repeats_and_metric_table_order() {
                 .with_odd(labeled_footer("H"))
                 .with_even(labeled_footer("He")),
         )
-        .with_footers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::page_of_total()));
+        .with_footers(
+            HeaderFooterBinding::new()
+                .with_odd(HeaderFooterContent::page_of_total())
+                .with_even(HeaderFooterContent::page_of_total()),
+        );
     let mut document = LayoutDocument::new(section);
     document.append_paragraph(
         mixed_paragraph(

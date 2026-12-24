@@ -891,14 +891,16 @@ fn select_binding<'a>(
     section_page_number: u32,
 ) -> Option<(HeaderFooterVariant, &'a HeaderFooterContent)> {
     if section_page_number == 1 && section.different_first_page {
-        if let Some(content) = &binding.first {
-            return Some((HeaderFooterVariant::First, content));
-        }
+        return binding
+            .first
+            .as_ref()
+            .map(|content| (HeaderFooterVariant::First, content));
     }
     if section.different_odd_even && page_number.is_multiple_of(2) {
-        if let Some(content) = &binding.even {
-            return Some((HeaderFooterVariant::Even, content));
-        }
+        return binding
+            .even
+            .as_ref()
+            .map(|content| (HeaderFooterVariant::Even, content));
     }
     binding
         .odd
@@ -1367,6 +1369,24 @@ mod tests {
             HeaderFooterBinding::new().with_odd(HeaderFooterContent::field(PageField::PageNumber));
         assert_eq!(
             select_binding(&binding, &plain, 2, 2).map(|(variant, _)| variant),
+            Some(HeaderFooterVariant::Odd)
+        );
+        let distinct = Section::a4()
+            .with_different_first_page(true)
+            .with_different_odd_even(true)
+            .with_headers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd")));
+        assert!(select_binding(&distinct.headers, &distinct, 1, 1).is_none());
+        assert!(select_binding(&distinct.headers, &distinct, 2, 2).is_none());
+        assert_eq!(
+            select_binding(&distinct.headers, &distinct, 3, 3).map(|(variant, _)| variant),
+            Some(HeaderFooterVariant::Odd)
+        );
+        let first_only = Section::a4()
+            .with_different_first_page(true)
+            .with_headers(HeaderFooterBinding::new().with_odd(HeaderFooterContent::text("odd")));
+        assert!(select_binding(&first_only.headers, &first_only, 1, 1).is_none());
+        assert_eq!(
+            select_binding(&first_only.headers, &first_only, 2, 2).map(|(variant, _)| variant),
             Some(HeaderFooterVariant::Odd)
         );
         let rect = header_footer_rect(&plain, plain.page_dimensions(), true);
