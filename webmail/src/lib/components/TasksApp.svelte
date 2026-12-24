@@ -116,8 +116,12 @@
 	let pendingUnsaved = $state.raw<UnsavedGuard | null>(null);
 	let unsavedReturnFocus = $state.raw<HTMLElement | null>(null);
 	let modalBaseline = $state('');
-	let submittedEpoch = $state<number | null>(null);
-	const modalDirty = $derived(showModal && modalMode !== 'detail' && submittedEpoch !== modalEpoch && modalBaseline !== JSON.stringify(form));
+	let submittedSnapshot = $state<string | null>(null);
+	const formSnapshot = $derived(JSON.stringify(form));
+	const modalDirty = $derived(
+		showModal && modalMode !== 'detail' &&
+		formSnapshot !== modalBaseline && formSnapshot !== submittedSnapshot
+	);
 
 	// Shared task lists (always enabled).
 	const sharedListsEnabled = true;
@@ -496,7 +500,7 @@
 			if (!isCurrent()) return;
 			error = parseError(e).message;
 		} finally {
-			if (alive && (modalEpoch === epoch || !showModal)) commentSaving = false;
+			if (alive && modalEpoch === epoch) commentSaving = false;
 		}
 	}
 
@@ -647,7 +651,11 @@
 			if (isTaskAccessLoss(e)) {
 				personalAccess++;
 				if (modalActionTarget?.kind === 'personal') retireTaskModal();
-				if (pendingDeleteTask?.target.kind === 'personal') pendingDeleteTask = null;
+				const pendingDelete = pendingDeleteTask;
+				if (pendingDelete?.target.kind === 'personal') {
+					pendingDeleteTask = null;
+					restoreFocusAfterTaskDelete(pendingDelete.returnFocus);
+				}
 			}
 			if (rethrowIfCurrent) throw e;
 			personalRefreshError = parseError(e).message;
@@ -951,7 +959,8 @@
 		};
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
-		submittedEpoch = null;
+		commentSaving = false;
+		submittedSnapshot = null;
 		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
@@ -981,7 +990,8 @@
 		};
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
-		submittedEpoch = null;
+		commentSaving = false;
+		submittedSnapshot = null;
 		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
@@ -996,6 +1006,7 @@
 		activity = [];
 		commentBody = '';
 		commentMentions = [];
+		commentSaving = false;
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
 		loadActivity(task.id);
@@ -1012,7 +1023,8 @@
 		closeMentionSuggestions();
 		formServerError = '';
 		modalActionTarget = null;
-		submittedEpoch = null;
+		commentSaving = false;
+		submittedSnapshot = null;
 		modalBaseline = '';
 		if (pendingUnsaved?.surface === 'task') {
 			pendingUnsaved = null;
@@ -1096,7 +1108,8 @@
 			if (alive) taskFormElement?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
 			return;
 		}
-		submittedEpoch = operationEpoch;
+		const submitted = JSON.stringify(form);
+		submittedSnapshot = submitted;
 		const session = getWebmailSyncCoordinator('member');
 		const generation = session.sessionGeneration;
 		const ownsRead = () => alive && !session.disposed && session.sessionGeneration === generation && isTargetAccessible(target, targetAccess);
@@ -1125,7 +1138,10 @@
 				// (an empty string would error); a present id nests the new subtask.
 				if (form.parentId) data.parentId = form.parentId;
 				const created = await taskActions.create(target, data, ownsRead);
-				if (ownsDialog()) closeModal();
+				if (ownsDialog()) {
+					if (JSON.stringify(form) === submitted) closeModal();
+					else modalBaseline = submitted;
+				}
 				// A later dialog owns its own form, while the board still owns this read.
 				const issue = await created.refresh;
 				if (ownsRead()) reportRefreshErrorIfCurrent(created.target, issue, targetAccess);
@@ -1135,7 +1151,8 @@
 				data.parentId = form.parentId;
 				const updated = await taskActions.update(target, editingTask.id, data, 'update', ownsRead);
 				if (ownsDialog()) {
-					closeModal();
+					if (JSON.stringify(form) === submitted) closeModal();
+					else modalBaseline = submitted;
 					reportRefreshErrorIfCurrent(target, updated.refreshError, targetAccess);
 				}
 			}
@@ -1147,7 +1164,7 @@
 				if (ownsDialog()) formServerErrorElement?.focus();
 			}
 		} finally {
-			if (modalEpoch === operationEpoch) submittedEpoch = null;
+			if (modalEpoch === operationEpoch) submittedSnapshot = null;
 		}
 	}
 
@@ -1487,6 +1504,7 @@
 		const pendingTask = pendingDeleteTask;
 		if (pendingTask && pendingTask.target.kind === 'list' && pendingTask.target.listId === listId) {
 			pendingDeleteTask = null;
+			restoreFocusAfterTaskDelete(pendingTask.returnFocus);
 		}
 		if (pendingDeleteList?.id === listId) pendingDeleteList = null;
 		if (membersDialogList?.id === listId) membersDialogList = null;
@@ -1743,6 +1761,9 @@
 											await setAssignedStatus(row.id, status);
 										} catch (err) {
 											error = parseError(err).message;
+										} finally {
+											await tick();
+											if (alive) restoreFocusAfterStatusMove(row.id);
 										}
 									}}
 									options={statusColumns.map((s) => ({ value: s, label: statusLabel(s) }))}

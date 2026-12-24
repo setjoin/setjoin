@@ -4,7 +4,7 @@
  * replace a real Windows screen-reader pass or Outlook Classic comparison.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { tick } from 'svelte';
+import { settled, tick } from 'svelte';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import TasksApp from './TasksApp.svelte';
 
@@ -369,5 +369,132 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		await screen.findByText('status denied');
 		expect(h.showToast).not.toHaveBeenCalled();
 		expect(screen.getAllByRole('alert')).toHaveLength(1);
+	});
+
+	it('guards an edit made while an earlier save is still in flight', async () => {
+		h.tasks.set([alpha]);
+		const save = Promise.withResolvers<void>();
+		h.updateTask.mockReturnValueOnce(save.promise);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit task — Prepare launch' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Edit task' });
+		const title = within(dialog).getByLabelText('Title');
+		await fireEvent.input(title, { target: { value: 'Submitted title' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ title: 'Submitted title' })));
+		await fireEvent.input(title, { target: { value: 'Mid-save edit' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		await tick();
+		expect(screen.getByText('Unsaved changes')).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+		await vi.waitFor(() => expect(screen.queryByText('Unsaved changes')).toBeNull());
+		expect(within(screen.getByRole('dialog', { name: 'Edit task' })).getByLabelText('Title')).toHaveValue('Mid-save edit');
+		save.resolve();
+		await settled();
+	});
+
+	it('does not discard a mid-save edit when the earlier save completes', async () => {
+		h.tasks.set([alpha]);
+		const save = Promise.withResolvers<void>();
+		h.updateTask.mockReturnValueOnce(save.promise);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit task — Prepare launch' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Edit task' });
+		const title = within(dialog).getByLabelText('Title');
+		await fireEvent.input(title, { target: { value: 'Submitted title' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ title: 'Submitted title' })));
+		await fireEvent.input(title, { target: { value: 'Late edit' } });
+		save.resolve();
+		await vi.waitFor(() => expect(h.loadTasks.mock.calls.length).toBeGreaterThanOrEqual(2));
+		await settled();
+		expect(screen.getByRole('dialog', { name: 'Edit task' })).toBeVisible();
+		expect(within(screen.getByRole('dialog', { name: 'Edit task' })).getByLabelText('Title')).toHaveValue('Late edit');
+		await fireEvent.click(within(screen.getByRole('dialog', { name: 'Edit task' })).getByRole('button', { name: 'Cancel' }));
+		await tick();
+		expect(screen.getByText('Unsaved changes')).toBeVisible();
+	});
+
+	it('leaves the next task comment enabled after closing a task with an in-flight comment', async () => {
+		h.tasks.set([alpha, beta]);
+		const post = Promise.withResolvers<void>();
+		h.taskCommentCreate.mockReturnValueOnce(post.promise);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const detailA = await openDetailFromTrigger('Prepare launch');
+		await fireEvent.input(within(detailA).getByLabelText('Comment'), { target: { value: 'First comment' } });
+		await fireEvent.click(within(detailA).getByRole('button', { name: 'Comment' }));
+		await vi.waitFor(() => expect(h.taskCommentCreate).toHaveBeenCalledWith('11', 'First comment', []));
+		await fireEvent.click(within(detailA).getByRole('button', { name: 'Close' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Prepare launch' })).toBeNull());
+		const detailB = await openDetailFromTrigger('Review policy');
+		await fireEvent.input(within(detailB).getByLabelText('Comment'), { target: { value: 'Second comment' } });
+		expect(within(detailB).getByRole('button', { name: 'Comment' })).toBeEnabled();
+		post.resolve();
+		await settled();
+		expect(screen.getByRole('dialog', { name: 'Review policy' })).toBeVisible();
+		expect(within(detailB).getByRole('button', { name: 'Comment' })).toBeEnabled();
+	});
+
+	it('restores focus after an assigned status move removes its filtered row', async () => {
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([{ id: '31', title: 'Review policy', status: 'needs-action', ownerEmail: 'owner@example.test', ownerName: 'Owner', listName: 'Governance' }]);
+		const write = Promise.withResolvers<void>();
+		h.setAssignedStatus.mockImplementation((id: string, status: string) => {
+			h.assignedTasks.update((rows) => (rows as Array<{ id: string; status: string }>).map((row) => (row.id === id ? { ...row, status } : row)));
+			return write.promise;
+		});
+		render(TasksApp);
+		const assignedSelect = (await screen.findByLabelText('Assigned to me: Review policy')) as HTMLSelectElement;
+		const compactFilter = document.querySelector<HTMLSelectElement>('[data-compact-status-filter="status"]');
+		if (!compactFilter) throw new Error('Expected the compact status filter');
+		await fireEvent.change(compactFilter, { target: { value: 'needs-action' } });
+		await settled();
+		assignedSelect.focus();
+		expect(assignedSelect).toHaveFocus();
+		await fireEvent.change(assignedSelect, { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(h.setAssignedStatus).toHaveBeenCalledWith('31', 'completed'));
+		await vi.waitFor(() => expect(screen.queryByLabelText('Assigned to me: Review policy')).toBeNull());
+		write.resolve();
+		await settled();
+		await vi.waitFor(() => expect(within(screen.getByRole('complementary')).getByLabelText('Filter by status')).toHaveFocus());
+		expect(document.activeElement).not.toBe(document.body);
+	});
+
+	it('restores focus when personal access loss clears an open delete confirmation', async () => {
+		h.tasks.set([alpha]);
+		render(TasksApp);
+		await screen.findByText('Prepare launch');
+		const detail = await openDetailFromTrigger('Prepare launch');
+		await fireEvent.click(within(detail).getByRole('button', { name: 'Delete' }));
+		expect(await screen.findByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeVisible();
+		// The delete confirmation's opener (the list-row trigger) is removed before access loss retires the dialog.
+		h.viewMode.set('kanban');
+		await settled();
+		h.loadTasks.mockRejectedValueOnce(Object.assign(new Error('tasks forbidden'), { status: 403 }));
+		await fireEvent.input(screen.getByLabelText('Search tasks'), { target: { value: 'trigger access loss' } });
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Prepare launch' })).toBeNull());
+		await vi.waitFor(() => expect(within(screen.getByRole('complementary')).getByLabelText('Filter by status')).toHaveFocus());
+		expect(document.activeElement).not.toBe(document.body);
+	});
+
+	it('restores focus when shared-list retirement clears an open delete confirmation', async () => {
+		h.taskLists.set([{ id: 'team', name: 'Team Plan', role: 'owner', members: [] }]);
+		h.listTasks.set([{ ...alpha, id: '21', title: 'Team task' }]);
+		h.activeView.set({ kind: 'list', listId: 'team' });
+		render(TasksApp);
+		const deleteButton = await screen.findByRole('button', { name: 'Delete task — Team task' });
+		deleteButton.focus();
+		await fireEvent.click(deleteButton);
+		expect(await screen.findByRole('dialog', { name: 'Delete task — Team task' })).toBeVisible();
+		h.taskLists.set([]);
+		h.listTasks.set([]);
+		h.activeView.set({ kind: 'personal' });
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete task — Team task' })).toBeNull());
+		await vi.waitFor(() => expect(within(screen.getByRole('complementary')).getByLabelText('Filter by status')).toHaveFocus());
+		expect(document.activeElement).not.toBe(document.body);
 	});
 });
