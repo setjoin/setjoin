@@ -400,6 +400,10 @@
     }
   });
 
+  // Deduplicate URL-driven invalid-return toasts so session resolution flipping
+  // from false->true while still on '/' does not emit the warning twice.
+  let lastInvalidReturnToastUrl = '';
+
   // Post-login redirect to first enabled app
   $effect(() => {
     if ($authenticated && page.url.pathname === '/') {
@@ -409,9 +413,11 @@
       const oidcContinuation = parseOIDCOPContinuation(continueRaw);
       const returnTo = parseLoginReturnTo(returnToRaw);
       if (oidcContinuation) {
+        lastInvalidReturnToastUrl = '';
         clearPendingLoginReturnTo();
         window.location.assign(oidcContinuation);
       } else if (returnTo) {
+        lastInvalidReturnToastUrl = '';
         clearPendingLoginReturnTo();
         goto(returnTo, { replaceState: true });
       } else if (continueRaw !== null || returnToRaw !== null || returnInvalid || guestSession) {
@@ -419,12 +425,17 @@
         // session outranks any task remembered for a previous SSO round-trip.
         clearPendingLoginReturnTo();
         if (returnInvalid || (returnToRaw !== null && !returnTo)) {
-          untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
+          const urlKey = `${page.url.pathname}?${page.url.searchParams?.toString() ?? ''}`;
+          if (lastInvalidReturnToastUrl !== urlKey) {
+            lastInvalidReturnToastUrl = urlKey;
+            untrack(() => showToast(t('login.return_to_invalid'), { variant: 'danger' }));
+          }
         }
         if ($sessionResolved || $jmapSession !== null) {
           goto($firstEnabledApp, { replaceState: true });
         }
       } else {
+        lastInvalidReturnToastUrl = '';
         const pending = consumePendingLoginReturnToResult();
         if (pending.status === 'ok') {
           goto(pending.returnTo, { replaceState: true });
@@ -437,6 +448,8 @@
           }
         }
       }
+    } else {
+      lastInvalidReturnToastUrl = '';
     }
   });
 

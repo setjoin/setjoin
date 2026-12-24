@@ -395,6 +395,28 @@ describe('Post-login redirect', () => {
 		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
 	});
 
+	it('emits login.return_to_invalid only once when session resolution follows authentication on /?returnInvalid=1', async () => {
+		setPathname('/');
+		setSearch('returnInvalid=1');
+		jmapSession.set(null);
+		sessionResolved.set(false);
+		setAuthenticated();
+
+		const { container } = render(Layout);
+
+		await waitFor(() => {
+			expect(container.querySelectorAll('.sj-toast')).toHaveLength(1);
+		});
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
+		sessionResolved.set(true);
+		await waitFor(() => {
+			expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+		});
+		expect(container.querySelectorAll('.sj-toast')).toHaveLength(1);
+	});
+
 	it('does not follow a stale SSO pending returnTo for a guest session and clears it', async () => {
 		const stale = '/agent/confirm/22222222-2222-4222-8222-222222222222';
 		sessionStorage.setItem(
