@@ -47,6 +47,7 @@
 		// A new pending return target re-arms the warn-then-proceed confirmation.
 		void loginReturnTo;
 		ssoWarningShownFor = null;
+		ssoReturnWarning = '';
 	});
 
 	let hostname = $derived(typeof window !== 'undefined' ? window.location.hostname : '');

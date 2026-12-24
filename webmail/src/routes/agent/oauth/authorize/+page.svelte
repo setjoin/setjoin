@@ -148,9 +148,13 @@
 	async function loadConsentPreview(): Promise<void> {
 		const generation = ++viewGeneration;
 		activeAbort?.abort();
+		submitAbort?.abort();
+		submitAbort = null;
 		const controller = new AbortController();
 		activeAbort = controller;
 		loading = true;
+		submitting = null;
+		allowDelegatedMailboxes = false;
 		errorState = 'none';
 		errorMessage = '';
 		submitError = '';
