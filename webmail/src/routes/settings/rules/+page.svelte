@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { authIdentity, impersonating, user } from '$lib/stores/auth';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
@@ -15,7 +15,7 @@
 	} from '$lib/api/rules';
 	import {
 		Card, Button, IconButton, Input, Select, Switch, Checkbox,
-		EmptyState, Spinner, showToast
+		EmptyState, Spinner, Dialog, showToast
 	} from '$lib/components/ui';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
@@ -61,6 +61,13 @@
 		}
 	}
 
+	function changeActionType(act: ActionRow, nextType: string) {
+		const prevKey = paramKeyFor(act.type);
+		const nextKey = paramKeyFor(nextType);
+		act.type = nextType;
+		if (prevKey !== nextKey) act.param = '';
+	}
+
 	function validConditionRow(cond: CondRow): boolean {
 		if (HEADER_FIELDS.has(cond.field)) {
 			return (HEADER_OPS as readonly string[]).includes(cond.op) && cond.value.trim().length > 0;
@@ -93,6 +100,8 @@
 	let saving = $state(false);
 	let previewReady = $state(false);
 	let applyDraft = $state<RuleConditionProgram | null>(null);
+	let deletePrompt = $state<{ rule: UserRule; trigger: HTMLElement | null } | null>(null);
+	let deleteError = $state('');
 
 	const isDirty = $derived(
 		applyDraft !== null || (form !== null && formSnapshot !== null && JSON.stringify(form) !== formSnapshot)
@@ -111,6 +120,8 @@
 		initial = false;
 		untrack(() => {
 			cancel();
+			deletePrompt = null;
+			deleteError = '';
 			rules = [];
 			saving = false;
 			uncertain = false;
@@ -219,6 +230,19 @@
 			&& !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(a.type));
 	}
 
+	// Why a stored rule stays read-only here. The wording stays user-facing:
+	// it explains the effect (editor cannot reproduce/change the program) and
+	// who can help instead of exposing internal action or condition names.
+	function readOnlyReason(r: UserRule): string {
+		if (canEdit(r)) return '';
+		if (canAuthorActions(r)) return t('rules.readOnlyReasonComplex');
+		// A disabled delivery rule also has a closed switch: say why it cannot
+		// be turned on here, not just why the program cannot be edited.
+		return r.enabled
+			? t('rules.readOnlyReasonDelivery')
+			: t('rules.readOnlyReasonDeliveryOff');
+	}
+
 	// apply_rules skips a whole forwarding rule. For other stored programs
 	// apply_action suppresses only the individual send-time actions on a sweep.
 	function sweepActions(r: UserRule): RuleReplayInput['actions'] {
@@ -320,21 +344,23 @@
 
 	// Serialize writes through the confirming read. A late response (or an old
 	// Undo toast) must never change the next account's editor or rule list.
-	async function persist(write: () => Promise<unknown>, confirmed?: () => void) {
+	async function persist(write: () => Promise<unknown>, confirmed?: () => void): Promise<boolean> {
 		const { signal } = active;
-		if (signal.aborted || saving || applyBusy || loading || loadFailed || uncertain) return;
+		if (signal.aborted || saving || applyBusy || loading || loadFailed || uncertain) return false;
 		saving = true;
 		error = '';
 		try {
 			await write();
-			if (signal.aborted) return;
+			if (signal.aborted) return false;
 			cancel();
 			applyRuleId = null;
 			applyDraft = null;
 			await load();
-			if (!signal.aborted) confirmed?.();
+			if (signal.aborted) return false;
+			confirmed?.();
+			return true;
 		} catch (e) {
-			if (signal.aborted) return;
+			if (signal.aborted) return false;
 			if (e instanceof EdgeProblemError && e.status >= 400 && e.status < 500) {
 				error = parseError(e).message;
 			} else if (form || applyDraft) {
@@ -346,6 +372,7 @@
 				loadFailed = true;
 				error = t('rules.readFailed');
 			}
+			return false;
 		} finally {
 			if (!signal.aborted) saving = false;
 		}
@@ -368,14 +395,50 @@
 		await persist(() => updateRule(r.id, { enabled: !r.enabled }));
 	}
 
-	async function remove(r: UserRule) {
+	function deleteReason(r: UserRule): string {
+		if (!Array.isArray(r.conditions) || !Array.isArray(r.actions) || !r.name.trim()) {
+			return t('rules.deleteReasonStored');
+		}
+		if (!canAuthorActions(r)) return t('rules.deleteReasonDelivery');
+		return t('rules.deleteReasonLimits');
+	}
+
+	async function focusAfterDelete(trigger: HTMLElement | null) {
+		await tick();
+		if (trigger?.isConnected) {
+			trigger.focus();
+			return;
+		}
+		const fallback =
+			document.querySelector<HTMLElement>('.sj-rules-entry [data-testid^="rule-delete-"]') ??
+			document.querySelector<HTMLElement>('[data-testid="rules-new-btn"]');
+		fallback?.focus();
+	}
+
+	async function focusPageError() {
+		await tick();
+		const target =
+			document.querySelector<HTMLElement>('.sj-rules-page [data-testid="rules-retry-btn"]') ??
+			document.querySelector<HTMLElement>('.sj-rules-page [role="alert"]');
+		target?.focus();
+	}
+
+	function requestDelete(r: UserRule, event: MouseEvent) {
+		const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+		if (saving || applyBusy || applyDraft || deletePrompt) return;
 		const snapshot = restoreInput(r);
+		if (!snapshot) {
+			error = '';
+			deleteError = '';
+			deletePrompt = { rule: r, trigger };
+			return;
+		}
+		void removeWithUndo(r, snapshot);
+	}
+
+	async function removeWithUndo(r: UserRule, snapshot: RuleInput) {
 		const { signal } = active;
 		await persist(() => deleteRule(r.id), () => {
-			if (!snapshot) {
-				showToast(t('rules.deleted'));
-				return;
-			}
 			const restore = async () => {
 				if (signal.aborted) return;
 				if (form || applyDraft || saving || applyBusy || loading || loadFailed || uncertain) {
@@ -390,6 +453,42 @@
 			};
 			undo = showToast(t('rules.deleted'), { actionLabel: t('common.undo'), onAction: restore });
 		});
+	}
+
+	async function cancelDelete() {
+		if (!deletePrompt || saving) return;
+		const trigger = deletePrompt.trigger;
+		deletePrompt = null;
+		deleteError = '';
+		if (!loadFailed) error = '';
+		await tick();
+		if (trigger?.isConnected) trigger.focus();
+	}
+
+	async function confirmDelete() {
+		const pending = deletePrompt;
+		if (!pending || saving) return;
+		const { signal } = active;
+		deleteError = '';
+		const ok = await persist(
+			() => deleteRule(pending.rule.id),
+			() => showToast(t('rules.deleted'))
+		);
+		if (signal.aborted) return;
+		if (ok) {
+			deletePrompt = null;
+			await focusAfterDelete(pending.trigger);
+			return;
+		}
+		if (loadFailed || uncertain) {
+			// The list is gone or the outcome is unconfirmed: close the dialog
+			// so the page alert and Retry path are immediately visible.
+			deletePrompt = null;
+			deleteError = '';
+			await focusPageError();
+			return;
+		}
+		deleteError = error;
 	}
 
 	// ── Apply-to-existing-mail (retro sweep) ──
@@ -503,6 +602,10 @@
 		if (!conds) return acts;
 		return `${conds} · ${acts}`;
 	}
+
+	function ruleDisplayName(r: UserRule): string {
+		return r.name.trim() || t('rules.unnamed_fallback', { id: String(r.id) });
+	}
 </script>
 
 <div class="sj-rules-page">
@@ -512,15 +615,15 @@
 			<p class="sj-rules-subtitle">{t('rules.subtitle')}</p>
 		</div>
 		{#if !form}
-			<Button variant="primary" size="sm" onclick={startNew} disabled={saving || loading || loadFailed || applyBusy || !!applyDraft}>
+			<Button variant="primary" size="sm" data-testid="rules-new-btn" onclick={startNew} disabled={saving || loading || loadFailed || applyBusy || !!applyDraft}>
 				<Icon name="Plus" size={14} strokeWidth={1.75} />
 				{t('rules.new')}
 			</Button>
 		{/if}
 	</div>
 
-	{#if error}
-		<p class="sj-rules-error" role="alert">{error}</p>
+	{#if error && !deletePrompt}
+		<p class="sj-rules-error" role="alert" tabindex="-1">{error}</p>
 	{/if}
 
 	{#if form}
@@ -553,7 +656,7 @@
 					{#each form.actions as act, i (i)}
 						{@const pk = paramKeyFor(act.type)}
 						<div class="sj-rules-row">
-							<Select aria-label={t('rules.preview.action')} options={actionOptions} bind:value={act.type} />
+							<Select aria-label={t('rules.preview.action')} options={actionOptions} value={act.type} onchange={(e) => changeActionType(act, e.currentTarget.value)} />
 							{#if pk}
 								<Input aria-label={t(`rules.actionParam.${act.type}`)} placeholder={t(`rules.actionParam.${act.type}`)} bind:value={act.param} />
 							{/if}
@@ -590,19 +693,24 @@
 	{:else if loading}
 		<div class="sj-rules-loading"><Spinner size={20} label={t('rules.loading')} /></div>
 	{:else if loadFailed}
-		<Button variant="secondary" onclick={() => load()}>{t('common.retry')}</Button>
+		<Button variant="secondary" data-testid="rules-retry-btn" onclick={() => load()}>{t('common.retry')}</Button>
 	{:else if rules.length === 0}
 		<EmptyState title={t('rules.empty')} />
 	{:else}
 		<div class="sj-rules-list">
 			{#each rules as r (r.id)}
 				{@const actions = sweepActions(r)}
+				{@const readOnly = readOnlyReason(r)}
+				{@const reasonId = `rule-readonly-reason-${r.id}`}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
-						<Switch checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
+						<Switch aria-label={ruleDisplayName(r)} aria-describedby={readOnly ? reasonId : undefined} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
 						<div class="sj-rules-item__body">
-							<span class="sj-rules-item__name">{r.name}</span>
+							<span class="sj-rules-item__name">{ruleDisplayName(r)}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
+							{#if readOnly}
+								<p class="sj-rules-item__reason" id={reasonId}>{readOnly}</p>
+							{/if}
 						</div>
 						{#if r.conditions && actions.length}
 						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)} disabled={saving || applyBusy || !!applyDraft}>
@@ -614,9 +722,9 @@
 							<Icon name="Pencil" size={14} strokeWidth={1.75} />
 						</IconButton>
 						{:else}
-							<details><summary>{t('rules.actions')}</summary><pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre></details>
+							<details><summary>{t('rules.readOnlyDetails')}</summary><pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre></details>
 						{/if}
-						<IconButton label={t('rules.delete')} variant="ghost" size="sm" onclick={() => remove(r)} disabled={saving || applyBusy || !!applyDraft}>
+						<IconButton label={t('rules.delete')} data-testid={`rule-delete-${r.id}`} variant="ghost" size="sm" onclick={(event) => requestDelete(r, event)} disabled={saving || applyBusy || !!applyDraft || !!deletePrompt}>
 							<Icon name="Trash2" size={14} strokeWidth={1.75} />
 						</IconButton>
 					</div>
@@ -666,7 +774,35 @@
 	{/if}
 </div>
 
+<div class="sj-rules-dialogs">
 <UnsavedGuardDialog guard={unsavedGuard} />
+
+<Dialog
+	open={deletePrompt !== null}
+	title={t('rules.deleteConfirm', { name: deletePrompt ? ruleDisplayName(deletePrompt.rule) : '' })}
+	onClose={cancelDelete}
+>
+	{#snippet children()}
+		{#if deletePrompt}
+			{@const target = deletePrompt.rule}
+			<p class="sj-rules-delete-summary">{summarize(target)}</p>
+			<p class="sj-rules-delete-impact">{t('rules.deleteImpact')}</p>
+			<p class="sj-rules-delete-impact">{deleteReason(target)}</p>
+			{#if deleteError}
+				<p class="sj-rules-error" role="alert">{deleteError}</p>
+			{/if}
+		{/if}
+	{/snippet}
+	{#snippet footer()}
+		<Button size="sm" variant="ghost" data-testid="rule-delete-cancel-btn" disabled={saving} onclick={cancelDelete}>
+			{t('rules.cancel')}
+		</Button>
+		<Button size="sm" variant="danger" data-testid="rule-delete-confirm-btn" disabled={saving} onclick={confirmDelete}>
+			{saving ? t('rules.saving') : t('rules.delete')}
+		</Button>
+	{/snippet}
+</Dialog>
+</div>
 
 <style>
 	.sj-rules-page {
@@ -769,6 +905,7 @@
 
 	.sj-rules-item {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 12px;
 		padding: 12px 14px;
@@ -797,6 +934,60 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.sj-rules-item__reason {
+		margin: var(--space-1) 0 0;
+		font-size: var(--text-xs);
+		line-height: var(--leading-normal);
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
+	}
+
+	.sj-rules-item details { min-width: 0; max-width: 100%; }
+	.sj-rules-item details[open] { flex: 1 1 100%; }
+	.sj-rules-item details summary {
+		min-height: var(--touch-target-min);
+		padding-block: var(--space-3);
+		cursor: pointer;
+		font-size: var(--text-sm);
+		line-height: var(--leading-normal);
+		color: var(--text-secondary);
+	}
+	.sj-rules-item details summary:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
+	.sj-rules-item details pre {
+		margin: var(--space-2) 0 0;
+		padding: var(--space-3);
+		max-width: 100%;
+		overflow-x: auto;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		line-height: var(--leading-normal);
+		color: var(--text-primary);
+		background: var(--surface-sunken);
+		border: 1px solid var(--border-subtle);
+		border-radius: var(--radius-sm);
+	}
+
+	@media (max-width: 767px) {
+		.sj-rules-item details { flex: 1 1 100%; }
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-rules-page :global(.sj-switch),
+		.sj-rules-page :global(.sj-btn),
+		.sj-rules-page :global(.sj-iconbtn),
+		.sj-rules-page :global(.sj-input),
+		.sj-rules-page :global(.sj-select) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+		.sj-rules-dialogs :global(.sj-btn) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
 	}
 
 	.sj-rules-entry {
@@ -849,5 +1040,19 @@
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
 		margin: 0;
+	}
+
+	.sj-rules-delete-summary {
+		margin: 0 0 var(--space-3);
+		font-size: var(--text-sm);
+		font-weight: var(--weight-medium);
+		color: var(--text-primary);
+		overflow-wrap: anywhere;
+	}
+
+	.sj-rules-delete-impact {
+		margin: 0 0 var(--space-2);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
 	}
 </style>

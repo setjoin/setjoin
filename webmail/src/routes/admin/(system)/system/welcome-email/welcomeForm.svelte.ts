@@ -11,6 +11,15 @@ import {
 	type WelcomeEmailConfig,
 	type WelcomeLocaleContent
 } from '$lib/admin/client';
+import { get } from 'svelte/store';
+import { t } from '$lib/i18n';
+import {
+	adminPermissions,
+	authIdentity,
+	hasPermission,
+	user
+} from '$lib/stores/auth';
+import { captureMailLogin } from '$lib/offline/personalSession';
 
 export const LOCALES = ['en', 'zh', 'de'] as const;
 export type LocaleId = (typeof LOCALES)[number];
@@ -210,6 +219,92 @@ export function hasErrors(e: ValidationErrors): boolean {
 	return e.subject !== '' || e.body !== '';
 }
 
+// ── T65: local preview substitution (exact canonical tokens only) ──
+
+export type WelcomePreviewSamples = Record<WelcomeTokenName, string>;
+
+export function substituteWelcomePlaceholders(
+	text: string,
+	samples: WelcomePreviewSamples
+): string {
+	let out = text;
+	for (const name of WELCOME_TOKEN_NAMES) {
+		out = out.split(`{{${name}}}`).join(samples[name]);
+	}
+	return out;
+}
+
+// ── T65: bounded, localized operation errors (never raw transport text) ──
+
+export type WelcomeOperation = 'load' | 'save' | 'test';
+type WelcomeGuard = () => boolean;
+interface WelcomeAuthSnapshot {
+	owner: string;
+	sameLogin: () => boolean;
+	canConfigure: boolean;
+}
+
+function captureAuth(): WelcomeAuthSnapshot {
+	const currentUser = get(user);
+	return {
+		owner: currentUser ? authIdentity(currentUser) : '',
+		sameLogin: captureMailLogin(),
+		canConfigure: hasPermission(get(adminPermissions), 'system.config')
+	};
+}
+
+function sameAuth(snapshot: WelcomeAuthSnapshot, includePermission: boolean): boolean {
+	const currentUser = get(user);
+	return (
+		(currentUser ? authIdentity(currentUser) : '') === snapshot.owner &&
+		snapshot.sameLogin() &&
+		(!includePermission ||
+			hasPermission(get(adminPermissions), 'system.config') === snapshot.canConfigure)
+	);
+}
+
+function errorStatus(error: unknown): number | undefined {
+	if (typeof error === 'number' && Number.isFinite(error)) return error;
+	if (typeof error !== 'object' || error === null) return undefined;
+	const record = error as Record<string, unknown>;
+	for (const key of ['status', 'statusCode']) {
+		const value = record[key];
+		if (typeof value === 'number' && Number.isFinite(value)) return value;
+	}
+	const response = record['response'];
+	if (typeof response === 'object' && response !== null) {
+		const status = (response as Record<string, unknown>)['status'];
+		if (typeof status === 'number' && Number.isFinite(status)) return status;
+	}
+	return undefined;
+}
+
+function isPermissionRefusal(error: unknown): boolean {
+	const status = errorStatus(error);
+	if (status === 401 || status === 403) return true;
+	if (typeof error !== 'object' || error === null) return false;
+	const record = error as Record<string, unknown>;
+	const code = record['code'] ?? record['reason'] ?? record['kind'];
+	return code === 'forbidden' || code === 'permission_denied' || code === 'unauthorized';
+}
+
+export function welcomeErrorMessage(operation: WelcomeOperation, error: unknown): string {
+	if (isPermissionRefusal(error)) {
+		return t(
+			operation === 'load'
+				? 'admin.welcome_review.read_permission_denied'
+				: 'admin.welcome_review.permission_denied'
+		);
+	}
+	if (operation === 'load') return t('admin.welcome_review.load_failed');
+	if (operation === 'save') return t('admin.welcome_review.save_failed');
+	const status = errorStatus(error);
+	if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+		return t('admin.welcome_review.test_rejected');
+	}
+	return t('admin.welcome_review.test_uncertain');
+}
+
 // ── The rune class the page binds to ──
 
 export class WelcomeForm {
@@ -223,6 +318,13 @@ export class WelcomeForm {
 	loadError = $state('');
 	subjectError = $state('');
 	bodyError = $state('');
+	saveError = $state('');
+	testError = $state('');
+	saveErrorLocale = $state<LocaleId | null>(null);
+	testErrorLocale = $state<LocaleId | null>(null);
+	testSubmittedLocale = $state<LocaleId | null>(null);
+	private revision = 0;
+	private loadSeq = 0;
 
 	/** True when the current config differs from the last saved snapshot (C7). */
 	isDirty = $derived(!configsEqual(this.cfg, this.saved));
@@ -236,17 +338,39 @@ export class WelcomeForm {
 		return structuredClone($state.snapshot(cfg)) as WelcomeEmailConfig;
 	}
 
-	async load(): Promise<void> {
+	async load(guard?: WelcomeGuard): Promise<void> {
+		const seq = ++this.loadSeq;
+		const revision = this.revision;
+		const auth = captureAuth();
 		this.loading = true;
 		this.loadError = '';
 		try {
 			const got = normalizeConfig(await adminGetWelcomeEmail());
-			this.cfg = got;
-			this.saved = this.snapshot(got);
+			if (seq !== this.loadSeq) return;
+			if (!sameAuth(auth, false) || (guard && !guard())) {
+				// Do not leave an empty form looking like a successful load.
+				this.loadError = t('admin.welcome_review.load_failed');
+				return;
+			}
+			if (revision !== this.revision) return;
+			const fresh = this.snapshot(got);
+			this.cfg = fresh;
+			this.saved = this.snapshot(fresh);
+			this.subjectError = '';
+			this.bodyError = '';
+			this.saveError = '';
+			this.testError = '';
+			this.saveErrorLocale = null;
+			this.testErrorLocale = null;
 		} catch (e) {
-			this.loadError = e instanceof Error ? e.message : 'Failed to load';
+			if (seq !== this.loadSeq) return;
+			if (!sameAuth(auth, false) || (guard && !guard())) {
+				this.loadError = t('admin.welcome_review.load_failed');
+				return;
+			}
+			this.loadError = welcomeErrorMessage('load', e);
 		} finally {
-			this.loading = false;
+			if (seq === this.loadSeq) this.loading = false;
 		}
 	}
 
@@ -254,13 +378,24 @@ export class WelcomeForm {
 	setField(field: keyof WelcomeLocaleContent, value: string, locale: LocaleId = this.activeLocale): void {
 		const next: WelcomeLocaleContent = { ...(this.cfg.locales[locale] ?? emptyLocale()), [field]: value };
 		this.cfg = { ...this.cfg, locales: { ...this.cfg.locales, [locale]: next } };
+		this.revision += 1;
 		// Clear a field error as soon as the offending field gains content.
 		if (locale === 'en' && field === 'subject' && value.trim() !== '') this.subjectError = '';
 		if (locale === 'en' && field === 'body_text' && value.trim() !== '') this.bodyError = '';
 	}
 
 	/** Caret-aware placeholder insertion into the active locale's field. */
-	insertPlaceholder(field: 'subject' | 'body_text', token: string, start: number, end: number): number {
+	insertPlaceholder(field: keyof WelcomeLocaleContent, token: string, start: number, end: number): number {
+		return this.insertPlaceholderAt(field, token, start, end);
+	}
+
+	/** Caret-aware placeholder insertion into any editable field of the active locale. */
+	insertPlaceholderAt(
+		field: keyof WelcomeLocaleContent,
+		token: string,
+		start: number,
+		end: number
+	): number {
 		const cur = this.cfg.locales[this.activeLocale]?.[field] ?? '';
 		const res = insertAt(cur, token, start, end);
 		this.setField(field, res.value);
@@ -278,23 +413,41 @@ export class WelcomeForm {
 	/** Set enabled (C8 confirms the ON→OFF case before calling this). */
 	setEnabled(on: boolean): void {
 		this.cfg = { ...this.cfg, enabled: on };
+		this.revision += 1;
 	}
 
 	setDefaultLocale(loc: string): void {
 		this.cfg = { ...this.cfg, default_locale: loc };
+		this.revision += 1;
 	}
 
 	/** Persist the whole config. Returns true on success. */
-	async save(): Promise<boolean> {
+	async save(guard?: WelcomeGuard): Promise<boolean> {
+		if (this.saving || this.testing) return false;
+		const auth = captureAuth();
+		if ((guard && !guard()) || !sameAuth(auth, true)) return false;
 		if (!this.validate()) {
 			this.activeLocale = 'en';
 			return false;
 		}
+		const submitted = this.snapshot(this.cfg);
+		const submittedLocale = this.activeLocale;
 		this.saving = true;
+		this.saveError = '';
+		this.testError = '';
+		this.saveErrorLocale = null;
+		this.testErrorLocale = null;
+		this.testSubmittedLocale = null;
 		try {
-			await adminPutWelcomeEmail(this.cfg);
-			this.saved = this.snapshot(this.cfg);
+			await adminPutWelcomeEmail(submitted);
+			if (!sameAuth(auth, true) || (guard && !guard())) return false;
+			this.saved = this.snapshot(submitted);
 			return true;
+		} catch (e) {
+			if (!sameAuth(auth, true) || (guard && !guard())) return false;
+			this.saveError = welcomeErrorMessage('save', e);
+			this.saveErrorLocale = submittedLocale;
+			return false;
 		} finally {
 			this.saving = false;
 		}
@@ -303,21 +456,60 @@ export class WelcomeForm {
 	/** C7: revert every locale to the last saved snapshot. */
 	discard(): void {
 		this.cfg = this.snapshot(this.saved);
+		this.revision += 1;
 		this.subjectError = '';
 		this.bodyError = '';
+		this.saveError = '';
+		this.testError = '';
+		this.saveErrorLocale = null;
+		this.testErrorLocale = null;
 	}
 
 	/** Test-send the active locale's content to the signed-in admin. */
-	async sendTest(): Promise<void> {
-		const c = this.cfg.locales[this.activeLocale] ?? emptyLocale();
+	async sendTest(guard?: WelcomeGuard): Promise<void> {
+		if (this.testing || this.saving) return;
+		const locale = this.activeLocale;
+		const content = this.cfg.locales[locale] ?? emptyLocale();
+		const auth = captureAuth();
+		if ((guard && !guard()) || !sameAuth(auth, true)) {
+			this.testError = t('admin.welcome_review.permission_denied');
+			this.testErrorLocale = locale;
+			throw new Error(this.testError);
+		}
+		if (content.subject.trim() === '') {
+			this.testError = t('admin.welcome_review.test_requires_subject');
+			this.testErrorLocale = locale;
+			throw new Error(this.testError);
+		}
+		if (content.body_text.trim() === '') {
+			this.testError = t('admin.welcome_review.test_requires_body');
+			this.testErrorLocale = locale;
+			throw new Error(this.testError);
+		}
+		const submitted = {
+			locale,
+			subject: content.subject,
+			body_text: content.body_text,
+			body_html: content.body_html
+		};
 		this.testing = true;
+		this.testError = '';
+		this.saveError = '';
+		this.testErrorLocale = null;
+		this.saveErrorLocale = null;
+		this.testSubmittedLocale = null;
 		try {
-			await adminTestSendWelcomeEmail({
-				locale: this.activeLocale,
-				subject: c.subject,
-				body_text: c.body_text,
-				body_html: c.body_html
-			});
+			try {
+				await adminTestSendWelcomeEmail(submitted);
+			} catch (e) {
+				if (!sameAuth(auth, true) || (guard && !guard())) return;
+				const message = welcomeErrorMessage('test', e);
+				this.testError = message;
+				this.testErrorLocale = locale;
+				throw new Error(message, { cause: e });
+			}
+			if (!sameAuth(auth, true) || (guard && !guard())) return;
+			this.testSubmittedLocale = locale;
 		} finally {
 			this.testing = false;
 		}
