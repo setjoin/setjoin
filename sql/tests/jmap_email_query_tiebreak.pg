@@ -10,7 +10,7 @@
 -- one pinned (oldest). Every listing is read whole and in pages of 7 (a page
 -- size that does not divide the tie block), in both directions.
 BEGIN;
-SELECT plan(28);
+SELECT plan(33);
 
 CREATE TEMP TABLE _acct AS SELECT mk_account('qtiebreak') AS mb;
 CREATE TEMP TABLE _t AS SELECT date_trunc('minute', now()) - interval '1 hour' AS t;
@@ -135,6 +135,41 @@ SELECT is(pg_temp.paged_s(k.prop, d.asc_),
 FROM (VALUES ('sentAt'), ('size'), ('subject'), ('from')) AS k(prop),
      (VALUES (FALSE), (TRUE)) AS d(asc_)
 ORDER BY k.prop, d.asc_;
+
+-- #924. Remove both ends of the tie block from All Mail. The newest
+-- unpinned row is deliberately archived without labels. Preserve the pin.
+SELECT transition_message_location(id,received_at,'Trash',mailbox_id)
+FROM messages WHERE mailbox_id=(SELECT mb FROM _acct) AND id=22301;
+SELECT transition_message_location(id,received_at,'Spam',mailbox_id)
+FROM messages WHERE mailbox_id=(SELECT mb FROM _acct) AND id=22340;
+SELECT jmap_email_set_update((SELECT mb FROM _acct),'{"22341":{"mailboxIds":{}}}');
+
+CREATE TEMP TABLE _all_pages AS
+SELECT direction, first_index, jmap_email_query(
+           a.mb, '{"inAllMail":true}',
+           jsonb_build_array(jsonb_build_object('property','receivedAt','isAscending',direction)),
+           first_index,7) AS result
+FROM _acct a CROSS JOIN (VALUES (false),(true)) AS d(direction)
+CROSS JOIN generate_series(0,42,7) AS pages(first_index);
+SELECT is(
+    (SELECT array_agg(element::bigint ORDER BY first_index,ord)
+       FROM _all_pages p CROSS JOIN LATERAL
+            jsonb_array_elements_text(p.result->'ids') WITH ORDINALITY AS ids(element,ord)
+      WHERE p.direction = d.direction),
+    (SELECT array_remove(array_remove(CASE WHEN d.direction THEN asc_ids ELSE desc_ids END,
+                                     22301::bigint),22340::bigint) FROM _exp),
+    'All Mail retains pin precedence and stable ' || CASE WHEN d.direction THEN 'ascending' ELSE 'descending' END ||
+    ' pages with no duplicates or omissions')
+FROM (VALUES (false),(true)) AS d(direction);
+SELECT is((SELECT count(*)::int FROM _all_pages
+           WHERE (result->>'total')::int=41 AND (result->>'position')::int=first_index),14,
+          'all ascending and descending pages share the filtered total and requested offset');
+SELECT is((SELECT count(*)::int FROM _all_pages
+           WHERE first_index=35 AND jsonb_array_length(result->'ids')=6),2,
+          'both final pages contain exactly six visible messages');
+SELECT is((SELECT count(*)::int FROM _all_pages
+           WHERE first_index=42 AND result->'ids'='[]'::jsonb),2,
+          'both pages beyond the end return an empty array');
 
 SELECT * FROM finish();
 ROLLBACK;
