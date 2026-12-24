@@ -54,6 +54,7 @@ setjoin-jmap = { path = "../domains/jmap" }
 setjoin-mail-security = { path = "../domains/mail-security" }
 setjoin-mailboxes = { path = "../domains/mailboxes" }
 setjoin-meet = { path = "../domains/meet" }
+setjoin-notes = { path = "../domains/notes" }
 setjoin-mime = { path = "../mime" }
 setjoin-office = { path = "../domains/office" }
 setjoin-pg = { path = "../pg", features = ["worker-pool"] }

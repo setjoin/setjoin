@@ -51,8 +51,8 @@ pub const SIGN_IN: [&str; 5] = [
     "audit.read",
 ];
 pub const USERS_CREATE: [&str; 1] = ["users.create"];
-pub const APPS: [&str; 7] = [
-    "mail", "calendar", "contacts", "tasks", "chat", "drive", "meet",
+pub const APPS: [&str; 8] = [
+    "mail", "calendar", "contacts", "tasks", "chat", "drive", "meet", "notes",
 ];
 
 pub(crate) fn invalid() -> StatementFailure {

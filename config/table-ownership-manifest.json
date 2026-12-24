@@ -612,6 +612,13 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "blob_dedup_uploads": {
+      "owner": "blobs",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
     "blob_gc_config": {
       "owner": "blobs",
       "security_class": "system_only",
@@ -641,13 +648,6 @@
           "reason": "Storage DR scan compares blob_gc_state against blob_live_catalog() to report GC state drift (#551)."
         }
       ]
-    },
-    "blob_dedup_uploads": {
-      "owner": "blobs",
-      "security_class": "user_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "user_id",
-      "read_contracts": []
     },
     "blob_user_charges": {
       "owner": "blobs",
@@ -821,6 +821,13 @@
         }
       ]
     },
+    "chat_changes": {
+      "owner": "chat",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "channel_id -> chat_channel_members.user_id",
+      "read_contracts": []
+    },
     "chat_channel_members": {
       "owner": "chat",
       "security_class": "user_scoped",
@@ -843,13 +850,6 @@
           "reason": "JMAP presence limits the requested user IDs to members sharing a channel with the authenticated user."
         }
       ]
-    },
-    "chat_changes": {
-      "owner": "chat",
-      "security_class": "user_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "channel_id -> chat_channel_members.user_id",
-      "read_contracts": []
     },
     "chat_channels": {
       "owner": "chat",
@@ -1809,14 +1809,19 @@
           "reason": "Runtime feature toggle admission check."
         },
         {
-          "consumer": "user-settings",
+          "consumer": "notes",
           "mode": "read_only",
-          "reason": "Runtime feature toggle admission check."
+          "reason": "Runtime feature.notes toggle admission check."
         },
         {
           "consumer": "office",
           "mode": "read_only",
           "reason": "Office feature toggle lookup."
+        },
+        {
+          "consumer": "user-settings",
+          "mode": "read_only",
+          "reason": "Runtime feature toggle admission check."
         }
       ]
     },
@@ -2962,6 +2967,41 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "notes_audit_log": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "actor_user_id",
+      "read_contracts": []
+    },
+    "notes_notebooks": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "owner_user_id",
+      "read_contracts": []
+    },
+    "notes_operation_receipts": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "owner_user_id",
+      "read_contracts": []
+    },
+    "notes_pages": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "notebook_id -> notes_notebooks.owner_user_id",
+      "read_contracts": []
+    },
+    "notes_sections": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "notebook_id -> notes_notebooks.owner_user_id",
+      "read_contracts": []
+    },
     "notify_intents": {
       "owner": "foundation",
       "security_class": "system_only",
@@ -3246,6 +3286,13 @@
         }
       ]
     },
+    "rule_applications": {
+      "owner": "rules",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "read_contracts": []
+    },
     "rule_template_visibility": {
       "owner": "rules",
       "security_class": "user_scoped",
@@ -3257,13 +3304,6 @@
       "owner": "rules",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
-      "read_contracts": []
-    },
-    "rule_applications": {
-      "owner": "rules",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
     "rules": {
@@ -3369,6 +3409,12 @@
       "owner": "directory-sync",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "scope_revocations": {
+      "owner": "foundation",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
       "read_contracts": []
     },
     "search_dirty_keys": {
@@ -3569,26 +3615,20 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "switch_sidecar_observations": {
+      "owner": "platform",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
     "sync_conflicts": {
       "owner": "directory-sync",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
-    "scope_revocations": {
-      "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
     "sync_tombstone_floor": {
       "owner": "foundation",
-      "security_class": "system_only",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "switch_sidecar_observations": {
-      "owner": "platform",
       "security_class": "system_only",
       "rls_posture": "enforced",
       "read_contracts": []

@@ -29,6 +29,15 @@ intents in order and leaves earlier rows alone. Use `drain_raw` to check
 notifications delivered by a running worker. Neither mode removes events
 already delivered to the listener before checking them.
 
+## Reducer concurrency races
+
+`tests/reducer_concurrency.rs` opens independent `tokio_postgres` connections,
+synchronizes them at a `tokio::sync::Barrier`, fires `tokio::join!` and asserts
+no PostgreSQL `40P01` deadlock. The Notes cases (E03 / V012 / #999) cover C-01
+stale-save conflict copy, C-02 same-key idempotent replay, C-03 concurrent
+tree moves, C-04 concurrent create ordering and C-07 save-versus-delete
+serialization against a disposable `REQUIRE_DB=1` database.
+
 ## Live DAV clients
 
 Both [CalDAV](caldav/README.md) and [CardDAV](carddav/README.md) run against the

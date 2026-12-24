@@ -297,6 +297,9 @@ BEGIN
         ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz)'),
         -- #473: bounded retention sweep for rust_operation_receipts (worker-only).
         ('public.prune_rust_operation_receipts(integer)'),
+        -- #999 (V012): Notes account purge and receipt retention sweeps stay worker-only.
+        ('public.notes_purge_user(bigint)'),
+        ('public.notes_prune_operation_receipts(integer)'),
         ('public.prune_rule_applications(integer)'),
         ('public.rule_rescue_deferred_reply()'),
         -- #546c: worker/admin-only system_config & outbound_queue owning reducers.
@@ -589,6 +592,37 @@ BEGIN
   IF to_regclass('public.switch_sidecar_observations') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.switch_sidecar_observations FROM PUBLIC, setjoin_app, setjoin_worker;
     GRANT SELECT, INSERT, UPDATE ON TABLE public.switch_sidecar_observations TO setjoin_worker;
+  END IF;
+
+  -- V012 (#999): Notes runtime tables. App DML stays limited to the three
+  -- user-data tables + operation receipts; the append-only audit log and its
+  -- identity sequence are worker-only under FORCE RLS (zero policies).
+  IF to_regclass('public.notes_notebooks') IS NOT NULL
+     AND to_regclass('public.notes_sections') IS NOT NULL
+     AND to_regclass('public.notes_pages') IS NOT NULL THEN
+    ALTER TABLE public.notes_notebooks OWNER TO setjoin_owner;
+    ALTER TABLE public.notes_sections OWNER TO setjoin_owner;
+    ALTER TABLE public.notes_pages OWNER TO setjoin_owner;
+    REVOKE ALL ON TABLE public.notes_notebooks, public.notes_sections, public.notes_pages
+      FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE, DELETE
+      ON TABLE public.notes_notebooks, public.notes_sections, public.notes_pages
+      TO setjoin_app, setjoin_worker;
+  END IF;
+  IF to_regclass('public.notes_operation_receipts') IS NOT NULL THEN
+    ALTER TABLE public.notes_operation_receipts OWNER TO setjoin_owner;
+    REVOKE ALL ON TABLE public.notes_operation_receipts FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT ON TABLE public.notes_operation_receipts TO setjoin_app;
+    GRANT SELECT, INSERT, DELETE ON TABLE public.notes_operation_receipts TO setjoin_worker;
+  END IF;
+  IF to_regclass('public.notes_audit_log') IS NOT NULL THEN
+    ALTER TABLE public.notes_audit_log OWNER TO setjoin_owner;
+    REVOKE ALL ON TABLE public.notes_audit_log FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT ON TABLE public.notes_audit_log TO setjoin_worker;
+    IF to_regclass('public.notes_audit_log_id_seq') IS NOT NULL THEN
+      REVOKE ALL ON SEQUENCE public.notes_audit_log_id_seq FROM PUBLIC, setjoin_app, setjoin_worker;
+      GRANT USAGE, SELECT ON SEQUENCE public.notes_audit_log_id_seq TO setjoin_worker;
+    END IF;
   END IF;
 END $$;
 

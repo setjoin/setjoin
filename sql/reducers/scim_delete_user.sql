@@ -26,6 +26,7 @@ BEGIN
     DELETE FROM messages WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE user_id = v_user_id);
     DELETE FROM folders WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE user_id = v_user_id);
     DELETE FROM mailboxes WHERE user_id = v_user_id;
+    PERFORM notes_purge_user(v_user_id);
     DELETE FROM users WHERE id = v_user_id;
 
     -- WP3/astra P2-5: a hard delete is the terminal lifecycle transition —

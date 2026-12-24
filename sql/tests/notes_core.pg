@@ -1,0 +1,957 @@
+-- pgTAP: notes_core.pg — Notes domain CRUD, canonical codec, concurrency
+-- semantics, conflict copies, idempotency receipts, search, audit/notify,
+-- retention prune and account-erasure purge (#999 / V012).
+-- Deterministic single-connection tests: concurrency/deadlock proofs live in
+-- server/tests/conformance/tests/reducer_concurrency.rs (REQUIRE_DB=1).
+BEGIN;
+SELECT plan(187);
+SELECT set_config('app.capture_notify', 'on', true);
+
+-- ── Schema / FK action / invariant contracts ───────────────────────────────
+SELECT is(
+  (SELECT count(*) FROM pg_class
+    WHERE relnamespace = 'public'::regnamespace
+      AND relname IN ('notes_notebooks','notes_sections','notes_pages','notes_operation_receipts','notes_audit_log')
+      AND relrowsecurity AND relforcerowsecurity),
+  5::bigint,
+  'all five Notes tables are ENABLE + FORCE RLS');
+SELECT is(
+  (SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'notes_notebooks'
+      AND column_name = 'tree_version'),
+  0::bigint,
+  'notes_notebooks has no tree_version column (E03 binding default)');
+SELECT is(
+  (SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'notes_sections'
+      AND column_name = 'tree_version'),
+  1::bigint,
+  'notes_sections carries the tree_version optimistic concurrency counter');
+SELECT is(
+  (SELECT confdeltype::text FROM pg_constraint
+    WHERE conrelid = 'public.notes_notebooks'::regclass AND contype = 'f'),
+  'r',
+  'notes_notebooks owner FK is ON DELETE RESTRICT');
+SELECT is(
+  (SELECT confdeltype::text FROM pg_constraint
+    WHERE conrelid = 'public.notes_sections'::regclass AND contype = 'f'),
+  'r',
+  'notes_sections notebook FK is ON DELETE RESTRICT');
+SELECT is(
+  (SELECT confdeltype::text FROM pg_constraint
+    WHERE conrelid = 'public.notes_pages'::regclass
+      AND conname = 'notes_pages_section_fk'),
+  'r',
+  'notes_pages composite section FK is ON DELETE RESTRICT');
+SELECT is(
+  (SELECT confdeltype::text || ':' || condeferrable::text || ':' || condeferred::text
+     FROM pg_constraint
+    WHERE conrelid = 'public.notes_pages'::regclass
+      AND conname = 'notes_pages_parent_fk'),
+  'a:true:true',
+  'notes_pages parent FK is NO ACTION DEFERRABLE INITIALLY DEFERRED');
+SELECT is(
+  (SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 'public.notes_pages'::regclass
+      AND conname IN ('notes_pages_conflict_fk','notes_pages_copied_fk','notes_pages_updated_by_fk')
+      AND confdeltype = 'n'),
+  3::bigint,
+  'conflict/copied/updated_by FKs are ON DELETE SET NULL');
+SELECT is(
+  (SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 'public.notes_operation_receipts'::regclass
+      AND contype = 'f' AND confdeltype = 'r'),
+  1::bigint,
+  'notes_operation_receipts owner FK is ON DELETE RESTRICT');
+SELECT is(
+  (SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 'public.notes_audit_log'::regclass AND contype = 'f'),
+  0::bigint,
+  'notes_audit_log has no FKs');
+SELECT is(
+  (SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 'public.notes_pages'::regclass
+      AND conname = 'notes_pages_scope_position_key'
+      AND condeferrable AND condeferred),
+  1::bigint,
+  'notes_pages scope position uniqueness is DEFERRABLE INITIALLY DEFERRED');
+SELECT is(
+  (SELECT count(*) FROM pg_proc
+    WHERE oid IN ('public.notes_account_active(bigint)'::regprocedure,
+                  'public.notes_notebook_role(bigint,uuid)'::regprocedure)
+      AND proowner = 'setjoin_worker'::regrole
+      AND prosecdef AND provolatile = 's'
+      AND proconfig @> ARRAY['search_path=pg_catalog, public']),
+  2::bigint,
+  'Notes ARC-018 helpers are worker-owned STABLE definers with pinned search_path');
+SELECT is(
+  (SELECT count(*) FROM pg_proc
+    WHERE oid = 'public.notes_audit_write(bigint,uuid,text,text,uuid,text,uuid,text,inet)'::regprocedure
+      AND proowner = 'setjoin_worker'::regrole AND prosecdef
+      AND proconfig @> ARRAY['search_path=pg_catalog, public']),
+  1::bigint,
+  'notes_audit_write is a worker-owned SECURITY DEFINER append helper');
+SELECT is(
+  (SELECT prosecdef FROM pg_proc
+    WHERE oid = 'public.notes_search(bigint,text,uuid,uuid,text,integer,text)'::regprocedure),
+  false,
+  'notes_search is SECURITY INVOKER');
+SELECT is(
+  (SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 'public.user_app_entitlements'::regclass
+      AND conname = 'user_app_entitlements_app_check'
+      AND pg_get_constraintdef(oid) LIKE '%notes%'),
+  1::bigint,
+  'user_app_entitlements accepts notes entitlement rows');
+SELECT is(
+  (SELECT enabled FROM feature_toggles WHERE key = 'feature.notes'),
+  false,
+  'feature.notes is seeded OFF by default');
+SELECT is(
+  (SELECT registry_digest FROM feature_toggle_registry_state WHERE singleton),
+  'ec5efd043d1476237a775674d19818a803f81df037d0a7de754799be446836fe',
+  'feature registry digest rotated to V335 for feature.notes');
+SELECT is(
+  feature_registry_classify('feature.notes'),
+  'known',
+  'feature.notes is a known registry key');
+SELECT is(
+  (SELECT count(*) FROM pg_trigger
+    WHERE tgrelid = 'public.notes_pages'::regclass AND NOT tgisinternal),
+  2::bigint,
+  'notes_pages carries content-codec + immutability/quick-guard triggers');
+
+-- ── Fixtures (superuser transaction; rolled back) ───────────────────────────
+SELECT mk_account('notesCoreA') AS mba \gset
+SELECT user_id AS ua FROM mailboxes WHERE id = :mba \gset
+SELECT mk_account('notesCoreB') AS mbb \gset
+SELECT user_id AS ub FROM mailboxes WHERE id = :mbb \gset
+SELECT mk_account('notesCoreC') AS mbc \gset
+SELECT user_id AS uc FROM mailboxes WHERE id = :mbc \gset
+SELECT mk_account('notesCoreD') AS mbd \gset
+SELECT user_id AS ud FROM mailboxes WHERE id = :mbd \gset
+
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
+INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES
+  (:ua, 'notes', true), (:ub, 'notes', true), (:uc, 'notes', true)
+  ON CONFLICT (user_id, app) DO UPDATE SET enabled = true;
+UPDATE users SET enabled = false WHERE id = :uc;
+UPDATE users SET enabled = true WHERE id = :ua;
+
+-- ── Entitlement/helper facts ────────────────────────────────────────────────
+SELECT is(notes_account_active(:ua), 'active', 'owner account is Notes-active with toggle + explicit entitlement');
+SELECT is(notes_account_active(:uc), NULL::text, 'disabled account is not Notes-active');
+SELECT is(notes_account_active(:ud), NULL::text, 'missing explicit entitlement row fails closed');
+SELECT is(check_user_app_entitlement(:ua, 'notes'), true, 'check_user_app_entitlement(notes) true when toggle + row enabled');
+SELECT is(check_user_app_entitlement(:ud, 'notes'), false, 'check_user_app_entitlement(notes) false without explicit row');
+SELECT is(
+  effective_capabilities(:mba) -> 'apps' ->> 'notes',
+  'true',
+  'effective_capabilities exposes apps.notes for entitled user when toggle ON');
+SELECT is(
+  effective_capabilities(:mbd) -> 'apps' ->> 'notes',
+  'false',
+  'effective_capabilities keeps apps.notes false without explicit entitlement');
+
+-- ── Canonical codec / normalization unit checks (pure functions) ────────────
+SELECT lives_ok($$ SELECT notes_content_validate('{"type":"doc","content":[]}'::jsonb) $$,
+  'canonical codec accepts an empty doc');
+SELECT lives_ok($$ SELECT notes_content_validate(
+  '{"type":"doc","content":[
+     {"type":"paragraph","content":[
+       {"type":"text","text":"Hello "},
+       {"type":"text","text":"World","marks":[{"type":"bold"},{"type":"link","attrs":{"href":"https://example.com/a"}}]}
+     ]},
+     {"type":"taskList","content":[{"type":"taskItem","attrs":{"checked":true},"content":[{"type":"paragraph","content":[{"type":"text","text":"Do it"}]}]}]},
+     {"type":"orderedList","attrs":{"start":2},"content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Item"}]}]}]}
+  ]}'::jsonb) $$,
+  'canonical codec accepts text/marks/taskList/orderedList document');
+SELECT is(
+  notes_content_search_text(
+    '{"type":"doc","content":[
+       {"type":"paragraph","content":[{"type":"text","text":"Hello "},{"type":"text","text":"World"}]},
+       {"type":"taskList","content":[{"type":"taskItem","attrs":{"checked":true},"content":[{"type":"paragraph","content":[{"type":"text","text":"Do it"}]}]}]},
+       {"type":"orderedList","attrs":{"start":2},"content":[{"type":"listItem","content":[{"type":"paragraph","content":[{"type":"text","text":"Item"}]}]}]}
+     ]}'::jsonb),
+  'Hello World Do it Item',
+  'search_text derives deterministically from canonical content blocks (marks ignored)');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"heading","content":[]}'::jsonb) $$,
+  'BZ335', NULL, 'codec rejects unknown root node type with BZ335');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"doc","content":[{"type":"paragraph","content":[],"evil":1}]}'::jsonb) $$,
+  'BZ335', NULL, 'codec rejects unknown node property with BZ335');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"link","attrs":{"href":"javascript:alert(1)"}}]}]}]}'::jsonb) $$,
+  'BZ335', NULL, 'codec rejects javascript: links with BZ335');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"link","attrs":{"href":"//evil.example"}}]}]}]}'::jsonb) $$,
+  'BZ335', NULL, 'codec rejects protocol-relative links with BZ335');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"doc","content":[{"type":"orderedList","attrs":{"start":0},"content":[]}]}'::jsonb) $$,
+  'BZ335', NULL, 'codec rejects orderedList start 0 with BZ335');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"doc","content":[{"type":"taskList","content":[{"type":"taskItem","attrs":{"checked":"yes"},"content":[{"type":"paragraph","content":[]}]}]}]}'::jsonb) $$,
+  'BZ335', NULL, 'codec rejects non-boolean taskItem checked with BZ335');
+SELECT throws_ok($$ SELECT notes_content_validate(
+  jsonb_build_object('type','doc','content', jsonb_build_array(
+    jsonb_build_object('type','paragraph','content', jsonb_build_array(
+      jsonb_build_object('type','text','text', repeat('a', 20001))))))) $$,
+  'BZ336', NULL, 'codec rejects a >20000-char text node with BZ336');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"underline"}]}]}]}'::jsonb) $$,
+  'BZ335', NULL, 'codec rejects unknown marks with BZ335');
+SELECT throws_ok($$ SELECT notes_content_validate('{"type":"doc","content":[{"type":"bulletList","content":[{"type":"taskItem","content":[{"type":"paragraph","content":[]}]}]}]}'::jsonb) $$,
+  'BZ335', NULL, 'codec enforces list child grammar with BZ335');
+
+SELECT is(
+  notes_categories_normalize(ARRAY[' Work ', 'work', 'a  b', '', '设计']),
+  ARRAY['Work', 'a b', '设计']::text[],
+  'categories normalize NFC+trim+collapse+drop-empty+case-insensitive dedupe');
+SELECT is(notes_categories_normalize(NULL), ARRAY[]::text[], 'NULL categories normalize to empty array');
+SELECT throws_ok($$ SELECT notes_categories_normalize(ARRAY[' ', repeat('x', 65)]) $$,
+  'BZ335', NULL, 'category longer than 64 chars raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_categories_normalize(%L::text[]) $$,
+  (SELECT array_agg('c' || g) FROM generate_series(1, 21) g)),
+  'BZ335', NULL, 'more than 20 categories raises BZ335');
+SELECT throws_ok($$ SELECT notes_categories_normalize(ARRAY[NULL]::text[]) $$,
+  'BZ335', NULL, 'NULL category element raises BZ335');
+SELECT is(
+  notes_category_matches(ARRAY['Work', 'Design'], ' work '),
+  true,
+  'category matching is trimmed and case-insensitive');
+SELECT is(notes_category_matches(ARRAY['Work'], 'Design'), false, 'category matching rejects other tags');
+
+SELECT is(notes_title_normalize('  Hello  '), 'Hello', 'title normalization trims and NFC-normalizes');
+SELECT throws_ok($$ SELECT notes_title_normalize(repeat('a', 201)) $$,
+  'BZ335', NULL, 'title longer than 200 chars raises BZ335');
+SELECT is(notes_color_validate('yellow'), 'yellow', 'valid color token accepted');
+SELECT is(notes_color_validate(NULL), NULL::text, 'NULL color is legal');
+SELECT throws_ok($$ SELECT notes_color_validate('red') $$,
+  'BZ335', NULL, 'unknown color token raises BZ335');
+SELECT is(notes_like_pattern('100%_\\'), '%100\%\_\\%', 'LIKE pattern escapes %, _ and backslash literally');
+
+-- ── Movers under setjoin_app with GUC = Tenant A ────────────────────────────
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+
+-- Quick-notes ensure: idempotent, no ON CONFLICT, hidden from notebooks list.
+SELECT notebook_id AS qnb, section_id AS qsec
+  FROM notes_quick_notes_ensure(:ua) \gset
+SELECT is(
+  (SELECT notebook_id FROM notes_quick_notes_ensure(:ua)),
+  :'qnb'::uuid,
+  'notes_quick_notes_ensure returns the same quick notebook on retry');
+SELECT is(
+  (SELECT section_id FROM notes_quick_notes_ensure(:ua)),
+  :'qsec'::uuid,
+  'notes_quick_notes_ensure returns the same default section on retry');
+SELECT is(
+  (SELECT count(*) FROM notes_notebooks WHERE owner_user_id = :ua AND kind = 'quick_notes'),
+  1::bigint,
+  'ensure creates exactly one quick notebook per user');
+SELECT is(
+  (notes_notebooks_list(:ua)) -> 'notebooks',
+  '[]'::jsonb,
+  'notebooks list hides the quick notebook container');
+SELECT is(
+  notes_tree(:ua, :'qnb'::uuid),
+  NULL::jsonb,
+  'notes_tree rejects the quick notebook container (404)');
+SELECT set_config('app.current_user_id', '', true);
+SELECT throws_ok(format($$ SELECT * FROM notes_quick_notes_ensure(%s) $$, :ua),
+  '42501', NULL, 'notes_quick_notes_ensure requires the authenticated GUC');
+SELECT set_config('app.current_user_id', :ua::text, true);
+
+-- Quick page create/delete seam (used by E01).
+SELECT notes_quick_page_create(:ua, 'Quick idea',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"quick unique"}]}]}'::jsonb,
+  ARRAY['Work'], 'yellow',
+  'e0301000-0000-4000-8000-000000000001'::uuid, repeat('a', 64), NULL, NULL) ->> 'id' AS qpage \gset
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) ->> 'containerKind',
+  'quick_notes',
+  'quick page create lands in the quick notes container');
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) ->> 'title',
+  'Quick idea',
+  'quick page stores normalized title');
+SELECT is(
+  notes_quick_page_create(:ua, 'Quick idea',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"quick unique"}]}]}'::jsonb,
+    ARRAY['Work'], 'yellow',
+    'e0301000-0000-4000-8000-000000000001'::uuid, repeat('a', 64), NULL, NULL) ->> 'id',
+  :'qpage',
+  'quick page create replays the same page id for the same idempotency key');
+SELECT throws_ok(format($$ SELECT notes_quick_page_create(%s, 'x', '{"type":"doc","content":[]}'::jsonb,
+    ARRAY[]::text[], NULL, 'e0301000-0000-4000-8000-000000000001'::uuid, repeat('b', 64), NULL, NULL) $$, :ua),
+  'BZ339', NULL, 'reusing an idempotency key with a different digest raises BZ339');
+SELECT is(
+  notes_search(:ua, 'quick', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items' -> 0 ->> 'containerKind',
+  'quick_notes',
+  'search includes quick pages with containerKind');
+SELECT throws_ok(
+  format($$ UPDATE notes_pages SET position = position + 1 WHERE id = %L::uuid $$, :'qpage'),
+  'BZ342', NULL, 'quick page structural position change is rejected by trigger BZ342');
+SELECT is(
+  notes_page_delete(:ua, :'qpage'::uuid,
+    'e0301000-0000-4000-8000-000000000002'::uuid, repeat('c', 64), NULL, NULL) ->> 'outcome',
+  'deleted',
+  'quick page delete is allowed (D-9)');
+
+-- Standard notebook/section CRUD.
+SELECT notes_notebook_create(:ua, 'Notebook One',
+  'e0301000-0000-4000-8000-000000000010'::uuid, repeat('1', 64), NULL, NULL) ->> 'id' AS nb \gset
+SELECT ok(:'nb' IS NOT NULL, 'notebook create returns a stable UUID');
+SELECT is(
+  notes_notebook_create(:ua, 'Notebook One',
+    'e0301000-0000-4000-8000-000000000010'::uuid, repeat('1', 64), NULL, NULL) ->> 'outcome',
+  'created',
+  'notebook create idempotent replay returns the created outcome');
+SELECT is(
+  notes_notebook_rename(:ua, :'nb'::uuid, '  Notebook Renamed  ',
+    'e0301000-0000-4000-8000-000000000011'::uuid, repeat('2', 64), NULL, NULL) ->> 'title',
+  'Notebook Renamed',
+  'notebook rename normalizes the title');
+SELECT throws_ok(
+  format($$ SELECT notes_notebook_rename(%s, %L::uuid, 'x',
+    'e0301000-0000-4000-8000-000000000012'::uuid, repeat('3', 64), NULL, NULL) $$,
+    :ua, 'e0309999-0000-4000-8000-000000000000'),
+  'BZ334', NULL, 'renaming an unknown notebook raises BZ334');
+SELECT is(
+  notes_section_create(:ua, :'nb'::uuid, 'Section One',
+    'e0301000-0000-4000-8000-000000000020'::uuid, repeat('4', 64), NULL, NULL) ->> 'id' AS sec1 \gset
+SELECT ok(:'sec1' IS NOT NULL, 'section create returns a stable UUID');
+SELECT notes_section_create(:ua, :'nb'::uuid, 'Section Two',
+  'e0301000-0000-4000-8000-000000000021'::uuid, repeat('5', 64), NULL, NULL) ->> 'id' AS sec2 \gset
+SELECT is(
+  (SELECT position FROM notes_sections WHERE id = :'sec2'::uuid),
+  1024::bigint,
+  'second section appends with 1024 interval position');
+SELECT is(
+  notes_section_rename(:ua, :'sec2'::uuid, 'Section B',
+    'e0301000-0000-4000-8000-000000000022'::uuid, repeat('6', 64), NULL, NULL) ->> 'title',
+  'Section B',
+  'section rename updates the title');
+SELECT is(
+  notes_section_delete(:ua, :'sec2'::uuid,
+    'e0301000-0000-4000-8000-000000000023'::uuid, repeat('7', 64), NULL, NULL) ->> 'outcome',
+  'deleted',
+  'empty section delete succeeds');
+SELECT throws_ok(
+  format($$ SELECT notes_notebook_delete(%s, %L::uuid,
+    'e0301000-0000-4000-8000-000000000024'::uuid, repeat('8', 64), NULL, NULL) $$, :ua, :'nb'),
+  'BZ340', NULL, 'deleting a notebook with sections raises BZ340');
+SELECT throws_ok(
+  format($$ SELECT notes_section_delete(%s,
+    (SELECT id FROM notes_sections WHERE is_default LIMIT 1),
+    'e0301000-0000-4000-8000-000000000025'::uuid, repeat('9', 64), NULL, NULL) $$, :ua),
+  'BZ342', NULL, 'deleting the quick default section raises BZ342');
+
+-- Page create/anchors/ordering/depth.
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'P1',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"alpha one"}]}]}'::jsonb,
+  NULL::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000030'::uuid, repeat('a', 64), NULL, NULL) ->> 'id' AS p1 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'P2',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"beta two"}]}]}'::jsonb,
+  NULL::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000031'::uuid, repeat('b', 64), NULL, NULL) ->> 'id' AS p2 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'P3',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"gamma three"}]}]}'::jsonb,
+  NULL::uuid, NULL::uuid, :'p1'::uuid,
+  'e0301000-0000-4000-8000-000000000032'::uuid, repeat('c', 64), NULL, NULL) ->> 'id' AS p3 \gset
+SELECT ok(
+  (SELECT position FROM notes_pages WHERE id = :'p1'::uuid) <
+  (SELECT position FROM notes_pages WHERE id = :'p3'::uuid)
+  AND (SELECT position FROM notes_pages WHERE id = :'p3'::uuid) <
+      (SELECT position FROM notes_pages WHERE id = :'p2'::uuid),
+  'after-anchor insert places P3 between P1 and P2');
+SELECT is(
+  (SELECT jsonb_agg(x ->> 'id')
+     FROM jsonb_array_elements(
+       notes_tree(:ua, :'nb'::uuid) -> 'sections' -> 0 -> 'pages') x),
+  jsonb_build_array(:'p1', :'p3', :'p2'),
+  'notes_tree orders pages by server-authoritative position');
+SELECT is(
+  (SELECT tree_version FROM notes_sections WHERE id = :'sec1'::uuid),
+  3::bigint,
+  'page creation bumps section tree_version');
+SELECT throws_ok(format($$ SELECT notes_page_create(%s, %L::uuid, 'BadAnchor',
+    '{"type":"doc","content":[]}'::jsonb, NULL::uuid, %L::uuid, %L::uuid,
+    'e0301000-0000-4000-8000-000000000034'::uuid, repeat('e', 64), NULL, NULL) $$,
+    :ua, :'sec1', :'p1', :'p2'),
+  'BZ335', NULL, 'supplying both before and after anchors raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_page_create(%s, %L::uuid, 'BadParent',
+    '{"type":"doc","content":[]}'::jsonb, 'e0309999-0000-4000-8000-000000000000'::uuid, NULL::uuid, NULL::uuid,
+    'e0301000-0000-4000-8000-000000000035'::uuid, repeat('f', 64), NULL, NULL) $$, :ua, :'sec1'),
+  'BZ335', NULL, 'unknown parent page raises BZ335 invalid_move');
+
+-- Build a depth-8 chain rooted at P1; depth 9 must fail BZ343.
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'D2',
+  '{"type":"doc","content":[]}'::jsonb, :'p1'::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000040'::uuid, repeat('1', 64), NULL, NULL) ->> 'id' AS d2 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'D3',
+  '{"type":"doc","content":[]}'::jsonb, :'d2'::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000041'::uuid, repeat('2', 64), NULL, NULL) ->> 'id' AS d3 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'D4',
+  '{"type":"doc","content":[]}'::jsonb, :'d3'::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000042'::uuid, repeat('3', 64), NULL, NULL) ->> 'id' AS d4 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'D5',
+  '{"type":"doc","content":[]}'::jsonb, :'d4'::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000043'::uuid, repeat('4', 64), NULL, NULL) ->> 'id' AS d5 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'D6',
+  '{"type":"doc","content":[]}'::jsonb, :'d5'::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000044'::uuid, repeat('5', 64), NULL, NULL) ->> 'id' AS d6 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'D7',
+  '{"type":"doc","content":[]}'::jsonb, :'d6'::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000045'::uuid, repeat('6', 64), NULL, NULL) ->> 'id' AS d7 \gset
+SELECT notes_page_create(:ua, :'sec1'::uuid, 'D8',
+  '{"type":"doc","content":[]}'::jsonb, :'d7'::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000046'::uuid, repeat('7', 64), NULL, NULL) ->> 'id' AS d8 \gset
+SELECT is(
+  (SELECT count(*) FROM notes_pages
+    WHERE id IN (:'p1'::uuid, :'d2'::uuid, :'d3'::uuid, :'d4'::uuid,
+                 :'d5'::uuid, :'d6'::uuid, :'d7'::uuid, :'d8'::uuid)),
+  8::bigint,
+  'depth-8 page chain is created successfully');
+SELECT throws_ok(format($$ SELECT notes_page_create(%s, %L::uuid, 'D9',
+    '{"type":"doc","content":[]}'::jsonb, %L::uuid, NULL::uuid, NULL::uuid,
+    'e0301000-0000-4000-8000-000000000047'::uuid, repeat('8', 64), NULL, NULL) $$,
+    :ua, :'sec1', :'d8'),
+  'BZ343', NULL, 'depth 9 page creation raises BZ343 subtree limit');
+SELECT throws_ok(format($$ SELECT notes_page_create(%s, %L::uuid, 'D9',
+    '{"type":"doc","content":[]}'::jsonb, %L::uuid, NULL::uuid, NULL::uuid,
+    'e0301000-0000-4000-8000-000000000048'::uuid, repeat('9', 64), NULL, NULL) $$,
+    :ua, :'sec1', :'d8'),
+  'BZ343', NULL, 'depth limit fails closed even with a fresh idempotency key');
+
+-- Page save: revision bump, search consistency, unchanged snapshot.
+SELECT notes_page_save(:ua, :'p1'::uuid, 1, 'P1 saved',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"alpha updated"}]}]}'::jsonb,
+  ARRAY['Work', 'work', ' Design '], 'yellow',
+  'e0301000-0000-4000-8000-000000000050'::uuid, repeat('a1', 32), NULL, NULL) ->> 'outcome' AS save_out \gset
+SELECT is(:'save_out', 'saved', 'save with current baseRevision succeeds');
+SELECT is(
+  (SELECT revision FROM notes_pages WHERE id = :'p1'::uuid),
+  2::bigint,
+  'successful save increments revision once');
+SELECT is(
+  notes_page_get(:ua, :'p1'::uuid) -> 'categories',
+  '["Work","Design"]'::jsonb,
+  'save normalizes and dedupes categories');
+SELECT is(
+  notes_page_get(:ua, :'p1'::uuid) ->> 'color',
+  'yellow',
+  'save stores validated color token');
+SELECT is(
+  (SELECT count(*) FROM notes_pages
+    WHERE id = :'p1'::uuid AND search_text = 'alpha updated'),
+  1::bigint,
+  'save derives search_text in the same statement as content');
+SELECT is(
+  notes_search(:ua, 'updated', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text)
+    -> 'items' -> 0 ->> 'pageId',
+  :'p1',
+  'search finds a page by saved body text immediately');
+SELECT is(
+  notes_search(:ua, 'alpha one', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items',
+  '[]'::jsonb,
+  'search no longer matches replaced body text');
+SELECT notes_page_get(:ua, :'p1'::uuid) ->> 'updatedAt' AS p1_updated \gset
+SELECT notes_page_save(:ua, :'p1'::uuid, 2, 'P1 saved',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"alpha updated"}]}]}'::jsonb,
+  ARRAY['Work', 'Design'], 'yellow',
+  'e0301000-0000-4000-8000-000000000051'::uuid, repeat('a2', 32), NULL, NULL) ->> 'outcome' AS unchanged_out \gset
+SELECT is(:'unchanged_out', 'unchanged', 'identical full snapshot returns unchanged');
+SELECT is(
+  (SELECT revision FROM notes_pages WHERE id = :'p1'::uuid),
+  2::bigint,
+  'unchanged save does not bump revision');
+SELECT is(
+  notes_page_get(:ua, :'p1'::uuid) ->> 'updatedAt',
+  :'p1_updated',
+  'unchanged save does not advance updated_at');
+SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 2, 'P1 saved',
+    '{"type":"doc","content":[]}'::jsonb, NULL::text[], NULL,
+    'e0301000-0000-4000-8000-000000000052'::uuid, repeat('a3', 32), NULL, NULL) $$, :ua, :'p1'),
+  'BZ335', NULL, 'missing categories snapshot raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 0, 'x',
+    '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+    'e0301000-0000-4000-8000-000000000053'::uuid, repeat('a4', 32), NULL, NULL) $$, :ua, :'p1'),
+  'BZ335', NULL, 'baseRevision < 1 raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 2, 'x',
+    '{"type":"doc","content":[{"type":"paragraph","content":[],"evil":1}]}'::jsonb,
+    ARRAY[]::text[], NULL,
+    'e0301000-0000-4000-8000-000000000054'::uuid, repeat('a5', 32), NULL, NULL) $$, :ua, :'p1'),
+  'BZ335', NULL, 'invalid content snapshot raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 2, 'x',
+    '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], 'red',
+    'e0301000-0000-4000-8000-000000000055'::uuid, repeat('a6', 32), NULL, NULL) $$, :ua, :'p1'),
+  'BZ335', NULL, 'invalid color raises BZ335');
+
+-- Stale save creates a conflict copy frozen for replay.
+SELECT notes_page_save(:ua, :'p1'::uuid, 1, 'Stale edit',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"stale body"}]}]}'::jsonb,
+  ARRAY[]::text[], NULL,
+  'e0301000-0000-4000-8000-000000000060'::uuid, repeat('b1', 32), NULL, NULL) ->> 'outcome' AS stale_out \gset
+SELECT is(:'stale_out', 'conflict_copy', 'stale baseRevision creates conflict_copy');
+SELECT notes_page_save(:ua, :'p1'::uuid, 1, 'Stale edit',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"stale body"}]}]}'::jsonb,
+  ARRAY[]::text[], NULL,
+  'e0301000-0000-4000-8000-000000000060'::uuid, repeat('b1', 32), NULL, NULL) ->> 'conflictCopyId' AS c1 \gset
+SELECT ok(:'c1' IS NOT NULL, 'conflict copy has a stable UUID');
+SELECT is(
+  notes_page_save(:ua, :'p1'::uuid, 1, 'Stale edit',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"stale body"}]}]}'::jsonb,
+    ARRAY[]::text[], NULL,
+    'e0301000-0000-4000-8000-000000000060'::uuid, repeat('b1', 32), NULL, NULL) ->> 'currentRevision',
+  '2',
+  'conflict replay freezes currentRevision at the competing head revision');
+SELECT is(
+  (SELECT revision FROM notes_pages WHERE id = :'p1'::uuid),
+  2::bigint,
+  'stale save leaves the head page revision untouched');
+SELECT is(
+  notes_page_get(:ua, :'c1'::uuid) ->> 'title',
+  'Stale edit',
+  'conflict copy stores the submitted snapshot');
+SELECT is(
+  notes_page_get(:ua, :'c1'::uuid) ->> 'conflictOfPageId',
+  :'p1',
+  'conflict copy points at its original page');
+SELECT is(
+  notes_page_get(:ua, :'c1'::uuid) ->> 'conflictBaseRevision',
+  '1',
+  'conflict copy records the stale base revision');
+SELECT is(
+  (SELECT tree_version FROM notes_sections WHERE id = :'sec1'::uuid),
+  4::bigint,
+  'conflict copy bumps section tree_version once');
+SELECT is(
+  notes_search(:ua, 'stale', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text)
+    -> 'items' -> 0 ->> 'pageId',
+  :'c1',
+  'conflict copy is immediately searchable');
+-- Advance the head, then replay the frozen conflict key.
+SELECT is(
+  notes_page_save(:ua, :'p1'::uuid, 2, 'P1 v3',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"alpha v3"}]}]}'::jsonb,
+    ARRAY['Work'], 'yellow',
+    'e0301000-0000-4000-8000-000000000061'::uuid, repeat('b2', 32), NULL, NULL) ->> 'outcome',
+  'saved',
+  'second save advances head to revision 3');
+SELECT is(
+  notes_page_save(:ua, :'p1'::uuid, 1, 'Stale edit',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"stale body"}]}]}'::jsonb,
+    ARRAY[]::text[], NULL,
+    'e0301000-0000-4000-8000-000000000060'::uuid, repeat('b1', 32), NULL, NULL) ->> 'currentRevision',
+  '2',
+  'conflict replay returns the frozen currentRevision even after head advanced');
+SELECT throws_ok(
+  format($$ SELECT notes_page_save(%s, %L::uuid, 1, 'Other',
+    '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+    'e0301000-0000-4000-8000-000000000060'::uuid, repeat('b3', 32), NULL, NULL) $$, :ua, :'p1'),
+  'BZ339', NULL, 'same idempotency key with different digest raises BZ339');
+
+-- Move/reorder/reparent and tree version conflicts.
+SELECT notes_section_create(:ua, :'nb'::uuid, 'Target Section',
+  'e0301000-0000-4000-8000-000000000070'::uuid, repeat('c1', 32), NULL, NULL) ->> 'id' AS tsec \gset
+SELECT notes_notebook_create(:ua, 'Other Notebook',
+  'e0301000-0000-4000-8000-000000000071'::uuid, repeat('c2', 32), NULL, NULL) ->> 'id' AS nb2 \gset
+SELECT notes_section_create(:ua, :'nb2'::uuid, 'Other Section',
+  'e0301000-0000-4000-8000-000000000072'::uuid, repeat('c3', 32), NULL, NULL) ->> 'id' AS osec \gset
+SELECT notes_page_get(:ua, :'p2'::uuid) ->> 'updatedAt' AS p2_updated \gset
+SELECT tree_version AS v_sec1 FROM notes_sections WHERE id = :'sec1'::uuid \gset
+SELECT tree_version AS v_tsec FROM notes_sections WHERE id = :'tsec'::uuid \gset
+SELECT notes_page_move(:ua, :'p2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
+  :v_sec1, :v_tsec,
+  'e0301000-0000-4000-8000-000000000073'::uuid, repeat('c4', 32), NULL, NULL) ->> 'outcome' AS move_out \gset
+SELECT is(:'move_out', 'moved', 'cross-section move succeeds with matching tree versions');
+SELECT is(notes_page_get(:ua, :'p2'::uuid) ->> 'sectionId', :'tsec', 'moved page now belongs to target section');
+SELECT is(notes_page_get(:ua, :'p2'::uuid) ->> 'updatedAt', :'p2_updated', 'move does not advance page updated_at');
+SELECT is(
+  (SELECT tree_version FROM notes_sections WHERE id = :'tsec'::uuid),
+  1::bigint,
+  'target section tree_version bumps on move');
+SELECT is(
+  notes_page_move(:ua, :'p2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
+    :v_sec1, :v_tsec,
+    'e0301000-0000-4000-8000-000000000073'::uuid, repeat('c4', 32), NULL, NULL) ->> 'outcome',
+  'moved',
+  'move replay returns the stored moved result');
+SELECT tree_version AS v_sec1b FROM notes_sections WHERE id = :'sec1'::uuid \gset
+SELECT tree_version AS v_tsecb FROM notes_sections WHERE id = :'tsec'::uuid \gset
+SELECT throws_ok(format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, NULL::uuid,
+    NULL::uuid, NULL::uuid, %s, %s,
+    'e0301000-0000-4000-8000-000000000074'::uuid, repeat('c5', 32), NULL, NULL) $$,
+    :ua, :'p2', :'tsec', :v_sec1b, :v_tsec),
+  'BZ338', 'notes tree version conflict', 'stale expectedTreeVersion raises BZ338');
+SELECT throws_ok(format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, NULL::uuid,
+    NULL::uuid, NULL::uuid, %s, %s,
+    'e0301000-0000-4000-8000-000000000075'::uuid, repeat('c6', 32), NULL, NULL) $$,
+    :ua, :'p2', :'tsec', :v_sec1, :v_tsec),
+  'BZ338', 'notes tree version conflict', 'stale expectedTreeVersion fails closed without writing a receipt');
+SELECT is(
+  notes_page_move(:ua, :'p2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
+    :v_sec1b, :v_tsecb,
+    'e0301000-0000-4000-8000-000000000076'::uuid, repeat('c7', 32), NULL, NULL) ->> 'outcome',
+  'unchanged',
+  'no-op move returns unchanged');
+SELECT is(
+  (SELECT tree_version FROM notes_sections WHERE id = :'tsec'::uuid),
+  1::bigint,
+  'unchanged move does not bump tree_version');
+SELECT throws_ok(format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, NULL::uuid,
+    NULL::uuid, NULL::uuid, %s, 0,
+    'e0301000-0000-4000-8000-000000000077'::uuid, repeat('c8', 32), NULL, NULL) $$,
+    :ua, :'p2', :'osec', :v_sec1b),
+  'BZ335', NULL, 'cross-notebook move raises BZ335 invalid_move');
+SELECT throws_ok(format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, %L::uuid,
+    NULL::uuid, NULL::uuid, %s, %s,
+    'e0301000-0000-4000-8000-000000000078'::uuid, repeat('c9', 32), NULL, NULL) $$,
+    :ua, :'p1', :'sec1', :'d2', :v_sec1b, :v_sec1b),
+  'BZ335', NULL, 'move into own descendant raises BZ335 invalid_move');
+SELECT throws_ok(format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, %L::uuid,
+    NULL::uuid, NULL::uuid, %s, %s,
+    'e0301000-0000-4000-8000-000000000079'::uuid, repeat('d1', 32), NULL, NULL) $$,
+    :ua, :'p1', :'sec1', :'p1', :v_sec1b, :v_sec1b),
+  'BZ335', NULL, 'self-parent move raises BZ335 invalid_move');
+-- Reorder within target section: add another page, then move it before p2.
+SELECT notes_page_create(:ua, :'tsec'::uuid, 'T2',
+  '{"type":"doc","content":[]}'::jsonb, NULL::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-000000000080'::uuid, repeat('d2', 32), NULL, NULL) ->> 'id' AS t2 \gset
+SELECT tree_version AS v_tsec2 FROM notes_sections WHERE id = :'tsec'::uuid \gset
+SELECT notes_page_move(:ua, :'t2'::uuid, :'tsec'::uuid, NULL::uuid, :'p2'::uuid, NULL::uuid,
+  :v_tsec2, :v_tsec2,
+  'e0301000-0000-4000-8000-000000000081'::uuid, repeat('d3', 32), NULL, NULL) ->> 'outcome' AS reorder_out \gset
+SELECT is(:'reorder_out', 'moved', 'before-anchor reorder succeeds');
+SELECT is(
+  (SELECT jsonb_agg(x ->> 'id')
+     FROM jsonb_array_elements(
+       notes_tree(:ua, :'nb'::uuid) -> 'sections' -> 0 -> 'pages') x),
+  jsonb_build_array(:'p3', :'p1'),
+  'moving P2 out of section One leaves P3 then P1 in order');
+SELECT tree_version AS v_tsec3 FROM notes_sections WHERE id = :'tsec'::uuid \gset
+SELECT notes_page_move(:ua, :'t2'::uuid, :'tsec'::uuid, :'p2'::uuid, NULL::uuid, NULL::uuid,
+  :v_tsec3, :v_tsec3,
+  'e0301000-0000-4000-8000-000000000082'::uuid, repeat('d4', 32), NULL, NULL) ->> 'outcome' AS reparent_out \gset
+SELECT tree_version AS v_tsec4 FROM notes_sections WHERE id = :'tsec'::uuid \gset
+SELECT notes_page_move(:ua, :'t2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
+  :v_tsec4, :v_tsec4,
+  'e0301000-0000-4000-8000-000000000083'::uuid, repeat('d5', 32), NULL, NULL) ->> 'outcome' AS unparent_out \gset
+SELECT is(
+  (SELECT count(*) FROM notes_pages WHERE id = :'t2'::uuid AND parent_page_id IS NULL),
+  1::bigint,
+  'reparent then unparent restores root placement');
+
+-- Copy page (single page, no subtree, new identity, new revision 1).
+SELECT notes_page_copy(:ua, :'p1'::uuid, :'sec1'::uuid, NULL::uuid, 'P1 copied',
+  'e0301000-0000-4000-8000-000000000090'::uuid, repeat('e1', 32), NULL, NULL) ->> 'id' AS pcopy \gset
+SELECT ok(:'pcopy' IS NOT NULL, 'copy returns a new page UUID');
+SELECT is(
+  notes_page_get(:ua, :'pcopy'::uuid) ->> 'copiedFromPageId',
+  :'p1',
+  'copy records copied_from_page_id');
+SELECT is(
+  notes_page_get(:ua, :'pcopy'::uuid) ->> 'revision',
+  '1',
+  'copy starts at revision 1');
+SELECT is(
+  notes_page_get(:ua, :'pcopy'::uuid) ->> 'title',
+  'P1 copied',
+  'copy applies the title override');
+SELECT throws_ok(format($$ SELECT notes_page_copy(%s, %L::uuid, %L::uuid, NULL::uuid, 'x',
+    'e0301000-0000-4000-8000-000000000091'::uuid, repeat('e2', 32), NULL, NULL) $$,
+    :ua, :'p1', :'qsec'),
+  'BZ342', NULL, 'copy into the quick notes container raises BZ342');
+SELECT throws_ok(format($$ SELECT notes_page_copy(%s, %L::uuid, %L::uuid, NULL::uuid, NULL,
+    'e0301000-0000-4000-8000-000000000092'::uuid, repeat('e3', 32), NULL, NULL) $$,
+    :ua, 'e0309999-0000-4000-8000-000000000000', :'sec1'),
+  'BZ334', NULL, 'copy of an unknown page raises BZ334');
+SELECT is(
+  notes_page_copy(:ua, :'p1'::uuid, :'sec1'::uuid, NULL::uuid, NULL,
+    'e0301000-0000-4000-8000-000000000093'::uuid, repeat('e4', 32), NULL, NULL) ->> 'title',
+  'P1 v3',
+  'copy without title override inherits the source title');
+
+-- Delete subtree: descendants removed, conflict/copied references SET NULL.
+SELECT notes_page_delete(:ua, :'p1'::uuid,
+  'e0301000-0000-4000-8000-0000000000a0'::uuid, repeat('f1', 32), NULL, NULL) ->> 'deletedCount' AS del_cnt \gset
+SELECT is(:'del_cnt', '8', 'deleting a page removes its full 8-page subtree');
+SELECT is(notes_page_get(:ua, :'p1'::uuid), NULL::jsonb, 'deleted page is no longer readable');
+SELECT is(notes_page_get(:ua, :'d8'::uuid), NULL::jsonb, 'deleted descendant is no longer readable');
+SELECT is(notes_page_get(:ua, :'c1'::uuid) ->> 'conflictOfPageId', NULL::text,
+  'conflict copy survives with conflict_of_page_id SET NULL');
+SELECT is(notes_page_get(:ua, :'pcopy'::uuid) ->> 'copiedFromPageId', NULL::text,
+  'copied page survives with copied_from_page_id SET NULL');
+SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 1, 'x',
+    '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+    'e0301000-0000-4000-8000-0000000000a1'::uuid, repeat('f2', 32), NULL, NULL) $$, :ua, :'p1'),
+  'BZ334', NULL, 'saving a deleted page raises BZ334 without creating a conflict copy');
+
+-- Search filters, literal escaping, pagination, validation.
+SELECT notes_page_create(:ua, :'tsec'::uuid, '100%_literal',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"percent body"}]}]}'::jsonb,
+  NULL::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-0000000000a2'::uuid, repeat('f3', 32), NULL, NULL) ->> 'id' AS pct \gset
+SELECT notes_page_create(:ua, :'tsec'::uuid, 'Zeta two',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"cat unique body"}]}]}'::jsonb,
+  NULL::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-0000000000a3'::uuid, repeat('f4', 32), NULL, NULL) ->> 'id' AS z2 \gset
+SELECT notes_page_save(:ua, :'z2'::uuid, 1, 'Zeta two',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"cat unique body"}]}]}'::jsonb,
+  ARRAY['Work'], NULL,
+  'e0301000-0000-4000-8000-0000000000a4'::uuid, repeat('f5', 32), NULL, NULL) ->> 'id' AS z2saved \gset
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, 'Zeta', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items')),
+  1::bigint,
+  'search matches title case-insensitively');
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, '%', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items')),
+  1::bigint,
+  'LIKE wildcard % in query is treated literally');
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, '_', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items')),
+  1::bigint,
+  'LIKE wildcard _ in query is treated literally');
+SELECT is(
+  notes_search(:ua, '100%_literal', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text)
+    -> 'items' -> 0 ->> 'pageId',
+  :'pct',
+  'exact percent/underscore literal query matches the page');
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, 'alpha', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items')),
+  2::bigint,
+  'search returns body-derived text hits for the current head');
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, 'alpha', NULL::uuid, :'tsec'::uuid, NULL::text, 50, NULL::text) -> 'items')),
+  0::bigint,
+  'search section filter excludes pages outside the section');
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, 'alpha', :'nb'::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items')),
+  2::bigint,
+  'search notebook filter returns pages in that notebook');
+SELECT is(
+  notes_search(:ua, 'cat unique', NULL::uuid, NULL::uuid, 'work', 50, NULL::text)
+    -> 'items' -> 0 ->> 'pageId',
+  :'z2',
+  'search category filter matches case-insensitively');
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, 'cat unique', NULL::uuid, NULL::uuid, 'missing', 50, NULL::text) -> 'items')),
+  0::bigint,
+  'search category filter excludes non-matching pages');
+SELECT ok(
+  (notes_search(:ua, 'alpha', NULL::uuid, NULL::uuid, NULL::text, 1, NULL::text) ->> 'nextCursor') IS NOT NULL,
+  'limit 1 search returns a nextCursor when more rows exist');
+SELECT notes_search(:ua, 'alpha', NULL::uuid, NULL::uuid, NULL::text, 1, NULL::text) ->> 'nextCursor' AS cur \gset
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, 'alpha', NULL::uuid, NULL::uuid, NULL::text, 1, :'cur') -> 'items')),
+  1::bigint,
+  'cursor page returns the next matching item');
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ua, 'alpha', NULL::uuid, NULL::uuid, NULL::text, 1, :'cur') -> 'items')),
+  1::bigint,
+  'cursor continuation is stable within the transaction');
+SELECT throws_ok(format($$ SELECT notes_search(%s, '', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) $$, :ua),
+  'BZ335', NULL, 'empty search query raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_search(%s, repeat('q', 201), NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) $$, :ua),
+  'BZ335', NULL, 'overlong search query raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_search(%s, 'x', NULL::uuid, NULL::uuid, NULL::text, 0, NULL::text) $$, :ua),
+  'BZ335', NULL, 'search limit 0 raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_search(%s, 'x', NULL::uuid, NULL::uuid, NULL::text, 101, NULL::text) $$, :ua),
+  'BZ335', NULL, 'search limit 101 raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_search(%s, 'x', NULL::uuid, NULL::uuid, NULL::text, 50, 'bad-cursor') $$, :ua),
+  'BZ335', NULL, 'invalid search cursor raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_search(%s, 'x', NULL::uuid, NULL::uuid, repeat('c', 65), 50, NULL::text) $$, :ua),
+  'BZ335', NULL, 'overlong category filter raises BZ335');
+SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT is(
+  (SELECT count(*) FROM jsonb_array_elements(
+     notes_search(:ub, 'Zeta', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items')),
+  0::bigint,
+  'cross-tenant search by another active user returns zero items');
+SELECT set_config('app.current_user_id', :ua::text, true);
+
+-- Notebook/section lifecycle on the second notebook.
+SELECT notes_page_create(:ua, :'osec'::uuid, 'Lifecycle page',
+  '{"type":"doc","content":[]}'::jsonb, NULL::uuid, NULL::uuid, NULL::uuid,
+  'e0301000-0000-4000-8000-0000000000b0'::uuid, repeat('f5', 32), NULL, NULL) ->> 'id' AS lpage \gset
+SELECT throws_ok(format($$ SELECT notes_section_delete(%s, %L::uuid,
+    'e0301000-0000-4000-8000-0000000000b1'::uuid, repeat('f6', 32), NULL, NULL) $$, :ua, :'osec'),
+  'BZ341', NULL, 'non-empty section delete raises BZ341');
+SELECT is(
+  notes_page_delete(:ua, :'lpage'::uuid,
+    'e0301000-0000-4000-8000-0000000000b2'::uuid, repeat('f7', 32), NULL, NULL) ->> 'deletedCount',
+  '1',
+  'leaf page delete removes one page');
+SELECT is(
+  notes_section_delete(:ua, :'osec'::uuid,
+    'e0301000-0000-4000-8000-0000000000b3'::uuid, repeat('f8', 32), NULL, NULL) ->> 'outcome',
+  'deleted',
+  'empty section delete succeeds after page removal');
+SELECT is(
+  notes_notebook_delete(:ua, :'nb2'::uuid,
+    'e0301000-0000-4000-8000-0000000000b4'::uuid, repeat('f9', 32), NULL, NULL) ->> 'outcome',
+  'deleted',
+  'empty notebook delete succeeds');
+SELECT throws_ok(format($$ SELECT notes_notebook_delete(%s, %L::uuid,
+    'e0301000-0000-4000-8000-0000000000b5'::uuid, repeat('fa', 32), NULL, NULL) $$, :ua, :'nb2'),
+  'BZ334', NULL, 'deleting an already deleted notebook raises BZ334');
+
+-- ── Direct SQL state-invariant checks (still as app then superuser) ─────────
+SELECT throws_ok(
+  format($$ INSERT INTO notes_pages (owner_user_id, notebook_id, section_id, parent_page_id,
+      position, title, content, categories)
+      VALUES (%s, %L::uuid, %L::uuid, NULL, 9001, 'bad content',
+              '{"type":"doc","content":[{"type":"heading"}]}'::jsonb, ARRAY[]::text[]) $$,
+      :ua, :'nb', :'tsec'),
+  'BZ335', NULL, 'direct invalid content INSERT is rejected by the content trigger');
+SELECT throws_ok(
+  format($$ INSERT INTO notes_pages (owner_user_id, notebook_id, section_id, parent_page_id,
+      position, title, content, categories)
+      VALUES (%s, %L::uuid, %L::uuid, NULL, 9002, 'bad tags',
+              '{"type":"doc","content":[]}'::jsonb, ARRAY['a ','a ']) $$,
+      :ua, :'nb', :'tsec'),
+  '23514', NULL, 'categories state CHECK rejects non-normalized/duplicate array');
+INSERT INTO notes_pages (owner_user_id, notebook_id, section_id, parent_page_id,
+  position, title, content, search_text, categories)
+VALUES (:ua, :'nb'::uuid, :'tsec'::uuid, NULL, 9100, 'spoof page',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"real text"}]}]}'::jsonb,
+  'spoof text', ARRAY[]::text[]);
+SELECT is(
+  (SELECT search_text FROM notes_pages
+    WHERE owner_user_id = :ua AND title = 'spoof page'),
+  'real text',
+  'search_text is re-derived by the content trigger on direct SQL writes');
+
+-- ── Audit/notify/receipts retention/erasure (superuser) ─────────────────────
+RESET ROLE;
+SELECT is(
+  (SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'notes_audit_log'
+      AND column_name IN ('title','content','search_text','query','categories','color','source')),
+  0::bigint,
+  'notes_audit_log schema carries no title/content/query/category/color columns');
+SELECT ok(
+  (SELECT count(*) FROM notes_audit_log WHERE actor_user_id = :ua) >= 5,
+  'reducers append metadata audit rows in the same transaction');
+SELECT ok(
+  (SELECT count(*) FROM notes_audit_log WHERE actor_user_id = :ua AND action = 'page.conflict_copy') >= 1,
+  'stale save writes page.conflict_copy audit action');
+SELECT ok(
+  (SELECT count(*) FROM notes_audit_log WHERE actor_user_id = :ua AND action = 'page.move') >= 1,
+  'move writes page.move audit action');
+SELECT ok(
+  (SELECT count(*) FROM notes_audit_log WHERE actor_user_id = :ua AND action = 'page.copy') >= 1,
+  'copy writes page.copy audit action');
+SELECT is(
+  (SELECT count(*) FROM notes_audit_log WHERE actor_user_id = :ua AND action NOT IN (
+     SELECT unnest(notes_audit_actions()))),
+  0::bigint,
+  'all audit actions are within the closed catalogue');
+SELECT is(
+  (SELECT count(*) FROM _test_notify_log
+    WHERE channel = 'notes:' || :ua::text
+      AND payload::jsonb ?| ARRAY['title','content','searchText','query','categories','color','source']),
+  0::bigint,
+  'notes pg_notify payloads never include title/content/query/category/color');
+SELECT ok(
+  (SELECT count(*) FROM _test_notify_log
+    WHERE channel = 'notes:' || :ua::text
+      AND payload::jsonb ->> 'event' = 'page.saved') >= 1,
+  'save commits a content-free pg_notify event');
+SELECT ok(
+  (SELECT count(*) FROM _test_notify_log
+    WHERE channel = 'notes:' || :ua::text
+      AND payload::jsonb ->> 'event' = 'page.conflict_copy') >= 1,
+  'stale save commits a conflict_copy pg_notify event');
+
+-- Idempotency receipt retention sweep.
+INSERT INTO notes_operation_receipts (owner_user_id, operation_id, operation_kind,
+  request_digest, result_outcome, created_at)
+VALUES
+  (:ua, 'e0301000-0000-4000-8000-0000000000c0'::uuid, 'page_delete',
+   repeat('0', 64), 'deleted', now() - interval '40 days'),
+  (:ua, 'e0301000-0000-4000-8000-0000000000c1'::uuid, 'page_delete',
+   repeat('0', 64), 'deleted', now());
+SELECT is(notes_prune_operation_receipts(5000), 1::bigint,
+  'prune deletes exactly the expired oldest receipt');
+SELECT is(
+  (SELECT count(*) FROM notes_operation_receipts
+    WHERE operation_id = 'e0301000-0000-4000-8000-0000000000c0'::uuid),
+  0::bigint,
+  'expired receipt removed');
+SELECT is(
+  (SELECT count(*) FROM notes_operation_receipts
+    WHERE operation_id = 'e0301000-0000-4000-8000-0000000000c1'::uuid),
+  1::bigint,
+  'fresh receipt retained');
+SELECT throws_ok($$ SELECT notes_prune_operation_receipts(0) $$,
+  'BZ040', NULL, 'prune rejects batch size 0 with BZ040');
+SELECT throws_ok($$ SELECT notes_prune_operation_receipts(50001) $$,
+  'BZ040', NULL, 'prune rejects batch size above 50000 with BZ040');
+
+-- Account erasure purge: users FK RESTRICT fails closed until purge runs.
+SELECT mk_account('notesCoreE') AS mbe \gset
+SELECT user_id AS ue FROM mailboxes WHERE id = :mbe \gset
+INSERT INTO notes_notebooks (id, owner_user_id, kind, title)
+VALUES ('e0301000-0000-4000-8000-0000000000d0'::uuid, :ue, 'standard', 'E notebook');
+INSERT INTO notes_sections (id, notebook_id, title, position, is_default)
+VALUES ('e0301000-0000-4000-8000-0000000000d1'::uuid,
+        'e0301000-0000-4000-8000-0000000000d0'::uuid, 'E section', 0, false);
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+  position, title, content, content_schema_version, search_text, revision)
+VALUES ('e0301000-0000-4000-8000-0000000000d2'::uuid, :ue,
+        'e0301000-0000-4000-8000-0000000000d0'::uuid,
+        'e0301000-0000-4000-8000-0000000000d1'::uuid, NULL, 1024, 'E page',
+        '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
+INSERT INTO notes_operation_receipts (owner_user_id, operation_id, operation_kind,
+  request_digest, result_outcome)
+VALUES (:ue, 'e0301000-0000-4000-8000-0000000000d3'::uuid, 'page_create',
+        repeat('1', 64), 'created');
+INSERT INTO notes_audit_log (notebook_id, actor_user_id, action, target_type, target_id, outcome)
+VALUES ('e0301000-0000-4000-8000-0000000000d0'::uuid, :ue, 'notebook.create',
+        'notebook', 'e0301000-0000-4000-8000-0000000000d0'::uuid, 'success');
+SELECT throws_ok(format($$ DELETE FROM users WHERE id = %s $$, :ue),
+  '23503', NULL, 'deleting a user with Notes data fails closed on FK RESTRICT');
+SELECT lives_ok(format($$ SELECT notes_purge_user(%s) $$, :ue),
+  'notes_purge_user removes pages/sections/notebooks/receipts');
+SELECT is(
+  (SELECT count(*) FROM notes_pages WHERE owner_user_id = :ue)
+  + (SELECT count(*) FROM notes_sections WHERE notebook_id = 'e0301000-0000-4000-8000-0000000000d0'::uuid)
+  + (SELECT count(*) FROM notes_notebooks WHERE owner_user_id = :ue)
+  + (SELECT count(*) FROM notes_operation_receipts WHERE owner_user_id = :ue),
+  0::bigint,
+  'notes_purge_user removes every Notes-owned structure/receipt row');
+SELECT is(
+  (SELECT count(*) FROM notes_audit_log WHERE actor_user_id = :ue),
+  1::bigint,
+  'notes_purge_user retains append-only audit metadata');
+SELECT lives_ok(format($$ DELETE FROM users WHERE id = %s $$, :ue),
+  'user deletion succeeds after notes_purge_user');
+SELECT lives_ok($$ SELECT notes_purge_user(NULL::bigint) $$,
+  'notes_purge_user(NULL) is a no-op');
+
+-- Effective capabilities fail closed again when feature.notes is OFF.
+UPDATE feature_toggles SET enabled = false WHERE key = 'feature.notes';
+SELECT is(
+  effective_capabilities(:mba) -> 'apps' ->> 'notes',
+  'false',
+  'effective_capabilities reports apps.notes false when toggle OFF');
+SELECT is(
+  notes_account_active(:ua),
+  NULL::text,
+  'feature.notes OFF makes notes_account_active NULL for the owner');
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
+
+-- final sanity: closed audit catalogue matches migration function
+SELECT is(
+  array_length(notes_audit_actions(), 1),
+  12,
+  'closed audit action catalogue carries all 12 E03 events');
+
+SELECT * FROM finish();
+ROLLBACK;

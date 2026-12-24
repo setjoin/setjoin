@@ -87,6 +87,7 @@ BEGIN
         'drive',     check_user_app_entitlement(v_user_id, 'drive'),
         'chat',      check_user_app_entitlement(v_user_id, 'chat'),
         'meet',      check_user_app_entitlement(v_user_id, 'meet'),
+        'notes',     check_user_app_entitlement(v_user_id, 'notes'),
         -- Mirror the Mine and Pending views in /api/me/approvals. Admin
         -- visibility alone does not make a request a personal assignment.
         'approvals', v_user_id IS NOT NULL AND NOT is_guest_account(v_user_id)

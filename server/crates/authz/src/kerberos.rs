@@ -12,13 +12,14 @@
 use crate::{basic::Verified, principals::TxFactory};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use setjoin_pg::{AdminWorkerPool, AppPool, Type};
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::{
     ffi::{c_char, c_void, CString},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     ptr,
-    sync::OnceLock,
     time::Duration,
 };
 
@@ -357,11 +358,13 @@ impl std::fmt::Debug for GssApi {
     }
 }
 
+#[cfg(unix)]
 static GSSAPI: OnceLock<Result<GssApi, &'static str>> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
 static MACOS_KEYTAB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(unix)]
 unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
     let ptr = libc::dlsym(handle, name.as_ptr().cast::<c_char>());
     if ptr.is_null() {
@@ -371,6 +374,7 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
     }
 }
 
+#[cfg(unix)]
 fn load_gssapi() -> Result<&'static GssApi, KerberosError> {
     let loaded = GSSAPI.get_or_init(|| {
         #[cfg(target_os = "macos")]
@@ -468,6 +472,13 @@ fn load_gssapi() -> Result<&'static GssApi, KerberosError> {
         Ok(api) => Ok(api),
         Err(msg) => Err(KerberosError::LibraryUnavailable(msg)),
     }
+}
+
+#[cfg(not(unix))]
+fn load_gssapi() -> Result<&'static GssApi, KerberosError> {
+    Err(KerberosError::LibraryUnavailable(
+        "Kerberos GSSAPI is unavailable on this platform",
+    ))
 }
 
 struct CredGuard<'a> {

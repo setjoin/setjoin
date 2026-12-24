@@ -57,6 +57,7 @@ pub mod link_protect;
 pub mod mailboxes;
 pub mod meet;
 pub mod metrics;
+pub mod notes;
 pub mod office;
 pub mod office_provider;
 pub mod proxy;

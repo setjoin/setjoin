@@ -1,0 +1,22 @@
+[package]
+name = "setjoin-notes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+setjoin-authz = { path = "../../authz" }
+setjoin-contracts = { path = "../../contracts", features = ["json"] }
+setjoin-db = { path = "../../db" }
+setjoin-pg = { path = "../../pg" }
+setjoin-sql-catalog = { path = "../../sql-catalog" }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+unicode-normalization = "=0.1.26"
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

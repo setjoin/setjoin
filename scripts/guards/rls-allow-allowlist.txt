@@ -237,3 +237,7 @@ mail_work_metric_actors	PENDING	-	-	V201 mail_work_metric_actors_owner admits on
 
 # V328 ContactCard photo provenance.
 blob_dedup_uploads	COVERED	jmap_contact_photo.pg	uploader sees one deduplicated upload with their own user ID	The second uploader calls blob_upload_account and reads the dedup receipt as setjoin_app.
+notes_notebooks	COVERED	rls_notes.pg	notes RLS allow: owner creates notebook as setjoin_app	Legitimate owner notebook create through setjoin_app + FORCE RLS (V012).
+notes_sections	COVERED	rls_notes.pg	notes RLS allow: owner creates section as setjoin_app	Legitimate owner section create through setjoin_app + FORCE RLS (V012).
+notes_pages	COVERED	rls_notes.pg	notes RLS allow: owner creates and reads page as setjoin_app	Legitimate owner page create/read through setjoin_app + FORCE RLS (V012).
+notes_operation_receipts	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads receipt as setjoin_app	Legitimate owner receipt write/read through setjoin_app + FORCE RLS (V012).

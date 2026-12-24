@@ -48,6 +48,7 @@ required_crates = [
     "bins/auth",
     "bins/mailctl",
     "crates/office-docx",
+    "crates/domains/notes",
 ]
 for rel in required_crates:
     crate_dir = server_dir / rel
@@ -193,4 +194,4 @@ if [[ "${1:-}" == "--self-test" ]]; then
 fi
 
 check_admission
-echo "proptest-admission: PASS (catalog, lockfile, and 13 required parser boundaries verified)"
+echo "proptest-admission: PASS (catalog, lockfile, and 14 required parser boundaries verified)"
