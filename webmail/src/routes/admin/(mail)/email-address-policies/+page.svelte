@@ -218,7 +218,7 @@
 	}
 
 	function openEdit(p: EmailAddressPolicy) {
-		if (!canWrite) return;
+		if (!canWrite || listError) return;
 		editing = p;
 		fName = p.name;
 		fPriority = p.priority;
@@ -564,7 +564,8 @@
 			if (destroyed || applyStatus !== 'enqueueing') return;
 			const jobId = res?.jobId;
 			if (typeof jobId !== 'number' || !Number.isSafeInteger(jobId) || jobId <= 0) {
-				applyStatus = 'enqueueFailed';
+				// Server may have accepted the enqueue despite a malformed receipt; lock resubmission.
+				applyStatus = 'statusUnknown';
 				applyError = '';
 				return;
 			}
@@ -574,7 +575,12 @@
 			schedulePoll(jobId);
 		} catch (e) {
 			if (destroyed || applyStatus !== 'enqueueing') return;
-			applyStatus = 'enqueueFailed';
+			const status =
+				e && typeof e === 'object' && 'status' in e && typeof (e as { status: unknown }).status === 'number'
+					? (e as { status: number }).status
+					: null;
+			// Only definite 4xx rejections are safe to treat as not-accepted; lost/5xx stay locked.
+			applyStatus = status !== null && status >= 400 && status < 500 ? 'enqueueFailed' : 'statusUnknown';
 			applyError = parseError(e).message;
 		}
 	}
@@ -671,15 +677,14 @@
 	function retryApply() {
 		if (!canWrite || applyLocked) return;
 		if (applyStatus !== 'enqueueFailed' && applyStatus !== 'jobFailed') return;
-		startApply(applyPolicyId);
+		const policy = applyPolicyId !== null ? (policies.find((p) => p.id === applyPolicyId) ?? null) : null;
+		requestApply(applyPolicyId, policy);
 	}
 
 	function dismissApply() {
-		// While write access is present, a statusUnknown job stays tracked so a
-		// read-only user who lost permission can still clear the trapped panel.
-		if (applyStatus === 'statusUnknown') {
-			if (canWrite) return;
-		} else if (applyLocked) {
+		// Never discard a statusUnknown job ID or lock (even if write permission temporarily drops)
+		// because restoring permission must not permit duplicate submission before confirmation.
+		if (applyStatus === 'statusUnknown' || applyLocked) {
 			return;
 		}
 		if (applyTimer) clearTimeout(applyTimer);
@@ -778,7 +783,7 @@
 			<p>{t('admin.eap.description')}</p>
 		</div>
 		<div class="sj-page-head-right">
-			<Button variant="secondary" size="sm" onclick={() => requestApply(null)} disabled={policies.length === 0 || applyLocked || (showEditor && editorDirty) || !canWrite}>
+			<Button variant="secondary" size="sm" onclick={() => requestApply(null)} disabled={policies.length === 0 || !!listError || applyLocked || (showEditor && editorDirty) || !canWrite}>
 				{t('admin.eap.apply_now')}
 			</Button>
 			<Button variant="primary" size="sm" onclick={openNew} disabled={!canWrite}>
@@ -809,13 +814,10 @@
 				<div class="apply-panel__row">
 					<Icon name="AlertTriangle" size={16} class="apply-panel__danger" />
 					<span class="apply-panel__msg">{t('admin.eap.apply_status_unknown_title')}</span>
-					<Button variant="ghost" size="sm" onclick={retryApplyStatus} disabled={!canWrite}>
+					<Button variant="ghost" size="sm" onclick={retryApplyStatus} disabled={!canWrite || applyJobId === null}>
 						{#snippet icon()}<Icon name="RefreshCw" size={14} />{/snippet}
 						{t('admin.eap.apply_retry_status')}
 					</Button>
-					{#if !canWrite}
-						<Button variant="ghost" size="sm" onclick={dismissApply}>{t('common.dismiss')}</Button>
-					{/if}
 				</div>
 				<p class="apply-panel__detail">{t('admin.eap.apply_status_unknown_detail')}</p>
 				{#if applyError}<p class="apply-panel__detail">{applyError}</p>{/if}

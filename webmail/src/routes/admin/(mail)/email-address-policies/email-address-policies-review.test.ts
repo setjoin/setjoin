@@ -376,6 +376,8 @@ describe('T49 email address policy review', () => {
 		expect(api.apply).toHaveBeenCalledTimes(1);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		const retryConfirm = await screen.findByRole('dialog', { name: 'Apply all email address policies' });
+		await fireEvent.click(within(retryConfirm).getByRole('button', { name: 'Confirm apply' }));
 		await waitFor(() => expect(api.apply).toHaveBeenCalledTimes(2));
 		expect(await screen.findByText('Job #44')).toBeInTheDocument();
 		expect(await screen.findByText(/Applied to 2/, {}, { timeout: 3000 })).toBeInTheDocument();
@@ -554,6 +556,9 @@ describe('T49 email address policy review', () => {
 		expect(screen.getByText('single failed')).toBeInTheDocument();
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		const singleRetryConfirm = await screen.findByRole('dialog', { name: 'Apply email address policy' });
+		expect(singleRetryConfirm).toHaveTextContent('Engineering');
+		await fireEvent.click(within(singleRetryConfirm).getByRole('button', { name: 'Confirm apply' }));
 		await waitFor(() => expect(api.apply).toHaveBeenCalledTimes(2));
 		expect(api.apply).toHaveBeenLastCalledWith(11);
 		expect(await screen.findByText('Job #62')).toBeInTheDocument();
@@ -562,28 +567,25 @@ describe('T49 email address policy review', () => {
 		expect(api.status).toHaveBeenLastCalledWith(62);
 	}, 12000);
 
-	it('treats a missing or malformed apply job id as an enqueue failure and dismisses the panel cleanly', async () => {
-		api.apply.mockResolvedValueOnce({}).mockResolvedValueOnce({ jobId: 'not-a-number' });
+	it.each([
+		['missing jobId', {}],
+		['malformed jobId', { jobId: 'not-a-number' }],
+	])('fails closed to statusUnknown for %s receipt without polling or permitting resubmission', async (_label, response) => {
+		api.apply.mockResolvedValueOnce(response);
 		await renderPage();
 		await confirmApplyAll();
-		const firstAlert = await screen.findByRole('alert');
-		expect(firstAlert).toHaveTextContent('Could not start apply');
-		expect(within(firstAlert).getAllByText('Could not start apply')).toHaveLength(1);
-		expect(screen.queryByText('Could not start apply', { selector: '.apply-panel__err' })).not.toBeInTheDocument();
-		expect(api.status).not.toHaveBeenCalled();
-		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
-		expect(screen.queryByText('Could not start apply')).not.toBeInTheDocument();
-		expect(screen.getByRole('button', { name: 'Apply Now' })).toBeEnabled();
-
-		await confirmApplyAll();
-		expect(await screen.findByRole('alert')).toHaveTextContent('Could not start apply');
-		expect(api.apply).toHaveBeenCalledTimes(2);
-		expect(api.apply).toHaveBeenLastCalledWith(undefined);
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Apply status unavailable');
+		expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Retry status check' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Apply Now' })).toBeDisabled();
+		expect(api.apply).toHaveBeenCalledTimes(1);
 		expect(api.status).not.toHaveBeenCalled();
 	});
 
-	it('re-posts from enqueueFailed and clears the panel, job id and status on Dismiss', async () => {
-		api.apply.mockRejectedValueOnce(new Error('queue unavailable')).mockResolvedValueOnce({ jobId: 70 });
+	it('re-posts from enqueueFailed on definite 4xx rejection and clears the panel, job id and status on Dismiss', async () => {
+		const definite400 = Object.assign(new Error('queue unavailable'), { status: 400 });
+		api.apply.mockRejectedValueOnce(definite400).mockResolvedValueOnce({ jobId: 70 });
 		api.status.mockResolvedValueOnce({ status: 'done', applied: 2, total: 2 });
 		await renderPage();
 		await confirmApplyAll();
@@ -591,6 +593,8 @@ describe('T49 email address policy review', () => {
 		expect(alert).toHaveTextContent('Could not start apply');
 		expect(alert).toHaveTextContent('queue unavailable');
 		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		const retryConfirm = await screen.findByRole('dialog', { name: 'Apply all email address policies' });
+		await fireEvent.click(within(retryConfirm).getByRole('button', { name: 'Confirm apply' }));
 		await waitFor(() => expect(api.apply).toHaveBeenCalledTimes(2));
 		expect(api.apply).toHaveBeenLastCalledWith(undefined);
 		expect(await screen.findByText('Job #70')).toBeInTheDocument();
@@ -644,7 +648,7 @@ describe('T49 email address policy review', () => {
 		expect(api.apply).toHaveBeenCalledTimes(1);
 	}, 10000);
 
-	it('lets a user who lost identity.write dismiss a status-unknown apply panel without re-posting', async () => {
+	it('keeps a status-unknown apply panel locked when identity.write is lost so resubmission stays blocked', async () => {
 		api.status.mockRejectedValueOnce(new Error('status endpoint down'));
 		await renderPage();
 		await confirmApplyAll();
@@ -655,12 +659,11 @@ describe('T49 email address policy review', () => {
 		revoke();
 		await waitFor(() => expect(screen.getByRole('button', { name: 'Retry status check' })).toBeDisabled());
 		expect(screen.getByRole('button', { name: 'Apply Now' })).toBeDisabled();
-		await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
-		expect(screen.queryByText('Apply status unavailable')).not.toBeInTheDocument();
-		expect(screen.queryByText('Job #42')).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
+		expect(screen.getByText('Apply status unavailable')).toBeInTheDocument();
+		expect(screen.getByText('Job #42')).toBeInTheDocument();
 		expect(api.apply).toHaveBeenCalledTimes(1);
 		expect(api.status).toHaveBeenCalledTimes(1);
-		expect(screen.getByRole('button', { name: 'Apply Now' })).toBeDisabled();
 	}, 10000);
 
 	it.each([
@@ -673,20 +676,21 @@ describe('T49 email address policy review', () => {
 		await applyWithStatusPayload(payload);
 	});
 
-	it('treats non-positive and non-safe-integer job ids as enqueue failures without polling', async () => {
-		api.apply
-			.mockResolvedValueOnce({ jobId: 0 })
-			.mockResolvedValueOnce({ jobId: -5 })
-			.mockResolvedValueOnce({ jobId: 1.5 })
-			.mockResolvedValueOnce({ jobId: Number.MAX_SAFE_INTEGER + 1 });
+	it.each([
+		['zero', { jobId: 0 }],
+		['negative', { jobId: -5 }],
+		['fractional', { jobId: 1.5 }],
+		['unsafe integer', { jobId: Number.MAX_SAFE_INTEGER + 1 }],
+	])('fails closed to statusUnknown for %s job id without polling', async (_label, response) => {
+		api.apply.mockResolvedValueOnce(response);
 		await renderPage();
-		for (let attempt = 0; attempt < 4; attempt += 1) {
-			await confirmApplyAll();
-			expect(await screen.findByRole('alert')).toHaveTextContent('Could not start apply');
-			expect(api.status).not.toHaveBeenCalled();
-			await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
-		}
-		expect(api.apply).toHaveBeenCalledTimes(4);
+		await confirmApplyAll();
+		expect(await screen.findByRole('alert')).toHaveTextContent('Apply status unavailable');
+		expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Retry status check' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Apply Now' })).toBeDisabled();
+		expect(api.apply).toHaveBeenCalledTimes(1);
+		expect(api.status).not.toHaveBeenCalled();
 	});
 
 	it('keeps polling queued, pending and running statuses until done', async () => {
