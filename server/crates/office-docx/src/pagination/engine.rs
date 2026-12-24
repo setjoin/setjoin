@@ -1,0 +1,1378 @@
+//! Deterministic fixed-font pagination engine.
+//!
+//! The engine measures styled characters with an explicit [`FontMetricsTable`],
+//! breaks CJK/Latin mixed text with Kinsoku rules, applies line/paragraph
+//! spacing, indents, widow/orphan control, keep-with-next and
+//! keep-lines-together, flows lines across sections/pages, and renders
+//! header/footer page fields from the final page plan. Every calculation is
+//! integer twips arithmetic in deterministic iteration order: the same
+//! document, metrics, config and sections always produce identical pages, line
+//! breaks and paragraph-to-page mappings.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::error::ReadOnlyReason;
+use crate::pagination::diagnostics::{LayoutDiagnostic, MissingFont};
+use crate::pagination::document::{Alignment, LayoutDocument, LayoutParagraph, LineSpacing};
+use crate::pagination::font::{FontMetricsTable, FontSlot, BUILTIN_FALLBACK_LABEL};
+use crate::pagination::linebreak::{
+    choose_line_end, is_east_asian_wide, line_text, trimmed_width, Glyph,
+};
+use crate::pagination::section::{
+    HeaderFooterBinding, HeaderFooterContent, HeaderFooterVariant, Margins, Orientation,
+    PageDimensions, PageFieldValues, PageNumberStart, Section,
+};
+use crate::RunStyle;
+
+/// Default configuration for the pagination engine. Defaults use the built-in
+/// synthetic Latin/CJK metric families and 10.5 pt (21 half-point) text, so a
+/// [`FontMetricsTable::synthetic`] table renders with zero diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutConfig {
+    /// Font size in half-points used when a run has no explicit positive size.
+    pub default_font_size_half_points: u32,
+    /// Latin font family requested when a run's `ascii`/`hAnsi` slots are
+    /// unset.
+    pub default_latin_font: String,
+    /// East Asian font family requested for wide CJK characters when a run's
+    /// `eastAsia` slot is unset.
+    pub default_east_asian_font: String,
+    /// Optional configured fallback family used when a requested family is
+    /// absent. It must exist in the metric table to take effect; otherwise the
+    /// built-in synthetic fallback is used. Missing fonts are always reported
+    /// as diagnostics regardless of fallback.
+    pub fallback_font: Option<String>,
+    /// Approximate advance of one `\t` glyph in twips.
+    pub default_tab_stop_twips: i32,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            default_font_size_half_points: 21,
+            default_latin_font: crate::pagination::font::SYNTHETIC_LATIN_FONT.to_string(),
+            default_east_asian_font: crate::pagination::font::SYNTHETIC_CJK_FONT.to_string(),
+            fallback_font: None,
+            default_tab_stop_twips: 420,
+        }
+    }
+}
+
+impl LayoutConfig {
+    /// Use explicit default Latin and East Asian families.
+    pub fn with_default_fonts(latin: impl Into<String>, east_asian: impl Into<String>) -> Self {
+        Self {
+            default_latin_font: latin.into(),
+            default_east_asian_font: east_asian.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Set the fallback half-point font size used when a run leaves size unset.
+    pub fn with_default_font_size_half_points(mut self, size_half_points: u32) -> Self {
+        self.default_font_size_half_points = size_half_points;
+        self
+    }
+
+    /// Set the configured fallback family.
+    pub fn with_fallback_font(mut self, family: impl Into<String>) -> Self {
+        self.fallback_font = Some(family.into());
+        self
+    }
+
+    /// Set the default tab advance in twips.
+    pub fn with_default_tab_stop_twips(mut self, twips: i32) -> Self {
+        self.default_tab_stop_twips = twips;
+        self
+    }
+}
+
+/// Axis-aligned rectangle in twips, measured from the page's top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    /// Left edge.
+    pub x_twips: i32,
+    /// Top edge.
+    pub y_twips: i32,
+    /// Width.
+    pub width_twips: i32,
+    /// Height.
+    pub height_twips: i32,
+}
+
+/// One wrapped or hard-broken line placed on a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedLine {
+    /// Zero-based paragraph index in the layout document.
+    pub paragraph_index: usize,
+    /// Zero-based line index within that paragraph.
+    pub line_index: usize,
+    /// Zero-based page index in [`Layout::pages`].
+    pub page_index: usize,
+    /// Line text (including trailing spaces that remained on the line).
+    pub text: String,
+    /// Left edge after indentation and alignment.
+    pub x_twips: i32,
+    /// Top edge in page coordinates.
+    pub y_twips: i32,
+    /// Measured line width excluding trailing spaces.
+    pub width_twips: i32,
+    /// Line box height after line spacing.
+    pub height_twips: i32,
+    /// Baseline position in page coordinates.
+    pub baseline_y_twips: i32,
+}
+
+/// Rendered header or footer box on a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderFooterLayout {
+    /// Binding slot selected for this page.
+    pub variant: HeaderFooterVariant,
+    /// Rendered text after resolving page fields.
+    pub text: String,
+    /// Header/footer box geometry in page coordinates.
+    pub rect: Rect,
+}
+
+/// Why a page started where it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageStartCause {
+    /// First page of the document.
+    DocumentStart,
+    /// Automatic flow break because the next line did not fit.
+    Flow,
+    /// New section forced a page.
+    SectionBreak,
+    /// Explicit `page_break_before` on the first paragraph line.
+    PageBreakBefore,
+}
+
+/// Result of laying out one section within a page sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLayout {
+    /// Zero-based global page index.
+    pub index: usize,
+    /// Zero-based section index that owns this page.
+    pub section_index: usize,
+    /// Displayed page number (respecting continuous/restarted numbering).
+    pub displayed_number: u32,
+    /// One-based page position within the owning section.
+    pub section_page_number: u32,
+    /// Physical page dimensions after orientation.
+    pub page_size: PageDimensions,
+    /// Orientation used to resolve the page.
+    pub orientation: Orientation,
+    /// Margins used for this section.
+    pub margins: Margins,
+    /// Body content rectangle after margins, header and footer reservations.
+    pub body_rect: Rect,
+    /// Rendered header, when the selected binding has content.
+    pub header: Option<HeaderFooterLayout>,
+    /// Rendered footer, when the selected binding has content.
+    pub footer: Option<HeaderFooterLayout>,
+    /// Why this page started.
+    pub start_cause: PageStartCause,
+    /// Lines placed on this page in top-to-bottom order.
+    pub lines: Vec<PlacedLine>,
+}
+
+impl PageLayout {
+    /// Text of each placed line in order.
+    pub fn lines_text(&self) -> Vec<String> {
+        self.lines.iter().map(|line| line.text.clone()).collect()
+    }
+
+    /// Page text with lines joined by newlines.
+    pub fn text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Placement of one paragraph in the final page plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParagraphPlacement {
+    /// Zero-based paragraph index in the layout document.
+    pub paragraph_index: usize,
+    /// Zero-based section index.
+    pub section_index: usize,
+    /// Zero-based index of the first page containing one of its lines.
+    pub first_page_index: usize,
+    /// Zero-based index of the last page containing one of its lines.
+    pub last_page_index: usize,
+    /// Total laid-out lines (including wrapped and hard-broken lines).
+    pub line_count: usize,
+}
+
+/// Complete deterministic layout result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// Pages in document order.
+    pub pages: Vec<PageLayout>,
+    /// Placement of every paragraph, indexed by paragraph index.
+    pub paragraphs: Vec<ParagraphPlacement>,
+    /// Structured diagnostics in deterministic order.
+    pub diagnostics: Vec<LayoutDiagnostic>,
+}
+
+impl Layout {
+    /// Number of pages in the layout. A non-empty document always has at least
+    /// one page per section.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// First page index containing a paragraph's lines.
+    pub fn paragraph_first_page(&self, paragraph_index: usize) -> Option<usize> {
+        self.paragraphs
+            .get(paragraph_index)
+            .map(|placement| placement.first_page_index)
+    }
+
+    /// Inclusive page-index range `(first, last)` for a paragraph.
+    pub fn paragraph_page_range(&self, paragraph_index: usize) -> Option<(usize, usize)> {
+        self.paragraphs
+            .get(paragraph_index)
+            .map(|placement| (placement.first_page_index, placement.last_page_index))
+    }
+
+    /// All placed lines belonging to one paragraph, in reading order.
+    pub fn lines_for_paragraph(&self, paragraph_index: usize) -> Vec<&PlacedLine> {
+        let mut lines = Vec::new();
+        for page in &self.pages {
+            for line in &page.lines {
+                if line.paragraph_index == paragraph_index {
+                    lines.push(line);
+                }
+            }
+        }
+        lines
+    }
+
+    /// Diagnostic iterator filtered to missing fonts.
+    pub fn missing_fonts(&self) -> impl Iterator<Item = &MissingFont> {
+        self.diagnostics
+            .iter()
+            .filter_map(LayoutDiagnostic::missing_font)
+    }
+
+    /// Whether any missing-font diagnostic was emitted.
+    pub fn has_missing_fonts(&self) -> bool {
+        self.missing_fonts().next().is_some()
+    }
+
+    /// Page texts in page order.
+    pub fn text_by_page(&self) -> Vec<String> {
+        self.pages.iter().map(PageLayout::text).collect()
+    }
+}
+
+/// Why laying out a document failed. Missing fonts are diagnostics, not
+/// errors; geometry, configuration and read-only-document issues fail here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutError {
+    /// A document must contain at least one section.
+    NoSections,
+    /// A B01 document was read-only, so it exposed no paragraph model.
+    ReadOnlyDocument {
+        /// Read-only reasons from the source document.
+        reasons: Vec<ReadOnlyReason>,
+    },
+    /// Layout configuration is invalid (for example a zero font size or tab
+    /// stop).
+    InvalidConfig {
+        /// Explanation.
+        detail: String,
+    },
+    /// Section geometry or numbering is invalid.
+    InvalidSection {
+        /// Zero-based section index.
+        section_index: usize,
+        /// Explanation.
+        detail: String,
+    },
+    /// Paragraph formatting is invalid or leaves no horizontal line width.
+    InvalidParagraph {
+        /// Zero-based paragraph index.
+        paragraph_index: usize,
+        /// Explanation.
+        detail: String,
+    },
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSections => formatter.write_str("layout document has no sections"),
+            Self::ReadOnlyDocument { reasons } => write!(
+                formatter,
+                "read-only document exposes no paragraph model: {}",
+                reasons
+                    .iter()
+                    .map(ReadOnlyReason::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            Self::InvalidConfig { detail } => write!(formatter, "invalid layout config: {detail}"),
+            Self::InvalidSection {
+                section_index,
+                detail,
+            } => write!(
+                formatter,
+                "invalid layout section {section_index}: {detail}"
+            ),
+            Self::InvalidParagraph {
+                paragraph_index,
+                detail,
+            } => write!(
+                formatter,
+                "invalid layout paragraph {paragraph_index}: {detail}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MissingFontKey {
+    paragraph_index: usize,
+    run_index: usize,
+    slot: FontSlot,
+    family: String,
+}
+
+struct ResolutionContext<'a> {
+    table: &'a FontMetricsTable,
+    config: &'a LayoutConfig,
+    missing_seen: BTreeSet<MissingFontKey>,
+    diagnostics: Vec<LayoutDiagnostic>,
+}
+
+impl<'a> ResolutionContext<'a> {
+    fn new(table: &'a FontMetricsTable, config: &'a LayoutConfig) -> Self {
+        Self {
+            table,
+            config,
+            missing_seen: BTreeSet::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn measure(
+        &mut self,
+        paragraph_index: usize,
+        run_index: usize,
+        character: char,
+        style: &RunStyle,
+    ) -> Glyph {
+        let wide = is_east_asian_wide(character);
+        let (slot, family) = select_font_family(style, wide, self.config);
+        let fallback_label = match &self.config.fallback_font {
+            Some(name) if self.table.contains(name) => name.clone(),
+            _ => BUILTIN_FALLBACK_LABEL.to_string(),
+        };
+        let exists = self.table.contains(&family);
+        if !exists {
+            let key = MissingFontKey {
+                paragraph_index,
+                run_index,
+                slot,
+                family: family.clone(),
+            };
+            if self.missing_seen.insert(key) {
+                self.diagnostics
+                    .push(LayoutDiagnostic::MissingFont(MissingFont {
+                        paragraph_index,
+                        run_index,
+                        slot,
+                        family: family.clone(),
+                        fallback: fallback_label,
+                    }));
+            }
+        }
+        let configured_fallback = self
+            .config
+            .fallback_font
+            .as_deref()
+            .filter(|name| self.table.contains(name));
+        let metrics = if exists {
+            self.table.get(&family)
+        } else if let Some(name) = configured_fallback {
+            self.table.get(name)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| self.table.builtin_fallback(wide));
+
+        let size_half_points = style
+            .size_half_points
+            .filter(|size| *size > 0)
+            .unwrap_or(self.config.default_font_size_half_points);
+        let advance_twips = if character == '\t' {
+            self.config.default_tab_stop_twips
+        } else {
+            scale_units(
+                metrics.glyph_advance(character),
+                size_half_points,
+                metrics.units_per_em,
+            )
+        };
+        Glyph {
+            ch: character,
+            advance_twips,
+            ascent_twips: scale_units(metrics.ascent, size_half_points, metrics.units_per_em),
+            descent_twips: scale_units(metrics.descent, size_half_points, metrics.units_per_em),
+            line_gap_twips: scale_units(metrics.line_gap, size_half_points, metrics.units_per_em),
+            is_space: matches!(character, ' ' | '\t' | '\u{3000}'),
+            is_wide: wide,
+        }
+    }
+}
+
+fn select_font_family(style: &RunStyle, wide: bool, config: &LayoutConfig) -> (FontSlot, String) {
+    if wide {
+        let family = style
+            .fonts
+            .east_asia
+            .clone()
+            .unwrap_or_else(|| config.default_east_asian_font.clone());
+        (FontSlot::EastAsia, family)
+    } else if let Some(family) = &style.fonts.ascii {
+        (FontSlot::Ascii, family.clone())
+    } else if let Some(family) = &style.fonts.h_ansi {
+        (FontSlot::HighAnsi, family.clone())
+    } else {
+        (FontSlot::Ascii, config.default_latin_font.clone())
+    }
+}
+
+/// Convert font design units to twips using deterministic ceiling arithmetic.
+fn scale_units(units: u32, size_half_points: u32, units_per_em: u32) -> i32 {
+    let size_twips = i128::from(size_half_points) * 10;
+    let units = i128::from(units);
+    let denominator = i128::from(units_per_em.max(1));
+    let value = (size_twips * units + denominator - 1) / denominator;
+    clamp_i32_i128(value)
+}
+
+fn clamp_i32_i128(value: i128) -> i32 {
+    if value > i128::from(i32::MAX) {
+        i32::MAX
+    } else if value < i128::from(i32::MIN) {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+fn clamp_i32(value: i64) -> i32 {
+    clamp_i32_i128(i128::from(value))
+}
+
+#[derive(Debug, Clone)]
+struct LineBox {
+    paragraph_index: usize,
+    line_index: usize,
+    text: String,
+    width_twips: i32,
+    x_twips: i32,
+    ascent_twips: i32,
+    height_twips: i32,
+    is_first_in_paragraph: bool,
+    is_last_in_paragraph: bool,
+    paragraph_line_count: usize,
+    keep_with_next: bool,
+    keep_lines_together: bool,
+    widow_orphan_control: bool,
+    page_break_before: bool,
+    spacing_before_twips: i32,
+    spacing_after_twips: i32,
+}
+
+impl LineBox {
+    fn finish_paragraph_metadata(&mut self, line_index: usize, line_count: usize) {
+        self.line_index = line_index;
+        self.is_first_in_paragraph = line_index == 0;
+        self.is_last_in_paragraph = line_index + 1 == line_count;
+        self.paragraph_line_count = line_count;
+    }
+}
+
+struct SectionGeometry {
+    page_size: PageDimensions,
+    orientation: Orientation,
+    margins: Margins,
+    body_rect: Rect,
+}
+
+fn default_line_metrics(table: &FontMetricsTable, config: &LayoutConfig) -> (i32, i32, i64) {
+    let metrics = table
+        .get(&config.default_latin_font)
+        .or_else(|| table.get(&config.default_east_asian_font))
+        .unwrap_or_else(|| table.builtin_fallback(false));
+    let size_half_points = config.default_font_size_half_points;
+    let ascent = scale_units(metrics.ascent, size_half_points, metrics.units_per_em);
+    let descent = scale_units(metrics.descent, size_half_points, metrics.units_per_em);
+    let gap = scale_units(metrics.line_gap, size_half_points, metrics.units_per_em);
+    let natural = i64::from(ascent)
+        .saturating_add(i64::from(descent))
+        .saturating_add(i64::from(gap));
+    (ascent, descent, natural)
+}
+
+fn apply_line_spacing(
+    natural_height: i64,
+    spacing: LineSpacing,
+    paragraph_index: usize,
+) -> Result<i32, LayoutError> {
+    let computed: i128 = match spacing {
+        LineSpacing::Percent(percent) => {
+            if percent == 0 {
+                return Err(LayoutError::InvalidParagraph {
+                    paragraph_index,
+                    detail: "line spacing percent must be greater than zero".to_string(),
+                });
+            }
+            (i128::from(natural_height) * i128::from(percent) + 99) / 100
+        }
+        LineSpacing::AtLeastTwips(twips) => {
+            if twips < 0 {
+                return Err(LayoutError::InvalidParagraph {
+                    paragraph_index,
+                    detail: "line spacing at-least twips must not be negative".to_string(),
+                });
+            }
+            i128::from(natural_height).max(i128::from(twips))
+        }
+        LineSpacing::ExactTwips(twips) => {
+            if twips <= 0 {
+                return Err(LayoutError::InvalidParagraph {
+                    paragraph_index,
+                    detail: "exact line spacing must be greater than zero twips".to_string(),
+                });
+            }
+            i128::from(twips)
+        }
+    };
+    Ok(clamp_i32_i128(computed.max(1)))
+}
+
+fn compute_line_x(
+    paragraph: &LayoutParagraph,
+    body_left_twips: i64,
+    body_width_twips: i64,
+    is_first_visual_line: bool,
+    line_width_twips: i64,
+) -> i32 {
+    let first_line_indent = if is_first_visual_line {
+        i64::from(paragraph.first_line_indent_twips)
+    } else {
+        0
+    };
+    let available = body_width_twips
+        - i64::from(paragraph.left_indent_twips)
+        - i64::from(paragraph.right_indent_twips)
+        - first_line_indent;
+    let left = body_left_twips + i64::from(paragraph.left_indent_twips) + first_line_indent;
+    let offset = match paragraph.alignment {
+        Alignment::Left | Alignment::Justified => 0,
+        Alignment::Center => (available - line_width_twips) / 2,
+        Alignment::Right => available - line_width_twips,
+    };
+    clamp_i32(left + offset)
+}
+
+fn build_paragraph_lines(
+    paragraph_index: usize,
+    paragraph: &LayoutParagraph,
+    body_left_twips: i32,
+    body_width_twips: i32,
+    context: &mut ResolutionContext<'_>,
+) -> Result<Vec<LineBox>, LayoutError> {
+    if paragraph.spacing_before_twips < 0 || paragraph.spacing_after_twips < 0 {
+        return Err(LayoutError::InvalidParagraph {
+            paragraph_index,
+            detail: "paragraph spacing before/after must not be negative".to_string(),
+        });
+    }
+    match paragraph.line_spacing {
+        LineSpacing::Percent(0) => {
+            return Err(LayoutError::InvalidParagraph {
+                paragraph_index,
+                detail: "line spacing percent must be greater than zero".to_string(),
+            })
+        }
+        LineSpacing::ExactTwips(twips) if twips <= 0 => {
+            return Err(LayoutError::InvalidParagraph {
+                paragraph_index,
+                detail: "exact line spacing must be greater than zero twips".to_string(),
+            })
+        }
+        LineSpacing::AtLeastTwips(twips) if twips < 0 => {
+            return Err(LayoutError::InvalidParagraph {
+                paragraph_index,
+                detail: "line spacing at-least twips must not be negative".to_string(),
+            })
+        }
+        _ => {}
+    }
+
+    let body_left = i64::from(body_left_twips);
+    let body_width = i64::from(body_width_twips);
+    let base_width = body_width
+        - i64::from(paragraph.left_indent_twips)
+        - i64::from(paragraph.right_indent_twips);
+    let first_width = base_width - i64::from(paragraph.first_line_indent_twips);
+    if base_width <= 0 || first_width <= 0 {
+        return Err(LayoutError::InvalidParagraph {
+            paragraph_index,
+            detail: format!(
+                "indents leave no horizontal line width (subsequent {base_width}, first {first_width})"
+            ),
+        });
+    }
+
+    let mut hard_lines: Vec<Vec<Glyph>> = Vec::new();
+    let mut current: Vec<Glyph> = Vec::new();
+    for (run_index, run) in paragraph.runs.iter().enumerate() {
+        for character in run.text.chars() {
+            if character == '\n' {
+                hard_lines.push(std::mem::take(&mut current));
+            } else {
+                current.push(context.measure(paragraph_index, run_index, character, &run.style));
+            }
+        }
+    }
+    hard_lines.push(current);
+
+    let (empty_ascent, _empty_descent, empty_natural) =
+        default_line_metrics(context.table, context.config);
+    let mut lines: Vec<LineBox> = Vec::new();
+    let mut is_first_visual_line = true;
+
+    for hard_line in hard_lines {
+        if hard_line.is_empty() {
+            let height =
+                apply_line_spacing(empty_natural, paragraph.line_spacing, paragraph_index)?;
+            let x = compute_line_x(paragraph, body_left, body_width, is_first_visual_line, 0);
+            lines.push(LineBox {
+                paragraph_index,
+                line_index: 0,
+                text: String::new(),
+                width_twips: 0,
+                x_twips: x,
+                ascent_twips: empty_ascent,
+                height_twips: height,
+                is_first_in_paragraph: false,
+                is_last_in_paragraph: false,
+                paragraph_line_count: 0,
+                keep_with_next: paragraph.keep_with_next,
+                keep_lines_together: paragraph.keep_lines_together,
+                widow_orphan_control: paragraph.widow_orphan_control,
+                page_break_before: paragraph.page_break_before,
+                spacing_before_twips: paragraph.spacing_before_twips,
+                spacing_after_twips: paragraph.spacing_after_twips,
+            });
+            is_first_visual_line = false;
+            continue;
+        }
+        let mut start = 0usize;
+        while start < hard_line.len() {
+            let available = if is_first_visual_line {
+                first_width
+            } else {
+                base_width
+            };
+            let chosen = choose_line_end(&hard_line, start, available, paragraph.kinsoku);
+            let end = chosen.max(start + 1).min(hard_line.len());
+            let raw_width = trimmed_width(&hard_line, start, end);
+            let text = line_text(&hard_line, start, end);
+            let mut ascent = 0i32;
+            let mut descent = 0i32;
+            let mut gap = 0i32;
+            for glyph in &hard_line[start..end] {
+                ascent = ascent.max(glyph.ascent_twips);
+                descent = descent.max(glyph.descent_twips);
+                gap = gap.max(glyph.line_gap_twips);
+            }
+            let natural = i64::from(ascent)
+                .saturating_add(i64::from(descent))
+                .saturating_add(i64::from(gap));
+            let height = apply_line_spacing(natural, paragraph.line_spacing, paragraph_index)?;
+            let x = compute_line_x(
+                paragraph,
+                body_left,
+                body_width,
+                is_first_visual_line,
+                raw_width,
+            );
+            lines.push(LineBox {
+                paragraph_index,
+                line_index: 0,
+                text,
+                width_twips: clamp_i32(raw_width),
+                x_twips: x,
+                ascent_twips: ascent,
+                height_twips: height,
+                is_first_in_paragraph: false,
+                is_last_in_paragraph: false,
+                paragraph_line_count: 0,
+                keep_with_next: paragraph.keep_with_next,
+                keep_lines_together: paragraph.keep_lines_together,
+                widow_orphan_control: paragraph.widow_orphan_control,
+                page_break_before: paragraph.page_break_before,
+                spacing_before_twips: paragraph.spacing_before_twips,
+                spacing_after_twips: paragraph.spacing_after_twips,
+            });
+            start = end;
+            is_first_visual_line = false;
+        }
+    }
+
+    let line_count = lines.len().max(1);
+    for (line_index, line) in lines.iter_mut().enumerate() {
+        line.finish_paragraph_metadata(line_index, line_count);
+    }
+    Ok(lines)
+}
+
+fn break_allowed(previous: &LineBox, next: &LineBox) -> bool {
+    if !next.is_first_in_paragraph {
+        if next.keep_lines_together {
+            return false;
+        }
+        if next.widow_orphan_control {
+            let lines_before = next.line_index;
+            let lines_after = next.paragraph_line_count.saturating_sub(next.line_index);
+            if lines_before < 2 || lines_after < 2 {
+                return false;
+            }
+        }
+        return true;
+    }
+    if next.page_break_before {
+        return true;
+    }
+    !previous.keep_with_next
+}
+
+fn select_page_end(lines: &[LineBox], cursor: usize, body_height: i64) -> usize {
+    let total = lines.len();
+    let mut used = 0i64;
+    let mut best_legal: Option<usize> = None;
+    let mut max_fitting = cursor;
+    for index in cursor..total {
+        if index > cursor {
+            let line = &lines[index];
+            if line.is_first_in_paragraph && line.page_break_before {
+                return index;
+            }
+            let previous = &lines[index - 1];
+            if line.is_first_in_paragraph && previous.is_last_in_paragraph {
+                used = used
+                    .saturating_add(i64::from(previous.spacing_after_twips))
+                    .saturating_add(i64::from(line.spacing_before_twips));
+            }
+        }
+        let height = i64::from(lines[index].height_twips);
+        if used.saturating_add(height) > body_height {
+            if index == cursor {
+                return cursor + 1;
+            }
+            break;
+        }
+        used += height;
+        max_fitting = index + 1;
+        let next = index + 1;
+        if next == total {
+            return total;
+        }
+        if break_allowed(&lines[index], &lines[next]) {
+            best_legal = Some(next);
+        }
+    }
+    if let Some(end) = best_legal {
+        return end;
+    }
+    max_fitting.max(cursor + 1).min(total)
+}
+
+fn validate_section(
+    section: &Section,
+    section_index: usize,
+) -> Result<SectionGeometry, LayoutError> {
+    let page_size = section.page_dimensions();
+    if page_size.width_twips <= 0 || page_size.height_twips <= 0 {
+        return Err(LayoutError::InvalidSection {
+            section_index,
+            detail: format!(
+                "page dimensions must be positive ({} x {} twips)",
+                page_size.width_twips, page_size.height_twips
+            ),
+        });
+    }
+    let margins = section.margins;
+    if margins.top_twips < 0
+        || margins.right_twips < 0
+        || margins.bottom_twips < 0
+        || margins.left_twips < 0
+    {
+        return Err(LayoutError::InvalidSection {
+            section_index,
+            detail: "page margins must not be negative".to_string(),
+        });
+    }
+    if section.header_distance_twips < 0
+        || section.footer_distance_twips < 0
+        || section.header_height_twips < 0
+        || section.footer_height_twips < 0
+    {
+        return Err(LayoutError::InvalidSection {
+            section_index,
+            detail: "header/footer distances and heights must not be negative".to_string(),
+        });
+    }
+    if let PageNumberStart::StartAt(start) = section.page_numbering.start {
+        if start == 0 {
+            return Err(LayoutError::InvalidSection {
+                section_index,
+                detail: "restarted page numbering must start at 1 or more".to_string(),
+            });
+        }
+    }
+    let page_width = i64::from(page_size.width_twips);
+    let page_height = i64::from(page_size.height_twips);
+    let content_left = i64::from(margins.left_twips);
+    let content_width = page_width - i64::from(margins.left_twips) - i64::from(margins.right_twips);
+    if content_width <= 0 {
+        return Err(LayoutError::InvalidSection {
+            section_index,
+            detail: "left/right margins leave no body width".to_string(),
+        });
+    }
+    let header_bottom =
+        i64::from(section.header_distance_twips) + i64::from(section.header_height_twips);
+    let footer_top = page_height
+        - i64::from(section.footer_distance_twips)
+        - i64::from(section.footer_height_twips);
+    let body_top = i64::from(margins.top_twips).max(header_bottom);
+    let body_bottom = (page_height - i64::from(margins.bottom_twips)).min(footer_top);
+    let body_height = body_bottom - body_top;
+    if body_height <= 0 {
+        return Err(LayoutError::InvalidSection {
+            section_index,
+            detail: format!(
+                "margins/header/footer leave no body height (top {body_top}, bottom {body_bottom})"
+            ),
+        });
+    }
+    Ok(SectionGeometry {
+        page_size,
+        orientation: section.orientation,
+        margins,
+        body_rect: Rect {
+            x_twips: clamp_i32(content_left),
+            y_twips: clamp_i32(body_top),
+            width_twips: clamp_i32(content_width),
+            height_twips: clamp_i32(body_height),
+        },
+    })
+}
+
+fn select_binding<'a>(
+    binding: &'a HeaderFooterBinding,
+    section: &Section,
+    page_number: u32,
+    section_page_number: u32,
+) -> Option<(HeaderFooterVariant, &'a HeaderFooterContent)> {
+    if section_page_number == 1 && section.different_first_page {
+        if let Some(content) = &binding.first {
+            return Some((HeaderFooterVariant::First, content));
+        }
+    }
+    if section.different_odd_even && page_number.is_multiple_of(2) {
+        if let Some(content) = &binding.even {
+            return Some((HeaderFooterVariant::Even, content));
+        }
+    }
+    binding
+        .odd
+        .as_ref()
+        .map(|content| (HeaderFooterVariant::Odd, content))
+}
+
+pub(crate) fn layout_document(
+    document: &LayoutDocument,
+    table: &FontMetricsTable,
+    config: &LayoutConfig,
+) -> Result<Layout, LayoutError> {
+    if config.default_font_size_half_points == 0 {
+        return Err(LayoutError::InvalidConfig {
+            detail: "default font size must be greater than zero half-points".to_string(),
+        });
+    }
+    if config.default_tab_stop_twips <= 0 {
+        return Err(LayoutError::InvalidConfig {
+            detail: "default tab stop must be greater than zero twips".to_string(),
+        });
+    }
+    let sections = document.sections();
+    if sections.is_empty() {
+        return Err(LayoutError::NoSections);
+    }
+
+    let mut context = ResolutionContext::new(table, config);
+    let mut pages: Vec<PageLayout> = Vec::new();
+    let mut placements: Vec<Option<ParagraphPlacement>> = vec![None; document.paragraphs().len()];
+    let mut section_page_counts: Vec<u32> = Vec::with_capacity(sections.len());
+    let mut next_page_number: Option<u32> = None;
+    let mut paragraph_cursor = 0usize;
+    let assigned_sections = document.paragraph_sections();
+
+    for (section_index, section) in sections.iter().enumerate() {
+        let geometry = validate_section(section, section_index)?;
+        let start_number = match section.page_numbering.start {
+            PageNumberStart::Continue => next_page_number.unwrap_or(1),
+            PageNumberStart::StartAt(start) => start,
+        };
+
+        let section_start_paragraph = paragraph_cursor;
+        while paragraph_cursor < assigned_sections.len()
+            && assigned_sections[paragraph_cursor] == section_index
+        {
+            paragraph_cursor += 1;
+        }
+        let mut section_lines: Vec<LineBox> = Vec::new();
+        for paragraph_index in section_start_paragraph..paragraph_cursor {
+            let paragraph = &document.paragraphs()[paragraph_index];
+            let lines = build_paragraph_lines(
+                paragraph_index,
+                paragraph,
+                geometry.body_rect.x_twips,
+                geometry.body_rect.width_twips,
+                &mut context,
+            )?;
+            section_lines.extend(lines);
+        }
+
+        let body_top = i64::from(geometry.body_rect.y_twips);
+        let body_height = i64::from(geometry.body_rect.height_twips);
+        let mut cursor = 0usize;
+        let mut section_ordinal: u32 = 0;
+        loop {
+            if cursor >= section_lines.len() && section_ordinal > 0 {
+                break;
+            }
+            let (end, start_cause) = if section_lines.is_empty() {
+                (0usize, section_start_cause(section_index))
+            } else {
+                let end = select_page_end(&section_lines, cursor, body_height);
+                let cause = if cursor == 0 {
+                    section_start_cause(section_index)
+                } else if section_lines[cursor].is_first_in_paragraph
+                    && section_lines[cursor].page_break_before
+                {
+                    PageStartCause::PageBreakBefore
+                } else {
+                    PageStartCause::Flow
+                };
+                (end, cause)
+            };
+            let displayed_number = start_number.checked_add(section_ordinal).ok_or_else(|| {
+                LayoutError::InvalidSection {
+                    section_index,
+                    detail: "page number overflow in section".to_string(),
+                }
+            })?;
+            let section_page_number = section_ordinal.saturating_add(1);
+            let page_index = pages.len();
+            let mut placed_lines = Vec::with_capacity(end.saturating_sub(cursor));
+            let mut y = body_top;
+            for index in cursor..end {
+                let line = &section_lines[index];
+                if index > cursor && line.is_first_in_paragraph {
+                    let previous = &section_lines[index - 1];
+                    if previous.is_last_in_paragraph {
+                        y = y
+                            .saturating_add(i64::from(previous.spacing_after_twips))
+                            .saturating_add(i64::from(line.spacing_before_twips));
+                    }
+                }
+                let baseline = y.saturating_add(i64::from(line.ascent_twips));
+                placed_lines.push(PlacedLine {
+                    paragraph_index: line.paragraph_index,
+                    line_index: line.line_index,
+                    page_index,
+                    text: line.text.clone(),
+                    x_twips: line.x_twips,
+                    y_twips: clamp_i32(y),
+                    width_twips: line.width_twips,
+                    height_twips: line.height_twips,
+                    baseline_y_twips: clamp_i32(baseline),
+                });
+                let placement = &mut placements[line.paragraph_index];
+                match placement {
+                    Some(existing) => {
+                        existing.last_page_index = page_index;
+                        existing.line_count = existing.line_count.saturating_add(1);
+                    }
+                    None => {
+                        *placement = Some(ParagraphPlacement {
+                            paragraph_index: line.paragraph_index,
+                            section_index,
+                            first_page_index: page_index,
+                            last_page_index: page_index,
+                            line_count: 1,
+                        });
+                    }
+                }
+                y = y.saturating_add(i64::from(line.height_twips));
+            }
+            pages.push(PageLayout {
+                index: page_index,
+                section_index,
+                displayed_number,
+                section_page_number,
+                page_size: geometry.page_size,
+                orientation: geometry.orientation,
+                margins: geometry.margins,
+                body_rect: geometry.body_rect,
+                header: None,
+                footer: None,
+                start_cause,
+                lines: placed_lines,
+            });
+            section_ordinal = section_ordinal.saturating_add(1);
+            if section_lines.is_empty() {
+                break;
+            }
+            cursor = end;
+            if cursor >= section_lines.len() {
+                break;
+            }
+        }
+        section_page_counts.push(section_ordinal);
+        if section_index + 1 < sections.len() {
+            next_page_number =
+                Some(start_number.checked_add(section_ordinal).ok_or_else(|| {
+                    LayoutError::InvalidSection {
+                        section_index,
+                        detail: "page number overflow after section".to_string(),
+                    }
+                })?);
+        }
+    }
+
+    let mut paragraph_placements = Vec::with_capacity(placements.len());
+    for (paragraph_index, placement) in placements.into_iter().enumerate() {
+        let placement = placement.ok_or_else(|| LayoutError::InvalidParagraph {
+            paragraph_index,
+            detail: "paragraph was not placed on any page".to_string(),
+        })?;
+        paragraph_placements.push(placement);
+    }
+
+    let total_pages = u32::try_from(pages.len()).unwrap_or(u32::MAX);
+    for page in &mut pages {
+        let section_index = page.section_index;
+        let section = &sections[section_index];
+        let section_pages = section_page_counts.get(section_index).copied().unwrap_or(0);
+        let values = PageFieldValues {
+            page_number: page.displayed_number,
+            total_pages,
+            section_page_number: page.section_page_number,
+            section_pages,
+        };
+        let page_size = section.page_dimensions();
+        let header_rect = header_footer_rect(section, page_size, true);
+        let footer_rect = header_footer_rect(section, page_size, false);
+        let header = select_binding(
+            &section.headers,
+            section,
+            values.page_number,
+            values.section_page_number,
+        )
+        .map(|(variant, content)| HeaderFooterLayout {
+            variant,
+            text: content.render(&values),
+            rect: header_rect,
+        });
+        let footer = select_binding(
+            &section.footers,
+            section,
+            values.page_number,
+            values.section_page_number,
+        )
+        .map(|(variant, content)| HeaderFooterLayout {
+            variant,
+            text: content.render(&values),
+            rect: footer_rect,
+        });
+        page.header = header;
+        page.footer = footer;
+    }
+
+    Ok(Layout {
+        pages,
+        paragraphs: paragraph_placements,
+        diagnostics: context.diagnostics,
+    })
+}
+
+fn section_start_cause(section_index: usize) -> PageStartCause {
+    if section_index == 0 {
+        PageStartCause::DocumentStart
+    } else {
+        PageStartCause::SectionBreak
+    }
+}
+
+fn header_footer_rect(section: &Section, page_size: PageDimensions, is_header: bool) -> Rect {
+    let page_width = i64::from(page_size.width_twips);
+    let content_left = i64::from(section.margins.left_twips);
+    let content_width =
+        page_width - i64::from(section.margins.left_twips) - i64::from(section.margins.right_twips);
+    if is_header {
+        Rect {
+            x_twips: clamp_i32(content_left),
+            y_twips: section.header_distance_twips,
+            width_twips: clamp_i32(content_width.max(0)),
+            height_twips: section.header_height_twips,
+        }
+    } else {
+        let footer_top = i64::from(page_size.height_twips)
+            - i64::from(section.footer_distance_twips)
+            - i64::from(section.footer_height_twips);
+        Rect {
+            x_twips: clamp_i32(content_left),
+            y_twips: clamp_i32(footer_top),
+            width_twips: clamp_i32(content_width.max(0)),
+            height_twips: section.footer_height_twips,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pagination::document::{LayoutDocument, LayoutParagraph, LineSpacing};
+    use crate::pagination::font::FontMetricsTable;
+    use crate::pagination::section::{
+        HeaderFooterBinding, HeaderFooterContent, PageField, Section,
+    };
+
+    #[test]
+    fn scale_units_uses_ceiling_and_saturates() {
+        assert_eq!(scale_units(500, 24, 1000), 120);
+        assert_eq!(scale_units(1, 24, 1000), 1);
+        assert_eq!(scale_units(u32::MAX, u32::MAX, 1), i32::MAX);
+        assert_eq!(clamp_i32(i64::MAX), i32::MAX);
+        assert_eq!(clamp_i32(i64::MIN), i32::MIN);
+    }
+
+    #[test]
+    fn invalid_configuration_and_geometry_are_reported() {
+        let metrics = FontMetricsTable::synthetic();
+        let doc = LayoutDocument::new(Section::a4());
+        assert_eq!(
+            doc.layout(
+                &metrics,
+                &LayoutConfig {
+                    default_font_size_half_points: 0,
+                    ..LayoutConfig::default()
+                }
+            ),
+            Err(LayoutError::InvalidConfig {
+                detail: "default font size must be greater than zero half-points".to_string()
+            })
+        );
+        assert_eq!(
+            doc.layout(
+                &metrics,
+                &LayoutConfig {
+                    default_tab_stop_twips: 0,
+                    ..LayoutConfig::default()
+                }
+            ),
+            Err(LayoutError::InvalidConfig {
+                detail: "default tab stop must be greater than zero twips".to_string()
+            })
+        );
+        let mut section = Section::a4();
+        section.margins = Margins::all(100_000);
+        let doc = LayoutDocument::new(section);
+        assert!(matches!(
+            doc.layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidSection {
+                section_index: 0,
+                ..
+            })
+        ));
+        let mut section = Section::a4();
+        section.page_numbering = crate::pagination::section::PageNumbering::start_at(0);
+        let doc = LayoutDocument::new(section);
+        assert!(matches!(
+            doc.layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidSection {
+                section_index: 0,
+                ..
+            })
+        ));
+        let mut section = Section::a4();
+        section.margins = Margins::new(-1, 0, 0, 0);
+        assert!(matches!(
+            LayoutDocument::new(section).layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidSection {
+                section_index: 0,
+                ..
+            })
+        ));
+        let mut section = Section::a4();
+        section.header_distance_twips = -1;
+        assert!(matches!(
+            LayoutDocument::new(section).layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidSection {
+                section_index: 0,
+                ..
+            })
+        ));
+        let mut section = Section::a4();
+        section.margins = Margins::default();
+        section.paper_size = crate::pagination::section::PaperSize::Custom {
+            width_twips: 0,
+            height_twips: 100,
+        };
+        assert!(matches!(
+            LayoutDocument::new(section).layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidSection {
+                section_index: 0,
+                ..
+            })
+        ));
+        let mut doc = LayoutDocument::new(Section::a4());
+        doc.append_paragraph(LayoutParagraph::text("x").with_spacing(-1, 0));
+        assert!(matches!(
+            doc.layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidParagraph {
+                paragraph_index: 0,
+                ..
+            })
+        ));
+        let mut doc = LayoutDocument::new(Section::a4());
+        doc.append_paragraph(LayoutParagraph::text("x").with_line_spacing(LineSpacing::Percent(0)));
+        assert!(matches!(
+            doc.layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidParagraph {
+                paragraph_index: 0,
+                ..
+            })
+        ));
+        let mut doc = LayoutDocument::new(Section::a4());
+        doc.append_paragraph(
+            LayoutParagraph::text("x").with_line_spacing(LineSpacing::ExactTwips(0)),
+        );
+        assert!(matches!(
+            doc.layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidParagraph {
+                paragraph_index: 0,
+                ..
+            })
+        ));
+        let mut doc = LayoutDocument::new(Section::a4());
+        doc.append_paragraph(
+            LayoutParagraph::text("x").with_line_spacing(LineSpacing::AtLeastTwips(-1)),
+        );
+        assert!(matches!(
+            doc.layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidParagraph {
+                paragraph_index: 0,
+                ..
+            })
+        ));
+        let mut doc = LayoutDocument::new(Section::a4());
+        doc.append_paragraph(LayoutParagraph::text("x").with_indents(20000, 0, 0));
+        assert!(matches!(
+            doc.layout(&metrics, &LayoutConfig::default()),
+            Err(LayoutError::InvalidParagraph {
+                paragraph_index: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn empty_section_and_empty_document_produce_pages() {
+        let metrics = FontMetricsTable::synthetic();
+        let doc = LayoutDocument::new(Section::a4());
+        let layout = doc
+            .layout(&metrics, &LayoutConfig::default())
+            .expect("empty layout");
+        assert_eq!(layout.pages.len(), 1);
+        assert_eq!(layout.pages[0].displayed_number, 1);
+        assert_eq!(layout.pages[0].start_cause, PageStartCause::DocumentStart);
+        assert!(layout.pages[0].lines.is_empty());
+        assert!(layout.paragraphs.is_empty());
+        assert!(!layout.has_missing_fonts());
+
+        let mut doc = LayoutDocument::new(Section::a4());
+        doc.push_section(Section::letter());
+        let layout = doc
+            .layout(&metrics, &LayoutConfig::default())
+            .expect("two blank sections");
+        assert_eq!(layout.pages.len(), 2);
+        assert_eq!(layout.pages[1].start_cause, PageStartCause::SectionBreak);
+        assert_eq!(layout.pages[1].displayed_number, 2);
+        assert_eq!(layout.pages[1].section_page_number, 1);
+    }
+
+    #[test]
+    fn helper_geometry_and_binding_selection_behave() {
+        let section = Section::a4()
+            .with_different_first_page(true)
+            .with_different_odd_even(true)
+            .with_headers(
+                HeaderFooterBinding::new()
+                    .with_odd(HeaderFooterContent::text("odd"))
+                    .with_even(HeaderFooterContent::text("even"))
+                    .with_first(HeaderFooterContent::text("first")),
+            );
+        assert_eq!(
+            select_binding(&section.headers, &section, 1, 1).map(|(variant, content)| (
+                variant,
+                content.render(&PageFieldValues {
+                    page_number: 1,
+                    total_pages: 1,
+                    section_page_number: 1,
+                    section_pages: 1
+                })
+            )),
+            Some((HeaderFooterVariant::First, "first".to_string()))
+        );
+        assert_eq!(
+            select_binding(&section.headers, &section, 2, 2).map(|(variant, _)| variant),
+            Some(HeaderFooterVariant::Even)
+        );
+        assert_eq!(
+            select_binding(&section.headers, &section, 3, 3).map(|(variant, _)| variant),
+            Some(HeaderFooterVariant::Odd)
+        );
+        let plain = Section::a4();
+        assert!(select_binding(&plain.headers, &plain, 1, 1).is_none());
+        let binding =
+            HeaderFooterBinding::new().with_odd(HeaderFooterContent::field(PageField::PageNumber));
+        assert_eq!(
+            select_binding(&binding, &plain, 2, 2).map(|(variant, _)| variant),
+            Some(HeaderFooterVariant::Odd)
+        );
+        let rect = header_footer_rect(&plain, plain.page_dimensions(), true);
+        assert_eq!(rect.x_twips, 1440);
+        assert_eq!(rect.y_twips, 720);
+        assert_eq!(rect.width_twips, 11906 - 2880);
+        assert_eq!(rect.height_twips, 720);
+    }
+}
