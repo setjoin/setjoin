@@ -265,16 +265,34 @@ mailboxes retain their manual refresh contract.
 - `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
 - `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
 
-## Calendar availability
+## Assessment and mailbox operations
 
-[Calendar directory availability](calendar-availability.spec.ts) runs in the
-PR Chromium project and the serial member project. It opens a fresh context
-with a synthetic calendar, directory and JMAP responses. Pick a known alias,
-then let the next read withhold availability for the exact selected window.
-The picker must keep the draft unchanged and withdraw the recommendation.
-One dispatcher checks origin and method before serving any fixture. An unexpected
-method, update or request fails the test. No account setup,
-event creation or invitation is needed.
+The static PR build runs the six-view [assessment flow](exchange-replacement.spec.ts),
+[historical run checks](assessment-history.spec.ts) and
+[mailbox operations](mailbox-scopes.spec.ts). Each uses an empty storage state
+and synthetic HTTP replies. The tests verify scope, keyboard confirmation,
+localized headings, compact layout and the selected mailbox in a synthetic
+download. No external Exchange instance, provider login, real message
+transfer or publication is involved.
+
+T54 adds [admin migration visibility](migration-admin.spec.ts) on the same
+static build: synthetic admin jobs, source-config and start routes at 320, 390
+and 768 px. It checks the 320 px empty-list CTA scroll/focus, rejected and
+network-failed source saves, a failed M365 disconnect retaining Connected and
+the tenant id, and a failed jobs refresh retaining rows with keyboard Retry.
+No external migration source, real credentials or real job data are used.
+T55 extends the same synthetic file with CSV validation/confirmation and
+cancellable batches: quoted commas and an invalid-row count, 44 px select-all
+and confirm controls, a snapshot dialog that sends nothing before confirm,
+Escape/Keep jobs preserving selection, a keyboard-opened confirmation with
+per-item results, and a 390 px mixed 204/409/aborted run whose results stay in
+the dialog and the results panel; `Retry remaining` re-reads the job list
+before a new confirmation and never re-posts a confirmed id. Permission-loss
+retry gating, stale-list confirmed-id fencing, the retry checking state and
+keyboard-focus restoration are covered by the T55 Vitest state-machine/page
+suites; they are not yet separate static-browser cases. The spec is registered
+in the `admin-chromium` PR project roster alongside the other shared
+browser-config entries.
 
 ## Migration receipts
 
@@ -287,6 +305,17 @@ static PR build. Only reads of the latest receipt are expected. Cover calendar
 counts, recovery after a failed read, a paused job after reload, keyboard
 dismissal of cancellation and editing source settings on compact and wide
 screens. The fixture sends no credentials or files to another service.
+
+## Calendar availability
+
+[Calendar directory availability](calendar-availability.spec.ts) runs in the
+PR Chromium project and the serial member project. It opens a fresh context
+with a synthetic calendar, directory and JMAP responses. Pick a known alias,
+then let the next read withhold availability for the exact selected window.
+The picker must keep the draft unchanged and withdraw the recommendation.
+One dispatcher checks origin and method before serving any fixture. An unexpected
+method, update or request fails the test. No account setup,
+event creation or invitation is needed.
 
 ## Calendar import receipts
 

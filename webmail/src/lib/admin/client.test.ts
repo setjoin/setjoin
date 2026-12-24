@@ -312,27 +312,38 @@ describe("admin client", () => {
   });
 
   it("Exchange comparison clients exercise every read, transition, evidence, publish, and deletion contract", async () => {
-    const mockFetch = vi
-      .fn()
-      .mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true }),
-      });
+    // The assessment reducers return database column names for writes.
+    // Only GET projections are camelCase.
+    const project = { id: 11, domainId: 7, name: "Migration", state: "active" };
+    const run = { id: 12, projectId: 11, generation: 3, state: "partial" };
+    const digest = "a".repeat(64);
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ registryVersion: 1, sourceDigest: digest, capabilities: [], supportCells: [] }))
+      .mockResolvedValueOnce(Response.json([project]))
+      .mockResolvedValueOnce(Response.json({ id: 11, domain_id: 7 }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json([run]))
+      .mockResolvedValueOnce(Response.json({ id: 12, project_id: 11, generation: 3 }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ id: 12, project_id: 11, generation: 4, state: "ready" }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, capability_id: "calendar", decision: "accepted", outcome_mapping: "native" }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, kind: "completeness", subject_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, run_generation: 5, projection_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ claims: [{ run_id: 12 }], attestations: [], evidence: [], publications: [] }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, projection_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ project_id: 11, run_id: 12, artifact_id: null, scope: "run" }, { status: 202 }));
     vi.stubGlobal("fetch", mockFetch);
     await adminExchangeRegistry();
-    await adminExchangeProjects();
-    await adminCreateExchangeProject({ domainId: 7, name: "Migration" });
-    await adminExchangeRuns(11);
-    await adminCreateExchangeRun(11, {
+    expect(await adminExchangeProjects()).toEqual([project]);
+    expect(await adminCreateExchangeProject({ domainId: 7, name: "Migration" })).toEqual({ id: 11, domain_id: 7 });
+    expect(await adminExchangeRuns(11)).toEqual([run]);
+    expect(await adminCreateExchangeRun(11, {
       supportCellId: "cell",
       supportCellDigest: "digest",
       registryVersion: 1,
       registryDigest: "registry",
       catalogVersion: 1,
       collectorVersion: "1.0.0",
-    });
-    await adminExchangeTransitionRun(12, 3, "collecting");
+    })).toEqual({ id: 12, project_id: 11, generation: 3 });
+    expect(await adminExchangeTransitionRun(12, 3, "ready")).toEqual({ id: 12, project_id: 11, generation: 4 });
     await adminExchangeDecision(12, {
       expectedGeneration: 4,
       capabilityId: "calendar",
@@ -341,13 +352,13 @@ describe("admin client", () => {
       reason: "兼容性已验证",
     });
     await adminExchangeAttest(12, {
-      kind: "operator",
-      subjectDigest: "subject",
+      kind: "completeness",
+      subjectDigest: digest,
       statement: { verified: true },
     });
     await adminExchangeResolveClaims(12, 5);
     await adminExchangeAudit(12);
-    await adminExchangePublish(12, "projection");
+    await adminExchangePublish(12, digest);
     await adminExchangeDelete(11, {
       scope: "run",
       runId: 12,
