@@ -685,6 +685,81 @@ describe('Signatures settings card (Task 3)', () => {
 		expect(discard).toBeInTheDocument();
 	});
 
+	it('sends the submitted HTML instead of stale legacy HTML when a mid-save edit reverts to the submitted text', async () => {
+		const legacy = [{
+			id: 7,
+			alias_email: 'me@corp.test',
+			signature_html: '<p><strong>Old rich</strong> <em>legacy</em></p>',
+			signature_text: 'Old plain',
+			default_for: 'new',
+		}];
+		let rows = legacy.map((s) => ({ ...s }));
+		let resolveFirstPut!: (value: Response) => void;
+		const firstPutPending = new Promise<Response>((resolve) => { resolveFirstPut = resolve; });
+		let putCount = 0;
+		const putBodies: Array<Record<string, unknown>> = [];
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rows.map((r) => ({ ...r })), text: async () => '' });
+			if (url === '/api/settings/signatures' && method === 'PUT') {
+				const body = JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>;
+				putBodies.push(body);
+				if (putCount++ === 0) return firstPutPending;
+				rows = rows.map((r) => r.alias_email === body.alias_email ? {
+					...r,
+					signature_text: String(body.signature_text),
+					signature_html: String(body.signature_html),
+				} : r);
+				return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+		await waitFor(() => expect(screen.getByTestId('sig-default-new-7')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: /edit/i })[0]);
+		const bodyInput = screen.getByLabelText('Signature') as HTMLTextAreaElement;
+		await fireEvent.input(bodyInput, { target: { value: 'Submitted text' } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() => expect(putBodies).toHaveLength(1));
+		expect(putBodies[0]).toMatchObject({
+			alias_email: 'me@corp.test',
+			signature_text: 'Submitted text',
+			signature_html: '<p>Submitted text</p>',
+		});
+
+		// Bypass the disabled fieldset and make a newer edit while the PUT is pending.
+		const fieldset = screen.getByLabelText('Alias').closest('fieldset');
+		expect(fieldset).not.toBeNull();
+		expect(fieldset).toBeDisabled();
+		fieldset!.removeAttribute('disabled');
+		await fireEvent.input(bodyInput, { target: { value: 'Newer edit' } });
+
+		// The server has stored the submitted text/HTML by the time the PUT settles.
+		rows = rows.map((r) => r.alias_email === 'me@corp.test'
+			? { ...r, signature_text: 'Submitted text', signature_html: '<p>Submitted text</p>' }
+			: r);
+		resolveFirstPut(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+		await waitFor(() =>
+			expect(toasts.find((item) => item.message === t('settings.signatures.saved'))).toBeDefined()
+		);
+		expect((screen.getByLabelText('Signature') as HTMLTextAreaElement).value).toBe('Newer edit');
+
+		// Revert to the submitted text and save again: the PUT must carry the HTML
+		// stored for that text, not the stale legacy rich HTML.
+		await fireEvent.input(bodyInput, { target: { value: 'Submitted text' } });
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() => expect(putBodies).toHaveLength(2));
+		expect(putBodies[1]).toMatchObject({
+			alias_email: 'me@corp.test',
+			signature_text: 'Submitted text',
+			signature_html: '<p>Submitted text</p>',
+		});
+		expect(String(putBodies[1].signature_html)).not.toContain('Old rich');
+		expect(String(putBodies[1].signature_html)).not.toContain('legacy');
+	});
+
 	it('updates the draft id for a new signature after post-submit edits survive the save', async () => {
 		let rows = SIGS.map((s) => ({ ...s }));
 		let resolvePut!: (value: Response) => void;

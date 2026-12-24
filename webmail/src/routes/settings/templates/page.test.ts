@@ -392,6 +392,164 @@ describe('Templates settings page', () => {
 		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument();
 	});
 
+	it('disables editor fields while saving and keeps a bypassed mid-save edit dirty with the created id', async () => {
+		let resolveSave!: (row: EmailTemplate) => void;
+		emailTemplateSet.mockReturnValueOnce(
+			new Promise<EmailTemplate>((resolve) => {
+				resolveSave = resolve;
+			})
+		);
+		const created: EmailTemplate = {
+			id: 'tpl-301',
+			name: 'Created template',
+			subject: 'Original subject',
+			bodyHtml: '<p>Original body</p>',
+		};
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockResolvedValueOnce([...cloneTemplates(TEMPLATES), { ...created }]);
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-new-btn')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		const nameInput = screen.getByLabelText(i18n.t('templates.name')) as HTMLInputElement;
+		const subjectInput = screen.getByLabelText(i18n.t('templates.subject')) as HTMLInputElement;
+		const bodyInput = screen.getByLabelText(i18n.t('templates.body')) as HTMLTextAreaElement;
+		await fireEvent.input(nameInput, { target: { value: 'Created template' } });
+		await fireEvent.input(subjectInput, { target: { value: 'Original subject' } });
+		await fireEvent.input(bodyInput, { target: { value: '<p>Original body</p>' } });
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		await waitFor(() => expect(emailTemplateSet).toHaveBeenCalledTimes(1));
+		expect(emailTemplateSet).toHaveBeenCalledWith(
+			'Created template',
+			'Original subject',
+			'<p>Original body</p>'
+		);
+
+		const fieldset = nameInput.closest('fieldset');
+		expect(fieldset).not.toBeNull();
+		expect(fieldset).toBeDisabled();
+		expect(nameInput).toBeDisabled();
+		expect(subjectInput).toBeDisabled();
+		expect(bodyInput).toBeDisabled();
+		expect(screen.getByTestId('tpl-save-btn')).toBeDisabled();
+
+		// Simulate a newer edit arriving after submission while the save is in flight.
+		fieldset!.removeAttribute('disabled');
+		await fireEvent.input(subjectInput, { target: { value: 'Newer subject' } });
+
+		resolveSave(created);
+		await waitFor(() => expect(emailTemplateList).toHaveBeenCalledTimes(2));
+		await waitFor(() =>
+			expect(
+				toasts.find((item) => item.message === i18n.t('templates.saved', { name: 'Created template' }))
+			).toBeDefined()
+		);
+
+		// The newer draft survives, stays open and dirty.
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Created template');
+		expect(screen.getByLabelText(i18n.t('templates.subject'))).toHaveValue('Newer subject');
+		expect(screen.getByTestId('tpl-save-btn')).toBeEnabled();
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+
+		// The created id was adopted, so a follow-up save updates the row directly
+		// instead of opening the duplicate-name replace prompt.
+		clearToasts();
+		emailTemplateSet.mockResolvedValueOnce({ ...created, subject: 'Newer subject' });
+		emailTemplateList.mockResolvedValueOnce([
+			...cloneTemplates(TEMPLATES),
+			{ ...created, subject: 'Newer subject' },
+		]);
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		await waitFor(() => expect(emailTemplateSet).toHaveBeenCalledTimes(2));
+		expect(emailTemplateSet).toHaveBeenLastCalledWith(
+			'Created template',
+			'Newer subject',
+			'<p>Original body</p>'
+		);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		await waitFor(() =>
+			expect(
+				toasts.find((item) => item.message === i18n.t('templates.saved', { name: 'Created template' }))
+			).toBeDefined()
+		);
+		await waitFor(() =>
+			expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument()
+		);
+	});
+
+	it('asks before saving a duplicate template name and cancel keeps the draft without writing', async () => {
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		const saveBtn = screen.getByTestId('tpl-save-btn');
+		saveBtn.focus();
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: 'Delivery follow-up' },
+		});
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Draft replacement subject' },
+		});
+
+		await fireEvent.click(saveBtn);
+		const dialog = await screen.findByRole('dialog', { name: i18n.t('templates.replace_title') });
+		expect(dialog).toHaveTextContent(TEMPLATES[1].name);
+		expect(dialog).toHaveTextContent(TEMPLATES[1].id);
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('templates.cancel') }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Delivery follow-up');
+		expect(screen.getByLabelText(i18n.t('templates.subject'))).toHaveValue('Draft replacement subject');
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+		await waitFor(() => expect(saveBtn).toHaveFocus());
+	});
+
+	it('confirms the duplicate-name overwrite with the submitted payload and succeeds', async () => {
+		const replaced: EmailTemplate = {
+			id: 'tpl-102',
+			name: 'Delivery follow-up',
+			subject: 'Replacement subject',
+			bodyHtml: '<p>Replacement body</p>',
+		};
+		emailTemplateSet.mockResolvedValueOnce(replaced);
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockResolvedValueOnce([cloneTemplates(TEMPLATES)[0], { ...replaced }]);
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: '  Delivery follow-up  ' },
+		});
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Replacement subject' },
+		});
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.body')), {
+			target: { value: '<p>Replacement body</p>' },
+		});
+
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		const dialog = await screen.findByRole('dialog', { name: i18n.t('templates.replace_title') });
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('templates.replace') }));
+		await waitFor(() => expect(emailTemplateSet).toHaveBeenCalledTimes(1));
+		expect(emailTemplateSet).toHaveBeenCalledWith(
+			'Delivery follow-up',
+			'Replacement subject',
+			'<p>Replacement body</p>'
+		);
+		await waitFor(() =>
+			expect(
+				toasts.find((item) => item.message === i18n.t('templates.saved', { name: 'Delivery follow-up' }))
+			).toBeDefined()
+		);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument();
+		expect(screen.getByText('Replacement subject')).toBeInTheDocument();
+	});
+
 	it('does not toast a save after unmount while the post-save reload is pending', async () => {
 		let resolveReload!: (rows: EmailTemplate[]) => void;
 		const reloadPending = new Promise<EmailTemplate[]>((resolve) => { resolveReload = resolve; });

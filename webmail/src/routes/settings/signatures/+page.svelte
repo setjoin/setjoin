@@ -192,6 +192,7 @@
 		const epoch = editorEpoch;
 		const submittedSnapshot = draftSnapshot(editing);
 		const submittedText = editing.signature_text;
+		const submittedHtml = html;
 		editError = '';
 		const result = await sigsRes.save({
 			url: '/api/settings/signatures', method: 'PUT', body,
@@ -207,6 +208,7 @@
 				// against the snapshot the server just stored.
 				originalAlias = alias;
 				originalText = submittedText;
+				editing.signature_html = submittedHtml;
 			}
 			await load();
 			if (disposed) return;

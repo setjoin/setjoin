@@ -223,21 +223,56 @@
 	async function performSave(payload: SavePayload) {
 		if (saving || deleting) return;
 		const epoch = editorEpoch;
+		// Capture the draft exactly as submitted so an edit arriving mid-save is
+		// not mistaken for the state the server just persisted.
+		const submittedSnapshot: SavePayload = editing
+			? { name: editing.name, subject: editing.subject, bodyHtml: editing.bodyHtml }
+			: { ...payload };
 		saving = true;
 		formError = '';
 		try {
 			// bodyHtml is stored verbatim; sanitization happens when inserted in Compose.
 			const created: unknown = await emailTemplateSet(payload.name, payload.subject, payload.bodyHtml);
 			if (disposed) return;
-			if (editorEpoch === epoch) {
-				closeEditor();
-			}
 			const createdRow = asTemplateRow(created);
-			if (createdRow && createdRow.name === payload.name) {
-				applySavedRow(createdRow);
+			const savedRow = createdRow && createdRow.name === payload.name ? createdRow : null;
+			if (savedRow) {
+				applySavedRow(savedRow);
+			}
+			let keepDraft = false;
+			if (editorEpoch === epoch) {
+				const unchanged =
+					editing !== null &&
+					editing.name === submittedSnapshot.name &&
+					editing.subject === submittedSnapshot.subject &&
+					editing.bodyHtml === submittedSnapshot.bodyHtml;
+				if (unchanged) {
+					closeEditor();
+				} else if (editing) {
+					// Edits made while the save was in flight win: keep the newer
+					// draft open and dirty against the snapshot the server stored,
+					// and adopt the saved row id so a follow-up save updates it.
+					keepDraft = true;
+					if (savedRow) editing.id = savedRow.id;
+					baseline = {
+						id: savedRow?.id ?? editing.id,
+						name: submittedSnapshot.name,
+						subject: submittedSnapshot.subject,
+						bodyHtml: submittedSnapshot.bodyHtml,
+					};
+				}
 			}
 			await load();
 			if (disposed) return;
+			if (keepDraft && editorEpoch === epoch && editing) {
+				if (editing.id === '') {
+					const reloaded = templates.find((tpl) => tpl.name === payload.name);
+					if (reloaded) editing.id = reloaded.id;
+				}
+				if (baseline && baseline.id !== editing.id) {
+					baseline = { ...baseline, id: editing.id };
+				}
+			}
 			showToast(t('templates.saved', { name: payload.name }));
 		} catch {
 			if (disposed) return;
@@ -402,9 +437,11 @@
 					{#if removedNotice}
 						<p class="sj-tpl-warning" role="status">{removedNotice}</p>
 					{/if}
-					<Input label={t('templates.name')} placeholder={t('templates.name_placeholder')} bind:value={editing.name} />
-					<Input label={t('templates.subject')} placeholder={t('templates.subject_placeholder')} bind:value={editing.subject} />
-					<Textarea label={t('templates.body')} rows={6} placeholder={t('templates.body_placeholder')} bind:value={editing.bodyHtml} />
+					<fieldset class="sj-tpl-editor-fields" disabled={saving || deleting}>
+						<Input label={t('templates.name')} placeholder={t('templates.name_placeholder')} bind:value={editing.name} />
+						<Input label={t('templates.subject')} placeholder={t('templates.subject_placeholder')} bind:value={editing.subject} />
+						<Textarea label={t('templates.body')} rows={6} placeholder={t('templates.body_placeholder')} bind:value={editing.bodyHtml} />
+					</fieldset>
 
 					{#if formError}
 						<p class="sj-tpl-error" role="alert">{formError}</p>
@@ -486,6 +523,7 @@
 	.sj-tpl-id { flex: none; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-caption); }
 	.sj-tpl-summary { flex: 1; min-width: 0; font-size: var(--text-xs); color: var(--text-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.sj-tpl-editor { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
+	.sj-tpl-editor-fields { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--space-3); }
 	.sj-tpl-warning { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--warning-solid); border-radius: var(--radius-sm); background: var(--warning-bg); color: var(--warning-fg); font-size: var(--text-sm); line-height: var(--leading-normal); overflow-wrap: anywhere; }
 	.sj-tpl-error { font-size: var(--text-sm); color: var(--danger-solid); margin: 0; }
 	.sj-tpl-editor-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
