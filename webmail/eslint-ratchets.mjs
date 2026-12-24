@@ -381,21 +381,13 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 	"src/routes/admin/(mail)/storage/+page.svelte": {
 		"occurrences": [
 			"{#each s.pools as pool}",
-			"{#each srv.drives as d}",
-			"{#each a.details as d}"
+			"{#each srv.drives as d}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
 	"src/routes/admin/(system)/apps/+page.svelte": {
 		"occurrences": [
 			"{#each op.allowedActions as action}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/(system)/deploy/+page.svelte": {
-		"occurrences": [
-			"{#each ds.steps as step}",
-			"{#each nodes as node, i}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},

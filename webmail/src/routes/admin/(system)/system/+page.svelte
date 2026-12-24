@@ -4,6 +4,8 @@
 	import { onDestroy, onMount } from 'svelte';
 	import ServerVersion from './ServerVersion.svelte';
 	import { adminFetch, adminSystemVersion, type SystemVersion } from '$lib/admin/client';
+	import { adminHealth, type HealthCheck } from '$lib/admin/health';
+	import { parseError } from '$lib/errors';
 	import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
@@ -14,13 +16,73 @@
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
-	let health = $state<any>({});
-	let backups = $state<any[]>([]);
-	let version = $state<SystemVersion | null>();
+	interface BackupRun {
+		id: number;
+		status: string;
+		blob_count?: number | null;
+		blob_total_size?: number | null;
+		config_size?: number | null;
+		manifest_timestamp?: string | null;
+		blobs_copied?: number | null;
+		blobs_skipped?: number | null;
+		started_at?: string | null;
+		completed_at?: string | null;
+		created_at?: string | null;
+	}
+
+	interface BackupTarget {
+		id: number;
+		createdAt: string | null;
+		sizeBytes: number | null;
+	}
+
+	const BACKUP_POLL_INTERVAL_MS = 2000;
+
+	let healthChecks = $state<HealthCheck[]>([]);
+	let healthOverall = $state('');
+	let healthLoading = $state(true);
+	let healthLoaded = $state(false);
+	let healthError = $state('');
+	let healthLoadedAt = $state<number | null>(null);
+	let healthRequest = 0;
+
+	let backups = $state<BackupRun[]>([]);
+	let backupsLoading = $state(true);
+	let backupsLoaded = $state(false);
+	let backupsError = $state('');
+	let backupsLoadedAt = $state<number | null>(null);
+	let backupListRequest = 0;
+	let backupSubmitting = $state(false);
+	let backupTracking = $state(false);
+	let trackedBackupId = $state<number | null>(null);
+	let backupStartError = $state('');
+	let backupStartUnconfirmed = $state(false);
+	let backupPollTimer: ReturnType<typeof setInterval> | null = null;
+	let backupPollGeneration = 0;
+	let backupPollBusy = false;
+	let componentAlive = true;
+	const backupRunning = $derived(backupSubmitting || backupTracking);
+	let version = $state<SystemVersion | null | undefined>(undefined);
+	let versionFailed = $state(false);
+	let versionChecking = $state(false);
+	let versionCheckedAt = $state<number | null>(null);
+	let versionDataAt = $state<number | null>(null);
+	let versionRequest = 0;
 	let schemaVersion = $state({ current: 0, expected: 0, up_to_date: true });
 	let unavailableError = $state<unknown>(null);
-	let backupRunning = $state(false);
-	let importResult = $state('');
+
+	interface ImportFeedback {
+		tone: 'success' | 'warning' | 'danger';
+		message: string;
+		detail?: string;
+	}
+	let importInput = $state<HTMLInputElement | null>(null);
+	let importSelected = $state(false);
+	let importSelectedText = $state('');
+	let importFileName = $state('');
+	let importing = $state(false);
+	let importFeedback = $state<ImportFeedback | null>(null);
+	let importSelection = 0;
 
 	let listenAddr = $state('');
 	let httpMode = $state('');
@@ -35,8 +97,9 @@
 	let haStatus = $state('');
 	let haDeploying = $state(false);
 
-	let pendingDeleteBackup = $state<{ id: number; path: string } | null>(null);
+	let pendingDeleteBackup = $state<BackupTarget | null>(null);
 	let deletingBackup = $state(false);
+	let deleteError = $state('');
 
 	let haDialogOpen = $state(false);
 	let haPrimaryIP = $state('');
@@ -47,11 +110,17 @@
 	let haPoll: ReturnType<typeof setInterval> | null = null;
 
 	const canReadBranding = $derived($adminConsoles.includes('mail'));
+	// /admin/health is gated by MAIL_CONSOLE (not the system console).
+	const canReadHealthChecks = $derived($adminConsoles.includes('mail'));
+	const canManageSystemConfig = $derived(hasPermission($adminPermissions, 'system.config'));
 	let brandName = $state('SetJoin');
 	let savedBrandName = $state('SetJoin');
 	let brandLogoUrl = $state('');
 	let brandLogoFile = $state<File | null>(null);
 	let brandSaving = $state(false);
+	let brandError = $state('');
+	let brandSavedNotice = $state('');
+	let brandLoadError = $state('');
 
 	const unsavedGuard = useUnsavedGuard(
 		() => brandName !== savedBrandName || brandLogoFile !== null
@@ -59,79 +128,351 @@
 
 	onMount(() => { void loadAll(); });
 	$effect(() => {
+		if (canReadHealthChecks) {
+			void loadHealth();
+		} else {
+			// Drop any Mail-console data when the current session loses that console.
+			healthRequest += 1;
+			healthLoading = false;
+			healthLoaded = false;
+			healthError = '';
+			healthChecks = [];
+			healthOverall = '';
+			healthLoadedAt = null;
+		}
+	});
+	$effect(() => {
 		if (canReadBranding) void loadBranding();
 	});
+	$effect(() => {
+		// Any pending file read or review prompt is invalid once write permission is gone.
+		if (canManageSystemConfig) return;
+		importSelection += 1;
+		resetImportSelection();
+	});
 	onDestroy(() => {
+		componentAlive = false;
+		healthRequest += 1;
+		backupListRequest += 1;
+		versionRequest += 1;
+		backupPollGeneration += 1;
+		importSelection += 1;
 		haSshKey = '';
 		haErrors = {};
 		if (haPoll) {
 			clearInterval(haPoll);
 			haPoll = null;
 		}
+		stopBackupPolling();
 	});
 
 	async function loadAll() {
 		unavailableError = null;
-		await Promise.all([loadHealth(), loadBackups(), loadVersion(), loadConfig()]);
+		await Promise.all([loadBackups(), loadVersion(), loadConfig()]);
+	}
+
+	function isHealthCheck(value: unknown): value is HealthCheck {
+		if (!value || typeof value !== 'object') return false;
+		const check = value as Record<string, unknown>;
+		return typeof check.check_name === 'string' && typeof check.status === 'string';
+	}
+
+	function isBackupRun(value: unknown): value is BackupRun {
+		if (!value || typeof value !== 'object') return false;
+		const run = value as Record<string, unknown>;
+		return (
+			typeof run.id === 'number' &&
+			Number.isFinite(run.id) &&
+			typeof run.status === 'string'
+		);
+	}
+
+	function isValidSystemVersion(value: unknown): value is SystemVersion {
+		if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+		const record = value as Record<string, unknown>;
+		if (typeof record.version !== 'string' || record.version.trim() === '') return false;
+		if (
+			record.stagedVersion !== undefined &&
+			record.stagedVersion !== null &&
+			typeof record.stagedVersion !== 'string'
+		) {
+			return false;
+		}
+		const advisory = record.advisory;
+		if (!advisory || typeof advisory !== 'object' || Array.isArray(advisory)) return false;
+		const advisoryRecord = advisory as Record<string, unknown>;
+		if (
+			typeof advisoryRecord.status !== 'string' ||
+			!['current', 'update_available', 'stale', 'unknown'].includes(advisoryRecord.status)
+		) {
+			return false;
+		}
+		for (const key of ['latestVersion', 'publishedAt', 'expiresAt']) {
+			if (
+				advisoryRecord[key] !== undefined &&
+				advisoryRecord[key] !== null &&
+				typeof advisoryRecord[key] !== 'string'
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	function isTerminalBackupStatus(status: string): boolean {
+		switch (status.toLowerCase()) {
+			case 'completed':
+			case 'succeeded':
+			case 'failed':
+			case 'error':
+			case 'cancelled':
+			case 'canceled':
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	function formatTimestamp(value: string | number | null | undefined): string {
+		if (value === null || value === undefined || value === '') return '—';
+		const date = new Date(value);
+		return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+	}
+
+	function formatBytes(value: number | null | undefined): string {
+		if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+		if (value < 1024) return `${value} B`;
+		if (value < 1048576) return `${(value / 1024).toFixed(1)} KB`;
+		return `${(value / 1048576).toFixed(1)} MB`;
+	}
+
+	function formatCheckValue(value: number, threshold: number | undefined): string {
+		return typeof threshold === 'number' ? `${value} / ${threshold}` : String(value);
+	}
+
+	type HealthCategoryKey = 'database' | 'object_storage' | 'queue' | 'quarantine';
+	interface HealthCategorySummary {
+		key: HealthCategoryKey;
+		labelKey: string;
+		state: 'ok' | 'warn' | 'error' | 'unknown' | 'unreported';
+		checks: HealthCheck[];
+		checkedAt: string;
+		worst: HealthCheck | null;
+	}
+	// A UI-only overview derived from the server-reported check names. It never
+	// invents a value: a category with no matching check stays "Not reported".
+	const HEALTH_CATEGORIES: Array<{
+		key: HealthCategoryKey;
+		labelKey: string;
+		match: (name: string) => boolean;
+	}> = [
+		{
+			key: 'database',
+			labelKey: 'admin.system.health.category.database',
+			match: (name) =>
+				/^(db_|database_|pg_|postgres|replication_)/i.test(name) || /^partition:/i.test(name)
+		},
+		{
+			key: 'object_storage',
+			labelKey: 'admin.system.health.category.object_storage',
+			match: (name) => /^(minio_|s3_|storage_|bucket_|worm_|object_)/i.test(name)
+		},
+		{
+			key: 'queue',
+			labelKey: 'admin.system.health.category.queue',
+			match: (name) =>
+				/^(outbound_queue_|journal_|work_queue_|scheduled_actions_|security_event_outbox_|notify_intents_|dispatch_|queue_)/i.test(name)
+		},
+		{
+			key: 'quarantine',
+			labelKey: 'admin.system.health.category.quarantine',
+			match: (name) => /quarantine/i.test(name)
+		}
+	];
+
+	function healthSeverity(status: string): number {
+		switch (status.toLowerCase()) {
+			case 'error': return 4;
+			case 'warn': return 3;
+			case 'ok': return 1;
+			default: return 2;
+		}
+	}
+
+	function summarizeHealthCategory(def: (typeof HEALTH_CATEGORIES)[number]): HealthCategorySummary {
+		const checks = healthChecks.filter((check) => def.match(check.check_name));
+		if (checks.length === 0) {
+			return {
+				key: def.key,
+				labelKey: def.labelKey,
+				state: 'unreported',
+				checks: [],
+				checkedAt: '',
+				worst: null
+			};
+		}
+		let worst = checks[0];
+		let worstRank = healthSeverity(worst.status);
+		let checkedAt = '';
+		for (const check of checks) {
+			const rank = healthSeverity(check.status);
+			if (rank > worstRank) {
+				worst = check;
+				worstRank = rank;
+			}
+			if (check.checked_at && check.checked_at > checkedAt) checkedAt = check.checked_at;
+		}
+		const state: HealthCategorySummary['state'] =
+			worstRank === 4 ? 'error' : worstRank === 3 ? 'warn' : worstRank === 2 ? 'unknown' : 'ok';
+		return { key: def.key, labelKey: def.labelKey, state, checks, checkedAt, worst };
+	}
+
+	const healthCategories = $derived(HEALTH_CATEGORIES.map(summarizeHealthCategory));
+
+	function noteUnavailable(res: { status: number; headers?: Pick<Headers, 'get'> | null }) {
+		if ((res.status === 404 || res.status === 503) && !unavailableError) {
+			unavailableError = createResponseStatusError(res);
+		}
 	}
 
 	async function loadHealth() {
+		if (!canReadHealthChecks) return;
+		const request = ++healthRequest;
+		healthLoading = true;
+		healthError = '';
 		try {
-			const res = await adminFetch('/admin/system/health');
-			if (res.ok) {
-				health = await res.json();
-			} else if ((res.status === 404 || res.status === 503) && !unavailableError) {
-				unavailableError = createResponseStatusError(res);
+			const data = await adminHealth();
+			if (request !== healthRequest) return;
+			if (
+				!data ||
+				typeof data.status !== 'string' ||
+				!Array.isArray(data.checks) ||
+				!data.checks.every(isHealthCheck)
+			) {
+				throw new Error('Malformed health response');
 			}
+			healthChecks = data.checks;
+			healthOverall = data.status;
+			healthLoaded = true;
+			healthLoadedAt = Date.now();
 		} catch (e) {
-			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+			if (request !== healthRequest) return;
+			healthError = parseError(e).message || t('admin.system.health.load_failed');
+		} finally {
+			if (request === healthRequest) healthLoading = false;
 		}
 	}
-	async function loadBackups() {
+
+	async function loadBackups(): Promise<BackupRun[] | null> {
+		const request = ++backupListRequest;
+		backupsLoading = true;
 		try {
 			const res = await adminFetch('/admin/system/backup/list');
-			if (res.ok) {
-				backups = (await res.json()).items || [];
-			} else if ((res.status === 404 || res.status === 503) && !unavailableError) {
-				unavailableError = createResponseStatusError(res);
+			if (!res.ok) {
+				noteUnavailable(res);
+				if (request === backupListRequest) backupsError = t('admin.system.backups_load_failed');
+				return null;
 			}
+			const data = await res.json();
+			if (request !== backupListRequest) return null;
+			if (!Array.isArray(data) || !data.every(isBackupRun)) {
+				backupsError = t('admin.system.backups_load_failed');
+				return null;
+			}
+			backups = data;
+			backupsLoaded = true;
+			backupsLoadedAt = Date.now();
+			backupsError = '';
+			return backups;
 		} catch (e) {
+			if (request !== backupListRequest) return null;
 			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+			backupsError = t('admin.system.backups_load_failed');
+			return null;
+		} finally {
+			if (request === backupListRequest) backupsLoading = false;
 		}
 	}
-	function deleteBackup(id: number, path: string) {
-		pendingDeleteBackup = { id, path };
+
+	function deleteBackup(run: BackupRun) {
+		deleteError = '';
+		pendingDeleteBackup = {
+			id: run.id,
+			createdAt: run.created_at ?? null,
+			sizeBytes: typeof run.blob_total_size === 'number' ? run.blob_total_size : null,
+		};
+	}
+
+	function closeDeleteBackup() {
+		if (deletingBackup) return;
+		pendingDeleteBackup = null;
+		deleteError = '';
 	}
 
 	async function confirmDeleteBackup() {
 		if (!pendingDeleteBackup || deletingBackup) return;
 		const target = pendingDeleteBackup;
 		deletingBackup = true;
+		deleteError = '';
 		try {
-			// Server-provided values are always URL-encoded before interpolation
-			// (encode-server-data invariant; mirrors the download sibling below) —
-			// a path is never allowed to alter the query string.
-			const res = await adminFetch(`/admin/system/backup?id=${encodeURIComponent(String(target.id))}&path=${encodeURIComponent(target.path)}`, { method: 'DELETE' });
-			pendingDeleteBackup = null;
-			if (!res.ok) {
-				showToast(t('admin.system.delete_backup_failed'), { variant: 'danger' });
+			// Server-provided id is always URL-encoded before interpolation.
+			const res = await adminFetch(
+				`/admin/system/backup?id=${encodeURIComponent(String(target.id))}`,
+				{ method: 'DELETE', allowStatuses: [501] }
+			);
+			if (res.status === 501) {
+				deleteError = t('admin.system.backup_delete_unavailable');
 				return;
 			}
+			if (!res.ok) {
+				deleteError = t('admin.system.delete_backup_failed');
+				return;
+			}
+			pendingDeleteBackup = null;
+			deleteError = '';
 			await loadBackups();
+		} catch (e) {
+			if (getUnavailableStatus(e) === 501) {
+				deleteError = t('admin.system.backup_delete_unavailable');
+			} else {
+				if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+				deleteError = t('admin.system.delete_backup_failed');
+			}
 		} finally {
 			deletingBackup = false;
 		}
 	}
 	async function loadVersion() {
+		if (versionChecking) return;
+		const current = ++versionRequest;
+		versionChecking = true;
 		try {
-			version = await adminSystemVersion();
+			const next = await adminSystemVersion();
+			if (current !== versionRequest) return;
+			versionCheckedAt = Date.now();
+			if (!isValidSystemVersion(next)) {
+				versionFailed = true;
+				return;
+			}
+			version = next;
+			versionDataAt = versionCheckedAt;
+			versionFailed = false;
 		} catch (e) {
-			version = null;
+			if (current !== versionRequest) return;
+			versionCheckedAt = Date.now();
+			versionFailed = true;
 			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+		} finally {
+			if (current === versionRequest) versionChecking = false;
 		}
 		try {
 			const mRes = await adminFetch('/admin/system/schema-version');
-			if (mRes.ok) schemaVersion = await mRes.json();
+			if (current !== versionRequest || !componentAlive) return;
+			if (mRes.ok) {
+				const data = await mRes.json();
+				if (current !== versionRequest || !componentAlive) return;
+				schemaVersion = data;
+			}
 		} catch { /* schema_migrations table may not exist yet */ }
 	}
 
@@ -166,41 +507,168 @@
 		}
 	}
 
-	async function loadBranding() {
+	async function loadBranding(): Promise<boolean> {
 		try {
 			const resp = await adminFetch('/admin/branding');
-			if (resp.ok) {
-				const data = await resp.json();
-				brandName = data.name || 'SetJoin';
-				savedBrandName = brandName;
-				brandLogoUrl = data.logoUrl || '';
+			if (!resp.ok) {
+				brandLoadError = t('admin.system.branding_load_failed');
+				return false;
 			}
-		} catch { /* use defaults */ }
+			const data = await resp.json();
+			brandName = data.name || 'SetJoin';
+			savedBrandName = brandName;
+			brandLogoUrl = data.logoUrl || '';
+			brandLoadError = '';
+			return true;
+		} catch {
+			// Do not present defaults as confirmed values: keep the warning visible.
+			brandLoadError = t('admin.system.branding_load_failed');
+			return false;
+		}
 	}
 
 	async function saveBranding() {
+		if (brandSaving) return;
 		brandSaving = true;
+		brandError = '';
+		brandSavedNotice = '';
 		try {
 			const form = new FormData();
 			form.append('name', brandName);
 			if (brandLogoFile) form.append('logo', brandLogoFile);
-			await adminFetch('/admin/branding', { method: 'POST', body: form });
+			const res = await adminFetch('/admin/branding', { method: 'POST', body: form });
+			if (!res.ok) throw new Error(`HTTP ${res.status}`);
+			// POST was accepted: the typed value is now the saved value, so the
+			// unsaved guard clears even if the confirmation read-back fails.
 			brandLogoFile = null;
 			savedBrandName = brandName;
-			await loadBranding();
+			const reloaded = await loadBranding();
+			if (reloaded) brandSavedNotice = t('admin.system.branding_saved');
+		} catch {
+			// Keep brandName / brandLogoFile / savedBrandName untouched so the
+			// unsaved edits stay available for another attempt.
+			brandError = t('admin.system.branding_save_failed');
 		} finally {
 			brandSaving = false;
 		}
 	}
 
-	async function triggerBackup() {
-		backupRunning = true;
-		const res = await adminFetch('/admin/system/backup', { method: 'POST' });
-		if (res.ok) {
-			setTimeout(loadBackups, 2000);
-			setTimeout(loadBackups, 5000);
-			setTimeout(() => { backupRunning = false; loadBackups(); }, 15000);
+	function stopBackupPolling() {
+		if (backupPollTimer) {
+			clearInterval(backupPollTimer);
+			backupPollTimer = null;
 		}
+	}
+
+	function stopBackupTracking() {
+		stopBackupPolling();
+		backupTracking = false;
+		trackedBackupId = null;
+		backupPollGeneration += 1;
+	}
+
+	function ensureBackupPolling() {
+		if (backupPollTimer || !backupTracking || !componentAlive) return;
+		const generation = backupPollGeneration;
+		backupPollTimer = setInterval(() => {
+			void pollBackup(generation);
+		}, BACKUP_POLL_INTERVAL_MS);
+	}
+
+	// Re-read the real list and follow the accepted run_id until the server reports
+	// a terminal status. A missing run or unrecognized status stays unconfirmed, so
+	// a delayed or incomplete list never marks a still-running backup done.
+	async function pollBackup(generation = backupPollGeneration) {
+		if (!backupTracking || generation !== backupPollGeneration || backupPollBusy) return;
+		backupPollBusy = true;
+		try {
+			const list = await loadBackups();
+			if (!backupTracking || generation !== backupPollGeneration || !componentAlive) return;
+			if (list === null) return; // keep the accepted run busy; the alert offers a manual check
+			const tracked =
+				trackedBackupId !== null
+					? list.find((run) => run.id === trackedBackupId)
+					: undefined;
+			if (!tracked) return; // accepted run not listed yet (or unreadable receipt): keep tracking
+			if (isTerminalBackupStatus(tracked.status)) stopBackupTracking();
+		} finally {
+			backupPollBusy = false;
+		}
+	}
+
+	async function checkBackupAgain() {
+		if (!backupTracking) {
+			await loadBackups();
+			return;
+		}
+		stopBackupPolling();
+		await pollBackup(backupPollGeneration);
+		ensureBackupPolling();
+	}
+
+	async function retryBackups() {
+		if (backupTracking) {
+			await checkBackupAgain();
+		} else {
+			await loadBackups();
+		}
+	}
+
+	async function triggerBackup() {
+		if (backupSubmitting || backupTracking) return;
+		backupSubmitting = true;
+		backupStartError = '';
+		backupStartUnconfirmed = false;
+		try {
+			const res = await adminFetch('/admin/system/backup', { method: 'POST' });
+			if (!res.ok) {
+				noteUnavailable(res);
+				backupStartError = t('admin.system.backup_start_failed');
+				return;
+			}
+			let receipt: unknown = null;
+			try {
+				receipt = await res.json();
+			} catch { /* enqueued without a readable receipt */ }
+			if (!componentAlive) return;
+			const receiptRunId =
+				receipt && typeof receipt === 'object'
+					? (receipt as Record<string, unknown>).run_id
+					: undefined;
+			const runId =
+				typeof receiptRunId === 'number' && Number.isFinite(receiptRunId)
+					? receiptRunId
+					: null;
+			stopBackupTracking();
+			if (runId === null) {
+				// A 2xx without a usable run_id is an unconfirmed outcome. Never start
+				// tracking with a null id: that would poll forever and lock "Backup Now".
+				// Refresh the list once and leave manual refresh recovery available.
+				await loadBackups();
+				if (!componentAlive) return;
+				backupStartUnconfirmed = true;
+				backupStartError =
+					'Backup request was accepted, but the run could not be confirmed. Refresh the list to check whether it started.';
+				return;
+			}
+			trackedBackupId = runId;
+			backupTracking = true;
+			const generation = ++backupPollGeneration;
+			await pollBackup(generation);
+			if (componentAlive) ensureBackupPolling();
+		} catch (e) {
+			if (!componentAlive) return;
+			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+			backupStartError = t('admin.system.backup_start_failed');
+		} finally {
+			backupSubmitting = false;
+		}
+	}
+
+	async function refreshUnconfirmedBackup() {
+		backupStartError = '';
+		backupStartUnconfirmed = false;
+		await loadBackups();
 	}
 
 	async function exportConfig() {
@@ -210,25 +678,107 @@
 		downloadBlob(blob, 'mailserver-config.json');
 	}
 
-	async function importConfig(file: File) {
-		const text = await file.text();
-		// Check syntax locally but send the original text. Reserializing it
+	function resetImportSelection() {
+		importSelected = false;
+		importSelectedText = '';
+		importFileName = '';
+	}
+
+	async function handleImportFileChange(event: Event) {
+		const input = event.target as HTMLInputElement;
+		const file = input.files?.[0] ?? null;
+		// Reset the native value so choosing the same file again still fires change.
+		input.value = '';
+		if (importing || !file || !canManageSystemConfig) return;
+		const selection = ++importSelection;
+		resetImportSelection();
+		importFeedback = null;
+		importFileName = file.name;
+		let text: string;
+		try {
+			text = await file.text();
+		} catch {
+			if (selection !== importSelection) return;
+			importFeedback = {
+				tone: 'danger',
+				message: t('admin.system.import_unreadable', { name: file.name }),
+			};
+			return;
+		}
+		if (selection !== importSelection) return;
+		if (!canManageSystemConfig) {
+			importSelection += 1;
+			resetImportSelection();
+			return;
+		}
+		// Validate syntax locally but send the original text. Reserializing it
 		// rounds large integers and discards duplicate properties.
-		try { JSON.parse(text); } catch {
-			importResult = 'Invalid JSON file';
+		try {
+			JSON.parse(text);
+		} catch {
+			importFeedback = {
+				tone: 'danger',
+				message: t('admin.system.import_invalid', { name: file.name }),
+			};
 			return;
 		}
-		const res = await adminFetch('/admin/system/config/import?format=export', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: text,
-		});
-		if (!res.ok) {
-			importResult = 'Import failed: ' + await res.text();
+		importSelectedText = text;
+		importSelected = true;
+	}
+
+	function cancelImport() {
+		if (importing) return;
+		importSelection += 1;
+		resetImportSelection();
+		importFeedback = null;
+		importInput?.focus();
+	}
+
+	async function confirmImport() {
+		if (importing || !importSelected) return;
+		if (!canManageSystemConfig) {
+			importSelection += 1;
+			resetImportSelection();
 			return;
 		}
-		const { imported, skipped } = await res.json();
-		importResult = `Imported ${imported} settings, skipped ${skipped}.`;
+		const text = importSelectedText;
+		importing = true;
+		importFeedback = null;
+		try {
+			const res = await adminFetch('/admin/system/config/import?format=export', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: text,
+			});
+			if (res && res.ok === false) {
+				importFeedback = { tone: 'danger', message: t('admin.system.import_failed') };
+				return;
+			}
+			const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+			const imported = typeof data?.imported === 'number' ? data.imported : null;
+			const skipped = typeof data?.skipped === 'number' ? data.skipped : null;
+			if (imported === null || skipped === null) {
+				importFeedback = { tone: 'danger', message: t('admin.system.import_failed') };
+				return;
+			}
+			// Success: clear the pending selection so this file cannot be re-submitted
+			// by accident; a new file starts a fresh review round.
+			resetImportSelection();
+			importFeedback = {
+				tone: skipped > 0 ? 'warning' : 'success',
+				message: t('admin.system.import_result', {
+					imported: String(imported),
+					skipped: String(skipped),
+				}),
+				detail: skipped > 0 ? t('admin.system.import_partial_hint') : t('admin.system.import_all_hint'),
+			};
+		} catch {
+			// Safe copy only: never reflect the server body. The selected file stays
+			// available so the operator can retry or cancel.
+			importFeedback = { tone: 'danger', message: t('admin.system.import_failed') };
+		} finally {
+			importing = false;
+		}
 	}
 
 	function enableHA() {
@@ -314,10 +864,26 @@
 		}
 	}
 
-	function healthVariant(s: string): 'success' | 'danger' | 'neutral' {
-		if (s === 'ok') return 'success';
-		if (s === 'error') return 'danger';
+	function healthVariant(s: string): 'success' | 'danger' | 'warning' | 'neutral' {
+		const normalized = s.toLowerCase();
+		if (normalized === 'ok') return 'success';
+		if (normalized === 'warn') return 'warning';
+		if (normalized === 'error') return 'danger';
 		return 'neutral';
+	}
+
+	function backupVariant(status: string): 'success' | 'danger' | 'warning' | 'neutral' {
+		switch (status.toLowerCase()) {
+			case 'completed':
+				return 'success';
+			case 'failed':
+				return 'danger';
+			case 'pending':
+			case 'running':
+				return 'warning';
+			default:
+				return 'neutral';
+		}
 	}
 
 	const BACKUP_PROVIDER_OPTIONS = [
@@ -346,55 +912,138 @@
 		<AdminUnavailableState error={unavailableError} onRetry={loadAll} />
 	{/if}
 
-	<h2 class="sj-section-head">Health</h2>
-	<div class="sj-health-grid">
+	<h2 class="sj-section-head">{t('admin.system.health.title')}</h2>
+	{#if !canReadHealthChecks}
 		<Card>
 			{#snippet children()}
-				<div class="sj-hc">
-					<div class="sj-hc-row">
-						<span class="sj-hc-label">DB</span>
-						<Badge variant={healthVariant(health.database)} label={health.database || '...'} dot={true} />
-					</div>
-					<span class="sj-hc-detail">{health.database_detail || ''}</span>
-				</div>
+				<p class="sj-hc-detail" data-health-state="restricted">{t('admin.system.health.restricted')}</p>
 			{/snippet}
 		</Card>
-		<Card>
-			{#snippet children()}
-				<div class="sj-hc">
-					<div class="sj-hc-row">
-						<span class="sj-hc-label">MinIO</span>
-						<Badge variant={healthVariant(health.storage)} label={health.storage || '...'} dot={true} />
-					</div>
-					<span class="sj-hc-detail">{health.storage_detail || ''}</span>
-				</div>
-			{/snippet}
-		</Card>
-		<Card>
-			{#snippet children()}
-				<div class="sj-hc">
-					<div class="sj-hc-row">
-						<span class="sj-hc-label">Queue</span>
-					</div>
-					<span class="sj-hc-detail">{health.queue?.pending || 0} pending</span>
-				</div>
-			{/snippet}
-		</Card>
-		<Card>
-			{#snippet children()}
-				<div class="sj-hc">
-					<div class="sj-hc-row">
-						<span class="sj-hc-label">Quarantine</span>
-					</div>
-					<span class="sj-hc-detail">{health.quarantine || 0} active</span>
-				</div>
-			{/snippet}
-		</Card>
-	</div>
+	{:else if healthLoading && !healthLoaded}
+		<p class="sj-loading" role="status" data-health-state="loading">{t('common.loading')}</p>
+	{:else if healthError && !healthLoaded}
+		<div class="sj-alert-danger" role="alert" data-health-state="error">
+			<p>{t('admin.system.health.load_failed')}</p>
+			<Button variant="secondary" size="sm" onclick={loadHealth}>{t('common.retry')}</Button>
+		</div>
+	{:else}
+		<div class="sj-health-toolbar">
+			<div class="sj-hc-row">
+				<span class="sj-hc-label">{t('admin.system.health.overall')}</span>
+				<span data-health-overall={healthOverall}>
+					<Badge variant={healthVariant(healthOverall)} label={healthOverall || t('settings.health.unknown')} dot={true} />
+				</span>
+			</div>
+			<Button variant="ghost" size="sm" onclick={loadHealth} disabled={healthLoading}>
+				{healthLoading ? t('common.loading') : t('admin.system.health.refresh')}
+			</Button>
+		</div>
+		{#if healthError}
+			<div class="sj-alert-danger" role="alert" data-health-state="stale">
+				<p>{t('admin.system.health.load_failed')}</p>
+				{#if healthLoadedAt !== null}
+					<p class="sj-hc-detail" data-health-loaded-at={healthLoadedAt}>
+						{t('admin.system.health.last_success', { time: formatTimestamp(healthLoadedAt) })}
+					</p>
+				{/if}
+				<Button variant="secondary" size="sm" onclick={loadHealth}>{t('common.retry')}</Button>
+			</div>
+		{/if}
+		{#if healthChecks.length > 0}
+			<p class="sj-hint" data-health-overview-note>{t('admin.system.health.overview_note')}</p>
+			<div class="sj-health-grid">
+				{#each healthCategories as category (category.key)}
+					<Card>
+						{#snippet children()}
+							<div
+								class="sj-hc"
+								data-health-category={category.key}
+								data-health-category-state={category.state}
+								data-health-category-checks={category.checks.map((check) => check.check_name).join(',')}
+							>
+								<div class="sj-hc-row">
+									<span class="sj-hc-label">{t(category.labelKey)}</span>
+									{#if category.state === 'unreported'}
+										<Badge variant="neutral" label={t('admin.system.health.not_reported')} dot={true} />
+									{:else}
+										<Badge
+											variant={healthVariant(category.state)}
+											label={category.state === 'unknown' ? t('settings.health.unknown') : category.state}
+											dot={true}
+										/>
+									{/if}
+								</div>
+								{#if category.state === 'unreported'}
+									<span class="sj-hc-detail">{t('admin.system.health.not_reported_detail')}</span>
+								{:else}
+									<span class="sj-hc-detail">
+										{t('admin.system.health.category_count', { count: String(category.checks.length) })}
+									</span>
+									{#if category.worst && typeof category.worst.value === 'number'}
+										<span class="sj-hc-detail">
+											{category.worst.check_name}: {formatCheckValue(category.worst.value, category.worst.threshold)}
+										</span>
+									{/if}
+									{#if category.checkedAt}
+										<span class="sj-hc-detail">
+											{t('admin.system.health.checked_at')}: {formatTimestamp(category.checkedAt)}
+										</span>
+									{/if}
+								{/if}
+							</div>
+						{/snippet}
+					</Card>
+				{/each}
+			</div>
+		{/if}
+		{#if healthChecks.length === 0}
+			<p class="sj-hc-detail" data-health-state="empty">{t('admin.system.health.empty')}</p>
+		{:else}
+			<div class="sj-health-grid">
+				{#each healthChecks as check, index (check.check_name + ':' + index)}
+					<Card>
+						{#snippet children()}
+							<div
+								class="sj-hc"
+								data-health-check={check.check_name}
+								data-health-checked-at={check.checked_at}
+							>
+								<div class="sj-hc-row">
+									<span class="sj-hc-label">{check.check_name}</span>
+									<Badge variant={healthVariant(check.status)} label={check.status} dot={true} />
+								</div>
+								{#if check.details}
+									<span class="sj-hc-detail">{check.details}</span>
+								{/if}
+								{#if typeof check.value === 'number'}
+									<span class="sj-hc-detail">{formatCheckValue(check.value, check.threshold)}</span>
+								{/if}
+								{#if check.checked_at}
+									<span class="sj-hc-detail">{t('admin.system.health.checked_at')}: {formatTimestamp(check.checked_at)}</span>
+								{/if}
+							</div>
+						{/snippet}
+					</Card>
+				{/each}
+			</div>
+		{/if}
+		{#if healthLoadedAt !== null && !healthError}
+			<p class="sj-hint" data-health-loaded-at={healthLoadedAt}>
+				{t('admin.system.health.last_success', { time: formatTimestamp(healthLoadedAt) })}
+			</p>
+		{/if}
+	{/if}
 
 	<h2 class="sj-section-head">{t('admin.system.release.title')}</h2>
 	<div class="sj-info-row">
-		<ServerVersion {version} />
+		<ServerVersion
+			{version}
+			failed={versionFailed}
+			checking={versionChecking}
+			checkedAt={versionCheckedAt}
+			dataAt={versionDataAt}
+			onRetry={loadVersion}
+		/>
 		{#if schemaVersion.expected > 0}
 			<Badge variant={schemaVersion.up_to_date ? 'success' : 'warning'} label={schemaVersion.up_to_date ? 'Schema: ' + schemaVersion.current + '/' + schemaVersion.expected + ' OK' : 'Schema: ' + schemaVersion.current + '/' + schemaVersion.expected + ' ' + (schemaVersion.expected - schemaVersion.current) + ' pending'} />
 		{/if}
@@ -406,31 +1055,58 @@
 			{backupRunning ? 'Backing up...' : 'Backup Now'}
 		</Button>
 	</div>
+	{#if backupStartError}
+		{#if backupStartUnconfirmed}
+			<div class="sj-alert-danger" role="alert" data-backups-state="start-unconfirmed">
+				<p>{backupStartError}</p>
+				<Button variant="secondary" size="sm" onclick={refreshUnconfirmedBackup}>Refresh</Button>
+			</div>
+		{:else}
+			<div class="sj-alert-danger" role="alert" data-backups-state="start-failed">
+				<p>{backupStartError}</p>
+			</div>
+		{/if}
+	{/if}
+	{#if backupsError}
+		<div class="sj-alert-danger" role="alert" data-backups-state="error">
+			<p>{t('admin.system.backups_load_failed')}</p>
+			{#if backupsLoaded && backupsLoadedAt}
+				<p>{t('admin.system.backups_last_success', { time: formatTimestamp(backupsLoadedAt) })}</p>
+			{/if}
+			<Button variant="secondary" size="sm" onclick={retryBackups}>
+				{backupTracking ? t('admin.system.backups_check_again') : t('common.retry')}
+			</Button>
+		</div>
+	{/if}
 
 	<Card flush={true}>
 		{#snippet children()}
-			{#if backups.length === 0}
+			{#if backupsLoading && !backupsLoaded}
+				<p class="sj-loading" role="status" data-backups-state="loading">{t('common.loading')}</p>
+			{:else if backupsLoaded && backups.length === 0 && !backupsError}
 				<EmptyState title="No backups yet" />
-			{:else}
-				{@const rows = backups.map(b => ({
+			{:else if backups.length > 0}
+				{@const rows = backups.map((b) => ({
 					...b,
-					_date: new Date(b.createdAt).toLocaleString(),
-					_size: b.sizeBytes ? (b.sizeBytes / 1048576).toFixed(1) + ' MB' : ''
+					_date: formatTimestamp(b.created_at),
+					_size: formatBytes(b.blob_total_size)
 				})) as unknown as Record<string, unknown>[]}
 				<Table columns={BACKUP_COLUMNS} rows={rows}>
 					{#snippet cell(row, col)}
-						{@const b = row as unknown as { id: number; resultPath?: string; status: string; _date: string; _size: string }}
+						{@const b = row as unknown as BackupRun & { _date: string; _size: string }}
 						{#if col.key === 'date'}{b._date}
-						{:else if col.key === 'status'}<Badge variant={b.status === 'complete' ? 'success' : 'warning'} label={b.status} />
+						{:else if col.key === 'status'}<Badge variant={backupVariant(b.status)} label={b.status} dot={true} />
 						{:else if col.key === 'size'}{b._size}
 						{:else if col.key === 'actions'}
 							<div class="sj-actions">
-								{#if b.status === 'complete' && b.resultPath}
-									<a href={`/admin/system/backup/download?path=${encodeURIComponent(b.resultPath)}`}>
-										<Button variant="ghost" size="sm">Download</Button>
-									</a>
-								{/if}
-								<Button variant="ghost" size="sm" disabled={!hasPermission($adminPermissions, 'backup.write')} onclick={() => deleteBackup(b.id, b.resultPath || '')}>Del</Button>
+								<Button
+									variant="ghost"
+									size="sm"
+									aria-label={`Delete backup #${b.id}`}
+									data-backup-delete={b.id}
+									disabled={!hasPermission($adminPermissions, 'backup.write')}
+									onclick={() => deleteBackup(b)}
+								>Del</Button>
 							</div>
 						{/if}
 					{/snippet}
@@ -442,18 +1118,53 @@
 	<h2 class="sj-section-head">Configuration</h2>
 	<div class="sj-config-actions">
 		<Button variant="primary" size="sm" onclick={exportConfig}>Export Config</Button>
-		<label class="sj-import-label">
-			<span class="sj-import-btn">Import Config</span>
-			<input type="file" accept=".json" style="display:none"
-				disabled={!hasPermission($adminPermissions, 'system.config')}
-				onchange={(e) => {
-					const file = (e.target as HTMLInputElement).files?.[0];
-					if (file) importConfig(file);
-				}} />
-		</label>
+		<div class="sj-import-field">
+			<label class="sj-import-label" for="config-import-file">Import Config</label>
+			<input
+				id="config-import-file"
+				class="sj-file-input sj-import-input"
+				type="file"
+				accept=".json"
+				aria-describedby="config-import-hint"
+				disabled={!canManageSystemConfig}
+				bind:this={importInput}
+				onchange={handleImportFileChange}
+			/>
+		</div>
 	</div>
-	{#if importResult}
-		<p class="sj-import-result">{importResult}</p>
+	<p id="config-import-hint" class="sj-hint">{t('admin.system.import_hint')}</p>
+	{#if importSelected && canManageSystemConfig}
+		<div
+			class="sj-import-confirm"
+			role="region"
+			aria-label={t('admin.system.import_confirm_title')}
+			data-import-confirm
+		>
+			<p class="sj-import-confirm-title">{t('admin.system.import_confirm_title')}</p>
+			<p class="sj-import-result">{t('admin.system.import_selected', { name: importFileName })}</p>
+			<p class="sj-hint">{t('admin.system.import_target')}</p>
+			<p class="sj-hint">{t('admin.system.import_scope')}</p>
+			<div class="sj-import-confirm-actions">
+				<Button variant="primary" size="sm" onclick={confirmImport} disabled={importing || !canManageSystemConfig}>
+					{importing ? t('admin.system.import_uploading') : t('admin.system.import_confirm')}
+				</Button>
+				<Button variant="secondary" size="sm" onclick={cancelImport} disabled={importing}>
+					{t('common.cancel')}
+				</Button>
+			</div>
+		</div>
+	{/if}
+	{#if importFeedback}
+		<div
+			class={importFeedback.tone === 'danger' ? 'sj-alert-danger' : 'sj-import-feedback'}
+			role={importFeedback.tone === 'danger' ? 'alert' : 'status'}
+			data-import-feedback={importFeedback.tone}
+		>
+			<p class="sj-import-result">{importFeedback.message}</p>
+			{#if importFeedback.detail}
+				<p class="sj-hint">{importFeedback.detail}</p>
+			{/if}
+		</div>
 	{/if}
 
 	<h2 class="sj-section-head">Backup Replica</h2>
@@ -506,7 +1217,26 @@
 		<h2 class="sj-section-head">Branding</h2>
 		<Card>
 			{#snippet children()}
-				<div class="sj-form-group">
+				{#if brandLoadError}
+					<div class="sj-alert-danger" role="alert" data-branding-state="load-failed">
+						<p>{brandLoadError}</p>
+						<Button variant="secondary" size="sm" onclick={() => void loadBranding()}>
+							{t('common.retry')}
+						</Button>
+					</div>
+				{/if}
+				{#if brandError}
+					<div class="sj-alert-danger" role="alert" data-branding-state="save-failed">
+						<p>{brandError}</p>
+					</div>
+				{/if}
+				{#if brandSavedNotice}
+					<p class="sj-import-result" role="status" data-branding-state="saved">{brandSavedNotice}</p>
+				{/if}
+				<div
+					class="sj-form-group"
+					data-brand-dirty={brandName !== savedBrandName || brandLogoFile !== null ? 'true' : 'false'}
+				>
 					<Input label="Brand name" type="text" placeholder="SetJoin" value={brandName} oninput={(e) => brandName = (e.target as HTMLInputElement).value} />
 					<p class="sj-hint">Displayed on the login page, toolbar, and app launcher.</p>
 				</div>
@@ -538,16 +1268,27 @@
 </div>
 
 {#if pendingDeleteBackup}
+	{@const backupTarget = pendingDeleteBackup}
 	<Dialog
 		open={true}
 		title={t('admin.system.delete_backup_title')}
-		onClose={() => { if (!deletingBackup) pendingDeleteBackup = null; }}
+		onClose={closeDeleteBackup}
 	>
 		{#snippet children()}
 			<p class="sj-dialog-copy">{t('admin.system.delete_backup_body')}</p>
+			<p class="sj-dialog-copy" data-delete-target={backupTarget.id}>
+				{t('admin.system.backup_target', {
+					id: String(backupTarget.id),
+					date: formatTimestamp(backupTarget.createdAt),
+					size: formatBytes(backupTarget.sizeBytes),
+				})}
+			</p>
+			{#if deleteError}
+				<p class="sj-error" role="alert">{deleteError}</p>
+			{/if}
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="ghost" disabled={deletingBackup} onclick={() => (pendingDeleteBackup = null)}>
+			<Button variant="ghost" disabled={deletingBackup} onclick={closeDeleteBackup}>
 				{t('common.cancel')}
 			</Button>
 			<Button variant="danger" disabled={deletingBackup} onclick={confirmDeleteBackup}>
@@ -658,6 +1399,31 @@
 		color: var(--text-caption);
 		font-family: var(--font-mono);
 	}
+	.sj-health-toolbar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		margin-bottom: var(--space-2);
+	}
+	.sj-health-toolbar .sj-hc-row { gap: var(--space-2); }
+	.sj-loading { color: var(--text-caption); }
+	.sj-alert-danger {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-2);
+		margin: var(--space-2) 0;
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--danger-fg);
+		border-radius: var(--radius-sm);
+		background: var(--danger-bg);
+		color: var(--danger-fg);
+		font-size: var(--text-sm);
+	}
+	.sj-alert-danger p { margin: 0; }
+	.sj-error { margin: var(--space-2) 0 0; color: var(--danger-fg); font-size: var(--text-sm); }
 
 	.sj-info-row {
 		display: flex;
@@ -670,22 +1436,45 @@
 	.sj-backup-actions { display: flex; gap: 8px; margin-bottom: 12px; }
 	.sj-actions { display: flex; gap: 4px; }
 
-	.sj-config-actions { display: flex; gap: 8px; }
-	.sj-import-label { cursor: pointer; }
-	.sj-import-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 26px;
-		padding: 0 10px;
-		border-radius: var(--radius-sm);
-		font-size: var(--text-xs);
-		font-weight: 500;
+	.sj-config-actions { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+	.sj-import-field {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-1);
+		min-width: 0;
+	}
+	.sj-import-label { cursor: pointer; font-size: var(--text-sm); font-weight: 500; color: var(--text-primary); }
+	.sj-import-input { max-width: 100%; min-height: var(--control-height-sm); }
+	.sj-import-input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+	.sj-import-result { font-size: var(--text-sm); color: var(--text-secondary); margin: 8px 0 0; }
+	.sj-import-confirm {
+		margin: var(--space-3) 0;
+		padding: var(--space-3);
 		border: 1px solid var(--border-default);
-		background: var(--surface-card);
+		border-radius: var(--radius-md);
+		background: var(--surface-sunken);
+	}
+	.sj-import-confirm-title {
+		margin: 0 0 var(--space-1);
+		font-size: var(--text-sm);
+		font-weight: 600;
 		color: var(--text-primary);
 	}
-	.sj-import-result { font-size: var(--text-sm); color: var(--text-secondary); margin: 8px 0 0; }
+	.sj-import-confirm-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2);
+		margin-top: var(--space-3);
+	}
+	.sj-import-feedback {
+		margin: var(--space-2) 0;
+		padding: var(--space-2) var(--space-3);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+		background: var(--surface-sunken);
+	}
+	.sj-import-feedback .sj-import-result { margin: 0; color: var(--text-primary); }
+	.sj-import-feedback .sj-hint { margin: var(--space-1) 0 0; }
 
 	.sj-form-grid {
 		display: grid;
