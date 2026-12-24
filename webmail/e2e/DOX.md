@@ -254,6 +254,25 @@ localized headings, compact layout and the selected mailbox in a synthetic
 download. No external Exchange instance, provider login, real message
 transfer or publication is involved.
 
+T54 adds [admin migration visibility](migration-admin.spec.ts) on the same
+static build: synthetic admin jobs, source-config and start routes at 320, 390
+and 768 px. It checks the 320 px empty-list CTA scroll/focus, rejected and
+network-failed source saves, a failed M365 disconnect retaining Connected and
+the tenant id, and a failed jobs refresh retaining rows with keyboard Retry.
+No external migration source, real credentials or real job data are used.
+T55 extends the same synthetic file with CSV validation/confirmation and
+cancellable batches: quoted commas and an invalid-row count, 44 px select-all
+and confirm controls, a snapshot dialog that sends nothing before confirm,
+Escape/Keep jobs preserving selection, a keyboard-opened confirmation with
+per-item results, and a 390 px mixed 204/409/aborted run whose results stay in
+the dialog and the results panel; `Retry remaining` re-reads the job list
+before a new confirmation and never re-posts a confirmed id. Permission-loss
+retry gating, stale-list confirmed-id fencing, the retry checking state and
+keyboard-focus restoration are covered by the T55 Vitest state-machine/page
+suites; they are not yet separate static-browser cases. The single
+integration owner adds this spec to the `admin-chromium` PR project roster
+alongside the other shared browser-config entries.
+
 ## Migration receipts
 
 [Personal migration](migration-receipts.spec.ts) uses a mocked member on the

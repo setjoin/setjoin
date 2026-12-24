@@ -1,0 +1,948 @@
+// T54: route-local state machine for the admin migration console.
+//
+// The page keeps three independent authorities that must never bleed into each
+// other: the jobs list read, the per-source configuration/connection slot, and
+// the start-migration command. Every async result is fenced by a monotonically
+// increasing request token *and* by the context (source key, input revision,
+// target snapshot) that produced it, so a late response can neither mark a
+// newer input as saved nor show an old receipt on the currently selected source.
+import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
+
+export type SourceKey = 'imap' | 'ews' | 'm365';
+export type AuthMode = 'impersonation' | 'per_user';
+
+export interface JobRow {
+	id: number;
+	user_id: number;
+	source_type: string;
+	status: string;
+	conflict_strategy: string;
+	progress: Record<string, unknown>;
+	error_log: string[];
+	started_at: string | null;
+	completed_at: string | null;
+	created_at: string;
+}
+
+export interface TargetEntry {
+	sourceEmail: string;
+	targetEmail: string;
+	password?: string;
+}
+
+export interface ImapDraft {
+	host: string;
+	port: number;
+	ssl: boolean;
+}
+
+export interface EwsDraft {
+	url: string;
+	domain: string;
+	user: string;
+	password: string;
+}
+
+export interface M365Draft {
+	cloud: 'global' | 'china';
+	clientId: string;
+	clientSecret: string;
+	tenantId: string;
+}
+
+export type SavePhase = 'idle' | 'saving' | 'saved' | 'rejected' | 'unconfirmed';
+
+export interface SaveReceipt {
+	phase: SavePhase;
+	revision: string | null;
+	errorKey: string | null;
+	status: number | null;
+}
+
+export interface SourceReadState {
+	phase: 'idle' | 'loading' | 'loaded' | 'empty' | 'error';
+	errorKey: string | null;
+}
+
+export type DisconnectPhase =
+	| 'idle'
+	| 'disconnecting'
+	| 'failed'
+	| 'unconfirmed'
+	| 'rechecking'
+	| 'still_connected'
+	| 'disconnected';
+
+export interface DisconnectReceipt {
+	phase: DisconnectPhase;
+	errorKey: string | null;
+	status: number | null;
+}
+
+export type StartPhase = 'idle' | 'submitting' | 'accepted' | 'partial' | 'rejected' | 'unconfirmed';
+
+export interface StartState {
+	phase: StartPhase;
+	expected: number;
+	status: number | null;
+	errorKey: string | null;
+	checked: boolean;
+	checkFailed: boolean;
+	foundIds: string[];
+}
+
+export interface AcceptedReceipt {
+	ids: string[];
+	expected: number;
+	partial: boolean;
+}
+
+export type RetryGate = 'none' | 'unconfirmed' | 'partial';
+
+export type JobsPhase = 'loading' | 'ready' | 'empty' | 'stale' | 'error' | 'unavailable';
+
+export interface MigrationAdminDeps {
+	getSourceConfig(
+		key: SourceKey,
+		request?: { signal?: AbortSignal; stillCurrent?: () => boolean }
+	): Promise<unknown>;
+	saveImap(config: { host: string; port: number; tls_mode: string }): Promise<void>;
+	saveEws(config: {
+		serverURL: string;
+		username: string;
+		password: string;
+		authMode: AuthMode;
+		insecureSkipVerify: boolean;
+	}): Promise<void>;
+	saveM365(config: { client_id: string; client_secret: string; cloud: string }): Promise<void>;
+	deleteSource(key: SourceKey): Promise<void>;
+	readJobs(request: { signal: AbortSignal; allowStatuses: number[] }): Promise<Response>;
+	startMigration(payload: Record<string, unknown>, signal: AbortSignal): Promise<Response>;
+	onAcceptedAll?: () => void;
+	now?: () => number;
+}
+
+function idleSave(): SaveReceipt {
+	return { phase: 'idle', revision: null, errorKey: null, status: null };
+}
+
+function idleStart(): StartState {
+	return { phase: 'idle', expected: 0, status: null, errorKey: null, checked: false, checkFailed: false, foundIds: [] };
+}
+
+function statusOf(error: unknown): number | null {
+	if (!error || typeof error !== 'object' || !('status' in error)) return null;
+	const status = (error as { status?: unknown }).status;
+	return typeof status === 'number' && Number.isInteger(status) ? status : null;
+}
+
+function isAbortError(error: unknown): boolean {
+	return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError';
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNullableIsoDate(value: unknown): value is string | null {
+	if (value === null) return true;
+	return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value));
+}
+
+function isIsoDate(value: unknown): value is string {
+	return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value));
+}
+
+/**
+ * T54-R3: accept only the complete job-list contract. Anything else is a read
+ * failure ("malformed"), never an empty list and never a renderable row. An
+ * already confirmed list stays in place on the caller's side.
+ */
+export function validateJobsPayload(value: unknown): JobRow[] | null {
+	if (!Array.isArray(value)) return null;
+	const seenIds: Record<number, boolean> = {};
+	const items: JobRow[] = [];
+	for (const raw of value) {
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+		const row = raw as Record<string, unknown>;
+		if (!isPositiveSafeInt(row.id) || seenIds[row.id]) return null;
+		if (!isPositiveSafeInt(row.user_id)) return null;
+		if (typeof row.source_type !== 'string' || row.source_type.length === 0) return null;
+		if (typeof row.status !== 'string' || row.status.length === 0) return null;
+		if (typeof row.conflict_strategy !== 'string') return null;
+		if (!row.progress || typeof row.progress !== 'object' || Array.isArray(row.progress)) return null;
+		if (!Array.isArray(row.error_log) || row.error_log.some((entry) => typeof entry !== 'string')) return null;
+		if (!isNullableIsoDate(row.started_at) || !isNullableIsoDate(row.completed_at)) return null;
+		if (!isIsoDate(row.created_at)) return null;
+		seenIds[row.id] = true;
+		items.push({
+			id: row.id,
+			user_id: row.user_id,
+			source_type: row.source_type,
+			status: row.status,
+			conflict_strategy: row.conflict_strategy,
+			progress: row.progress as Record<string, unknown>,
+			error_log: row.error_log as string[],
+			started_at: row.started_at,
+			completed_at: row.completed_at,
+			created_at: row.created_at,
+		});
+	}
+	return items;
+}
+
+/**
+ * T54-St1/St4: the 201 receipt is `{status:'pending', ids:[...]}`. The server
+ * stringifies ids; numeric ids are normalized to the same string form. A nil
+ * or malformed receipt is an unconfirmed outcome, never "accepted 0".
+ */
+export function parseStartReceipt(value: unknown): { ids: string[] } | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const body = value as Record<string, unknown>;
+	if (body.status !== 'pending' || !Array.isArray(body.ids) || body.ids.length === 0) return null;
+	const ids: string[] = [];
+	for (const raw of body.ids) {
+		if (isPositiveSafeInt(raw)) ids.push(String(raw));
+		else if (typeof raw === 'string' && /^[1-9]\d*$/.test(raw)) ids.push(raw);
+		else return null;
+	}
+	return ids.some((id, index) => ids.indexOf(id) !== index) ? null : { ids };
+}
+
+/** Stable, non-reversible-enough revision token for input/snapshot comparison. */
+function digest(value: unknown): string {
+	const text = typeof value === 'string' ? value : JSON.stringify(value);
+	let h = 0x811c9dc5;
+	let g = 0x9e3779b9;
+	for (let i = 0; i < text.length; i += 1) {
+		const code = text.charCodeAt(i);
+		h = Math.imul(h ^ code, 0x01000193);
+		g = Math.imul(g ^ code, 0x85ebca6b);
+	}
+	return `${(h >>> 0).toString(16)}${(g >>> 0).toString(16)}-${text.length}`;
+}
+
+function copyTargets(list: TargetEntry[]): TargetEntry[] {
+	return list.map((entry) => ({
+		sourceEmail: entry.sourceEmail,
+		targetEmail: entry.targetEmail,
+		...(entry.password !== undefined ? { password: entry.password } : {}),
+	}));
+}
+
+export function createMigrationAdmin(deps: MigrationAdminDeps) {
+	const clock = deps.now ?? (() => Date.now());
+	let disposed = false;
+
+	// ── Source selection and drafts ────────────────────────────────────────
+	let sourceKey = $state<SourceKey>('imap');
+	let sourceEpoch = 0;
+	const forms = $state({
+		authMode: 'impersonation' as AuthMode,
+		imap: { host: '', port: 993, ssl: true } as ImapDraft,
+		ews: { url: '', domain: '', user: '', password: '' } as EwsDraft,
+		m365: { cloud: 'global' as 'global' | 'china', clientId: '', clientSecret: '', tenantId: '' } as M365Draft,
+	});
+
+	let sourceReadSeq = 0;
+	let sourceReadController: AbortController | null = null;
+	const readStates = $state<Record<SourceKey, SourceReadState>>({
+		imap: { phase: 'idle', errorKey: null },
+		ews: { phase: 'idle', errorKey: null },
+		m365: { phase: 'idle', errorKey: null },
+	});
+
+	// ── Save receipts ──────────────────────────────────────────────────────
+	const saveSeq: Record<SourceKey, number> = { imap: 0, ews: 0, m365: 0 };
+	const saveReceipts = $state<Record<SourceKey, SaveReceipt>>({
+		imap: idleSave(),
+		ews: idleSave(),
+		m365: idleSave(),
+	});
+
+	// ── Disconnect / recheck ───────────────────────────────────────────────
+	let disconnectSeq = 0;
+	let disconnect = $state<DisconnectReceipt>({ phase: 'idle', errorKey: null, status: null });
+
+	// ── Targets and start command ──────────────────────────────────────────
+	let targets = $state<TargetEntry[]>([]);
+	let start = $state<StartState>(idleStart());
+	let lastAccepted = $state<AcceptedReceipt | null>(null);
+	let retryGate = $state<RetryGate>('none');
+	let retryArmed = $state(false);
+	let checkingTasks = $state(false);
+	let startSeq = 0;
+	let startController: AbortController | null = null;
+	let startKnownIds: string[] = [];
+
+	// ── Jobs read state ────────────────────────────────────────────────────
+	let jobs = $state<JobRow[]>([]);
+	let jobsPhase = $state<JobsPhase>('loading');
+	let jobsLastSuccessAt = $state<number | null>(null);
+	let jobsErrorKind = $state<string | null>(null);
+	let jobsBusy = $state(false);
+	let jobsUnavailable = $state<unknown>(null);
+	let jobsSeq = 0;
+	let jobsController: AbortController | null = null;
+	let pollingPaused = false;
+
+	// ── Payload snapshots / revisions ──────────────────────────────────────
+	function imapPayload() {
+		const port = Number(forms.imap.port);
+		return {
+			host: forms.imap.host,
+			port: Number.isFinite(port) ? port : 0,
+			tls_mode: forms.imap.ssl ? 'ssl' : 'none',
+		};
+	}
+
+	function ewsPayload() {
+		return {
+			serverURL: forms.ews.url,
+			username: `${forms.ews.domain}\\${forms.ews.user}`,
+			password: forms.ews.password,
+			authMode: forms.authMode,
+			insecureSkipVerify: false,
+		};
+	}
+
+	function m365Payload() {
+		return {
+			client_id: forms.m365.clientId,
+			client_secret: forms.m365.clientSecret,
+			cloud: forms.m365.cloud,
+		};
+	}
+
+	function payloadFor(key: SourceKey): Record<string, unknown> {
+		if (key === 'imap') return imapPayload();
+		if (key === 'ews') return ewsPayload();
+		return m365Payload();
+	}
+
+	function draftFor(key: SourceKey): Record<string, unknown> {
+		if (key === 'imap') return { host: forms.imap.host, port: Number(forms.imap.port), ssl: forms.imap.ssl };
+		if (key === 'ews') {
+			return {
+				url: forms.ews.url,
+				domain: forms.ews.domain,
+				user: forms.ews.user,
+				password: forms.ews.password,
+				authMode: forms.authMode,
+			};
+		}
+		return { cloud: forms.m365.cloud, clientId: forms.m365.clientId, clientSecret: forms.m365.clientSecret };
+	}
+
+	function applySourceConfig(key: SourceKey, raw: Record<string, unknown>) {
+		if (key === 'imap') {
+			forms.imap.host = typeof raw.host === 'string' ? raw.host : '';
+			forms.imap.port = typeof raw.port === 'number' && Number.isFinite(raw.port) ? raw.port : 993;
+			// The backend normalizes legacy "ssl" to "tls" before persisting and
+			// returns "tls"; accept both so loading a saved config never downgrades
+			// it to plaintext on the next save/start.
+			forms.imap.ssl = raw.tls_mode === 'tls' || raw.tls_mode === 'ssl';
+		} else if (key === 'ews') {
+			forms.ews.url = typeof raw.serverURL === 'string' ? raw.serverURL : '';
+			const username = typeof raw.username === 'string' ? raw.username : '';
+			if (username.includes('\\')) {
+				const [domain, ...rest] = username.split('\\');
+				forms.ews.domain = domain;
+				forms.ews.user = rest.join('\\');
+			} else {
+				forms.ews.domain = '';
+				forms.ews.user = username;
+			}
+			// Secrets are redacted on GET and never bound back into editable state.
+			forms.authMode = raw.authMode === 'per_user' ? 'per_user' : 'impersonation';
+		} else {
+			forms.m365.clientId = typeof raw.client_id === 'string' ? raw.client_id : '';
+			forms.m365.tenantId = typeof raw.tenant_id === 'string' ? raw.tenant_id : '';
+			forms.m365.cloud = raw.cloud === 'china' ? 'china' : 'global';
+		}
+	}
+
+	/**
+	 * Read the saved configuration for one source. The response is interpreted
+	 * with the captured key, and is applied only while that key, its epoch, the
+	 * read token and the draft revision still match. A 404 is "confirmed not
+	 * configured"; every other failure stays a read error and never confirms a
+	 * value.
+	 */
+	async function loadSource(key: SourceKey = sourceKey) {
+		if (disposed) return;
+		const epoch = sourceEpoch;
+		const seq = ++sourceReadSeq;
+		sourceReadController?.abort();
+		const own = new AbortController();
+		sourceReadController = own;
+		const capturedDraft = digest(draftFor(key));
+		readStates[key] = { phase: 'loading', errorKey: null };
+		try {
+			const cfg = await deps.getSourceConfig(key, {
+				signal: own.signal,
+				stillCurrent: () =>
+					!own.signal.aborted && own === sourceReadController && epoch === sourceEpoch && key === sourceKey,
+			});
+			if (disposed || seq !== sourceReadSeq || epoch !== sourceEpoch || key !== sourceKey || own !== sourceReadController) {
+				return;
+			}
+			if (cfg === null || cfg === undefined) {
+				readStates[key] = { phase: 'empty', errorKey: null };
+				return;
+			}
+			if (typeof cfg !== 'object' || Array.isArray(cfg)) {
+				readStates[key] = { phase: 'error', errorKey: 'source.read_invalid' };
+				return;
+			}
+			if (digest(draftFor(key)) === capturedDraft) applySourceConfig(key, cfg as Record<string, unknown>);
+			readStates[key] = { phase: 'loaded', errorKey: null };
+		} catch (err) {
+			if (disposed || seq !== sourceReadSeq || epoch !== sourceEpoch || key !== sourceKey || own !== sourceReadController) {
+				return;
+			}
+			if (isAbortError(err)) return;
+			readStates[key] = { phase: 'error', errorKey: 'source.read_error' };
+		} finally {
+			if (sourceReadController === own) sourceReadController = null;
+		}
+	}
+
+	function switchSource(next: SourceKey) {
+		if (disposed || next === sourceKey) return;
+		sourceKey = next;
+		sourceEpoch += 1;
+		sourceReadController?.abort();
+		sourceReadController = null;
+		onContextChanged();
+		void loadSource(next);
+	}
+
+	// ── Save: per-source sequence + input revision ─────────────────────────
+	function receiptFor(key: SourceKey): SaveReceipt {
+		const receipt = saveReceipts[key];
+		if (receipt.phase === 'idle') return receipt;
+		// Any edit changes the payload revision, so the visible receipt belongs
+		// only to the exact input that produced it. A save still in flight for
+		// an older revision no longer disables the button for the new revision.
+		if (receipt.revision !== digest(payloadFor(key))) {
+			return { phase: 'idle', revision: null, errorKey: null, status: null };
+		}
+		return receipt;
+	}
+
+	async function saveSource(key: SourceKey = sourceKey) {
+		if (disposed) return;
+		let payload: Record<string, unknown>;
+		if (key === 'ews') {
+			if (!forms.ews.password.trim()) {
+				// Supersede any in-flight save for an older revision; its late
+				// response must not overwrite this local rejection.
+				saveSeq[key] += 1;
+				saveReceipts[key] = {
+					phase: 'rejected',
+					revision: digest(ewsPayload()),
+					errorKey: 'source.ews_password_required',
+					status: null,
+				};
+				return;
+			}
+			payload = ewsPayload();
+		} else if (key === 'imap') {
+			payload = imapPayload();
+		} else {
+			payload = m365Payload();
+		}
+		const revision = digest(payload);
+		// Duplicate clicks for the same revision produce exactly one request.
+		// A different revision (the user edited while the first request was in
+		// flight) starts a newer request; the older response is fenced by seq.
+		if (saveReceipts[key].phase === 'saving' && saveReceipts[key].revision === revision) return;
+		const seq = ++saveSeq[key];
+		saveReceipts[key] = { phase: 'saving', revision, errorKey: null, status: null };
+		try {
+			if (key === 'imap') await deps.saveImap(payload as { host: string; port: number; tls_mode: string });
+			else if (key === 'ews') {
+				await deps.saveEws(
+					payload as {
+						serverURL: string;
+						username: string;
+						password: string;
+						authMode: AuthMode;
+						insecureSkipVerify: boolean;
+					}
+				);
+			} else {
+				await deps.saveM365(payload as { client_id: string; client_secret: string; cloud: string });
+			}
+			if (disposed || seq !== saveSeq[key]) return;
+			saveReceipts[key] = { phase: 'saved', revision, errorKey: null, status: 200 };
+			if (readStates[key].phase !== 'loading') readStates[key] = { phase: 'loaded', errorKey: null };
+			// Keep the tenant id picked up by the OAuth consent callback fresh,
+			// but only for this source and only while the saved draft is intact.
+			if (key === 'm365' && key === sourceKey && !disposed) void loadSource('m365');
+		} catch (err) {
+			if (disposed || seq !== saveSeq[key]) return;
+			if (isAbortError(err)) return;
+			const status = statusOf(err);
+			const rejected = status !== null && status >= 400 && status < 500;
+			saveReceipts[key] = {
+				phase: rejected ? 'rejected' : 'unconfirmed',
+				revision,
+				errorKey: rejected ? 'source.rejected' : 'source.unconfirmed',
+				status,
+			};
+		}
+	}
+
+	// ── M365 disconnect / recheck ──────────────────────────────────────────
+	function clearM365Connection() {
+		forms.m365.tenantId = '';
+		forms.m365.clientId = '';
+		forms.m365.clientSecret = '';
+	}
+
+	function adoptM365Connection(raw: Record<string, unknown>) {
+		// 200 means the saved config still exists. Keep the last confirmed tenant
+		// if the payload omits it; only a confirmed 404/DELETE clears it.
+		if (typeof raw.client_id === 'string') forms.m365.clientId = raw.client_id;
+		if (typeof raw.tenant_id === 'string' && raw.tenant_id.length > 0) forms.m365.tenantId = raw.tenant_id;
+		if (raw.cloud === 'china' || raw.cloud === 'global') forms.m365.cloud = raw.cloud;
+	}
+
+	function disconnectBusy(): boolean {
+		return disconnect.phase === 'disconnecting' || disconnect.phase === 'rechecking';
+	}
+
+	async function disconnectM365() {
+		if (disposed || disconnectBusy()) return;
+		const seq = ++disconnectSeq;
+		disconnect = { phase: 'disconnecting', errorKey: null, status: null };
+		try {
+			await deps.deleteSource('m365');
+			if (disposed || seq !== disconnectSeq) return;
+			clearM365Connection();
+			disconnect = { phase: 'disconnected', errorKey: null, status: 204 };
+		} catch (err) {
+			if (disposed || seq !== disconnectSeq) return;
+			if (isAbortError(err)) return;
+			const status = statusOf(err);
+			const rejected = status !== null && status >= 400 && status < 500;
+			disconnect = {
+				phase: rejected ? 'failed' : 'unconfirmed',
+				errorKey: rejected ? 'disconnect.rejected' : 'disconnect.unconfirmed',
+				status,
+			};
+		}
+	}
+
+	async function recheckM365() {
+		if (disposed || disconnectBusy()) return;
+		const seq = ++disconnectSeq;
+		disconnect = { phase: 'rechecking', errorKey: null, status: null };
+		try {
+			const cfg = await deps.getSourceConfig('m365', {});
+			if (disposed || seq !== disconnectSeq) return;
+			if (cfg === null || cfg === undefined) {
+				clearM365Connection();
+				disconnect = { phase: 'disconnected', errorKey: null, status: 404 };
+				return;
+			}
+			if (typeof cfg !== 'object' || Array.isArray(cfg)) {
+				disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: null };
+				return;
+			}
+			adoptM365Connection(cfg as Record<string, unknown>);
+			disconnect = { phase: 'still_connected', errorKey: null, status: 200 };
+		} catch (err) {
+			if (disposed || seq !== disconnectSeq) return;
+			if (isAbortError(err)) return;
+			disconnect = { phase: 'failed', errorKey: 'disconnect.recheck_failed', status: statusOf(err) };
+		}
+	}
+
+	// ── Jobs read state ────────────────────────────────────────────────────
+	function jobsFailed(kind: string) {
+		jobsErrorKind = kind;
+		pollingPaused = true;
+		if (jobsLastSuccessAt === null) {
+			jobsPhase = 'error';
+			jobsUnavailable = null;
+		} else {
+			jobsPhase = 'stale';
+		}
+	}
+
+	function jobsUnavailableOrStale(status: number, error: unknown) {
+		const kind = status === 404 ? 'not_found' : 'unavailable';
+		jobsErrorKind = kind;
+		pollingPaused = true;
+		if (jobsLastSuccessAt === null) {
+			jobsUnavailable = error;
+			jobsPhase = 'unavailable';
+		} else {
+			jobsPhase = 'stale';
+		}
+	}
+
+	/**
+	 * Manual read/retry: supersedes any in-flight read (new seq + abort), so an
+	 * older response that still lands can never overwrite the newer result.
+	 * Returns 'loaded' only when a complete, valid list arrived (including the
+	 * confirmed empty list).
+	 */
+	async function refreshJobs(): Promise<'loaded' | 'failed' | 'ignored'> {
+		if (disposed) return 'ignored';
+		pollingPaused = false;
+		jobsController?.abort();
+		const own = new AbortController();
+		jobsController = own;
+		const seq = ++jobsSeq;
+		jobsBusy = true;
+		if (jobsLastSuccessAt === null) {
+			jobsPhase = 'loading';
+			jobsUnavailable = null;
+		}
+		try {
+			const res = await deps.readJobs({ signal: own.signal, allowStatuses: [404, 503] });
+			if (disposed || seq !== jobsSeq || jobsController !== own) return 'ignored';
+			if (res.status === 404 || res.status === 503) {
+				jobsUnavailableOrStale(res.status, createResponseStatusError(res));
+				return 'failed';
+			}
+			if (!res.ok) {
+				jobsFailed('server');
+				return 'failed';
+			}
+			let body: unknown;
+			try {
+				body = await res.json();
+			} catch {
+				body = undefined;
+			}
+			if (disposed || seq !== jobsSeq || jobsController !== own) return 'ignored';
+			const items = validateJobsPayload(body);
+			if (items === null) {
+				jobsFailed('malformed');
+				return 'failed';
+			}
+			jobsUnavailable = null;
+			jobs = items;
+			jobsLastSuccessAt = clock();
+			jobsErrorKind = null;
+			jobsPhase = items.length === 0 ? 'empty' : 'ready';
+			pollingPaused = false;
+			return 'loaded';
+		} catch (err) {
+			if (disposed || seq !== jobsSeq || jobsController !== own) return 'ignored';
+			if (isAbortError(err)) return 'ignored';
+			const status = statusOf(err);
+			if (status === 404 || status === 503) {
+				jobsUnavailableOrStale(status, err);
+			} else if (isUnavailableError(err)) {
+				jobsUnavailableOrStale(getUnavailableStatus(err) ?? 503, err);
+			} else {
+				jobsFailed(status !== null && status >= 400 ? 'server' : 'network');
+			}
+			return 'failed';
+		} finally {
+			if (jobsController === own) {
+				jobsController = null;
+				jobsBusy = false;
+			}
+		}
+	}
+
+	/** Poll tick: never overlaps, and stays quiet after a failure until Retry. */
+	async function pollJobs(): Promise<'loaded' | 'failed' | 'ignored'> {
+		if (disposed || pollingPaused || jobsBusy || jobsController !== null) return 'ignored';
+		return refreshJobs();
+	}
+
+	// ── Targets ────────────────────────────────────────────────────────────
+	function onContextChanged() {
+		if (disposed) return;
+		// An in-flight command decides at settle time whether its context still
+		// matches; never mutate that state early. A still-unconfirmed command is
+		// an explicit warning that must survive edits until the operator resolves it.
+		if (start.phase === 'submitting' || start.phase === 'unconfirmed') return;
+		start = idleStart();
+	}
+
+	function addTarget(entry: TargetEntry) {
+		if (disposed) return;
+		targets = [...targets, copyTargets([entry])[0]];
+		onContextChanged();
+	}
+
+	function addTargets(entries: TargetEntry[]) {
+		if (disposed) return;
+		targets = [...targets, ...copyTargets(entries)];
+		onContextChanged();
+	}
+
+	function removeTarget(index: number) {
+		if (disposed) return;
+		targets = targets.filter((_, i) => i !== index);
+		onContextChanged();
+	}
+
+	// ── Start command ──────────────────────────────────────────────────────
+	function startPayload(key: SourceKey, snapshot: TargetEntry[]): Record<string, unknown> {
+		const payload: Record<string, unknown> = {
+			source_type: key,
+			auth_mode: forms.authMode,
+			targets: snapshot.map((entry) => ({
+				source_email: entry.sourceEmail,
+				target_email: entry.targetEmail,
+				password: entry.password || '',
+			})),
+		};
+		if (key === 'imap') {
+			payload.imap_host = forms.imap.host;
+			payload.imap_port = forms.imap.port;
+			payload.imap_ssl = forms.imap.ssl;
+		} else if (key === 'ews') {
+			payload.ews_url = forms.ews.url;
+			payload.ews_username = `${forms.ews.domain}\\${forms.ews.user}`;
+			payload.ews_password = forms.ews.password;
+		}
+		return payload;
+	}
+
+	function startContextDigest(): string {
+		return digest({
+			key: sourceKey,
+			authMode: forms.authMode,
+			config: draftFor(sourceKey),
+			targets: targets.map((entry) => ({
+				sourceEmail: entry.sourceEmail,
+				targetEmail: entry.targetEmail,
+				password: entry.password ?? '',
+			})),
+		});
+	}
+
+	function discardLateStart() {
+		start = idleStart();
+		retryGate = lastAccepted?.partial ? 'partial' : 'none';
+		retryArmed = false;
+	}
+
+	async function startMigration() {
+		if (disposed || targets.length === 0 || start.phase === 'submitting') return;
+		if (retryGate !== 'none' && !retryArmed) return;
+		const key = sourceKey;
+		const snapshot = copyTargets(targets);
+		const contextDigest = startContextDigest();
+		const payload = startPayload(key, snapshot);
+		const seq = ++startSeq;
+		startController?.abort();
+		const own = new AbortController();
+		startController = own;
+		startKnownIds = jobs.map((job) => String(job.id));
+		retryGate = 'none';
+		retryArmed = false;
+		start = { ...idleStart(), phase: 'submitting', expected: snapshot.length };
+		const contextStillMatches = () => key === sourceKey && startContextDigest() === contextDigest;
+		let refreshAfter = false;
+		try {
+			let res: Response;
+			try {
+				res = await deps.startMigration(payload, own.signal);
+			} catch (err) {
+				if (disposed || seq !== startSeq || startController !== own) return;
+				if (isAbortError(err)) return;
+				if (!contextStillMatches()) {
+					discardLateStart();
+					return;
+				}
+				const status = statusOf(err);
+				if (status !== null && status >= 400 && status < 500) {
+					start = { ...idleStart(), phase: 'rejected', expected: snapshot.length, status, errorKey: 'start.rejected' };
+					retryGate = 'none';
+					retryArmed = false;
+				} else {
+					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status, errorKey: 'start.unconfirmed' };
+					retryGate = 'unconfirmed';
+					retryArmed = false;
+				}
+				return;
+			}
+			if (disposed || seq !== startSeq || startController !== own) return;
+			if (!contextStillMatches()) {
+				// The command was already sent and acknowledged, but its context is
+				// gone. Drop the receipt (new list/source must not inherit it) and
+				// still refresh the tasks so the accepted work becomes visible.
+				if (res.ok) refreshAfter = true;
+				discardLateStart();
+				if (refreshAfter) await refreshJobs();
+				return;
+			}
+			let body: unknown = undefined;
+			try {
+				body = await res.json();
+			} catch {
+				body = undefined;
+			}
+			if (disposed || seq !== startSeq || startController !== own) return;
+			const receipt = res.ok ? parseStartReceipt(body) : null;
+			if (receipt) {
+				const partial = receipt.ids.length !== snapshot.length;
+				lastAccepted = { ids: receipt.ids, expected: snapshot.length, partial };
+				start = {
+					...idleStart(),
+					phase: partial ? 'partial' : 'accepted',
+					expected: snapshot.length,
+					status: res.status,
+				};
+				if (partial) {
+					retryGate = 'partial';
+					retryArmed = false;
+				} else {
+					// Only a complete acknowledgement clears the submitted list.
+					targets = [];
+					deps.onAcceptedAll?.();
+				}
+				refreshAfter = true;
+			} else {
+				start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.receipt_invalid' };
+				retryGate = 'unconfirmed';
+				retryArmed = false;
+			}
+		} finally {
+			if (startController === own) startController = null;
+		}
+		if (refreshAfter && !disposed) await refreshJobs();
+	}
+
+	/**
+	 * T54-St3: only a GET refreshes the tasks and reports new job ids against the
+	 * snapshot taken at submit time. The list endpoint has no target-email field,
+	 * so this is a new-id reconciliation, not a claim that each job matches a row.
+	 */
+	async function checkTasks() {
+		if (disposed || start.phase !== 'unconfirmed' || checkingTasks) return;
+		checkingTasks = true;
+		try {
+			const outcome = await refreshJobs();
+			if (disposed || start.phase !== 'unconfirmed') return;
+			if (outcome === 'loaded') {
+				start.checked = true;
+				start.checkFailed = false;
+				start.foundIds = jobs.filter((job) => !startKnownIds.includes(String(job.id))).map((job) => String(job.id));
+			} else if (outcome === 'failed') {
+				start.checked = false;
+				start.checkFailed = true;
+			}
+		} finally {
+			checkingTasks = false;
+		}
+	}
+
+	function setRetryArmed(value: boolean) {
+		retryArmed = value;
+	}
+
+	function init() {
+		if (disposed) return;
+		void refreshJobs();
+		void loadSource(sourceKey);
+	}
+
+	function destroy() {
+		disposed = true;
+		jobsController?.abort();
+		sourceReadController?.abort();
+		startController?.abort();
+		jobsController = null;
+		sourceReadController = null;
+		startController = null;
+	}
+
+	return {
+		get sourceKey() {
+			return sourceKey;
+		},
+		get forms() {
+			return forms;
+		},
+		get sourceRead() {
+			return readStates[sourceKey];
+		},
+		receiptFor,
+		get saveReceipt() {
+			return receiptFor(sourceKey);
+		},
+		get disconnect() {
+			return disconnect;
+		},
+		get disconnectBusy() {
+			return disconnectBusy();
+		},
+		get m365Connected() {
+			return forms.m365.tenantId !== '';
+		},
+		get targets() {
+			return targets;
+		},
+		get jobs() {
+			return jobs;
+		},
+		get jobsPhase() {
+			return jobsPhase;
+		},
+		get jobsLastSuccessAt() {
+			return jobsLastSuccessAt;
+		},
+		get jobsErrorKind() {
+			return jobsErrorKind;
+		},
+		/** Monotonic read token; T55 batches snapshot it for reference. */
+		get jobsReadSeq() {
+			return jobsSeq;
+		},
+		get jobsBusy() {
+			return jobsBusy;
+		},
+		get unavailableError() {
+			return jobsUnavailable;
+		},
+		get start() {
+			return start;
+		},
+		get lastAccepted() {
+			return lastAccepted;
+		},
+		get retryGate() {
+			return retryGate;
+		},
+		get retryArmed() {
+			return retryArmed;
+		},
+		get checkingTasks() {
+			return checkingTasks;
+		},
+		get canStart() {
+			return targets.length > 0 && start.phase !== 'submitting' && (retryGate === 'none' || retryArmed);
+		},
+		init,
+		destroy,
+		switchSource,
+		loadSource,
+		saveSource,
+		disconnectM365,
+		recheckM365,
+		refreshJobs,
+		retryJobs: refreshJobs,
+		pollJobs,
+		addTarget,
+		addTargets,
+		removeTarget,
+		startMigration,
+		checkTasks,
+		setRetryArmed,
+	};
+}
+
+export type MigrationAdmin = ReturnType<typeof createMigrationAdmin>;

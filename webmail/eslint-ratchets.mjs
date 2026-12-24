@@ -876,12 +876,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/(mail)/migration/+page.svelte": {
-		"occurrences": [
-			"new Set(selectedJobs)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/(mail)/rules/+page.svelte": {
 		"occurrences": [
 			"new Set(toggling)"
