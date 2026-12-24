@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within, cleanup } from '@testing-library/svelte/svelte5';
 import { toasts, clearToasts } from '$lib/components/ui';
+import { t } from '$lib/i18n';
 import SignaturesPage from './+page.svelte';
 
 const SIGS = [
@@ -50,6 +51,71 @@ describe('Signatures settings card (Task 3)', () => {
 			const calls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls;
 			expect(calls.some(([u, i]) =>
 				u === '/api/settings/signatures' && i?.method === 'PUT')).toBe(true);
+		});
+	});
+
+	it('regenerates signature_html from edited text instead of sending the previous rich HTML (T35-5)', async () => {
+		const rich = [{
+			id: 7, alias_email: 'me@corp.test',
+			signature_html: '<p><strong>Old rich</strong> <em>legacy</em></p>',
+			signature_text: 'Old plain', default_for: 'new',
+		}];
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rich, text: async () => '' });
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		expect((screen.getByLabelText('Signature') as HTMLTextAreaElement).value).toBe('Old plain');
+		await fireEvent.input(screen.getByLabelText('Signature'), {
+			target: { value: 'Fresh & clear\nSecond line' },
+		});
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+
+		await waitFor(() => {
+			const put = fetchMock.mock.calls.find(([u, i]) =>
+				u === '/api/settings/signatures' && i?.method === 'PUT');
+			expect(put).toBeDefined();
+			const body = JSON.parse((put![1] as RequestInit).body as string);
+			expect(body.signature_text).toBe('Fresh & clear\nSecond line');
+			// The edited plain text is the source of truth: the PUT carries fresh,
+			// escaped HTML and none of the previous rich-text version.
+			expect(body.signature_html).toBe('<p>Fresh &amp; clear<br>Second line</p>');
+			expect(body.signature_html).not.toContain('Old rich');
+			expect(body.signature_html).not.toContain('legacy');
+			expect(body.signature_html).not.toContain('<strong>');
+			expect(body.signature_html).not.toContain('Old plain');
+		});
+	});
+
+	it('preserves stored rich signature_html when the signature text is unchanged (T35-5)', async () => {
+		const rich = [{
+			id: 8, alias_email: 'me@corp.test',
+			signature_html: '<p><strong>Keep format</strong></p>',
+			signature_text: 'Keep format', default_for: 'none',
+		}];
+		const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url === '/api/settings/signatures-list' && method === 'GET')
+				return Promise.resolve({ ok: true, status: 200, json: async () => rich, text: async () => '' });
+			return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		render(SignaturesPage);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		await fireEvent.click(screen.getByTestId('sig-save-btn'));
+		await waitFor(() => {
+			const put = fetchMock.mock.calls.find(([u, i]) =>
+				u === '/api/settings/signatures' && i?.method === 'PUT');
+			expect(put).toBeDefined();
+			const body = JSON.parse((put![1] as RequestInit).body as string);
+			expect(body.signature_text).toBe('Keep format');
+			expect(body.signature_html).toBe('<p><strong>Keep format</strong></p>');
 		});
 	});
 
@@ -187,5 +253,56 @@ describe('Signatures settings card — composable wiring (WP5)', () => {
 		await new Promise((r) => setTimeout(r, 0));
 		expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('signatures-list'))).toBe(false);
 		expect(container).toBeTruthy();
+	});
+
+	// ── T35-3: loading, failure and empty are three distinct, perceivable states ──
+
+	it('shows a visible loading status while the list read is pending, then the empty state', async () => {
+		let resolveList!: (value: Response) => void;
+		const listPending = new Promise<Response>((resolve) => { resolveList = resolve; });
+		vi.stubGlobal('fetch', vi.fn((url: string | URL) => {
+			if (String(url).includes('/.well-known/jmap')) {
+				return Promise.resolve({ ok: true, status: 200, json: async () => ({ capabilities: {} }), text: async () => '' } as Response);
+			}
+			return listPending;
+		}));
+		render(SignaturesPage);
+
+		const status = await screen.findByRole('status');
+		expect(status).toBeVisible();
+		expect(status).toHaveTextContent('Loading signatures');
+		expect(status).not.toHaveAttribute('aria-hidden', 'true');
+		expect(status.closest('[aria-hidden="true"]')).toBeNull();
+		expect(screen.queryByText(t('settings.signatures.empty'))).not.toBeInTheDocument();
+
+		resolveList({ ok: true, status: 200, json: async () => [], text: async () => '' } as Response);
+		await waitFor(() => expect(screen.getByText(t('settings.signatures.empty'))).toBeInTheDocument());
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+	});
+
+	it('keeps a load failure visible with retry and shows the empty state only after retry succeeds', async () => {
+		let listReads = 0;
+		vi.stubGlobal('fetch', vi.fn((url: string | URL) => {
+			if (String(url).includes('/.well-known/jmap')) {
+				return Promise.resolve({ ok: true, status: 200, json: async () => ({ capabilities: {} }), text: async () => '' } as Response);
+			}
+			listReads += 1;
+			if (listReads === 1) {
+				return Promise.resolve({ ok: false, status: 503, json: async () => ({}), text: async () => '' } as Response);
+			}
+			return Promise.resolve({ ok: true, status: 200, json: async () => [], text: async () => '' } as Response);
+		}));
+		render(SignaturesPage);
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Could not load signatures.');
+		expect(screen.queryByText(t('settings.signatures.empty'))).not.toBeInTheDocument();
+		expect(screen.queryByRole('status')).not.toBeInTheDocument();
+		expect(screen.getByTestId('sig-retry-btn')).toBeVisible();
+
+		await fireEvent.click(screen.getByTestId('sig-retry-btn'));
+		await waitFor(() => expect(screen.getByText(t('settings.signatures.empty'))).toBeInTheDocument());
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(listReads).toBe(2);
 	});
 });

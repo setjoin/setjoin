@@ -249,6 +249,47 @@ describe('Templates settings page', () => {
 		).toBeUndefined();
 	});
 
+	it('confirms saving a template with its name and action (T34-6)', async () => {
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Updated subject' },
+		});
+		emailTemplateSet.mockResolvedValueOnce({ ...TEMPLATES[0], subject: 'Updated subject' });
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+
+		await waitFor(() =>
+			expect(
+				toasts.find((item) => item.message === i18n.t('templates.saved', { name: 'Order confirmation' }))
+			).toBeDefined()
+		);
+		const saved = i18n.t('templates.saved', { name: 'Order confirmation' });
+		expect(saved).toContain('Order confirmation');
+		expect(saved).toMatch(/saved/i);
+		expect(toasts.find((item) => item.message === i18n.t('templates.title'))).toBeUndefined();
+	});
+
+	it('keeps the draft and names the template when saving fails (T34-6)', async () => {
+		emailTemplateSet.mockRejectedValueOnce(new Error('upstream detail'));
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Draft subject' },
+		});
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(i18n.t('templates.save_failed', { name: 'Order confirmation' }));
+		expect(alert).toHaveTextContent('Order confirmation');
+		expect(alert).not.toHaveTextContent('upstream detail');
+		expect(screen.getByTestId('tpl-save-btn')).toBeEnabled();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Order confirmation');
+		expect(screen.getByLabelText(i18n.t('templates.subject'))).toHaveValue('Draft subject');
+		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument();
+	});
+
 	it('asks before replacing a dirty draft with another template', async () => {
 		render(TemplatesPage);
 		const edit = await screen.findAllByRole('button', { name: i18n.t('templates.edit') });

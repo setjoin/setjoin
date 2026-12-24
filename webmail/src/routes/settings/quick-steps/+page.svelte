@@ -264,15 +264,15 @@
 				actions: editing.actions,
 			});
 			if (!draftId && (typeof savedId !== 'string' || !savedId.trim())) {
-				formError = t('quickSteps.save_failed');
+				formError = t('quickSteps.save_failed', { name });
 				return;
 			}
 			editing = null;
 			draftBaseline = '';
 			const refreshed = await refreshAfterChange();
-			if (refreshed) showToast(t('quickSteps.title'));
-		} catch (e) {
-			formError = e instanceof Error ? e.message : t('quickSteps.save_failed');
+			if (refreshed) showToast(t('quickSteps.saved', { name }));
+		} catch {
+			formError = t('quickSteps.save_failed', { name });
 		} finally {
 			saving = false;
 		}
@@ -301,9 +301,10 @@
 			await deleteQuickStep(target.id);
 			deleteTarget = null;
 			deleteTrigger = null;
-			await refreshAfterChange(target);
-		} catch (e) {
-			deleteError = e instanceof Error ? e.message : t('quickSteps.delete_failed');
+			const refreshed = await refreshAfterChange(target);
+			if (refreshed && !verifyTarget) showToast(t('quickSteps.deleted', { name: target.name }));
+		} catch {
+			deleteError = t('quickSteps.delete_failed', { name: target.name });
 		} finally {
 			deletingId = null;
 		}

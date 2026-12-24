@@ -230,6 +230,19 @@
 			&& !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(a.type));
 	}
 
+	// Why a stored rule stays read-only here. The wording stays user-facing:
+	// it explains the effect (editor cannot reproduce/change the program) and
+	// who can help instead of exposing internal action or condition names.
+	function readOnlyReason(r: UserRule): string {
+		if (canEdit(r)) return '';
+		if (canAuthorActions(r)) return t('rules.readOnlyReasonComplex');
+		// A disabled delivery rule also has a closed switch: say why it cannot
+		// be turned on here, not just why the program cannot be edited.
+		return r.enabled
+			? t('rules.readOnlyReasonDelivery')
+			: t('rules.readOnlyReasonDeliveryOff');
+	}
+
 	// apply_rules skips a whole forwarding rule. For other stored programs
 	// apply_action suppresses only the individual send-time actions on a sweep.
 	function sweepActions(r: UserRule): RuleReplayInput['actions'] {
@@ -666,12 +679,17 @@
 		<div class="sj-rules-list">
 			{#each rules as r (r.id)}
 				{@const actions = sweepActions(r)}
+				{@const readOnly = readOnlyReason(r)}
+				{@const reasonId = `rule-readonly-reason-${r.id}`}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
-						<Switch aria-label={r.name} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
+						<Switch aria-label={r.name} aria-describedby={readOnly ? reasonId : undefined} checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
 						<div class="sj-rules-item__body">
 							<span class="sj-rules-item__name">{r.name}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
+							{#if readOnly}
+								<p class="sj-rules-item__reason" id={reasonId}>{readOnly}</p>
+							{/if}
 						</div>
 						{#if r.conditions && actions.length}
 						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)} disabled={saving || applyBusy || !!applyDraft}>
@@ -683,7 +701,7 @@
 							<Icon name="Pencil" size={14} strokeWidth={1.75} />
 						</IconButton>
 						{:else}
-							<details><summary>{t('rules.actions')}</summary><pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre></details>
+							<details><summary>{t('rules.readOnlyDetails')}</summary><pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre></details>
 						{/if}
 						<IconButton label={t('rules.delete')} data-testid={`rule-delete-${r.id}`} variant="ghost" size="sm" onclick={(event) => requestDelete(r, event)} disabled={saving || applyBusy || !!applyDraft || !!deletePrompt}>
 							<Icon name="Trash2" size={14} strokeWidth={1.75} />
@@ -892,6 +910,14 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.sj-rules-item__reason {
+		margin: var(--space-1) 0 0;
+		font-size: var(--text-xs);
+		line-height: var(--leading-normal);
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
 	}
 
 	.sj-rules-entry {

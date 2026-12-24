@@ -1132,6 +1132,7 @@ const de: Record<string, string> = {
   "settings.signatures.defaultReply": "Antwort",
   "settings.signatures.empty":
     "Noch keine Signaturen. Erstellen Sie eine, um sie ausgehenden Mails hinzuzufügen.",
+  "settings.signatures.loading": "Signaturen werden geladen…",
   "settings.signatures.saved": "Signatur gespeichert",
   "settings.signatures.loadError": "Signaturen konnten nicht geladen werden.",
   "settings.signatures.saveError": "Signatur konnte nicht gespeichert werden.",
@@ -3363,7 +3364,9 @@ const de: Record<string, string> = {
   "quickSteps.empty":
     "Noch keine Quick Steps. Erstellen Sie einen, um mit einem Klick zu sortieren.",
   "quickSteps.save_failed":
-    "Quick Step konnte nicht gespeichert werden. Bitte erneut versuchen.",
+    "Der Quick Step „{name}“ konnte nicht gespeichert werden. Ihre Änderungen wurden nicht gespeichert; bitte erneut versuchen.",
+  "quickSteps.saved": "Quick Step „{name}“ gespeichert.",
+  "quickSteps.deleted": "Quick Step „{name}“ gelöscht.",
   "quickSteps.name_required": "Geben Sie dem Quick Step einen Namen.",
   "quickSteps.action_required": "Fügen Sie mindestens eine Aktion hinzu.",
 
@@ -3386,7 +3389,8 @@ const de: Record<string, string> = {
   "templates.empty":
     "Noch keine Vorlagen. Erstellen Sie eine, um sie beim Verfassen wiederzuverwenden.",
   "templates.save_failed":
-    "Vorlage konnte nicht gespeichert werden. Bitte erneut versuchen.",
+    "Die Vorlage „{name}“ konnte nicht gespeichert werden. Ihre Änderungen wurden nicht gespeichert; bitte erneut versuchen.",
+  "templates.saved": "Vorlage „{name}“ gespeichert.",
   "templates.name_required": "Geben Sie der Vorlage einen Namen.",
   "templates.insert": "Vorlage einfügen",
   "templates.none": "Noch keine Vorlagen.",
@@ -5366,7 +5370,7 @@ const de: Record<string, string> = {
 
   "quickSteps.action": "Aktion",
   "quickSteps.address_single": "Gib eine Empfängeradresse ein.",
-  "quickSteps.delete_failed": "Der Schnellschritt konnte nicht gelöscht werden.",
+  "quickSteps.delete_failed": "Der Quick Step „{name}“ konnte nicht gelöscht werden. Der Schritt bleibt in der Liste; bitte erneut versuchen.",
   "quickSteps.delete_title": "Schnellschritt löschen?",
   "quickSteps.delete_unconfirmed": "Das Löschen ist nicht bestätigt; der Schritt ist weiterhin aufgeführt:",
   "quickSteps.delete_warning": "Dies kann nicht rückgängig gemacht werden.",
@@ -5840,6 +5844,10 @@ const de: Record<string, string> = {
   "rules.deleteReasonDelivery": "Diese Regel enthält Weiterleitungs- oder Zustellaktionen und kann vom persönlichen Editor nach dem Löschen nicht wiederhergestellt werden.",
   "rules.deleteReasonLimits": "Diese Regel überschreitet die Schreibgrenzen des persönlichen Editors und kann nach dem Löschen nicht wiederhergestellt werden.",
   "rules.deleteReasonStored": "Das gespeicherte Programm dieser Regel kann vom persönlichen Editor nicht nachgebildet werden und kann nach dem Löschen nicht wiederhergestellt werden.",
+  "rules.readOnlyReasonDelivery": "Diese Regel enthält Weiterleitungs- oder Zustellaktionen, die dieser Editor nicht ändern kann. Die gespeicherten Bedingungen und Aktionen werden unten schreibgeschützt angezeigt; ein Administrator kann sie bearbeiten.",
+  "rules.readOnlyReasonDeliveryOff": "Diese Regel ist deaktiviert und kann in diesem Editor nicht aktiviert werden, weil sie Weiterleitungs- oder Zustellaktionen enthält. Die gespeicherten Bedingungen und Aktionen bleiben unten schreibgeschützt; ein Administrator kann sie bearbeiten oder die Regel wieder aktivieren.",
+  "rules.readOnlyReasonComplex": "Die gespeicherten Bedingungen oder Aktionen dieser Regel können mit diesem Editor nicht sicher nachgebildet werden; sie bleibt daher schreibgeschützt. Die gespeicherten Bedingungen und Aktionen werden zur Prüfung unten angezeigt.",
+  "rules.readOnlyDetails": "Gespeicherte Bedingungen und Aktionen",
   "rules.empty":
     "Noch keine Regeln. Erstellen Sie eine, um E-Mails automatisch zu sortieren.",
   "rules.loading": "Regeln werden geladen…",

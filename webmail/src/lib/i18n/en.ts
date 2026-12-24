@@ -1101,6 +1101,7 @@ const en: Record<string, string> = {
   "settings.signatures.defaultReply": "Reply",
   "settings.signatures.empty":
     "No signatures yet. Create one to add it to outgoing mail.",
+  "settings.signatures.loading": "Loading signatures…",
   "settings.signatures.saved": "Signature saved",
   "settings.signatures.loadError": "Could not load signatures.",
   "settings.signatures.saveError": "Could not save signature.",
@@ -3346,7 +3347,9 @@ const en: Record<string, string> = {
   "quickSteps.delete": "Delete",
   "quickSteps.empty":
     "No quick steps yet. Create one to triage in a single click.",
-  "quickSteps.save_failed": "Could not save the quick step. Try again.",
+  "quickSteps.save_failed": "Could not save quick step “{name}”. Your changes were not saved; try again.",
+  "quickSteps.saved": "Quick step “{name}” saved.",
+  "quickSteps.deleted": "Quick step “{name}” deleted.",
   "quickSteps.name_required": "Give the quick step a name.",
   "quickSteps.action_required": "Add at least one action.",
 
@@ -3367,7 +3370,8 @@ const en: Record<string, string> = {
   "templates.edit": "Edit",
   "templates.delete": "Delete",
   "templates.empty": "No templates yet. Create one to reuse in compose.",
-  "templates.save_failed": "Could not save the template. Try again.",
+  "templates.save_failed": "Could not save template “{name}”. Your changes were not saved; try again.",
+  "templates.saved": "Template “{name}” saved.",
   "templates.name_required": "Give the template a name.",
   "templates.insert": "Insert template",
   "templates.none": "No templates yet.",
@@ -5222,7 +5226,7 @@ const en: Record<string, string> = {
 
   "quickSteps.action": "Action",
   "quickSteps.address_single": "Enter one recipient address.",
-  "quickSteps.delete_failed": "Could not delete the quick step.",
+  "quickSteps.delete_failed": "Could not delete quick step “{name}”. The step is still listed; try again.",
   "quickSteps.delete_title": "Delete quick step?",
   "quickSteps.delete_unconfirmed": "Deletion is not confirmed; the step is still listed:",
   "quickSteps.delete_warning": "This cannot be undone.",
@@ -5686,6 +5690,10 @@ const en: Record<string, string> = {
   "rules.deleteReasonDelivery": "This rule includes forwarding or delivery actions, so the personal editor cannot recreate it after deletion.",
   "rules.deleteReasonLimits": "This rule is outside the personal editor’s write limits, so it cannot be recreated after deletion.",
   "rules.deleteReasonStored": "This rule’s stored program cannot be recreated by the personal editor, so it cannot be restored after deletion.",
+  "rules.readOnlyReasonDelivery": "This rule includes forwarding or delivery actions that this editor can’t change. Its stored conditions and actions are shown read-only below; an administrator can edit it.",
+  "rules.readOnlyReasonDeliveryOff": "This rule is off and can’t be turned on from this editor because it includes forwarding or delivery actions. Its stored conditions and actions stay read-only below; an administrator can edit or re-enable it.",
+  "rules.readOnlyReasonComplex": "This rule’s stored conditions or actions can’t be reproduced safely by this editor, so it stays read-only. Its stored conditions and actions are shown below for review.",
+  "rules.readOnlyDetails": "Stored conditions and actions",
   "rules.empty": "No rules yet. Create one to sort mail automatically.",
   "rules.loading": "Loading rules…",
   "rules.name": "Name",

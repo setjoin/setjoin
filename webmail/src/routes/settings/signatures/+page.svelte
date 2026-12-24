@@ -138,6 +138,8 @@
 		}
 		const current = editing.id !== 0 ? sigs.find((s) => s.id === editing?.id) : undefined;
 		const role = current?.default_for ?? editing.default_for;
+		// Edited text replaces the stored rich HTML (T35-5); only an untouched
+		// text keeps the previously formatted version.
 		const textChanged = editing.signature_text !== originalText;
 		const html = textChanged || !editing.signature_html
 			? plainTextToHTML(editing.signature_text)
@@ -250,7 +252,7 @@
 		{/snippet}
 		{#snippet children()}
 			{#if loading}
-				<span class="sj-sig-loading" aria-hidden="true"></span>
+				<p class="sj-sig-loading" role="status">{t('settings.signatures.loading')}</p>
 			{:else if sigsRes.error}
 				{#if proven}
 					<div class="sj-sig-read-error" role="alert">
@@ -357,7 +359,7 @@
 	.sj-sig-id { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-secondary); }
 	.sj-sig-preview { flex: 1; min-width: 0; font-size: var(--text-sm); color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.sj-sig-flag { display: inline-flex; align-items: center; gap: var(--space-1); min-height: var(--touch-target-min); padding: 0 var(--space-1); font-size: var(--text-xs); color: var(--text-secondary); }
-	.sj-sig-loading { display: block; min-height: var(--space-6); }
+	.sj-sig-loading { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
 	.sj-sig-empty { font-size: var(--text-sm); color: var(--text-secondary); margin: 0; }
 	.sj-sig-editor { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border-subtle); padding-top: var(--space-4); }
 	.sj-sig-editor-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }

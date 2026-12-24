@@ -791,4 +791,49 @@ describe('i18n framework', () => {
 			expect(t('presence.offline')).toBe('Offline');
 		});
 	});
+
+	describe('#905 visible feedback keys (T34-6/T35-2/T35-3)', () => {
+		const namedKeys = [
+			'quickSteps.saved',
+			'quickSteps.deleted',
+			'quickSteps.save_failed',
+			'quickSteps.delete_failed',
+			'templates.saved',
+			'templates.save_failed',
+			'templates.delete_failed',
+			'templates.deleted',
+		];
+		const plainKeys = [
+			'settings.signatures.loading',
+			'rules.readOnlyReasonDelivery',
+			'rules.readOnlyReasonDeliveryOff',
+			'rules.readOnlyReasonComplex',
+			'rules.readOnlyDetails',
+		];
+
+		it('interpolates the record name in every feedback locale without leaving a placeholder', () => {
+			for (const l of ['en', 'zh', 'de'] as const) {
+				setLocale(l);
+				for (const k of namedKeys) {
+					const val = t(k, { name: 'Nebula 42' });
+					expect(val, `${l}:${k}`).not.toBe(k);
+					expect(val, `${l}:${k}`).toContain('Nebula 42');
+					expect(val, `${l}:${k}`).not.toContain('{name}');
+				}
+			}
+			setLocale('en');
+		});
+
+		it('ships non-empty loading and read-only reason copy in every locale', () => {
+			for (const l of ['en', 'zh', 'de'] as const) {
+				setLocale(l);
+				for (const k of plainKeys) {
+					const val = t(k);
+					expect(val, `${l}:${k}`).not.toBe(k);
+					expect(val.trim().length, `${l}:${k}`).toBeGreaterThan(0);
+				}
+			}
+			setLocale('en');
+		});
+	});
 });

@@ -98,6 +98,10 @@ describe('/settings/rules', () => {
 		await screen.findByText(sampleRule.name);
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).not.toBeInTheDocument();
+		const forwardSwitch = screen.getByRole('switch', { name: sampleRule.name });
+		const enabledReason = document.getElementById(forwardSwitch.getAttribute('aria-describedby') ?? '');
+		expect(enabledReason).not.toBeNull();
+		expect(enabledReason).toHaveTextContent(t('rules.readOnlyReasonDelivery'));
 		await fireEvent.click(screen.getByRole('switch'));
 		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));
 
@@ -537,5 +541,85 @@ describe('/settings/rules', () => {
 		};
 		await waitFor(() => expect(api.updateRule).toHaveBeenCalledExactlyOnceWith(71, expectedInput));
 		await waitFor(() => expect(toasts.find((item) => item.message === 'Rule saved')).toBeDefined());
+	});
+
+	// ── T35-2: rule switches name their rule + state; read-only rules explain why ──
+
+	it('names each rule switch by its rule and exposes the current enabled state (T35-2)', async () => {
+		api.listRules.mockResolvedValue([
+			{ ...sampleRule, id: 7, name: 'Archive receipts', enabled: true },
+			{ ...sampleRule, id: 8, name: 'Flag invoices', enabled: false, actions: [{ type: 'flag' }] },
+		]);
+		render(RulesPage);
+
+		const archive = await screen.findByRole('switch', { name: 'Archive receipts' });
+		const flag = screen.getByRole('switch', { name: 'Flag invoices' });
+		expect(archive).not.toBe(flag);
+		expect(archive).toHaveAttribute('aria-checked', 'true');
+		expect(flag).toHaveAttribute('aria-checked', 'false');
+		expect(archive).toBeEnabled();
+		expect(flag).toBeEnabled();
+	});
+
+	it('explains why a disabled forwarding rule cannot be enabled and keeps its raw program readable (T35-2)', async () => {
+		const forwardRule = {
+			...sampleRule,
+			id: 41,
+			name: 'Forward invoices',
+			enabled: false,
+			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }],
+		};
+		api.listRules.mockResolvedValue([forwardRule]);
+		render(RulesPage);
+
+		const sw = await screen.findByRole('switch', { name: 'Forward invoices' });
+		expect(sw).toBeDisabled();
+		expect(sw).toHaveAttribute('aria-checked', 'false');
+		const describedBy = sw.getAttribute('aria-describedby');
+		expect(describedBy).toBeTruthy();
+		const reason = document.getElementById(describedBy!);
+		expect(reason).not.toBeNull();
+		expect(reason).toBeVisible();
+		expect(reason).toHaveTextContent(t('rules.readOnlyReasonDeliveryOff'));
+		expect(reason).toHaveTextContent(/turned on/i);
+		expect(reason).toHaveTextContent(/delivery actions/i);
+		expect(reason).toHaveTextContent(/administrator/i);
+		// User-facing copy must not leak internal action/condition classification.
+		expect(reason).not.toHaveTextContent(/forward_to|add_header|redirect|bcc|canAuthorActions/);
+
+		// The stored program stays inspectable as raw read-only text.
+		const details = screen.getByText(t('rules.readOnlyDetails')).closest('details');
+		expect(details).not.toBeNull();
+		expect(details).not.toHaveAttribute('open');
+		expect(details).toHaveTextContent('"type": "forward_to"');
+		expect(details).toHaveTextContent('"address": "desk@internal"');
+		expect(details?.querySelector('pre')).not.toBeNull();
+
+		// Clicking the permanently disabled switch must not attempt an update.
+		await fireEvent.click(sw);
+		expect(api.updateRule).not.toHaveBeenCalled();
+	});
+
+	it('explains why a nested rule is read-only while keeping its stored program inspectable (T35-2)', async () => {
+		const conditions = [{ operator: 'OR', conditions: sampleRule.conditions }];
+		api.listRules.mockResolvedValue([{ ...sampleRule, id: 42, name: 'Nested rule', conditions }]);
+		render(RulesPage);
+
+		const sw = await screen.findByRole('switch', { name: 'Nested rule' });
+		expect(sw).toBeEnabled();
+		const describedBy = sw.getAttribute('aria-describedby');
+		expect(describedBy).toBeTruthy();
+		const reason = document.getElementById(describedBy!);
+		expect(reason).not.toBeNull();
+		expect(reason).toBeVisible();
+		expect(reason).toHaveTextContent(t('rules.readOnlyReasonComplex'));
+		expect(reason).not.toHaveTextContent(/operator|canEdit|unknown/i);
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+
+		const details = screen.getByText(t('rules.readOnlyDetails')).closest('details');
+		expect(details).not.toBeNull();
+		expect(details).toHaveTextContent('"operator": "OR"');
+		expect(details).toHaveTextContent('"field": "subject"');
+		expect(details?.querySelector('pre')).not.toBeNull();
 	});
 });

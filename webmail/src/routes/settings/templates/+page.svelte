@@ -215,13 +215,13 @@
 				applySavedRow(createdRow, payload.name);
 			}
 			await load();
-			showToast(t('templates.title'));
-		} catch (e) {
+			showToast(t('templates.saved', { name: payload.name }));
+		} catch {
 			if (disposed) return;
 			if (editorEpoch === epoch) {
-				formError = e instanceof Error ? e.message : t('templates.save_failed');
+				formError = t('templates.save_failed', { name: payload.name });
 			} else {
-				showToast(t('templates.save_failed'));
+				showToast(t('templates.save_failed', { name: payload.name }));
 			}
 		} finally {
 			saving = false;

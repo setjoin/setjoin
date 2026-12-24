@@ -56,6 +56,39 @@ describe('Quick Steps settings page (A2)', () => {
 		});
 	});
 
+	it('confirms a saved quick step with its name and action (T34-6)', async () => {
+		render(QuickStepsPage);
+		await waitFor(() => screen.getByTestId('qs-new-btn'));
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Archive it' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+
+		await waitFor(() =>
+			expect(toasts.find((item) => item.message === t('quickSteps.saved', { name: 'Archive it' }))).toBeDefined()
+		);
+		const saved = t('quickSteps.saved', { name: 'Archive it' });
+		expect(saved).toContain('Archive it');
+		expect(saved).toMatch(/saved/i);
+		expect(toasts.find((item) => item.message === t('quickSteps.title'))).toBeUndefined();
+	});
+
+	it('keeps the draft and names the quick step when saving fails (T34-6)', async () => {
+		saveQuickStep.mockRejectedValueOnce(new Error('upstream detail'));
+		render(QuickStepsPage);
+		await waitFor(() => screen.getByTestId('qs-new-btn'));
+		await fireEvent.click(screen.getByTestId('qs-new-btn'));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Broken save' } });
+		await fireEvent.click(screen.getByTestId('qs-save-btn'));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(t('quickSteps.save_failed', { name: 'Broken save' }));
+		expect(alert).toHaveTextContent('Broken save');
+		expect(alert).not.toHaveTextContent('upstream detail');
+		expect(screen.getByLabelText('Name')).toHaveValue('Broken save');
+		expect(screen.getByTestId('qs-save-btn')).toBeEnabled();
+		expect(screen.queryByText('Broken save', { selector: '.sj-qs-name' })).not.toBeInTheDocument();
+	});
+
 	it('blocks save when the name is empty', async () => {
 		render(QuickStepsPage);
 		await waitFor(() => screen.getByTestId('qs-new-btn'));
@@ -74,6 +107,46 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(deleteQuickStep).not.toHaveBeenCalled();
 		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
 		await waitFor(() => expect(deleteQuickStep).toHaveBeenCalledWith('2'));
+	});
+
+	it('confirms a deleted quick step with its name and action (T34-6)', async () => {
+		listQuickSteps
+			.mockResolvedValueOnce(STEPS.map((s) => ({ ...s })))
+			.mockResolvedValueOnce([{ ...STEPS[0] }]);
+		render(QuickStepsPage);
+		const trigger = await screen.findByTestId('qs-delete-2');
+		await fireEvent.click(trigger);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+
+		await waitFor(() =>
+			expect(toasts.find((item) => item.message === t('quickSteps.deleted', { name: 'To team' }))).toBeDefined()
+		);
+		const deleted = t('quickSteps.deleted', { name: 'To team' });
+		expect(deleted).toContain('To team');
+		expect(deleted).toMatch(/deleted/i);
+		expect(screen.queryByText('To team')).not.toBeInTheDocument();
+		expect(screen.getByText('File receipt')).toBeInTheDocument();
+	});
+
+	it('keeps the row and names the quick step when deletion fails (T34-6)', async () => {
+		deleteQuickStep.mockRejectedValueOnce(new Error('upstream detail'));
+		render(QuickStepsPage);
+		const trigger = await screen.findByTestId('qs-delete-2');
+		await fireEvent.click(trigger);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /delete|remove/i }));
+
+		const alert = await within(dialog).findByRole('alert');
+		expect(alert).toHaveTextContent(t('quickSteps.delete_failed', { name: 'To team' }));
+		expect(alert).toHaveTextContent('To team');
+		expect(alert).not.toHaveTextContent('upstream detail');
+		expect(screen.getByRole('dialog')).toContainElement(alert);
+		expect(screen.getByText('To team')).toBeInTheDocument();
+		expect(screen.getByText('File receipt')).toBeInTheDocument();
+		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
+		expect(listQuickSteps).toHaveBeenCalledTimes(1);
+		expect(screen.getByTestId('qs-delete-2')).toBeEnabled();
 	});
 
 	it('does not delete on cancel or focus movement and returns focus', async () => {
@@ -119,7 +192,7 @@ describe('Quick Steps settings page (A2)', () => {
 		expect(screen.getByText('File receipt')).toBeInTheDocument();
 		expect(screen.getByText('To team')).toBeInTheDocument();
 		expect(screen.queryByText(t('quickSteps.empty'))).not.toBeInTheDocument();
-		expect(toasts.find((item) => item.message === t('quickSteps.title'))).toBeUndefined();
+		expect(toasts.find((item) => item.message === t('quickSteps.saved', { name: 'Archive it' }))).toBeUndefined();
 
 		listQuickSteps.mockResolvedValueOnce([
 			...STEPS.map((s) => ({ ...s })),
