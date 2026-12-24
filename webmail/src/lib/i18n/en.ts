@@ -39,6 +39,8 @@ const en: Record<string, string> = {
     "Your session expired. Sign in again to continue.",
   "login.return_to_invalid":
     "This link cannot be reopened automatically. Sign in, then reopen the original link from your agent.",
+  "login.sso_return_unavailable":
+    "Browser storage is unavailable, so single sign-on cannot preserve this return link. Sign in with your password instead, or reopen the original link from your agent.",
 
   // ── Guest invitation acceptance ──
   "guest_accept.page_title": "Accept guest invitation · setjoin",
@@ -5727,6 +5729,9 @@ const en: Record<string, string> = {
   "sharing.mail_section": "Who can see my mail",
   "sharing.only_you": "Only you can see this",
   "sharing.revoke": "Remove access",
+  "sharing.revoke_aria":
+    "Remove access — {delegate} — {permission} — mailbox {mailbox}",
+  "sharing.my_mailbox": "My mailbox",
   "sharing.revoked_announce": "Access removed",
   "sharing.default_banner":
     "{audience} can see your calendar ({level}) by default — change this in Calendar sharing",

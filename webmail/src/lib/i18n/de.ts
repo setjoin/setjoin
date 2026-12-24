@@ -37,6 +37,8 @@ const de: Record<string, string> = {
     "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.",
   "login.return_to_invalid":
     "Dieser Link kann nicht automatisch erneut geöffnet werden. Melden Sie sich an und öffnen Sie anschließend den ursprünglichen Link Ihres Agenten erneut.",
+  "login.sso_return_unavailable":
+    "Der Browserspeicher ist nicht verfügbar, daher kann die Anmeldung per Single Sign-On diesen Rücksprunglink nicht speichern. Melden Sie sich stattdessen mit Ihrem Passwort an oder öffnen Sie den ursprünglichen Link Ihres Agenten erneut.",
 
   // ── Gast-Einladung annehmen ──
   "guest_accept.page_title": "Gast-Einladung annehmen · setjoin",
@@ -5884,6 +5886,9 @@ const de: Record<string, string> = {
   "sharing.mail_section": "Wer meine E-Mails sehen kann",
   "sharing.only_you": "Nur Sie können das sehen",
   "sharing.revoke": "Zugriff entfernen",
+  "sharing.revoke_aria":
+    "Zugriff entfernen — {delegate} — {permission} — Postfach {mailbox}",
+  "sharing.my_mailbox": "Mein Postfach",
   "sharing.revoked_announce": "Zugriff entfernt",
   "sharing.default_banner":
     "{audience} kann Ihren Kalender standardmäßig sehen ({level}) — ändern Sie dies in der Kalenderfreigabe",

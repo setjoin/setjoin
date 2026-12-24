@@ -506,6 +506,24 @@ describe('Auth guard', () => {
 		);
 	});
 
+	it.each([
+		['an oversized confirmation id', `/agent/confirm/${'a'.repeat(129)}`, ''],
+		['an oversized OAuth query', '/agent/oauth/authorize', `client_id=test&state=${'a'.repeat(5000)}`],
+		['an encoded path traversal', '/agent/confirm/%2e%2e', ''],
+	])(
+		'redirects %s to the login page with an invalid-return notice instead of silently dropping it',
+		async (_label, pathname, search) => {
+			setPathname(pathname);
+			setSearch(search);
+			setUnauthenticated();
+			render(Layout);
+
+			await vi.runAllTimersAsync().catch(() => {});
+			expect(mockGoto).toHaveBeenCalledWith('/?returnInvalid=1');
+			expect(mockGoto).not.toHaveBeenCalledWith('/');
+		},
+	);
+
 	it('does NOT redirect when unauthenticated and pathname is "/setup"', async () => {
 		setPathname('/setup');
 		setUnauthenticated();

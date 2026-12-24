@@ -55,21 +55,21 @@
 
 	interface PersistedUiState {
 		tab: TabId;
-		grantsQuery: string;
-		grantsStatus: GrantsStatus;
+		appliedGrantsQuery: string;
+		appliedGrantsStatus: GrantsStatus;
 		grantsOffset: number;
-		auditQueryText: string;
-		auditOutcome: string;
+		appliedAuditQuery: string;
+		appliedAuditOutcome: string;
 		auditOffset: number;
 	}
 
 	const DEFAULT_UI_STATE: PersistedUiState = {
 		tab: 'overview',
-		grantsQuery: '',
-		grantsStatus: 'active',
+		appliedGrantsQuery: '',
+		appliedGrantsStatus: 'active',
 		grantsOffset: 0,
-		auditQueryText: '',
-		auditOutcome: '',
+		appliedAuditQuery: '',
+		appliedAuditOutcome: '',
 		auditOffset: 0,
 	};
 
@@ -95,19 +95,19 @@
 				return { ...DEFAULT_UI_STATE };
 			}
 			if (
-				typeof obj.grantsQuery !== 'string' ||
-				typeof obj.auditQueryText !== 'string' ||
-				typeof obj.auditOutcome !== 'string'
+				typeof obj.appliedGrantsQuery !== 'string' ||
+				typeof obj.appliedAuditQuery !== 'string' ||
+				typeof obj.appliedAuditOutcome !== 'string'
 			) {
 				return { ...DEFAULT_UI_STATE };
 			}
 			if (
-				typeof obj.grantsStatus !== 'string' ||
-				!GRANTS_STATUSES.includes(obj.grantsStatus as GrantsStatus)
+				typeof obj.appliedGrantsStatus !== 'string' ||
+				!GRANTS_STATUSES.includes(obj.appliedGrantsStatus as GrantsStatus)
 			) {
 				return { ...DEFAULT_UI_STATE };
 			}
-			if (!(AUDIT_OUTCOMES as readonly string[]).includes(obj.auditOutcome)) {
+			if (!(AUDIT_OUTCOMES as readonly string[]).includes(obj.appliedAuditOutcome)) {
 				return { ...DEFAULT_UI_STATE };
 			}
 			if (
@@ -126,11 +126,11 @@
 			}
 			return {
 				tab: obj.tab,
-				grantsQuery: obj.grantsQuery,
-				grantsStatus: obj.grantsStatus as GrantsStatus,
+				appliedGrantsQuery: obj.appliedGrantsQuery,
+				appliedGrantsStatus: obj.appliedGrantsStatus as GrantsStatus,
 				grantsOffset: obj.grantsOffset,
-				auditQueryText: obj.auditQueryText,
-				auditOutcome: obj.auditOutcome,
+				appliedAuditQuery: obj.appliedAuditQuery,
+				appliedAuditOutcome: obj.appliedAuditOutcome,
 				auditOffset: obj.auditOffset,
 			};
 		} catch {
@@ -235,8 +235,8 @@
 	// Applied filters produce the currently displayed page; live draft inputs
 	// only take effect on Refresh/Apply so Prev/Next never mix filters with an
 	// offset from the previous query.
-	let appliedGrantsQuery = '';
-	let appliedGrantsStatus: GrantsStatus = 'active';
+	let appliedGrantsQuery = $state('');
+	let appliedGrantsStatus = $state<GrantsStatus>('active');
 	let grantsRequestGeneration = 0;
 	let revokeGrantTarget = $state<AdminAgentGrantItem | null>(null);
 	let revokeGrantBusy = $state(false);
@@ -250,8 +250,8 @@
 	let auditQueryText = $state('');
 	let auditOutcome = $state('');
 	let auditOffset = $state(0);
-	let appliedAuditQuery = '';
-	let appliedAuditOutcome = '';
+	let appliedAuditQuery = $state('');
+	let appliedAuditOutcome = $state('');
 	let auditRequestGeneration = 0;
 	let auditExportReason = $state('');
 	let auditExportError = $state('');
@@ -747,11 +747,11 @@
 		if (!uiStateReady) return;
 		savePersistedUiState({
 			tab: activeTab,
-			grantsQuery,
-			grantsStatus,
+			appliedGrantsQuery,
+			appliedGrantsStatus,
 			grantsOffset,
-			auditQueryText,
-			auditOutcome,
+			appliedAuditQuery,
+			appliedAuditOutcome,
 			auditOffset,
 		});
 	});
@@ -759,16 +759,16 @@
 	onMount(() => {
 		const restored = loadPersistedUiState();
 		activeTab = restored.tab;
-		grantsQuery = restored.grantsQuery;
-		grantsStatus = restored.grantsStatus;
+		grantsQuery = restored.appliedGrantsQuery;
+		grantsStatus = restored.appliedGrantsStatus;
 		grantsOffset = restored.grantsOffset;
-		auditQueryText = restored.auditQueryText;
-		auditOutcome = restored.auditOutcome;
+		auditQueryText = restored.appliedAuditQuery;
+		auditOutcome = restored.appliedAuditOutcome;
 		auditOffset = restored.auditOffset;
-		appliedGrantsQuery = restored.grantsQuery.trim();
-		appliedGrantsStatus = restored.grantsStatus;
-		appliedAuditQuery = restored.auditQueryText.trim();
-		appliedAuditOutcome = restored.auditOutcome;
+		appliedGrantsQuery = restored.appliedGrantsQuery;
+		appliedGrantsStatus = restored.appliedGrantsStatus;
+		appliedAuditQuery = restored.appliedAuditQuery;
+		appliedAuditOutcome = restored.appliedAuditOutcome;
 		if (activeTab === 'grants' && !canViewGrants) activeTab = 'overview';
 		if (activeTab === 'audit' && !canViewAudit) activeTab = 'overview';
 		if (!canViewOverview) activeTab = 'overview';

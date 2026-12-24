@@ -11,6 +11,8 @@
 
 <script lang="ts">
 	import { Dialog, Button, Input, Select, showToast } from '$lib/components/ui';
+	import { user } from '$lib/stores/auth';
+	import { jmapSession } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
 	import {
 		getSharingOverview,
@@ -42,6 +44,9 @@
 	let busy = $state(false);
 	let actionError = $state('');
 	let announce = $state('');
+	let mailboxLabel = $derived(
+		$user?.email?.trim() || $jmapSession?.username?.trim() || ''
+	);
 
 	$effect(() => {
 		if (open) void refresh();
@@ -73,6 +78,18 @@
 		const key = `sharing.perm_help.${permission}`;
 		const translated = t(key);
 		return translated === key ? '' : translated;
+	}
+
+	function revokeDelegateLabel(d: SharingDelegate): string {
+		const permission = permissionLabel(d.permission);
+		if (mailboxLabel) {
+			return t('sharing.revoke_aria', {
+				delegate: d.email,
+				permission,
+				mailbox: mailboxLabel,
+			});
+		}
+		return [t('sharing.revoke'), d.email, permission, t('sharing.my_mailbox')].join(' — ');
 	}
 
 	async function add() {
@@ -141,7 +158,7 @@
 							variant="ghost"
 							size="sm"
 							disabled={busy}
-							aria-label={[t('sharing.revoke'), d.email, permissionLabel(d.permission)].join(' — ')}
+							aria-label={revokeDelegateLabel(d)}
 							onclick={() => revoke(d)}
 						>
 							{t('sharing.revoke')}

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { user } from '$lib/stores/auth';
 import ShareMailboxDialog from './ShareMailboxDialog.svelte';
 
 const getSharingOverview = vi.fn();
@@ -25,6 +26,7 @@ const OVERVIEW = {
 describe('ShareMailboxDialog', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		user.set({ email: 'alice@example.test', isAdmin: false, hasMailbox: true });
 		getSharingOverview.mockResolvedValue(OVERVIEW);
 	});
 
@@ -76,7 +78,7 @@ describe('ShareMailboxDialog', () => {
 		await waitFor(() => expect(revokeDelegate).toHaveBeenCalledWith(2));
 	});
 
-	it('names each revoke control for the delegate it removes', async () => {
+	it('names each revoke control for the delegate, permission, and affected mailbox it removes', async () => {
 		getSharingOverview.mockResolvedValue({
 			...OVERVIEW,
 			delegates: [
@@ -88,10 +90,14 @@ describe('ShareMailboxDialog', () => {
 		await waitFor(() => expect(screen.getByText('dave@test.local')).toBeTruthy());
 
 		expect(
-			screen.getByRole('button', { name: /remove access — bob@test[.]local — send on behalf/i })
+			screen.getByRole('button', {
+				name: /remove access — bob@test[.]local — send on behalf — mailbox alice@example[.]test/i,
+			})
 		).toBeTruthy();
 		expect(
-			screen.getByRole('button', { name: /remove access — dave@test[.]local — read/i })
+			screen.getByRole('button', {
+				name: /remove access — dave@test[.]local — read — mailbox alice@example[.]test/i,
+			})
 		).toBeTruthy();
 		expect(revokeDelegate).not.toHaveBeenCalled();
 	});

@@ -33,6 +33,7 @@ const zh: Record<string, string> = {
   "login.error.must_change_password": "请先修改密码再继续",
   "login.session_expired_notice": "您的会话已过期，请重新登录以继续。",
   "login.return_to_invalid": "无法自动重新打开此链接。请登录后重新打开代理提供的原始链接。",
+  "login.sso_return_unavailable": "浏览器存储不可用，因此单点登录无法保留此返回链接。请改用密码登录，或完成登录后重新打开代理提供的原始链接。",
 
   // ── 来宾邀请接受 ──
   "guest_accept.page_title": "接受来宾邀请 · setjoin",
@@ -5459,6 +5460,8 @@ const zh: Record<string, string> = {
   "sharing.mail_section": "谁可以查看我的邮件",
   "sharing.only_you": "只有您可以查看",
   "sharing.revoke": "移除访问权限",
+  "sharing.revoke_aria": "移除访问权限 — {delegate} — {permission} — 邮箱 {mailbox}",
+  "sharing.my_mailbox": "我的邮箱",
   "sharing.revoked_announce": "访问权限已移除",
   "sharing.default_banner":
     "{audience}默认可以查看您的日历（{level}）— 可在日历共享中更改",

@@ -965,6 +965,28 @@ describe('Login Page — 401 session_expired notice & OIDC continuation guard (A
 		expect(document.body.textContent).not.toContain('evil.example');
 	});
 
+	it('explains how to reopen the original link when the layout sends returnInvalid=1', () => {
+		mockPage.url.searchParams = new URLSearchParams('returnInvalid=1');
+		const { unmount } = render(LoginPage);
+		expect(screen.getByTestId('login-return-to-invalid')).toHaveTextContent(
+			/reopen the original link/i,
+		);
+		unmount();
+
+		setLocale('de');
+		const deView = render(LoginPage);
+		expect(screen.getByTestId('login-return-to-invalid')).toHaveTextContent(
+			/ursprünglichen Link/i,
+		);
+		deView.unmount();
+
+		setLocale('zh');
+		render(LoginPage);
+		expect(screen.getByTestId('login-return-to-invalid')).toHaveTextContent(
+			/重新打开代理提供的原始链接/,
+		);
+	});
+
 	it('keeps the OIDC return_to continuation bounded when a safe agent returnTo is present', async () => {
 		mockPage.url.searchParams = new URLSearchParams(
 			'returnTo=' + encodeURIComponent('/agent/confirm/11111111-1111-4111-8111-111111111111'),

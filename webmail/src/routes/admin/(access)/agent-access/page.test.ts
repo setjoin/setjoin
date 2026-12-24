@@ -251,11 +251,11 @@ function deferred<T>() {
 function persistedState(overrides: Record<string, unknown> = {}) {
 	return {
 		tab: 'overview',
-		grantsQuery: '',
-		grantsStatus: 'active',
+		appliedGrantsQuery: '',
+		appliedGrantsStatus: 'active',
 		grantsOffset: 0,
-		auditQueryText: '',
-		auditOutcome: '',
+		appliedAuditQuery: '',
+		appliedAuditOutcome: '',
 		auditOffset: 0,
 		...overrides,
 	};
@@ -1061,7 +1061,7 @@ describe('/admin/agent-access governance page', () => {
 		);
 	});
 
-	it('persists tab, filters, and offsets in sessionStorage and restores the saved slice on remount', async () => {
+	it('persists applied filters and offsets, ignores unapplied drafts, and restores them on remount', async () => {
 		mockPagedGrants();
 		mockPagedAudit();
 		const first = render(AgentAccessAdminPage);
@@ -1072,12 +1072,6 @@ describe('/admin/agent-access governance page', () => {
 		await waitFor(() => {
 			expect(first.container.querySelector('[data-agent-grant-row="grant-1"]')).toBeTruthy();
 		});
-		await fireEvent.click(
-			first.container.querySelector('[data-agent-grants-next]') as HTMLElement,
-		);
-		await waitFor(() => {
-			expect(first.container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
-		});
 		await fireEvent.input(
 			first.container.querySelector('[data-agent-grants-query]') as HTMLInputElement,
 			{ target: { value: 'alice' } },
@@ -1086,15 +1080,47 @@ describe('/admin/agent-access governance page', () => {
 			first.container.querySelector('[data-agent-grants-status]') as HTMLSelectElement,
 			{ target: { value: 'expired' } },
 		);
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-refresh]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(mocks.adminListAgentGrants).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					q: 'alice',
+					status: 'expired',
+					limit: GRANTS_PAGE_SIZE,
+					offset: 0,
+				}),
+			);
+		});
+		await fireEvent.click(
+			first.container.querySelector('[data-agent-grants-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(first.container.querySelector('[data-agent-grant-row="grant-51"]')).toBeTruthy();
+		});
+		// Editing a draft filter without applying it must not replace the persisted
+		// applied filters or move the saved slice on return.
+		await fireEvent.input(
+			first.container.querySelector('[data-agent-grants-query]') as HTMLInputElement,
+			{ target: { value: 'bob' } },
+		);
+		await fireEvent.change(
+			first.container.querySelector('[data-agent-grants-status]') as HTMLSelectElement,
+			{ target: { value: 'all' } },
+		);
 		await waitFor(() => {
 			const raw = sessionStorage.getItem(UI_STATE_KEY);
 			expect(raw).toBeTruthy();
-			expect(JSON.parse(raw!)).toMatchObject({
+			const saved = JSON.parse(raw!);
+			expect(saved).toMatchObject({
 				tab: 'grants',
-				grantsQuery: 'alice',
-				grantsStatus: 'expired',
+				appliedGrantsQuery: 'alice',
+				appliedGrantsStatus: 'expired',
 				grantsOffset: 50,
 			});
+			expect(saved).not.toHaveProperty('grantsQuery');
+			expect(saved).not.toHaveProperty('grantsStatus');
 		});
 		first.unmount();
 
@@ -1131,12 +1157,6 @@ describe('/admin/agent-access governance page', () => {
 		await waitFor(() => {
 			expect(second.container.querySelector('[data-agent-audit-row="aud-1"]')).toBeTruthy();
 		});
-		await fireEvent.click(
-			second.container.querySelector('[data-agent-audit-next]') as HTMLElement,
-		);
-		await waitFor(() => {
-			expect(second.container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
-		});
 		await fireEvent.input(
 			second.container.querySelector('[data-agent-audit-query]') as HTMLInputElement,
 			{ target: { value: 'mail' } },
@@ -1145,14 +1165,44 @@ describe('/admin/agent-access governance page', () => {
 			second.container.querySelector('[data-agent-audit-outcome]') as HTMLSelectElement,
 			{ target: { value: 'denied' } },
 		);
+		await fireEvent.click(
+			second.container.querySelector('[data-agent-audit-refresh]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(mocks.adminQueryAgentAudit).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					q: 'mail',
+					outcome: 'denied',
+					limit: AUDIT_PAGE_SIZE,
+					offset: 0,
+				}),
+			);
+		});
+		await fireEvent.click(
+			second.container.querySelector('[data-agent-audit-next]') as HTMLElement,
+		);
+		await waitFor(() => {
+			expect(second.container.querySelector('[data-agent-audit-row="aud-101"]')).toBeTruthy();
+		});
+		await fireEvent.input(
+			second.container.querySelector('[data-agent-audit-query]') as HTMLInputElement,
+			{ target: { value: 'other' } },
+		);
+		await fireEvent.change(
+			second.container.querySelector('[data-agent-audit-outcome]') as HTMLSelectElement,
+			{ target: { value: 'ok' } },
+		);
 		await waitFor(() => {
 			const raw = sessionStorage.getItem(UI_STATE_KEY);
-			expect(JSON.parse(raw!)).toMatchObject({
+			const saved = JSON.parse(raw!);
+			expect(saved).toMatchObject({
 				tab: 'audit',
-				auditQueryText: 'mail',
-				auditOutcome: 'denied',
+				appliedAuditQuery: 'mail',
+				appliedAuditOutcome: 'denied',
 				auditOffset: 100,
 			});
+			expect(saved).not.toHaveProperty('auditQueryText');
+			expect(saved).not.toHaveProperty('auditOutcome');
 		});
 		second.unmount();
 
@@ -1191,11 +1241,11 @@ describe('/admin/agent-access governance page', () => {
 			UI_STATE_KEY,
 			JSON.stringify({
 				tab: 'grants',
-				grantsQuery: 42,
-				grantsStatus: 'active',
+				appliedGrantsQuery: 42,
+				appliedGrantsStatus: 'active',
 				grantsOffset: 50,
-				auditQueryText: '',
-				auditOutcome: '',
+				appliedAuditQuery: '',
+				appliedAuditOutcome: '',
 				auditOffset: 0,
 			}),
 		);

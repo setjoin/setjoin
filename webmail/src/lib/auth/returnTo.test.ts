@@ -109,7 +109,20 @@ describe('oidcReturnToParam', () => {
 	it('only forwards the server-safe same-origin subset (ASCII, <=512 bytes)', () => {
 		expect(oidcReturnToParam('/agent/confirm/abc')).toBe('/agent/confirm/abc');
 		expect(oidcReturnToParam('https://evil.example')).toBeNull();
-		expect(oidcReturnToParam(`/agent/confirm/${'a'.repeat(520)}`)).toBeNull();
+	});
+
+	it('isolates the 512-byte OIDC bound from the 128-character confirmation id limit', () => {
+		const confirmId = 'a'.repeat(128);
+		const prefix = `/agent/confirm/${confirmId}?state=`;
+		const exact = `${prefix}${'b'.repeat(512 - prefix.length)}`;
+		expect(parseLoginReturnTo(exact)).toBe(exact);
+		expect(exact.length).toBe(512);
+		expect(oidcReturnToParam(exact)).toBe(exact);
+
+		const oversized = `${prefix}${'b'.repeat(513 - prefix.length)}`;
+		expect(parseLoginReturnTo(oversized)).toBe(oversized);
+		expect(oversized.length).toBe(513);
+		expect(oidcReturnToParam(oversized)).toBeNull();
 	});
 });
 

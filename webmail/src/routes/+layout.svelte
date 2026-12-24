@@ -388,7 +388,14 @@
       if (p !== '/' && p !== '/setup' && !p.startsWith('/security-event') && !p.startsWith('/guest-invite/') && !p.startsWith('/book') && !p.startsWith('/meet/join')) {
         const loginHref = buildLoginHrefWithReturnTo(currentUrlForReturnTo());
         if (loginHref !== '/') goto(loginHref, { replaceState: true });
-        else goto('/');
+        else {
+          // A rejected or oversized agent task cannot be resumed after sign-in;
+          // send the user to the login notice so they know to reopen the
+          // original link instead of silently losing the task.
+          const agentTaskRoute =
+            p.startsWith('/agent/confirm') || p.startsWith('/agent/oauth/authorize');
+          goto(agentTaskRoute ? '/?returnInvalid=1' : '/');
+        }
       }
     }
   });

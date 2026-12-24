@@ -30,13 +30,17 @@
 	);
 	const loginReturnToRaw = $derived(page.url.searchParams.get('returnTo'));
 	const loginReturnTo = $derived(parseLoginReturnTo(loginReturnToRaw));
-	const unsafeReturnToNotice = $derived(loginReturnToRaw !== null && loginReturnTo === null);
+	const unsafeReturnToNotice = $derived(
+		(loginReturnToRaw !== null && loginReturnTo === null) ||
+			page.url.searchParams.get('returnInvalid') === '1'
+	);
 
 	let email = $state('');
 	let password = $state('');
 	let error = $state('');
 	let loading = $state(false);
 	let rememberDevice = $state(true);
+	let ssoReturnWarning = $state('');
 
 	let hostname = $derived(typeof window !== 'undefined' ? window.location.hostname : '');
 	const signInSite = typeof window !== 'undefined' ? window.location.origin || window.location.hostname : '';
@@ -101,12 +105,29 @@
 		return `/auth/oidc/login?${params.toString()}`;
 	}
 
-	function rememberReturnToForSso(): void {
+	function prepareReturnToForSso(provider: 'saml' | 'oidc'): boolean {
 		if (oidcOPContinuation || !loginReturnTo) {
 			clearPendingLoginReturnTo();
-			return;
+			ssoReturnWarning = '';
+			return true;
 		}
-		rememberPendingLoginReturnTo(loginReturnTo);
+		if (rememberPendingLoginReturnTo(loginReturnTo)) {
+			ssoReturnWarning = '';
+			return true;
+		}
+		clearPendingLoginReturnTo();
+		// OIDC can still carry a short target inline through the server's
+		// bounded return_to cookie; SAML has no inline fallback.
+		if (provider === 'oidc' && oidcReturnToParam(loginReturnTo) !== null) {
+			ssoReturnWarning = '';
+			return true;
+		}
+		ssoReturnWarning = t('login.sso_return_unavailable');
+		return false;
+	}
+
+	function handleSsoClick(event: MouseEvent, provider: 'saml' | 'oidc'): void {
+		if (!prepareReturnToForSso(provider)) event.preventDefault();
 	}
 
 	onMount(async () => {
@@ -439,6 +460,14 @@
 				<div class="sj-session-expired-banner" role="status" aria-live="polite">{sessionNotice}</div>
 			{/if}
 
+			{#if ssoReturnWarning}
+				<div
+					class="sj-session-expired-banner"
+					role="alert"
+					data-testid="login-sso-return-warning"
+				>{ssoReturnWarning}</div>
+			{/if}
+
 			{#if unsafeReturnToNotice}
 				<div
 					class="sj-session-expired-banner"
@@ -635,13 +664,13 @@
 								<a
 									class="sj-login-sso-btn"
 									href="/auth/saml/default/login"
-									onclick={rememberReturnToForSso}
+									onclick={(event) => handleSsoClick(event, 'saml')}
 								>{t('login.sso_saml')}</a>
 								{#each oidcProviders as provider (provider.name)}
 									<a
 										class="sj-login-sso-btn"
 										href={oidcLoginHref(provider.name)}
-										onclick={rememberReturnToForSso}
+										onclick={(event) => handleSsoClick(event, 'oidc')}
 									>
 										{oidcProviders.length === 1 ? t('login.sso_oidc') : `${t('login.sso_oidc')} · ${provider.name}`}
 									</a>

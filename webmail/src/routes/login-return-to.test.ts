@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { setLocale } from '$lib/i18n';
 
 const mocks = await vi.hoisted(() => {
 	class ForcePasswordChangeError extends Error {}
@@ -93,6 +94,7 @@ describe('Login page safe returnTo navigation', () => {
 	afterEach(() => {
 		sessionStorage.clear();
 		vi.unstubAllGlobals();
+		setLocale('en');
 	});
 
 	async function signInWithPassword() {
@@ -212,5 +214,158 @@ describe('Login page safe returnTo navigation', () => {
 		link.addEventListener('click', (event) => event.preventDefault());
 		await fireEvent.click(link);
 		expect(sessionStorage.getItem('setjoin.login.returnTo')).toBeNull();
+	});
+
+	describe('SSO returnTo persistence failures', () => {
+		async function renderSsoLinks(target: string) {
+			mocks.page.url = new URL(
+				`https://mail.example/?returnTo=${encodeURIComponent(target)}`,
+			);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async (input: RequestInfo | URL) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url.endsWith('/auth/oidc/providers')) {
+						return Response.json({ providers: [{ name: 'okta' }] });
+					}
+					return Response.json({});
+				}),
+			);
+			const view = render(LoginPage);
+			const saml = screen.getByRole('link', { name: 'SAML SSO' });
+			const oidc = await screen.findByRole('link', { name: 'OIDC' });
+			return { view, saml, oidc };
+		}
+
+		function failSessionStorageAccess() {
+			const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+			Object.defineProperty(globalThis, 'sessionStorage', {
+				configurable: true,
+				get() {
+					throw new DOMException('Storage disabled', 'SecurityError');
+				},
+			});
+			return () => {
+				if (original) {
+					Object.defineProperty(globalThis, 'sessionStorage', original);
+				} else {
+					delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
+				}
+			};
+		}
+
+		function failSessionStorageWrites() {
+			const storage = sessionStorage;
+			const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+			Object.defineProperty(globalThis, 'sessionStorage', {
+				configurable: true,
+				value: {
+					getItem: (key: string) => storage.getItem(key),
+					removeItem: (key: string) => storage.removeItem(key),
+					setItem: () => {
+						throw new DOMException('Storage full', 'QuotaExceededError');
+					},
+				},
+			});
+			return () => {
+				if (original) {
+					Object.defineProperty(globalThis, 'sessionStorage', original);
+				} else {
+					delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
+				}
+			};
+		}
+
+		it('warns and blocks navigation for an oversized OIDC target when storage fails', async () => {
+			const longTarget = `/agent/confirm/${'a'.repeat(128)}?state=${'b'.repeat(400)}`;
+			expect(longTarget.length).toBeGreaterThan(512);
+			const { oidc } = await renderSsoLinks(longTarget);
+			const restoreStorage = failSessionStorageAccess();
+			let prevented = false;
+			const observe = (event: Event) => {
+				prevented = event.defaultPrevented;
+			};
+			document.addEventListener('click', observe);
+			try {
+				await fireEvent.click(oidc);
+				expect(prevented).toBe(true);
+				expect(screen.getByRole('alert')).toHaveTextContent(
+					/browser storage is unavailable/i,
+				);
+			} finally {
+				document.removeEventListener('click', observe);
+				restoreStorage();
+			}
+		});
+
+		it('warns and blocks SAML navigation when storage fails because there is no inline fallback', async () => {
+			const target = '/agent/confirm/11111111-1111-4111-8111-111111111111';
+			const { saml } = await renderSsoLinks(target);
+			const restoreStorage = failSessionStorageAccess();
+			let prevented = false;
+			const observe = (event: Event) => {
+				prevented = event.defaultPrevented;
+			};
+			document.addEventListener('click', observe);
+			try {
+				await fireEvent.click(saml);
+				expect(prevented).toBe(true);
+				expect(screen.getByRole('alert')).toHaveTextContent(
+					/browser storage is unavailable/i,
+				);
+			} finally {
+				document.removeEventListener('click', observe);
+				restoreStorage();
+			}
+		});
+
+		it('warns instead of silently dropping a long OIDC target when a storage write throws', async () => {
+			const longTarget = `/agent/confirm/${'a'.repeat(128)}?state=${'b'.repeat(400)}`;
+			const { oidc } = await renderSsoLinks(longTarget);
+			const restoreStorage = failSessionStorageWrites();
+			try {
+				await fireEvent.click(oidc);
+				expect(screen.getByRole('alert')).toHaveTextContent(
+					/browser storage is unavailable/i,
+				);
+			} finally {
+				restoreStorage();
+			}
+		});
+
+		it('keeps a short OIDC target inline without warning when storage fails', async () => {
+			const target = '/agent/confirm/11111111-1111-4111-8111-111111111111';
+			const { oidc } = await renderSsoLinks(target);
+			const href = new URL(oidc.getAttribute('href')!, 'https://mail.example');
+			expect(href.searchParams.get('return_to')).toBe(target);
+			const restoreStorage = failSessionStorageAccess();
+			try {
+				oidc.addEventListener('click', (event) => event.preventDefault());
+				await fireEvent.click(oidc);
+				expect(screen.queryByRole('alert')).toBeNull();
+				expect(screen.queryByText(/browser storage is unavailable/i)).toBeNull();
+			} finally {
+				restoreStorage();
+			}
+		});
+
+		it('localizes the SSO storage warning in German and Chinese', async () => {
+			const longTarget = `/agent/confirm/${'a'.repeat(128)}?state=${'b'.repeat(400)}`;
+			for (const [locale, expected] of [
+				['de', /Browserspeicher ist nicht verfügbar/i],
+				['zh', /浏览器存储不可用/],
+			] as const) {
+				setLocale(locale);
+				const { view, saml } = await renderSsoLinks(longTarget);
+				const restoreStorage = failSessionStorageAccess();
+				try {
+					await fireEvent.click(saml);
+					expect(screen.getByRole('alert')).toHaveTextContent(expected);
+				} finally {
+					restoreStorage();
+				}
+				view.unmount();
+			}
+		});
 	});
 });
