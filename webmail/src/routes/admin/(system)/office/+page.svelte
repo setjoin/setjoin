@@ -66,11 +66,27 @@
 	$effect(() => {
 		const expiresAt = nextQualificationExpiry;
 		if (expiresAt === null) return;
-		const delay = Math.max(0, Math.min(expiresAt - Date.now(), MAX_TIMER_DELAY_MS));
-		const timer = setTimeout(() => {
-			nowMs = Date.now();
-		}, delay);
-		return () => clearTimeout(timer);
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		let cancelled = false;
+		const schedule = () => {
+			if (cancelled) return;
+			const remaining = expiresAt - Date.now();
+			if (remaining <= 0) {
+				nowMs = Date.now();
+				return;
+			}
+			timer = setTimeout(() => {
+				if (cancelled) return;
+				const current = Date.now();
+				nowMs = current;
+				if (current < expiresAt) schedule();
+			}, Math.min(remaining, MAX_TIMER_DELAY_MS));
+		};
+		schedule();
+		return () => {
+			cancelled = true;
+			if (timer !== null) clearTimeout(timer);
+		};
 	});
 
 	function currentTime(): number {
