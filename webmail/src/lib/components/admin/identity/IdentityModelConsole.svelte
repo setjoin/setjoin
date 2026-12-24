@@ -75,6 +75,16 @@
 		impact: string;
 		previewDigest: string;
 	};
+	type SourceValidationDescriptor = {
+		key:
+			| 'identity.console.sourceDocumentInvalidJson'
+			| 'identity.console.sourceDocumentMustObject'
+			| 'identity.console.sourceDocumentMissingFields';
+		rawParams?: Record<string, string | number>;
+		location?: { line: number; column: number } | null;
+	};
+	type SourcePlanError = SourceValidationDescriptor | { message: string };
+	type TransitionPersonInfo = Pick<IdentityV2Person, 'userId' | 'email' | 'displayName' | 'sourceKey'>;
 
 	let {
 		initialSection = 'overview',
@@ -114,6 +124,7 @@
 	let detailError = $state('');
 	let detailLoading = $state(false);
 	let decisionError = $state('');
+	let decisionRecheckError = $state('');
 	let decisionState = $state<ConflictDecisionState>('idle');
 	let busy = $state(false);
 	let reason = $state('');
@@ -129,7 +140,7 @@
 	let sourceInputRevision = $state(0);
 	let sourcePlanRequestId = 0;
 	let sourcePlanBusy = $state(false);
-	let sourcePlanError = $state('');
+	let sourcePlanError = $state<SourcePlanError | null>(null);
 	let sourceActionError = $state('');
 	let sourceDetailStale = $state(false);
 	let retireTarget = $state<RetireTarget | null>(null);
@@ -160,6 +171,7 @@
 	let transitionAction = $state<TransitionAction>('request');
 	let rollbackApprovalId = $state('');
 	let transitionPeople = $state<IdentityV2Person[]>([]);
+	let transitionSelectedPerson = $state<TransitionPersonInfo | null>(null);
 	let transitionPersonSearch = $state('');
 	let transitionPeopleBusy = $state(false);
 	let transitionPeopleSearched = $state(false);
@@ -251,7 +263,7 @@
 			sourceInputRevision++;
 			sourcePlanRequestId++;
 			sourcePlanBusy = false;
-			sourcePlanError = '';
+			sourcePlanError = null;
 			sourceActionError = '';
 			sourceDetailStale = false;
 			retireTarget = null;
@@ -272,6 +284,7 @@
 			rollbackApprovalId = '';
 			transitionAction = 'request';
 			transitionPeople = [];
+			transitionSelectedPerson = null;
 			transitionPersonSearch = '';
 			transitionPeopleError = '';
 			transitionPeopleBusy = false;
@@ -288,6 +301,7 @@
 			detailError = '';
 			detailLoading = false;
 			decisionError = '';
+			decisionRecheckError = '';
 			decisionState = 'idle';
 			appliedFilter = '';
 			appliedAuditFilter = '';
@@ -415,6 +429,7 @@
 		detailError = '';
 		detailLoading = false;
 		decisionError = '';
+		decisionRecheckError = '';
 		decisionState = 'idle';
 		await loadStatus();
 		if (!current()) return;
@@ -642,31 +657,46 @@
 		}));
 	}
 
-	function sourceJsonLocation(message: string, source: string): string {
+	function sourceJsonLocation(message: string, source: string): { line: number; column: number } | null {
 		const lineColumn = /line (\d+) column (\d+)/i.exec(message);
-		if (lineColumn) return t('identity.console.sourceJsonLocation', { line: lineColumn[1]!, column: lineColumn[2]! });
+		if (lineColumn) return { line: Number(lineColumn[1]), column: Number(lineColumn[2]) };
 		const position = /position (\d+)/i.exec(message);
-		if (!position) return '';
+		if (!position) return null;
 		const offset = Math.min(Number(position[1]), source.length);
 		const before = source.slice(0, offset);
 		const line = before.split('\n').length;
 		const column = offset - before.lastIndexOf('\n');
-		return t('identity.console.sourceJsonLocation', { line, column });
+		return { line, column };
 	}
 
-	function parseSourceDocument(text: string): IdentitySourceDocument {
+	function sourcePlanErrorText(error: SourcePlanError): string {
+		if (!('key' in error)) return error.message;
+		const params: Record<string, string | number> = { ...(error.rawParams ?? {}) };
+		if (error.location) {
+			params.location = t('identity.console.sourceJsonLocation', {
+				line: error.location.line,
+				column: error.location.column,
+			});
+		}
+		return t(error.key, params);
+	}
+
+	function parseSourceDocument(text: string): { document: IdentitySourceDocument } | { error: SourceValidationDescriptor } {
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(text);
 		} catch (error) {
 			const raw = error instanceof Error ? error.message : String(error);
-			throw new Error(t('identity.console.sourceDocumentInvalidJson', {
-				location: sourceJsonLocation(raw, text),
-				message: raw,
-			}), { cause: error });
+			return {
+				error: {
+					key: 'identity.console.sourceDocumentInvalidJson',
+					rawParams: { message: raw },
+					location: sourceJsonLocation(raw, text),
+				},
+			};
 		}
 		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-			throw new Error(t('identity.console.sourceDocumentMustObject'));
+			return { error: { key: 'identity.console.sourceDocumentMustObject' } };
 		}
 		const value = parsed as Partial<IdentitySourceDocument>;
 		const missing: string[] = [];
@@ -676,9 +706,14 @@
 		if (typeof value.metadata?.displayName !== 'string' || !value.metadata.displayName) missing.push('metadata.displayName');
 		if (typeof value.spec?.type !== 'string' || !value.spec.type) missing.push('spec.type');
 		if (missing.length > 0) {
-			throw new Error(t('identity.console.sourceDocumentMissingFields', { fields: missing.join(', ') }));
+			return {
+				error: {
+					key: 'identity.console.sourceDocumentMissingFields',
+					rawParams: { fields: missing.join(', ') },
+				},
+			};
 		}
-		return value as IdentitySourceDocument;
+		return { document: value as IdentitySourceDocument };
 	}
 
 	function invalidateSourcePlan() {
@@ -692,19 +727,18 @@
 		sourcePlan = null;
 		sourcePlanDocument = null;
 		sourcePlanRevision = -1;
-		sourcePlanError = '';
+		sourcePlanError = null;
 	}
 
 	async function planSource() {
 		if (!canWrite || busy || sourcePlanBusy) return;
-		sourcePlanError = '';
-		let document: IdentitySourceDocument;
-		try {
-			document = parseSourceDocument(sourceDocumentText);
-		} catch (error) {
-			sourcePlanError = parseError(error).message;
+		sourcePlanError = null;
+		const parsed = parseSourceDocument(sourceDocumentText);
+		if ('error' in parsed) {
+			sourcePlanError = parsed.error;
 			return;
 		}
+		const document = parsed.document;
 		const generation = readGeneration;
 		const revision = sourceInputRevision;
 		const requestId = ++sourcePlanRequestId;
@@ -726,7 +760,7 @@
 				generation === readGeneration &&
 				revision === sourceInputRevision && requestId === sourcePlanRequestId
 			) {
-				sourcePlanError = parseError(error).message;
+				sourcePlanError = { message: parseError(error).message };
 			}
 		} finally {
 			if (requestId === sourcePlanRequestId) sourcePlanBusy = false;
@@ -743,7 +777,7 @@
 		const generation = readGeneration;
 		const revision = sourceInputRevision;
 		const token = beginMutation();
-		sourcePlanError = '';
+		sourcePlanError = null;
 		try {
 			const result = await adminIdentitySourceApply(
 				document,
@@ -759,7 +793,7 @@
 			await load();
 		} catch (error) {
 			if (token === mutationGeneration && generation === readGeneration && revision === sourceInputRevision) {
-				sourcePlanError = parseError(error).message;
+				sourcePlanError = { message: parseError(error).message };
 			}
 		} finally {
 			endMutation(token);
@@ -971,6 +1005,7 @@
 		const token = beginMutation();
 		decisionState = 'deciding';
 		decisionError = '';
+		decisionRecheckError = '';
 		try {
 			await adminIdentityConflictDecide(
 				current,
@@ -988,6 +1023,7 @@
 			conflictDetail = updated;
 			decisionState = 'idle';
 			decisionError = '';
+			decisionRecheckError = '';
 		} catch (error) {
 			// A rejected decision or a failed post-decision refresh must not replace
 			// the evidence, reason and history with the top-level section error. A
@@ -1009,6 +1045,7 @@
 		const failureState = decisionState;
 		const generation = readGeneration;
 		const token = beginMutation();
+		decisionRecheckError = '';
 		try {
 			const updated = await adminIdentityConflictDetail(current.id);
 			if (generation !== readGeneration || selectedId !== current.id) return;
@@ -1016,18 +1053,29 @@
 			conflictDetail = updated;
 			decisionState = 'idle';
 			decisionError = '';
+			decisionRecheckError = '';
 		} catch (error) {
 			if (generation === readGeneration && selectedId === current.id) {
 				decisionState = failureState;
-				decisionError = parseError(error).message;
+				decisionRecheckError = parseError(error).message;
 			}
 		} finally {
 			endMutation(token);
 		}
 	}
 
-	function findTransitionPerson(userId: string): IdentityV2Person | null {
+	function snapshotTransitionPerson(person: TransitionPersonInfo): TransitionPersonInfo {
+		return {
+			userId: person.userId,
+			email: person.email,
+			displayName: person.displayName ?? null,
+			sourceKey: person.sourceKey ?? null,
+		};
+	}
+
+	function findTransitionPerson(userId: string): TransitionPersonInfo | null {
 		if (!userId) return null;
+		if (transitionSelectedPerson?.userId === userId) return transitionSelectedPerson;
 		return transitionPeople.find((person) => person.userId === userId) ??
 			people.find((person) => person.userId === userId) ?? null;
 	}
@@ -1143,16 +1191,18 @@
 
 	function transitionAvailableActions(detail: IdentityTransitionDetail): string {
 		const actions: string[] = [];
-		if (detail.state === 'awaiting_approval') actions.push(t('identity.console.stepUpApprove'), t('identity.console.stepUpDeny'));
-		if (detail.state === 'authorized') actions.push(t('identity.console.stepUpExecute'));
-		if (['draft', 'previewed', 'awaiting_approval', 'authorized', 'failed_precommit'].includes(detail.state)) {
-			actions.push(t('identity.console.cancelPrecommit'));
+		if (canWrite) {
+			if (detail.state === 'awaiting_approval') actions.push(t('identity.console.stepUpApprove'), t('identity.console.stepUpDeny'));
+			if (detail.state === 'authorized') actions.push(t('identity.console.stepUpExecute'));
+			if (['draft', 'previewed', 'awaiting_approval', 'authorized', 'failed_precommit'].includes(detail.state)) {
+				actions.push(t('identity.console.cancelPrecommit'));
+			}
+			if (detail.state === 'failed_recoverable' && !detail.rollback.previewDigest) {
+				actions.push(t('identity.console.previewRollbackBoundary'));
+			}
+			if (detail.rollback.previewDigest) actions.push(t('identity.console.stepUpRollback'));
+			if (detail.effects.some((effect) => effect.state === 'failed')) actions.push(t('identity.console.retryThisEffect'));
 		}
-		if (detail.state === 'failed_recoverable' && !detail.rollback.previewDigest) {
-			actions.push(t('identity.console.previewRollbackBoundary'));
-		}
-		if (detail.rollback.previewDigest) actions.push(t('identity.console.stepUpRollback'));
-		if (detail.effects.some((effect) => effect.state === 'failed')) actions.push(t('identity.console.retryThisEffect'));
 		actions.push(t('identity.console.refresh'), t('identity.console.downloadReport'));
 		return actions.join(' · ');
 	}
@@ -1204,6 +1254,9 @@
 		transitionPreviewRequestId++;
 		transitionPreview = null;
 		transitionPreviewBusy = false;
+		if (transitionSelectedPerson && transitionSelectedPerson.userId !== transitionUserId.trim()) {
+			transitionSelectedPerson = null;
+		}
 		if (!busy) {
 			transitionInputRevision++;
 			transitionError = '';
@@ -1225,6 +1278,7 @@
 	}
 
 	function selectTransitionPerson(person: IdentityV2Person) {
+		transitionSelectedPerson = snapshotTransitionPerson(person);
 		transitionUserId = person.userId;
 		invalidateTransitionPreview();
 	}
@@ -1235,14 +1289,17 @@
 		const targetLinkId = transitionTargetLinkId.trim();
 		if (!canWrite || !userId || !reasonText) return;
 		if (personId !== undefined) transitionUserId = userId;
+		const knownPerson = findTransitionPerson(userId);
+		transitionSelectedPerson = knownPerson ? snapshotTransitionPerson(knownPerson) : null;
 		const generation = readGeneration;
-		const revision = transitionInputRevision;
+		const revision = ++transitionInputRevision;
 		const requestId = ++transitionPreviewRequestId;
 		transitionPreview = null;
 		transitionDetail = null;
 		transitionChallenge = null;
 		transitionError = '';
 		stepUpError = '';
+		stepUpHalted = false;
 		stepUpContext = null;
 		verificationHint = '';
 		transitionPreviewBusy = true;
@@ -1968,7 +2025,7 @@
 						{/if}
 					</div>
 					{#if sourcePlanError}
-						<div class="inline-error" role="alert">{sourcePlanError}</div>
+						<div class="inline-error" role="alert">{sourcePlanErrorText(sourcePlanError)}</div>
 					{/if}
 					{#if sourcePlan && sourcePlanRevision === sourceInputRevision}
 						<div class="preview-panel" role="status">
@@ -2243,15 +2300,20 @@
 				<Badge variant={statusVariant(detail.state)} label={stateLabel(detail.state)} />
 			</div>
 			{#if detail.candidatePerson?.protected}<div class="inline-warning" role="alert">{t('identity.console.protectedCandidateWarning')}</div>{/if}
-			{#if decisionError}
+			{#if decisionError || decisionRecheckError}
 				<div class="inline-error" role="alert">
-					<span>
-						{#if decisionState === 'refresh_failed'}
-							{t('identity.console.decisionRecordedRefreshFailed', { error: decisionError })}
-						{:else}
-							{t('identity.console.decisionNotRecorded', { error: decisionError })}
-						{/if}
-					</span>
+					{#if decisionError}
+						<span>
+							{#if decisionState === 'refresh_failed'}
+								{t('identity.console.decisionRecordedRefreshFailed', { error: decisionError })}
+							{:else}
+								{t('identity.console.decisionNotRecorded', { error: decisionError })}
+							{/if}
+						</span>
+					{/if}
+					{#if decisionRecheckError}
+						<span>{decisionRecheckError}</span>
+					{/if}
 					<Button variant="secondary" size="sm" onclick={recheckConflict} disabled={busy}>{t('identity.console.recheckConflict')}</Button>
 				</div>
 			{/if}

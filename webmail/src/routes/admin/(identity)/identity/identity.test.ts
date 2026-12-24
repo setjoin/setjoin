@@ -3007,6 +3007,243 @@ describe('admin identity workflows', () => {
 		clearToasts();
 	});
 
+	it('fences an in-flight step-up challenge when a replacement preview starts', async () => {
+		const fixture = await api.identityPreview('fixture');
+		api.identityPreview.mockClear();
+		const replacement = {
+			...fixture,
+			transitionId: '00000000-0000-4000-8000-000000009701',
+			previewDigest: 'd'.repeat(64),
+		};
+		type Challenge = {
+			challengeId: string;
+			transitionId: string;
+			transitionGeneration: string;
+			previewDigest: string;
+			expiresAt: string;
+			handoffMethod: string;
+			displayCode: string;
+			completed: boolean;
+			invalidated: boolean;
+		};
+		let resolveChallenge!: (value: Challenge) => void;
+		const pendingChallenge = new Promise<Challenge>((resolve) => {
+			resolveChallenge = resolve;
+		});
+		api.identityChallenge.mockReturnValueOnce(pendingChallenge);
+		await renderIdentityConsole();
+		await screen.findByText(/alice@example\.test/);
+		await fireEvent.input(screen.getByLabelText('User ID'), { target: { value: '42' } });
+		await fireEvent.input(screen.getByLabelText('Audited reason'), {
+			target: { value: 'First reviewed retirement' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+		await screen.findByRole('region', { name: /Exact preview for Alice/i });
+		await fireEvent.click(screen.getByRole('button', { name: 'Authorize exact preview' }));
+		await waitFor(() => expect(api.identityChallenge).toHaveBeenCalledTimes(1));
+
+		api.identityPreview.mockResolvedValueOnce(replacement);
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+		await waitFor(() => expect(api.identityPreview).toHaveBeenCalledTimes(2));
+		const replacementPanel = await screen.findByRole('region', { name: /Exact preview for Alice/i });
+		expect(replacementPanel).toHaveTextContent(replacement.previewDigest);
+
+		resolveChallenge({
+			challengeId: 'late-challenge',
+			transitionId: fixture.transitionId,
+			transitionGeneration: fixture.transitionGeneration,
+			previewDigest: fixture.previewDigest,
+			expiresAt: fixture.previewExpiresAt,
+			handoffMethod: 'browser',
+			displayCode: 'LATE1234',
+			completed: false,
+			invalidated: false,
+		});
+		await pendingChallenge;
+		await tick();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByText('LATE1234')).not.toBeInTheDocument();
+		expect(api.identityChallengeComplete).not.toHaveBeenCalled();
+
+		api.identityChallenge.mockResolvedValueOnce({
+			challengeId: 'fresh-challenge',
+			transitionId: replacement.transitionId,
+			transitionGeneration: replacement.transitionGeneration,
+			previewDigest: replacement.previewDigest,
+			expiresAt: replacement.previewExpiresAt,
+			handoffMethod: 'browser',
+			displayCode: 'NEW12345',
+			completed: false,
+			invalidated: false,
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Authorize exact preview' }));
+		await waitFor(() => expect(api.identityChallenge).toHaveBeenCalledTimes(2));
+		expect(api.identityChallenge.mock.calls[1]![0]).toMatchObject({
+			transitionId: replacement.transitionId,
+			previewDigest: replacement.previewDigest,
+		});
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent('NEW12345');
+	});
+
+	it('keeps the original conflict decision failure visible alongside a failed recheck', async () => {
+		const base = await api.identityConflictDetail('fixture');
+		api.identityConflictDetail.mockClear();
+		const original = { ...base, generation: '1' };
+		api.identityConflictDetail
+			.mockResolvedValueOnce(original)
+			.mockRejectedValueOnce(new Error('Recheck temporarily unavailable — BZ503'));
+		api.identityConflictDecide.mockRejectedValueOnce(
+			new Error('Decision rejected: evidence generation is stale — BZ229')
+		);
+		await renderIdentityConsole({ initialSection: 'conflicts', selectedId: original.id });
+		expect(await screen.findByText('sha256:evidence')).toBeInTheDocument();
+		await fireEvent.input(screen.getByLabelText('Audited reason'), {
+			target: { value: 'Reviewed evidence before a failed recheck' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Defer review' }));
+		expect(await screen.findByText(
+			/Decision rejected: evidence generation is stale — BZ229/
+		)).toBeInTheDocument();
+		expect(screen.queryByText(/Recheck temporarily unavailable — BZ503/)).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Recheck conflict' }));
+		expect(await screen.findByText(/Recheck temporarily unavailable — BZ503/)).toBeInTheDocument();
+		expect(screen.getByText(/Decision rejected: evidence generation is stale — BZ229/)).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Defer review' })).toBeDisabled();
+		expect(screen.queryByRole('button', { name: 'Retry section' })).not.toBeInTheDocument();
+	});
+
+	it('keeps the selected transition person snapshot after editing the lookup', async () => {
+		const bob = {
+			userId: 'identity-910-person-bob',
+			email: 'bob@identity-910.test',
+			displayName: 'Synthetic Bob',
+			enabled: true,
+			lifecycleAuthority: 'source',
+			sourceKey: 'legacy:ad',
+			activeLinks: 1,
+			detachedLinks: 0,
+		};
+		const alice = {
+			userId: '42',
+			email: 'alice@example.test',
+			displayName: 'Alice',
+			enabled: true,
+			lifecycleAuthority: 'source',
+			sourceKey: 'legacy:ad',
+			activeLinks: 2,
+			detachedLinks: 0,
+		};
+		api.identityPeople.mockImplementation((query?: string) =>
+			Promise.resolve(query ? [bob] : [alice])
+		);
+		await renderIdentityConsole();
+		await screen.findByText(/alice@example\.test/);
+		await fireEvent.input(screen.getByLabelText('Find transition person'), { target: { value: 'bob' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Find people' }));
+		expect(await screen.findByText('Synthetic Bob')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Select Synthetic Bob' }));
+		await fireEvent.input(screen.getByLabelText('Audited reason'), {
+			target: { value: 'Retire the synthetic directory account' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+		expect(await screen.findByRole('region', { name: /Exact preview for Synthetic Bob/i }))
+			.toHaveTextContent('legacy:ad');
+
+		await fireEvent.input(screen.getByLabelText('Find transition person'), {
+			target: { value: 'lookup edited after preview' },
+		});
+		const panel = screen.getByRole('region', { name: /Exact preview for Synthetic Bob/i });
+		expect(panel).toHaveTextContent('Synthetic Bob');
+		expect(panel).toHaveTextContent('bob@identity-910.test');
+		expect(panel).toHaveTextContent('identity-910-person-bob');
+		expect(panel).toHaveTextContent('legacy:ad');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Authorize exact preview' }));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent('Synthetic Bob');
+		expect(dialog).toHaveTextContent('bob@identity-910.test');
+		expect(dialog).toHaveTextContent('identity-910-person-bob');
+		expect(dialog).toHaveTextContent('legacy:ad');
+		expect(dialog).toHaveTextContent('Retire the synthetic directory account');
+	});
+
+	it('re-renders an active source validation error when the locale changes', async () => {
+		setLocale('en');
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		await fireEvent.input(await screen.findByLabelText('Source document'), {
+			target: { value: '{ invalid json' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Plan source' }));
+		let alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Source document JSON is invalid');
+
+		setLocale('de');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(
+			'Das JSON des Quellendokuments ist ungültig'
+		));
+		alert = screen.getByRole('alert');
+		expect(alert).toHaveTextContent('in Zeile 1, Spalte');
+
+		setLocale('zh');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('来源文档 JSON 无效'));
+
+		setLocale('en');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(
+			'Source document JSON is invalid'
+		));
+		const incomplete = JSON.stringify({
+			apiVersion: 'setjoin.io/v1',
+			kind: 'IdentitySource',
+			metadata: { sourceKey: 'corp-ldap' },
+			spec: {},
+		}, null, 2);
+		await fireEvent.input(screen.getByLabelText('Source document'), { target: { value: incomplete } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Plan source' }));
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(
+			/Source document is missing or has invalid fields: metadata\.displayName, spec\.type/
+		));
+		setLocale('de');
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(
+			/Im Quellendokument fehlen Felder oder sie sind ungültig: metadata\.displayName, spec\.type/
+		));
+	});
+
+	it('hides write actions from read-only administrators in transition available actions', async () => {
+		const base = await api.identityDetail('fixture');
+		api.identityDetail.mockResolvedValue({
+			...base,
+			state: 'authorized',
+			rollback: {
+				boundary: 'effects_pending',
+				previewDigest: 'b'.repeat(64),
+				approvalRequestId: '23',
+			},
+			effects: [{
+				effectId: 'effect-1',
+				kind: 'revoke_sessions',
+				state: 'failed',
+				attemptCount: 2,
+				nextAttemptAt: '2026-07-25T12:10:00Z',
+				lastErrorCode: 'LIVEKIT_UNAVAILABLE',
+			}],
+		});
+		const rendered = await renderAsUser(IdentityModelConsole, {
+			initialSection: 'transitions',
+			selectedId: base.transitionId,
+		}, { isAdmin: true });
+		grantReadOnlyPermissions();
+		const term = await screen.findByText('Available actions');
+		const actions = term.nextElementSibling as HTMLElement;
+		await waitFor(() => expect(actions).toHaveTextContent('Refresh · Download sanitized report'));
+		expect(actions).not.toHaveTextContent('Step up and execute');
+		expect(actions).not.toHaveTextContent('Cancel pre-commit transition');
+		expect(actions).not.toHaveTextContent('Step up for approved rollback');
+		expect(actions).not.toHaveTextContent('Retry this effect');
+		rendered.unmount();
+	});
+
 	it('routes identity copy through lazy i18n catalogs instead of a component-local catalog', () => {
 		const componentPath = resolve(process.cwd(), 'src/lib/components/admin/identity/IdentityModelConsole.svelte');
 		const pagePath = resolve(process.cwd(), 'src/routes/admin/(identity)/identity/+page.svelte');
