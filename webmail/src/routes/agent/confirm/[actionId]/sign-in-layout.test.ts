@@ -109,7 +109,7 @@ describe('401 -> Sign In escapes the expired-session redirect loop', () => {
 		view.unmount();
 
 		mocks.goto.mockClear();
-		mocks.page.url = new URL(`https://mail.example/${loginHref}`);
+		mocks.page.url = new URL(loginHref, 'https://mail.example');
 		render(Layout);
 		await tick();
 		await vi.runAllTimersAsync().catch(() => {});
