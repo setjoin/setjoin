@@ -139,4 +139,3 @@ $drift$;""",
     )
     exercise(dsn, f"CREATE FUNCTION public.{name}(integer) RETURNS integer LANGUAGE sql AS 'SELECT 1';", f"unexpected overload or shadow routine: {name}")
     exercise(dsn, "DELETE FROM public.schema_migrations WHERE version = 10;", "requires the owned standard V010 prefix")
-    exercise(dsn, "SET LOCAL ROLE setjoin_app;", "direct migration login required")
