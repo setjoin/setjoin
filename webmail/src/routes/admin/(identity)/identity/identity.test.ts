@@ -3320,20 +3320,13 @@ describe('admin identity workflows', () => {
 	});
 
 	it('omits literal {location} when a JSON syntax error carries no line/column/position', async () => {
-		const parseSpy = vi.spyOn(JSON, 'parse').mockImplementationOnce(() => {
-			throw new SyntaxError('Unexpected end of JSON input');
-		});
-		try {
-			await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
-			const editor = await screen.findByLabelText('Source document');
-			await fireEvent.input(editor, { target: { value: '   ' } });
-			await fireEvent.click(screen.getByRole('button', { name: 'Plan source' }));
-			const alert = await screen.findByRole('alert');
-			expect(alert).toHaveTextContent('Unexpected end of JSON input');
-			expect(alert.textContent).not.toContain('{location}');
-		} finally {
-			parseSpy.mockRestore();
-		}
+		await renderIdentityConsole({ initialSection: 'sources', sourceSetup: true });
+		const editor = await screen.findByLabelText('Source document');
+		await fireEvent.input(editor, { target: { value: '   ' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Plan source' }));
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent('Unexpected end of JSON input');
+		expect(alert.textContent).not.toContain('{location}');
 	});
 
 	it('fences stale step-up challenges across transition switches so challengeBusy is preserved', async () => {
@@ -3374,6 +3367,8 @@ describe('admin identity workflows', () => {
 		});
 		await new Promise((r) => setTimeout(r, 0));
 		expect(screen.queryByRole('button', { name: 'I completed MFA' })).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Step up and deny' })).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Step up and approve' })).toBeDisabled();
 
 		freshChallenge.resolve({
 			challengeId: 'challenge-id',
