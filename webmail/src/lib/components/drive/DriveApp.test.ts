@@ -143,15 +143,28 @@ describe('DriveApp', () => {
 		await vi.waitFor(() => expect(h.createSpace).toHaveBeenCalledWith({ name: 'Regulated', classification: 'gxp' }));
 	});
 
-	it('switches to deleted items and restores and permanently deletes rows', async () => {
+	it('switches to deleted items, restores with notice, and confirms permanent deletion before calling destroyNode', async () => {
 		render(DriveApp);
 		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
 		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
 		await vi.waitFor(() => expect(h.tree).toHaveBeenLastCalledWith(7, { parent: null, deleted: true }));
 		await fireEvent.click(screen.getAllByLabelText('Restore')[0]);
-		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
 		await vi.waitFor(() => expect(h.restoreNode).toHaveBeenCalledWith(11));
-		expect(h.destroyNode).toHaveBeenCalledWith(11);
+		await vi.waitFor(() => expect(screen.getByText(/Restored "Plans"/)).toBeTruthy());
+
+		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
+		expect(h.destroyNode).not.toHaveBeenCalled();
+		const dialog = await screen.findByRole('dialog', { name: 'Delete permanently' });
+		expect(dialog.textContent).toContain('Plans');
+		expect(dialog.textContent).toContain('everything inside it');
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Delete permanently' })).toBeNull());
+		expect(h.destroyNode).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
+		const confirmDialog = await screen.findByRole('dialog', { name: 'Delete permanently' });
+		await fireEvent.click(confirmDialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		await vi.waitFor(() => expect(h.destroyNode).toHaveBeenCalledWith(11));
 	});
 
 	it('runs a scoped search, opens a file result, and clears the search', async () => {
@@ -180,7 +193,7 @@ describe('DriveApp', () => {
 		expect(screen.queryByText('Historic roadmap')).toBeNull();
 
 		h.tree.mockRejectedValueOnce(new Error('tree failed'));
-		await fireEvent.click(screen.getByRole('button', { name: 'Product' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Product' })[0]);
 		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('An error occurred'));
 	});
 
@@ -238,5 +251,114 @@ describe('DriveApp', () => {
 		} finally {
 			vi.unstubAllGlobals();
 		}
+	});
+
+	it('clears currentFolderCapabilities on listing 403/404 and 401 so New folder and Upload vanish', async () => {
+		const { DriveError } = await import('$lib/drive/api');
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'New folder' })).toBeTruthy());
+		expect(screen.getByRole('button', { name: 'Upload' })).toBeTruthy();
+
+		h.tree.mockRejectedValueOnce(new DriveError({ status: 403, code: 'BZ140', detail: 'forbidden' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+		await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull());
+		expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+	});
+
+	it('fails closed on 401 session expiry by clearing listing and write abilities', async () => {
+		const { DriveError } = await import('$lib/drive/api');
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		h.tree.mockRejectedValueOnce(new DriveError({ status: 401, code: '', detail: 'unauthorized' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Product' })[0]);
+		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('session has expired'));
+		expect(screen.queryByText('Roadmap.docx')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull();
+	});
+
+	it('keeps confirmed folder D1 on failed navigation to D2, shows D2 error + retry, and commits D2 on success (T23-2 & T23-4)', async () => {
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getAllByText('Plans').length).toBeGreaterThan(0));
+		const upBtn = screen.getByTestId('drive-breadcrumb-up') as HTMLButtonElement;
+		expect(upBtn.disabled).toBe(true);
+
+		h.tree.mockRejectedValueOnce(new Error('folder down'));
+		await fireEvent.click(screen.getAllByRole('button', { name: /Plans/ })[0]);
+		await vi.waitFor(() => expect(screen.getByText(/Could not open "Plans"/)).toBeTruthy());
+		expect(screen.getByText('Roadmap.docx')).toBeTruthy();
+		expect(upBtn.disabled).toBe(true);
+
+		h.tree.mockResolvedValueOnce([{ ...file, id: 99, parentId: 11, name: 'InsidePlans.docx' }]);
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await vi.waitFor(() => expect(screen.getByText('InsidePlans.docx')).toBeTruthy());
+		expect(upBtn.disabled).toBe(false);
+		expect(document.querySelector('.drive-app__crumb[aria-current="page"]')?.textContent).toContain('Plans');
+
+		h.tree.mockResolvedValueOnce([folder, file]);
+		await fireEvent.click(upBtn);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		expect(upBtn.disabled).toBe(true);
+	});
+
+	it('drops late listVersions responses from an earlier file during selectFile and refreshSelectedFile (T23-1)', async () => {
+		const f2 = { ...file, id: 13, name: 'Second.docx', headVersionId: 31 };
+		h.tree.mockResolvedValue([folder, file, f2]);
+		const v1 = Promise.withResolvers<typeof version[]>();
+		const v2 = Promise.withResolvers<typeof version[]>();
+		h.listVersions.mockImplementation((id: number) => (id === 12 ? v1.promise : v2.promise));
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Second.docx')).toBeTruthy());
+		await fireEvent.click(screen.getByText('Roadmap.docx'));
+		await fireEvent.click(screen.getByText('Second.docx'));
+		v2.resolve([{ ...version, id: 31, note: 'Fresh v31' }]);
+		await vi.waitFor(() => expect(screen.getByText(/Fresh v31/)).toBeTruthy());
+		v1.resolve([{ ...version, id: 21, note: 'Stale v21' }]);
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.getByText(/Fresh v31/)).toBeTruthy();
+		expect(screen.queryByText(/Stale v21/)).toBeNull();
+	});
+
+	it('keeps new-folder error inside the dialog, retains the name, and prevents duplicate submit', async () => {
+		const pendingCreate = Promise.withResolvers<{ id: number }>();
+		h.createNode.mockReturnValueOnce(pendingCreate.promise);
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'New folder' })).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'New folder' }));
+		const dialog = screen.getByRole('dialog', { name: 'New folder' });
+		const input = dialog.querySelector('input') as HTMLInputElement;
+		await fireEvent.input(input, { target: { value: 'DuplicateMe' } });
+		const saveBtn = dialog.querySelector('.sj-btn--primary') as HTMLButtonElement;
+		await fireEvent.click(saveBtn);
+		await fireEvent.click(saveBtn);
+		expect(h.createNode).toHaveBeenCalledTimes(1);
+		pendingCreate.reject(new Error('conflict'));
+		await vi.waitFor(() => expect(dialog.querySelector('[role="alert"]')).toBeTruthy());
+		expect(input.value).toBe('DuplicateMe');
+	});
+
+	it('exposes distinct accessible names for search input and scope selector and shows scope clarity (T23-5)', async () => {
+		h.searchNodes.mockResolvedValue({ items: [{ id: 12, spaceId: 7, parentId: null, kind: 'file', name: 'Roadmap.docx', sizeBytes: 4096 }] });
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		const input = screen.getByRole('searchbox', { name: 'Search files' });
+		const scopeSelect = screen.getByRole('combobox', { name: 'Search scope' });
+		expect(input).not.toBe(scopeSelect);
+		await fireEvent.input(input, { target: { value: 'road' } });
+		await vi.waitFor(() => expect(screen.getByText(/Results from: Current space: Product/)).toBeTruthy());
+	});
+
+	it('re-reads listing and shows unknown-outcome error when destroyNode times out with 502', async () => {
+		const { DriveError } = await import('$lib/drive/api');
+		h.destroyNode.mockRejectedValueOnce(new DriveError({ status: 502, code: '', detail: 'bad gateway' }));
+		render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
+		await vi.waitFor(() => expect(h.tree).toHaveBeenLastCalledWith(7, { parent: null, deleted: true }));
+		const before = h.tree.mock.calls.length;
+		await fireEvent.click(screen.getAllByLabelText('Delete permanently')[0]);
+		const dialog = await screen.findByRole('dialog', { name: 'Delete permanently' });
+		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		await vi.waitFor(() => expect(h.tree.mock.calls.length).toBeGreaterThan(before));
+		await vi.waitFor(() => expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('timed out'));
 	});
 });

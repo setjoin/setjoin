@@ -102,4 +102,44 @@ describe('AdminAuditPanel', () => {
 		expect(screen.queryByRole('button', { name: 'New alarm rule' })).toBeNull();
 		expect(mocks.subscribeEvent).not.toHaveBeenCalled();
 	});
+
+	it('resets state on space switch, drops late responses, and ignores DriveAlarm from another space', async () => {
+		const audit1 = Promise.withResolvers<{ items: typeof rows; hasMore: boolean }>();
+		const audit2 = Promise.withResolvers<{ items: typeof rows; hasMore: boolean }>();
+		mocks.queryAudit.mockImplementation((params: { spaceId: number; action?: string }) => {
+			if (params.action === 'alarm.fire') return Promise.resolve({ items: [], hasMore: false });
+			return params.spaceId === 7 ? audit1.promise : audit2.promise;
+		});
+		const view = render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(mocks.alarmHandler).toBeTypeOf('function'));
+		await view.rerender({ spaceId: 8, canManage: true });
+		audit2.resolve({ items: [{ ...rows[0], id: 22, userEmail: 'space8@example.test' }], hasMore: false });
+		await vi.waitFor(() => expect(screen.getByText(/space8@example\.test/)).toBeTruthy());
+		audit1.resolve({ items: [{ ...rows[0], id: 21, userEmail: 'stale7@example.test' }], hasMore: false });
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.queryByText(/stale7@example\.test/)).toBeNull();
+
+		mocks.alarmHandler?.({ spaceId: 7, pattern: 'other.space', hits: 99 });
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.getByRole('status').textContent).not.toContain('other.space');
+	});
+
+	it('closes an open deleteTarget dialog when switching spaces', async () => {
+		const view = render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(screen.getByText('node.*')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		await view.rerender({ spaceId: 8, canManage: true });
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('re-reads alarms on unknown-outcome deleteAlarm error', async () => {
+		mocks.deleteAuditAlarm.mockRejectedValueOnce(Object.assign(new Error('bad gateway'), { status: 502 }));
+		render(AdminAuditPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(screen.getByText('node.*')).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete rule' }).at(-1)!);
+		await vi.waitFor(() => expect(mocks.listAuditAlarms).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('timed out'));
+	});
 });

@@ -57,4 +57,44 @@ describe('AdminTrashPanel', () => {
 		render(AdminTrashPanel, { spaceId: 9, canManage: true });
 		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('An error occurred'));
 	});
+
+	it('clears items and restoreTarget on space switch and drops late responses from the previous space', async () => {
+		const space1 = Promise.withResolvers<{ items: typeof item[] }>();
+		const space2 = Promise.withResolvers<{ items: typeof item[] }>();
+		api.trashAdminList.mockReturnValueOnce(space1.promise).mockReturnValueOnce(space2.promise);
+		const view = render(AdminTrashPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledWith(7));
+		await view.rerender({ spaceId: 8, canManage: true });
+		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledWith(8));
+		space2.resolve({ items: [{ ...item, id: 82, name: 'Space8.pdf' }] });
+		await vi.waitFor(() => expect(screen.getByText('Space8.pdf')).toBeTruthy());
+		space1.resolve({ items: [{ ...item, id: 71, name: 'StaleSpace7.pdf' }] });
+		await new Promise((r) => setTimeout(r, 10));
+		expect(screen.getByText('Space8.pdf')).toBeTruthy();
+		expect(screen.queryByText('StaleSpace7.pdf')).toBeNull();
+	});
+
+	it('closes an open restore confirmation when switching spaces', async () => {
+		api.trashAdminList
+			.mockResolvedValueOnce({ items: [item] })
+			.mockResolvedValueOnce({ items: [] });
+		const view = render(AdminTrashPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(screen.getByText(item.name)).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		await view.rerender({ spaceId: 9, canManage: true });
+		await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(screen.queryByText(item.name)).toBeNull();
+	});
+
+	it('re-reads authoritative trash list on unknown-outcome restore error', async () => {
+		api.trashAdminList.mockResolvedValue({ items: [item] });
+		api.purgeRestore.mockRejectedValueOnce(new DOMException('aborted', 'AbortError'));
+		render(AdminTrashPanel, { spaceId: 7, canManage: true });
+		await vi.waitFor(() => expect(screen.getByText(item.name)).toBeTruthy());
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+		await fireEvent.click(screen.getAllByRole('button', { name: 'Restore' }).at(-1)!);
+		await vi.waitFor(() => expect(api.trashAdminList).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain('timed out'));
+	});
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { driveErrorMessage } from './errors';
+import { driveErrorMessage, isUnauthorizedError, isUnknownOutcomeError } from './errors';
 import { DriveError } from './api';
 import { setLocale, t } from '$lib/i18n';
 import { extractSafeErrorDetails } from '$lib/errors';
@@ -57,5 +57,22 @@ describe('driveErrorMessage', () => {
 			status: 503,
 			requestId: 'req-drv-503',
 		});
+	});
+});
+
+describe('isUnknownOutcomeError / isUnauthorizedError', () => {
+	it('classifies 502, 504, AbortError, and TimeoutError as unknown-outcome', () => {
+		expect(isUnknownOutcomeError(new DriveError({ status: 502, code: '', detail: 'bad gateway' }))).toBe(true);
+		expect(isUnknownOutcomeError(new DriveError({ status: 504, code: '', detail: 'timeout' }))).toBe(true);
+		expect(isUnknownOutcomeError(new DOMException('aborted', 'AbortError'))).toBe(true);
+		expect(isUnknownOutcomeError(new DOMException('timed out', 'TimeoutError'))).toBe(true);
+		expect(isUnknownOutcomeError(new DriveError({ status: 500, code: '', detail: 'internal' }))).toBe(false);
+		expect(isUnknownOutcomeError(new DriveError({ status: 503, code: '', detail: 'unavailable' }))).toBe(false);
+		expect(isUnknownOutcomeError(new DriveError({ status: 400, code: 'BZ145', detail: 'bad' }))).toBe(false);
+	});
+
+	it('classifies only 401 as unauthorized', () => {
+		expect(isUnauthorizedError(new DriveError({ status: 401, code: '', detail: 'expired' }))).toBe(true);
+		expect(isUnauthorizedError(new DriveError({ status: 403, code: 'BZ140', detail: 'denied' }))).toBe(false);
 	});
 });

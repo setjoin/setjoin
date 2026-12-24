@@ -12,7 +12,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Card, Button, Input, Spinner, Tabs, showToast } from '$lib/components/ui';
+	import { Card, Button, Dialog, Input, Spinner, Tabs, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import SharingDefaultEditor from './SharingDefaultEditor.svelte';
@@ -28,10 +28,18 @@
 		type SharingAuditRow,
 		type AdminUser
 	} from '$lib/admin/client';
+	import { isUnknownOutcomeError } from '$lib/drive/errors';
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
 	type TabId = 'defaults' | 'user' | 'audit';
+
+	interface DeleteDefaultTarget {
+		row: SharingDefaultAdminRow;
+		context: 'defaults' | 'user';
+		userId?: number;
+		userEmail?: string;
+	}
 
 	const TABS: TabItem[] = [
 		{ id: 'defaults', label: t('admin.sharing.tab.defaults') },
@@ -46,22 +54,37 @@
 	// ── Defaults tab ──
 	let defaults = $state<SharingDefaultAdminRow[]>([]);
 	let defaultsLoading = $state(false);
+	let defaultsQuerySeq = 0;
 	let editorOpen = $state(false);
 	let editorLockUser = $state<{ userId: number; email: string } | null>(null);
+	let deleteTarget = $state<DeleteDefaultTarget | null>(null);
+	let deleteBusy = $state(false);
+	let deleteError = $state('');
 
 	// ── Per-user tab ──
 	let userQuery = $state('');
 	let userResults = $state<AdminUser[]>([]);
 	let userSearching = $state(false);
+	let userSearchSeq = 0;
 	let oversight = $state<SharingUserOversight | null>(null);
 	let oversightLoading = $state(false);
+	let oversightQuerySeq = 0;
 
 	// ── Audit tab ──
 	let auditRows = $state<SharingAuditRow[]>([]);
 	let auditLoading = $state(false);
+	let auditError = $state('');
 	let auditOffset = $state(0);
-	let auditHasMore = $state(true);
+	let auditHasMore = $state(false);
 	let auditUserFilter = $state('');
+	let auditCandidates = $state<AdminUser[]>([]);
+	let auditSearching = $state(false);
+	let auditSearchError = $state('');
+	let auditHasSearched = $state(false);
+	let auditNoMatchQuery = $state('');
+	let auditSelectedUser = $state<AdminUser | null>(null);
+	let auditUserSearchSeq = 0;
+	let auditQuerySeq = 0;
 
 	onMount(() => loadTab(activeTab));
 
@@ -73,17 +96,21 @@
 
 	async function loadTab(tab: TabId) {
 		if (tab === 'defaults') await loadDefaults();
-		else if (tab === 'audit') await loadAudit(0);
+		else if (tab === 'audit') await loadAudit(0, auditSelectedUser?.id ?? null);
 	}
 
 	async function loadDefaults() {
+		const requestId = ++defaultsQuerySeq;
 		defaultsLoading = true;
 		try {
-			defaults = await adminListSharingDefaults();
+			const nextDefaults = await adminListSharingDefaults();
+			if (requestId !== defaultsQuerySeq) return;
+			defaults = nextDefaults;
 		} catch (e) {
+			if (requestId !== defaultsQuerySeq) return;
 			error = parseError(e).message;
 		} finally {
-			defaultsLoading = false;
+			if (requestId === defaultsQuerySeq) defaultsLoading = false;
 		}
 	}
 
@@ -107,66 +134,197 @@
 		if (oversight) await selectUser(oversight.userId, oversight.email);
 	}
 
-	async function deleteDefault(id: number) {
+	function requestDeleteDefault(row: SharingDefaultAdminRow, context: 'defaults' | 'user', user?: { userId: number; email: string }) {
+		if (!canManage) return;
+		deleteError = '';
+		deleteTarget = {
+			row,
+			context,
+			userId: user?.userId,
+			userEmail: user?.email
+		};
+	}
+
+	function cancelDeleteDefault() {
+		if (deleteBusy) return;
+		deleteTarget = null;
+		deleteError = '';
+	}
+
+	function countRemainingMatching(rows: SharingDefaultAdminRow[], deleted: SharingDefaultAdminRow): number {
+		return rows.filter(
+			(r) =>
+				r.resource === deleted.resource &&
+				r.ownerScope === deleted.ownerScope &&
+				r.ownerRef === deleted.ownerRef
+		).length;
+	}
+
+	async function confirmDeleteDefault() {
+		const target = deleteTarget;
+		if (!target || !canManage || deleteBusy) return;
+		deleteBusy = true;
+		deleteError = '';
 		try {
-			await adminDeleteSharingDefault(id);
-			showToast(t('admin.sharing.deleted'));
-			await loadDefaults();
-			if (oversight) await selectUser(oversight.userId, oversight.email);
+			await adminDeleteSharingDefault(target.row.id);
+			const refreshedDefaults = await adminListSharingDefaults().catch(() => null);
+			if (refreshedDefaults !== null) defaults = refreshedDefaults;
+			const targetUserId = target.context === 'user' ? target.userId : oversight?.userId;
+			let refreshedOversight: SharingUserOversight | null = null;
+			if (targetUserId !== undefined) {
+				refreshedOversight = await adminSharingUserOversight(targetUserId).catch(() => null);
+				if (refreshedOversight !== null && oversight?.userId === targetUserId) {
+					oversight = refreshedOversight;
+				}
+			}
+			const remaining =
+				target.context === 'user' && refreshedOversight
+					? refreshedOversight.defaults.length
+					: refreshedDefaults
+						? countRemainingMatching(refreshedDefaults, target.row)
+						: 0;
+			showToast(
+				remaining > 0
+					? t('admin.sharing.deleted_reread', { count: String(remaining) })
+					: t('admin.sharing.deleted_reread_none')
+			);
+			deleteTarget = null;
 		} catch (e) {
-			error = parseError(e).message;
+			if (isUnknownOutcomeError(e)) {
+				await loadDefaults();
+				if (oversight) await selectUser(oversight.userId, oversight.email);
+				deleteError = t('drive.errors.unknownOutcome');
+			} else {
+				deleteError = parseError(e).message;
+			}
+		} finally {
+			deleteBusy = false;
 		}
 	}
 
 	async function searchUsers() {
 		const q = userQuery.trim();
-		if (!q) return;
+		const requestId = ++userSearchSeq;
+		if (!q) {
+			userResults = [];
+			userSearching = false;
+			return;
+		}
 		userSearching = true;
 		error = '';
 		try {
-			userResults = await adminUserList(q, 10, 0);
+			const nextResults = await adminUserList(q, 10, 0);
+			if (requestId !== userSearchSeq) return;
+			userResults = nextResults;
 		} catch (e) {
+			if (requestId !== userSearchSeq) return;
+			userResults = [];
 			error = parseError(e).message;
 		} finally {
-			userSearching = false;
+			if (requestId === userSearchSeq) userSearching = false;
 		}
 	}
 
 	async function selectUser(id: number, _email: string) {
+		const requestId = ++oversightQuerySeq;
 		oversightLoading = true;
 		error = '';
 		try {
-			oversight = await adminSharingUserOversight(id);
+			const nextOversight = await adminSharingUserOversight(id);
+			if (requestId !== oversightQuerySeq) return;
+			oversight = nextOversight;
 		} catch (e) {
+			if (requestId !== oversightQuerySeq) return;
 			oversight = null;
 			error = parseError(e).message;
 		} finally {
-			oversightLoading = false;
+			if (requestId === oversightQuerySeq) oversightLoading = false;
 		}
 	}
 
-	async function loadAudit(offset: number) {
-		auditLoading = true;
+	async function applyAuditUserSearch() {
+		const filter = auditUserFilter.trim();
+		const searchId = ++auditUserSearchSeq;
+		auditSearchError = '';
+		auditNoMatchQuery = '';
+		auditCandidates = [];
+		if (!filter) {
+			auditSearching = false;
+			auditHasSearched = false;
+			auditSelectedUser = null;
+			await loadAudit(0, null);
+			return;
+		}
+		auditSearching = true;
+		auditHasSearched = false;
 		try {
-			let uid: number | undefined;
-			const filter = auditUserFilter.trim();
-			if (filter) {
-				const users = await adminUserList(filter, 1, 0);
-				uid = users[0]?.id;
-				if (!uid) {
-					auditRows = [];
-					auditHasMore = false;
-					return;
-				}
+			const users = await adminUserList(filter, 10, 0);
+			if (searchId !== auditUserSearchSeq) return;
+			auditHasSearched = true;
+			if (users.length === 0) {
+				auditNoMatchQuery = filter;
+				auditCandidates = [];
+			} else {
+				auditCandidates = users;
 			}
-			const rows = await adminListSharingAudit(50, offset, uid);
+		} catch (e) {
+			if (searchId !== auditUserSearchSeq) return;
+			auditCandidates = [];
+			auditSearchError = parseError(e).message || t('admin.sharing.audit.search_failed');
+		} finally {
+			if (searchId === auditUserSearchSeq) auditSearching = false;
+		}
+	}
+
+	function selectAuditCandidate(u: AdminUser) {
+		auditUserSearchSeq += 1;
+		auditSearching = false;
+		auditSearchError = '';
+		auditNoMatchQuery = '';
+		auditHasSearched = false;
+		auditCandidates = [];
+		auditSelectedUser = u;
+		auditRows = [];
+		auditOffset = 0;
+		auditHasMore = false;
+		void loadAudit(0, u.id);
+	}
+
+	function clearAuditIdentityFilter() {
+		auditUserSearchSeq += 1;
+		auditSearching = false;
+		auditSearchError = '';
+		auditNoMatchQuery = '';
+		auditHasSearched = false;
+		auditCandidates = [];
+		auditSelectedUser = null;
+		auditUserFilter = '';
+		auditRows = [];
+		auditOffset = 0;
+		auditHasMore = false;
+		void loadAudit(0, null);
+	}
+
+	async function loadAudit(offset: number, userId: number | null = auditSelectedUser?.id ?? null) {
+		const requestId = ++auditQuerySeq;
+		const targetUserId = userId;
+		auditLoading = true;
+		auditError = '';
+		if (offset === 0) {
+			auditRows = [];
+			auditHasMore = false;
+		}
+		try {
+			const rows = await adminListSharingAudit(50, offset, targetUserId ?? undefined);
+			if (requestId !== auditQuerySeq || (auditSelectedUser?.id ?? null) !== targetUserId) return;
 			auditRows = offset === 0 ? rows : [...auditRows, ...rows];
 			auditOffset = offset + rows.length;
 			auditHasMore = rows.length === 50;
 		} catch (e) {
-			error = parseError(e).message;
+			if (requestId !== auditQuerySeq || (auditSelectedUser?.id ?? null) !== targetUserId) return;
+			auditError = parseError(e).message || t('admin.sharing.audit.query_failed');
 		} finally {
-			auditLoading = false;
+			if (requestId === auditQuerySeq) auditLoading = false;
 		}
 	}
 
@@ -242,7 +400,7 @@
 											type="button"
 											class="shc-icon-btn shc-icon-btn--danger"
 											aria-label={t('admin.sharing.delete')}
-											onclick={() => deleteDefault(row.id)}
+											onclick={() => requestDeleteDefault(row, 'defaults')}
 										>
 											<Icon name="Trash2" size={16} />
 										</button>
@@ -310,7 +468,7 @@
 											type="button"
 											class="shc-icon-btn shc-icon-btn--danger"
 											aria-label={t('admin.sharing.delete')}
-											onclick={() => deleteDefault(d.id)}
+											onclick={() => requestDeleteDefault(d, 'user', oversight ? { userId: oversight.userId, email: oversight.email } : undefined)}
 										>
 											<Icon name="Trash2" size={16} />
 										</button>
@@ -351,17 +509,68 @@
 					label={t('admin.sharing.audit.filter')}
 					placeholder={t('admin.sharing.user.search_placeholder')}
 					bind:value={auditUserFilter}
-					onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && loadAudit(0)}
+					onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && applyAuditUserSearch()}
 				/>
-				<Button variant="secondary" size="sm" disabled={auditLoading} onclick={() => loadAudit(0)}>
+				<Button variant="secondary" size="sm" onclick={() => applyAuditUserSearch()}>
 					{t('admin.sharing.audit.apply')}
 				</Button>
 			</div>
+			{#if auditSelectedUser}
+				<div class="shc-filter-chip" role="status">
+					<span>{t('admin.sharing.audit.active_filter', { email: auditSelectedUser.email })}</span>
+					<Button variant="ghost" size="sm" onclick={clearAuditIdentityFilter}>
+						{t('admin.sharing.audit.clear_filter')}
+					</Button>
+				</div>
+			{:else}
+				<p class="shc-muted shc-audit-hint">{t('admin.sharing.audit.all_users_scope')}</p>
+			{/if}
+			{#if auditSearching}
+				<div class="shc-inline-status"><Spinner size={16} /></div>
+			{:else if auditSearchError}
+				<div class="shc-error-row">
+					<p class="shc-error" role="alert">{auditSearchError}</p>
+					<Button variant="secondary" size="sm" onclick={() => applyAuditUserSearch()}>{t('common.retry')}</Button>
+				</div>
+			{:else if auditNoMatchQuery}
+				<p class="shc-muted shc-audit-hint" role="status">{t('admin.sharing.audit.no_user', { q: auditNoMatchQuery })}</p>
+			{:else if auditCandidates.length > 0}
+				<p class="shc-section shc-audit-hint">{t('admin.sharing.audit.candidates')}</p>
+				<ul class="shc-user-results">
+					{#each auditCandidates as u (u.id)}
+						<li>
+							<button type="button" class="shc-user-result" onclick={() => selectAuditCandidate(u)}>
+								<span>{u.email}</span>
+								<span class="shc-user-name">{u.displayName}</span>
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
 		</Card>
 		{#if auditLoading && auditRows.length === 0}
 			<div class="shc-loading"><Spinner /></div>
+		{:else if auditError}
+			<Card>
+				<div class="shc-error-row">
+					<p class="shc-error" role="alert">{auditError}</p>
+					<Button variant="secondary" size="sm" onclick={() => loadAudit(0, auditSelectedUser?.id ?? null)}>
+						{t('common.retry')}
+					</Button>
+				</div>
+			</Card>
 		{:else if auditRows.length === 0}
-			<Card><p class="shc-muted shc-audit-empty">{t('admin.sharing.audit.empty')}</p></Card>
+			<Card>
+				<p class="shc-muted shc-audit-empty">
+					{#if auditSelectedUser}
+						{t('admin.sharing.audit.no_audit_for_user', { email: auditSelectedUser.email })}
+					{:else if !auditHasSearched}
+						{t('admin.sharing.audit.not_searched')}
+					{:else}
+						{t('admin.sharing.audit.empty')}
+					{/if}
+				</p>
+			</Card>
 		{:else}
 			<Card flush>
 				<table class="shc-table">
@@ -387,7 +596,7 @@
 			</Card>
 			{#if auditHasMore}
 				<div class="shc-load-more">
-					<Button variant="ghost" onclick={() => loadAudit(auditOffset)} disabled={auditLoading}>
+					<Button variant="ghost" onclick={() => loadAudit(auditOffset, auditSelectedUser?.id ?? null)} disabled={auditLoading}>
 						{#if auditLoading}<Spinner />{/if}
 						{t('admin.sharing.audit.load_more')}
 					</Button>
@@ -396,6 +605,39 @@
 		{/if}
 	{/if}
 </div>
+
+<Dialog open={deleteTarget !== null} title={t('admin.sharing.delete_confirm_title')} onClose={cancelDeleteDefault}>
+	{#if deleteTarget}
+		<div class="shc-delete-confirm">
+			<p>
+				{t('admin.sharing.delete_confirm_body', {
+					scope: scopeLabel(deleteTarget.row),
+					audience: audienceLabel(deleteTarget.row),
+					level: t(`sharing.level.${deleteTarget.row.level}`),
+					id: String(deleteTarget.row.id)
+				})}
+			</p>
+			{#if deleteTarget.userEmail}
+				<p class="shc-muted">{t('admin.sharing.delete_confirm_user_note', { email: deleteTarget.userEmail })}</p>
+			{/if}
+			{#if deleteTarget.row.level === 'none' || deleteTarget.row.level === 'freebusy'}
+				<p class="shc-warning" role="status">
+					{t('admin.sharing.delete_confirm_broaden', { level: t(`sharing.level.${deleteTarget.row.level}`) })}
+				</p>
+			{/if}
+			{#if deleteError}
+				<p class="shc-error" role="alert">{deleteError}</p>
+			{/if}
+		</div>
+	{/if}
+	{#snippet footer()}
+		<Button variant="secondary" disabled={deleteBusy} onclick={cancelDeleteDefault}>{t('common.cancel')}</Button>
+		<Button variant="danger" disabled={deleteBusy} onclick={confirmDeleteDefault}>
+			{#if deleteBusy}<Spinner size={16} />{/if}
+			{t('admin.sharing.delete_confirm_action')}
+		</Button>
+	{/snippet}
+</Dialog>
 
 <SharingDefaultEditor
 	open={editorOpen}
@@ -437,6 +679,50 @@
 	.shc-error {
 		font-size: var(--text-sm);
 		color: var(--danger-fg);
+		margin: 0;
+	}
+	.shc-error-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		flex-wrap: wrap;
+	}
+	.shc-error-row .shc-error {
+		flex: 1;
+		min-width: 0;
+	}
+	.shc-filter-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+		margin-top: var(--space-2);
+		padding: var(--space-1) var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+		background: var(--surface-sunken);
+		font-size: var(--text-sm);
+	}
+	.shc-audit-hint {
+		margin-top: var(--space-2);
+	}
+	.shc-inline-status {
+		padding-top: var(--space-2);
+	}
+	.shc-delete-confirm {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2);
+		font-size: var(--text-sm);
+	}
+	.shc-delete-confirm p {
+		margin: 0;
+	}
+	.shc-warning {
+		font-size: var(--text-sm);
+		color: var(--warning-fg);
+		background: var(--warning-bg);
+		padding: var(--space-2);
+		border-radius: var(--radius-sm);
 	}
 	.shc-loading {
 		display: flex;

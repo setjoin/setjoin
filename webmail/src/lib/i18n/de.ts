@@ -6296,6 +6296,32 @@ const de: Record<string, string> = {
   "admin.sharing.audit.col_actor": "Akteur",
   "admin.sharing.audit.col_action": "Aktion",
   "admin.sharing.audit.col_target": "Ziel",
+  "admin.sharing.delete_confirm_title": "Freigaberegel entfernen",
+  "admin.sharing.delete_confirm_body":
+    "Regel {scope} für {audience} ({level}, Regel #{id}) entfernen. Nach dem Entfernen wertet der Server den Zugriff nach der Rangfolge neu aus (Benutzer, Gruppe, Abteilung, Organisation, dann kein Zugriff). Diese Ansicht sagt nicht den endgültigen Stand jedes Betrachters voraus und liest die autoritative Liste anschließend neu.",
+  "admin.sharing.delete_confirm_broaden":
+    "Das Entfernen dieser {level}-Überschreibung kann den Zugriff erweitern, falls eine Gruppen-, Abteilungs- oder Organisationsvorgabe gilt.",
+  "admin.sharing.delete_confirm_user_note": "Benutzer: {email}",
+  "admin.sharing.delete_confirm_action": "Entfernen bestätigen",
+  "admin.sharing.deleted_reread":
+    "Regel entfernt. Autoritative Liste aktualisiert ({count} verbleibende passende Standards).",
+  "admin.sharing.deleted_reread_none":
+    "Regel entfernt. Autoritative Liste aktualisiert (keine passenden Standards übrig; der Server wertet als kein Zugriff aus, sofern keine explizite Freigabe besteht).",
+  "admin.sharing.audit.clear_filter": "Identitätsfilter entfernen",
+  "admin.sharing.audit.active_filter": "Gefiltert nach {email}",
+  "admin.sharing.audit.candidates": "Benutzer per E-Mail auswählen",
+  "admin.sharing.audit.not_searched":
+    "Zeigt alle Freigabeänderungen. Nach E-Mail oder Name suchen, um einen bestimmten Benutzer zu filtern.",
+  "admin.sharing.audit.no_user":
+    'Kein passender Benutzer für „{q}" gefunden. Versuchen Sie die vollständige E-Mail-Adresse.',
+  "admin.sharing.audit.no_audit_for_user":
+    "Keine Freigabeänderungen für {email} aufgezeichnet.",
+  "admin.sharing.audit.query_failed":
+    "Freigabe-Prüfprotokolle konnten nicht geladen werden.",
+  "admin.sharing.audit.search_failed":
+    "Benutzer konnten nicht gesucht werden.",
+  "admin.sharing.audit.all_users_scope":
+    "Bereich: alle Benutzer (vom Server zurückgegebene Prüfprotokolle).",
 
   // ── Meet recordings admin (Meet B2 Task 8, whole-pipeline review UX #11) ──
   "admin.meetRecordings.title": "Meeting-Aufzeichnungen",
@@ -6551,6 +6577,25 @@ const de: Record<string, string> = {
   "drive.tree.trashView": "Papierkorb",
   "drive.tree.collapse": "Einklappen",
   "drive.tree.expand": "Ausklappen",
+  "drive.breadcrumb.label": "Ordnerpfad",
+  "drive.breadcrumb.up": "Eine Ebene höher",
+  "drive.tree.folderLoadFailed":
+    '„{name}" konnte nicht geöffnet werden. Der vorherige Ort wird weiterhin angezeigt.',
+  "drive.tree.trashedNotice": '„{name}" wurde in den Papierkorb verschoben.',
+  "drive.tree.viewTrash": "Papierkorb öffnen",
+  "drive.tree.restoredNotice":
+    '„{name}" wurde aus dem Papierkorb wiederhergestellt.',
+  "drive.tree.destroyTitle": "Endgültig löschen",
+  "drive.tree.destroyConfirmFile":
+    '„{name}" endgültig löschen? Dies kann nicht rückgängig gemacht werden.',
+  "drive.tree.destroyConfirmFolder":
+    'Ordner „{name}" und den gesamten Inhalt endgültig löschen? Dies kann nicht rückgängig gemacht werden.',
+  "drive.errors.unknownOutcome":
+    "Zeitüberschreitung oder Verbindungsverlust vor der Bestätigung. Die aktuelle Liste wird neu geladen, um das tatsächliche Ergebnis zu prüfen.",
+  "drive.errors.sessionExpired":
+    "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.",
+  "drive.version.loadFailed":
+    'Versionen für „{name}" konnten nicht geladen werden.',
   "drive.upload.drop": "Hochladen",
   "drive.upload.progress": "Wird hochgeladen",
   "drive.upload.complete": "Hochgeladen",
@@ -6654,6 +6699,21 @@ const de: Record<string, string> = {
   "drive.access.title": "Eigenschaften und Berechtigungen",
   "drive.access.properties": "Eigenschaften und Berechtigungen",
   "drive.access.effectiveSummary": "Wirksamer Zugriff",
+  "drive.access.yourAccess": "Ihr Zugriff: {items}",
+  "drive.access.revokeConfirmWithObject":
+    'Konfigurierten Zugriff von {name} auf „{object}" entfernen. Verwaltete Offlinekopien können vom Gerät entfernt werden.',
+  "drive.access.source.legacy_folder_admin": "Ordneradministrator",
+  "drive.access.source.approval": "Genehmigte Anfrage",
+  "drive.access.source.emergency": "Notfallzugriff",
+  "drive.access.searchHint":
+    "Geben Sie mindestens 2 Zeichen ein, um zu suchen.",
+  "drive.access.searchEmpty": "Keine passenden Personen oder Gruppen gefunden.",
+  "drive.access.requestSummary":
+    'Download-Zugriff auf „{name}" wird angefordert (nur dieses Element, 60 Minuten). Ein geschäftlicher Grund mit mindestens 8 Zeichen ist erforderlich.',
+  "drive.access.requestReasonTooShort":
+    "Geben Sie mindestens 8 Zeichen (ohne Leerzeichen) ein, um die Anfrage zu senden.",
+  "drive.access.inheritancePreviewFailed":
+    "Vererbungsänderung konnte nicht als Vorschau geladen werden.",
   "drive.access.people": "Personen mit Zugriff",
   "drive.access.direct": "Direkt",
   "drive.access.inheritedCount": "Geerbt ({n})",
@@ -6998,6 +7058,9 @@ const de: Record<string, string> = {
   "drive.search.label": "Dateien durchsuchen",
   "drive.search.placeholder": "Nach Name suchen…",
   "drive.search.scope.all": "Alle Bereiche",
+  "drive.search.scope.label": "Suchbereich",
+  "drive.search.scope.current": "Aktueller Bereich: {name}",
+  "drive.search.scope.showing": "Ergebnisse aus: {scope}",
   "drive.search.noResults": 'Keine Dateien für „{q}"',
   "drive.search.resultCount": "{n} Ergebnisse",
 
