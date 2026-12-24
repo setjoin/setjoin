@@ -1217,4 +1217,67 @@ describe('T54 start command state machine', () => {
 		expect(await admin.refreshJobs()).not.toBe('ignored');
 		expect(admin.jobsPhase).toBe('error');
 	});
+
+	it('fences context edits during res.json() and keeps unconfirmed gate for non-4xx failures', async () => {
+		// (a) Target edit during res.json() on OK response: discards receipt and refreshes jobs
+		{
+			const { admin, mocks } = makeHarness();
+			addTargets(admin, 1);
+			const jsonCtrl = deferred<unknown>();
+			mocks.startMigration.mockResolvedValueOnce({ ok: true, status: 201, json: () => jsonCtrl.promise } as Response);
+			const run = admin.startMigration();
+			await flush();
+			admin.addTarget({ sourceEmail: 'extra@test', targetEmail: 'extra@test' });
+			jsonCtrl.resolve({ status: 'pending', ids: ['77'] });
+			await run;
+			expect(admin.start.phase).toBe('idle');
+			expect(admin.lastAccepted).toBeNull();
+			expect(admin.targets).toHaveLength(2);
+			expect(mocks.readJobs).toHaveBeenCalledTimes(1);
+		}
+		// (b) Target edit + thrown 503: keeps unconfirmed gate and refreshes jobs
+		{
+			const { admin, mocks } = makeHarness();
+			addTargets(admin, 1);
+			const pending = deferred<Response>();
+			mocks.startMigration.mockReturnValueOnce(pending.promise);
+			const run = admin.startMigration();
+			await flush();
+			admin.addTarget({ sourceEmail: 'extra@test', targetEmail: 'extra@test' });
+			pending.reject(statusError(503));
+			await run;
+			expect(admin.start.phase).toBe('unconfirmed');
+			expect(admin.retryGate).toBe('unconfirmed');
+			expect(mocks.readJobs).toHaveBeenCalledTimes(1);
+		}
+		// (c) Target edit + thrown 400: discards cleanly
+		{
+			const { admin, mocks } = makeHarness();
+			addTargets(admin, 1);
+			const pending = deferred<Response>();
+			mocks.startMigration.mockReturnValueOnce(pending.promise);
+			const run = admin.startMigration();
+			await flush();
+			admin.addTarget({ sourceEmail: 'extra@test', targetEmail: 'extra@test' });
+			pending.reject(statusError(400));
+			await run;
+			expect(admin.start.phase).toBe('idle');
+			expect(admin.retryGate).toBe('none');
+		}
+		// (d) Target edit during res.json() on returned 502: keeps unconfirmed gate and refreshes jobs
+		{
+			const { admin, mocks } = makeHarness();
+			addTargets(admin, 1);
+			const jsonCtrl = deferred<unknown>();
+			mocks.startMigration.mockResolvedValueOnce({ ok: false, status: 502, json: () => jsonCtrl.promise } as Response);
+			const run = admin.startMigration();
+			await flush();
+			admin.addTarget({ sourceEmail: 'extra@test', targetEmail: 'extra@test' });
+			jsonCtrl.resolve({});
+			await run;
+			expect(admin.start.phase).toBe('unconfirmed');
+			expect(admin.retryGate).toBe('unconfirmed');
+			expect(mocks.readJobs).toHaveBeenCalledTimes(1);
+		}
+	});
 });

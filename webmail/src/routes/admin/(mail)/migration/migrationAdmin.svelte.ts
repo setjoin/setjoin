@@ -800,7 +800,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				if (disposed || seq !== startSeq || startController !== own) return;
 				if (isAbortError(err) && own.signal.aborted) return;
 				const status = statusOf(err);
-				const definiteReject = status !== null && status >= 400 && status < 500;
+				const definiteReject = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
 				if (!contextStillMatches()) {
 					if (definiteReject) {
 						discardLateStart();
@@ -808,6 +808,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 						start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status, errorKey: 'start.unconfirmed' };
 						retryGate = 'unconfirmed';
 						retryArmed = false;
+						if (!disposed) await refreshJobs();
 					}
 					return;
 				}
@@ -823,12 +824,24 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				return;
 			}
 			if (disposed || seq !== startSeq || startController !== own) return;
+			const handleContextMismatch = () => {
+				if (res.ok) {
+					refreshAfter = true;
+					discardLateStart();
+					return;
+				}
+				const definiteReject = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+				if (definiteReject) {
+					discardLateStart();
+					return;
+				}
+				start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
+				retryGate = 'unconfirmed';
+				retryArmed = false;
+				refreshAfter = true;
+			};
 			if (!contextStillMatches()) {
-				// The command was already sent and acknowledged, but its context is
-				// gone. Drop the receipt (new list/source must not inherit it) and
-				// still refresh the tasks so the accepted work becomes visible.
-				if (res.ok) refreshAfter = true;
-				discardLateStart();
+				handleContextMismatch();
 				if (refreshAfter) await refreshJobs();
 				return;
 			}
@@ -840,8 +853,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 			}
 			if (disposed || seq !== startSeq || startController !== own) return;
 			if (!contextStillMatches()) {
-				if (res.ok) refreshAfter = true;
-				discardLateStart();
+				handleContextMismatch();
 				if (refreshAfter) await refreshJobs();
 				return;
 			}
