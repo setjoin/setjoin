@@ -791,6 +791,8 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 		retryArmed = false;
 		start = { ...idleStart(), phase: 'submitting', expected: snapshot.length };
 		const contextStillMatches = () => key === sourceKey && startContextDigest() === contextDigest;
+		const isDefiniteRejectStatus = (status: number | null) =>
+			status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
 		let refreshAfter = false;
 		try {
 			let res: Response;
@@ -800,7 +802,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				if (disposed || seq !== startSeq || startController !== own) return;
 				if (isAbortError(err) && own.signal.aborted) return;
 				const status = statusOf(err);
-				const definiteReject = status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
+				const definiteReject = isDefiniteRejectStatus(status);
 				if (!contextStillMatches()) {
 					if (definiteReject) {
 						discardLateStart();
@@ -830,7 +832,7 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 					discardLateStart();
 					return;
 				}
-				const definiteReject = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+				const definiteReject = isDefiniteRejectStatus(res.status);
 				if (definiteReject) {
 					discardLateStart();
 					return;
@@ -857,7 +859,20 @@ export function createMigrationAdmin(deps: MigrationAdminDeps) {
 				if (refreshAfter) await refreshJobs();
 				return;
 			}
-			const receipt = res.ok ? parseStartReceipt(body) : null;
+			if (!res.ok) {
+				const definiteReject = isDefiniteRejectStatus(res.status);
+				if (definiteReject) {
+					start = { ...idleStart(), phase: 'rejected', expected: snapshot.length, status: res.status, errorKey: 'start.rejected' };
+					retryGate = 'none';
+					retryArmed = false;
+				} else {
+					start = { ...idleStart(), phase: 'unconfirmed', expected: snapshot.length, status: res.status, errorKey: 'start.unconfirmed' };
+					retryGate = 'unconfirmed';
+					retryArmed = false;
+				}
+				return;
+			}
+			const receipt = parseStartReceipt(body);
 			if (receipt) {
 				const partial = receipt.ids.length !== snapshot.length;
 				lastAccepted = { ids: receipt.ids, expected: snapshot.length, partial };

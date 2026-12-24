@@ -1280,4 +1280,34 @@ describe('T54 start command state machine', () => {
 			expect(mocks.readJobs).toHaveBeenCalledTimes(1);
 		}
 	});
+
+	it('classifies context-matching non-OK Responses and 408/429 failures accurately', async () => {
+		for (const status of [400, 409]) {
+			const { admin, mocks } = makeHarness();
+			addTargets(admin, 1);
+			mocks.startMigration.mockResolvedValueOnce({ ok: false, status, json: async () => ({}) } as Response);
+			await admin.startMigration();
+			expect(admin.start.phase).toBe('rejected');
+			expect(admin.start.errorKey).toBe('start.rejected');
+			expect(admin.retryGate).toBe('none');
+		}
+		for (const status of [502, 503, 408, 429]) {
+			const { admin, mocks } = makeHarness();
+			addTargets(admin, 1);
+			mocks.startMigration.mockResolvedValueOnce({ ok: false, status, json: async () => ({}) } as Response);
+			await admin.startMigration();
+			expect(admin.start.phase).toBe('unconfirmed');
+			expect(admin.start.errorKey).toBe('start.unconfirmed');
+			expect(admin.retryGate).toBe('unconfirmed');
+		}
+		for (const status of [408, 429]) {
+			const { admin, mocks } = makeHarness();
+			addTargets(admin, 1);
+			mocks.startMigration.mockRejectedValueOnce(statusError(status));
+			await admin.startMigration();
+			expect(admin.start.phase).toBe('unconfirmed');
+			expect(admin.start.errorKey).toBe('start.unconfirmed');
+			expect(admin.retryGate).toBe('unconfirmed');
+		}
+	});
 });
