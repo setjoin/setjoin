@@ -323,8 +323,8 @@ pub const AUTHORITY_RESOLVE: SqlContract = SqlContract {
 pub const AUTHORITY_DENIED_AUDIT: SqlContract = SqlContract {
     id: "rules.authority_denied_audit",
     domain: "rules",
-    sql: "SELECT audit_write(NULL,'console.denied','console',NULL,$1::text::jsonb,NULL,NULL,$2,'core')::text",
-    params: &[Type::TEXT, Type::TEXT],
+    sql: "SELECT audit_write(NULL,'console.denied','console',NULL,jsonb_build_object('actor_id',$1::bigint,'surface',$2::text,'operation',$3::text),NULL,NULL,NULL,'core')::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,

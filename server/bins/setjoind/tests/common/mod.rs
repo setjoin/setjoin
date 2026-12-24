@@ -13,6 +13,7 @@ pub mod commit;
 pub mod mux_oracle;
 pub mod problem_bytes;
 pub mod recovery;
+pub mod rule_audit;
 pub mod s3;
 pub mod webhook_receiver;
 

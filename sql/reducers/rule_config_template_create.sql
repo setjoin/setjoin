@@ -10,6 +10,7 @@ CREATE OR REPLACE FUNCTION rule_config_template_create(
 ) RETURNS BIGINT AS $$
 DECLARE
     v_id BIGINT;
+    v_after JSONB;
 BEGIN
     PERFORM public.rule_template_require_pipeline(p_actor);
     IF p_mailbox_id IS NULL OR p_mailbox_id <= 0
@@ -23,16 +24,12 @@ BEGIN
 
     INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
     VALUES (p_mailbox_id, p_name, TRUE, 0, 'server', p_conditions, p_actions, FALSE)
-    RETURNING id INTO v_id;
+    RETURNING id, jsonb_build_object('mailbox_id', mailbox_id, 'source', 'template')
+    INTO v_id, v_after;
 
     -- WP3 audit coverage: template instantiation writes a rule (core).
-    PERFORM audit_write(
-        p_actor, 'rule_config_template_create', 'rule', v_id,
-        NULL,
-        jsonb_build_object('name', p_name,
-                           'mailbox_id', p_mailbox_id,
-                           'source', 'template'),
-        NULL, NULL, 'core');
+    PERFORM audit_write(p_actor, 'rule_config_template_create', 'rule', v_id,
+                        NULL, v_after, NULL, NULL, 'core');
 
     PERFORM public.rule_personal_changed(p_mailbox_id, p_actor, 'rule.create', v_id);
     RETURN v_id;
