@@ -8,11 +8,18 @@ const emailTemplateList = vi.fn();
 const emailTemplateSet = vi.fn();
 const emailTemplateDelete = vi.fn();
 
+const nav = vi.hoisted(() => ({
+	callbacks: [] as Array<(arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void>,
+	beforeNavigate: vi.fn(),
+	goto: vi.fn(),
+}));
+
 vi.mock('$lib/jmap/emailTemplates', () => ({
 	emailTemplateList: (...args: unknown[]) => emailTemplateList(...args),
 	emailTemplateSet: (...args: unknown[]) => emailTemplateSet(...args),
 	emailTemplateDelete: (...args: unknown[]) => emailTemplateDelete(...args),
 }));
+vi.mock('$app/navigation', () => ({ beforeNavigate: nav.beforeNavigate, goto: nav.goto }));
 
 import TemplatesPage from './+page.svelte';
 
@@ -72,11 +79,25 @@ function deleteConfirmButton(dialog: HTMLElement): HTMLElement {
 	return within(dialog).getByRole('button', { name: /delete|remove/i });
 }
 
+function dispatchBeforeUnload(): Event {
+	const event = new Event('beforeunload', { cancelable: true });
+	window.dispatchEvent(event);
+	return event;
+}
 
 describe('Templates settings page', () => {
 	beforeEach(() => {
 		useLocale('en');
 		clearToasts();
+		nav.callbacks.length = 0;
+		nav.beforeNavigate.mockClear();
+		nav.beforeNavigate.mockImplementation(
+			(cb: (arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void) => {
+				nav.callbacks.push(cb);
+			}
+		);
+		nav.goto.mockClear();
+		nav.goto.mockResolvedValue(undefined);
 		emailTemplateList.mockResolvedValue(cloneTemplates(TEMPLATES));
 		emailTemplateSet.mockResolvedValue({ ...TEMPLATES[0] });
 		emailTemplateDelete.mockResolvedValue({ deleted: true, id: 'tpl-102' });
@@ -345,5 +366,368 @@ describe('Templates settings page', () => {
 		expect(name).toHaveValue('Revised confirmation');
 		expect(emailTemplateSet).not.toHaveBeenCalled();
 		expect(emailTemplateDelete).not.toHaveBeenCalled();
+	});
+
+	it('keeps the loaded list visible with a retry path when a post-save refresh fails', async () => {
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockRejectedValueOnce(new Error('refresh offline'));
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Updated subject' },
+		});
+		emailTemplateSet.mockResolvedValueOnce({ ...TEMPLATES[0], subject: 'Updated subject' });
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(i18n.t('templates.load_failed'));
+		expect(screen.getByText(TEMPLATES[0].name)).toBeInTheDocument();
+		expect(screen.getByText(TEMPLATES[1].name)).toBeInTheDocument();
+		expect(screen.queryByText(i18n.t('templates.empty'))).not.toBeInTheDocument();
+
+		emailTemplateList.mockResolvedValueOnce(cloneTemplates(TEMPLATES));
+		await fireEvent.click(within(alert).getByRole('button', { name: i18n.t('templates.retry') }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(screen.getByText(TEMPLATES[0].name)).toBeInTheDocument();
+		expect(screen.getByText(TEMPLATES[1].name)).toBeInTheDocument();
+		expect(emailTemplateList).toHaveBeenCalledTimes(3);
+	});
+
+	it('guards a dirty draft on New and keeps it until explicit discard', async () => {
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-new-btn')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		const name = screen.getByLabelText(i18n.t('templates.name'));
+		await fireEvent.input(name, { target: { value: 'Draft template' } });
+
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(i18n.t('templates.unsaved_title'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('templates.stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Draft template');
+
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: i18n.t('templates.discard') }));
+		await waitFor(() => expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue(''));
+		// The fresh New draft is clean, so Cancel exits without another prompt.
+		await fireEvent.click(screen.getByRole('button', { name: i18n.t('templates.cancel') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument();
+	});
+
+	it('guards a dirty template switch and switches only after explicit discard', async () => {
+		render(TemplatesPage);
+		const edit = await screen.findAllByRole('button', { name: i18n.t('templates.edit') });
+		await fireEvent.click(edit[0]);
+		// A clean switch replaces the editor immediately without a dirty prompt.
+		await fireEvent.click(edit[1]);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue(TEMPLATES[1].name);
+		await fireEvent.click(edit[0]);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue(TEMPLATES[0].name);
+
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: 'Order draft' },
+		});
+		await fireEvent.click(edit[1]);
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(i18n.t('templates.unsaved_title'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('templates.stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Order draft');
+
+		await fireEvent.click(edit[1]);
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: i18n.t('templates.discard') }));
+		await waitFor(() =>
+			expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue(TEMPLATES[1].name)
+		);
+		expect(screen.getByLabelText(i18n.t('templates.subject'))).toHaveValue(TEMPLATES[1].subject);
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+		expect(emailTemplateDelete).not.toHaveBeenCalled();
+	});
+
+	it('guards Cancel on a dirty template draft and exits immediately when clean', async () => {
+		render(TemplatesPage);
+		const edit = await screen.findAllByRole('button', { name: i18n.t('templates.edit') });
+		await fireEvent.click(edit[0]);
+		await fireEvent.click(screen.getByRole('button', { name: i18n.t('templates.cancel') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument();
+
+		await fireEvent.click(edit[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: 'Order draft' },
+		});
+		await fireEvent.click(screen.getByRole('button', { name: i18n.t('templates.cancel') }));
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(i18n.t('templates.unsaved_title'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('templates.stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Order draft');
+
+		await fireEvent.click(screen.getByRole('button', { name: i18n.t('templates.cancel') }));
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: i18n.t('templates.discard') }));
+		await waitFor(() =>
+			expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument()
+		);
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+	});
+
+	it('guards dirty route navigation via beforeNavigate and resumes goto on explicit discard', async () => {
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-new-btn')).toBeInTheDocument());
+		expect(nav.callbacks).toHaveLength(1);
+
+		const cleanCancel = vi.fn();
+		nav.callbacks[0]({
+			cancel: cleanCancel,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cleanCancel).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: 'Order draft' },
+		});
+
+		const cancel = vi.fn();
+		nav.callbacks[0]({
+			cancel,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cancel).toHaveBeenCalledTimes(1);
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveAccessibleName(i18n.t('common.unsaved_title'));
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('common.unsaved_stay') }));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(nav.goto).not.toHaveBeenCalled();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Order draft');
+
+		const cancelAgain = vi.fn();
+		nav.callbacks[0]({
+			cancel: cancelAgain,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cancelAgain).toHaveBeenCalledTimes(1);
+		const confirm = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirm).getByRole('button', { name: i18n.t('common.unsaved_leave') }));
+		await waitFor(() => expect(nav.goto).toHaveBeenCalledWith('/settings'));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('prevents beforeunload while dirty and clears the guard after save or discard', async () => {
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Draft subject' },
+		});
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		await waitFor(() =>
+			expect(
+				toasts.find((item) => item.message === i18n.t('templates.saved', { name: TEMPLATES[0].name }))
+			).toBeDefined()
+		);
+		expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument();
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Second draft' },
+		});
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+		await fireEvent.click(screen.getByRole('button', { name: i18n.t('templates.cancel') }));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: i18n.t('templates.discard') }));
+		await waitFor(() =>
+			expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument()
+		);
+		expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+	});
+
+	it('shows the renamed row via applySavedRow when the post-save refresh fails', async () => {
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockRejectedValueOnce(new Error('refresh offline'));
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: 'Renamed confirmation' },
+		});
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.subject')), {
+			target: { value: 'Renamed subject' },
+		});
+		const renamed: EmailTemplate = {
+			...TEMPLATES[0],
+			name: 'Renamed confirmation',
+			subject: 'Renamed subject',
+		};
+		emailTemplateSet.mockResolvedValueOnce(renamed);
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveTextContent(i18n.t('templates.load_failed'));
+		expect(screen.getByText('Renamed confirmation')).toBeInTheDocument();
+		expect(screen.getByText('Renamed subject')).toBeInTheDocument();
+		expect(screen.queryByText(TEMPLATES[0].name)).not.toBeInTheDocument();
+		expect(templateRow('Renamed subject')).toHaveTextContent('tpl-101');
+		expect(screen.getByText(TEMPLATES[1].name)).toBeInTheDocument();
+
+		emailTemplateList.mockResolvedValueOnce(cloneTemplates([renamed, TEMPLATES[1]]));
+		await fireEvent.click(within(alert).getByRole('button', { name: i18n.t('templates.retry') }));
+		await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+		expect(templateRow('Renamed subject')).toHaveTextContent('tpl-101');
+		expect(screen.getByText(TEMPLATES[1].name)).toBeInTheDocument();
+	});
+
+	it('disables and guards new, edit, delete, cancel, and save while a save is pending', async () => {
+		let resolveSave!: (row: EmailTemplate) => void;
+		emailTemplateSet.mockReturnValueOnce(
+			new Promise<EmailTemplate>((resolve) => {
+				resolveSave = resolve;
+			})
+		);
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-101')).toBeInTheDocument());
+		await fireEvent.click(screen.getByTestId('tpl-new-btn'));
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: 'Slow template' },
+		});
+		await fireEvent.click(screen.getByTestId('tpl-save-btn'));
+		await waitFor(() => expect(emailTemplateSet).toHaveBeenCalledTimes(1));
+
+		const newBtn = screen.getByTestId('tpl-new-btn');
+		const editBtns = screen.getAllByRole('button', { name: i18n.t('templates.edit') });
+		const deleteBtns = [
+			screen.getByTestId('tpl-delete-tpl-101'),
+			screen.getByTestId('tpl-delete-tpl-102'),
+		];
+		const cancelBtn = screen.getByRole('button', { name: i18n.t('templates.cancel') });
+		const saveBtn = screen.getByTestId('tpl-save-btn');
+		for (const btn of [newBtn, ...editBtns, ...deleteBtns, cancelBtn, saveBtn]) {
+			expect(btn).toBeDisabled();
+		}
+
+		// Guard the handlers too: even a direct invocation must do nothing.
+		newBtn.removeAttribute('disabled');
+		await fireEvent.click(newBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Slow template');
+		editBtns[0].removeAttribute('disabled');
+		await fireEvent.click(editBtns[0]);
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Slow template');
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		deleteBtns[0].removeAttribute('disabled');
+		await fireEvent.click(deleteBtns[0]);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		saveBtn.removeAttribute('disabled');
+		await fireEvent.click(saveBtn);
+		expect(emailTemplateSet).toHaveBeenCalledTimes(1);
+		cancelBtn.removeAttribute('disabled');
+		await fireEvent.click(cancelBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Slow template');
+
+		resolveSave({ id: 'tpl-301', name: 'Slow template', subject: '', bodyHtml: '' });
+		await waitFor(() =>
+			expect(
+				toasts.find((item) => item.message === i18n.t('templates.saved', { name: 'Slow template' }))
+			).toBeDefined()
+		);
+		await waitFor(() =>
+			expect(screen.queryByLabelText(i18n.t('templates.name'))).not.toBeInTheDocument()
+		);
+		await waitFor(() => expect(editBtns[1]).toBeEnabled());
+		expect(screen.queryByTestId('tpl-save-btn')).not.toBeInTheDocument();
+	});
+
+	it('disables and guards mutation controls while deleting and during the post-delete refresh', async () => {
+		let resolveDelete!: (receipt: unknown) => void;
+		emailTemplateDelete.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveDelete = resolve;
+			})
+		);
+		let resolveRefresh!: (rows: EmailTemplate[]) => void;
+		const refreshPending = new Promise<EmailTemplate[]>((resolve) => {
+			resolveRefresh = resolve;
+		});
+		emailTemplateList
+			.mockResolvedValueOnce(cloneTemplates(TEMPLATES))
+			.mockReturnValueOnce(refreshPending);
+		render(TemplatesPage);
+		await waitFor(() => expect(screen.getByTestId('tpl-delete-tpl-102')).toBeInTheDocument());
+		await fireEvent.click(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]);
+		await fireEvent.input(screen.getByLabelText(i18n.t('templates.name')), {
+			target: { value: 'Order draft' },
+		});
+
+		await fireEvent.click(screen.getByTestId('tpl-delete-tpl-102'));
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(deleteConfirmButton(dialog));
+		await waitFor(() => expect(emailTemplateDelete).toHaveBeenCalledWith('tpl-102'));
+
+		// While the delete write is in flight, every mutation control is disabled.
+		expect(screen.getByTestId('tpl-new-btn')).toBeDisabled();
+		expect(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]).toBeDisabled();
+		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeDisabled();
+		expect(screen.getByTestId('tpl-save-btn')).toBeDisabled();
+		expect(within(dialog).getByRole('button', { name: i18n.t('templates.cancel') })).toBeDisabled();
+		expect(deleteConfirmButton(dialog)).toBeDisabled();
+
+		const newBtn = screen.getByTestId('tpl-new-btn');
+		const saveBtn = screen.getByTestId('tpl-save-btn');
+
+		resolveDelete({ deleted: true, id: 'tpl-102' });
+		await waitFor(() => expect(emailTemplateList).toHaveBeenCalledTimes(2));
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.queryByTestId('tpl-delete-tpl-102')).not.toBeInTheDocument();
+
+		// The interlocks remain in place through the post-delete refresh window.
+		expect(newBtn).toBeDisabled();
+		expect(saveBtn).toBeDisabled();
+		const cancelBtn = screen.getByRole('button', { name: i18n.t('templates.cancel') });
+		expect(cancelBtn).toBeDisabled();
+		expect(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]).toBeDisabled();
+		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeDisabled();
+
+		// Handlers are guarded too: even a direct invocation must do nothing.
+		newBtn.removeAttribute('disabled');
+		await fireEvent.click(newBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Order draft');
+		saveBtn.removeAttribute('disabled');
+		await fireEvent.click(saveBtn);
+		expect(emailTemplateSet).not.toHaveBeenCalled();
+		cancelBtn.removeAttribute('disabled');
+		await fireEvent.click(cancelBtn);
+		expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+		expect(screen.getByLabelText(i18n.t('templates.name'))).toHaveValue('Order draft');
+
+		resolveRefresh(cloneTemplates([TEMPLATES[0]]));
+		await waitFor(() =>
+			expect(screen.queryByText(TEMPLATES[1].name)).not.toBeInTheDocument()
+		);
+		await waitFor(() =>
+			expect(screen.getAllByRole('button', { name: i18n.t('templates.edit') })[0]).toBeEnabled()
+		);
+		expect(screen.getByTestId('tpl-delete-tpl-101')).toBeEnabled();
+		await waitFor(() => expect(newBtn).toHaveFocus());
 	});
 });

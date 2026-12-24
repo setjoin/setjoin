@@ -6,6 +6,8 @@
 	import { t } from '$lib/i18n';
 	import { emailTemplateList, emailTemplateSet, emailTemplateDelete } from '$lib/jmap/emailTemplates';
 	import type { EmailTemplate } from '$lib/types/jmap';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	type SavePayload = { name: string; subject: string; bodyHtml: string };
 	type SwitchPrompt = { run: () => void; trigger: HTMLElement | null };
@@ -37,6 +39,7 @@
 				editing.subject !== baseline.subject ||
 				editing.bodyHtml !== baseline.bodyHtml)
 	);
+	const unsavedGuard = useUnsavedGuard(() => dirty);
 
 	function isDeleteConfirmed(value: unknown, id: string): boolean {
 		if (!value || typeof value !== 'object') return false;
@@ -117,13 +120,17 @@
 		};
 	});
 
-	function applySavedRow(row: EmailTemplate, name: string) {
-		const index = templates.findIndex((tpl) => tpl.name === name);
-		if (index >= 0) {
-			templates = templates.map((tpl, i) => (i === index ? row : tpl));
+	function applySavedRow(row: EmailTemplate) {
+		const idIndex = templates.findIndex((tpl) => tpl.id === row.id);
+		if (idIndex >= 0) {
+			templates = templates.map((tpl, i) => (i === idIndex ? row : tpl));
 			return;
 		}
-		if (templates.some((tpl) => tpl.id === row.id)) return;
+		const nameIndex = templates.findIndex((tpl) => tpl.name === row.name);
+		if (nameIndex >= 0) {
+			templates = templates.map((tpl, i) => (i === nameIndex ? row : tpl));
+			return;
+		}
 		templates = [...templates, row];
 	}
 
@@ -144,7 +151,7 @@
 	}
 
 	function requestSwitch(run: () => void, trigger: HTMLElement | null) {
-		if (switchPrompt) return;
+		if (saving || deleting || switchPrompt) return;
 		if (dirty) {
 			switchPrompt = { run, trigger };
 			return;
@@ -153,12 +160,12 @@
 	}
 
 	function startNew(trigger: HTMLElement | null) {
-		if (deletePrompt || replacePrompt || switchPrompt) return;
+		if (saving || deleting || deletePrompt || replacePrompt || switchPrompt) return;
 		requestSwitch(beginNew, trigger);
 	}
 
 	function startEdit(tpl: EmailTemplate, trigger: HTMLElement | null) {
-		if (deletePrompt || replacePrompt || switchPrompt) return;
+		if (saving || deleting || deletePrompt || replacePrompt || switchPrompt) return;
 		requestSwitch(() => beginEdit(tpl), trigger);
 	}
 
@@ -169,19 +176,22 @@
 		void restoreFocus(pending.trigger);
 	}
 
-	function discardSwitch() {
+	async function discardSwitch() {
 		const pending = switchPrompt;
 		if (!pending) return;
 		switchPrompt = null;
 		pending.run();
+		await tick();
+		if (pending.trigger?.isConnected) pending.trigger.focus();
 	}
 
-	function cancel() {
-		closeEditor();
+	function requestCancel(event: MouseEvent) {
+		if (saving || deleting || deletePrompt || replacePrompt || switchPrompt) return;
+		requestSwitch(closeEditor, event.currentTarget as HTMLElement);
 	}
 
 	function requestSave(trigger: HTMLElement | null) {
-		if (!editing || saving || switchPrompt || replacePrompt || deletePrompt) return;
+		if (!editing || saving || deleting || switchPrompt || replacePrompt || deletePrompt) return;
 		formError = '';
 		const name = editing.name.trim();
 		if (!name) {
@@ -199,7 +209,7 @@
 	}
 
 	async function performSave(payload: SavePayload) {
-		if (saving) return;
+		if (saving || deleting) return;
 		const epoch = editorEpoch;
 		saving = true;
 		formError = '';
@@ -212,7 +222,7 @@
 			}
 			const createdRow = asTemplateRow(created);
 			if (createdRow && createdRow.name === payload.name) {
-				applySavedRow(createdRow, payload.name);
+				applySavedRow(createdRow);
 			}
 			await load();
 			if (disposed) return;
@@ -231,7 +241,7 @@
 
 	function confirmReplace() {
 		const pending = replacePrompt;
-		if (!pending) return;
+		if (!pending || saving || deleting) return;
 		replacePrompt = null;
 		void performSave(pending.payload);
 	}
@@ -244,14 +254,14 @@
 	}
 
 	function startDelete(tpl: EmailTemplate, trigger: HTMLElement | null) {
-		if (deletePrompt || deleting || switchPrompt || replacePrompt) return;
+		if (saving || deleting || deletePrompt || switchPrompt || replacePrompt) return;
 		deleteError = '';
 		deletePrompt = { template: { ...tpl }, trigger };
 	}
 
 	function cancelDelete() {
 		const pending = deletePrompt;
-		if (!pending || deleting) return;
+		if (!pending || deleting || saving) return;
 		deletePrompt = null;
 		deleteError = '';
 		void restoreFocus(pending.trigger);
@@ -259,7 +269,7 @@
 
 	async function confirmDelete() {
 		const pending = deletePrompt;
-		if (!pending || deleting) return;
+		if (!pending || deleting || saving) return;
 		deleting = true;
 		deleteError = '';
 		const target = pending.template;
@@ -275,8 +285,10 @@
 			deletePrompt = null;
 			if (editing && editing.id === target.id) closeEditor();
 			templates = templates.filter((tpl) => tpl.id !== target.id);
-			void focusAfterDelete(trigger);
 			await load();
+			if (disposed) return;
+			deleting = false;
+			await focusAfterDelete(trigger);
 			if (disposed) return;
 			showToast(t('templates.deleted', { name: target.name }));
 		} catch {
@@ -292,7 +304,13 @@
 <div class="sj-tpl-page">
 	<Card title={t('templates.title')}>
 		{#snippet actions()}
-			<Button size="sm" variant="primary" data-testid="tpl-new-btn" onclick={(event) => startNew(event.currentTarget)}>
+			<Button
+				size="sm"
+				variant="primary"
+				data-testid="tpl-new-btn"
+				disabled={saving || deleting}
+				onclick={(event) => startNew(event.currentTarget)}
+			>
 				<Icon name="Plus" size={14} />{t('templates.new')}
 			</Button>
 		{/snippet}
@@ -327,12 +345,20 @@
 								<span class="sj-tpl-name">{tpl.name}</span>
 								<span class="sj-tpl-id">{tpl.id}</span>
 								<span class="sj-tpl-summary">{tpl.subject}</span>
-								<Button size="sm" variant="ghost" onclick={(event) => startEdit(tpl, event.currentTarget)}>{t('templates.edit')}</Button>
+								<Button
+									size="sm"
+									variant="ghost"
+									disabled={saving || deleting}
+									onclick={(event) => startEdit(tpl, event.currentTarget)}
+								>
+									{t('templates.edit')}
+								</Button>
 								<Button
 									size="sm"
 									variant="ghost"
 									class="sj-tpl-delete-btn"
 									data-testid={`tpl-delete-${tpl.id}`}
+									disabled={saving || deleting}
 									aria-label={`${t('templates.delete')} ${tpl.name} (${tpl.id})`}
 									onclick={(event) => startDelete(tpl, event.currentTarget)}
 								>
@@ -355,8 +381,8 @@
 					{/if}
 
 					<div class="sj-tpl-editor-actions">
-						<Button size="sm" variant="ghost" onclick={cancel}>{t('templates.cancel')}</Button>
-						<Button size="sm" variant="primary" data-testid="tpl-save-btn" disabled={saving} onclick={(event) => requestSave(event.currentTarget)}>
+						<Button size="sm" variant="ghost" disabled={saving || deleting} onclick={requestCancel}>{t('templates.cancel')}</Button>
+						<Button size="sm" variant="primary" data-testid="tpl-save-btn" disabled={saving || deleting} onclick={(event) => requestSave(event.currentTarget)}>
 							{t('templates.save')}
 						</Button>
 					</div>
@@ -408,11 +434,13 @@
 				{/if}
 			{/snippet}
 			{#snippet footer()}
-				<Button size="sm" variant="ghost" disabled={deleting} onclick={cancelDelete}>{t('templates.cancel')}</Button>
-				<Button size="sm" variant="danger" disabled={deleting} onclick={confirmDelete}>{t('templates.delete')}</Button>
+				<Button size="sm" variant="ghost" disabled={deleting || saving} onclick={cancelDelete}>{t('templates.cancel')}</Button>
+				<Button size="sm" variant="danger" disabled={deleting || saving} onclick={confirmDelete}>{t('templates.delete')}</Button>
 			{/snippet}
 		</Dialog>
 	{/if}
+
+	<UnsavedGuardDialog guard={unsavedGuard} />
 </div>
 
 <style>
