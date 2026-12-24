@@ -497,4 +497,70 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		await vi.waitFor(() => expect(within(screen.getByRole('complementary')).getByLabelText('Filter by status')).toHaveFocus());
 		expect(document.activeElement).not.toBe(document.body);
 	});
+
+	it('adopts a confirmed create as an edit when the draft changed mid-save', async () => {
+		const commit = Promise.withResolvers<string>();
+		h.createTask.mockReturnValueOnce(commit.promise);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+		const createDialog = await screen.findByRole('dialog', { name: 'New task' });
+		const title = within(createDialog).getByLabelText('Title');
+		await fireEvent.input(title, { target: { value: 'Initial title' } });
+		await fireEvent.click(within(createDialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.createTask).toHaveBeenCalledTimes(1));
+		expect(h.createTask).toHaveBeenCalledWith(expect.objectContaining({ title: 'Initial title' }));
+		await fireEvent.input(title, { target: { value: 'Edited mid-save' } });
+		commit.resolve('13');
+		const editDialog = await screen.findByRole('dialog', { name: 'Edit task' });
+		expect(within(editDialog).getByLabelText('Title')).toHaveValue('Edited mid-save');
+		await vi.waitFor(() => expect(within(editDialog).getByRole('button', { name: 'Save' })).toBeEnabled());
+		await fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('13', expect.objectContaining({ title: 'Edited mid-save' })));
+		expect(h.createTask).toHaveBeenCalledTimes(1);
+	});
+
+	it('prompts before discarding a draft while its create save is pending', async () => {
+		const commit = Promise.withResolvers<string>();
+		h.createTask.mockReturnValueOnce(commit.promise);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledTimes(1));
+		await fireEvent.click(screen.getByRole('button', { name: 'New task' }));
+		const dialog = await screen.findByRole('dialog', { name: 'New task' });
+		await fireEvent.input(within(dialog).getByLabelText('Title'), { target: { value: 'Pending draft' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.createTask).toHaveBeenCalledTimes(1));
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(await screen.findByText('Unsaved changes')).toBeVisible();
+		expect(screen.getByRole('dialog', { name: 'New task' })).toBeVisible();
+		await fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+		await vi.waitFor(() => expect(screen.queryByText('Unsaved changes')).toBeNull());
+		const kept = screen.getByRole('dialog', { name: 'New task' });
+		expect(within(kept).getByLabelText('Title')).toHaveValue('Pending draft');
+		commit.reject(new Error('save failed later'));
+		await vi.waitFor(() => expect(within(kept).getByRole('alert')).toHaveTextContent('save failed later'));
+		expect(within(kept).getByLabelText('Title')).toHaveValue('Pending draft');
+		expect(h.createTask).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps a late assigned-status failure out of a personal search with no results', async () => {
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([{ id: '31', title: 'Review policy', status: 'needs-action', ownerEmail: 'owner@example.test', ownerName: 'Owner', listName: 'Governance' }]);
+		const write = Promise.withResolvers<void>();
+		h.setAssignedStatus.mockReturnValueOnce(write.promise);
+		render(TasksApp);
+		const select = await screen.findByLabelText('Assigned to me: Review policy');
+		await fireEvent.change(select, { target: { value: 'completed' } });
+		await vi.waitFor(() => expect(h.setAssignedStatus).toHaveBeenCalledWith('31', 'completed'));
+		h.searchText.set('no matching task');
+		h.tasks.set([]);
+		h.activeView.set({ kind: 'personal' });
+		expect(await screen.findByRole('button', { name: 'Clear filters' })).toBeVisible();
+		write.reject(new Error('status denied'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await settled();
+		expect(screen.queryByText('status denied')).toBeNull();
+		expect(screen.getByRole('button', { name: 'Clear filters' })).toBeVisible();
+		expect(screen.getByText('No tasks match these filters.')).toBeVisible();
+	});
 });

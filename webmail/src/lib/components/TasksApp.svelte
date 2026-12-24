@@ -58,6 +58,7 @@
 	let personalLoading = $state(true);
 	const loading = $derived($activeView.kind === 'personal' ? personalLoading : $listViewLoading);
 	let error = $state('');
+	let assignedError = $state('');
 	let personalRefreshError = $state('');
 	let listRefreshError = $state.raw<{ listId: string; message: string } | null>(null);
 	const refreshError = $derived(
@@ -68,6 +69,9 @@
 				: $activeView.kind === 'list' && listRefreshError?.listId === $activeView.listId
 					? listRefreshError.message
 					: ''
+	);
+	const viewError = $derived(
+		$activeView.kind === 'assigned' ? error || refreshError || assignedError : error || refreshError
 	);
 
 	function reportRefreshErrorIfCurrent(target: ActionTarget, cause: unknown, access: number | null) {
@@ -116,11 +120,9 @@
 	let pendingUnsaved = $state.raw<UnsavedGuard | null>(null);
 	let unsavedReturnFocus = $state.raw<HTMLElement | null>(null);
 	let modalBaseline = $state('');
-	let submittedSnapshot = $state<string | null>(null);
 	const formSnapshot = $derived(JSON.stringify(form));
 	const modalDirty = $derived(
-		showModal && modalMode !== 'detail' &&
-		formSnapshot !== modalBaseline && formSnapshot !== submittedSnapshot
+		showModal && modalMode !== 'detail' && formSnapshot !== modalBaseline
 	);
 
 	// Shared task lists (always enabled).
@@ -286,6 +288,7 @@
 		pendingDeleteList = null;
 		membersDialogList = null;
 		error = '';
+		assignedError = '';
 		personalRefreshError = '';
 		listRefreshError = null;
 	});
@@ -960,7 +963,6 @@
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
 		commentSaving = false;
-		submittedSnapshot = null;
 		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
@@ -991,7 +993,6 @@
 		closeAssigneeSuggestions();
 		closeMentionSuggestions();
 		commentSaving = false;
-		submittedSnapshot = null;
 		modalBaseline = JSON.stringify(form);
 		showModal = true;
 	}
@@ -1024,7 +1025,6 @@
 		formServerError = '';
 		modalActionTarget = null;
 		commentSaving = false;
-		submittedSnapshot = null;
 		modalBaseline = '';
 		if (pendingUnsaved?.surface === 'task') {
 			pendingUnsaved = null;
@@ -1109,7 +1109,6 @@
 			return;
 		}
 		const submitted = JSON.stringify(form);
-		submittedSnapshot = submitted;
 		const session = getWebmailSyncCoordinator('member');
 		const generation = session.sessionGeneration;
 		const ownsRead = () => alive && !session.disposed && session.sessionGeneration === generation && isTargetAccessible(target, targetAccess);
@@ -1140,7 +1139,27 @@
 				const created = await taskActions.create(target, data, ownsRead);
 				if (ownsDialog()) {
 					if (JSON.stringify(form) === submitted) closeModal();
-					else modalBaseline = submitted;
+					else {
+						// The draft changed while create was in flight. Adopt the confirmed
+						// task so the next Save updates it instead of duplicating the create.
+						editingTask = {
+							id: created.value,
+							title: data.title ?? '',
+							description: data.description,
+							status: data.status ?? 'needs-action',
+							priority: data.priority ?? 0,
+							startAt: data.startAt,
+							dueAt: data.dueAt,
+							reminderAt: data.reminderAt,
+							categories: data.categories ? [...data.categories] : undefined,
+							assigneeEmail: data.assigneeEmail,
+							recurrenceRule: data.recurrenceRule,
+							parentId: data.parentId,
+							checklist: data.checklist ? data.checklist.map((item) => ({ ...item })) : undefined,
+						};
+						modalMode = 'edit';
+						modalBaseline = submitted;
+					}
 				}
 				// A later dialog owns its own form, while the board still owns this read.
 				const issue = await created.refresh;
@@ -1163,8 +1182,6 @@
 				await tick();
 				if (ownsDialog()) formServerErrorElement?.focus();
 			}
-		} finally {
-			if (modalEpoch === operationEpoch) submittedSnapshot = null;
 		}
 	}
 
@@ -1598,9 +1615,9 @@
 
 {#if !retired}
 	<div class="task-surface">
-	{#if error || refreshError}
+	{#if viewError}
 		<div class="error-banner" role="alert">
-			{error || refreshError}
+			{viewError}
 			{#if refreshError && $activeView.kind !== 'personal'}
 				<Button variant="secondary" disabled={loading} onclick={() => setActiveView($activeView)}>{t('common.retry')}</Button>
 			{/if}
@@ -1731,7 +1748,7 @@
 				     imply drag = full edit, but the only legal mutation is status —
 				     add a kanban if users ask for one). -->
 				{#if $assignedTasks.length === 0}
-					{#if !refreshError && !error}<EmptyState title={t('tasks.assigned.empty')} />{/if}
+					{#if !viewError}<EmptyState title={t('tasks.assigned.empty')} />{/if}
 				{:else if visibleAssignedTasks.length === 0}
 					<EmptyState title={t('tasks.board.noResults')}>
 						{#snippet action()}
@@ -1760,7 +1777,7 @@
 										try {
 											await setAssignedStatus(row.id, status);
 										} catch (err) {
-											error = parseError(err).message;
+											if (alive && $activeView.kind === 'assigned') assignedError = parseError(err).message;
 										} finally {
 											await tick();
 											if (alive) restoreFocusAfterStatusMove(row.id);
@@ -1772,7 +1789,7 @@
 						{/each}
 					</ul>
 				{/if}
-			{:else if !boardTasks.length && (refreshError || error)}
+			{:else if !boardTasks.length && viewError}
 				{#if $activeView.kind === 'personal'}
 					<Button variant="secondary" onclick={() => void refreshTasks()}>{t('common.retry')}</Button>
 				{/if}
