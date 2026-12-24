@@ -1,6 +1,12 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { setLocale } from '$lib/i18n';
 import Pagination from './Pagination.svelte';
+
+afterEach(() => {
+	setLocale('en');
+});
 
 describe('Pagination', () => {
 	it('shows the range label in start–end of total form', () => {
@@ -34,5 +40,29 @@ describe('Pagination', () => {
 		render(Pagination, { page: 1, pageSize: 50, total: 1283, onPageSizeChange });
 		await fireEvent.change(screen.getByLabelText('Rows per page'), { target: { value: '100' } });
 		expect(onPageSizeChange).toHaveBeenCalledWith(100);
+	});
+
+	it('localizes the range, page-size label and arrow names in German and on live switch', async () => {
+		setLocale('de');
+		render(Pagination, { page: 1, pageSize: 50, total: 1283 });
+		expect(screen.getByText('1–50 von 1.283')).toBeTruthy();
+		expect(screen.getByLabelText('Zeilen pro Seite')).toBeTruthy();
+		expect(screen.getByLabelText('Vorherige Seite')).toBeTruthy();
+		expect(screen.getByLabelText('Nächste Seite')).toBeTruthy();
+		expect(screen.queryByText(/Rows per page|Previous page|Next page/)).toBeNull();
+		setLocale('zh');
+		await tick();
+		expect(screen.getByText('第 1–50 条，共 1,283 条')).toBeTruthy();
+		expect(screen.getByLabelText('每页行数')).toBeTruthy();
+		expect(screen.getByLabelText('上一页')).toBeTruthy();
+		expect(screen.getByLabelText('下一页')).toBeTruthy();
+		expect(screen.queryByText(/Rows per page|Previous page|Next page/)).toBeNull();
+	});
+
+	it('localizes the empty range in Chinese', () => {
+		setLocale('zh');
+		render(Pagination, { page: 1, pageSize: 50, total: 0 });
+		expect(screen.getByText('共 0 条')).toBeTruthy();
+		expect(screen.queryByText('0 of 0')).toBeNull();
 	});
 });
