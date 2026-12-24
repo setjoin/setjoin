@@ -295,8 +295,11 @@ export interface StorageRequirement {
 	/** `max(0, requiredBytes - freeBytes)` when both are known and the required
 	 *  total did not overflow, else null. */
 	shortfallBytes: number | null;
-	/** Deterministic path-ordered suffix of scope files that do not fit in the
-	 *  observed free space. Empty unless `shortfallBytes > 0`. */
+	/** Deterministic path-ordered subset of scope files that do not fit in the
+	 *  observed free space. Files are visited in path order and greedily
+	 *  accepted when they fit the remaining free bytes; a file that does not
+	 *  fit is listed here without consuming budget, so later, smaller files
+	 *  may still fit and are not listed. Empty unless `shortfallBytes > 0`. */
 	affectedFiles: readonly StorageAffectedFile[];
 }
 
@@ -855,9 +858,21 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 			if (seen.has(current.nodeId)) return { ok: false, error: 'parent chain contains a cycle' };
 			seen.add(current.nodeId);
 			chain.push(current);
-			if (current.parentId === null || current.parentId === undefined) break;
-			const parent = byId.get(current.parentId);
-			if (parent === undefined) return { ok: false, error: `parent ${current.parentId} is missing from the snapshot` };
+			if (!Object.hasOwn(current, 'parentId')) {
+				return { ok: false, error: 'parentId is missing; only an explicit null marks a root node' };
+			}
+			const parentId: unknown = current.parentId;
+			if (parentId === null) break;
+			if (typeof parentId !== 'number' || !Number.isSafeInteger(parentId) || parentId <= 0) {
+				const described =
+					typeof parentId === 'number' || typeof parentId === 'string' ? String(parentId) : typeof parentId;
+				return {
+					ok: false,
+					error: `parentId ${described} is invalid; expected null or a positive safe integer node id`,
+				};
+			}
+			const parent = byId.get(parentId);
+			if (parent === undefined) return { ok: false, error: `parent ${parentId} is missing from the snapshot` };
 			if (parent.kind !== 'folder') return { ok: false, error: `parent ${parent.nodeId} is not a folder` };
 			current = parent;
 		}
@@ -1220,7 +1235,7 @@ export function preflightRootSelection(request: RootSelectionRequest): RootSelec
 						{ path: targetPath },
 					);
 				}
-				if (knownManager !== managerId) {
+				if (managerId !== null && knownManager !== managerId) {
 					addBlocker(
 						'root-managed-by-other-manager',
 						`known root at ${knownPath} is owned by sync manager ${knownManager}`,

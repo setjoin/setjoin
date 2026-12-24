@@ -666,6 +666,18 @@ describe('preflight — target, markers and nesting', () => {
 		expect(sameRootSameManager.ok).toBe(true);
 	});
 
+	it('does not report a redundant manager conflict for an invalid caller managerId', () => {
+		const decision = preflightRootSelection(
+			makeRequest({
+				managerId: ' invalid manager ',
+				knownRoots: [{ managerId: MANAGER, binding: makeBinding(), path: TARGET }],
+			}),
+		);
+		expect(decision.ok).toBe(false);
+		expect(codes(decision)).toContain('invalid-manager-id');
+		expect(codes(decision)).not.toContain('root-managed-by-other-manager');
+	});
+
 	it('refuses volume roots, protected locations, reparse points and unresolved paths', () => {
 		const volumeRoot = preflightRootSelection(
 			makeRequest({ target: makeTarget({ path: 'C:\\', canonicalPath: 'C:\\' }) }),
@@ -916,6 +928,38 @@ describe('failure boundaries and policy composition', () => {
 		expect(codes(ancestor)).toContain('snapshot-integrity');
 		expect(ancestor.downloads).toEqual([]);
 		expect(ancestor.storage).toMatchObject({ requiredBytes: 0, fileCount: 0 });
+	});
+
+	it('fails closed when parentId is omitted, undefined or not a valid node id', () => {
+		const omitted: Partial<NodeSnapshot> = file(1, 'omitted.txt', null, { sizeBytes: 11 });
+		delete omitted.parentId;
+		const nodes: NodeSnapshot[] = [
+			omitted as NodeSnapshot,
+			file(2, 'undefined.txt', null, { sizeBytes: 12, parentId: undefined as unknown as null }),
+			file(3, 'zero.txt', 0 as unknown as null, { sizeBytes: 13 }),
+			file(4, 'fractional.txt', 1.5 as unknown as null, { sizeBytes: 14 }),
+			file(5, 'string-id.txt', '10' as unknown as null, { sizeBytes: 15 }),
+		];
+		const decision = preflightRootSelection(makeRequest({ nodes }));
+
+		expect(decision.ok).toBe(false);
+		expect(decision.downloads).toEqual([]);
+		expect(decision.marker).toBeNull();
+		expect(decision.storage).toMatchObject({ requiredBytes: 0, fileCount: 0 });
+		expect(
+			[...decision.excluded].sort((a, b) => a.nodeId - b.nodeId).map((e) => [e.nodeId, e.relPath, e.reason]),
+		).toEqual([
+			[1, null, 'ancestor-unconfirmed'],
+			[2, null, 'ancestor-unconfirmed'],
+			[3, null, 'ancestor-unconfirmed'],
+			[4, null, 'ancestor-unconfirmed'],
+			[5, null, 'ancestor-unconfirmed'],
+		]);
+		const integrityBlockers = decision.blockers.filter((b) => b.code === 'snapshot-integrity');
+		expect(integrityBlockers).toHaveLength(5);
+		for (const blocker of integrityBlockers) {
+			expect(blocker.detail).toContain('parentId');
+		}
 	});
 
 	it('reports an unconfirmed total instead of a zero shortfall when byte sums overflow', () => {
