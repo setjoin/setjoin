@@ -2253,8 +2253,8 @@ mod tests {
     #[test]
     fn rfc3339_to_pdf_date_formats_standard_and_short() {
         assert_eq!(
-            rfc3339_to_pdf_date("2026-12-25T14:30:45.123Z"),
-            "D:20261225143045Z"
+            rfc3339_to_pdf_date("2024-06-15T14:30:45.123Z"),
+            "D:20240615143045Z"
         );
         assert_eq!(rfc3339_to_pdf_date("2026"), "D:2026Z");
     }

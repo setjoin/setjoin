@@ -248,7 +248,7 @@ fn build_rich_review_document() -> (ReviewDocument, u32, u32, u32) {
         0,
         del_start,
         del_end,
-        attr(1, "BobCounsel", "2026-12-25T09:00:00Z"),
+        attr(1, "BobCounsel", "2024-06-15T09:00:00Z"),
     )
     .expect("track deletion");
 
@@ -257,7 +257,7 @@ fn build_rich_review_document() -> (ReviewDocument, u32, u32, u32) {
         0,
         del_end,
         " ACCEPTED_FINAL_PRICE_500",
-        attr(2, "AliceReviewer", "2026-12-25T09:05:00Z"),
+        attr(2, "AliceReviewer", "2024-06-15T09:05:00Z"),
     )
     .expect("track insertion");
 
@@ -267,7 +267,7 @@ fn build_rich_review_document() -> (ReviewDocument, u32, u32, u32) {
         0,
         4,
         "<w:b/>",
-        attr(3, "CarolFormat", "2026-12-25T09:10:00Z"),
+        attr(3, "CarolFormat", "2024-06-15T09:10:00Z"),
     )
     .expect("track format");
 
@@ -280,7 +280,7 @@ fn build_rich_review_document() -> (ReviewDocument, u32, u32, u32) {
         mv_end,
         1,
         0,
-        attr(4, "AliceReviewer", "2026-12-25T09:15:00Z"),
+        attr(4, "AliceReviewer", "2024-06-15T09:15:00Z"),
     )
     .expect("track move");
 
@@ -289,7 +289,7 @@ fn build_rich_review_document() -> (ReviewDocument, u32, u32, u32) {
     let reply_id = 11u32;
     let resolved_id = 12u32;
     doc.add_comment(
-        attr(root_id, "DaveNegotiator", "2026-12-25T09:20:00Z"),
+        attr(root_id, "DaveNegotiator", "2024-06-15T09:20:00Z"),
         "SECRET_COMMENT_ALPHA 龘",
         0,
         0,
@@ -298,12 +298,12 @@ fn build_rich_review_document() -> (ReviewDocument, u32, u32, u32) {
     .expect("root comment");
     doc.reply_to_comment(
         root_id,
-        attr(reply_id, "DaveReplyer", "2026-12-25T09:25:00Z"),
+        attr(reply_id, "DaveReplyer", "2024-06-15T09:25:00Z"),
         "SECRET_REPLY_BETA",
     )
     .expect("reply comment");
     doc.add_comment(
-        attr(resolved_id, "EveResolved", "2026-12-25T09:30:00Z"),
+        attr(resolved_id, "EveResolved", "2024-06-15T09:30:00Z"),
         "RESOLVED_NOTE_GAMMA",
         1,
         0,
@@ -353,8 +353,8 @@ fn clean_copy_has_zero_leakage_and_identical_pagination_to_with_markup() {
         "DaveNegotiator",
         "DaveReplyer",
         "EveResolved",
-        "2026-12-25T09:",
-        "2026122509",
+        "2024-06-15T09:",
+        "2024061509",
         "9F98",
         "龘",
         "[INS",
@@ -783,7 +783,7 @@ fn filtered_with_markup_strips_hidden_nested_delete_in_insert_and_insert_in_dele
             0,
             ins_at,
             "KEEP_A SECRET_INNER_DEL_龘 KEEP_B",
-            attr(1, "AliceOuter", "2026-12-25T10:00:00Z"),
+            attr(1, "AliceOuter", "2024-06-15T10:00:00Z"),
         )
         .expect("outer insert");
     let inner_start = ins_at + "KEEP_A ".chars().count();
@@ -793,7 +793,7 @@ fn filtered_with_markup_strips_hidden_nested_delete_in_insert_and_insert_in_dele
             0,
             inner_start,
             inner_end,
-            attr(2, "AliceOuter", "2026-12-25T10:01:00Z"),
+            attr(2, "AliceOuter", "2024-06-15T10:01:00Z"),
         )
         .expect("inner delete");
 
@@ -830,7 +830,7 @@ fn filtered_with_markup_strips_hidden_nested_delete_in_insert_and_insert_in_dele
             0,
             del_start,
             del_end,
-            attr(10, "BobOuter", "2026-12-25T10:05:00Z"),
+            attr(10, "BobOuter", "2024-06-15T10:05:00Z"),
         )
         .expect("outer delete");
     let inner_ins_at = del_start + "OUTER_LEFT ".chars().count();
@@ -839,7 +839,7 @@ fn filtered_with_markup_strips_hidden_nested_delete_in_insert_and_insert_in_dele
             0,
             inner_ins_at,
             "SECRET_INNER_INS_龘 ",
-            attr(11, "BobOuter", "2026-12-25T10:06:00Z"),
+            attr(11, "BobOuter", "2024-06-15T10:06:00Z"),
         )
         .expect("inner insert");
 
@@ -889,7 +889,7 @@ fn multipage_paragraph_anchors_markup_on_actual_page_not_first_page() {
     let mut review = ReviewDocument::from_text(&text).expect("multipage review");
     review
         .add_comment(
-            attr(1, "AliceP1", "2026-12-25T11:00:00Z"),
+            attr(1, "AliceP1", "2024-06-15T11:00:00Z"),
             "COMMENT_ON_PAGE_ONE_ONLY",
             0,
             p1_offset,
@@ -898,7 +898,7 @@ fn multipage_paragraph_anchors_markup_on_actual_page_not_first_page() {
         .expect("p1 comment");
     review
         .add_comment(
-            attr(2, "BobP2", "2026-12-25T11:01:00Z"),
+            attr(2, "BobP2", "2024-06-15T11:01:00Z"),
             "COMMENT_ON_PAGE_TWO_ONLY",
             0,
             p2_offset,
@@ -944,7 +944,7 @@ fn overflow_markup_callouts_emit_printable_continuation_pages_and_print_flag() {
         );
         review
             .add_comment(
-                attr(i, "OverflowReviewer", "2026-12-25T12:00:00Z"),
+                attr(i, "OverflowReviewer", "2024-06-15T12:00:00Z"),
                 &body,
                 0,
                 0,
@@ -1024,7 +1024,7 @@ fn hard_break_newlines_do_not_shift_markup_anchoring_onto_next_page() {
     let mut review = ReviewDocument::from_text(&text).expect("short-line review doc");
     review
         .add_comment(
-            attr(1, "OffsetReviewer", "2026-12-25T14:50:00Z"),
+            attr(1, "OffsetReviewer", "2024-06-15T14:50:00Z"),
             "LINE37_PAGE1_COMMENT",
             0,
             line37_start,
