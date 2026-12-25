@@ -4,7 +4,14 @@
 //! The crate is a pure library. It has no database, authentication, migration,
 //! runtime, network or file-system dependency. It does not run PowerPoint or
 //! claim native PowerPoint round-trip qualification: native re-open, playback,
-//! timing, media and dual-screen behavior remain separate acceptance work.
+//! timing, media and dual-screen hardware behavior remain separate acceptance
+//! work.
+//!
+//! In addition to the editable `.pptx` slice, the crate exposes a pure
+//! slideshow session controller ([`SlideshowController`]) with fail-closed
+//! dual-screen privacy separation: [`AudienceFrame`] structurally cannot carry
+//! speaker notes, presenter timer, next-slide preview or private presenter
+//! metadata, while [`PresenterFrame`] carries those presenter-only fields.
 //!
 //! # Narrow slice contract
 //!
@@ -79,6 +86,7 @@ mod document;
 mod model;
 mod ooxml;
 mod slide;
+mod slideshow;
 
 #[cfg(test)]
 mod proptest_test;
@@ -90,4 +98,11 @@ pub use model::{
     EditError, ObjectId, ParagraphSnapshot, PlaceholderKind, PlaceholderRef, PresentationSnapshot,
     ReadOnlyCode, ReadOnlyReason, SaveError, SectionSnapshot, ShapeSnapshot, SlideId,
     SlideSnapshot,
+};
+pub use slideshow::{
+    AudienceContent, AudienceDisplay, AudienceFrame, AudienceSlide, DisplayEvent, DisplayId,
+    DisplayTopology, ExitReason, FocusRestoration, FocusTarget, KeyboardCommand, OutputLayout,
+    PresentationKey, PresenterDisplay, PresenterFrame, PresenterMetadata, PresenterTimer,
+    ShieldReason, SlidePreview, SlideshowController, SlideshowDeck, SlideshowError, SlideshowPhase,
+    SlideshowSlide, SlideshowTransition, SpeakerNotes,
 };
