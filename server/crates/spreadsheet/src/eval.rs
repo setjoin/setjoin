@@ -2203,6 +2203,7 @@ fn evaluate_call(
             let (Some(value), Some(fallback)) = (args.first(), args.get(1)) else {
                 return Value::error(ERR_VALUE);
             };
+            let saved_boundary = ctx.boundary_overflow.take();
             let value = evaluate_expr(value, sheet_index, ctx, depth + 1);
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
@@ -2215,8 +2216,13 @@ fn evaluate_call(
                 None => false,
             };
             if !should_fallback {
+                if ctx.boundary_overflow.is_none() {
+                    ctx.boundary_overflow = saved_boundary;
+                }
                 return value;
             }
+            // The boundary error was caught; do not leak it onto fallback results.
+            ctx.boundary_overflow = saved_boundary;
             let fallback = evaluate_expr(fallback, sheet_index, ctx, depth + 1);
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
@@ -2230,7 +2236,9 @@ fn evaluate_call(
             let Some(argument) = args.first() else {
                 return Value::error(ERR_VALUE);
             };
+            let saved_boundary = ctx.boundary_overflow.take();
             let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+            ctx.boundary_overflow = saved_boundary;
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
             }

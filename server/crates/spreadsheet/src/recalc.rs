@@ -1387,24 +1387,23 @@ fn charge_scan(scan_work: &mut usize, units: usize) -> Result<()> {
     Ok(())
 }
 
-/// True when `start` transitively depends on `target` via static or dynamic
-/// ghost-cell edges.
-fn depends_on(
+/// Collect every node transitively upstream of `start` via static or dynamic
+/// ghost-cell edges under the shared `DIRTY_SCAN_BUDGET`.
+fn collect_upstream_nodes(
     start: usize,
-    target: usize,
     static_forward: &[Vec<usize>],
     dyn_forward: &[BTreeSet<usize>],
-) -> bool {
+    scan_work: &mut usize,
+) -> Result<BTreeSet<usize>> {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     queue.push_back(start);
     visited.insert(start);
     while let Some(node) = queue.pop_front() {
+        charge_scan(scan_work, 1)?;
         if let Some(deps) = static_forward.get(node) {
             for &dep in deps {
-                if dep == target {
-                    return true;
-                }
+                charge_scan(scan_work, 1)?;
                 if visited.insert(dep) {
                     queue.push_back(dep);
                 }
@@ -1412,16 +1411,14 @@ fn depends_on(
         }
         if let Some(deps) = dyn_forward.get(node) {
             for &dep in deps {
-                if dep == target {
-                    return true;
-                }
+                charge_scan(scan_work, 1)?;
                 if visited.insert(dep) {
                     queue.push_back(dep);
                 }
             }
         }
     }
-    false
+    Ok(visited)
 }
 
 /// Record dynamic `consumer -> anchor` edges for every formula referencing a
@@ -1811,52 +1808,66 @@ fn recalculate_with_limits(
                                                     })
                                                     .map(|((os, oa), r)| (*os, *oa, r.clone()))
                                                     .collect();
-                                                for (os, oa, other_range) in later_overlaps {
-                                                    let depends_on_loser = graph
-                                                        .node_by_cell
-                                                        .get(&(os, oa))
-                                                        .is_some_and(|&loser_id| {
-                                                            depends_on(
-                                                                id,
-                                                                loser_id,
-                                                                &graph.forward,
-                                                                &dyn_forward,
-                                                            )
+                                                if !later_overlaps.is_empty() {
+                                                    let upstream = collect_upstream_nodes(
+                                                        id,
+                                                        &graph.forward,
+                                                        &dyn_forward,
+                                                        &mut scan_work,
+                                                    )?;
+                                                    // All-or-none dependency protection: if this
+                                                    // candidate depends on ANY overlapping live
+                                                    // spill, it is blocked itself and must evict
+                                                    // ZERO overlapping spills.
+                                                    let blocked_by_dep =
+                                                        later_overlaps.iter().any(|(os, oa, _)| {
+                                                            graph
+                                                                .node_by_cell
+                                                                .get(&(*os, *oa))
+                                                                .is_some_and(|loser_id| {
+                                                                    upstream.contains(loser_id)
+                                                                })
                                                         });
-                                                    if !depends_on_loser
-                                                        && !forced_overlap_losers
-                                                            .contains_key(&(os, oa))
-                                                    {
-                                                        let r_lo = other_range
-                                                            .anchor
-                                                            .row()
-                                                            .max(anchor.row());
-                                                        let c_lo = other_range
-                                                            .anchor
-                                                            .column()
-                                                            .max(anchor.column());
-                                                        let blocker_coord =
-                                                            CellAddr::new(r_lo, c_lo)
-                                                                .unwrap_or(other_range.anchor);
-                                                        let loser_diag = SpillDiagnostic {
-                                                            anchor: CellLocation {
-                                                                sheet_index: os,
-                                                                address: oa,
-                                                            },
-                                                            kind: SpillBlockerKind::Overlap,
-                                                            target_rows: other_range.rows,
-                                                            target_cols: other_range.cols,
-                                                            blockers: vec![blocker_coord],
-                                                            message: format!(
-                                                                "spill from {} ({}:{}) overlaps another spill range at {}",
-                                                                oa.to_a1(),
-                                                                oa.to_a1(),
-                                                                other_range.end.to_a1(),
-                                                                blocker_coord.to_a1()
-                                                            ),
-                                                        };
-                                                        new_overlap_evictions
-                                                            .push(((os, oa), loser_diag));
+                                                    if !blocked_by_dep {
+                                                        for (os, oa, other_range) in later_overlaps
+                                                        {
+                                                            if !forced_overlap_losers
+                                                                .contains_key(&(os, oa))
+                                                            {
+                                                                let r_lo = other_range
+                                                                    .anchor
+                                                                    .row()
+                                                                    .max(anchor.row());
+                                                                let c_lo = other_range
+                                                                    .anchor
+                                                                    .column()
+                                                                    .max(anchor.column());
+                                                                let blocker_coord =
+                                                                    CellAddr::new(r_lo, c_lo)
+                                                                        .unwrap_or(
+                                                                            other_range.anchor,
+                                                                        );
+                                                                let loser_diag = SpillDiagnostic {
+                                                                    anchor: CellLocation {
+                                                                        sheet_index: os,
+                                                                        address: oa,
+                                                                    },
+                                                                    kind: SpillBlockerKind::Overlap,
+                                                                    target_rows: other_range.rows,
+                                                                    target_cols: other_range.cols,
+                                                                    blockers: vec![blocker_coord],
+                                                                    message: format!(
+                                                                        "spill from {} ({}:{}) overlaps another spill range at {}",
+                                                                        oa.to_a1(),
+                                                                        oa.to_a1(),
+                                                                        other_range.end.to_a1(),
+                                                                        blocker_coord.to_a1()
+                                                                    ),
+                                                                };
+                                                                new_overlap_evictions
+                                                                    .push(((os, oa), loser_diag));
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }

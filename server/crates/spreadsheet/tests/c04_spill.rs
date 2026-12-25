@@ -1401,4 +1401,36 @@ fn v2_dynamic_edges_safe_overlap_eviction_edge_scalars_and_strict_spill_ref() {
         edge.effective_value(0, a1("I1")),
         Some(&CellValue::Error("#REF!".to_owned()))
     );
+
+    // 8. All-or-none dependency protection: C1 depends on B2:C2 and also
+    //    overlaps independent A4:C4; NEITHER may be evicted.
+    let mut aon = Workbook::with_sheet_name("AON").expect("wb");
+    aon.set_formula(0, a1("B2"), "={1,2}").expect("B2:C2");
+    aon.set_formula(0, a1("A4"), "={3,4,5}").expect("A4:C4");
+    aon.set_formula(0, a1("C1"), "=B2+{1;2;3;4}")
+        .expect("C1:C4");
+    aon.recalculate().expect("recalc AON");
+    assert_eq!(aon.spill_range(0, a1("B2")).map(|r| r.end), Some(a1("C2")));
+    assert_eq!(aon.spill_range(0, a1("A4")).map(|r| r.end), Some(a1("C4")));
+    assert_eq!(
+        aon.effective_value(0, a1("C1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+
+    // 9. Caught boundary overflow in IFERROR does not leak onto fallback #SPILL!.
+    let mut leak = Workbook::with_sheet_name("Leak").expect("wb");
+    leak.set_cell_value(0, a1("C1"), CellValue::Number(99.0))
+        .expect("blocker for B1");
+    leak.set_formula(0, a1("B1"), "={1,2}").expect("B1 blocked");
+    leak.set_formula(0, a1("D2"), "=IFERROR(A:A+1, B1#)")
+        .expect("D2 fallback to blocked B1");
+    leak.recalculate().expect("recalc Leak");
+    assert_eq!(
+        leak.effective_value(0, a1("D2")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    assert!(
+        leak.spill_diagnostic(0, a1("D2")).is_none(),
+        "D2 propagated B1's #SPILL! rather than overflowing its own boundary"
+    );
 }
