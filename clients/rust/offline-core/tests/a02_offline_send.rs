@@ -61,7 +61,12 @@ fn register_owner(core: &OfflineCore, account: &str, email: &str, now: i64) -> S
     owner
 }
 
-fn open_unlocked_session(core: Arc<OfflineCore>, owner: &str, account: &str, now: i64) -> A02Session {
+fn open_unlocked_session(
+    core: Arc<OfflineCore>,
+    owner: &str,
+    account: &str,
+    now: i64,
+) -> A02Session {
     let mut session = A02Session::open(core, owner, account);
     assert!(!session.is_unlocked(), "cold start defaults locked");
     assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
@@ -144,7 +149,10 @@ impl MockTransport {
 
     fn check_lock_released(&self) {
         if let Some(core) = &self.core_for_lock_check {
-            if core.query("mail".into(), "SELECT 1".into(), "[]".into()).is_err() {
+            if core
+                .query("mail".into(), "SELECT 1".into(), "[]".into())
+                .is_err()
+            {
                 self.state.lock().unwrap().lock_held_during_call = true;
             }
         }
@@ -300,7 +308,10 @@ fn a02_02_explicit_queue_and_offline_cancel_sends_zero_on_reconnect() {
         session.queue_send("", "q1", NOW_MS),
         Err(A02Error::InvalidInput(_))
     ));
-    assert_eq!(session.queue_send("nope", "q1", NOW_MS), Err(A02Error::NotFound));
+    assert_eq!(
+        session.queue_send("nope", "q1", NOW_MS),
+        Err(A02Error::NotFound)
+    );
     assert_eq!(
         session.queue_send("d1", "q1", NOW_MS),
         Err(A02Error::AuthRevoked),
@@ -348,7 +359,12 @@ fn a02_02_explicit_queue_and_offline_cancel_sends_zero_on_reconnect() {
                 &["evil@example.test"],
                 "Mutated",
                 "Mutated Body",
-                vec![A02Attachment::new("att-2", "other.bin", "application/octet-stream", b"xyz".to_vec())],
+                vec![A02Attachment::new(
+                    "att-2",
+                    "other.bin",
+                    "application/octet-stream",
+                    b"xyz".to_vec(),
+                )],
             ),
             NOW_MS + 20,
         )
@@ -433,13 +449,19 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         transport.calls(),
         vec!["verify_send_auth", "lookup_receipt", "submit"]
     );
-    assert!(!transport.lock_held(), "DB lock must be released during transport calls");
+    assert!(
+        !transport.lock_held(),
+        "DB lock must be released during transport calls"
+    );
     assert_eq!(transport.submit_count(), 1);
 
     // Also confirm cold-start recovery moves interrupted `submitting` -> `unconfirmed`
     // WITHOUT clobbering a live `submitting` row on an already-open store.
     session
-        .save_draft(&draft_input("d2", "mbox-1", &["b@e"], "S2", "B2", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d2", "mbox-1", &["b@e"], "S2", "B2", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     session.queue_send("d2", "q2", NOW_MS + 4).unwrap();
     drop(session);
@@ -488,7 +510,10 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         .unwrap();
     assert_eq!(absent.state, A02OutboxState::Unconfirmed);
     assert_eq!(absent.last_error.as_deref(), Some("receipt_absent"));
-    assert_eq!(transport.calls(), vec!["verify_send_auth", "lookup_receipt"]);
+    assert_eq!(
+        transport.calls(),
+        vec!["verify_send_auth", "lookup_receipt"]
+    );
     assert!(!transport.lock_held());
 
     // Unavailable stays unconfirmed.
@@ -511,7 +536,11 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         Err(A02Error::Transport("offline".into()))
     );
     assert_eq!(
-        session.get_outbox("q1", NOW_MS + 12).unwrap().unwrap().state,
+        session
+            .get_outbox("q1", NOW_MS + 12)
+            .unwrap()
+            .unwrap()
+            .state,
         A02OutboxState::Unconfirmed
     );
 
@@ -564,7 +593,11 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
     );
     assert_eq!(transport.calls(), vec!["verify_send_auth"]);
     assert_eq!(
-        session.get_outbox("q1", NOW_MS + 21).unwrap().unwrap().state,
+        session
+            .get_outbox("q1", NOW_MS + 21)
+            .unwrap()
+            .unwrap()
+            .state,
         A02OutboxState::Unconfirmed
     );
 
@@ -591,11 +624,17 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         .reconcile_unconfirmed("q1", &transport, NOW_MS + 32)
         .unwrap();
     assert_eq!(repeat.state, A02OutboxState::Confirmed);
-    assert!(transport.calls().is_empty(), "confirmed repeat is idempotent");
+    assert!(
+        transport.calls().is_empty(),
+        "confirmed repeat is idempotent"
+    );
 
     // Also cover attempt_send_queued Confirmed, integrity mismatch, and Rejected outcomes.
     session
-        .save_draft(&draft_input("d3", "mbox-1", &["b@e"], "S3", "B3", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d3", "mbox-1", &["b@e"], "S3", "B3", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     let d3_q = session.queue_send("d3", "q3", NOW_MS + 40).unwrap();
     transport.push_verify(Ok(true));
@@ -609,12 +648,19 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         Err(A02Error::Integrity(_))
     ));
     assert_eq!(
-        session.get_outbox("q3", NOW_MS + 41).unwrap().unwrap().state,
+        session
+            .get_outbox("q3", NOW_MS + 41)
+            .unwrap()
+            .unwrap()
+            .state,
         A02OutboxState::Unconfirmed
     );
 
     session
-        .save_draft(&draft_input("d4", "mbox-1", &["b@e"], "S4", "B4", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d4", "mbox-1", &["b@e"], "S4", "B4", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     let d4_q = session.queue_send("d4", "q4", NOW_MS + 42).unwrap();
     transport.push_verify(Ok(true));
@@ -630,7 +676,10 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
     assert_eq!(q4_done.receipt_id.as_deref(), Some("rcpt-4"));
 
     session
-        .save_draft(&draft_input("d5", "mbox-1", &["b@e"], "S5", "B5", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d5", "mbox-1", &["b@e"], "S5", "B5", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     session.queue_send("d5", "q5", NOW_MS + 44).unwrap();
     transport.push_verify(Ok(true));
@@ -656,7 +705,10 @@ fn a02_04_revoked_send_right_and_account_switch_reject_stale_queue_zero_deliveri
         .unwrap();
     let mut session = open_unlocked_session(core.clone(), &m1, "101", NOW_MS);
     session
-        .save_draft(&draft_input("d1", "mbox-1", &["x@e"], "S1", "B1", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d1", "mbox-1", &["x@e"], "S1", "B1", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     session.queue_send("d1", "q1", NOW_MS + 1).unwrap();
 
@@ -757,17 +809,17 @@ fn a02_renderer_sql_cannot_bypass_native_a02_gates() {
         "a02_send_rights",
     ] {
         assert!(
-            core.query("mail".into(), format!("SELECT COUNT(*) FROM {table}"), "[]".into())
-                .is_err(),
-            "renderer query must be blocked for {table}"
-        );
-        assert!(
-            core.exec(
+            core.query(
                 "mail".into(),
-                format!("DELETE FROM {table}"),
+                format!("SELECT COUNT(*) FROM {table}"),
                 "[]".into()
             )
             .is_err(),
+            "renderer query must be blocked for {table}"
+        );
+        assert!(
+            core.exec("mail".into(), format!("DELETE FROM {table}"), "[]".into())
+                .is_err(),
             "renderer exec must be blocked for {table}"
         );
     }
@@ -872,7 +924,14 @@ fn a02_partial_schema_refused_and_pre_a02_v3_upgrades_atomically() {
         .unwrap();
     let s1 = open_unlocked_session(core.clone(), &o1, "101", NOW_MS);
     s1.save_draft(
-        &draft_input("d1", "mbox-1", &["b@e"], "S1", "B1", vec![abc_attachment("a1", "f.txt")]),
+        &draft_input(
+            "d1",
+            "mbox-1",
+            &["b@e"],
+            "S1",
+            "B1",
+            vec![abc_attachment("a1", "f.txt")],
+        ),
         NOW_MS,
     )
     .unwrap();
@@ -880,7 +939,14 @@ fn a02_partial_schema_refused_and_pre_a02_v3_upgrades_atomically() {
 
     let s2 = open_unlocked_session(core.clone(), &o2, "202", NOW_MS);
     s2.save_draft(
-        &draft_input("d2", "mbox-2", &["b@e"], "S2", "B2", vec![abc_attachment("a2", "g.txt")]),
+        &draft_input(
+            "d2",
+            "mbox-2",
+            &["b@e"],
+            "S2",
+            "B2",
+            vec![abc_attachment("a2", "g.txt")],
+        ),
         NOW_MS,
     )
     .unwrap();
@@ -922,7 +988,14 @@ fn a02_session_lock_gate_and_return_unconfirmed_to_draft_ack() {
     let owner = register_owner(&core, "101", "m1@example.test", NOW_MS);
     let mut session = A02Session::open(core.clone(), &owner, "101");
     let transport = MockTransport::new(Some(core.clone()));
-    let sample = draft_input("d1", "mbox-1", &["b@e"], "S1", "B1", vec![abc_attachment("a1", "r.txt")]);
+    let sample = draft_input(
+        "d1",
+        "mbox-1",
+        &["b@e"],
+        "S1",
+        "B1",
+        vec![abc_attachment("a1", "r.txt")],
+    );
 
     // Every method fails closed when locked with zero transport calls.
     assert_eq!(
@@ -1064,7 +1137,11 @@ fn a02_session_lock_gate_and_return_unconfirmed_to_draft_ack() {
         .unwrap();
     assert_eq!(late_confirmed.state, A02OutboxState::Confirmed);
     assert_eq!(late_confirmed.receipt_id.as_deref(), Some("rcpt-late-1"));
-    assert_eq!(transport.submit_count(), 1, "late reconcile must never resubmit");
+    assert_eq!(
+        transport.submit_count(),
+        1,
+        "late reconcile must never resubmit"
+    );
 
     // Revoking offline license fails closed on unlocked session.
     core.a01_set_offline_license(&owner, "101", NOW_MS + DAY_MS, true, NOW_MS + 10)
@@ -1092,8 +1169,14 @@ fn a02_canonical_attachment_digest_detects_metadata_tampering_and_duplicate_acti
     let diff_name = A02Attachment::new("1", "renamed.txt", "text/plain", b"abc".to_vec());
     let diff_type = A02Attachment::new("1", "a.txt", "text/csv", b"abc".to_vec());
     let diff_bytes = A02Attachment::new("1", "a.txt", "text/plain", b"abd".to_vec());
-    assert_ne!(d_forward, canonical_attachment_digest(&[diff_name, a2.clone()]));
-    assert_ne!(d_forward, canonical_attachment_digest(&[diff_type, a2.clone()]));
+    assert_ne!(
+        d_forward,
+        canonical_attachment_digest(&[diff_name, a2.clone()])
+    );
+    assert_ne!(
+        d_forward,
+        canonical_attachment_digest(&[diff_type, a2.clone()])
+    );
     assert_ne!(d_forward, canonical_attachment_digest(&[diff_bytes, a2]));
 
     let dir = tempfile::tempdir().unwrap();
@@ -1105,43 +1188,72 @@ fn a02_canonical_attachment_digest_detects_metadata_tampering_and_duplicate_acti
 
     // Input validation on drafts & attachments.
     assert!(matches!(
-        session.save_draft(&draft_input("", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS),
+        session.save_draft(
+            &draft_input("", "mbox-1", &["b@e"], "S", "B", vec![]),
+            NOW_MS
+        ),
         Err(A02Error::InvalidInput(_))
     ));
     let bad_empty_id = A02Attachment::new("", "a.txt", "text/plain", b"abc".to_vec());
     assert!(matches!(
-        session.save_draft(&draft_input("bad1", "mbox-1", &["b@e"], "S", "B", vec![bad_empty_id]), NOW_MS),
+        session.save_draft(
+            &draft_input("bad1", "mbox-1", &["b@e"], "S", "B", vec![bad_empty_id]),
+            NOW_MS
+        ),
         Err(A02Error::InvalidInput(_))
     ));
     let bad_empty_name = A02Attachment::new("1", " ", "text/plain", b"abc".to_vec());
     assert!(matches!(
-        session.save_draft(&draft_input("bad2", "mbox-1", &["b@e"], "S", "B", vec![bad_empty_name]), NOW_MS),
+        session.save_draft(
+            &draft_input("bad2", "mbox-1", &["b@e"], "S", "B", vec![bad_empty_name]),
+            NOW_MS
+        ),
         Err(A02Error::InvalidInput(_))
     ));
     let mut bad_upper = a1.clone();
     bad_upper.sha256 = ABC_SHA256.to_ascii_uppercase();
     assert!(matches!(
-        session.save_draft(&draft_input("bad3", "mbox-1", &["b@e"], "S", "B", vec![bad_upper]), NOW_MS),
+        session.save_draft(
+            &draft_input("bad3", "mbox-1", &["b@e"], "S", "B", vec![bad_upper]),
+            NOW_MS
+        ),
         Err(A02Error::Integrity(_))
     ));
     let mut bad_mismatch = a1.clone();
     bad_mismatch.bytes = b"abd".to_vec();
     assert!(matches!(
-        session.save_draft(&draft_input("bad4", "mbox-1", &["b@e"], "S", "B", vec![bad_mismatch]), NOW_MS),
+        session.save_draft(
+            &draft_input("bad4", "mbox-1", &["b@e"], "S", "B", vec![bad_mismatch]),
+            NOW_MS
+        ),
         Err(A02Error::Integrity(_))
     ));
-    let oversized = A02Attachment::new("big", "big.bin", "application/octet-stream", vec![0u8; MAX_ATTACHMENT_BYTES + 1]);
+    let oversized = A02Attachment::new(
+        "big",
+        "big.bin",
+        "application/octet-stream",
+        vec![0u8; MAX_ATTACHMENT_BYTES + 1],
+    );
     assert!(matches!(
-        session.save_draft(&draft_input("bad5", "mbox-1", &["b@e"], "S", "B", vec![oversized]), NOW_MS),
+        session.save_draft(
+            &draft_input("bad5", "mbox-1", &["b@e"], "S", "B", vec![oversized]),
+            NOW_MS
+        ),
         Err(A02Error::InvalidInput(_))
     ));
 
     // Valid draft + duplicate active draft prevention (both app-level and DB unique index).
     session
-        .save_draft(&draft_input("d1", "mbox-1", &["b@e"], "S", "B", vec![a1]), NOW_MS)
+        .save_draft(
+            &draft_input("d1", "mbox-1", &["b@e"], "S", "B", vec![a1]),
+            NOW_MS,
+        )
         .unwrap();
     assert!(matches!(
-        session.save_draft(&draft_input("d1", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS),
+        session.save_draft(
+            &draft_input("d1", "mbox-1", &["b@e"], "S", "B", vec![]),
+            NOW_MS
+        ),
         Err(A02Error::InvalidInput(_))
     ));
     let q1 = session.queue_send("d1", "q1", NOW_MS + 1).unwrap();
@@ -1159,7 +1271,10 @@ fn a02_canonical_attachment_digest_detects_metadata_tampering_and_duplicate_acti
              VALUES (?1,'101','q-dup','op-dup','d1','mbox-1','[\"b@e\"]','S','B',?2,'queued',NULL,NULL,1,1)",
             rusqlite::params![owner, q1.attachment_digest],
         );
-        assert!(dup_sql.is_err(), "partial unique index must block duplicate active draft");
+        assert!(
+            dup_sql.is_err(),
+            "partial unique index must block duplicate active draft"
+        );
     }
 
     // After cancelling q1, the same draft can be re-queued with a fresh operation_id.
@@ -1219,12 +1334,18 @@ fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revok
         .unwrap();
     assert_eq!(settled.state, A02OutboxState::Confirmed);
     assert_eq!(settled.receipt_id.as_deref(), Some("rcpt-pre-1"));
-    assert_eq!(transport.calls(), vec!["verify_send_auth", "lookup_receipt"]);
+    assert_eq!(
+        transport.calls(),
+        vec!["verify_send_auth", "lookup_receipt"]
+    );
     assert_eq!(transport.submit_count(), 0);
 
     // Pre-submit digest mismatch -> unconfirmed + Integrity error (0 submits).
     session
-        .save_draft(&draft_input("d-bad", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d-bad", "mbox-1", &["b@e"], "S", "B", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     session.queue_send("d-bad", "q-bad", NOW_MS + 3).unwrap();
     transport.clear_calls();
@@ -1238,14 +1359,21 @@ fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revok
         Err(A02Error::Integrity(_))
     ));
     assert_eq!(
-        session.get_outbox("q-bad", NOW_MS + 4).unwrap().unwrap().state,
+        session
+            .get_outbox("q-bad", NOW_MS + 4)
+            .unwrap()
+            .unwrap()
+            .state,
         A02OutboxState::Unconfirmed
     );
     assert_eq!(transport.submit_count(), 0);
 
     // Pre-submit Unavailable -> stays queued fail-closed (0 submits).
     session
-        .save_draft(&draft_input("d-unav", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d-unav", "mbox-1", &["b@e"], "S", "B", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     session.queue_send("d-unav", "q-unav", NOW_MS + 5).unwrap();
     transport.push_verify(Ok(true));
@@ -1257,7 +1385,11 @@ fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revok
         Err(A02Error::Transport("gateway_503".into()))
     );
     assert_eq!(
-        session.get_outbox("q-unav", NOW_MS + 6).unwrap().unwrap().state,
+        session
+            .get_outbox("q-unav", NOW_MS + 6)
+            .unwrap()
+            .unwrap()
+            .state,
         A02OutboxState::Queued
     );
     assert_eq!(transport.submit_count(), 0);
@@ -1270,7 +1402,11 @@ fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revok
         Err(A02Error::AuthRevoked)
     );
     assert_eq!(
-        session.get_outbox("q-unav", NOW_MS + 7).unwrap().unwrap().state,
+        session
+            .get_outbox("q-unav", NOW_MS + 7)
+            .unwrap()
+            .unwrap()
+            .state,
         A02OutboxState::Rejected
     );
     assert_eq!(
@@ -1284,7 +1420,10 @@ fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revok
     core.a02_set_send_right(&owner, "101", "mbox-1", true, NOW_MS + 10)
         .unwrap();
     session
-        .save_draft(&draft_input("d-race", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS)
+        .save_draft(
+            &draft_input("d-race", "mbox-1", &["b@e"], "S", "B", vec![]),
+            NOW_MS,
+        )
         .unwrap();
     session.queue_send("d-race", "q-race", NOW_MS + 11).unwrap();
     struct CancelAndDenyTransport {
@@ -1324,7 +1463,11 @@ fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revok
         Err(A02Error::AuthRevoked)
     );
     assert_eq!(
-        session.get_outbox("q-race", NOW_MS + 13).unwrap().unwrap().state,
+        session
+            .get_outbox("q-race", NOW_MS + 13)
+            .unwrap()
+            .unwrap()
+            .state,
         A02OutboxState::Cancelled,
         "concurrently cancelled row must remain cancelled"
     );
@@ -1479,9 +1622,15 @@ fn a02_reconcile_mid_flight_revoke_still_commits_confirmed_receipt() {
     );
     core.a01_set_offline_license(&owner, "101", NOW_MS + 30 * DAY_MS, false, NOW_MS + 10)
         .unwrap();
-    let persisted_lic = session.get_outbox("q-rec-lic", NOW_MS + 11).unwrap().unwrap();
+    let persisted_lic = session
+        .get_outbox("q-rec-lic", NOW_MS + 11)
+        .unwrap()
+        .unwrap();
     assert_eq!(persisted_lic.state, A02OutboxState::Confirmed);
-    assert_eq!(persisted_lic.receipt_id.as_deref(), Some("rcpt-rec-mid-lic"));
+    assert_eq!(
+        persisted_lic.receipt_id.as_deref(),
+        Some("rcpt-rec-mid-lic")
+    );
 
     // Case B: send right revoked mid-flight during lookup_receipt.
     let q_sr = make_unconfirmed("d-rec-sr", "q-rec-sr", NOW_MS + 20);
@@ -1497,7 +1646,10 @@ fn a02_reconcile_mid_flight_revoke_still_commits_confirmed_receipt() {
         session.reconcile_unconfirmed("q-rec-sr", &tr_sr, NOW_MS + 25),
         Err(A02Error::AuthRevoked)
     );
-    let persisted_sr = session.get_outbox("q-rec-sr", NOW_MS + 26).unwrap().unwrap();
+    let persisted_sr = session
+        .get_outbox("q-rec-sr", NOW_MS + 26)
+        .unwrap()
+        .unwrap();
     assert_eq!(persisted_sr.state, A02OutboxState::Confirmed);
     assert_eq!(persisted_sr.receipt_id.as_deref(), Some("rcpt-rec-mid-sr"));
 }

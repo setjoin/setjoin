@@ -225,7 +225,9 @@ impl A02OutboxState {
             "cancelled" => Ok(Self::Cancelled),
             "rejected" => Ok(Self::Rejected),
             "returned_to_draft" => Ok(Self::ReturnedToDraft),
-            other => Err(A02Error::Integrity(format!("unknown outbox state: {other}"))),
+            other => Err(A02Error::Integrity(format!(
+                "unknown outbox state: {other}"
+            ))),
         }
     }
 }
@@ -1349,19 +1351,14 @@ impl A02Session {
                                     updated_at = ?2
                               WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                                 AND state = 'queued'",
-                            params![
-                                receipt_id,
-                                now_ms,
-                                self.owner_id,
-                                self.account_id,
-                                queue_id
-                            ],
+                            params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
                         assert_single_change(changed, "attempt_send_queued pre-submit confirm")?;
                         tx.commit()?;
                         check_access(conn, &self.owner_id, &self.account_id, now_ms)?;
-                        let item = read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
-                            .ok_or(A02Error::NotFound)?;
+                        let item =
+                            read_outbox_item(conn, &self.owner_id, &self.account_id, queue_id)?
+                                .ok_or(A02Error::NotFound)?;
                         Ok(item)
                     } else {
                         let changed = tx.execute(
@@ -1419,9 +1416,16 @@ impl A02Session {
             let item = read_outbox_item(&tx, &self.owner_id, &self.account_id, queue_id)?
                 .ok_or(A02Error::NotFound)?;
             if item.state != A02OutboxState::Queued {
-                return Err(A02Error::InvalidState { current: item.state });
+                return Err(A02Error::InvalidState {
+                    current: item.state,
+                });
             }
-            if !has_send_right(&tx, &self.owner_id, &self.account_id, &item.sender_mailbox_id)? {
+            if !has_send_right(
+                &tx,
+                &self.owner_id,
+                &self.account_id,
+                &item.sender_mailbox_id,
+            )? {
                 return Err(A02Error::AuthRevoked);
             }
             let changed = tx.execute(
@@ -1468,13 +1472,7 @@ impl A02Session {
                                     updated_at = ?2
                               WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                                 AND state = 'submitting'",
-                            params![
-                                receipt_id,
-                                now_ms,
-                                self.owner_id,
-                                self.account_id,
-                                queue_id
-                            ],
+                            params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
                         assert_single_change(changed, "attempt_send_queued confirm")?;
                     } else {
@@ -1661,13 +1659,7 @@ impl A02Session {
                                 updated_at = ?2
                           WHERE owner_id = ?3 AND account_id = ?4 AND queue_id = ?5
                             AND state IN ('unconfirmed', 'returned_to_draft')",
-                        params![
-                            receipt_id,
-                            now_ms,
-                            self.owner_id,
-                            self.account_id,
-                            queue_id
-                        ],
+                        params![receipt_id, now_ms, self.owner_id, self.account_id, queue_id],
                     )?;
                     assert_single_change(changed, "reconcile_unconfirmed confirm")?;
                     tx.commit()?;
@@ -1692,7 +1684,10 @@ impl A02Session {
                                 AND state IN ('unconfirmed', 'returned_to_draft')",
                             params![now_ms, self.owner_id, self.account_id, queue_id],
                         )?;
-                        assert_single_change(changed, "reconcile_unconfirmed recheck auth_revoked")?;
+                        assert_single_change(
+                            changed,
+                            "reconcile_unconfirmed recheck auth_revoked",
+                        )?;
                         tx.commit()?;
                         return Err(A02Error::AuthRevoked);
                     }
