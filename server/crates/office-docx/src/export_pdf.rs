@@ -607,8 +607,14 @@ fn raw_to_accepted_char_offset(raw_offset: usize, removed_flags: &[bool]) -> usi
 fn build_removed_char_flags(review: &ReviewDocument) -> Result<Vec<Vec<bool>>, PdfExportError> {
     let mut flags: Vec<Vec<bool>> = Vec::with_capacity(review.paragraph_count());
     for idx in 0..review.paragraph_count() {
-        let len = review.raw_paragraph_text(idx)?.chars().count();
-        flags.push(vec![false; len]);
+        // B02 consumes '\n' as a hard-line break and omits it from PlacedLine.text,
+        // so mark newlines removed to keep accepted char offsets aligned.
+        let para_flags = review
+            .raw_paragraph_text(idx)?
+            .chars()
+            .map(|ch| ch == '\n')
+            .collect();
+        flags.push(para_flags);
     }
     for rev in review.revisions() {
         match rev.kind() {

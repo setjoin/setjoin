@@ -1012,3 +1012,55 @@ fn non_default_font_size_tab_stops_and_non_ascii_auto_url_are_respected() {
     // Non-ASCII auto-detected URL percent-encoded cleanly, trailing CJK period excluded.
     assert!(all.contains("/URI (https://example.com/%E5%90%88%E5%90%8C)"));
 }
+
+#[test]
+fn hard_break_newlines_do_not_shift_markup_anchoring_onto_next_page() {
+    // 50 short lines ("0123\n") with 45 lines fitting on page 1 (body height = 9638 twips,
+    // 210 twips/line). On line 37 (0-indexed 36), raw offset is 180 (36 * 5):
+    // - without excluding '\n', offset 180 lands at line 45 (page 2)
+    // - excluding '\n', accepted offset is 144 (36 * 4) -> line 36 (page 1)
+    let text = "0123\n".repeat(50);
+    let line37_start = 36 * 5;
+    let mut review = ReviewDocument::from_text(&text).expect("short-line review doc");
+    review
+        .add_comment(
+            attr(1, "OffsetReviewer", "2026-12-25T14:50:00Z"),
+            "LINE37_PAGE1_COMMENT",
+            0,
+            line37_start,
+            line37_start + 4,
+        )
+        .expect("add comment on line 37");
+
+    let section = Section::a4().with_margins(Margins::new(3600, 1440, 3600, 1440));
+    let p1_opts = PdfExportOptions {
+        section: section.clone(),
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+        page_selection: PdfPageSelection::parse("1").expect("page 1"),
+        ..PdfExportOptions::default()
+    };
+    let p1 = export_review_pdf(&review, &p1_opts).expect("export page 1");
+    assert!(
+        p1.total_pages >= 2,
+        "expected >= 2 pages, got {}",
+        p1.total_pages
+    );
+    let p1_text = parse_and_validate_pdf(&p1.bytes).all_searchable_text();
+    assert!(
+        p1_text.contains("LINE37_PAGE1_COMMENT"),
+        "expected line 37 comment on page 1"
+    );
+
+    let p2_opts = PdfExportOptions {
+        section,
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+        page_selection: PdfPageSelection::parse("2").expect("page 2"),
+        ..PdfExportOptions::default()
+    };
+    let p2 = export_review_pdf(&review, &p2_opts).expect("export page 2");
+    let p2_text = parse_and_validate_pdf(&p2.bytes).all_searchable_text();
+    assert!(
+        !p2_text.contains("LINE37_PAGE1_COMMENT"),
+        "line 37 comment must NOT spill onto page 2"
+    );
+}
