@@ -921,6 +921,10 @@ SELECT throws_ok($$ SELECT notes_prune_operation_receipts(50001) $$,
 -- Account erasure purge: users FK RESTRICT fails closed until purge runs.
 SELECT mk_account('notesCoreE') AS mbe \gset
 SELECT user_id AS ue FROM mailboxes WHERE id = :mbe \gset
+-- Remove the fixture mailbox first (its BEFORE DELETE trigger removes
+-- mailbox_lifecycle and mailbox_address_claims) so test 183 asserts the Notes
+-- FK RESTRICT specifically and test 187 can delete the user right after purge.
+DELETE FROM mailboxes WHERE id = :mbe;
 INSERT INTO notes_notebooks (id, owner_user_id, kind, title)
 VALUES ('e0301000-0000-4000-8000-0000000000d0'::uuid, :ue, 'standard', 'E notebook');
 INSERT INTO notes_sections (id, notebook_id, title, position, is_default)

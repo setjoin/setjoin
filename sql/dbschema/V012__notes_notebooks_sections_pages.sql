@@ -47,8 +47,7 @@ BEGIN
        OR to_regclass('public.notes_sections') IS NOT NULL
        OR to_regclass('public.notes_pages') IS NOT NULL
        OR to_regclass('public.notes_operation_receipts') IS NOT NULL
-       OR to_regclass('public.notes_audit_log') IS NOT NULL
-       OR to_regprocedure('public.notes_notebook_role(bigint,uuid)') IS NOT NULL THEN
+       OR to_regclass('public.notes_audit_log') IS NOT NULL THEN
         RAISE EXCEPTION 'V012 notes objects already present';
     END IF;
     IF current_user <> 'setjoin_owner' THEN
