@@ -2233,6 +2233,25 @@ fn chunk_items(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> Vec<Ve
     chunks
 }
 
+fn count_chunks(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> usize {
+    let capacity = capacity.max(1);
+    if items.is_empty() {
+        return 1;
+    }
+    let mut chunks = 0usize;
+    let mut start = 0usize;
+    for &item in breaks {
+        let Ok(offset) = items[start..].binary_search(&item) else {
+            continue;
+        };
+        let position = start + offset;
+        chunks = chunks.saturating_add((position - start).div_ceil(capacity));
+        start = position;
+    }
+    chunks = chunks.saturating_add((items.len() - start).div_ceil(capacity));
+    chunks.max(1)
+}
+
 struct PaginationInput<'a> {
     content_width: f64,
     content_height: f64,
@@ -2247,68 +2266,131 @@ struct PaginationInput<'a> {
 }
 
 struct Pagination {
-    capacity_columns: usize,
-    capacity_rows: usize,
     column_chunks: Vec<Vec<u32>>,
     row_chunks: Vec<Vec<u32>>,
 }
 
 impl PaginationInput<'_> {
-    fn column_chunks(&self, scale: f64) -> Result<(usize, Vec<Vec<u32>>), PrintPdfError> {
+    fn column_capacity(&self, scale: f64) -> Result<usize, PrintPdfError> {
         let col_width = self.column_width * scale;
         let body_count = self.body_columns.len();
-        let capacity = if body_count == 0 {
-            1
+        if body_count == 0 {
+            return Ok(1);
+        }
+        let available = self.content_width - self.repeat_visible_columns as f64 * col_width;
+        if available <= 0.0 {
+            return Err(PrintPdfError::Layout(
+                "repeated columns occupy the full page width; no room for body columns".to_owned(),
+            ));
+        }
+        let raw = (available + 1e-9) / col_width;
+        Ok(if raw >= body_count as f64 {
+            body_count
         } else {
-            let available = self.content_width - self.repeat_visible_columns as f64 * col_width;
-            if available <= 0.0 {
-                return Err(PrintPdfError::Layout(
-                    "repeated columns occupy the full page width; no room for body columns"
-                        .to_owned(),
-                ));
-            }
-            let raw = (available + 1e-9) / col_width;
-            if raw >= body_count as f64 {
-                body_count
-            } else {
-                raw.floor().max(1.0) as usize
-            }
-        };
-        let chunks = chunk_items(self.body_columns, capacity, self.column_breaks);
-        Ok((capacity, chunks))
+            raw.floor().max(1.0) as usize
+        })
     }
 
-    fn row_chunks(&self, scale: f64) -> Result<(usize, Vec<Vec<u32>>), PrintPdfError> {
+    fn row_capacity(&self, scale: f64) -> Result<usize, PrintPdfError> {
         let row_height = self.row_height * scale;
         let body_count = self.body_rows.len();
-        let capacity = if body_count == 0 {
-            1
+        if body_count == 0 {
+            return Ok(1);
+        }
+        let available = self.content_height - self.repeat_visible_rows as f64 * row_height;
+        if available <= 0.0 {
+            return Err(PrintPdfError::Layout(
+                "repeated rows occupy the full page height; no room for body rows".to_owned(),
+            ));
+        }
+        let raw = (available + 1e-9) / row_height;
+        Ok(if raw >= body_count as f64 {
+            body_count
         } else {
-            let available = self.content_height - self.repeat_visible_rows as f64 * row_height;
-            if available <= 0.0 {
+            raw.floor().max(1.0) as usize
+        })
+    }
+
+    fn fit_column_chunks(&self, scale: f64) -> Result<usize, PrintPdfError> {
+        let col_width = self.column_width * scale;
+        let body_count = self.body_columns.len();
+        if body_count == 0 {
+            if self.repeat_visible_columns as f64 * col_width > self.content_width + 1e-9 {
                 return Err(PrintPdfError::Layout(
-                    "repeated rows occupy the full page height; no room for body rows".to_owned(),
+                    "repeated columns exceed the page width at this scale".to_owned(),
                 ));
             }
-            let raw = (available + 1e-9) / row_height;
-            if raw >= body_count as f64 {
-                body_count
-            } else {
-                raw.floor().max(1.0) as usize
-            }
+            return Ok(1);
+        }
+        let available = self.content_width - self.repeat_visible_columns as f64 * col_width;
+        if available <= 0.0 {
+            return Err(PrintPdfError::Layout(
+                "repeated columns occupy the full page width; no room for body columns".to_owned(),
+            ));
+        }
+        let raw = (available + 1e-9) / col_width;
+        if raw < 1.0 {
+            return Err(PrintPdfError::Layout(
+                "a body column does not fit on the page at this scale".to_owned(),
+            ));
+        }
+        let capacity = if raw >= body_count as f64 {
+            body_count
+        } else {
+            raw.floor() as usize
         };
-        let chunks = chunk_items(self.body_rows, capacity, self.row_breaks);
-        Ok((capacity, chunks))
+        Ok(count_chunks(
+            self.body_columns,
+            capacity,
+            self.column_breaks,
+        ))
+    }
+
+    fn fit_row_chunks(&self, scale: f64) -> Result<usize, PrintPdfError> {
+        let row_height = self.row_height * scale;
+        let body_count = self.body_rows.len();
+        if body_count == 0 {
+            if self.repeat_visible_rows as f64 * row_height > self.content_height + 1e-9 {
+                return Err(PrintPdfError::Layout(
+                    "repeated rows exceed the page height at this scale".to_owned(),
+                ));
+            }
+            return Ok(1);
+        }
+        let available = self.content_height - self.repeat_visible_rows as f64 * row_height;
+        if available <= 0.0 {
+            return Err(PrintPdfError::Layout(
+                "repeated rows occupy the full page height; no room for body rows".to_owned(),
+            ));
+        }
+        let raw = (available + 1e-9) / row_height;
+        if raw < 1.0 {
+            return Err(PrintPdfError::Layout(
+                "a body row does not fit on the page at this scale".to_owned(),
+            ));
+        }
+        let capacity = if raw >= body_count as f64 {
+            body_count
+        } else {
+            raw.floor() as usize
+        };
+        Ok(count_chunks(self.body_rows, capacity, self.row_breaks))
+    }
+
+    fn column_chunks(&self, scale: f64) -> Result<Vec<Vec<u32>>, PrintPdfError> {
+        let capacity = self.column_capacity(scale)?;
+        Ok(chunk_items(self.body_columns, capacity, self.column_breaks))
+    }
+
+    fn row_chunks(&self, scale: f64) -> Result<Vec<Vec<u32>>, PrintPdfError> {
+        let capacity = self.row_capacity(scale)?;
+        Ok(chunk_items(self.body_rows, capacity, self.row_breaks))
     }
 
     fn paginate(&self, scale: f64) -> Result<Pagination, PrintPdfError> {
-        let (capacity_columns, column_chunks) = self.column_chunks(scale)?;
-        let (capacity_rows, row_chunks) = self.row_chunks(scale)?;
         Ok(Pagination {
-            capacity_columns,
-            capacity_rows,
-            column_chunks,
-            row_chunks,
+            column_chunks: self.column_chunks(scale)?,
+            row_chunks: self.row_chunks(scale)?,
         })
     }
 }
@@ -3053,20 +3135,12 @@ fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
 }
 
 fn push_pdf_metadata_string(out: &mut Vec<u8>, text: &str) {
-    let mut encoded = Vec::with_capacity(text.len());
-    let mut winansi = true;
-    for character in text.chars() {
-        match winansi_byte(character) {
-            Some(byte) => encoded.push(byte),
-            None => {
-                winansi = false;
-                break;
-            }
-        }
-    }
-    if winansi {
+    let printable_ascii = text
+        .chars()
+        .all(|character| (' '..='~').contains(&character));
+    if printable_ascii {
         out.push(b'(');
-        push_pdf_literal(out, &encoded);
+        push_pdf_literal(out, text.as_bytes());
         out.push(b')');
     } else {
         out.extend_from_slice(b"<FEFF");
@@ -3754,12 +3828,12 @@ pub fn export_workbook_pdf(
             let mut candidate = 1.0f64;
             if let Some(wide) = wide {
                 candidate = candidate.min(fit_axis_scale("wide", wide, |candidate_scale| {
-                    Ok(pagination_input.column_chunks(candidate_scale)?.1.len())
+                    pagination_input.fit_column_chunks(candidate_scale)
                 })?);
             }
             if let Some(tall) = tall {
                 candidate = candidate.min(fit_axis_scale("tall", tall, |candidate_scale| {
-                    Ok(pagination_input.row_chunks(candidate_scale)?.1.len())
+                    pagination_input.fit_row_chunks(candidate_scale)
                 })?);
             }
             candidate
@@ -3786,13 +3860,8 @@ pub fn export_workbook_pdf(
         ));
     }
 
-    let Pagination {
-        capacity_columns,
-        capacity_rows,
-        column_chunks,
-        row_chunks,
-    } = pagination_input.paginate(scale)?;
-
+    let capacity_columns = pagination_input.column_capacity(scale)?;
+    let capacity_rows = pagination_input.row_capacity(scale)?;
     let auto_row_chunks = if body_rows_count == 0 {
         1
     } else {
@@ -3826,13 +3895,29 @@ pub fn export_workbook_pdf(
         )));
     }
 
-    let page_count = row_chunks.len().saturating_mul(column_chunks.len());
+    let row_chunk_count = count_chunks(
+        pagination_input.body_rows,
+        capacity_rows,
+        pagination_input.row_breaks,
+    );
+    let column_chunk_count = count_chunks(
+        pagination_input.body_columns,
+        capacity_columns,
+        pagination_input.column_breaks,
+    );
+    let page_count = row_chunk_count.saturating_mul(column_chunk_count);
     if page_count == 0 || page_count > settings.max_pages {
         return Err(PrintPdfError::LimitExceeded(format!(
             "layout requires {page_count} pages; limit is {}",
             settings.max_pages
         )));
     }
+
+    let Pagination {
+        column_chunks,
+        row_chunks,
+        ..
+    } = pagination_input.paginate(scale)?;
 
     let context = LayoutContext {
         workbook,

@@ -392,7 +392,11 @@ deterministic C08 capabilities:
   Fit-to-pages scaling searches for the largest scale at which the exact
   layout paginator's floored whole-item capacity (including repeated bands and
   manual row/column breaks) satisfies the requested page bound, and returns a
-  `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit.
+  `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit. The feasibility
+  search counts pages without allocating chunk vectors and requires repeated
+  bands to fit the page extent even for all-repeated areas, and at least one
+  body item to fit when body content exists; `max_pages` limits are enforced
+  before chunk vectors are materialized.
 - **Source binding metadata** (`SourceBinding`, `PrintSettings::source_binding`,
   `PrintDiagnostics::source_binding`, `PdfExport::source_binding`): callers
   may supply `SourceBinding { label, revision, sha256 }` (label/revision are
@@ -401,8 +405,11 @@ deterministic C08 capabilities:
   row/column sets, effective breaks and every workbook sheet's cells, values,
   formulas, caches and resolved cell formats, and returns it with empty
   label/revision. The effective binding is written deterministically into the
-  PDF `/Info` dictionary (`/Subject` and `/Keywords`, with non-WinAnsi
-  metadata encoded as UTF-16BE hex) and returned on both diagnostics and the
+  PDF `/Info` dictionary (`/Producer`, `/Title`, `/Subject` and `/Keywords`):
+  text strings made only of printable ASCII (`0x20..=0x7E`, which matches
+  PDFDocEncoding) are literal strings, while all other metadata is encoded as
+  UTF-16BE hex (`<FEFF...>`) per ISO 32000-1 §7.9.2.2, never raw WinAnsi/
+  CP1252 bytes. The effective binding is returned on both diagnostics and the
   export result. This is a content/settings binding only: authoritative
   upstream server/Drive document version/revision binding is **deferred to the
   Drive/Office integration owner**, because this pure crate has no server,
@@ -435,13 +442,14 @@ embedding dependency/profile in a later slice.
   (`_xlnm.Print_Titles`), worksheet `pageSetup`/`pageMargins` and header/footer
   XML are not read; only the explicit `PrintSettings` fields above apply.
 
-Regression tests live in `tests/print_pdf_c08.rs` (44 tests: CSV quoting/BOM/
+Regression tests live in `tests/print_pdf_c08.rs` (50 tests: CSV quoting/BOM/
 formula safety/typing/bounds, print-area clipping, hidden row/column omission,
 repeat headers, scaling/fit-to-width, exact fit-to-width/fit-to-height
 capacity with repeats/manual breaks, page breaks, numbering, overflow
-diagnostics, CJK refusal, valid PDF structure/xref/Info metadata, computed and
-caller-supplied source binding, deterministic bytes and fail-closed no-clobber
-save), plus the `print_pdf::tests::sha256_matches_known_vectors` unit test.
+diagnostics, CJK refusal, valid PDF structure/xref/Info metadata and
+ASCII/UTF-16BE encoding, computed and caller-supplied source binding,
+deterministic bytes and fail-closed no-clobber save), plus the
+`print_pdf::tests::sha256_matches_known_vectors` unit test.
 Run the same crate commands listed under Verification.
 
 ## Unverified and next owners

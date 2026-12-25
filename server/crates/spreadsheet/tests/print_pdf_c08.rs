@@ -227,6 +227,14 @@ fn utf16_bytes(text: &str, little_endian: bool) -> Vec<u8> {
     bytes
 }
 
+fn pdf_utf16be_hex(text: &str) -> String {
+    let mut hex = String::from("FEFF");
+    for unit in text.encode_utf16() {
+        hex.push_str(&format!("{unit:04X}"));
+    }
+    hex
+}
+
 // ---------------------------------------------------------------------------
 // CSV / detail importer
 // ---------------------------------------------------------------------------
@@ -1090,6 +1098,72 @@ fn pdf_source_binding_records_computed_digest_and_caller_metadata() {
 }
 
 #[test]
+fn pdf_info_text_strings_use_pdfdocencoding_ascii_or_utf16be_hex() {
+    let sheet_name = "þÿ€—’\u{00A0}Data";
+    let mut workbook = Workbook::with_sheet_name(sheet_name).expect("workbook");
+    set_text(&mut workbook, 0, "A1", "value");
+    let binding = SourceBinding {
+        label: Some("€—’\u{00A0} label".to_owned()),
+        revision: Some("þÿrev-€".to_owned()),
+        sha256: "ab".repeat(32),
+    };
+    let result = export(
+        &workbook,
+        &PrintSettings {
+            sheet_name: Some(sheet_name.to_owned()),
+            source_binding: Some(binding.clone()),
+            ..default_settings()
+        },
+    );
+    assert_valid_pdf_structure(&result.bytes, 1);
+    let info_start =
+        find_subslice(&result.bytes, b"7 0 obj\n<< /Producer ").expect("Info object must exist");
+    let info_length =
+        find_subslice(&result.bytes[info_start..], b"\nendobj\n").expect("Info object end");
+    let info = &result.bytes[info_start..info_start + info_length];
+    assert!(
+        info.iter().all(|byte| byte.is_ascii()),
+        "all /Info bytes must be ASCII literals or UTF-16BE hex: {:?}",
+        String::from_utf8_lossy(info)
+    );
+    let title = format!("{sheet_name} print export");
+    assert!(contains_bytes(
+        info,
+        format!("/Title <{}>", pdf_utf16be_hex(&title)).as_bytes()
+    ));
+    let subject = format!(
+        "source-binding sha256={}; revision={}; label={}",
+        binding.sha256,
+        binding.revision.as_deref().expect("revision"),
+        binding.label.as_deref().expect("label")
+    );
+    assert!(contains_bytes(
+        info,
+        format!("/Subject <{}>", pdf_utf16be_hex(&subject)).as_bytes()
+    ));
+    let keywords = format!(
+        "setjoin-source-sha256:{};setjoin-source-revision:{}",
+        binding.sha256,
+        binding.revision.as_deref().expect("revision")
+    );
+    assert!(contains_bytes(
+        info,
+        format!("/Keywords <{}>", pdf_utf16be_hex(&keywords)).as_bytes()
+    ));
+    assert!(contains_bytes(
+        info,
+        b"/Producer (Setjoin spreadsheet PDF writer)"
+    ));
+    // A leading thorn/y-diaeresis must not emit a raw 0xFE 0xFF BOM, and
+    // CP1252/Latin-1 punctuation must not leak raw high bytes into literals.
+    assert!(!contains_bytes(info, b"(\xFE\xFF"));
+    assert!(!contains_bytes(info, b"(\\376\\377"));
+    for raw in [0x80u8, 0x92, 0x97, 0xA0] {
+        assert!(!info.contains(&raw), "raw CP1252 byte {raw:#04x} leaked");
+    }
+}
+
+#[test]
 fn pdf_print_area_clips_cells_outside_and_reports_excluded_count() {
     let mut workbook = Workbook::with_sheet_name("Data").expect("workbook");
     set_text(&mut workbook, 0, "A1", "OUTSIDE");
@@ -1427,6 +1501,173 @@ fn pdf_fit_to_height_accounts_for_repeat_rows_and_manual_breaks() {
     assert!(contains_bytes(&streams[1], b"(R43)"));
     assert!(contains_bytes(&streams[1], b"(R82)"));
     assert!(!contains_bytes(&streams[1], b"(R42)"));
+}
+
+#[test]
+fn pdf_fit_to_width_accounts_for_repeat_columns() {
+    let mut workbook = Workbook::with_sheet_name("RepeatFit").expect("workbook");
+    for column in 1..=9u32 {
+        let address = CellAddr::new(1, column).expect("addr");
+        workbook
+            .set_cell_value(0, address, CellValue::Text(format!("C{column}")))
+            .expect("set cell");
+    }
+    let settings = PrintSettings {
+        sheet_name: Some("RepeatFit".to_owned()),
+        area: Some(CellRange::parse("A1:I1").expect("range")),
+        repeat_columns: Some((1, 8)),
+        scaling: Scaling::fit_to_width(1),
+        ..default_settings()
+    };
+    let fitted = export(&workbook, &settings);
+    assert_eq!(fitted.diagnostics.page_count, 1);
+    let scale = fitted.diagnostics.effective_scale;
+    let nine_columns = (595.28 - 72.0) / (9.0 * 72.0);
+    assert!(
+        scale <= nine_columns + 1e-9,
+        "scale {scale} must fit all 9 columns within the content width"
+    );
+    assert!(
+        scale <= 0.808,
+        "scale {scale} must not stop at the 8-repeat-column boundary near 0.9085"
+    );
+    assert!(scale > 0.80, "scale {scale} should use the available width");
+    assert_valid_pdf_structure(&fitted.bytes, 1);
+    for column in 1..=9u32 {
+        assert!(contains_bytes(
+            &fitted.bytes,
+            format!("(C{column})").as_bytes()
+        ));
+    }
+}
+
+#[test]
+fn pdf_fit_to_width_shrinks_single_oversized_column() {
+    let mut workbook = Workbook::with_sheet_name("WideOne").expect("workbook");
+    set_text(&mut workbook, 0, "A1", "Wide");
+    let settings = PrintSettings {
+        sheet_name: Some("WideOne".to_owned()),
+        area: Some(CellRange::parse("A1:A1").expect("range")),
+        column_width: 600.0,
+        scaling: Scaling::fit_to_width(1),
+        ..default_settings()
+    };
+    let fitted = export(&workbook, &settings);
+    assert_eq!(fitted.diagnostics.page_count, 1);
+    let scale = fitted.diagnostics.effective_scale;
+    let expected = (595.28 - 72.0) / 600.0;
+    assert!(
+        scale < 1.0,
+        "an oversized single column must scale down, got {scale}"
+    );
+    assert!(
+        (scale - expected).abs() < 1e-6,
+        "scale {scale} vs expected {expected}"
+    );
+    assert_valid_pdf_structure(&fitted.bytes, 1);
+    assert!(contains_bytes(&fitted.bytes, b"(Wide)"));
+}
+
+#[test]
+fn pdf_fit_to_width_scales_all_repeated_area() {
+    let mut workbook = Workbook::with_sheet_name("AllRepeat").expect("workbook");
+    for column in 1..=8u32 {
+        let address = CellAddr::new(1, column).expect("addr");
+        workbook
+            .set_cell_value(0, address, CellValue::Text(format!("R{column}")))
+            .expect("set cell");
+    }
+    let settings = PrintSettings {
+        sheet_name: Some("AllRepeat".to_owned()),
+        area: Some(CellRange::parse("A1:H1").expect("range")),
+        repeat_columns: Some((1, 8)),
+        scaling: Scaling::fit_to_width(1),
+        ..default_settings()
+    };
+    let fitted = export(&workbook, &settings);
+    assert_eq!(fitted.diagnostics.page_count, 1);
+    let scale = fitted.diagnostics.effective_scale;
+    let expected = (595.28 - 72.0) / (8.0 * 72.0);
+    assert!(
+        scale <= expected + 1e-9,
+        "scale {scale} must fit the all-repeated band within the content width"
+    );
+    assert!(
+        scale < 1.0,
+        "an all-repeated area wider than the page must scale down, got {scale}"
+    );
+    assert_valid_pdf_structure(&fitted.bytes, 1);
+    for column in 1..=8u32 {
+        assert!(contains_bytes(
+            &fitted.bytes,
+            format!("(R{column})").as_bytes()
+        ));
+    }
+}
+
+#[test]
+fn pdf_fit_to_pages_rejects_unfittable_breaks_and_repeat_bands_at_min_scale() {
+    let mut workbook = Workbook::with_sheet_name("Unfit").expect("workbook");
+    set_text(&mut workbook, 0, "A1", "top");
+    let break_error = export_workbook_pdf(
+        &workbook,
+        &PrintSettings {
+            sheet_name: Some("Unfit".to_owned()),
+            area: Some(CellRange::parse("A1:A10").expect("range")),
+            row_breaks: vec![3, 5, 7, 9],
+            scaling: Scaling::fit_to_height(1),
+            ..default_settings()
+        },
+    )
+    .expect_err("manual breaks exceed one page at every supported scale");
+    assert!(
+        matches!(break_error, PrintPdfError::Layout(_)),
+        "{break_error:?}"
+    );
+
+    let repeat_error = export_workbook_pdf(
+        &workbook,
+        &PrintSettings {
+            sheet_name: Some("Unfit".to_owned()),
+            area: Some(CellRange::parse("A1:I1").expect("range")),
+            repeat_columns: Some((1, 8)),
+            column_width: 600_000.0,
+            scaling: Scaling::fit_to_width(1),
+            ..default_settings()
+        },
+    )
+    .expect_err("repeat band exceeds the page width even at the minimum scale");
+    assert!(
+        matches!(repeat_error, PrintPdfError::Layout(_)),
+        "{repeat_error:?}"
+    );
+}
+
+#[test]
+fn pdf_sparse_large_area_fails_max_pages_before_materializing_chunks() {
+    let mut workbook = Workbook::with_sheet_name("Sparse").expect("workbook");
+    set_text(&mut workbook, 0, "A1", "Top");
+    let settings = PrintSettings {
+        sheet_name: Some("Sparse".to_owned()),
+        area: Some(CellRange::parse("A1:A1000000").expect("range")),
+        row_height: 700.0,
+        max_pages: 10,
+        ..default_settings()
+    };
+    let started = std::time::Instant::now();
+    let error = export_workbook_pdf(&workbook, &settings)
+        .expect_err("one row per page across 1M rows must exceed max_pages");
+    let elapsed = started.elapsed();
+    match &error {
+        PrintPdfError::LimitExceeded(message) => {
+            assert!(message.contains("may require up to"), "{message}");
+        }
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "sparse max_pages guard took {elapsed:?}"
+    );
 }
 
 #[test]
