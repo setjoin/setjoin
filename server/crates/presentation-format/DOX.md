@@ -203,15 +203,22 @@ instead of silent fallbacks.
   subset (theme color/font schemes, text placeholders and level-1 default
   styles, slide bindings/geometry/first-run style) for verification after
   reopen. Extraction applies OOXML `CT_Placeholder` defaults (`obj`/`idx=0`) to
-  bare `p:ph` and aligns compatible content placeholder roles that reuse an
-  `idx` across layouts under one master; genuinely incompatible roles still
-  fail explicitly, a present malformed `idx` fails as `InvalidEdit` instead of
-  coercing to `0`, and non-text/unknown `type` placeholders stay unbound (slide
-  elements) or skipped (layouts/masters). `reapply_layout(slide, layout_part)`
+  bare `p:ph`, matches title (`title`/`ctrTitle`) and body
+  (`body`/`subTitle`/`obj`) families separately while chrome (`dt`/`ftr`/
+  `sldNum`/`hdr`) matches only by exact chrome kind instead of raw `idx`
+  (standard Office Theme masters store chrome at idx 2..4 while layouts store
+  content there and chrome at 10..12); incompatible title/body families and
+  genuinely incompatible roles still fail explicitly, a present malformed
+  `idx` fails as `InvalidEdit` instead of coercing to `0` (including
+  `reapply_layout` layout scans), and non-text/unknown `type` placeholders stay
+  unbound (slide elements) or skipped (layouts/masters). `reapply_layout(slide, layout_part)`
   rewrites the slide's `slideLayout` relationship, materializes missing
   target-layout content placeholders as structured empty `p:sp` placeholder
   shapes, and preserves every existing slide shape byte-for-byte (user text,
-  bindings, local formatting and local geometry overrides). It never creates a
+  bindings, local formatting and local geometry overrides). A slide binding
+  only counts as present when both its effective `idx` and placeholder family
+  match the layout role, so a slide `dt idx=2` or `body idx=0` never suppresses
+  materializing a layout `obj idx=2` or `title idx=0`. It never creates a
   `p:pic` or whole-page image; non-text layout placeholders are skipped, and
   shapes absent from the new layout are preserved rather than deleted.
 

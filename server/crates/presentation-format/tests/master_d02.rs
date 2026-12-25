@@ -3458,3 +3458,263 @@ fn malformed_present_placeholder_idx_returns_invalid_edit() {
     assert!(matches!(error, EditError::InvalidEdit(_)));
     assert!(error.to_string().contains("idx"));
 }
+
+#[test]
+fn office_theme_chrome_and_content_idx_collisions_extract_and_inherit() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Standard Office Theme master: chrome at idx 2/3/4.
+    let master = fixture::read_part(&base, fixture::MASTER_PART)
+        .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"dt\" idx=\"2\"/>", 1)
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"ftr\" idx=\"3\"/>",
+            1,
+        )
+        .replacen(
+            "<p:ph type=\"subTitle\" idx=\"2\"/>",
+            "<p:ph type=\"sldNum\" idx=\"4\"/>",
+            1,
+        );
+    assert!(master.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    assert!(master.contains("<p:ph type=\"ftr\" idx=\"3\"/>"));
+    assert!(master.contains("<p:ph type=\"sldNum\" idx=\"4\"/>"));
+
+    // Two Content layout: content at idx 2/3 and footer chrome at idx 11.
+    let footer_shape = |id: u32, name: &str| {
+        format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"ftr\" idx=\"11\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>"
+        )
+    };
+    let layout1 = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"body\" idx=\"3\"/>",
+            1,
+        )
+        .replacen(
+            "</p:spTree>",
+            &format!("{}</p:spTree>", footer_shape(20, "Footer")),
+            1,
+        );
+    assert!(layout1.contains("<p:ph type=\"obj\" idx=\"2\"/>"));
+    assert!(layout1.contains("<p:ph type=\"body\" idx=\"3\"/>"));
+    assert!(layout1.contains("<p:ph type=\"ftr\" idx=\"11\"/>"));
+
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"body\" idx=\"3\"/>",
+            1,
+        )
+        .replacen(
+            "</p:spTree>",
+            &format!("{}</p:spTree>", footer_shape(4, "Footer")),
+            1,
+        );
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(&base, fixture::MASTER_PART, &master),
+            fixture::LAYOUT1_PART,
+            &layout1,
+        ),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let document = editable_document(bytes);
+    let engine = document
+        .inheritance_engine()
+        .expect("standard Office Theme idx collisions must extract");
+    let layout = engine.layout(LayoutId(1)).expect("layout 1");
+    let footer = layout
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.id == PlaceholderId(11))
+        .expect("layout footer idx 11");
+    assert_eq!(footer.kind, PlaceholderKind::Footer);
+    assert!(layout
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.id == PlaceholderId(2)
+            && placeholder.kind == PlaceholderKind::Object));
+    assert!(layout
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.id == PlaceholderId(3)
+            && placeholder.kind == PlaceholderKind::Body));
+    let master = engine.master(MasterId(1)).expect("master 1");
+    let inherited_footer = master
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.id == PlaceholderId(11))
+        .expect("master footer bound to layout idx 11");
+    assert_eq!(inherited_footer.kind, PlaceholderKind::Footer);
+    assert_eq!(inherited_footer.geometry, fixture::MASTER_BODY);
+
+    let content = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("layout obj idx 2 resolves");
+    assert_eq!(content.placeholder, Some(PlaceholderId(2)));
+    assert_eq!(content.geometry, fixture::LAYOUT1_TITLE);
+    assert_eq!(content.geometry_source, ResolutionSource::LayoutPlaceholder);
+    let resolved_footer = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(4))
+        .expect("layout footer idx 11 inherits master footer idx 3");
+    assert_eq!(resolved_footer.placeholder, Some(PlaceholderId(11)));
+    assert_eq!(resolved_footer.geometry, fixture::MASTER_BODY);
+    assert_eq!(
+        resolved_footer.geometry_source,
+        ResolutionSource::MasterPlaceholder
+    );
+}
+
+#[test]
+fn extraction_rejects_title_body_family_mismatch_at_same_idx() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let bad_layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph type=\"body\"/>",
+        1,
+    );
+    assert!(bad_layout.contains("<p:ph type=\"body\"/>"));
+    let layout_bytes = fixture::with_part(&base, fixture::LAYOUT1_PART, &bad_layout);
+    let layout_document = editable_document(layout_bytes);
+    let error = layout_document
+        .inheritance_engine()
+        .expect_err("layout body idx 0 must not merge with master title idx 0");
+    assert!(matches!(error, EditError::InvalidEdit(_)));
+    assert!(error.to_string().contains("placeholder-kind-mismatch"));
+
+    let bad_slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph type=\"body\"/>",
+        1,
+    );
+    assert!(bad_slide.contains("<p:ph type=\"body\"/>"));
+    let slide_bytes = fixture::with_part(&base, fixture::SLIDE_PART, &bad_slide);
+    let slide_document = editable_document(slide_bytes);
+    let error = slide_document
+        .inheritance_engine()
+        .expect_err("slide body idx 0 must not merge with layout title idx 0");
+    assert!(matches!(error, EditError::InvalidEdit(_)));
+    assert!(error.to_string().contains("placeholder-kind-mismatch"));
+}
+
+#[test]
+fn reapply_layout_materializes_content_when_slide_binding_kind_differs() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+
+    // A slide chrome placeholder `dt idx=2` must not suppress materializing a
+    // target layout's content placeholder `obj idx=2`.
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"body\" idx=\"3\"/>",
+            1,
+        );
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART)
+        .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"dt\" idx=\"2\"/>", 1)
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"body\" idx=\"3\"/>",
+            1,
+        );
+    assert!(slide.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply layouts materializes obj idx 2");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 3);
+    assert!(snapshot.slides[0].shapes.iter().any(|shape| {
+        shape.placeholder
+            == Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Object),
+                idx: Some(2),
+            })
+    }));
+
+    // A slide `body idx=0` must not suppress materializing a target layout's
+    // `title idx=0`.
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph type=\"body\"/>",
+        1,
+    );
+    assert!(slide.contains("<p:ph type=\"body\"/>"));
+    let bytes = fixture::with_part(&base, fixture::SLIDE_PART, &slide);
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply layouts materializes title idx 0");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 3);
+    assert!(snapshot.slides[0].shapes.iter().any(|shape| {
+        shape.placeholder
+            == Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Title),
+                idx: None,
+            })
+    }));
+}
+
+#[test]
+fn reapply_layout_rejects_malformed_layout_idx_without_committing() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    for bad_idx in ["abc", "-1"] {
+        let layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            &format!("<p:ph type=\"body\" idx=\"{bad_idx}\"/>"),
+            1,
+        );
+        assert!(layout.contains(&format!("idx=\"{bad_idx}\"")));
+        let bytes = fixture::with_part(&base, fixture::LAYOUT1_PART, &layout);
+        let mut document = editable_document(bytes);
+        let error = document
+            .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+            .expect_err("malformed layout idx must fail reapply_layout");
+        assert!(
+            matches!(error, EditError::InvalidEdit(_)),
+            "expected InvalidEdit for idx={bad_idx}, got {error:?}"
+        );
+        assert!(error.to_string().contains("idx"));
+        let saved = document.to_bytes().expect("save after refused reapply");
+        assert_eq!(
+            fixture::read_part(&saved, fixture::SLIDE_PART),
+            fixture::read_part(&base, fixture::SLIDE_PART),
+            "slide must stay byte-identical for idx={bad_idx}"
+        );
+        assert_eq!(
+            fixture::read_part(&saved, fixture::SLIDE_RELS_PART),
+            fixture::read_part(&base, fixture::SLIDE_RELS_PART),
+            "slide relationships must stay byte-identical for idx={bad_idx}"
+        );
+    }
+}

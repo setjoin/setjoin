@@ -1134,16 +1134,21 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
 /// All admitted text placeholders of a layout in `p:spTree` order, including
 /// chrome roles. Non-text placeholders (picture, chart, table, media, ...)
 /// and non-placeholder shapes are skipped so `reapply_layout` can preserve
-/// structured text without ever materializing images. Returns `None` only
-/// when the document is not a layout.
-pub(crate) fn layout_text_placeholders(xml: &str) -> Option<Vec<LayoutPlaceholderSeed>> {
-    let doc = parse_xml("slideLayout", xml).ok()?;
+/// structured text without ever materializing images. Malformed admitted text
+/// placeholders (for example a present `idx="abc"`) are propagated instead of
+/// silently omitted.
+pub(crate) fn layout_text_placeholders(
+    xml: &str,
+) -> Result<Vec<LayoutPlaceholderSeed>, ReadOnlyReason> {
+    let doc = parse_xml("slideLayout", xml)?;
     let root = doc.root_element();
     if !is_el(root, PM_NS, "sldLayout") {
-        return None;
+        return Err(slide_reason("slideLayout: root element is not p:sldLayout"));
     }
-    let c_sld = child(root, PM_NS, "cSld")?;
-    let sp_tree = child(c_sld, PM_NS, "spTree")?;
+    let c_sld =
+        child(root, PM_NS, "cSld").ok_or_else(|| slide_reason("slideLayout: missing p:cSld"))?;
+    let sp_tree = child(c_sld, PM_NS, "spTree")
+        .ok_or_else(|| slide_reason("slideLayout: missing p:spTree"))?;
     let mut seeds = Vec::new();
     for candidate in element_children(sp_tree) {
         if !is_el(candidate, PM_NS, "sp") {
@@ -1161,14 +1166,12 @@ pub(crate) fn layout_text_placeholders(xml: &str) -> Option<Vec<LayoutPlaceholde
         {
             continue;
         }
-        let Ok(parsed) = parse_placeholder("slideLayout", ph_node) else {
-            continue;
-        };
+        let parsed = parse_placeholder("slideLayout", ph_node)?;
         if seeds.len() < 1000 {
             seeds.push(parsed);
         }
     }
-    Some(seeds)
+    Ok(seeds)
 }
 
 /// XML for a new slide whose content placeholders mirror the first slide's
