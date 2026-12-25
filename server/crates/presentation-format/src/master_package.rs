@@ -588,6 +588,13 @@ struct MasterDraft {
     master: SlideMaster,
 }
 
+struct ChromeRekey {
+    layout_id: LayoutId,
+    raw_idx: u32,
+    kind: PlaceholderKind,
+    synthetic: u32,
+}
+
 fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, EditError> {
     let doc = parse_xml(part, xml).map_err(integrity_reason)?;
     let root = doc.root_element();
@@ -688,6 +695,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
 
     let mut master_drafts: Vec<MasterDraft> = Vec::new();
     let mut layout_drafts: Vec<SlideLayout> = Vec::new();
+    let mut chrome_rekeys: Vec<ChromeRekey> = Vec::new();
 
     let master_parts: Vec<String> = entries
         .keys()
@@ -842,14 +850,22 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
 
         // Chrome placeholders bind by chrome kind. A layout chrome placeholder
         // at idx 11 inherits the master's footer definition even when the
-        // master stores its footer at idx 3.
+        // master stores its footer at idx 3. When a layout chrome raw idx
+        // collides with an incompatible master entry (for example a sibling
+        // layout's content at idx 2, or another chrome role at idx 10), that
+        // layout placeholder is re-keyed in memory to a deterministic
+        // synthetic id strictly above every raw master/layout idx and a
+        // matching master placeholder is materialized under the same id.
+        // Slides bound to that exact layout raw idx and chrome kind follow the
+        // synthetic id in memory; no package part is rewritten here.
+        let master_id = draft.id;
         let max_raw_id = original
             .iter()
             .map(|placeholder| placeholder.id.0)
             .chain(
                 layout_drafts
                     .iter()
-                    .filter(|layout_draft| layout_draft.master == draft.id)
+                    .filter(|layout_draft| layout_draft.master == master_id)
                     .flat_map(|layout_draft| {
                         layout_draft
                             .placeholders
@@ -866,74 +882,119 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             PlaceholderKind::SlideNumber,
             PlaceholderKind::Header,
         ] {
-            let originals: Vec<&MasterPlaceholder> = original
+            let originals: Vec<MasterPlaceholder> = original
                 .iter()
                 .filter(|placeholder| placeholder.kind == kind)
+                .cloned()
                 .collect();
-            let layout_placeholders: Vec<&LayoutPlaceholder> = layout_drafts
+            let layout_locations: Vec<(usize, usize, u32)> = layout_drafts
                 .iter()
-                .filter(|layout_draft| layout_draft.master == draft.id)
-                .flat_map(|layout_draft| layout_draft.placeholders.iter())
-                .filter(|placeholder| placeholder.kind == kind)
+                .enumerate()
+                .filter(|(_, layout_draft)| layout_draft.master == master_id)
+                .flat_map(|(layout_index, layout_draft)| {
+                    layout_draft
+                        .placeholders
+                        .iter()
+                        .enumerate()
+                        .filter(move |(_, placeholder)| placeholder.kind == kind)
+                        .map(move |(placeholder_index, placeholder)| {
+                            (layout_index, placeholder_index, placeholder.id.0)
+                        })
+                })
                 .collect();
             let mut used_indices: Vec<u32> = Vec::new();
-            for placeholder in &layout_placeholders {
-                if !used_indices.contains(&placeholder.id.0) {
-                    used_indices.push(placeholder.id.0);
+            for (_, _, raw_idx) in &layout_locations {
+                if !used_indices.contains(raw_idx) {
+                    used_indices.push(*raw_idx);
                 }
             }
+            let mut rekeyed_indices: BTreeMap<u32, u32> = BTreeMap::new();
             if originals.is_empty() {
                 for idx in used_indices {
-                    if final_master.contains_key(&idx) {
-                        continue;
+                    match final_master.get(&idx) {
+                        Some(existing) if existing.kind == kind => {}
+                        Some(_) => {
+                            let synthetic =
+                                allocate_placeholder_id(&final_master, &mut next_synthetic)?;
+                            let synthesized = MasterPlaceholder::new(
+                                PlaceholderId(synthetic),
+                                kind,
+                                Geometry::new(0, 0, state.slide_width, state.slide_height),
+                            );
+                            final_master.insert(synthetic, synthesized);
+                            rekeyed_indices.insert(idx, synthetic);
+                        }
+                        None => {
+                            let synthesized = MasterPlaceholder::new(
+                                PlaceholderId(idx),
+                                kind,
+                                Geometry::new(0, 0, state.slide_width, state.slide_height),
+                            );
+                            final_master.insert(idx, synthesized);
+                        }
                     }
-                    let synthesized = MasterPlaceholder::new(
-                        PlaceholderId(idx),
-                        kind,
-                        Geometry::new(0, 0, state.slide_width, state.slide_height),
-                    );
-                    final_master.insert(idx, synthesized);
                 }
-                continue;
-            }
-            if used_indices.is_empty() {
+            } else if used_indices.is_empty() {
                 for placeholder in &originals {
                     let target_id = if final_master.contains_key(&placeholder.id.0) {
                         allocate_placeholder_id(&final_master, &mut next_synthetic)?
                     } else {
                         placeholder.id.0
                     };
-                    let mut moved = (*placeholder).clone();
+                    let mut moved = placeholder.clone();
                     moved.id = PlaceholderId(target_id);
                     final_master.insert(target_id, moved);
                 }
-                continue;
-            }
-            let template_index = used_indices
-                .iter()
-                .find_map(|idx| originals.iter().position(|p| p.id.0 == *idx))
-                .unwrap_or(0);
-            let template = originals[template_index];
-            for idx in used_indices {
-                if final_master.contains_key(&idx) {
-                    continue;
+            } else {
+                let template_index = used_indices
+                    .iter()
+                    .find_map(|idx| originals.iter().position(|p| p.id.0 == *idx))
+                    .unwrap_or(0);
+                let template = originals[template_index].clone();
+                for idx in used_indices {
+                    match final_master.get(&idx) {
+                        Some(existing) if existing.kind == kind => {}
+                        Some(_) => {
+                            let synthetic =
+                                allocate_placeholder_id(&final_master, &mut next_synthetic)?;
+                            let mut bound = template.clone();
+                            bound.id = PlaceholderId(synthetic);
+                            final_master.insert(synthetic, bound);
+                            rekeyed_indices.insert(idx, synthetic);
+                        }
+                        None => {
+                            let mut bound = template.clone();
+                            bound.id = PlaceholderId(idx);
+                            final_master.insert(idx, bound);
+                        }
+                    }
                 }
-                let mut bound = template.clone();
-                bound.id = PlaceholderId(idx);
-                final_master.insert(idx, bound);
-            }
-            for (index, placeholder) in originals.iter().enumerate() {
-                if index == template_index {
-                    continue;
+                for (index, placeholder) in originals.iter().enumerate() {
+                    if index == template_index {
+                        continue;
+                    }
+                    let target_id = if final_master.contains_key(&placeholder.id.0) {
+                        allocate_placeholder_id(&final_master, &mut next_synthetic)?
+                    } else {
+                        placeholder.id.0
+                    };
+                    let mut moved = placeholder.clone();
+                    moved.id = PlaceholderId(target_id);
+                    final_master.insert(target_id, moved);
                 }
-                let target_id = if final_master.contains_key(&placeholder.id.0) {
-                    allocate_placeholder_id(&final_master, &mut next_synthetic)?
-                } else {
-                    placeholder.id.0
+            }
+            for (layout_index, placeholder_index, raw_idx) in layout_locations {
+                let Some(&synthetic) = rekeyed_indices.get(&raw_idx) else {
+                    continue;
                 };
-                let mut moved = (*placeholder).clone();
-                moved.id = PlaceholderId(target_id);
-                final_master.insert(target_id, moved);
+                let layout_draft = &mut layout_drafts[layout_index];
+                layout_draft.placeholders[placeholder_index].id = PlaceholderId(synthetic);
+                chrome_rekeys.push(ChromeRekey {
+                    layout_id: layout_draft.id,
+                    raw_idx,
+                    kind,
+                    synthetic,
+                });
             }
         }
         draft.master.placeholders = final_master.into_values().collect();
@@ -965,16 +1026,38 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             ".xml",
         )
         .ok_or_else(|| invalid_edit(format!("{}: unexpected layout target", slide_state.part)))?;
+        let layout_key = LayoutId(layout_id);
         let xml = part_text(entries, &slide_state.part).map_err(integrity_reason)?;
         let mut elements = parse_slide_elements(xml, &slide_state.part)?;
         for element in &mut elements {
             let Some(reference) = element.placeholder.as_mut() else {
                 continue;
             };
-            let Some(idx) = reference.idx else {
+            let Some(raw_idx) = reference.idx else {
                 continue;
             };
-            let layout_kind = engine.layout(LayoutId(layout_id)).and_then(|layout| {
+            let mut idx = raw_idx;
+            if let Some(rekey) = chrome_rekeys.iter().find(|rekey| {
+                rekey.layout_id == layout_key
+                    && rekey.raw_idx == raw_idx
+                    && reference.kind.is_none_or(|kind| kind == rekey.kind)
+            }) {
+                // An omitted slide `type` follows the layout's original raw
+                // idx only when the layout still defines a placeholder there;
+                // otherwise it follows the re-keyed chrome placeholder.
+                let layout_defines_raw_idx = reference.kind.is_none()
+                    && engine.layout(layout_key).is_some_and(|layout| {
+                        layout
+                            .placeholders
+                            .iter()
+                            .any(|placeholder| placeholder.id == PlaceholderId(raw_idx))
+                    });
+                if !layout_defines_raw_idx {
+                    idx = rekey.synthetic;
+                    reference.idx = Some(idx);
+                }
+            }
+            let layout_kind = engine.layout(layout_key).and_then(|layout| {
                 let id = PlaceholderId(idx);
                 let mut matches = layout
                     .placeholders
@@ -1463,54 +1546,59 @@ pub(crate) fn reapply_layout(
     let state = parse_state(entries).map_err(integrity_reason)?;
     let slide_bounds = Geometry::new(0, 0, state.slide_width, state.slide_height);
     let mut chrome_rewrites: BTreeMap<u32, ChromeRewrite> = BTreeMap::new();
-    for seed in &seeds {
-        let kind = seed.effective_kind();
-        if !kind.is_content() {
+    let mut claimed_chrome_targets: BTreeSet<u32> = BTreeSet::new();
+    for shape in &parsed.shapes {
+        let Some(binding) = shape.placeholder else {
+            continue;
+        };
+        let Some(binding_kind) = binding.kind else {
+            continue;
+        };
+        if binding_kind.is_content() || chrome_rewrites.contains_key(&shape.id) {
             continue;
         }
-        let layout_idx = seed.idx.unwrap_or(0);
-        for shape in &parsed.shapes {
-            let Some(binding) = shape.placeholder else {
-                continue;
-            };
-            if binding.idx.unwrap_or(0) != layout_idx {
-                continue;
-            }
-            let Some(binding_kind) = binding.kind else {
-                continue;
-            };
-            if binding_kind.is_content() || chrome_rewrites.contains_key(&shape.id) {
-                continue;
-            }
-            let chrome_target = layout_chrome_seeds
+        let binding_idx = binding.idx.unwrap_or(0);
+        let seeds_at_idx: Vec<PlaceholderKind> = seeds
+            .iter()
+            .filter(|seed| seed.idx.unwrap_or(0) == binding_idx)
+            .map(|seed| seed.effective_kind())
+            .collect();
+        if seeds_at_idx.is_empty()
+            || seeds_at_idx
                 .iter()
-                .find(|(candidate_kind, _)| *candidate_kind == binding_kind)
-                .map(|(_, idx)| *idx)
-                .filter(|target_idx| {
-                    !parsed.shapes.iter().any(|other| {
+                .any(|kind| placeholder_kinds_compatible(binding_kind, *kind))
+        {
+            continue;
+        }
+        let chrome_target = layout_chrome_seeds
+            .iter()
+            .filter(|(candidate_kind, _)| *candidate_kind == binding_kind)
+            .map(|(_, idx)| *idx)
+            .find(|target_idx| {
+                !claimed_chrome_targets.contains(target_idx)
+                    && !parsed.shapes.iter().any(|other| {
                         other.id != shape.id
                             && other.placeholder.is_some_and(|other_binding| {
                                 other_binding.idx.unwrap_or(0) == *target_idx
-                                    && other_binding.kind.is_none_or(|other_kind| {
-                                        placeholder_kinds_compatible(other_kind, binding_kind)
-                                    })
                             })
                     })
-                });
-            let rewrite = match chrome_target {
-                Some(target_idx) => ChromeRewrite::RebindIndex(target_idx),
-                None => {
-                    let geometry = placeholder_geometry_for_kind(
-                        entries,
-                        previous_layout_part.as_deref(),
-                        binding_kind,
-                    )?
-                    .unwrap_or(slide_bounds);
-                    ChromeRewrite::Unbind { geometry }
-                }
-            };
-            chrome_rewrites.insert(shape.id, rewrite);
-        }
+            });
+        let rewrite = match chrome_target {
+            Some(target_idx) => {
+                claimed_chrome_targets.insert(target_idx);
+                ChromeRewrite::RebindIndex(target_idx)
+            }
+            None => {
+                let geometry = placeholder_geometry_for_kind(
+                    entries,
+                    previous_layout_part.as_deref(),
+                    binding_kind,
+                )?
+                .unwrap_or(slide_bounds);
+                ChromeRewrite::Unbind { geometry }
+            }
+        };
+        chrome_rewrites.insert(shape.id, rewrite);
     }
     let mut next_id = parsed
         .shapes
@@ -1522,25 +1610,27 @@ pub(crate) fn reapply_layout(
     let mut new_shapes: Vec<String> = Vec::new();
     for seed in &seeds {
         let kind = seed.effective_kind();
-        if !kind.is_content() {
-            continue;
-        }
         let layout_idx = seed.idx.unwrap_or(0);
         let present = parsed
             .shapes
             .iter()
             .any(|shape| slide_binding_matches(shape.placeholder, layout_idx, kind));
-        if present {
-            continue;
-        }
         if let Some(conflicting_kind) = parsed.shapes.iter().find_map(|shape| {
             let binding = shape.placeholder?;
             if binding.idx.unwrap_or(0) != layout_idx {
                 return None;
             }
             let binding_kind = binding.kind?;
-            (binding_kind.is_content() && !placeholder_kinds_compatible(binding_kind, kind))
-                .then_some(binding_kind)
+            if !binding_kind.is_content() || placeholder_kinds_compatible(binding_kind, kind) {
+                return None;
+            }
+            // Preserve historical behavior for omitted-idx content bindings
+            // when another compatible shape already satisfies a content seed;
+            // explicit-idx and chrome collisions still fail closed.
+            if kind.is_content() && present && binding.idx.is_none() {
+                return None;
+            }
+            Some(binding_kind)
         }) {
             return Err(invalid_edit(format!(
                 "{}: placeholder-kind-mismatch: slide placeholder idx {} binds as {}, but layout {} defines {}",
@@ -1550,6 +1640,9 @@ pub(crate) fn reapply_layout(
                 target_layout_part,
                 kind.as_str()
             )));
+        }
+        if !kind.is_content() || present {
+            continue;
         }
         if next_id == 0 || next_id > 2_147_483_647 {
             return Err(EditError::SlideIdSpaceExhausted);

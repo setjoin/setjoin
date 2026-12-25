@@ -23,6 +23,20 @@ fn editable_document(bytes: Vec<u8>) -> PresentationDocument {
     }
 }
 
+fn extra_placeholder_shape(id: u32, name: &str, ph: &str, geometry: Option<Geometry>) -> String {
+    let sp_pr = geometry
+        .map(|value| {
+            format!(
+                "<a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>",
+                value.x, value.y, value.width, value.height
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr>{sp_pr}</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>"
+    )
+}
+
 fn scheme() -> ColorScheme {
     ColorScheme::from_array([
         RgbColor::new(0x11, 0x11, 0x11), // dk1
@@ -4139,4 +4153,311 @@ fn reapply_layout_separates_preserved_chrome_from_layout_content_at_same_idx() {
         .expect("materialized obj resolves through layout content placeholder");
     assert_eq!(content.placeholder, Some(PlaceholderId(2)));
     assert_eq!(content.geometry_source, ResolutionSource::LayoutPlaceholder);
+}
+
+#[test]
+fn sibling_layout_chrome_idx_collision_rekeys_slide_binding_across_reopen() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let layout1 = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph type=\"dt\" idx=\"2\"/>",
+        1,
+    );
+    assert!(layout1.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    let layout2 = fixture::read_part(&base, fixture::LAYOUT2_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "<p:ph type=\"subTitle\" idx=\"2\"/>",
+            "<p:ph type=\"dt\" idx=\"10\"/>",
+            1,
+        );
+    assert!(layout2.contains("<p:ph type=\"obj\" idx=\"2\"/>"));
+    assert!(layout2.contains("<p:ph type=\"dt\" idx=\"10\"/>"));
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph type=\"dt\" idx=\"2\"/>",
+        1,
+    );
+    assert!(slide.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout1),
+            fixture::LAYOUT2_PART,
+            &layout2,
+        ),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply layout 1");
+    document
+        .inheritance_engine()
+        .expect("engine extracts colliding sibling chrome idx");
+    let saved = document
+        .to_bytes()
+        .expect("save colliding sibling chrome idx");
+    let reopened = editable_document(saved.clone());
+    let engine = reopened
+        .inheritance_engine()
+        .expect("reopened engine extracts colliding sibling chrome idx");
+    let stored_layout1 = engine.layout(LayoutId(1)).expect("layout 1");
+    let date = stored_layout1
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.kind == PlaceholderKind::Date)
+        .expect("re-keyed layout 1 date");
+    assert!(
+        date.id.0 > 10,
+        "synthetic id must be above every raw idx: {date:?}"
+    );
+    let stored_layout2 = engine.layout(LayoutId(2)).expect("layout 2");
+    assert!(stored_layout2
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.kind == PlaceholderKind::Date
+            && placeholder.id == PlaceholderId(10)));
+    let resolved = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("slide date resolves through re-keyed layout chrome");
+    assert_eq!(resolved.placeholder, Some(date.id));
+    assert_eq!(resolved.geometry, fixture::LAYOUT1_TITLE);
+    assert_eq!(
+        resolved.geometry_source,
+        ResolutionSource::LayoutPlaceholder
+    );
+    let body = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("slide body resolves");
+    assert_eq!(body.placeholder, Some(PlaceholderId(1)));
+    assert!(
+        fixture::read_part(&saved, fixture::LAYOUT1_PART).contains("<p:ph type=\"dt\" idx=\"2\"/>")
+    );
+    assert!(
+        fixture::read_part(&saved, fixture::SLIDE_PART).contains("<p:ph type=\"dt\" idx=\"2\"/>")
+    );
+}
+
+#[test]
+fn reapply_layout_chrome_rebind_rejects_occupied_target_and_preserves_other_chrome() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let date_extra = extra_placeholder_shape(
+        5,
+        "Layout Date",
+        "<p:ph type=\"dt\" idx=\"10\"/>",
+        Some(geometry(10, 20, 30, 40)),
+    );
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        )
+        .replacen("</p:spTree>", &format!("{date_extra}</p:spTree>"), 1);
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART)
+        .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"dt\" idx=\"2\"/>", 1)
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"ftr\" idx=\"10\"/>",
+            1,
+        );
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply preserves both colliding chrome shapes");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 4);
+    assert_eq!(
+        snapshot.slides[0].shapes[0].placeholder, None,
+        "dt idx 2 must not rebind onto the occupied dt idx 10 target"
+    );
+    assert_eq!(
+        snapshot.slides[0].shapes[0].paragraphs[0].text,
+        "Hello 世界"
+    );
+    assert_eq!(
+        snapshot.slides[0].shapes[1].placeholder, None,
+        "ftr idx 10 must not be overwritten by the colliding dt"
+    );
+    assert_eq!(snapshot.slides[0].shapes[1].paragraphs[0].text, "Body 文本");
+    assert!(snapshot.slides[0]
+        .shapes
+        .iter()
+        .all(|shape| shape.placeholder.and_then(|binding| binding.idx) != Some(10)));
+    let saved = document.to_bytes().expect("save preserved chrome");
+    let saved_slide = fixture::read_part(&saved, fixture::SLIDE_PART);
+    assert!(!saved_slide.contains("idx=\"10\""));
+    assert!(saved_slide.contains("Body 文本"));
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened unbound chrome extraction succeeds");
+    let preserved_date = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("preserved dt resolves as an ordinary text shape");
+    assert_eq!(preserved_date.placeholder, None);
+    assert_eq!(
+        preserved_date.geometry_source,
+        ResolutionSource::SlideElement
+    );
+    let preserved_footer = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("preserved ftr resolves with its local geometry");
+    assert_eq!(preserved_footer.placeholder, None);
+    assert_eq!(preserved_footer.geometry, fixture::LOCAL_BODY);
+    let content = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(4))
+        .expect("materialized content resolves");
+    assert_eq!(content.placeholder, Some(PlaceholderId(2)));
+    assert_eq!(content.geometry, fixture::LAYOUT1_TITLE);
+}
+
+#[test]
+fn reapply_layout_two_colliding_dates_claim_only_one_target_idx() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let date_extra = extra_placeholder_shape(
+        5,
+        "Layout Date",
+        "<p:ph type=\"dt\" idx=\"10\"/>",
+        Some(geometry(10, 20, 30, 40)),
+    );
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"obj\" idx=\"3\"/>",
+            1,
+        )
+        .replacen("</p:spTree>", &format!("{date_extra}</p:spTree>"), 1);
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART)
+        .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"dt\" idx=\"2\"/>", 1)
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"dt\" idx=\"3\"/>",
+            1,
+        );
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply claims the date target at most once");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 4);
+    assert_eq!(
+        snapshot.slides[0].shapes[0].placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Date),
+            idx: Some(10),
+        })
+    );
+    assert_eq!(snapshot.slides[0].shapes[1].placeholder, None);
+    let idx10_count = snapshot.slides[0]
+        .shapes
+        .iter()
+        .filter(|shape| shape.placeholder.and_then(|binding| binding.idx) == Some(10))
+        .count();
+    assert_eq!(idx10_count, 1, "idx 10 must not be duplicated");
+    let saved = document.to_bytes().expect("save single claimed target");
+    let saved_slide = fixture::read_part(&saved, fixture::SLIDE_PART);
+    assert_eq!(saved_slide.matches("idx=\"10\"").count(), 1);
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened claimed date extraction succeeds");
+    let rebound = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("rebound date resolves through layout date chrome");
+    assert_eq!(rebound.placeholder, Some(PlaceholderId(10)));
+    assert_eq!(rebound.geometry, geometry(10, 20, 30, 40));
+    let unbound = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("second colliding date unbinds cleanly");
+    assert_eq!(unbound.placeholder, None);
+    assert_eq!(unbound.geometry, fixture::LOCAL_BODY);
+    assert_eq!(unbound.geometry_source, ResolutionSource::SlideElement);
+}
+
+#[test]
+fn reapply_layout_unbinds_slide_date_bound_to_layout_footer_at_same_idx() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let footer_extra = extra_placeholder_shape(
+        5,
+        "Layout Footer",
+        "<p:ph type=\"ftr\" idx=\"10\"/>",
+        Some(geometry(11, 22, 33, 44)),
+    );
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "</p:spTree>",
+        &format!("{footer_extra}</p:spTree>"),
+        1,
+    );
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph type=\"dt\" idx=\"10\"/>",
+        1,
+    );
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply unbinds date colliding with layout footer");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 3);
+    assert_eq!(snapshot.slides[0].shapes[0].placeholder, None);
+    assert_eq!(
+        snapshot.slides[0].shapes[0].paragraphs[0].text,
+        "Hello 世界"
+    );
+    assert_eq!(
+        snapshot.slides[0].shapes[1].placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Body),
+            idx: Some(1),
+        })
+    );
+    let saved = document.to_bytes().expect("save unbound date");
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened slide extracts cleanly");
+    let unbound = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("unbound date resolves with explicit geometry");
+    assert_eq!(unbound.placeholder, None);
+    assert_eq!(unbound.geometry_source, ResolutionSource::SlideElement);
+    let title = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(4))
+        .expect("materialized title resolves");
+    assert_eq!(title.placeholder, Some(PlaceholderId(0)));
+    assert_eq!(title.geometry, fixture::LAYOUT1_TITLE);
 }
