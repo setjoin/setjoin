@@ -962,34 +962,39 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                     final_master.insert(target_id, moved);
                 }
             } else {
-                let template_index = used_indices
+                let fallback_index = used_indices
                     .iter()
                     .find_map(|idx| originals.iter().position(|p| p.id.0 == *idx))
                     .unwrap_or(0);
-                let template = originals[template_index].clone();
+                let mut consumed_originals: BTreeSet<usize> = BTreeSet::new();
                 for idx in used_indices {
+                    let matched = originals.iter().position(|p| p.id.0 == idx);
                     match final_master.get(&idx) {
                         Some(existing) if existing.kind == kind => {}
                         Some(_) => {
+                            let template_index = matched.unwrap_or(fallback_index);
+                            consumed_originals.insert(template_index);
                             let synthetic = allocate_placeholder_id(
                                 &final_master,
                                 &reserved_ids,
                                 &mut next_synthetic,
                             )?;
-                            let mut bound = template.clone();
+                            let mut bound = originals[template_index].clone();
                             bound.id = PlaceholderId(synthetic);
                             final_master.insert(synthetic, bound);
                             rekeyed_indices.insert(idx, synthetic);
                         }
                         None => {
-                            let mut bound = template.clone();
+                            let template_index = matched.unwrap_or(fallback_index);
+                            consumed_originals.insert(template_index);
+                            let mut bound = originals[template_index].clone();
                             bound.id = PlaceholderId(idx);
                             final_master.insert(idx, bound);
                         }
                     }
                 }
                 for (index, placeholder) in originals.iter().enumerate() {
-                    if index == template_index {
+                    if consumed_originals.contains(&index) {
                         continue;
                     }
                     let target_id = if final_master.contains_key(&placeholder.id.0) {
@@ -1661,6 +1666,27 @@ fn unbind_shape_placeholder(
     ensure_slide_shape_geometry(slide_part, &removed, shape_id, geometry)
 }
 
+fn placeholder_kind_for_idx(
+    entries: &Entries,
+    part: Option<&str>,
+    idx: u32,
+) -> Result<Option<PlaceholderKind>, EditError> {
+    let Some(part) = part else {
+        return Ok(None);
+    };
+    if !entries.contains_key(part) {
+        return Ok(None);
+    }
+    let xml = part_text(entries, part)
+        .map_err(integrity_reason)?
+        .to_owned();
+    let shapes = parse_placeholder_shapes(&xml, part)?;
+    Ok(shapes
+        .into_iter()
+        .find(|placeholder| placeholder.idx == idx)
+        .map(|placeholder| placeholder.kind))
+}
+
 fn placeholder_geometry_for_kind(
     entries: &Entries,
     part: Option<&str>,
@@ -1677,8 +1703,14 @@ fn placeholder_geometry_for_kind(
         .to_owned();
     let shapes = parse_placeholder_shapes(&xml, part)?;
     Ok(shapes
-        .into_iter()
-        .find(|placeholder| placeholder.kind == kind)
+        .iter()
+        .find(|placeholder| placeholder.kind == kind && placeholder.geometry.is_some())
+        .or_else(|| {
+            shapes.iter().find(|placeholder| {
+                placeholder_kinds_compatible(placeholder.kind, kind)
+                    && placeholder.geometry.is_some()
+            })
+        })
         .and_then(|placeholder| placeholder.geometry))
 }
 
@@ -1772,6 +1804,20 @@ pub(crate) fn reapply_layout(
         .into_iter()
         .find(|rel| rel.kind == RT_SLIDE_LAYOUT)
         .map(|rel| rel.resolved);
+    let previous_master_part = match previous_layout_part.as_deref() {
+        Some(layout_part) if entries.contains_key(layout_part) => {
+            let layout_rels_part = rels_part_for(layout_part)?;
+            if entries.contains_key(&layout_rels_part) {
+                parse_rels(entries, &layout_rels_part, layout_part)?
+                    .into_iter()
+                    .find(|rel| rel.kind == RT_SLIDE_MASTER)
+                    .map(|rel| rel.resolved)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let state = parse_state(entries).map_err(integrity_reason)?;
     let slide_bounds = Geometry::new(0, 0, state.slide_width, state.slide_height);
     let mut rewrites: BTreeMap<u32, PlaceholderRewrite> = BTreeMap::new();
@@ -1790,30 +1836,76 @@ pub(crate) fn reapply_layout(
             // An omitted slide `type` inherits the matched layout placeholder
             // role at this `idx`. When no such target placeholder exists there
             // is nothing to inherit; resolve geometry from the previous layout
-            // by `idx` alone before falling back to slide bounds so inherited
-            // title or chrome placeholders keep their geometry when unbound.
+            // by `idx` alone, then fall back to the previous master before
+            // slide bounds so inherited title or chrome placeholders keep
+            // their geometry when unbound.
             if seeds_at_idx.is_empty() {
-                let geometry = placeholder_geometry_for_binding(
+                let mut geometry = placeholder_geometry_for_binding(
                     entries,
                     previous_layout_part.as_deref(),
                     binding_idx,
                     None,
-                )?
-                .unwrap_or(slide_bounds);
-                rewrites.insert(shape.id, PlaceholderRewrite::Unbind { geometry });
+                )?;
+                if geometry.is_none() {
+                    let effective_kind = placeholder_kind_for_idx(
+                        entries,
+                        previous_layout_part.as_deref(),
+                        binding_idx,
+                    )?;
+                    geometry = placeholder_geometry_for_binding(
+                        entries,
+                        previous_master_part.as_deref(),
+                        binding_idx,
+                        effective_kind,
+                    )?;
+                    if geometry.is_none() {
+                        if let Some(kind) = effective_kind {
+                            geometry = placeholder_geometry_for_kind(
+                                entries,
+                                previous_master_part.as_deref(),
+                                kind,
+                            )?;
+                        }
+                    }
+                }
+                rewrites.insert(
+                    shape.id,
+                    PlaceholderRewrite::Unbind {
+                        geometry: geometry.unwrap_or(slide_bounds),
+                    },
+                );
             }
             continue;
         };
         if binding_kind.is_content() {
             if seeds_at_idx.is_empty() {
-                let geometry = placeholder_geometry_for_binding(
+                let mut geometry = placeholder_geometry_for_binding(
                     entries,
                     previous_layout_part.as_deref(),
                     binding_idx,
                     Some(binding_kind),
-                )?
-                .unwrap_or(slide_bounds);
-                rewrites.insert(shape.id, PlaceholderRewrite::Unbind { geometry });
+                )?;
+                if geometry.is_none() {
+                    geometry = placeholder_geometry_for_binding(
+                        entries,
+                        previous_master_part.as_deref(),
+                        binding_idx,
+                        Some(binding_kind),
+                    )?;
+                }
+                if geometry.is_none() {
+                    geometry = placeholder_geometry_for_kind(
+                        entries,
+                        previous_master_part.as_deref(),
+                        binding_kind,
+                    )?;
+                }
+                rewrites.insert(
+                    shape.id,
+                    PlaceholderRewrite::Unbind {
+                        geometry: geometry.unwrap_or(slide_bounds),
+                    },
+                );
             }
             continue;
         }
@@ -1842,21 +1934,37 @@ pub(crate) fn reapply_layout(
                 PlaceholderRewrite::RebindIndex(target_idx)
             }
             None => {
-                let geometry = match placeholder_geometry_for_binding(
+                let mut geometry = placeholder_geometry_for_binding(
                     entries,
                     previous_layout_part.as_deref(),
                     binding_idx,
                     Some(binding_kind),
-                )? {
-                    Some(geometry) => Some(geometry),
-                    None => placeholder_geometry_for_kind(
+                )?;
+                if geometry.is_none() {
+                    geometry = placeholder_geometry_for_binding(
+                        entries,
+                        previous_master_part.as_deref(),
+                        binding_idx,
+                        Some(binding_kind),
+                    )?;
+                }
+                if geometry.is_none() {
+                    geometry = placeholder_geometry_for_kind(
                         entries,
                         previous_layout_part.as_deref(),
                         binding_kind,
-                    )?,
+                    )?;
                 }
-                .unwrap_or(slide_bounds);
-                PlaceholderRewrite::Unbind { geometry }
+                if geometry.is_none() {
+                    geometry = placeholder_geometry_for_kind(
+                        entries,
+                        previous_master_part.as_deref(),
+                        binding_kind,
+                    )?;
+                }
+                PlaceholderRewrite::Unbind {
+                    geometry: geometry.unwrap_or(slide_bounds),
+                }
             }
         };
         rewrites.insert(shape.id, rewrite);

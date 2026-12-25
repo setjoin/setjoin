@@ -5356,3 +5356,246 @@ fn reapply_layout_unbinds_same_kind_chrome_placeholders_by_exact_idx_geometry() 
     assert_eq!(after_11.geometry, date2_geom);
     assert_eq!(after_11.geometry_source, ResolutionSource::SlideElement);
 }
+
+#[test]
+fn reapply_layout_unbinds_layout_placeholder_inheriting_master_geometry() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let slide_bounds = geometry(0, 0, 12_192_000, 6_858_000);
+    let master_date_geom = geometry(4_000, 6_100, 3_000, 400);
+    assert_ne!(fixture::MASTER_TITLE, slide_bounds);
+    assert_ne!(fixture::MASTER_BODY, slide_bounds);
+    assert_ne!(master_date_geom, slide_bounds);
+
+    // Master holds title(0), body(1), and dt(5) with explicit geometries.
+    let master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}</p:spTree>",
+            extra_placeholder_shape(
+                12,
+                "Master Date",
+                "<p:ph type=\"dt\" idx=\"5\"/>",
+                Some(master_date_geom),
+            ),
+        ),
+        1,
+    );
+
+    // Layout 1 omits <a:xfrm> on title(0), body(1), and dt(10), so all three
+    // inherit geometry from the slide master.
+    let layout1 = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <p:sldLayout xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+         xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+         type=\"title\" preserve=\"1\"><p:cSld name=\"Layout One\">\
+         <p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>\
+         <p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>\
+         <a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>\
+         {}{}{}\
+         </p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>\n",
+        extra_placeholder_shape(2, "Layout Title", "<p:ph type=\"title\"/>", None),
+        extra_placeholder_shape(3, "Layout Body", "<p:ph type=\"body\" idx=\"1\"/>", None),
+        extra_placeholder_shape(10, "Layout Date", "<p:ph type=\"dt\" idx=\"10\"/>", None),
+    );
+
+    // Target layout 2 defines none of idx 0, idx 1, or dt.
+    let layout2 = remove_shape_markup(
+        &remove_shape_markup(
+            &fixture::read_part(&base, fixture::LAYOUT2_PART),
+            "<p:ph type=\"title\"/>",
+        ),
+        "<p:ph type=\"body\" idx=\"1\"/>",
+    );
+    assert!(!layout2.contains("<p:ph type=\"title\"/>"));
+    assert!(!layout2.contains("<p:ph type=\"body\" idx=\"1\"/>"));
+    assert!(!layout2.contains("type=\"dt\""));
+
+    // Slide binds title as bare <p:ph/>, body explicitly without local <a:xfrm>,
+    // and dt at idx 10 without local <a:xfrm>.
+    let slide = remove_shape_markup(
+        &remove_shape_markup(
+            &fixture::read_part(&base, fixture::SLIDE_PART),
+            "name=\"Title 1\"",
+        ),
+        "name=\"Content Placeholder 2\"",
+    )
+    .replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}{}</p:spTree>",
+            extra_placeholder_shape(2, "Title 1", "<p:ph/>", None),
+            extra_placeholder_shape(3, "Body 1", "<p:ph type=\"body\" idx=\"1\"/>", None),
+            extra_placeholder_shape(10, "Date 10", "<p:ph type=\"dt\" idx=\"10\"/>", None),
+        ),
+        1,
+    );
+
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(
+                &fixture::with_part(&base, fixture::MASTER_PART, &master),
+                fixture::LAYOUT1_PART,
+                &layout1,
+            ),
+            fixture::LAYOUT2_PART,
+            &layout2,
+        ),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+
+    let mut document = editable_document(bytes);
+    for (object_id, expected_geom) in [
+        (2, fixture::MASTER_TITLE),
+        (3, fixture::MASTER_BODY),
+        (10, master_date_geom),
+    ] {
+        let before = document
+            .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(object_id))
+            .expect("placeholder resolves before reapply");
+        assert_eq!(before.geometry, expected_geom);
+        assert_eq!(before.geometry_source, ResolutionSource::MasterPlaceholder);
+    }
+
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply layout unbinds placeholders using master geometry fallback");
+
+    let saved = document
+        .to_bytes()
+        .expect("save deck after master-geometry fallback unbind");
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened deck extracts cleanly");
+
+    for (object_id, expected_geom) in [
+        (2, fixture::MASTER_TITLE),
+        (3, fixture::MASTER_BODY),
+        (10, master_date_geom),
+    ] {
+        let after = reopened
+            .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(object_id))
+            .expect("unbound shape resolves after reopen");
+        assert_eq!(after.placeholder, None);
+        assert_eq!(after.geometry, expected_geom);
+        assert_ne!(after.geometry, slide_bounds);
+        assert_eq!(after.geometry_source, ResolutionSource::SlideElement);
+    }
+}
+
+#[test]
+fn extract_engine_preserves_distinct_master_chrome_geometries_by_exact_idx() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let date2_geom = geometry(600, 6_200, 2_200, 320);
+    let date3_geom = geometry(9_100, 6_200, 2_400, 360);
+    assert_ne!(date2_geom, date3_geom);
+
+    // Master defines two dt chrome placeholders at distinct indices with distinct
+    // geometries (replacing subTitle at idx 2 to avoid role collision).
+    let master = remove_shape_markup(
+        &fixture::read_part(&base, fixture::MASTER_PART),
+        "name=\"Master Subtitle\"",
+    )
+    .replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}</p:spTree>",
+            extra_placeholder_shape(
+                10,
+                "Master Date 2",
+                "<p:ph type=\"dt\" idx=\"2\"/>",
+                Some(date2_geom),
+            ),
+            extra_placeholder_shape(
+                11,
+                "Master Date 3",
+                "<p:ph type=\"dt\" idx=\"3\"/>",
+                Some(date3_geom),
+            ),
+        ),
+        1,
+    );
+
+    // Layout 1 references both dt indices without local <a:xfrm>.
+    let layout1 = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}</p:spTree>",
+            extra_placeholder_shape(10, "Layout Date 2", "<p:ph type=\"dt\" idx=\"2\"/>", None),
+            extra_placeholder_shape(11, "Layout Date 3", "<p:ph type=\"dt\" idx=\"3\"/>", None),
+        ),
+        1,
+    );
+
+    // Layout 2 drops subTitle(2) so idx 2 stays reserved for dt.
+    let layout2 = remove_shape_markup(
+        &fixture::read_part(&base, fixture::LAYOUT2_PART),
+        "name=\"Layout Subtitle\"",
+    );
+
+    // Slide binds both dt shapes to matching layout indices without local <a:xfrm>.
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}</p:spTree>",
+            extra_placeholder_shape(10, "Date 2", "<p:ph type=\"dt\" idx=\"2\"/>", None),
+            extra_placeholder_shape(11, "Date 3", "<p:ph type=\"dt\" idx=\"3\"/>", None),
+        ),
+        1,
+    );
+
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(
+                &fixture::with_part(&base, fixture::MASTER_PART, &master),
+                fixture::LAYOUT1_PART,
+                &layout1,
+            ),
+            fixture::LAYOUT2_PART,
+            &layout2,
+        ),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+
+    let document = editable_document(bytes);
+    let engine = document
+        .inheritance_engine()
+        .expect("deck with two exact-index dt placeholders extracts");
+    let stored_master = engine.master(MasterId(1)).expect("master 1");
+    let master_dt_2 = stored_master
+        .placeholders
+        .iter()
+        .find(|p| p.kind == PlaceholderKind::Date && p.id == PlaceholderId(2))
+        .expect("master dt idx 2");
+    let master_dt_3 = stored_master
+        .placeholders
+        .iter()
+        .find(|p| p.kind == PlaceholderKind::Date && p.id == PlaceholderId(3))
+        .expect("master dt idx 3");
+    assert_eq!(master_dt_2.geometry, date2_geom);
+    assert_eq!(master_dt_3.geometry, date3_geom);
+
+    let resolved_2 = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(10))
+        .expect("slide dt 2 resolves");
+    let resolved_3 = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(11))
+        .expect("slide dt 3 resolves");
+    assert_eq!(resolved_2.geometry, date2_geom);
+    assert_eq!(
+        resolved_2.geometry_source,
+        ResolutionSource::MasterPlaceholder
+    );
+    assert_eq!(resolved_3.geometry, date3_geom);
+    assert_eq!(
+        resolved_3.geometry_source,
+        ResolutionSource::MasterPlaceholder
+    );
+}
