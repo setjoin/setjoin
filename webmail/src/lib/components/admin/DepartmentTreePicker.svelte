@@ -14,6 +14,8 @@
 	import { adminDeptTree } from '$lib/admin/client';
 	import type { TreeNode } from '$lib/admin/client';
 	import { Button, Input, Tooltip } from '$lib/components/ui';
+	import { adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { t } from '$lib/i18n';
 
 	// ── Props ──────────────────────────────────────────────────────────────────
 
@@ -64,6 +66,13 @@
 	let searchQ = $state('');
 
 	// ── Derived ────────────────────────────────────────────────────────────────
+
+	// Creating departments requires users.create inside the real mail console
+	// route (`/admin/departments`). Without both the empty state guides the
+	// operator instead of linking to an unusable page.
+	const canManageDepartments = $derived(
+		hasPermission($adminPermissions, 'users.create') && $adminConsoles.includes('mail')
+	);
 
 	// count all nodes in tree recursively
 	function countAll(nodes: TreeNode[]): number {
@@ -328,10 +337,14 @@
 			{:else if tree.length === 0}
 				<!-- Empty state -->
 				<div class="dtp-empty">
-					<p class="dtp-empty-msg">
-						No departments yet. They sync from your directory (LDAP OU), or
-						<a href="/admin/directory" class="dtp-empty-link">create one</a>.
-					</p>
+					{#if canManageDepartments}
+						<p class="dtp-empty-msg">
+							{t('admin.department_picker.empty_manage')}
+							<a href="/admin/departments" class="dtp-empty-link">{t('admin.department_picker.create_link')}</a>.
+						</p>
+					{:else}
+						<p class="dtp-empty-msg">{t('admin.department_picker.empty_no_permission')}</p>
+					{/if}
 				</div>
 			{:else}
 				<!-- Search box for deep trees -->

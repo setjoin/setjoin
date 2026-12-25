@@ -54,6 +54,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Admin evidence review](e2e/DOX.md#evidence-review) covers selection and custody receipts
   - [Device registry and command confirmations](e2e/DOX.md#device-selection) and [offline policy authority](DOX.md#offline-policies-and-pending-approvals)
   - [Admin console, user and mailbox edits, configuration import and Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
+    - [Assessment scope](DOX.md#exchange-replacement-assessment) and [mailbox transfers](DOX.md#mailbox-transfers-and-folders) cover receipts and confirmations.
     - [Outbound queue](DOX.md#admin-console-srcroutesadmin) covers retry, confirmed bounce and uncertain receipts.
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
     - [Personal sync issues](DOX.md#personal-sync-issues-and-retries-756), [delegated mail writes](DOX.md#delegated-offline-writes), [device cleanup](DOX.md#device-cleanup-and-sign-in) and [draft ownership](DOX.md#draft-and-message-ownership)
