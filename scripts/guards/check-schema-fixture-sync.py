@@ -12,33 +12,30 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import re
-import shutil
 import sys
 import tempfile
 import types
+from collections.abc import Iterator
 from pathlib import Path
 
 DIGEST_CONST_RE = re.compile(
-    r'pub\s+const\s+COMPILED_REGISTRY_DIGEST\s*:\s*&str\s*=\s*"([0-9a-f]{64})"\s*;',
+    r"pub\s+const\s+COMPILED_REGISTRY_DIGEST\s*:\s*&str\s*=\s*"
+    r'"([0-9a-f]{64})"\s*;',
 )
-DIGEST_COMMENT_RE = re.compile(r"--\s*registry-digest:\s*([0-9a-f]{64})")
-DIGEST_UPDATE_RE = re.compile(r"registry_digest\s*=\s*'([0-9a-f]{64})'", re.IGNORECASE)
+DIGEST_COMMENT_RE = re.compile(r"--\s*registry-digest:\s*(\S+)")
+DIGEST_UPDATE_RE = re.compile(r"\bregistry_digest\s*=\s*'([^']*)'", re.IGNORECASE)
 CLASSIFY_FN_RE = re.compile(
-    r"CREATE\s+OR\s+REPLACE\s+FUNCTION\s+public\.feature_registry_classify\s*\([^)]*\)"
-    r".*?\$\$.*?\$\$\s*;",
+    r"\bCREATE\s+OR\s+REPLACE\s+FUNCTION\s+"
+    r"public\.feature_registry_classify\s*\([^)]*\)"
+    r"[^;]*?\$(?P<ctag>[A-Za-z_][A-Za-z0-9_]*|)\$.*?\$(?P=ctag)\$\s*;",
     re.IGNORECASE | re.DOTALL,
 )
 
-# Mask comments and string/dollar-quoted literals while keeping identifiers intact.
-SQL_TOKENS_RE = re.compile(
-    r"--[^\n]*|/\*|\$(?P<tag>[a-zA-Z_][a-zA-Z_0-9]*|)\$.*?\$(?P=tag)\$"
-    r"|\b[Ee]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|(?P<ident>\"(?:\"\"|[^\"])*\")",
-    re.DOTALL,
-)
-COMMENT_DELIMS_RE = re.compile(r"/\*|\*/")
-IDENT_PART = r'"[a-z_][a-z0-9_$]*"|[a-z_][a-z0-9_$]*'
+DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+IDENT_PART = r'"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*'
 CREATE_FN_RE = re.compile(
     rf"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+"
     rf"(?:(?P<schema>{IDENT_PART})\s*\.\s*)?(?P<name>{IDENT_PART})\s*\(",
@@ -46,82 +43,293 @@ CREATE_FN_RE = re.compile(
 )
 
 MIGRATION_NAME_RE = re.compile(r"^V(\d+)__.*\.sql$")
-PREFLIGHT_BLOCK_RE = re.compile(r"\$preflight\$(.*?)\$preflight\$", re.DOTALL | re.IGNORECASE)
-TO_REGPROCEDURE_RE = re.compile(r"\bto_regprocedure\s*\(\s*'([^']+)'\s*\)", re.IGNORECASE)
-REGPROC_HEAD_RE = re.compile(
-    rf"^\s*(?:(?P<schema>{IDENT_PART})\s*\.\s*)?(?P<name>{IDENT_PART})\s*(?:\(|$)",
+PREFLIGHT_TAG = "$preflight$"
+TO_REGPROCEDURE_RE = re.compile(
+    r"\bto_regprocedure\s*\(\s*'([^']+)'(?:\s*::\s*(?:text|regprocedure))?\s*\)",
     re.IGNORECASE,
 )
+TO_REGPROC_RE = re.compile(
+    r"\bto_regproc\s*\(\s*'([^']+)'(?:\s*::\s*(?:text|regproc))?\s*\)",
+    re.IGNORECASE,
+)
+REGPROC_HEAD_RE = re.compile(
+    rf"^\s*(?:(?P<schema>{IDENT_PART})\s*\.\s*)?(?P<name>{IDENT_PART})\s*(?P<rest>.*)$",
+    re.DOTALL,
+)
+OUT_PARAM_RE = re.compile(r"^\s*OUT\b", re.IGNORECASE)
 
 
 def _read_lf(path: Path) -> str:
     return path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _normalize_sql_ws(block: str) -> str:
-    return re.sub(r"\s+", " ", block.strip())
+def _write_lf(path: Path, content: str) -> None:
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    path.write_bytes(normalized.encode("utf-8"))
 
 
-def _mask_sql(sql: str, *, keep_single_quoted: bool = False) -> str:
-    pieces: list[str] = []
-    pos = 0
-    while m := SQL_TOKENS_RE.search(sql, pos):
-        pieces.append(sql[pos : m.start()])
-        start = m.start()
-        pos = m.end()
-        tok = m.group(0)
-        if tok == "/*":
-            depth = 1
-            for delim in COMMENT_DELIMS_RE.finditer(sql, pos):
-                depth += 1 if delim.group(0) == "/*" else -1
-                if depth == 0:
-                    pos = delim.end()
-                    break
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+
+def _scan_escape_string(text: str, start: int) -> int:
+    n = len(text)
+    i = start + 2
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+        elif text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+            i += 2
+        elif text[i] == "'":
+            return i + 1
+        else:
+            i += 1
+    return n
+
+
+def _scan_doubled_quote(text: str, start: int, quote: str) -> int:
+    n = len(text)
+    i = start + 1
+    while i < n:
+        if text[i] == quote:
+            if i + 1 < n and text[i + 1] == quote:
+                i += 2
             else:
-                pos = len(sql)
-            pieces.append(" " * (pos - start))
+                return i + 1
+        else:
+            i += 1
+    return n
+
+
+def _iter_sql_tokens(text: str) -> Iterator[tuple[str, str]]:
+    """Yield (kind, value) tokens using an escape-aware PostgreSQL lexer.
+
+    Kinds: "comment", "dollar", "string", "ident", "code".
+    """
+    n = len(text)
+    i = 0
+    code_start = 0
+
+    def flush_code(end: int) -> Iterator[tuple[str, str]]:
+        if end > code_start:
+            yield ("code", text[code_start:end])
+
+    while i < n:
+        ch = text[i]
+
+        # Line comment: -- ... \n (newline remains outside the comment token).
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            yield from flush_code(i)
+            start = i
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            yield ("comment", text[start:i])
+            code_start = i
             continue
-        ident = m.group("ident")
-        if ident and re.fullmatch(IDENT_PART, ident, re.IGNORECASE):
-            pieces.append(ident)
-        elif keep_single_quoted and tok.startswith("'"):
-            pieces.append(tok)
-        else:
-            pieces.append(" " * (pos - start))
-    pieces.append(sql[pos:])
-    return "".join(pieces)
 
-
-def _strip_comments_only(sql: str) -> str:
-    comment_re = re.compile(r"--[^\n]*|/\*|\*/|'(?:''|[^'])*'")
-    out: list[str] = []
-    pos = 0
-    while pos < len(sql):
-        m = comment_re.search(sql, pos)
-        if not m:
-            out.append(sql[pos:])
-            break
-        out.append(sql[pos : m.start()])
-        tok = m.group(0)
-        if tok == "/*":
+        # Nested block comment: /* ... */.
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            yield from flush_code(i)
+            start = i
             depth = 1
-            scan = m.end()
-            while depth > 0:
-                d = COMMENT_DELIMS_RE.search(sql, scan)
-                if not d:
-                    scan = len(sql)
-                    break
-                depth += 1 if d.group(0) == "/*" else -1
-                scan = d.end()
-            out.append(" ")
-            pos = scan
-        elif tok.startswith("--"):
-            out.append(" ")
-            pos = m.end()
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            yield ("comment", text[start:i])
+            code_start = i
+            continue
+
+        # Escape string literal: E'...' / e'...' (not preceded by ident char).
+        if (
+            ch in ("E", "e")
+            and i + 1 < n
+            and text[i + 1] == "'"
+            and (i == 0 or not _is_ident_char(text[i - 1]))
+        ):
+            yield from flush_code(i)
+            start = i
+            i = _scan_escape_string(text, i)
+            yield ("string", text[start:i])
+            code_start = i
+            continue
+
+        # Standard single-quoted string literal: '...' (with '' escapes).
+        if ch == "'":
+            yield from flush_code(i)
+            start = i
+            i = _scan_doubled_quote(text, i, "'")
+            yield ("string", text[start:i])
+            code_start = i
+            continue
+
+        # Double-quoted identifier: "..." (with "" escapes).
+        if ch == '"':
+            yield from flush_code(i)
+            start = i
+            i = _scan_doubled_quote(text, i, '"')
+            yield ("ident", text[start:i])
+            code_start = i
+            continue
+
+        # Dollar-quoted block: $tag$...$tag$ (case-sensitive matching tag).
+        if ch == "$" and (i == 0 or not _is_ident_char(text[i - 1])):
+            tag_match = DOLLAR_TAG_RE.match(text, i)
+            if tag_match is not None:
+                delim = tag_match.group(0)
+                close_pos = text.find(delim, tag_match.end())
+                yield from flush_code(i)
+                start = i
+                i = n if close_pos == -1 else close_pos + len(delim)
+                yield ("dollar", text[start:i])
+                code_start = i
+                continue
+
+        i += 1
+
+    yield from flush_code(n)
+
+
+def _blank_preserving_newlines(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def strip_sql_comments(text: str) -> str:
+    """Replace SQL comments with spaces (preserving newlines) while keeping
+    string literals, dollar-quoted blocks, and identifiers verbatim.
+    """
+    out: list[str] = []
+    for kind, value in _iter_sql_tokens(text):
+        if kind == "comment":
+            out.append(_blank_preserving_newlines(value))
         else:
-            out.append(tok)
-            pos = m.end()
+            out.append(value)
     return "".join(out)
+
+
+def _mask_sql_literals(text: str) -> str:
+    """Replace comments, string literals, and dollar-quoted blocks with spaces
+    while preserving newlines and identifiers verbatim.
+    """
+    out: list[str] = []
+    for kind, value in _iter_sql_tokens(text):
+        if kind in ("comment", "string", "dollar"):
+            out.append(_blank_preserving_newlines(value))
+        else:
+            out.append(value)
+    return "".join(out)
+
+
+def _normalize_sql_ws_outside_quotes(block: str) -> str:
+    """Collapse whitespace runs outside quoted strings and identifiers."""
+    parts: list[str] = []
+    in_ws = False
+    n = len(block)
+    i = 0
+    while i < n:
+        ch = block[i]
+        if (
+            ch in ("E", "e")
+            and i + 1 < n
+            and block[i + 1] == "'"
+            and (i == 0 or not _is_ident_char(block[i - 1]))
+        ):
+            if in_ws and parts:
+                parts.append(" ")
+            in_ws = False
+            end = _scan_escape_string(block, i)
+            parts.append(block[i:end])
+            i = end
+            continue
+        if ch in ("'", '"'):
+            if in_ws and parts:
+                parts.append(" ")
+            in_ws = False
+            end = _scan_doubled_quote(block, i, ch)
+            parts.append(block[i:end])
+            i = end
+            continue
+        if ch.isspace():
+            in_ws = True
+            i += 1
+            continue
+        if in_ws and parts:
+            parts.append(" ")
+        in_ws = False
+        parts.append(ch)
+        i += 1
+    return "".join(parts)
+
+
+def _unquote_ident(raw: str) -> str:
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        return raw[1:-1].replace('""', '"')
+    return raw.lower()
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> str | None:
+    if open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 1
+    i = open_idx + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+        i += 1
+    return None
+
+
+def _split_top_level_params(params: str) -> list[str]:
+    stripped = params.strip()
+    if not stripped:
+        return []
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(params):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            items.append(params[start:i].strip())
+            start = i + 1
+    tail = params[start:].strip()
+    if tail:
+        items.append(tail)
+    return [item for item in items if item]
+
+
+def _count_input_arity(params: str) -> int:
+    masked = _mask_sql_literals(params)
+    items = _split_top_level_params(masked)
+    return sum(1 for item in items if not OUT_PARAM_RE.match(item))
+
+
+def _check_digest_comments(raw_text: str, rel: Path, digest: str) -> list[str]:
+    found: list[str] = []
+    for kind, value in _iter_sql_tokens(raw_text):
+        if kind == "comment":
+            found.extend(DIGEST_COMMENT_RE.findall(value))
+    stale = sorted({d for d in found if d != digest})
+    if stale:
+        return [
+            f"[check-1] {rel} has stale registry-digest comment value(s) "
+            f"{stale}; expected {digest}"
+        ]
+    return []
 
 
 def check_fixture_registry_sync(root: Path) -> list[str]:
@@ -137,8 +345,10 @@ def check_fixture_registry_sync(root: Path) -> list[str]:
         return errors
 
     rs_text = _read_lf(rs_path)
-    fixture_text = _read_lf(fixture_path)
-    gen_text = _read_lf(gen_path)
+    fixture_raw = _read_lf(fixture_path)
+    gen_raw = _read_lf(gen_path)
+    fixture_stripped = strip_sql_comments(fixture_raw)
+    gen_stripped = strip_sql_comments(gen_raw)
 
     digest_matches = DIGEST_CONST_RE.findall(rs_text)
     if len(digest_matches) != 1:
@@ -149,48 +359,54 @@ def check_fixture_registry_sync(root: Path) -> list[str]:
         return errors
     digest = digest_matches[0]
 
-    if digest not in fixture_text:
-        errors.append(
-            f"[check-1] {fixture_path.relative_to(root)} is missing "
-            f"COMPILED_REGISTRY_DIGEST {digest}"
-        )
+    fixture_rel = fixture_path.relative_to(root)
+    gen_rel = gen_path.relative_to(root)
 
-    for label, pattern in (
-        ("registry-digest comment", DIGEST_COMMENT_RE),
-        ("registry_digest UPDATE", DIGEST_UPDATE_RE),
-    ):
-        found = pattern.findall(fixture_text)
-        stale = sorted({d for d in found if d != digest})
-        if stale:
+    update_digests = DIGEST_UPDATE_RE.findall(fixture_stripped)
+    if not update_digests:
+        errors.append(
+            f"[check-1] {fixture_rel} is missing registry_digest = '...' UPDATE "
+            f"(expected {digest})"
+        )
+    else:
+        stale_updates = sorted({d for d in update_digests if d != digest})
+        if stale_updates:
             errors.append(
-                f"[check-1] {fixture_path.relative_to(root)} has stale {label} "
-                f"value(s) {stale}; expected {digest}"
+                f"[check-1] {fixture_rel} has stale registry_digest UPDATE "
+                f"value(s) {stale_updates}; expected {digest}"
             )
 
-    gen_classify = CLASSIFY_FN_RE.findall(gen_text)
-    fixture_classify = CLASSIFY_FN_RE.findall(fixture_text)
+    errors.extend(_check_digest_comments(fixture_raw, fixture_rel, digest))
+    errors.extend(_check_digest_comments(gen_raw, gen_rel, digest))
+
+    gen_classify = [m.group(0) for m in CLASSIFY_FN_RE.finditer(gen_stripped)]
+    fixture_classify = [m.group(0) for m in CLASSIFY_FN_RE.finditer(fixture_stripped)]
     if len(gen_classify) != 1:
         errors.append(
             f"[check-1] expected 1 feature_registry_classify definition in "
-            f"{gen_path.relative_to(root)}, found {len(gen_classify)}"
+            f"{gen_rel}, found {len(gen_classify)}"
         )
     if len(fixture_classify) != 1:
         errors.append(
             f"[check-1] expected 1 feature_registry_classify definition in "
-            f"{fixture_path.relative_to(root)}, found {len(fixture_classify)}"
+            f"{fixture_rel}, found {len(fixture_classify)}"
         )
     if len(gen_classify) == 1 and len(fixture_classify) == 1:
-        if _normalize_sql_ws(gen_classify[0]) != _normalize_sql_ws(fixture_classify[0]):
+        gen_norm = _normalize_sql_ws_outside_quotes(gen_classify[0])
+        fixture_norm = _normalize_sql_ws_outside_quotes(fixture_classify[0])
+        if gen_norm != fixture_norm:
             errors.append(
-                f"[check-1] feature_registry_classify in "
-                f"{fixture_path.relative_to(root)} does not match "
-                f"{gen_path.relative_to(root)}"
+                f"[check-1] feature_registry_classify in {fixture_rel} "
+                f"does not match {gen_rel}"
             )
 
     return errors
 
 
 def check_entitlement_routine_digests(root: Path) -> list[str]:
+    if not __debug__:
+        return ["[check-2] requires Python assertions (do not run with -O)"]
+
     mod_path = root / "server/bins/mailctl/tests/mailbox_entitlement.py"
     if not mod_path.is_file():
         return [f"[check-2] missing required file: {mod_path.relative_to(root)}"]
@@ -220,12 +436,17 @@ def check_entitlement_routine_digests(root: Path) -> list[str]:
         spec.loader.exec_module(mod)
         mod.check_sources(v012=has_v012)
         return []
-    except Exception as exc:  # noqa: BLE001 — report any digest/missing-file failure cleanly
-        return [f"[check-2] mailbox_entitlement.check_sources(v012={has_v012}) failed: {exc}"]
+    except Exception as exc:  # noqa: BLE001
+        return [
+            f"[check-2] mailbox_entitlement.check_sources(v012={has_v012}) "
+            f"failed: {exc}"
+        ]
     finally:
         sys.dont_write_bytecode = prev_dont_write
         if had_backup_support:
-            sys.modules["backup_support"] = prev_backup_support  # type: ignore[assignment]
+            sys.modules["backup_support"] = (
+                prev_backup_support  # type: ignore[assignment]
+            )
         else:
             sys.modules.pop("backup_support", None)
         if had_mod:
@@ -234,26 +455,74 @@ def check_entitlement_routine_digests(root: Path) -> list[str]:
             sys.modules.pop(mod_name, None)
 
 
-def _collect_reducer_functions(root: Path) -> dict[str, list[str]]:
+def _collect_reducer_functions(root: Path) -> dict[str, dict[int, list[str]]]:
     reducers_dir = root / "sql/reducers"
     if not reducers_dir.is_dir():
         return {}
-    fn_sources: dict[str, list[str]] = {}
+    fn_sources: dict[str, dict[int, list[str]]] = {}
+    # Match scripts/reload-reducers.sh: include every sql/reducers/*.sql file.
     for sql_file in sorted(reducers_dir.glob("*.sql")):
-        name = sql_file.name.lower()
-        if name.startswith("test_") or name.endswith("_test.sql"):
-            continue
-        masked = _mask_sql(_read_lf(sql_file))
+        masked = _mask_sql_literals(_read_lf(sql_file))
+        rel = str(sql_file.relative_to(root)).replace("\\", "/")
         for m in CREATE_FN_RE.finditer(masked):
-            schema = (m.group("schema") or "public").strip('"').lower()
+            raw_schema = m.group("schema")
+            schema = _unquote_ident(raw_schema) if raw_schema else "public"
             if schema != "public":
                 continue
-            fn_name = m.group("name").strip('"').lower()
-            rel = str(sql_file.relative_to(root)).replace("\\", "/")
-            fn_sources.setdefault(fn_name, [])
-            if rel not in fn_sources[fn_name]:
-                fn_sources[fn_name].append(rel)
+            fn_name = _unquote_ident(m.group("name"))
+            params = _extract_balanced_parens(masked, m.end() - 1)
+            if params is None:
+                continue
+            arity = _count_input_arity(params)
+            by_arity = fn_sources.setdefault(fn_name, {})
+            sources = by_arity.setdefault(arity, [])
+            if rel not in sources:
+                sources.append(rel)
     return fn_sources
+
+
+def _extract_preflight_bodies(migration_text: str) -> list[str]:
+    # Strip comments across the entire migration before extracting $preflight$.
+    stripped = strip_sql_comments(migration_text)
+    bodies: list[str] = []
+    tag_len = len(PREFLIGHT_TAG)
+    for kind, value in _iter_sql_tokens(stripped):
+        if (
+            kind == "dollar"
+            and len(value) >= 2 * tag_len
+            and value.startswith(PREFLIGHT_TAG)
+            and value.endswith(PREFLIGHT_TAG)
+        ):
+            bodies.append(value[tag_len:-tag_len])
+    return bodies
+
+
+def _parse_regproc_literal(literal: str) -> tuple[str, str, int | None] | None:
+    head = REGPROC_HEAD_RE.match(literal)
+    if not head:
+        return None
+    raw_schema = head.group("schema")
+    schema = _unquote_ident(raw_schema) if raw_schema else "public"
+    fn_name = _unquote_ident(head.group("name"))
+    rest = head.group("rest").lstrip()
+    if not rest:
+        return (schema, fn_name, None)
+    if rest.startswith("("):
+        params = _extract_balanced_parens(rest, 0)
+        if params is None:
+            return None
+        return (schema, fn_name, _count_input_arity(params))
+    return None
+
+
+def _iter_regproc_refs(preflight_body: str) -> Iterator[tuple[str, str]]:
+    body = strip_sql_comments(preflight_body)
+    for fn_label, pattern in (
+        ("to_regprocedure", TO_REGPROCEDURE_RE),
+        ("to_regproc", TO_REGPROC_RE),
+    ):
+        for m in pattern.finditer(body):
+            yield (fn_label, m.group(1))
 
 
 def check_preflight_reducer_collisions(root: Path) -> list[str]:
@@ -271,35 +540,47 @@ def check_preflight_reducer_collisions(root: Path) -> list[str]:
         if not ver_match or int(ver_match.group(1)) < 12:
             continue
         text = _read_lf(mig_path)
-        for pf_match in PREFLIGHT_BLOCK_RE.finditer(text):
-            body = _strip_comments_only(pf_match.group(1))
-            for rp_match in TO_REGPROCEDURE_RE.finditer(body):
-                literal = rp_match.group(1)
-                head = REGPROC_HEAD_RE.match(literal)
-                if not head:
+        rel = str(mig_path.relative_to(root)).replace("\\", "/")
+        for pf_body in _extract_preflight_bodies(text):
+            for fn_label, literal in _iter_regproc_refs(pf_body):
+                parsed = _parse_regproc_literal(literal)
+                if parsed is None:
                     continue
-                schema = (head.group("schema") or "public").strip('"').lower()
-                if schema != "public":
+                schema, fn_name, arity = parsed
+                if schema != "public" or fn_name not in reducer_fns:
                     continue
-                fn_name = head.group("name").strip('"').lower()
-                if fn_name in reducer_fns:
-                    sources = ", ".join(reducer_fns[fn_name])
-                    rel = str(mig_path.relative_to(root)).replace("\\", "/")
+                by_arity = reducer_fns[fn_name]
+                if arity is not None:
+                    matched_sources = by_arity.get(arity, [])
+                else:
+                    matched_sources = sorted(
+                        {src for paths in by_arity.values() for src in paths}
+                    )
+                if matched_sources:
+                    sources = ", ".join(matched_sources)
                     errors.append(
                         f"[check-3] {rel} $preflight$ references reducer function "
-                        f"'{literal}' via to_regprocedure(); reload-reducers.sh "
-                        f"defines {fn_name} in {sources} before forward migrations apply"
+                        f"'{literal}' via {fn_label}(); reload-reducers.sh "
+                        f"defines {fn_name} in {sources} before forward "
+                        f"migrations apply"
                     )
     return errors
 
 
 def check_single_root_glossary(root: Path) -> list[str]:
-    if (root / "CONTEXT.md").exists() and (root / "GLOSSARY.md").exists():
-        return [
+    errors: list[str] = []
+    glossary = root / "GLOSSARY.md"
+    context = root / "CONTEXT.md"
+    if glossary.exists() or glossary.is_symlink():
+        errors.append(
             "[check-4] duplicate root glossary: GLOSSARY.md exists alongside "
             "CONTEXT.md; keep CONTEXT.md as the single root domain glossary"
-        ]
-    return []
+        )
+    if not context.is_file():
+        errors.append(
+            "[check-4] missing root glossary: CONTEXT.md must exist as a regular file"
+        )
+    return errors
 
 
 def run_all_checks(root: Path) -> list[str]:
@@ -311,7 +592,7 @@ def run_all_checks(root: Path) -> list[str]:
     return errors
 
 
-def _build_clean_fixture_tree(repo_root: Path, dest: Path) -> None:
+def _build_clean_fixture_tree(dest: Path) -> None:
     digest = "a" * 64
     classify = (
         "CREATE OR REPLACE FUNCTION public.feature_registry_classify(p_key text)\n"
@@ -320,6 +601,22 @@ def _build_clean_fixture_tree(repo_root: Path, dest: Path) -> None:
         "    'feature.notes'\n"
         "  ]::text[]) THEN 'known' ELSE 'unknown' END\n"
         "$$;\n"
+    )
+    entitlement_src = "CREATE FUNCTION public.stub_entitlement() RETURNS boolean\n"
+    entitlement_src += "LANGUAGE sql AS $$ SELECT false; $$;\n"
+    entitlement_sha = hashlib.sha256(entitlement_src.encode("utf-8")).hexdigest()
+    mailbox_entitlement_py = (
+        "from pathlib import Path\n"
+        "import hashlib\n"
+        "from backup_support import clean_dsn, pg_env, sql\n"
+        "\n"
+        f'EXPECTED_SHA = "{entitlement_sha}"\n'
+        "\n"
+        "def check_sources(*, v012=True):\n"
+        "    _ = (clean_dsn, pg_env, sql, v012)\n"
+        '    src = Path(__file__).with_name("entitlement_source.sql").read_bytes()\n'
+        "    digest = hashlib.sha256(src).hexdigest()\n"
+        '    assert digest == EXPECTED_SHA, f"entitlement drift: {digest}"\n'
     )
     rel_files = {
         "server/crates/schema/src/feature_registry.rs": (
@@ -335,6 +632,8 @@ def _build_clean_fixture_tree(repo_root: Path, dest: Path) -> None:
             f"   SET registry_digest = '{digest}'\n"
             " WHERE singleton;\n"
         ),
+        "server/bins/mailctl/tests/mailbox_entitlement.py": mailbox_entitlement_py,
+        "server/bins/mailctl/tests/entitlement_source.sql": entitlement_src,
         "sql/reducers/sample_reducer.sql": (
             "CREATE OR REPLACE FUNCTION public.sample_reducer_fn(p_id bigint)\n"
             "RETURNS void LANGUAGE plpgsql AS $$\n"
@@ -343,32 +642,34 @@ def _build_clean_fixture_tree(repo_root: Path, dest: Path) -> None:
             "END;\n"
             "$$;\n"
         ),
+        "sql/dbschema/V012__sample_notes.sql": (
+            "DO $preflight$\n"
+            "DECLARE\n"
+            "  v_tbl oid := to_regclass('public.sample_tbl');\n"
+            "BEGIN\n"
+            "  NULL;\n"
+            "END;\n"
+            "$preflight$;\n"
+        ),
         "CONTEXT.md": "# Context\n",
     }
     for rel, content in rel_files.items():
         target = dest / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8", newline="\n")
-
-    # Copy real entitlement fixture/reducer/V012 files so Check 2 exercises
-    # mailbox_entitlement.check_sources() verbatim without duplicating hashes.
-    copy_rels = (
-        "server/bins/mailctl/tests/mailbox_entitlement.py",
-        "server/bins/mailctl/tests/v002_mailbox_entitlement.sql",
-        "server/bins/mailctl/tests/v002_entitlement_routines.sql",
-        "sql/reducers/effective_capabilities.sql",
-        "sql/reducers/check_user_app_entitlement.sql",
-        "sql/dbschema/V012__notes_notebooks_sections_pages.sql",
-    )
-    for rel in copy_rels:
-        src = repo_root / rel
-        dst = dest / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
+        _write_lf(target, content)
 
 
-def _run_self_test(repo_root: Path) -> int:
+def _run_self_test() -> int:
     failures: list[str] = []
+    cases_run = 0
+
+    def record_case(name: str, fn) -> None:
+        nonlocal cases_run
+        cases_run += 1
+        with tempfile.TemporaryDirectory(prefix="sj-schema-fixture-guard-") as tmp:
+            root = Path(tmp)
+            _build_clean_fixture_tree(root)
+            fn(root, name)
 
     def expect_pass(name: str, root: Path) -> None:
         errs = run_all_checks(root)
@@ -378,125 +679,308 @@ def _run_self_test(repo_root: Path) -> int:
     def expect_fail(name: str, root: Path, needle: str) -> None:
         errs = run_all_checks(root)
         if not any(needle in e for e in errs):
-            failures.append(f"{name}: expected failure containing {needle!r}, got {errs}")
+            failures.append(
+                f"{name}: expected failure containing {needle!r}, got {errs}"
+            )
 
-    def with_tree(fn) -> None:
-        with tempfile.TemporaryDirectory(prefix="sj-schema-fixture-guard-") as tmp:
-            root = Path(tmp)
-            _build_clean_fixture_tree(repo_root, root)
-            fn(root)
-
-    # 1. Clean tree passes (also confirm V012 $preflight$ uses to_regclass cleanly).
-    def case_clean(root: Path) -> None:
-        v012 = root / "sql/dbschema/V012__notes_notebooks_sections_pages.sql"
-        text = _read_lf(v012)
-        if "to_regclass(" not in text:
-            failures.append("clean: expected to_regclass in V012 fixture")
-        expect_pass("clean", root)
-
-    with_tree(case_clean)
-
-    # 2. Check 1: stale COMPILED_REGISTRY_DIGEST.
-    def case_stale_digest(root: Path) -> None:
-        p = root / "server/crates/schema/src/feature_registry.rs"
-        p.write_text(
-            f'pub const COMPILED_REGISTRY_DIGEST: &str = "{"b" * 64}";\n',
-            encoding="utf-8",
-            newline="\n",
-        )
-        expect_fail("check1-stale-digest", root, "[check-1]")
-
-    with_tree(case_stale_digest)
-
-    def mutate_replace(path: Path, old: str, new: str, name: str) -> None:
+    def mutate_replace(path: Path, old: str, new: str, name: str) -> bool:
         text = _read_lf(path)
         if old not in text:
-            failures.append(f"{name}: self-test mutation target {old!r} not found in {path.name}")
-            return
-        path.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+            failures.append(
+                f"{name}: mutation target {old!r} not found in {path.name}"
+            )
+            return False
+        _write_lf(path, text.replace(old, new, 1))
+        return True
 
-    # 3. Check 1: stale UPDATE registry_digest alongside matching comment.
-    def case_stale_update(root: Path) -> None:
-        p = root / "server/crates/schema/tests/fixtures/V003__fixture_patch.sql"
-        mutate_replace(
-            p,
-            f"registry_digest = '{'a' * 64}'",
-            f"registry_digest = '{'c' * 64}'",
-            "check1-stale-update-digest",
+    v003_rel = "server/crates/schema/tests/fixtures/V003__fixture_patch.sql"
+    gen_rel = "sql/generated/feature_toggle_registry_current.sql"
+    v012_rel = "sql/dbschema/V012__sample_notes.sql"
+    a64 = "a" * 64
+    b64 = "b" * 64
+    a63 = "a" * 63
+
+    # 1. Clean synthetic tree passes.
+    def case_clean(root: Path, name: str) -> None:
+        expect_pass(name, root)
+
+    record_case("clean", case_clean)
+
+    # 2. Check 1: stale comment digest fails.
+    def case_stale_comment(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v003_rel,
+            f"-- registry-digest: {a64}",
+            f"-- registry-digest: {b64}",
+            name,
+        ):
+            expect_fail(name, root, "stale registry-digest comment")
+
+    record_case("check1-stale-comment-digest", case_stale_comment)
+
+    # 3. Check 1: stale comment digest in generated SQL fails.
+    def case_stale_gen_comment(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / gen_rel,
+            f"-- registry-digest: {a64}",
+            f"-- registry-digest: {b64}",
+            name,
+        ):
+            expect_fail(name, root, "stale registry-digest comment")
+
+    record_case("check1-stale-gen-comment-digest", case_stale_gen_comment)
+
+    # 4. Check 1: matching comment + commented-out UPDATE registry_digest fails.
+    def case_commented_update(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v003_rel,
+            f"UPDATE public.feature_toggle_registry_state\n"
+            f"   SET registry_digest = '{a64}'\n"
+            " WHERE singleton;",
+            f"/* UPDATE public.feature_toggle_registry_state\n"
+            f"   SET registry_digest = '{a64}'\n"
+            " WHERE singleton; */",
+            name,
+        ):
+            expect_fail(name, root, "missing registry_digest = '...' UPDATE")
+
+    record_case("check1-commented-out-update", case_commented_update)
+
+    # 5. Check 1: matching comment + deleted UPDATE registry_digest fails.
+    def case_deleted_update(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v003_rel,
+            f"UPDATE public.feature_toggle_registry_state\n"
+            f"   SET registry_digest = '{a64}'\n"
+            " WHERE singleton;\n",
+            "",
+            name,
+        ):
+            expect_fail(name, root, "missing registry_digest = '...' UPDATE")
+
+    record_case("check1-deleted-update", case_deleted_update)
+
+    # 6. Check 1: truncated 63-hex UPDATE registry_digest fails.
+    def case_truncated_update(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v003_rel,
+            f"registry_digest = '{a64}'",
+            f"registry_digest = '{a63}'",
+            name,
+        ):
+            expect_fail(name, root, "stale registry_digest UPDATE")
+
+    record_case("check1-truncated-update-digest", case_truncated_update)
+
+    # 7. Check 1: commented-out feature_registry_classify (/* ... */) fails.
+    def case_commented_classify(root: Path, name: str) -> None:
+        p = root / v003_rel
+        text = _read_lf(p)
+        start = text.index("CREATE OR REPLACE FUNCTION")
+        end = text.index("$$;\n") + len("$$;\n")
+        wrapped = text[:start] + "/* " + text[start:end] + " */\n" + text[end:]
+        _write_lf(p, wrapped)
+        expect_fail(name, root, "expected 1 feature_registry_classify definition")
+
+    record_case("check1-commented-out-classify", case_commented_classify)
+
+    # 8. Check 1: whitespace change inside a SQL string literal fails.
+    def case_literal_ws(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v003_rel,
+            "'feature.notes'",
+            "'feature. notes'",
+            name,
+        ):
+            expect_fail(name, root, "does not match")
+
+    record_case("check1-literal-whitespace", case_literal_ws)
+
+    # 9. Check 1: nested block comments and E'...' escapes do not confuse lexer.
+    def case_lexer_escapes(root: Path, name: str) -> None:
+        p = root / v003_rel
+        prefix = (
+            "SELECT E'it\\'s /* not */ -- a comment\\\\';\n"
+            f"/* outer /* nested */ SET registry_digest = '{b64}' */\n"
         )
-        expect_fail("check1-stale-update-digest", root, "stale registry_digest UPDATE")
+        _write_lf(p, prefix + _read_lf(p))
+        expect_pass(name, root)
 
-    with_tree(case_stale_update)
+    record_case("check1-lexer-escapes-nested-comments", case_lexer_escapes)
 
-    # 4. Check 1: stale feature_registry_classify body.
-    def case_stale_classify(root: Path) -> None:
-        p = root / "server/crates/schema/tests/fixtures/V003__fixture_patch.sql"
-        mutate_replace(p, "'feature.notes'", "'feature.drifted'", "check1-stale-classify")
-        expect_fail("check1-stale-classify", root, "does not match")
+    # 10. Check 2: synthetic entitlement drift fails.
+    def case_entitlement_drift(root: Path, name: str) -> None:
+        p = root / "server/bins/mailctl/tests/entitlement_source.sql"
+        if mutate_replace(p, "SELECT false;", "SELECT true;", name):
+            expect_fail(name, root, "[check-2]")
 
-    with_tree(case_stale_classify)
+    record_case("check2-entitlement-drift", case_entitlement_drift)
 
-    # 5. Check 2: modified entitlement routine source.
-    def case_entitlement_drift(root: Path) -> None:
-        p = root / "sql/reducers/check_user_app_entitlement.sql"
-        mutate_replace(p, "RETURN FALSE;", "RETURN TRUE;", "check2-entitlement-drift")
-        expect_fail("check2-entitlement-drift", root, "[check-2]")
+    # 11. Check 3: planted to_regprocedure on V012 fails.
+    def case_v012_collision(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v012_rel,
+            "v_tbl oid := to_regclass('public.sample_tbl');",
+            "v_bad oid := to_regprocedure('public.sample_reducer_fn(bigint)');",
+            name,
+        ):
+            expect_fail(name, root, "[check-3]")
 
-    with_tree(case_entitlement_drift)
+    record_case("check3-v012-regprocedure", case_v012_collision)
 
-    # 6. Check 3: planted to_regprocedure('public.<reducer_fn>(...)') in V012 $preflight$.
-    def case_preflight_collision(root: Path) -> None:
-        v012 = root / "sql/dbschema/V012__notes_notebooks_sections_pages.sql"
-        mutate_replace(
-            v012,
-            "DO $preflight$\nDECLARE",
-            "DO $preflight$\nDECLARE\n    v_bad oid := to_regprocedure('public.sample_reducer_fn(bigint)');",
-            "check3-preflight-regprocedure",
-        )
-        expect_fail("check3-preflight-regprocedure", root, "[check-3]")
+    # 12. Check 3: to_regprocedure(...::text) cast fails.
+    def case_regprocedure_cast(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v012_rel,
+            "v_tbl oid := to_regclass('public.sample_tbl');",
+            "v_bad oid := to_regprocedure('public.sample_reducer_fn(bigint)'::text);",
+            name,
+        ):
+            expect_fail(name, root, "[check-3]")
 
-    with_tree(case_preflight_collision)
+    record_case("check3-regprocedure-cast", case_regprocedure_cast)
 
-    # 7. Check 3 negative control: to_regclass('public.<reducer_fn>') is allowed.
-    def case_preflight_regclass_allowed(root: Path) -> None:
-        v012 = root / "sql/dbschema/V012__notes_notebooks_sections_pages.sql"
-        mutate_replace(
-            v012,
-            "DO $preflight$\nDECLARE",
-            "DO $preflight$\nDECLARE\n    v_ok oid := to_regclass('public.sample_reducer_fn');",
-            "check3-regclass-allowed",
-        )
-        expect_pass("check3-regclass-allowed", root)
+    # 13. Check 3: to_regproc(...::regproc) cast fails.
+    def case_regproc_cast(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v012_rel,
+            "v_tbl oid := to_regclass('public.sample_tbl');",
+            "v_bad oid := to_regproc('public.sample_reducer_fn'::regproc);",
+            name,
+        ):
+            expect_fail(name, root, "[check-3]")
 
-    with_tree(case_preflight_regclass_allowed)
+    record_case("check3-regproc-cast", case_regproc_cast)
 
-    # 8. Check 3 version scoping: V011 $preflight$ is exempt; V013+ is enforced.
-    def case_preflight_v011_exempt(root: Path) -> None:
-        v011 = root / "sql/dbschema/V011__pre_notes.sql"
-        v011.write_text(
+    # 14. Check 3: V013 collision fails.
+    def case_v013_collision(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/dbschema/V013__later.sql",
             "DO $preflight$\nBEGIN\n"
             "  PERFORM to_regprocedure('public.sample_reducer_fn(bigint)');\n"
             "END;\n$preflight$;\n",
-            encoding="utf-8",
-            newline="\n",
         )
-        expect_pass("check3-v011-exempt", root)
+        expect_fail(name, root, "V013__later.sql")
 
-    with_tree(case_preflight_v011_exempt)
+    record_case("check3-v013-collision", case_v013_collision)
 
-    # 9. Check 4: duplicate root GLOSSARY.md alongside CONTEXT.md.
-    def case_duplicate_glossary(root: Path) -> None:
-        (root / "GLOSSARY.md").write_text("# Duplicate\n", encoding="utf-8", newline="\n")
-        expect_fail("check4-duplicate-glossary", root, "[check-4]")
+    # 15. Check 3: V100 collision fails.
+    def case_v100_collision(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/dbschema/V100__much_later.sql",
+            "DO $preflight$\nBEGIN\n"
+            "  PERFORM to_regprocedure('public.sample_reducer_fn(bigint)');\n"
+            "END;\n$preflight$;\n",
+        )
+        expect_fail(name, root, "V100__much_later.sql")
 
-    with_tree(case_duplicate_glossary)
+    record_case("check3-v100-collision", case_v100_collision)
+
+    # 16. Check 3: -- $preflight$ comment does NOT hide real $preflight$ collision.
+    def case_line_comment_bypass(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/dbschema/V014__comment_bypass.sql",
+            "-- $preflight$ decoy comment\n"
+            "DO $preflight$\n"
+            "BEGIN\n"
+            "  PERFORM to_regprocedure('public.sample_reducer_fn(bigint)');\n"
+            "END;\n"
+            "$preflight$;\n",
+        )
+        expect_fail(name, root, "V014__comment_bypass.sql")
+
+    record_case("check3-comment-does-not-hide-preflight", case_line_comment_bypass)
+
+    # 17. Check 3: comment-only $preflight$ passes (no false positive).
+    def case_comment_only_preflight(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/dbschema/V015__comment_only.sql",
+            "DO $preflight$\n"
+            "BEGIN\n"
+            "  -- to_regprocedure('public.sample_reducer_fn(bigint)');\n"
+            "  /* outer /* inner */ to_regproc('public.sample_reducer_fn') */\n"
+            "  NULL;\n"
+            "END;\n"
+            "$preflight$;\n",
+        )
+        expect_pass(name, root)
+
+    record_case("check3-comment-only-preflight", case_comment_only_preflight)
+
+    # 18. Check 3 negative control: to_regclass('public.sample_tbl') passes.
+    def case_regclass_allowed(root: Path, name: str) -> None:
+        expect_pass(name, root)
+
+    record_case("check3-regclass-allowed", case_regclass_allowed)
+
+    # 19. Check 3: V011 exemption passes.
+    def case_v011_exempt(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/dbschema/V011__pre_notes.sql",
+            "DO $preflight$\nBEGIN\n"
+            "  PERFORM to_regprocedure('public.sample_reducer_fn(bigint)');\n"
+            "END;\n$preflight$;\n",
+        )
+        expect_pass(name, root)
+
+    record_case("check3-v011-exempt", case_v011_exempt)
+
+    # 20. Check 3: different overload arity passes.
+    def case_different_arity(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/dbschema/V016__overload.sql",
+            "DO $preflight$\nBEGIN\n"
+            "  PERFORM to_regprocedure('public.sample_reducer_fn(bigint, text)');\n"
+            "END;\n$preflight$;\n",
+        )
+        expect_pass(name, root)
+
+    record_case("check3-different-overload-arity", case_different_arity)
+
+    # 21. Check 3: quoted identifier preserves exact case and includes test_*.sql.
+    def case_quoted_ident_and_test_sql(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/reducers/test_helper.sql",
+            'CREATE OR REPLACE FUNCTION public."MixedCase"(p_id bigint)\n'
+            "RETURNS void LANGUAGE sql AS $$ SELECT NULL; $$;\n",
+        )
+        _write_lf(
+            root / "sql/dbschema/V017__case_ok.sql",
+            "DO $preflight$\nBEGIN\n"
+            "  PERFORM to_regprocedure('public.mixedcase(bigint)');\n"
+            "END;\n$preflight$;\n",
+        )
+        expect_pass(f"{name}-different-case", root)
+        _write_lf(
+            root / "sql/dbschema/V018__case_hit.sql",
+            "DO $preflight$\nBEGIN\n"
+            "  PERFORM to_regprocedure('public.\"MixedCase\"(bigint)');\n"
+            "END;\n$preflight$;\n",
+        )
+        expect_fail(f"{name}-exact-case", root, "V018__case_hit.sql")
+
+    record_case("check3-quoted-ident-and-test-reducer", case_quoted_ident_and_test_sql)
+
+    # 22. Check 4: duplicate GLOSSARY.md fails.
+    def case_duplicate_glossary(root: Path, name: str) -> None:
+        _write_lf(root / "GLOSSARY.md", "# Duplicate\n")
+        expect_fail(name, root, "[check-4]")
+
+    record_case("check4-duplicate-glossary", case_duplicate_glossary)
+
+    # 23. Check 4: missing CONTEXT.md fails.
+    def case_missing_context(root: Path, name: str) -> None:
+        (root / "CONTEXT.md").unlink()
+        expect_fail(name, root, "missing root glossary")
+
+    record_case("check4-missing-context", case_missing_context)
 
     if failures:
         for f in failures:
             print(f"schema-fixture-sync self-test FAIL: {f}", file=sys.stderr)
         return 1
 
-    print("schema-fixture-sync self-test: PASS (9/9 cases)")
+    print(f"schema-fixture-sync self-test: PASS ({cases_run}/{cases_run} cases)")
     return 0
 
 
@@ -514,12 +998,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run self-tests against isolated temporary repo trees",
+        help="Run self-tests against hermetic synthetic temporary repo trees",
     )
     args = parser.parse_args(argv)
 
     if args.self_test:
-        return _run_self_test(args.root.resolve())
+        return _run_self_test()
 
     root = args.root.resolve()
     errors = run_all_checks(root)
