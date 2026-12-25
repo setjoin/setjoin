@@ -26,7 +26,11 @@ DIGEST_CONST_RE = re.compile(
     r'"([0-9a-f]{64})"\s*;',
 )
 DIGEST_COMMENT_RE = re.compile(r"--\s*registry-digest:\s*(\S+)")
-DIGEST_UPDATE_RE = re.compile(r"\bregistry_digest\s*=\s*'([^']*)'", re.IGNORECASE)
+DIGEST_UPDATE_RE = re.compile(
+    r"\bUPDATE\s+(?:public\.)?feature_toggle_registry_state\b"
+    r"[\s\S]*?\bSET\b[\s\S]*?\bregistry_digest\s*=\s*'([^']*)'",
+    re.IGNORECASE,
+)
 CLASSIFY_FN_RE = re.compile(
     r"\bCREATE\s+OR\s+REPLACE\s+FUNCTION\s+"
     r"public\.feature_registry_classify\s*\([^)]*\)"
@@ -226,44 +230,40 @@ def _mask_sql_literals(text: str) -> str:
     return "".join(out)
 
 
+def _mask_comments_and_dollar_quotes(text: str) -> str:
+    """Replace comments and dollar-quoted blocks with spaces while preserving
+    newlines, single-quoted strings, and identifiers verbatim.
+    """
+    out: list[str] = []
+    for kind, value in _iter_sql_tokens(text):
+        if kind in ("comment", "dollar"):
+            out.append(_blank_preserving_newlines(value))
+        else:
+            out.append(value)
+    return "".join(out)
+
+
 def _normalize_sql_ws_outside_quotes(block: str) -> str:
-    """Collapse whitespace runs outside quoted strings and identifiers."""
+    """Collapse whitespace runs outside quoted strings, identifiers, and
+    dollar-quoted literals.
+    """
     parts: list[str] = []
     in_ws = False
-    n = len(block)
-    i = 0
-    while i < n:
-        ch = block[i]
-        if (
-            ch in ("E", "e")
-            and i + 1 < n
-            and block[i + 1] == "'"
-            and (i == 0 or not _is_ident_char(block[i - 1]))
-        ):
+    for kind, value in _iter_sql_tokens(block):
+        if kind in ("string", "ident", "dollar"):
             if in_ws and parts:
                 parts.append(" ")
             in_ws = False
-            end = _scan_escape_string(block, i)
-            parts.append(block[i:end])
-            i = end
-            continue
-        if ch in ("'", '"'):
-            if in_ws and parts:
-                parts.append(" ")
-            in_ws = False
-            end = _scan_doubled_quote(block, i, ch)
-            parts.append(block[i:end])
-            i = end
-            continue
-        if ch.isspace():
-            in_ws = True
-            i += 1
-            continue
-        if in_ws and parts:
-            parts.append(" ")
-        in_ws = False
-        parts.append(ch)
-        i += 1
+            parts.append(value)
+        elif kind == "code":
+            for ch in value:
+                if ch.isspace():
+                    in_ws = True
+                    continue
+                if in_ws and parts:
+                    parts.append(" ")
+                in_ws = False
+                parts.append(ch)
     return "".join(parts)
 
 
@@ -296,14 +296,19 @@ def _split_top_level_params(params: str) -> list[str]:
     if not stripped:
         return []
     items: list[str] = []
-    depth = 0
+    paren_depth = 0
+    bracket_depth = 0
     start = 0
     for i, ch in enumerate(params):
         if ch == "(":
-            depth += 1
+            paren_depth += 1
         elif ch == ")":
-            depth = max(0, depth - 1)
-        elif ch == "," and depth == 0:
+            paren_depth = max(0, paren_depth - 1)
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+        elif ch == "," and paren_depth == 0 and bracket_depth == 0:
             items.append(params[start:i].strip())
             start = i + 1
     tail = params[start:].strip()
@@ -362,7 +367,8 @@ def check_fixture_registry_sync(root: Path) -> list[str]:
     fixture_rel = fixture_path.relative_to(root)
     gen_rel = gen_path.relative_to(root)
 
-    update_digests = DIGEST_UPDATE_RE.findall(fixture_stripped)
+    fixture_masked = _mask_comments_and_dollar_quotes(fixture_raw)
+    update_digests = DIGEST_UPDATE_RE.findall(fixture_masked)
     if not update_digests:
         errors.append(
             f"[check-1] {fixture_rel} is missing registry_digest = '...' UPDATE "
@@ -437,9 +443,10 @@ def check_entitlement_routine_digests(root: Path) -> list[str]:
         mod.check_sources(v012=has_v012)
         return []
     except Exception as exc:  # noqa: BLE001
+        detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         return [
             f"[check-2] mailbox_entitlement.check_sources(v012={has_v012}) "
-            f"failed: {exc}"
+            f"failed: {detail}"
         ]
     finally:
         sys.dont_write_bytecode = prev_dont_write
@@ -516,7 +523,7 @@ def _parse_regproc_literal(literal: str) -> tuple[str, str, int | None] | None:
 
 
 def _iter_regproc_refs(preflight_body: str) -> Iterator[tuple[str, str]]:
-    body = strip_sql_comments(preflight_body)
+    body = _mask_comments_and_dollar_quotes(preflight_body)
     for fn_label, pattern in (
         ("to_regprocedure", TO_REGPROCEDURE_RE),
         ("to_regproc", TO_REGPROC_RE),
@@ -686,9 +693,7 @@ def _run_self_test() -> int:
     def mutate_replace(path: Path, old: str, new: str, name: str) -> bool:
         text = _read_lf(path)
         if old not in text:
-            failures.append(
-                f"{name}: mutation target {old!r} not found in {path.name}"
-            )
+            failures.append(f"{name}: mutation target {old!r} not found in {path.name}")
             return False
         _write_lf(path, text.replace(old, new, 1))
         return True
@@ -760,6 +765,21 @@ def _run_self_test() -> int:
 
     record_case("check1-deleted-update", case_deleted_update)
 
+    # 5b. Check 1: SELECT ... WHERE registry_digest decoy without UPDATE fails.
+    def case_select_decoy_update(root: Path, name: str) -> None:
+        if mutate_replace(
+            root / v003_rel,
+            f"UPDATE public.feature_toggle_registry_state\n"
+            f"   SET registry_digest = '{a64}'\n"
+            " WHERE singleton;\n",
+            "SELECT 1 FROM public.feature_toggle_registry_state\n"
+            f" WHERE registry_digest = '{a64}';\n",
+            name,
+        ):
+            expect_fail(name, root, "missing registry_digest = '...' UPDATE")
+
+    record_case("check1-select-decoy-update", case_select_decoy_update)
+
     # 6. Check 1: truncated 63-hex UPDATE registry_digest fails.
     def case_truncated_update(root: Path, name: str) -> None:
         if mutate_replace(
@@ -795,6 +815,16 @@ def _run_self_test() -> int:
             expect_fail(name, root, "does not match")
 
     record_case("check1-literal-whitespace", case_literal_ws)
+
+    # 8b. Check 1: whitespace change inside a dollar-quoted literal is kept.
+    def case_dollar_ws(root: Path, name: str) -> None:
+        _ = root
+        a = _normalize_sql_ws_outside_quotes("SELECT   $q$a  b$q$   FROM t")
+        b = _normalize_sql_ws_outside_quotes("SELECT $q$a b$q$ FROM t")
+        if a != "SELECT $q$a  b$q$ FROM t" or a == b:
+            failures.append(f"{name}: unexpected normalization {a!r} vs {b!r}")
+
+    record_case("check1-dollar-quoted-whitespace", case_dollar_ws)
 
     # 9. Check 1: nested block comments and E'...' escapes do not confuse lexer.
     def case_lexer_escapes(root: Path, name: str) -> None:
@@ -907,6 +937,20 @@ def _run_self_test() -> int:
 
     record_case("check3-comment-only-preflight", case_comment_only_preflight)
 
+    # 17b. Check 3: dollar-quoted string in $preflight$ does not false-positive.
+    def case_dollar_quoted_preflight_msg(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/dbschema/V020__dollar_msg.sql",
+            "DO $preflight$\n"
+            "BEGIN\n"
+            "  RAISE EXCEPTION $msg$to_regproc('public.sample_reducer_fn')$msg$;\n"
+            "END;\n"
+            "$preflight$;\n",
+        )
+        expect_pass(name, root)
+
+    record_case("check3-dollar-quoted-preflight-msg", case_dollar_quoted_preflight_msg)
+
     # 18. Check 3 negative control: to_regclass('public.sample_tbl') passes.
     def case_regclass_allowed(root: Path, name: str) -> None:
         expect_pass(name, root)
@@ -961,6 +1005,25 @@ def _run_self_test() -> int:
 
     record_case("check3-quoted-ident-and-test-reducer", case_quoted_ident_and_test_sql)
 
+    # 21b. Check 3: ARRAY[1,2] default counts as 1 parameter, not 2.
+    def case_array_default_param(root: Path, name: str) -> None:
+        _write_lf(
+            root / "sql/reducers/array_default.sql",
+            "CREATE OR REPLACE FUNCTION public.array_default_fn(\n"
+            "  p_ids integer[] DEFAULT ARRAY[1,2]\n"
+            ")\n"
+            "RETURNS void LANGUAGE sql AS $$ SELECT NULL; $$;\n",
+        )
+        _write_lf(
+            root / "sql/dbschema/V019__array_default.sql",
+            "DO $preflight$\nBEGIN\n"
+            "  PERFORM to_regprocedure('public.array_default_fn(integer[])');\n"
+            "END;\n$preflight$;\n",
+        )
+        expect_fail(name, root, "V019__array_default.sql")
+
+    record_case("check3-array-default-param", case_array_default_param)
+
     # 22. Check 4: duplicate GLOSSARY.md fails.
     def case_duplicate_glossary(root: Path, name: str) -> None:
         _write_lf(root / "GLOSSARY.md", "# Duplicate\n")
@@ -986,8 +1049,10 @@ def _run_self_test() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check schema fixture registry sync, entitlement digests, "
-        "V012+ $preflight$ collisions, and single root glossary."
+        description=(
+            "Check schema fixture registry sync, entitlement digests, "
+            "V012+ $preflight$ collisions, and single root glossary."
+        )
     )
     parser.add_argument(
         "--root",

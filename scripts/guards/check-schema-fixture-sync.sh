@@ -14,15 +14,18 @@ resolve_python() {
   local -a candidates=("python3" "python" "py -3")
   local entry
   for entry in "${candidates[@]}"; do
-    read -r -a cand <<< "$entry"
+    read -r -a cand <<<"$entry"
     if command -v "${cand[0]}" >/dev/null 2>&1; then
-      if "${cand[@]}" -B -I -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      if "${cand[@]}" -B -I -c \
+        'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' \
+        >/dev/null 2>&1; then
         PYTHON_CMD=("${cand[@]}")
         return 0
       fi
     fi
   done
-  echo "schema-fixture-sync FAIL: python 3.9+ is required (checked python3, python, py -3)" >&2
+  echo "schema-fixture-sync FAIL: python 3.9+ is required" \
+    "(checked python3, python, py -3)" >&2
   return 1
 }
 
@@ -51,7 +54,7 @@ while [ "$#" -gt 0 ]; do
       has_root=1
       shift
       ;;
-    -h|--help)
+    -h | --help)
       echo "usage: check-schema-fixture-sync.sh [--self-test] [--root PATH]"
       exit 0
       ;;
