@@ -58,6 +58,8 @@ pub const PERSONAL_FORBIDDEN_ACTIONS: [&str; 5] = [
 ];
 /// Wire value used when a create request omits `runOn`.
 pub const DEFAULT_RUN_ON: &str = "server";
+/// Persisted `run_on` values accepted by the schema and wire enum.
+pub const RUN_ON_VALUES: [&str; 3] = ["server", "client", "both"];
 
 pub fn validate_personal_program_size(
     conditions: usize,
@@ -84,6 +86,16 @@ pub(crate) fn run_on(value: &RunOn) -> &'static str {
 /// In particular, `client` is never silently rewritten to `server`.
 pub(crate) fn run_on_or_default(value: Option<&RunOn>) -> &'static str {
     value.map_or(DEFAULT_RUN_ON, run_on)
+}
+
+/// Server delivery executes `server` and `both` rules; `client` is explicitly client-only.
+pub fn server_executes(value: &RunOn) -> bool {
+    !matches!(value, RunOn::Client)
+}
+
+/// The client engine executes `client` and `both` rules; `server` is explicitly server-only.
+pub fn client_executes(value: &RunOn) -> bool {
+    matches!(value, RunOn::Client | RunOn::Both)
 }
 
 pub fn validate_name(name: Option<&str>, personal: bool) -> Result<(), &'static str> {
@@ -310,6 +322,26 @@ mod tests {
                 run_on_or_default(input.as_ref()),
                 expected,
                 "explicit {input:?}"
+            );
+        }
+        assert_eq!(RUN_ON_VALUES, ["server", "client", "both"]);
+        assert_eq!(run_on(&RunOn::Server), RUN_ON_VALUES[0]);
+        assert_eq!(run_on(&RunOn::Client), RUN_ON_VALUES[1]);
+        assert_eq!(run_on(&RunOn::Both), RUN_ON_VALUES[2]);
+        for (value, server, client) in [
+            (RunOn::Server, true, false),
+            (RunOn::Client, false, true),
+            (RunOn::Both, true, true),
+        ] {
+            assert_eq!(
+                server_executes(&value),
+                server,
+                "server execution for {value:?}"
+            );
+            assert_eq!(
+                client_executes(&value),
+                client,
+                "client execution for {value:?}"
             );
         }
     }

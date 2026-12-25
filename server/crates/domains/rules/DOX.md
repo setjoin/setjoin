@@ -154,3 +154,37 @@ with legacy handles.
 SQL contracts are collected in SQL_CONTRACTS. The pgTAP suite
 sql/tests/rule_personal_and_template_crud.pg checks partial writes, rollback of
 audit/state/notify, template scope, and FORCE RLS.
+
+## Offline A07 delivery oracle
+
+`delivery_oracle_tests.rs` carries a DB-free executable model for #978 / A07:
+ordered server rules (transport first, priority then ID), `stop_processing`,
+disabled and client-only rules, AND/OR/NOT condition groups including personal
+`protected` and exception predicates, action ordering, `rule_applications`
+replay claims (`v_claim_id`), and vacation window, one-day cooldown, RFC 3834
+guards, internal/external audience and body selection. Inline synthetic
+fixtures mirror `samples/A07.json` (rule IDs R01-R09, mailboxes U01-U04,
+messages M01-M04, jobs J03/J04) without reading an external path. Sample reply
+templates T01/T02/T04 use isolated `forward_to` sinks because server personal
+rules have no `reply` action; vacation `send()` is modeled separately.
+The same suite asserts exact predicate fragments in
+`sql/reducers/rule_engine_or.sql`, `rule_apply_action.sql`,
+`deliver_internal.sql`, `rule_personal_crud.sql`, `rule_config_create.sql` and
+`rule_config_update.sql`, plus the V001 `rules_run_on_check` and
+`rule_applications` unique key.
+
+Client-only capability inventory: `input::RUN_ON_VALUES`, `server_executes` and
+`client_executes` classify every persisted `run_on`. Reducers persist `client`
+unchanged, personal list returns it, and server delivery explicitly filters
+`run_on IN ('server','both')`. The offline inventory oracle models a preflight
+that surfaces client-only rules with a `run_on=client` reason and marks the
+batch incomplete instead of silently dropping them; no production migration
+preflight or client engine is wired or verified here.
+
+Scope: these tests prove Rust oracle behavior and SQL source shape only. They
+do not execute PL/pgSQL, PostgreSQL 17 transactions, real SMTP/outbound sending
+or migration tools; those remain in Linux + PostgreSQL 17 CI lanes
+(`rule_engine_or.pg`, `rule_engine.pg`, `deliver_rules.pg`,
+`auto_reply_internal_external.pg`, `rule_applications.pg`,
+`rule_personal_and_template_crud.pg`). No migration or DDL is added by this
+offline slice; merged V011 remains the only migration.
