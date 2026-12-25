@@ -531,8 +531,9 @@ impl PresentationDocument {
         let xml = part_text(&entries, &slide_state.part)
             .map_err(to_integrity)?
             .to_owned();
-        let updated = transition::splice_slide_transition(&xml, transition, allow_overwrite_unknown)
-            .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        let updated =
+            transition::splice_slide_transition(&xml, transition, allow_overwrite_unknown)
+                .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
         if updated == xml {
             return Ok(());
         }
@@ -590,7 +591,10 @@ impl PresentationDocument {
                 ) => old == new,
                 _ => false,
             };
-            if slide_state.transition.as_ref().is_some_and(SlideTransition::is_unknown)
+            if slide_state
+                .transition
+                .as_ref()
+                .is_some_and(SlideTransition::is_unknown)
                 && !same_unknown
             {
                 return Err(EditError::InvalidEdit(format!(

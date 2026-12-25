@@ -92,6 +92,7 @@ mod ooxml;
 mod slide;
 mod slideshow;
 mod transition;
+mod transition_render;
 
 #[cfg(test)]
 mod proptest_test;
@@ -115,16 +116,21 @@ pub use objects::{
     UnsupportedEmbedded, CONNECTOR_SITE_COUNT, FIRST_OBJECT_ID, MAX_GROUP_DEPTH, MAX_TABLE_CELLS,
 };
 pub use slideshow::{
-    ActiveSoundState, AudienceContent, AudienceDisplay, AudienceFrame, AudienceSlide,
-    DisplayEvent, DisplayId, DisplayTopology, ExitReason, FocusRestoration, FocusTarget,
-    KeyboardCommand, OutputLayout, PresentationKey, PresenterDisplay, PresenterFrame,
-    PresenterMetadata, PresenterTimer, ShieldReason, SlidePreview, SlideshowController,
-    SlideshowDeck, SlideshowError, SlideshowPhase, SlideshowSlide, SlideshowTransition,
-    SpeakerNotes, TransitionAudioCue, TransitionCancelReason, TransitionEvent, TransitionLayerKind,
-    TransitionPlaybackMode, TransitionPlaybackState, TransitionPlaybackStatus, TransitionTimeline,
+    ActiveSoundState, AudienceContent, AudienceDisplay, AudienceFrame, AudienceSlide, DisplayEvent,
+    DisplayId, DisplayTopology, ExitReason, FocusRestoration, FocusTarget, KeyboardCommand,
+    OutputLayout, PresentationKey, PresenterDisplay, PresenterFrame, PresenterMetadata,
+    PresenterTimer, ShieldReason, SlidePreview, SlideshowController, SlideshowDeck, SlideshowError,
+    SlideshowPhase, SlideshowSlide, SlideshowTransition, SpeakerNotes, TransitionAudioCue,
+    TransitionCancelReason, TransitionEvent, TransitionLayerKind, TransitionPlaybackMode,
+    TransitionPlaybackState, TransitionPlaybackStatus, TransitionTimeline,
 };
 pub use transition::{
-    CardinalDirection, EightDirection, OrdinalDirection, RevealDirection, SlideTransition,
-    SoundAction, SplitDirection, TransitionEffect, TransitionError, TransitionOrientation,
-    TransitionSpeed, DEFAULT_WHEEL_SPOKES, MAX_ADVANCE_AFTER_MS, MAX_TRANSITION_DURATION_MS,
+    basic_transition_variant_catalog, CardinalDirection, EightDirection, OrdinalDirection,
+    RevealDirection, SlideTransition, SoundAction, SplitDirection, TransitionEffect,
+    TransitionError, TransitionOrientation, TransitionSpeed, TransitionVariantDescriptor,
+    DEFAULT_WHEEL_SPOKES, MAX_ADVANCE_AFTER_MS, MAX_TRANSITION_DURATION_MS,
+};
+pub use transition_render::{
+    clamp_progress, evaluate_transition_frame, evaluate_transition_keyframes, NormalizedRect,
+    SlideLayerFrame, TransitionFrameDescriptor,
 };

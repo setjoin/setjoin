@@ -10,6 +10,7 @@ mod placeholders;
 mod read_only;
 mod slice;
 mod slideshow;
+mod transition_variants;
 mod transitions;
 mod undo_redo;
 

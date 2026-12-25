@@ -53,7 +53,8 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::model::{PresentationSnapshot, SlideId};
-use crate::transition::{SlideTransition, SoundAction};
+use crate::transition::{SlideTransition, SoundAction, TransitionEffect};
+use crate::transition_render::{evaluate_transition_frame, TransitionFrameDescriptor};
 
 /// Whether the shared [`TransitionTimeline`] state machine is driving actual
 /// slideshow playback or a single-slide preview. Both paths run the exact same
@@ -245,6 +246,24 @@ impl TransitionTimeline {
         }
     }
 
+    /// Normalized playback progress in `[0.0, 1.0]` (`Idle` = `0.0`,
+    /// `Completed` = `1.0`).
+    pub fn progress_fraction(&self) -> f64 {
+        match &self.status {
+            TransitionPlaybackStatus::Idle => 0.0,
+            TransitionPlaybackStatus::Active {
+                progress_per_mille, ..
+            } => f64::from(*progress_per_mille) / 1_000.0,
+            TransitionPlaybackStatus::Completed { .. } => 1.0,
+        }
+    }
+
+    /// Read-only compositing descriptor for `effect` at the timeline's current
+    /// progress. Pure helper; never mutates playback or audio state.
+    pub fn frame_descriptor(&self, effect: &TransitionEffect) -> TransitionFrameDescriptor {
+        evaluate_transition_frame(effect, self.progress_fraction())
+    }
+
     /// Enter `slide_id` with its optional transition.
     ///
     /// Trigger order is strictly deterministic:
@@ -279,17 +298,17 @@ impl TransitionTimeline {
         }
 
         self.mode = mode;
-        let (effect_label, duration_ms, advance_on_click, advance_after_ms, sound) = match transition
-        {
-            Some(trans) => (
-                trans.effect.label(),
-                trans.effective_duration_ms(),
-                trans.advance_on_click,
-                trans.advance_after_ms,
-                &trans.sound,
-            ),
-            None => ("none", 0, true, None, &SoundAction::None),
-        };
+        let (effect_label, duration_ms, advance_on_click, advance_after_ms, sound) =
+            match transition {
+                Some(trans) => (
+                    trans.effect.label(),
+                    trans.effective_duration_ms(),
+                    trans.advance_on_click,
+                    trans.advance_after_ms,
+                    &trans.sound,
+                ),
+                None => ("none", 0, true, None, &SoundAction::None),
+            };
         self.advance_on_click = advance_on_click;
         self.advance_after_ms = advance_after_ms;
 
@@ -1530,6 +1549,23 @@ impl SlideshowController {
 
     pub fn transition_state(&self) -> TransitionPlaybackState {
         self.transition_timeline.state()
+    }
+
+    /// Read-only transition compositing descriptor for the active slide at the
+    /// current timeline progress. Returns `None` while idle.
+    ///
+    /// Pure helper: never mutates session state and cannot carry speaker notes.
+    pub fn current_transition_frame(&self) -> Option<TransitionFrameDescriptor> {
+        if !self.is_presenting() {
+            return None;
+        }
+        let current = self.current?;
+        let slide = self.deck.slides.get(current)?;
+        let effect = slide
+            .transition
+            .as_ref()
+            .map_or(&TransitionEffect::None, |transition| &transition.effect);
+        Some(self.transition_timeline.frame_descriptor(effect))
     }
 
     /// Start a preview timeline for `index` using the exact same
