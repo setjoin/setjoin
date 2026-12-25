@@ -24,6 +24,10 @@ use crate::formula::{
 use crate::model::Workbook;
 use crate::recalc::CellLocation;
 use crate::spill::{SpillDiagnostic, SpillRange, MAX_SPILL_CELLS};
+use crate::table::{
+    parse_qualified_structured_ref, parse_unqualified_structured_ref_at, resolve_structured_ref,
+    StructuredRef,
+};
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
@@ -112,6 +116,8 @@ pub(crate) enum Expr {
         row: u32,
         column: u32,
     },
+    /// Structured table reference (`Table1[Amount]`, `[@Qty]`, etc.).
+    StructuredRef(StructuredRef),
     /// Array literal (`{1,2;3,4}`), stored row-major.
     Array {
         rows: usize,
@@ -168,6 +174,7 @@ fn detach_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
         | Expr::Missing
         | Expr::Reference(_)
         | Expr::SpillRef { .. }
+        | Expr::StructuredRef(_)
         | Expr::Name(_) => {}
     }
 }
@@ -233,6 +240,7 @@ fn expr_depth(expr: &Expr) -> usize {
             | Expr::Missing
             | Expr::Reference(_)
             | Expr::SpillRef { .. }
+            | Expr::StructuredRef(_)
             | Expr::Name(_) => {}
         }
     }
@@ -497,6 +505,12 @@ impl<'a> Parser<'a> {
                 self.parse_reference_shape(Some(sheet))
             }
             '$' => self.parse_reference_shape(None),
+            '[' => {
+                let (sref, end) = parse_unqualified_structured_ref_at(self.formula, self.pos)
+                    .map_err(|error| error.to_string())?;
+                self.pos = end;
+                Ok(Expr::StructuredRef(sref))
+            }
             '0'..='9' | '.' => {
                 let run_end = crate::formula::identifier_run_end(self.formula, self.pos);
                 if self.formula.as_bytes().get(run_end) == Some(&b'!') {
@@ -529,6 +543,14 @@ impl<'a> Parser<'a> {
                     let name = self.formula[self.pos..run_end].to_owned();
                     self.pos = run_end + 1;
                     return self.parse_call(name);
+                }
+                if self.formula.as_bytes().get(run_end) == Some(&b'[') {
+                    let table_name = self.formula[self.pos..run_end].to_owned();
+                    let (sref, end) =
+                        parse_qualified_structured_ref(self.formula, &table_name, run_end)
+                            .map_err(|error| error.to_string())?;
+                    self.pos = end;
+                    return Ok(Expr::StructuredRef(sref));
                 }
                 let identifier = &self.formula[self.pos..run_end];
                 if identifier.eq_ignore_ascii_case("TRUE") {
@@ -1057,10 +1079,11 @@ fn type_rank(value: &Value) -> std::result::Result<u8, String> {
     }
 }
 
-/// Parsed workbook defined names keyed by their case-folded name. `None` means
-/// the name exists but its definition failed to parse and evaluates to
-/// `#VALUE!`.
-pub(crate) type ParsedNames = BTreeMap<String, Option<Expr>>;
+/// Parsed workbook and worksheet-scoped defined names keyed by
+/// `(local_sheet_id, case-folded name)`. `None` denotes workbook scope.
+/// `None` value means the name exists but its definition failed to parse and
+/// evaluates to `#VALUE!`.
+pub(crate) type ParsedNames = BTreeMap<(Option<usize>, String), Option<Expr>>;
 
 /// A cell formula's evaluated result overlay keyed by `(sheet index, address)`.
 pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
@@ -1175,7 +1198,7 @@ struct EvalContext<'a> {
     /// Set when an array/range operation overflows the worksheet boundary
     /// relative to `current_cell` before hitting `MAX_SPILL_CELLS`.
     boundary_overflow: Option<(u32, u32)>,
-    name_stack: Vec<String>,
+    name_stack: Vec<(Option<usize>, String)>,
     /// Memoized defined-name results keyed by calling sheet and lowercased
     /// name. Unqualified references inside a name resolve against the caller
     /// sheet, so the sheet is part of the key.
@@ -1331,6 +1354,7 @@ fn evaluate_expr(
             evaluate_implicit_intersect(value, ctx)
         }
         Expr::Name(name) => evaluate_name(name, sheet_index, ctx, depth),
+        Expr::StructuredRef(sref) => evaluate_structured_ref(sref, sheet_index, ctx),
         Expr::Unary { negate, operand } => {
             let value = evaluate_expr(operand, sheet_index, ctx, depth + 1);
             if ctx.truncated {
@@ -1535,10 +1559,16 @@ fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, dept
         }
     }
     let names = ctx.names;
-    let Some(definition) = names.get(&folded) else {
+    let local_key = (Some(sheet_index), folded.clone());
+    let global_key = (None, folded);
+    let (resolved_scope, definition) = if let Some(def) = names.get(&local_key) {
+        (local_key, def)
+    } else if let Some(def) = names.get(&global_key) {
+        (global_key, def)
+    } else {
         return Value::error(ERR_NAME);
     };
-    if ctx.name_stack.iter().any(|entry| entry == &folded) {
+    if ctx.name_stack.iter().any(|entry| entry == &resolved_scope) {
         ctx.cycle_hits = ctx.cycle_hits.saturating_add(1);
         return Value::error(ERR_CYCLE);
     }
@@ -1546,7 +1576,7 @@ fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, dept
         return Value::error(ERR_VALUE);
     };
     let hits_before = ctx.cycle_hits;
-    ctx.name_stack.push(folded);
+    ctx.name_stack.push(resolved_scope);
     let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
     ctx.name_stack.pop();
     if !ctx.truncated && ctx.cycle_hits == hits_before && !contains_cycle_error(&value) {
@@ -1560,6 +1590,29 @@ fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, dept
         }
     }
     value
+}
+
+fn evaluate_structured_ref(
+    sref: &StructuredRef,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Value {
+    let caller_cell = ctx.current_cell.map(|(_, addr)| addr);
+    let (target_sheet, start, end) =
+        match resolve_structured_ref(sref, &ctx.workbook.tables, sheet_index, caller_cell) {
+            Ok(resolved) => resolved,
+            Err(literal) => return Value::error(literal),
+        };
+    let reference = Reference {
+        sheet: None,
+        shape: RefShape::Cells {
+            start_row: start.row(),
+            start_column: start.column(),
+            end_row: end.row(),
+            end_column: end.column(),
+        },
+    };
+    evaluate_reference(&reference, target_sheet, ctx)
 }
 
 fn evaluate_reference(
@@ -2228,6 +2281,55 @@ fn evaluate_call(
                 return Value::error(ERR_VALUE);
             }
             return fallback.scalar().unwrap_or_else(Value::Error);
+        }
+        "SUBTOTAL" => {
+            if args.len() < 2 {
+                return malformed_arity_error(args, sheet_index, ctx, depth);
+            }
+            let code_val = evaluate_expr(&args[0], sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&code_val) {
+                return Value::error(ERR_CYCLE);
+            }
+            let code = match code_val.coerce_number() {
+                Ok(n) if n.is_finite() && n.fract() == 0.0 => n as i64,
+                Ok(_) => return Value::error(ERR_VALUE),
+                Err(lit) => return Value::Error(lit),
+            };
+            let (exclude_hidden, base_fn) = match code {
+                1 => (false, "AVERAGE"),
+                2 => (false, "COUNT"),
+                3 => (false, "COUNTA"),
+                4 => (false, "MAX"),
+                5 => (false, "MIN"),
+                9 => (false, "SUM"),
+                101 => (true, "AVERAGE"),
+                102 => (true, "COUNT"),
+                103 => (true, "COUNTA"),
+                104 => (true, "MAX"),
+                105 => (true, "MIN"),
+                109 => (true, "SUM"),
+                _ => return Value::error(ERR_VALUE),
+            };
+            let mut filtered_args = Vec::with_capacity(args.len() - 1);
+            for arg in &args[1..] {
+                let evaluated = evaluate_expr(arg, sheet_index, ctx, depth + 1);
+                if ctx.truncated {
+                    return Value::error(ERR_VALUE);
+                }
+                if contains_cycle_error(&evaluated) {
+                    return Value::error(ERR_CYCLE);
+                }
+                let val = if exclude_hidden {
+                    filter_hidden_rows_from_value(evaluated, ctx.workbook)
+                } else {
+                    evaluated
+                };
+                filtered_args.push(val);
+            }
+            return evaluate_function(base_fn, filtered_args, ctx);
         }
         "ISERROR" | "ISNA" => {
             if args.len() != 1 {
@@ -3118,25 +3220,261 @@ pub(crate) fn evaluate_for_spill_with_budget(
 }
 
 /// Build the parsed defined-name table from definitions already decoded from
-/// `<definedNames>`.
-pub(crate) fn parse_defined_name_expressions(definitions: &[(String, String)]) -> ParsedNames {
+/// `<definedNames>`, keyed by `(local_sheet_id, lowercased name)`.
+pub(crate) fn parse_defined_name_expressions(
+    definitions: &[(Option<usize>, String, String)],
+) -> ParsedNames {
     let mut parsed = ParsedNames::new();
-    for (name, formula) in definitions {
-        parsed.insert(name.to_lowercase(), parse_formula(formula).ok());
+    for (scope, name, formula) in definitions {
+        parsed.insert((*scope, name.to_lowercase()), parse_formula(formula).ok());
     }
     parsed
 }
 
+/// True when a preserved `<row ...>` start tag marks the row as hidden.
+fn row_is_hidden(open: &str) -> bool {
+    let lower = open.to_ascii_lowercase();
+    lower.contains("hidden=\"1\"")
+        || lower.contains("hidden=\"true\"")
+        || lower.contains("hidden='1'")
+        || lower.contains("hidden='true'")
+}
+
+/// Remove values originating on hidden rows for `SUBTOTAL(10x, ...)`.
+fn filter_hidden_rows_from_value(value: Value, workbook: &Workbook) -> Value {
+    match value {
+        Value::RangeRef { items, origin } => {
+            let Some(sheet) = workbook.sheet(origin.sheet) else {
+                return Value::RangeRef { items, origin };
+            };
+            let row_count = origin.row_end.saturating_sub(origin.row_start) + 1;
+            let col_count = origin.column_end.saturating_sub(origin.column_start) + 1;
+            let dense_len = (row_count as usize).saturating_mul(col_count as usize);
+            if items.len() == dense_len {
+                let cols = col_count as usize;
+                let mut kept = Vec::with_capacity(items.len());
+                for (idx, item) in items.into_iter().enumerate() {
+                    let row_num = origin.row_start + (idx / cols) as u32;
+                    let hidden = sheet
+                        .rows
+                        .get(&row_num)
+                        .is_some_and(|r| row_is_hidden(&r.open));
+                    if !hidden {
+                        kept.push(item);
+                    }
+                }
+                return Value::Range(kept);
+            }
+            // Sparse range: walk matching row/cell coordinates in exact order.
+            let mut kept = Vec::with_capacity(items.len());
+            let mut iter = items.into_iter();
+            for (_row_num, row) in sheet.rows.range(origin.row_start..=origin.row_end) {
+                let hidden = row_is_hidden(&row.open);
+                for _ in row.cells.range(origin.column_start..=origin.column_end) {
+                    if let Some(item) = iter.next() {
+                        if !hidden {
+                            kept.push(item);
+                        }
+                    }
+                }
+            }
+            // Preserve any remaining spilled items appended after authored cells.
+            kept.extend(iter);
+            Value::Range(kept)
+        }
+        other => other,
+    }
+}
+
+/// True when `workbook` has valid, up-to-date calculated caches and spill state.
+fn is_clean_calc_state(workbook: &Workbook) -> bool {
+    workbook.calc.has_calculated
+        && workbook.calc.dirty_cells.is_empty()
+        && workbook.calc.dirty_names.is_empty()
+        && workbook.calc.dirty_tables.is_empty()
+        && !workbook.calc.dirty_all
+}
+
+/// Build an overlay seeded with valid calculated caches AND live spilled ghost
+/// values. Only called after ensuring `is_clean_calc_state(workbook)`.
+fn build_effective_overlay(workbook: &Workbook) -> ResultOverlay {
+    let mut overlay = ResultOverlay::new();
+    if is_clean_calc_state(workbook) {
+        for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+            for (addr, cell) in sheet.cells() {
+                if cell.formula.is_some() {
+                    if let Some(cached) = &cell.cached {
+                        overlay.insert((sheet_index, addr), cached.clone());
+                    }
+                }
+            }
+        }
+        for (&key, value) in &workbook.calc.spill.ghost_values {
+            overlay.insert(key, value.clone());
+        }
+    }
+    overlay
+}
+
+/// Ensure a clean workbook view for CF/DV evaluation without trusting stale `<v>` caches.
+pub(crate) fn fresh_eval_workbook(
+    workbook: &Workbook,
+) -> crate::error::Result<std::borrow::Cow<'_, Workbook>> {
+    if is_clean_calc_state(workbook) {
+        return Ok(std::borrow::Cow::Borrowed(workbook));
+    }
+    let has_formulas = workbook
+        .sheets
+        .iter()
+        .any(|sheet| sheet.cells().any(|(_, c)| c.formula.is_some()));
+    if !has_formulas {
+        return Ok(std::borrow::Cow::Borrowed(workbook));
+    }
+    let mut clone = workbook.clone_without_undo();
+    crate::recalc::recalculate(&mut clone, crate::recalc::RecalcMode::Full)?;
+    Ok(std::borrow::Cow::Owned(clone))
+}
+
+/// Evaluate a standalone formula/expression against a workbook (used by data
+/// validation and conditional formatting). Never trusts uncalculated `<v>` caches.
+pub(crate) fn evaluate_formula_text(
+    workbook: &Workbook,
+    sheet_index: usize,
+    current_cell: Option<CellAddr>,
+    formula: &str,
+) -> crate::error::Result<CellValue> {
+    let expr = match parse_formula(formula) {
+        Ok(expr) => expr,
+        Err(_) => return Ok(CellValue::Error(ERR_VALUE.to_owned())),
+    };
+    let effective = fresh_eval_workbook(workbook)?;
+    let wb = effective.as_ref();
+    let defs: Vec<(Option<usize>, String, String)> =
+        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
+            .into_iter()
+            .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
+            .collect();
+    let names = parse_defined_name_expressions(&defs);
+    let overlay = build_effective_overlay(wb);
+    let mut budget = EvalBudget::with_limits(
+        EVAL_WORK_BUDGET,
+        MAX_EVAL_VALUE_ELEMENTS,
+        MAX_NAME_CACHE_BYTES,
+    );
+    let mut ctx = EvalContext {
+        workbook: wb,
+        names: &names,
+        overlay: &overlay,
+        spill_ranges: &wb.calc.spill.ranges,
+        blocked_spills: &wb.calc.spill.blocked,
+        current_cell: current_cell.map(|addr| (sheet_index, addr)),
+        boundary_overflow: None,
+        name_stack: Vec::new(),
+        name_cache: BTreeMap::new(),
+        budget: &mut budget,
+        truncated: false,
+        cycle_hits: 0,
+    };
+    let value = evaluate_expr(&expr, sheet_index, &mut ctx, 0);
+    if ctx.truncated {
+        return Err(crate::error::Error::LimitExceeded(
+            "validation/formatting formula exceeded evaluation budget".to_owned(),
+        ));
+    }
+    Ok(finalize_value(value))
+}
+
+/// Resolve a data-validation list source expression (range, defined name or
+/// structured table reference) to display strings.
+pub(crate) fn evaluate_list_source(
+    workbook: &Workbook,
+    sheet_index: usize,
+    current_cell: Option<CellAddr>,
+    formula: &str,
+) -> crate::error::Result<Vec<String>> {
+    let expr = match parse_formula(formula) {
+        Ok(expr) => expr,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let effective = fresh_eval_workbook(workbook)?;
+    let wb = effective.as_ref();
+    let defs: Vec<(Option<usize>, String, String)> =
+        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
+            .into_iter()
+            .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
+            .collect();
+    let names = parse_defined_name_expressions(&defs);
+    let overlay = build_effective_overlay(wb);
+    let mut budget = EvalBudget::with_limits(
+        EVAL_WORK_BUDGET,
+        MAX_EVAL_VALUE_ELEMENTS,
+        MAX_NAME_CACHE_BYTES,
+    );
+    let mut ctx = EvalContext {
+        workbook: wb,
+        names: &names,
+        overlay: &overlay,
+        spill_ranges: &wb.calc.spill.ranges,
+        blocked_spills: &wb.calc.spill.blocked,
+        current_cell: current_cell.map(|addr| (sheet_index, addr)),
+        boundary_overflow: None,
+        name_stack: Vec::new(),
+        name_cache: BTreeMap::new(),
+        budget: &mut budget,
+        truncated: false,
+        cycle_hits: 0,
+    };
+    let value = evaluate_expr(&expr, sheet_index, &mut ctx, 0);
+    if ctx.truncated {
+        return Err(crate::error::Error::LimitExceeded(
+            "data validation list source exceeded evaluation budget".to_owned(),
+        ));
+    }
+    let mut items = Vec::new();
+    let push_scalar = |v: Value, out: &mut Vec<String>| {
+        if matches!(v, Value::Empty) {
+            return;
+        }
+        match finalize_value(v) {
+            CellValue::Empty => {}
+            CellValue::Text(s) => out.push(s),
+            CellValue::Number(n) => out.push(format_number(n)),
+            CellValue::Date(d) => out.push(format_number(d.serial())),
+            CellValue::Boolean(b) => out.push(if b { "TRUE" } else { "FALSE" }.to_owned()),
+            CellValue::Error(e) => out.push(e),
+        }
+    };
+    match value {
+        Value::Range(values) | Value::RangeRef { items: values, .. } => {
+            for item in values {
+                push_scalar(item, &mut items);
+            }
+        }
+        Value::Array { values, .. } => {
+            for item in values {
+                push_scalar(item, &mut items);
+            }
+        }
+        Value::Reference(inner) => push_scalar(*inner, &mut items),
+        other => push_scalar(other, &mut items),
+    }
+    Ok(items)
+}
+
 /// Parse and evaluate a standalone formula text in the context of a sheet.
 #[cfg(test)]
-pub(crate) fn evaluate_formula_text(
+pub(crate) fn evaluate_formula_text_test(
     formula: &str,
     sheet_index: usize,
     workbook: &Workbook,
     definitions: &[(String, String)],
 ) -> CellValue {
+    let scoped: Vec<(Option<usize>, String, String)> = definitions
+        .iter()
+        .map(|(n, f)| (None, n.clone(), f.clone()))
+        .collect();
     let parsed = parse_formula(formula);
-    let names = parse_defined_name_expressions(definitions);
+    let names = parse_defined_name_expressions(&scoped);
     let overlay = ResultOverlay::new();
     match parsed {
         Ok(expr) => evaluate_to_cell_value(&expr, sheet_index, workbook, &names, &overlay),
@@ -3163,7 +3501,7 @@ mod tests {
             .into_iter()
             .map(|name| (name.name, name.formula))
             .collect::<Vec<_>>();
-        evaluate_formula_text(formula, sheet, workbook, &definitions)
+        evaluate_formula_text_test(formula, sheet, workbook, &definitions)
     }
 
     fn workbook() -> Workbook {
@@ -3526,7 +3864,7 @@ mod tests {
             "IFERROR(Loop,42)",
         ] {
             assert_eq!(
-                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                evaluate_formula_text_test(formula, 0, &workbook, &definitions),
                 CellValue::Error("#VALUE!".to_owned()),
                 "{formula}"
             );
@@ -3550,7 +3888,7 @@ mod tests {
             "IFERROR(ISBLANK(Loop,1),10)",
         ] {
             assert_eq!(
-                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                evaluate_formula_text_test(formula, 0, &workbook, &definitions),
                 CellValue::Error("#VALUE!".to_owned()),
                 "{formula}"
             );
@@ -3583,7 +3921,7 @@ mod tests {
             "IFERROR((1/0)+B1,10)",
         ] {
             assert_eq!(
-                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                evaluate_formula_text_test(formula, 0, &workbook, &definitions),
                 CellValue::Error("#VALUE!".to_owned()),
                 "{formula}"
             );
@@ -3646,23 +3984,27 @@ mod tests {
             "IFERROR(A,10)",
         ] {
             assert_eq!(
-                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                evaluate_formula_text_test(formula, 0, &workbook, &definitions),
                 CellValue::Error("#VALUE!".to_owned()),
                 "{formula}"
             );
         }
         assert_eq!(
-            evaluate_formula_text("IFERROR((1/0)+1,10)", 0, &workbook, &definitions),
+            evaluate_formula_text_test("IFERROR((1/0)+1,10)", 0, &workbook, &definitions),
             CellValue::Number(10.0)
         );
     }
 
     #[test]
     fn cyclic_sum_dag_short_circuits_without_exhausting_the_work_budget() {
-        let mut definitions = vec![("N_0".to_owned(), "N_0".to_owned())];
+        let mut definitions = vec![(None, "N_0".to_owned(), "N_0".to_owned())];
         for level in 1..=25 {
             let previous = format!("N_{}", level - 1);
-            definitions.push((format!("N_{level}"), format!("SUM({previous},{previous})")));
+            definitions.push((
+                None,
+                format!("N_{level}"),
+                format!("SUM({previous},{previous})"),
+            ));
         }
         let workbook = workbook();
         let names = parse_defined_name_expressions(&definitions);
@@ -3712,7 +4054,7 @@ mod tests {
             CellValue::Number(12.0)
         );
 
-        let name_definitions = vec![("Big".to_owned(), "A1:A4".to_owned())];
+        let name_definitions = vec![(None, "Big".to_owned(), "A1:A4".to_owned())];
         let named = parse_defined_name_expressions(&name_definitions);
         let formula = parse_formula("SUM(Big)").expect("named range formula");
         let mut exact = EvalBudget::with_value_limit(100_000, 8);
@@ -3746,14 +4088,14 @@ mod tests {
                 .set_cell_value(0, addr(&format!("A{row}")), CellValue::Text(text.clone()))
                 .expect("set text cell");
         }
-        let mut definitions = vec![("Base".to_owned(), "A1:A2".to_owned())];
+        let mut definitions = vec![(None, "Base".to_owned(), "A1:A2".to_owned())];
         for level in 1..=6 {
             let previous = if level == 1 {
                 "Base".to_owned()
             } else {
                 format!("Alias{}", level - 1)
             };
-            definitions.push((format!("Alias{level}"), previous));
+            definitions.push((None, format!("Alias{level}"), previous));
         }
         let names = parse_defined_name_expressions(&definitions);
         let formula = parse_formula("SUM(Alias6)").expect("formula");
@@ -3797,7 +4139,11 @@ mod tests {
     #[test]
     fn combined_formula_and_name_depth_marks_budget_truncated() {
         let workbook = workbook();
-        let definitions = vec![("DepthName".to_owned(), format!("{}1", "-".repeat(150)))];
+        let definitions = vec![(
+            None,
+            "DepthName".to_owned(),
+            format!("{}1", "-".repeat(150)),
+        )];
         let names = parse_defined_name_expressions(&definitions);
         let overlay = ResultOverlay::new();
         let formula = parse_formula(&format!("={}DepthName", "-".repeat(150))).expect("formula");
@@ -4108,7 +4454,7 @@ mod tests {
 
         // Unparseable defined name and out-of-bounds sheet index fail cleanly.
         let mut names = ParsedNames::new();
-        names.insert("broken".to_owned(), None);
+        names.insert((None, "broken".to_owned()), None);
         let overlay = ResultOverlay::new();
         let broken = parse_formula("broken").expect("parse name ref");
         assert_eq!(

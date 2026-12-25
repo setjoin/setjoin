@@ -269,10 +269,10 @@ fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
         &replace_part_text(&base, "xl/workbook.xml", |xml| {
             xml.replace(
                 "<calcPr",
-                "<definedNames><definedName name=\"x\" localSheetId=\"0\">First!$A$1</definedName></definedNames><calcPr",
+                "<definedNames><definedName name=\"x\" localSheetId=\"0\" xmlns:q=\"urn:q\" q:bad=\"1\">First!$A$1</definedName></definedNames><calcPr",
             )
         }),
-        "sheet-scoped defined name",
+        "namespaced definedName attribute",
     );
     assert_unsupported(
         &replace_part_text(&base, "xl/workbook.xml", |xml| {
@@ -302,10 +302,10 @@ fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
         &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {
             xml.replace(
                 "</sheetData>",
-                "</sheetData><conditionalFormatting sqref=\"A1\"><cfRule type=\"expression\" priority=\"1\"><formula>1</formula></cfRule></conditionalFormatting>",
+                "</sheetData><conditionalFormatting sqref=\"A1\"><cfRule type=\"colorScale\" priority=\"1\"/></conditionalFormatting>",
             )
         }),
-        "conditional formatting",
+        "unsupported cfRule type",
     );
     assert_unsupported(
         &replace_part_text(&base, "xl/worksheets/sheet1.xml", |xml| {

@@ -6,17 +6,20 @@ use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 
 use super::{
-    is_canonical_worksheet_part, is_theme_part, APP_PART, CONTENT_TYPES_PART, CONTENT_TYPE_APP,
-    CONTENT_TYPE_CORE, CONTENT_TYPE_SHARED_STRINGS, CONTENT_TYPE_STYLES, CONTENT_TYPE_THEME,
-    CONTENT_TYPE_WORKBOOK, CONTENT_TYPE_WORKSHEET, CORE_PART, REL_TYPE_CORE_PROPERTIES,
-    REL_TYPE_EXTENDED_PROPERTIES, REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SHARED_STRINGS,
-    REL_TYPE_STYLES, REL_TYPE_THEME, REL_TYPE_WORKSHEET, ROOT_RELS_PART, SHARED_STRINGS_PART,
-    STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
+    is_canonical_worksheet_part, is_theme_part, sheet_rels_part, APP_PART, CONTENT_TYPES_PART,
+    CONTENT_TYPE_APP, CONTENT_TYPE_CORE, CONTENT_TYPE_SHARED_STRINGS, CONTENT_TYPE_STYLES,
+    CONTENT_TYPE_TABLE, CONTENT_TYPE_THEME, CONTENT_TYPE_WORKBOOK, CONTENT_TYPE_WORKSHEET,
+    CORE_PART, REL_TYPE_CORE_PROPERTIES, REL_TYPE_EXTENDED_PROPERTIES, REL_TYPE_OFFICE_DOCUMENT,
+    REL_TYPE_SHARED_STRINGS, REL_TYPE_STYLES, REL_TYPE_TABLE, REL_TYPE_THEME, REL_TYPE_WORKSHEET,
+    ROOT_RELS_PART, SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::conditional_format::{serialize_conditional_formatting, ConditionalFormatRule};
 use crate::error::{Error, Result};
 use crate::formula::{scan_sheet_references, sheet_names_equal};
 use crate::model::{Cell, Row, Sheet, Workbook, MAX_FORMULA_CHARS};
+use crate::table::{serialize_table_xml, validate_tables, TableDef};
+use crate::validation::{serialize_data_validations, DataValidationRule};
 use crate::value::{is_xml_safe_text, validate_text, CellValue};
 use crate::xml::{
     escape_attr, escape_text, set_attr, CONTENT_TYPES_NS, MAIN_NS, OFFICE_REL_NS, REL_NS,
@@ -215,16 +218,20 @@ fn write_sheet(
     shared_index: &BTreeMap<String, usize>,
     write_caches: bool,
     array_refs: &BTreeMap<CellAddr, String>,
+    validations: &[DataValidationRule],
+    cf_rules: &[ConditionalFormatRule],
+    table_rel_ids: &[&str],
 ) -> Result<String> {
     let mut out = String::with_capacity(1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    let root_attrs = ensure_root_attrs(&sheet.layout.root_attrs, false);
+    let root_attrs = ensure_root_attrs(&sheet.layout.root_attrs, !table_rel_ids.is_empty());
     out.push_str("<worksheet");
     out.push_str(&attr_list(&root_attrs));
     out.push('>');
 
     // Schema order: sheetPr, dimension, sheetViews, sheetFormatPr, cols,
-    // sheetData, mergeCells, printOptions, pageMargins, pageSetup, headerFooter.
+    // sheetData, mergeCells, conditionalFormatting, dataValidations,
+    // printOptions, pageMargins, pageSetup, headerFooter, tableParts.
     for (name, xml) in &sheet.layout.before_data {
         if name == "sheetPr" {
             out.push_str(xml);
@@ -263,11 +270,50 @@ fn write_sheet(
         }
         out.push_str("</sheetData>");
     }
-    for (_, xml) in &sheet.layout.after_data {
-        out.push_str(xml);
+    for (name, xml) in &sheet.layout.after_data {
+        if name == "mergeCells" {
+            out.push_str(xml);
+        }
+    }
+    if !cf_rules.is_empty() {
+        out.push_str(&serialize_conditional_formatting(cf_rules));
+    }
+    if let Some(dv_xml) = serialize_data_validations(validations) {
+        out.push_str(&dv_xml);
+    }
+    for (name, xml) in &sheet.layout.after_data {
+        if name != "mergeCells" {
+            out.push_str(xml);
+        }
+    }
+    if !table_rel_ids.is_empty() {
+        out.push_str(&format!("<tableParts count=\"{}\">", table_rel_ids.len()));
+        for rid in table_rel_ids {
+            out.push_str(&format!("<tablePart r:id=\"{}\"/>", escape_attr(rid)));
+        }
+        out.push_str("</tableParts>");
     }
     out.push_str("</worksheet>");
     Ok(out)
+}
+
+fn write_sheet_rels(tables: &[&TableDef]) -> String {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+    out.push_str(&format!("<Relationships xmlns=\"{REL_NS}\">"));
+    for table in tables {
+        let file = table
+            .part
+            .strip_prefix("xl/")
+            .unwrap_or(table.part.as_str());
+        out.push_str(&format!(
+            "<Relationship Id=\"{}\" Type=\"{REL_TYPE_TABLE}\" Target=\"../{}\"/>",
+            escape_attr(&table.rel_id),
+            escape_attr(file)
+        ));
+    }
+    out.push_str("</Relationships>");
+    out
 }
 
 fn write_shared_strings(strings: &[String], occurrences: usize) -> String {
@@ -465,6 +511,12 @@ fn write_content_types(workbook: &Workbook) -> String {
             escape_attr(path)
         ));
     }
+    for table in &workbook.tables {
+        out.push_str(&format!(
+            "<Override PartName=\"/{}\" ContentType=\"{CONTENT_TYPE_TABLE}\"/>",
+            escape_attr(&table.part)
+        ));
+    }
     if workbook.extras.iter().any(|part| part.name == CORE_PART) {
         out.push_str(&format!(
             "<Override PartName=\"/{CORE_PART}\" ContentType=\"{CONTENT_TYPE_CORE}\"/>"
@@ -485,6 +537,7 @@ fn validate_workbook(workbook: &Workbook) -> Result<()> {
             "a workbook must contain at least one worksheet".to_owned(),
         ));
     }
+    validate_tables(&workbook.tables, workbook.sheets.len())?;
     if workbook.active >= workbook.sheets.len() {
         return Err(Error::Conflict(format!(
             "active sheet index {} is outside 0..{}",
@@ -700,7 +753,30 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         }
     }
 
-    let styles_xml = workbook.styles.render()?;
+    // Register any non-empty conditional-formatting differential styles in `<dxfs>`
+    // without touching styles.xml when no CF styling is present.
+    let mut styles_with_dxfs: Option<crate::styles::StyleTable> = None;
+    let mut resolved_cf_by_sheet: Vec<Vec<ConditionalFormatRule>> =
+        Vec::with_capacity(workbook.conditional_formats.len());
+    for rules in &workbook.conditional_formats {
+        let mut out_rules = rules.clone();
+        for rule in &mut out_rules {
+            let has_style = rule.style.bold.is_some()
+                || rule.style.italic.is_some()
+                || rule.style.font_color.is_some()
+                || rule.style.fill_color.is_some()
+                || rule.style.number_format.is_some();
+            if has_style && rule.dxf_id.is_none() {
+                let st = styles_with_dxfs.get_or_insert_with(|| workbook.styles.clone());
+                rule.dxf_id = Some(st.register_dxf(&rule.style)?);
+            }
+        }
+        resolved_cf_by_sheet.push(out_rules);
+    }
+    let styles_xml = match &styles_with_dxfs {
+        Some(st) => st.render()?,
+        None => workbook.styles.render()?,
+    };
     let shared_xml = write_shared_strings(&shared, occurrences);
     let workbook_xml = write_workbook_xml(workbook)?;
     let workbook_rels = write_workbook_rels(workbook)?;
@@ -709,6 +785,7 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     let root_rels = write_root_rels(has_core, has_app);
     let content_types = write_content_types(workbook);
     let mut sheet_xml: Vec<(String, String)> = Vec::new();
+    let mut sheet_rels_xml: Vec<(String, String)> = Vec::new();
     for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
         let mut array_refs: BTreeMap<CellAddr, String> = BTreeMap::new();
         // Explicit array-formula anchors preserve `t="array"` metadata (and
@@ -737,10 +814,41 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
                 }
             }
         }
+        let sheet_tables: Vec<&TableDef> = workbook
+            .tables
+            .iter()
+            .filter(|table| table.sheet_index == sheet_index)
+            .collect();
+        let table_rel_ids: Vec<&str> = sheet_tables
+            .iter()
+            .map(|table| table.rel_id.as_str())
+            .collect();
+        let validations = workbook
+            .data_validations
+            .get(sheet_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let cf_rules = resolved_cf_by_sheet
+            .get(sheet_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         sheet_xml.push((
             sheet.part.clone(),
-            write_sheet(sheet, &shared_index, write_caches, &array_refs)?,
+            write_sheet(
+                sheet,
+                &shared_index,
+                write_caches,
+                &array_refs,
+                validations,
+                cf_rules,
+                &table_rel_ids,
+            )?,
         ));
+        if !sheet_tables.is_empty() {
+            if let Some(rels_path) = sheet_rels_part(&sheet.part) {
+                sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables)));
+            }
+        }
     }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -755,6 +863,12 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     entries.push((SHARED_STRINGS_PART.to_owned(), shared_xml.into_bytes()));
     for (name, xml) in sheet_xml {
         entries.push((name, xml.into_bytes()));
+    }
+    for (name, xml) in sheet_rels_xml {
+        entries.push((name, xml.into_bytes()));
+    }
+    for table in &workbook.tables {
+        entries.push((table.part.clone(), serialize_table_xml(table).into_bytes()));
     }
 
     let options = SimpleFileOptions::DEFAULT

@@ -49,9 +49,11 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   non-anchor `ref` is refused as `Unsupported`, reversed/invalid `ref` as
   `Invalid`). Sheet qualifiers may be unquoted or quoted (with `''` escaping);
   quoted names may contain `!`. Single-cell spill references (`A1#`, `$A$1#`,
-  `Sheet1!A1#`, `'My Sheet'!A1#`) are supported; range spill syntax (`A1:B2#`,
-  `A:A#`, `1:1#`), 3D (`Sheet1:Sheet3!A1`), external (`[Book]Sheet!A1`),
-  structured (`Table1[Col]`) and references to missing sheets are refused.
+  `Sheet1!A1#`, `'My Sheet'!A1#`) and structured table references
+  (`Table1[Col]`, `[@Col]`, `[#Headers]`, `[#Data]`, `[#Totals]`, `[#All]`)
+  are supported; range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), 3D
+  (`Sheet1:Sheet3!A1`), external (`[Book]Sheet!A1`) and references to missing
+  sheets are refused.
   String literals and error literals are skipped by the reference scanner. A
   row/column insert or delete translates cell, range, single-cell spill
   (`A1#`), whole-row and whole-column references (anchors preserved) as
@@ -71,18 +73,19 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   without cell references are untouched. A defined name with an unqualified
   cell/range reference is sheet-relative in Excel and refuses grid edits
   (`Unsupported`); evaluation resolves such references against the sheet of
-  the formula that uses the name. Sheet-scoped names (`localSheetId`) are
-  refused at open and by the name API; names are never copied between sheets.
+  the formula that uses the name. Sheet-scoped names (`localSheetId`),
+  structured tables, data validation, and conditional formatting (with minimal
+  `<dxfs>`) are supported in the C05 profile below.
 - Preserved worksheet layout/row details: `sheetPr`, `dimension` (regenerated
   from explicit cells), `sheetViews`, `sheetFormatPr`, `cols`, `mergeCells`,
   `printOptions`, `pageMargins`, `pageSetup`, `headerFooter`, row attributes
   (except the derived `spans` hint) and root namespace declarations such as
   `mc:Ignorable`/`x14ac`. Row/column edits translate `mergeCells` ranges and
   column groups as described in the grid-edit section; all other layout
-  fragments stay verbatim. Unsupported worksheet children, worksheet
-  relationship parts, `sheetProtection`, autofilters, conditional formatting,
-  data validation, tables, drawings, comments, extensions and any dangling
-  `r:` attributes are refused.
+  fragments stay verbatim. Unsupported worksheet children, non-table worksheet
+  relationship parts, `sheetProtection`, worksheet-level autofilters outside
+  tables, drawings, comments, extensions and any dangling `r:` attributes are
+  refused.
 - Refused workbook features include protection, external references, pivot
   caches, macros/VBA, calculation chains, additional views, hidden sheets and
   unknown elements. `xl/calcChain.xml` is refused rather than dropped. Theme
@@ -801,6 +804,88 @@ Run the same crate commands listed under Verification.
   formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
   formulas and non-anchor `ref` ranges return `Error::Unsupported`.
 
+## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
+
+C05 adds pure workbook-level table, scope, validation, formatting-priority and
+undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
+
+- **Structured tables (`src/table.rs`):** `TableDef`, `TableColumn`,
+  `TotalsRowFunction` (`none`, `sum`, `average`, `count`, `countNums`, `min`,
+  `max`, `custom`), `StructuredRef`/`StructuredRefSpecifier`, and canonical
+  OOXML round-trip for `xl/tables/tableN.xml` (plus worksheet `<tableParts>`,
+  `xl/worksheets/_rels/sheetN.xml.rels`, and `[Content_Types].xml` overrides),
+  preserving `<autoFilter>` children and `<tableStyleInfo>`.
+  Supports `Table1[Col]`, `Table1[[#Headers],[Col]]`, `Table1[[#Data],[Col]]`,
+  `Table1[[#Totals],[Col]]`, `Table1[[#All],[Col1]:[Col2]]`, `Table1[#All]`,
+  `Table1[#Headers]`, `Table1[#Data]`, `Table1[#Totals]`, and unqualified
+  `[@Col]`, including dependency tracking (without cross-row memoization of
+  caller-cell-dependent expansions) and dynamic incremental recalculation.
+  Built-in totals emit `SUBTOTAL(101..109, ...)` so hidden/filtered rows are
+  excluded during evaluation. `append_table_row` refuses to absorb occupied
+  cells beneath a table without a totals row and validates empty/omitted cells
+  against `allow_blank = false` `Stop` rules, staging the full candidate row
+  (including `calculated_column_formula` cells) before evaluating cross-column
+  `CustomFormula` rules. `insert_rows` inside or directly
+  beneath the data region expand the table range, auto-filter range, totals
+  row position, and calculated column formulas cleanly; deleting data rows
+  shrinks the table, deleting the header alone fails closed (`Error::Conflict`),
+  and deleting the entire table removes it cleanly (references evaluate to
+  `#REF!`). External workbook references (`[Book.xlsx]Sheet1!A1`), R1C1-style
+  `R[1]C[1]`, malformed/overlapping/duplicate tables, and external table
+  relationships are rejected (`Error::Unsupported` / `Error::Invalid`).
+- **Scoped defined names (`src/names.rs`):** supports worksheet-scoped
+  (`localSheetId: Some(usize)`) alongside workbook-scoped (`None`) names
+  without collision (`ScopedDefinedName`, `all_defined_names`,
+  `sheet_defined_names`, `defined_name_in_scope`, `resolve_defined_name`,
+  `set_scoped_defined_name`, `remove_scoped_defined_name`). Lookup precedence
+  is caller worksheet local scope first, then workbook scope. `insert_sheet`,
+  `copy_sheet` (which clones source sheet DV/CF rules and local names),
+  `move_sheet`, `delete_sheet` (which refuses deletion when referenced by
+  remaining formulas/names so `to_bytes()` stays valid), grid edits,
+  `copy_cells`, and XLSX save/reopen preserve and update `localSheetId`
+  accurately; out-of-range or non-integer `localSheetId` values fail closed as
+  `Error::Invalid`.
+- **Data validation (`src/validation.rs`):** `Whole`, `Decimal`, `List`
+  (inline comma-separated or cell/range/name/table source), `Date`,
+  `TextLength`, `CustomFormula`, and `None` rules with `Stop`, `Warning`, and
+  `Information` styles (`add_data_validation`, `validate_cell_input`,
+  `set_cell_value_validated`). `Stop` rejects invalid writes without mutating
+  the cell; `Warning`/`Information` write and return structured diagnostics.
+  Rules round-trip via `<dataValidations>` (`allowBlank` defaults to `false`
+  per ECMA-376 §18.3.1.32, invalid booleans fail closed, `showErrorMessage`
+  round-trips), shift relative refs per candidate cell, and translate both
+  `sqref` and rule formulas on grid edits. Uncalculated `<v>` caches are never
+  trusted by DV or CF evaluation.
+- **Conditional formatting (`src/conditional_format.rs`, `src/styles.rs`):**
+  `CellIs`, `Expression`, `ContainsText`, `NotContainsText`, `BeginsWith`, and
+  `EndsWith` rules evaluated in ascending `(priority, id)` order with
+  `stop_if_true` halt and highest-priority-wins facet merging
+  (`evaluate_conditional_formatting`). Rules round-trip via
+  `<conditionalFormatting>` with bounded per-sheet rule and `sqref` limits,
+  minimal `<dxfs>` differential styling (`bold`, `italic`, `font_color`,
+  `fill_color`, `number_format`), relative ref shifting per candidate cell, and
+  formula/`sqref` translation on grid edits.
+- **Atomic Undo/Redo (`src/undo.rs`):** bounded snapshot history
+  (`MAX_UNDO_DEPTH = 64`) exposed via `save_undo_point`,
+  `with_undo_transaction` (automatic rollback of both workbook state and undo
+  history on `Err`), `undo`, `redo`, `can_undo`, `can_redo`, `undo_depth`,
+  `redo_depth`, and `clear_undo_history`. Snapshots revert/reapply cells,
+  styles, tables, validations, conditional formats, scoped names, and
+  calculation state atomically.
+
+**Unverified native Excel LTSC 2024 items for C05:**
+
+- Native Excel LTSC 2024 reopen and visual styling of generated
+  `xl/tables/tableN.xml`, `<autoFilter>`, `<dataValidations>`,
+  `<conditionalFormatting>` (differential `<dxfs>` styling beyond in-memory
+  `CfStyle` facets), and `localSheetId` defined names.
+- Excel's `SUBTOTAL(109, ...)` vs direct `SUM(Table[Col])` totals semantics
+  when auto-filter rows are hidden by a user in Excel UI.
+- Real Excel table auto-expansion on direct cell typing directly below a table
+  without a totals row (this engine expands deterministically on
+  `insert_rows` / `append_table_row` only so standalone summary formulas below
+  a table never accidentally self-reference).
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
@@ -823,13 +908,14 @@ Run the same crate commands listed under Verification.
   literal is never written.
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
-- Refused outside this slice: `shared`/`dataTable` formulas, sheet
-  rename/delete,
-  defined-name copying (sheet copy), sheet-scoped defined names, rich text,
-  comments, charts/drawings, tables/pivots, autofilters, data
-  validation/conditional formatting, protection, macros, external links,
+- Refused outside this slice: `shared`/`dataTable` formulas, sheet rename,
+  rich text, comments, charts/drawings, pivot tables, worksheet-level
+  autofilters outside tables, protection, macros, external links,
   `calcChain`, 1904 dates, custom XML/metadata parts, hidden sheets, templates
-  and non-canonical package layouts. Grid edits additionally refuse range spill
+  and non-canonical package layouts. (C05 adds structured tables with table
+  `autoFilter`, sheet-scoped defined names, `delete_sheet`, `copy_sheet`
+  rule/local-name cloning, data validation, and conditional formatting with
+  minimal `<dxfs>`.) Grid edits additionally refuse range spill
   syntax (`A1:B2#`, `A:A#`, `1:1#`) and R1C1-shaped references, ranges spanning
   different sheets on an edited sheet, defined names with unqualified
   cell/range references, `mergeCell` attributes beyond `ref`, and `<col>`

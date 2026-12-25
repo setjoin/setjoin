@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::address::CellAddr;
+use crate::conditional_format::{self, ConditionalFormatRule, EffectiveFormat};
 use crate::date::ExcelDate;
 use crate::error::{with_context, Error, Result};
 use crate::format::{is_date_format_code, CellFormat};
@@ -18,13 +19,16 @@ use crate::formula::{
 };
 use crate::grid::{self, FragmentRewrite, GridEdit};
 use crate::limits::Limits;
-use crate::names::{self, DefinedName};
+use crate::names::{self, DefinedName, ScopedDefinedName};
 use crate::recalc::{
-    self, remap_dirty_sheet_indices_for_move, shift_dirty_sheet_indices,
+    self, remap_dirty_sheet_indices_for_move, remove_dirty_sheet_index, shift_dirty_sheet_indices,
     transform_dirty_for_grid_edit, CalcState, RecalcMode, RecalcReport,
 };
 use crate::spill::{SpillDiagnostic, SpillRange};
 use crate::styles::StyleTable;
+use crate::table::{self, TableColumn, TableDef, TotalsRowFunction};
+use crate::undo::{UndoHistory, WorkbookSnapshot};
+use crate::validation::{self, DataValidationRule, ValidationResult};
 use crate::value::{is_xml_safe_text, CellValue};
 use crate::xml::{strip_attr_in_elements, MAIN_NS, OFFICE_REL_NS};
 
@@ -203,6 +207,14 @@ pub struct Workbook {
     pub(crate) full_calc_on_load: bool,
     /// Dependency-driven calculation state and pending dirty seeds.
     pub(crate) calc: CalcState,
+    /// Structured Excel tables (`xl/tables/tableN.xml`).
+    pub(crate) tables: Vec<TableDef>,
+    /// Data validation rules indexed by worksheet index.
+    pub(crate) data_validations: Vec<Vec<DataValidationRule>>,
+    /// Conditional formatting rules indexed by worksheet index.
+    pub(crate) conditional_formats: Vec<Vec<ConditionalFormatRule>>,
+    /// Bounded atomic Undo/Redo history (excluded from snapshots).
+    pub(crate) undo: UndoHistory,
 }
 
 impl Default for Workbook {
@@ -212,6 +224,13 @@ impl Default for Workbook {
 }
 
 impl Workbook {
+    /// Clone workbook state without copying undo/redo history snapshots.
+    pub(crate) fn clone_without_undo(&self) -> Self {
+        let mut copy = Workbook::blank();
+        WorkbookSnapshot::capture(self).restore(&mut copy);
+        copy
+    }
+
     /// Create a workbook with one empty sheet named `Sheet1`.
     pub fn new() -> Self {
         Self::from_one_sheet("Sheet1").unwrap_or_else(|_| Self::blank())
@@ -237,6 +256,10 @@ impl Workbook {
             drop_caches_on_save: true,
             full_calc_on_load: true,
             calc: CalcState::default(),
+            tables: Vec::new(),
+            data_validations: Vec::new(),
+            conditional_formats: Vec::new(),
+            undo: UndoHistory::default(),
         }
     }
 
@@ -255,6 +278,8 @@ impl Workbook {
                 after_data: Vec::new(),
             },
         });
+        workbook.data_validations.push(Vec::new());
+        workbook.conditional_formats.push(Vec::new());
         Ok(workbook)
     }
 
@@ -577,6 +602,12 @@ impl Workbook {
             },
         };
         self.sheets.insert(index, sheet);
+        self.ensure_sheet_rule_vecs();
+        self.data_validations.insert(index, Vec::new());
+        self.conditional_formats.insert(index, Vec::new());
+        table::shift_table_sheet_indices(&mut self.tables, index);
+        self.meta.defined_names =
+            names::shift_defined_name_scopes(self.meta.defined_names.as_deref(), index)?;
         shift_dirty_sheet_indices(&mut self.calc, index);
         if index <= self.active {
             self.active += 1;
@@ -692,7 +723,94 @@ impl Workbook {
             }
         }
         let insert_at = source + 1;
+        let cloned_dv = self
+            .data_validations
+            .get(source)
+            .cloned()
+            .unwrap_or_default();
+        let mut cloned_cf = self
+            .conditional_formats
+            .get(source)
+            .cloned()
+            .unwrap_or_default();
+        for rule in &mut cloned_cf {
+            match &mut rule.kind {
+                conditional_format::CfRuleKind::Expression { formula } => {
+                    if let Ok((rewritten, count)) =
+                        rewrite_sheet_references(formula, &source_name, &name)
+                    {
+                        if count > 0 {
+                            *formula = rewritten;
+                        }
+                    }
+                }
+                conditional_format::CfRuleKind::CellIs { formulas, .. } => {
+                    for formula in formulas {
+                        if let Ok((rewritten, count)) =
+                            rewrite_sheet_references(formula, &source_name, &name)
+                        {
+                            if count > 0 {
+                                *formula = rewritten;
+                            }
+                        }
+                    }
+                }
+                conditional_format::CfRuleKind::ContainsText { .. }
+                | conditional_format::CfRuleKind::NotContainsText { .. }
+                | conditional_format::CfRuleKind::BeginsWith { .. }
+                | conditional_format::CfRuleKind::EndsWith { .. } => {}
+            }
+        }
+        let mut cloned_dv = cloned_dv;
+        for rule in &mut cloned_dv {
+            if let Some(formula) = &mut rule.formula1 {
+                if let Ok((rewritten, count)) =
+                    rewrite_sheet_references(formula, &source_name, &name)
+                {
+                    if count > 0 {
+                        *formula = rewritten;
+                    }
+                }
+            }
+            if let Some(formula) = &mut rule.formula2 {
+                if let Ok((rewritten, count)) =
+                    rewrite_sheet_references(formula, &source_name, &name)
+                {
+                    if count > 0 {
+                        *formula = rewritten;
+                    }
+                }
+            }
+        }
         self.sheets.insert(insert_at, copy);
+        self.ensure_sheet_rule_vecs();
+        self.data_validations.insert(insert_at, cloned_dv);
+        self.conditional_formats.insert(insert_at, cloned_cf);
+        table::shift_table_sheet_indices(&mut self.tables, insert_at);
+        let shifted_names =
+            names::shift_defined_name_scopes(self.meta.defined_names.as_deref(), insert_at)?;
+        let mut name_entries = names::parse_defined_names(shifted_names.as_deref())?;
+        let source_locals: Vec<names::DefinedNameEntry> = name_entries
+            .iter()
+            .filter(|entry| entry.local_sheet_id == Some(source))
+            .cloned()
+            .collect();
+        for mut local in source_locals {
+            if let Ok((rewritten, count)) =
+                rewrite_sheet_references(&local.formula, &source_name, &name)
+            {
+                if count > 0 {
+                    local.formula = rewritten;
+                }
+            }
+            local.local_sheet_id = Some(insert_at);
+            local.attrs.retain(|(k, _)| k != "localSheetId");
+            local
+                .attrs
+                .push(("localSheetId".to_owned(), insert_at.to_string()));
+            name_entries.push(local);
+        }
+        self.meta.defined_names = names::serialize_defined_names(&name_entries);
         shift_dirty_sheet_indices(&mut self.calc, insert_at);
         let source_array_anchors: Vec<(CellAddr, Option<CellAddr>)> = self
             .calc
@@ -734,6 +852,17 @@ impl Workbook {
         }
         let sheet = self.sheets.remove(from);
         self.sheets.insert(to, sheet);
+        self.ensure_sheet_rule_vecs();
+        let dv = self.data_validations.remove(from);
+        self.data_validations.insert(to, dv);
+        let cf = self.conditional_formats.remove(from);
+        self.conditional_formats.insert(to, cf);
+        table::remap_table_sheet_indices_for_move(&mut self.tables, from, to);
+        self.meta.defined_names = names::remap_defined_name_scopes_for_move(
+            self.meta.defined_names.as_deref(),
+            from,
+            to,
+        )?;
         remap_dirty_sheet_indices_for_move(&mut self.calc, from, to);
         let active = self.active;
         self.active = if active == from {
@@ -746,6 +875,154 @@ impl Workbook {
             active
         };
         Ok(to)
+    }
+
+    /// Delete worksheet `index`, updating `localSheetId` defined-name scopes,
+    /// removing tables/rules owned by the deleted sheet, and keeping at least
+    /// one worksheet in the workbook.
+    pub fn delete_sheet(&mut self, index: usize) -> Result<()> {
+        self.structure_edits_blocked()?;
+        self.ensure_sheet_index(index)?;
+        if self.sheets.len() <= 1 {
+            return Err(Error::Conflict(
+                "cannot delete the last worksheet in a workbook".to_owned(),
+            ));
+        }
+        let deleted_name = self.sheets[index].name.clone();
+        // Fail closed before deleting if any remaining worksheet formula or
+        // remaining defined name still references the deleted sheet, keeping
+        // `to_bytes()` guaranteed valid after `delete_sheet()`.
+        for (sheet_idx, sheet) in self.sheets.iter().enumerate() {
+            if sheet_idx == index {
+                continue;
+            }
+            for (addr, cell) in sheet.cells() {
+                if let Some(formula) = &cell.formula {
+                    if let Ok(refs) = scan_sheet_references(formula) {
+                        if refs
+                            .iter()
+                            .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                        {
+                            return Err(Error::Conflict(format!(
+                                "cannot delete worksheet {deleted_name:?}: referenced by sheet {:?} cell {addr}",
+                                sheet.name
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let (updated_names, removed_names) =
+            names::remove_defined_name_scope(self.meta.defined_names.as_deref(), index)?;
+        for entry in names::parse_defined_names(updated_names.as_deref())? {
+            if let Ok(refs) = scan_sheet_references(&entry.formula) {
+                if refs
+                    .iter()
+                    .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                {
+                    return Err(Error::Conflict(format!(
+                        "cannot delete worksheet {deleted_name:?}: referenced by defined name {:?}",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        // Refuse deletion if any remaining sheet's DV or CF rule formula references it.
+        for (sheet_idx, sheet) in self.sheets.iter().enumerate() {
+            if sheet_idx == index {
+                continue;
+            }
+            if let Some(rules) = self.data_validations.get(sheet_idx) {
+                for rule in rules {
+                    for formula in [&rule.formula1, &rule.formula2].into_iter().flatten() {
+                        if !validation::is_inline_list_literal(formula) {
+                            let body = formula.trim().trim_start_matches('=');
+                            if let Ok(refs) = scan_sheet_references(body) {
+                                if refs
+                                    .iter()
+                                    .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                                {
+                                    return Err(Error::Conflict(format!(
+                                        "cannot delete worksheet {deleted_name:?}: referenced by data validation on sheet {:?}",
+                                        sheet.name
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(rules) = self.conditional_formats.get(sheet_idx) {
+                for rule in rules {
+                    let formulas: Vec<&str> = match &rule.kind {
+                        conditional_format::CfRuleKind::Expression { formula } => {
+                            vec![formula.as_str()]
+                        }
+                        conditional_format::CfRuleKind::CellIs { formulas, .. } => {
+                            formulas.iter().map(String::as_str).collect()
+                        }
+                        conditional_format::CfRuleKind::ContainsText { .. }
+                        | conditional_format::CfRuleKind::NotContainsText { .. }
+                        | conditional_format::CfRuleKind::BeginsWith { .. }
+                        | conditional_format::CfRuleKind::EndsWith { .. } => Vec::new(),
+                    };
+                    for formula in formulas {
+                        let body = formula.trim().trim_start_matches('=');
+                        if let Ok(refs) = scan_sheet_references(body) {
+                            if refs
+                                .iter()
+                                .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                            {
+                                return Err(Error::Conflict(format!(
+                                    "cannot delete worksheet {deleted_name:?}: referenced by conditional format on sheet {:?}",
+                                    sheet.name
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.sheets.remove(index);
+        self.ensure_sheet_rule_vecs_len(self.sheets.len() + 1);
+        self.data_validations.remove(index);
+        self.conditional_formats.remove(index);
+        let removed_tables = table::remove_tables_for_sheet(&mut self.tables, index);
+        for table_name in removed_tables {
+            self.calc.mark_table(&table_name);
+        }
+        for name in removed_names {
+            self.calc.mark_name(&name);
+        }
+        self.meta.defined_names = updated_names;
+        remove_dirty_sheet_index(&mut self.calc, index);
+        if self.active >= self.sheets.len() {
+            self.active = self.sheets.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(())
+    }
+
+    fn ensure_sheet_rule_vecs(&mut self) {
+        let target = self.sheets.len().saturating_sub(1);
+        while self.data_validations.len() < target {
+            self.data_validations.push(Vec::new());
+        }
+        while self.conditional_formats.len() < target {
+            self.conditional_formats.push(Vec::new());
+        }
+    }
+
+    fn ensure_sheet_rule_vecs_len(&mut self, len: usize) {
+        while self.data_validations.len() < len {
+            self.data_validations.push(Vec::new());
+        }
+        while self.conditional_formats.len() < len {
+            self.conditional_formats.push(Vec::new());
+        }
     }
 
     /// Insert `count` empty rows before 1-based row `before_row` of
@@ -856,11 +1133,13 @@ impl Workbook {
     fn apply_grid_edit(&mut self, sheet_index: usize, edit: GridEdit) -> Result<()> {
         self.ensure_sheet_index(sheet_index)?;
         edit.validate()?;
-        // Work on a clone so any refusal (unsupported reference shape, grid
-        // overflow, untranslatable layout fragment) leaves the model untouched.
-        let mut candidate = self.clone();
+        // Work on a clone (without duplicating undo history) so any refusal
+        // leaves the model and undo stacks untouched.
+        let mut candidate = self.clone_without_undo();
         candidate.apply_grid_edit_inner(sheet_index, edit)?;
+        let saved_undo = std::mem::take(&mut self.undo);
         *self = candidate;
+        self.undo = saved_undo;
         Ok(())
     }
 
@@ -1051,10 +1330,85 @@ impl Workbook {
             }
         }
 
-        // Workbook-scoped defined names keep their order and attributes; only
-        // qualified references and string spans are rewritten.
+        // Structured tables, data validations and conditional formatting rules
+        // track the edited grid bounds atomically alongside cells and merges.
+        let expansion_bands: Vec<(u32, u32, u32, u32)> = match edit {
+            GridEdit::InsertRows { at, count } => self
+                .tables
+                .iter()
+                .filter(|t| t.sheet_index == sheet_index)
+                .filter_map(|t| {
+                    let expand_end = if t.totals_row_count > 0 {
+                        t.end.row()
+                    } else {
+                        t.end.row().saturating_add(1)
+                    };
+                    let data_end = t.data_end_row()?;
+                    if at > t.start.row() && at <= expand_end && at == data_end.saturating_add(1) {
+                        Some((data_end, t.start.column(), t.end.column(), count))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let dirty_tables = table::apply_grid_edit_to_tables(&mut self.tables, sheet_index, edit)?;
+        for table_name in dirty_tables {
+            self.calc.mark_table(&table_name);
+        }
+        // Translate DV/CF rules across all sheets: only the edited sheet updates
+        // `sqref` (and expands matching table data bands), while every sheet
+        // translates rule formulas referencing the edited sheet.
+        for (idx, rules) in self.data_validations.iter_mut().enumerate() {
+            let formula_sheet = sheet_names[idx].as_str();
+            let is_edited = idx == sheet_index;
+            validation::apply_grid_edit_to_validations(
+                rules,
+                formula_sheet,
+                &edited_name,
+                is_edited,
+                edit,
+            )?;
+            if is_edited {
+                for &(old_data_end, col_start, col_end, count) in &expansion_bands {
+                    expand_sqref_for_table_row(
+                        rules.iter_mut().map(|r| &mut r.sqref),
+                        old_data_end,
+                        col_start,
+                        col_end,
+                        count,
+                    );
+                }
+            }
+        }
+        for (idx, rules) in self.conditional_formats.iter_mut().enumerate() {
+            let formula_sheet = sheet_names[idx].as_str();
+            let is_edited = idx == sheet_index;
+            conditional_format::apply_grid_edit_to_cf(
+                rules,
+                formula_sheet,
+                &edited_name,
+                is_edited,
+                edit,
+            )?;
+            if is_edited {
+                for &(old_data_end, col_start, col_end, count) in &expansion_bands {
+                    expand_sqref_for_table_row(
+                        rules.iter_mut().map(|r| &mut r.sqref),
+                        old_data_end,
+                        col_start,
+                        col_end,
+                        count,
+                    );
+                }
+            }
+        }
+
+        // Workbook- and worksheet-scoped defined names keep their order and
+        // attributes; only references and string spans are rewritten.
         if let Some(raw) = self.meta.defined_names.clone() {
-            let rewritten = grid::rewrite_defined_names(&raw, &edited_name, edit)
+            let rewritten = grid::rewrite_defined_names(&raw, &sheet_names, &edited_name, edit)
                 .map_err(|error| with_context(error, "workbook defined names"))?;
             match rewritten {
                 FragmentRewrite::Unchanged => {}
@@ -1067,22 +1421,32 @@ impl Workbook {
             }
         }
         let names_after = names::parse_defined_names(self.meta.defined_names.as_deref())?;
-        let before_map: BTreeMap<String, String> = names_before
+        let before_map: BTreeMap<(Option<usize>, String), String> = names_before
             .into_iter()
-            .map(|entry| (entry.name.to_lowercase(), entry.formula))
+            .map(|entry| {
+                (
+                    (entry.local_sheet_id, entry.name.to_lowercase()),
+                    entry.formula,
+                )
+            })
             .collect();
-        let after_map: BTreeMap<String, String> = names_after
+        let after_map: BTreeMap<(Option<usize>, String), String> = names_after
             .into_iter()
-            .map(|entry| (entry.name.to_lowercase(), entry.formula))
+            .map(|entry| {
+                (
+                    (entry.local_sheet_id, entry.name.to_lowercase()),
+                    entry.formula,
+                )
+            })
             .collect();
-        for (name, formula) in &before_map {
-            if after_map.get(name) != Some(formula) {
-                self.calc.mark_name(name);
+        for (key, formula) in &before_map {
+            if after_map.get(key) != Some(formula) {
+                self.calc.mark_name(&key.1);
             }
         }
-        for name in after_map.keys() {
-            if !before_map.contains_key(name) {
-                self.calc.mark_name(name);
+        for key in after_map.keys() {
+            if !before_map.contains_key(key) {
+                self.calc.mark_name(&key.1);
             }
         }
         let affected = recalc::grid_edit_affected_seeds(self, sheet_index, edit)?;
@@ -1345,6 +1709,7 @@ impl Workbook {
         let clean = self.calc.has_calculated
             && self.calc.dirty_cells.is_empty()
             && self.calc.dirty_names.is_empty()
+            && self.calc.dirty_tables.is_empty()
             && !self.calc.dirty_all;
         if let Some(cell) = self.cell(sheet_index, addr) {
             if cell.formula.is_none() {
@@ -1371,7 +1736,7 @@ impl Workbook {
         if !has_formulas {
             return Ok(CellValue::Empty);
         }
-        let mut clone = self.clone();
+        let mut clone = self.clone_without_undo();
         recalc::recalculate(&mut clone, RecalcMode::Full)?;
         if let Some(ghost) = clone.calc.spill.ghost_values.get(&(sheet_index, addr)) {
             return Ok(ghost.clone());
@@ -1482,50 +1847,131 @@ impl Workbook {
         recalc::recalculate(self, RecalcMode::Incremental)
     }
 
+    /// Internal setter used by data-validation custom formula probing.
+    pub(crate) fn set_cell_value_unchecked(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        value: CellValue,
+    ) -> Result<()> {
+        self.set_cell_value(sheet_index, addr, value)
+    }
+
     /// Workbook-scoped defined names in authored order.
     pub fn defined_names(&self) -> Result<Vec<DefinedName>> {
         Ok(
             names::parse_defined_names(self.meta.defined_names.as_deref())?
                 .into_iter()
+                .filter(|entry| entry.local_sheet_id.is_none())
                 .map(DefinedName::from)
+                .collect(),
+        )
+    }
+
+    /// All workbook-scoped and worksheet-scoped defined names in authored order.
+    pub fn all_defined_names(&self) -> Result<Vec<ScopedDefinedName>> {
+        Ok(
+            names::parse_defined_names(self.meta.defined_names.as_deref())?
+                .into_iter()
+                .map(ScopedDefinedName::from)
+                .collect(),
+        )
+    }
+
+    /// Worksheet-scoped defined names owned by `sheet_index`.
+    pub fn sheet_defined_names(&self, sheet_index: usize) -> Result<Vec<ScopedDefinedName>> {
+        self.ensure_sheet_index(sheet_index)?;
+        Ok(
+            names::parse_defined_names(self.meta.defined_names.as_deref())?
+                .into_iter()
+                .filter(|entry| entry.local_sheet_id == Some(sheet_index))
+                .map(ScopedDefinedName::from)
                 .collect(),
         )
     }
 
     /// Formula text for a workbook-scoped defined name (case-insensitive).
     pub fn defined_name(&self, name: &str) -> Result<Option<String>> {
+        self.defined_name_in_scope(name, None)
+    }
+
+    /// Formula text for a defined name in one exact scope (`None` = workbook scope).
+    pub fn defined_name_in_scope(
+        &self,
+        name: &str,
+        local_sheet_id: Option<usize>,
+    ) -> Result<Option<String>> {
+        if let Some(sheet_index) = local_sheet_id {
+            self.ensure_sheet_index(sheet_index)?;
+        }
         let folded = name.to_lowercase();
         Ok(
             names::parse_defined_names(self.meta.defined_names.as_deref())?
                 .into_iter()
-                .find(|entry| entry.name.to_lowercase() == folded)
+                .find(|entry| {
+                    entry.local_sheet_id == local_sheet_id && entry.name.to_lowercase() == folded
+                })
                 .map(|entry| entry.formula),
         )
     }
 
+    /// Resolve a defined name using Excel scope precedence: caller worksheet's
+    /// local scope first, falling back to workbook scope.
+    pub fn resolve_defined_name(
+        &self,
+        name: &str,
+        caller_sheet_index: usize,
+    ) -> Result<Option<ScopedDefinedName>> {
+        self.ensure_sheet_index(caller_sheet_index)?;
+        let folded = name.to_lowercase();
+        let entries = names::parse_defined_names(self.meta.defined_names.as_deref())?;
+        if let Some(local) = entries.iter().find(|entry| {
+            entry.local_sheet_id == Some(caller_sheet_index) && entry.name.to_lowercase() == folded
+        }) {
+            return Ok(Some(ScopedDefinedName::from(local.clone())));
+        }
+        Ok(entries
+            .into_iter()
+            .find(|entry| entry.local_sheet_id.is_none() && entry.name.to_lowercase() == folded)
+            .map(ScopedDefinedName::from))
+    }
+
     /// Add or replace a workbook-scoped defined name.
-    ///
-    /// The name is validated against Excel's naming rules and the formula
-    /// checks sheet qualifiers against current worksheets. The change marks
-    /// dependent formulas dirty for incremental recalculation and requests a
-    /// full recalculation on the next save until recalculated.
     pub fn set_defined_name(&mut self, name: &str, formula: &str) -> Result<()> {
+        self.set_scoped_defined_name(name, formula, None)
+    }
+
+    /// Add or replace a workbook-scoped (`None`) or worksheet-scoped
+    /// (`Some(sheet_index)`) defined name without colliding across scopes.
+    pub fn set_scoped_defined_name(
+        &mut self,
+        name: &str,
+        formula: &str,
+        local_sheet_id: Option<usize>,
+    ) -> Result<()> {
+        if let Some(sheet_index) = local_sheet_id {
+            self.ensure_sheet_index(sheet_index)?;
+        }
         names::validate_defined_name(name)?;
         let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
         let normalized = names::validate_defined_name_formula(formula, &sheet_names)?;
         let mut entries = names::parse_defined_names(self.meta.defined_names.as_deref())?;
         let folded = name.to_lowercase();
-        let canonical = if let Some(entry) = entries
-            .iter_mut()
-            .find(|entry| entry.name.to_lowercase() == folded)
-        {
+        let canonical = if let Some(entry) = entries.iter_mut().find(|entry| {
+            entry.local_sheet_id == local_sheet_id && entry.name.to_lowercase() == folded
+        }) {
             entry.formula = normalized;
             entry.name.clone()
         } else {
+            let mut attrs = vec![("name".to_owned(), name.to_owned())];
+            if let Some(scope) = local_sheet_id {
+                attrs.push(("localSheetId".to_owned(), scope.to_string()));
+            }
             entries.push(names::DefinedNameEntry {
                 name: name.to_owned(),
                 formula: normalized,
-                attrs: vec![("name".to_owned(), name.to_owned())],
+                local_sheet_id,
+                attrs,
             });
             name.to_owned()
         };
@@ -1537,15 +1983,24 @@ impl Workbook {
     }
 
     /// Remove a workbook-scoped defined name (case-insensitive).
-    ///
-    /// Returns `true` when an entry was removed.
     pub fn remove_defined_name(&mut self, name: &str) -> Result<bool> {
+        self.remove_scoped_defined_name(name, None)
+    }
+
+    /// Remove a defined name from one exact scope (`None` = workbook scope).
+    pub fn remove_scoped_defined_name(
+        &mut self,
+        name: &str,
+        local_sheet_id: Option<usize>,
+    ) -> Result<bool> {
+        if let Some(sheet_index) = local_sheet_id {
+            self.ensure_sheet_index(sheet_index)?;
+        }
         let mut entries = names::parse_defined_names(self.meta.defined_names.as_deref())?;
         let folded = name.to_lowercase();
-        let Some(position) = entries
-            .iter()
-            .position(|entry| entry.name.to_lowercase() == folded)
-        else {
+        let Some(position) = entries.iter().position(|entry| {
+            entry.local_sheet_id == local_sheet_id && entry.name.to_lowercase() == folded
+        }) else {
             return Ok(false);
         };
         let removed = entries.remove(position);
@@ -1554,6 +2009,566 @@ impl Workbook {
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(true)
+    }
+
+    // ── Structured Tables (C05, #1077) ──────────────────────────────────
+
+    /// All structured tables defined in the workbook.
+    pub fn tables(&self) -> &[TableDef] {
+        &self.tables
+    }
+
+    /// Look up a structured table by name (case-insensitive).
+    pub fn table_by_name(&self, name: &str) -> Option<&TableDef> {
+        self.tables
+            .iter()
+            .find(|table| sheet_names_equal(&table.name, name))
+    }
+
+    /// Create a structured table on `sheet_index` spanning `start..=end`.
+    /// Column names default from header row cells when `header_row_count == 1`,
+    /// or `Column1`, `Column2`, ... when absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_table(
+        &mut self,
+        sheet_index: usize,
+        name: &str,
+        start: CellAddr,
+        end: CellAddr,
+        header_row_count: u32,
+        totals_row_count: u32,
+        auto_filter: bool,
+    ) -> Result<u32> {
+        self.ensure_sheet_index(sheet_index)?;
+        if start.row() > end.row() || start.column() > end.column() {
+            return Err(Error::Invalid(
+                "table range must not be reversed".to_owned(),
+            ));
+        }
+        let width = (end.column() - start.column() + 1) as usize;
+        let mut columns = Vec::with_capacity(width);
+        let mut used_names = std::collections::BTreeSet::new();
+        for offset in 0..width {
+            let col_num = start.column() + offset as u32;
+            let raw_name = if header_row_count > 0 {
+                self.cell(sheet_index, CellAddr::new(start.row(), col_num)?)
+                    .and_then(|cell| match &cell.value {
+                        CellValue::Text(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("Column{}", offset + 1))
+            } else {
+                format!("Column{}", offset + 1)
+            };
+            let mut col_name = raw_name.clone();
+            let mut suffix = 2u32;
+            while !used_names.insert(col_name.to_lowercase()) {
+                col_name = format!("{raw_name}{suffix}");
+                suffix += 1;
+            }
+            columns.push(TableColumn::new((offset + 1) as u32, col_name));
+        }
+        let used_ids: std::collections::BTreeSet<u32> = self.tables.iter().map(|t| t.id).collect();
+        let id = table::allocate_next_u32_id(&used_ids, "table")?;
+        let mut next_part = 1u32;
+        let used_parts: std::collections::BTreeSet<&str> =
+            self.tables.iter().map(|t| t.part.as_str()).collect();
+        let part = loop {
+            let candidate = format!("xl/tables/table{next_part}.xml");
+            if !used_parts.contains(candidate.as_str()) {
+                break candidate;
+            }
+            next_part += 1;
+        };
+        let used_rids: std::collections::BTreeSet<&str> = self
+            .tables
+            .iter()
+            .filter(|t| t.sheet_index == sheet_index)
+            .map(|t| t.rel_id.as_str())
+            .collect();
+        let mut rid_counter = 1u32;
+        let rel_id = loop {
+            let candidate = format!("rId{rid_counter}");
+            if !used_rids.contains(candidate.as_str()) {
+                break candidate;
+            }
+            rid_counter += 1;
+        };
+        let auto_filter_ref = if auto_filter {
+            let af_end_row = end.row().saturating_sub(totals_row_count).max(start.row());
+            Some((start, CellAddr::new(af_end_row, end.column())?))
+        } else {
+            None
+        };
+        let table = TableDef {
+            id,
+            name: name.to_owned(),
+            display_name: name.to_owned(),
+            sheet_index,
+            start,
+            end,
+            header_row_count,
+            totals_row_count,
+            auto_filter_ref,
+            auto_filter_inner_xml: None,
+            table_style_info_xml: None,
+            root_namespaces: Vec::new(),
+            columns,
+            part,
+            rel_id,
+        };
+        let mut candidate_tables = self.tables.clone();
+        candidate_tables.push(table);
+        table::validate_tables(&candidate_tables, self.sheets.len())?;
+        self.tables = candidate_tables;
+        self.calc.mark_table(name);
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(id)
+    }
+
+    /// Remove a structured table definition (cells stay intact).
+    pub fn remove_table(&mut self, name: &str) -> bool {
+        let Some(pos) = self
+            .tables
+            .iter()
+            .position(|table| sheet_names_equal(&table.name, name))
+        else {
+            return false;
+        };
+        let removed = self.tables.remove(pos);
+        self.calc.mark_table(&removed.name);
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        true
+    }
+
+    /// Configure a totals-row summary function on one column of a table and
+    /// write its structured formula into the totals row (when present).
+    pub fn set_table_totals_function(
+        &mut self,
+        table_name: &str,
+        column_name: &str,
+        function: TotalsRowFunction,
+    ) -> Result<()> {
+        let Some(pos) = self
+            .tables
+            .iter()
+            .position(|table| sheet_names_equal(&table.name, table_name))
+        else {
+            return Err(Error::Conflict(format!("table {table_name:?} not found")));
+        };
+        let (sheet_index, totals_row, col_addr, canonical_table, formula) = {
+            let table = &mut self.tables[pos];
+            let Some(col_offset) = table.column_index(column_name) else {
+                return Err(Error::Conflict(format!(
+                    "column {column_name:?} not found in table {:?}",
+                    table.name
+                )));
+            };
+            let canonical_col = table.columns[col_offset].name.clone();
+            let canonical_table = table.name.clone();
+            let formula = function.structured_formula(&canonical_table, &canonical_col);
+            table.columns[col_offset].totals_row_function = function;
+            table.columns[col_offset].totals_row_formula = formula.clone();
+            let ws_col = table
+                .worksheet_column(col_offset)
+                .ok_or_else(|| Error::Invalid("table column outside table range".to_owned()))?;
+            (
+                table.sheet_index,
+                table.totals_row(),
+                ws_col,
+                canonical_table,
+                formula,
+            )
+        };
+        if let (Some(row), Some(formula)) = (totals_row, formula) {
+            self.set_formula(sheet_index, CellAddr::new(row, col_addr)?, &formula)?;
+        }
+        self.calc.mark_table(&canonical_table);
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(())
+    }
+
+    /// Set a calculated column formula template on a table column.
+    pub fn set_table_calculated_column_formula(
+        &mut self,
+        table_name: &str,
+        column_name: &str,
+        formula: &str,
+    ) -> Result<()> {
+        let normalized = normalize_formula(formula);
+        if normalized.is_empty() {
+            return Err(Error::Invalid(
+                "calculated column formula must not be empty".to_owned(),
+            ));
+        }
+        self.validate_formula_references(normalized)?;
+        let Some(table) = self
+            .tables
+            .iter_mut()
+            .find(|table| sheet_names_equal(&table.name, table_name))
+        else {
+            return Err(Error::Conflict(format!("table {table_name:?} not found")));
+        };
+        let Some(col_offset) = table.column_index(column_name) else {
+            return Err(Error::Conflict(format!(
+                "column {column_name:?} not found in table {:?}",
+                table.name
+            )));
+        };
+        table.columns[col_offset].calculated_column_formula = Some(normalized.to_owned());
+        let name = table.name.clone();
+        self.calc.mark_table(&name);
+        Ok(())
+    }
+
+    /// Append a new data row to a structured table, expanding its range,
+    /// auto-filter range and shifting any totals row down atomically. Returns
+    /// the 1-based row number of the newly appended row.
+    ///
+    /// Data validation `Stop` rules on the target cells are enforced
+    /// atomically: if any supplied value is rejected, the workbook is rolled
+    /// back unchanged and `Error::Conflict` is returned.
+    pub fn append_table_row(&mut self, table_name: &str, values: &[CellValue]) -> Result<u32> {
+        let snapshot = WorkbookSnapshot::capture(self);
+        let result = self.append_table_row_inner(table_name, values);
+        if result.is_err() {
+            snapshot.restore(self);
+        }
+        result
+    }
+
+    fn append_table_row_inner(&mut self, table_name: &str, values: &[CellValue]) -> Result<u32> {
+        let Some(pos) = self
+            .tables
+            .iter()
+            .position(|table| sheet_names_equal(&table.name, table_name))
+        else {
+            return Err(Error::Conflict(format!("table {table_name:?} not found")));
+        };
+        let sheet_index = self.tables[pos].sheet_index;
+        let has_totals = self.tables[pos].totals_row_count > 0;
+        let start_col = self.tables[pos].start.column();
+        let col_count = self.tables[pos].columns.len();
+        let new_row = if has_totals {
+            let totals_row = self.tables[pos].end.row();
+            self.insert_rows(sheet_index, totals_row, 1)?;
+            totals_row
+        } else {
+            let next_row = self.tables[pos]
+                .end
+                .row()
+                .checked_add(1)
+                .filter(|r| *r <= CellAddr::MAX_ROW)
+                .ok_or_else(|| {
+                    Error::Conflict("expanding table exceeds worksheet row limit".to_owned())
+                })?;
+            let old_data_end = self.tables[pos].end.row();
+            let col_start = self.tables[pos].start.column();
+            let col_end = self.tables[pos].end.column();
+            // Refuse to absorb/overwrite already-occupied cells beneath a
+            // table without a totals row (protects standalone summary formulas
+            // from turning into accidental self-references).
+            for col in col_start..=col_end {
+                let target = CellAddr::new(next_row, col)?;
+                if let Some(existing) = self.cell(sheet_index, target) {
+                    if existing.formula.is_some() || !existing.value.is_empty() {
+                        return Err(Error::Conflict(format!(
+                            "cannot expand table {table_name:?} into occupied cell {target}"
+                        )));
+                    }
+                }
+            }
+            let new_end = CellAddr::new(next_row, col_end)?;
+            let mut candidate = self.tables.clone();
+            candidate[pos].end = new_end;
+            if let Some((af_s, af_e)) = candidate[pos].auto_filter_ref {
+                candidate[pos].auto_filter_ref =
+                    Some((af_s, CellAddr::new(next_row, af_e.column())?));
+            }
+            table::validate_tables(&candidate, self.sheets.len())?;
+            self.tables = candidate;
+            if let Some(rules) = self.data_validations.get_mut(sheet_index) {
+                expand_sqref_for_table_row(
+                    rules.iter_mut().map(|r| &mut r.sqref),
+                    old_data_end,
+                    col_start,
+                    col_end,
+                    1,
+                );
+            }
+            if let Some(rules) = self.conditional_formats.get_mut(sheet_index) {
+                expand_sqref_for_table_row(
+                    rules.iter_mut().map(|r| &mut r.sqref),
+                    old_data_end,
+                    col_start,
+                    col_end,
+                    1,
+                );
+            }
+            self.calc.mark_table(table_name);
+            next_row
+        };
+        // Re-locate table after possible insert_rows.
+        let calc_formulas: Vec<Option<String>> = self
+            .table_by_name(table_name)
+            .map(|t| {
+                t.columns
+                    .iter()
+                    .map(|c| c.calculated_column_formula.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Stage the entire new row (values + calculated column formulas) on a
+        // probe clone BEFORE validating any column so cross-column
+        // `CustomFormula` rules (e.g. col A referencing new col B) observe the
+        // complete candidate row atomically.
+        let mut staged = self.clone_without_undo();
+        let mut candidate_values: Vec<CellValue> = Vec::with_capacity(col_count);
+        for offset in 0..col_count {
+            let addr = CellAddr::new(new_row, start_col + offset as u32)?;
+            if let Some(value) = values.get(offset) {
+                if !value.is_empty() {
+                    staged.set_cell_value(sheet_index, addr, value.clone())?;
+                    candidate_values.push(value.clone());
+                    continue;
+                }
+            }
+            if let Some(Some(formula)) = calc_formulas.get(offset) {
+                staged.set_formula(sheet_index, addr, formula)?;
+            }
+            candidate_values.push(CellValue::Empty);
+        }
+        for (offset, candidate_value) in candidate_values.iter().enumerate() {
+            let addr = CellAddr::new(new_row, start_col + offset as u32)?;
+            if candidate_value.is_empty()
+                && calc_formulas.get(offset).and_then(|f| f.as_ref()).is_some()
+            {
+                continue;
+            }
+            let check = staged.validate_cell_input(sheet_index, addr, candidate_value)?;
+            if let ValidationResult::Rejected(diag) = check {
+                return Err(Error::Conflict(format!(
+                    "table {table_name:?} row {new_row} cell {addr}: {}",
+                    diag.message
+                )));
+            }
+        }
+        // Validation passed for the complete row — commit staged values/formulas.
+        let saved_undo = std::mem::take(&mut self.undo);
+        *self = staged;
+        self.undo = saved_undo;
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(new_row)
+    }
+
+    // ── Data Validation (C05, #1077) ────────────────────────────────────
+
+    /// Add a validated data-validation rule to `sheet_index`.
+    pub fn add_data_validation(
+        &mut self,
+        sheet_index: usize,
+        rule: DataValidationRule,
+    ) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        rule.validate()?;
+        self.ensure_sheet_rule_vecs_len(self.sheets.len());
+        let list = &mut self.data_validations[sheet_index];
+        if list.len() >= validation::MAX_VALIDATIONS_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "sheet {sheet_index} exceeds {} data validation rules",
+                validation::MAX_VALIDATIONS_PER_SHEET
+            )));
+        }
+        let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+        if total_sqref.saturating_add(rule.sqref.len()) > validation::MAX_SQREF_RANGES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "sheet {sheet_index} exceeds {} total data validation sqref ranges",
+                validation::MAX_SQREF_RANGES_PER_SHEET
+            )));
+        }
+        list.push(rule);
+        Ok(())
+    }
+
+    /// Data validation rules configured on `sheet_index`.
+    pub fn data_validations(&self, sheet_index: usize) -> &[DataValidationRule] {
+        self.data_validations
+            .get(sheet_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Remove all data validation rules from `sheet_index`.
+    pub fn clear_data_validations(&mut self, sheet_index: usize) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        self.ensure_sheet_rule_vecs_len(self.sheets.len());
+        self.data_validations[sheet_index].clear();
+        Ok(())
+    }
+
+    /// Validate a candidate cell value against matching rules without mutating state.
+    pub fn validate_cell_input(
+        &self,
+        sheet_index: usize,
+        addr: CellAddr,
+        value: &CellValue,
+    ) -> Result<ValidationResult> {
+        self.ensure_sheet_index(sheet_index)?;
+        value.validate()?;
+        validation::validate_cell_input(self, sheet_index, addr, value)
+    }
+
+    /// Write a cell value only if permitted by data validation rules.
+    /// `Stop` rejects the write without mutating the cell; `Warning` and
+    /// `Information` write the value and return the visible diagnostic.
+    pub fn set_cell_value_validated(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        value: CellValue,
+    ) -> Result<ValidationResult> {
+        let outcome = self.validate_cell_input(sheet_index, addr, &value)?;
+        if outcome.is_allowed() {
+            self.set_cell_value(sheet_index, addr, value)?;
+        }
+        Ok(outcome)
+    }
+
+    // ── Conditional Formatting (C05, #1077) ─────────────────────────────
+
+    /// Add a conditional formatting rule to `sheet_index`.
+    pub fn add_conditional_format(
+        &mut self,
+        sheet_index: usize,
+        mut rule: ConditionalFormatRule,
+    ) -> Result<u32> {
+        self.ensure_sheet_index(sheet_index)?;
+        rule.validate()?;
+        self.ensure_sheet_rule_vecs_len(self.sheets.len());
+        let list = &mut self.conditional_formats[sheet_index];
+        if list.len() >= conditional_format::MAX_CF_RULES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "sheet {sheet_index} exceeds {} conditional formatting rules",
+                conditional_format::MAX_CF_RULES_PER_SHEET
+            )));
+        }
+        let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+        if total_sqref.saturating_add(rule.sqref.len()) > validation::MAX_SQREF_RANGES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "sheet {sheet_index} exceeds {} total conditional formatting sqref ranges",
+                validation::MAX_SQREF_RANGES_PER_SHEET
+            )));
+        }
+        let next_id = list.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        rule.id = next_id;
+        list.push(rule);
+        Ok(next_id)
+    }
+
+    /// Conditional formatting rules configured on `sheet_index`.
+    pub fn conditional_formats(&self, sheet_index: usize) -> &[ConditionalFormatRule] {
+        self.conditional_formats
+            .get(sheet_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Remove all conditional formatting rules from `sheet_index`.
+    pub fn clear_conditional_formats(&mut self, sheet_index: usize) -> Result<()> {
+        self.ensure_sheet_index(sheet_index)?;
+        self.ensure_sheet_rule_vecs_len(self.sheets.len());
+        self.conditional_formats[sheet_index].clear();
+        Ok(())
+    }
+
+    /// Resolve effective conditional formatting for `(sheet_index, addr)` in
+    /// ascending `(priority, id)` order, respecting `stop_if_true`.
+    pub fn evaluate_conditional_formatting(
+        &self,
+        sheet_index: usize,
+        addr: CellAddr,
+    ) -> Result<EffectiveFormat> {
+        self.ensure_sheet_index(sheet_index)?;
+        conditional_format::evaluate_conditional_formatting(self, sheet_index, addr)
+    }
+
+    // ── Atomic Undo/Redo (C05, #1077) ───────────────────────────────────
+
+    /// Capture an explicit labeled undo checkpoint of the entire workbook state
+    /// (cells, styles, tables, rules, scoped names, calculation state).
+    pub fn save_undo_point(&mut self, label: &str) {
+        let snapshot = WorkbookSnapshot::capture(self);
+        self.undo.push_checkpoint(label.to_owned(), snapshot);
+    }
+
+    /// Execute a multi-step mutation atomically with undo/redo tracking.
+    /// On `Ok`, any inner checkpoints created inside `operation` are collapsed
+    /// so a single `undo()` reverts the entire outer transaction atomically.
+    /// On `Err`, both workbook state and undo history are restored.
+    pub fn with_undo_transaction<T>(
+        &mut self,
+        label: &str,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = WorkbookSnapshot::capture(self);
+        let saved_undo = self.undo.clone();
+        match operation(self) {
+            Ok(value) => {
+                self.undo = saved_undo;
+                self.undo.push_checkpoint(label.to_owned(), snapshot);
+                Ok(value)
+            }
+            Err(error) => {
+                snapshot.restore(self);
+                self.undo = saved_undo;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically revert to the most recent undo checkpoint. Returns its label.
+    pub fn undo(&mut self) -> Option<String> {
+        let current = WorkbookSnapshot::capture(self);
+        let (label, target) = self.undo.undo(current)?;
+        target.restore(self);
+        Some(label)
+    }
+
+    /// Atomically reapply the most recently undone checkpoint. Returns its label.
+    pub fn redo(&mut self) -> Option<String> {
+        let current = WorkbookSnapshot::capture(self);
+        let (label, target) = self.undo.redo(current)?;
+        target.restore(self);
+        Some(label)
+    }
+
+    /// True when at least one undo checkpoint is available.
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    /// True when at least one redo checkpoint is available.
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    /// Number of stored undo checkpoints.
+    pub fn undo_depth(&self) -> usize {
+        self.undo.undo_depth()
+    }
+
+    /// Number of stored redo checkpoints.
+    pub fn redo_depth(&self) -> usize {
+        self.undo.redo_depth()
+    }
+
+    /// Discard all undo and redo checkpoints.
+    pub fn clear_undo_history(&mut self) {
+        self.undo.clear();
     }
 
     /// Copy a rectangular cell range to another location, shifting relative
@@ -1626,7 +2641,7 @@ impl Workbook {
                 }
             }
         }
-        let mut candidate = self.clone();
+        let mut candidate = self.clone_without_undo();
         let mut dirty: Vec<CellAddr> = Vec::new();
         // Clear destination cells whose corresponding source cell is blank,
         // walking only rows/cells that actually exist in the destination.
@@ -1716,15 +2731,221 @@ impl Workbook {
         for address in dirty {
             candidate.calc.mark_cell(dest_sheet, address);
         }
+        // Copy and translate overlapping data validation & conditional formatting rules.
+        let src_dvs: Vec<DataValidationRule> = self
+            .data_validations
+            .get(source_sheet)
+            .cloned()
+            .unwrap_or_default();
+        let src_cfs: Vec<ConditionalFormatRule> = self
+            .conditional_formats
+            .get(source_sheet)
+            .cloned()
+            .unwrap_or_default();
+        if !src_dvs.is_empty() || !src_cfs.is_empty() {
+            candidate.ensure_sheet_rule_vecs_len(candidate.sheets.len());
+        }
+        for rule in src_dvs {
+            let clipped = clip_and_shift_sqref(
+                &rule.sqref,
+                source_first,
+                source_last,
+                row_offset,
+                column_offset,
+            )?;
+            if clipped.is_empty() {
+                continue;
+            }
+            let (d_row, d_col) = match (rule.sqref.first(), clipped.first()) {
+                (Some((src_anchor, _)), Some((dst_anchor, _))) => (
+                    i64::from(dst_anchor.row()) - i64::from(src_anchor.row()),
+                    i64::from(dst_anchor.column()) - i64::from(src_anchor.column()),
+                ),
+                _ => (row_offset, column_offset),
+            };
+            let mut copied = rule;
+            copied.sqref = clipped;
+            if let Some(f1) = copied.formula1.take() {
+                copied.formula1 = Some(shift_copied_rule_formula(&f1, d_row, d_col, true)?);
+            }
+            if let Some(f2) = copied.formula2.take() {
+                copied.formula2 = Some(shift_copied_rule_formula(&f2, d_row, d_col, true)?);
+            }
+            copied.validate()?;
+            let list = &mut candidate.data_validations[dest_sheet];
+            if list.len() >= validation::MAX_VALIDATIONS_PER_SHEET {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} data validation rules",
+                    validation::MAX_VALIDATIONS_PER_SHEET
+                )));
+            }
+            let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+            if total_sqref.saturating_add(copied.sqref.len())
+                > validation::MAX_SQREF_RANGES_PER_SHEET
+            {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} total data validation sqref ranges",
+                    validation::MAX_SQREF_RANGES_PER_SHEET
+                )));
+            }
+            list.push(copied);
+        }
+        for rule in src_cfs {
+            let clipped = clip_and_shift_sqref(
+                &rule.sqref,
+                source_first,
+                source_last,
+                row_offset,
+                column_offset,
+            )?;
+            if clipped.is_empty() {
+                continue;
+            }
+            let (d_row, d_col) = match (rule.sqref.first(), clipped.first()) {
+                (Some((src_anchor, _)), Some((dst_anchor, _))) => (
+                    i64::from(dst_anchor.row()) - i64::from(src_anchor.row()),
+                    i64::from(dst_anchor.column()) - i64::from(src_anchor.column()),
+                ),
+                _ => (row_offset, column_offset),
+            };
+            let mut copied = rule;
+            copied.sqref = clipped;
+            match &mut copied.kind {
+                conditional_format::CfRuleKind::Expression { formula } => {
+                    *formula = shift_copied_rule_formula(formula, d_row, d_col, false)?;
+                }
+                conditional_format::CfRuleKind::CellIs { formulas, .. } => {
+                    for formula in formulas.iter_mut() {
+                        *formula = shift_copied_rule_formula(formula, d_row, d_col, false)?;
+                    }
+                }
+                conditional_format::CfRuleKind::ContainsText { .. }
+                | conditional_format::CfRuleKind::NotContainsText { .. }
+                | conditional_format::CfRuleKind::BeginsWith { .. }
+                | conditional_format::CfRuleKind::EndsWith { .. } => {}
+            }
+            copied.validate()?;
+            let list = &mut candidate.conditional_formats[dest_sheet];
+            if list.len() >= conditional_format::MAX_CF_RULES_PER_SHEET {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} conditional formatting rules",
+                    conditional_format::MAX_CF_RULES_PER_SHEET
+                )));
+            }
+            let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+            if total_sqref.saturating_add(copied.sqref.len())
+                > validation::MAX_SQREF_RANGES_PER_SHEET
+            {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} total conditional formatting sqref ranges",
+                    validation::MAX_SQREF_RANGES_PER_SHEET
+                )));
+            }
+            let next_id = list
+                .iter()
+                .map(|r| r.id)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::Conflict("conditional format rule id space exhausted".to_owned())
+                })?;
+            copied.id = next_id;
+            list.push(copied);
+        }
         candidate.drop_caches_on_save = true;
         candidate.full_calc_on_load = true;
+        let saved_undo = std::mem::take(&mut self.undo);
         *self = candidate;
+        self.undo = saved_undo;
         Ok(())
     }
 
     /// Formula cache and calculation hints as they would be written now.
     pub(crate) fn write_hints(&self) -> (bool, bool) {
         (self.drop_caches_on_save, self.full_calc_on_load)
+    }
+}
+
+/// Clip `sqref` rectangles to `source_first..=source_last` and translate them
+/// by `(row_offset, column_offset)`.
+fn clip_and_shift_sqref(
+    sqref: &[(CellAddr, CellAddr)],
+    source_first: CellAddr,
+    source_last: CellAddr,
+    row_offset: i64,
+    column_offset: i64,
+) -> Result<Vec<(CellAddr, CellAddr)>> {
+    let mut clipped = Vec::new();
+    for &(start, end) in sqref {
+        let ov_r0 = start.row().max(source_first.row());
+        let ov_r1 = end.row().min(source_last.row());
+        let ov_c0 = start.column().max(source_first.column());
+        let ov_c1 = end.column().min(source_last.column());
+        if ov_r0 <= ov_r1 && ov_c0 <= ov_c1 {
+            let dst_r0 = (i64::from(ov_r0) + row_offset) as u32;
+            let dst_r1 = (i64::from(ov_r1) + row_offset) as u32;
+            let dst_c0 = (i64::from(ov_c0) + column_offset) as u32;
+            let dst_c1 = (i64::from(ov_c1) + column_offset) as u32;
+            clipped.push((
+                CellAddr::new(dst_r0, dst_c0)?,
+                CellAddr::new(dst_r1, dst_c1)?,
+            ));
+        }
+    }
+    Ok(clipped)
+}
+
+/// Shift formula references inside a copied DV or CF rule, skipping inline DV
+/// list literals and preserving a leading `=`.
+fn shift_copied_rule_formula(
+    formula: &str,
+    row_offset: i64,
+    column_offset: i64,
+    skip_inline_list: bool,
+) -> Result<String> {
+    if skip_inline_list && validation::is_inline_list_literal(formula) {
+        return Ok(formula.to_owned());
+    }
+    let has_leading_eq = formula.trim_start().starts_with('=');
+    let body = formula.trim().trim_start_matches('=');
+    let shifted = match shift_formula_references(body, row_offset, column_offset) {
+        Ok(s) => s,
+        Err(_) => return Ok(formula.to_owned()),
+    };
+    let out = if has_leading_eq {
+        format!("={shifted}")
+    } else {
+        shifted
+    };
+    if out.chars().count() > MAX_FORMULA_CHARS {
+        return Err(Error::Conflict(format!(
+            "copied rule formula exceeds {MAX_FORMULA_CHARS} characters"
+        )));
+    }
+    Ok(out)
+}
+
+/// Extend rule `sqref` rectangles whose bottom edge sits at a table's old
+/// data end row when new rows are appended directly beneath the data region.
+fn expand_sqref_for_table_row<'a>(
+    sqrefs: impl Iterator<Item = &'a mut Vec<(CellAddr, CellAddr)>>,
+    old_data_end: u32,
+    col_start: u32,
+    col_end: u32,
+    count: u32,
+) {
+    for sqref in sqrefs {
+        for (start, end) in sqref.iter_mut() {
+            if end.row() == old_data_end && start.column() >= col_start && end.column() <= col_end {
+                if let Ok(new_end) = CellAddr::new(
+                    end.row().saturating_add(count).min(CellAddr::MAX_ROW),
+                    end.column(),
+                ) {
+                    *end = new_end;
+                }
+            }
+        }
     }
 }
 

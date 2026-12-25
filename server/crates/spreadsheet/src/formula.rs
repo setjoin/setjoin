@@ -20,6 +20,7 @@ use crate::grid::{
     shift_point_for_delete, shift_point_for_insert, shift_range_for_delete, shift_range_for_insert,
     GridEdit,
 };
+use crate::table::{parse_qualified_structured_ref, parse_unqualified_structured_ref_at};
 use crate::value::ERROR_LITERALS;
 
 /// One sheet qualifier found in a formula. `start..end` covers the sheet name
@@ -193,7 +194,11 @@ pub fn scan_sheet_references(formula: &str) -> Result<Vec<SheetReference>> {
                     index += 1;
                 }
             }
-            '[' | ']' => {
+            '[' => {
+                let (_, end) = parse_unqualified_structured_ref_at(formula, index)?;
+                index = end;
+            }
+            ']' => {
                 return Err(Error::Unsupported(
                     "external workbook and structured references in formulas are not supported"
                         .to_owned(),
@@ -223,6 +228,10 @@ pub fn scan_sheet_references(formula: &str) -> Result<Vec<SheetReference>> {
                         end: index,
                     });
                     index += 1;
+                } else if formula[index..].starts_with('[') {
+                    let table_name = &formula[start..index];
+                    let (_, end) = parse_qualified_structured_ref(formula, table_name, index)?;
+                    index = end;
                 }
             }
             _ => {
@@ -948,7 +957,11 @@ pub fn shift_formula_references(
                     index += 1;
                 }
             }
-            '[' | ']' => {
+            '[' => {
+                let (_, end) = parse_unqualified_structured_ref_at(formula, index)?;
+                index = end;
+            }
+            ']' => {
                 return Err(Error::Unsupported(
                     "external workbook and structured references are not supported".to_owned(),
                 ));
@@ -965,6 +978,10 @@ pub fn shift_formula_references(
                     let consumed =
                         shift.rewrite_at(after, Some(Qualifier { name, start: index }))?;
                     index = consumed.unwrap_or(after);
+                } else if formula.as_bytes().get(run_end) == Some(&b'[') {
+                    let table_name = &formula[index..run_end];
+                    let (_, end) = parse_qualified_structured_ref(formula, table_name, run_end)?;
+                    index = end;
                 } else if character.is_ascii_digit() || character == '.' {
                     let consumed = shift.rewrite_at(index, None)?;
                     index = consumed.unwrap_or_else(|| skip_number(formula, index));
@@ -1218,7 +1235,11 @@ pub(crate) fn translate_formula_references(
                     index += 1;
                 }
             }
-            '[' | ']' => {
+            '[' => {
+                let (_, end) = parse_unqualified_structured_ref_at(formula, index)?;
+                index = end;
+            }
+            ']' => {
                 return Err(Error::Unsupported(
                     "external workbook and structured references are not supported".to_owned(),
                 ));
@@ -1235,6 +1256,10 @@ pub(crate) fn translate_formula_references(
                     let consumed =
                         translation.rewrite_at(after, Some(Qualifier { name, start: index }))?;
                     index = consumed.unwrap_or(after);
+                } else if formula.as_bytes().get(run_end) == Some(&b'[') {
+                    let table_name = &formula[index..run_end];
+                    let (_, end) = parse_qualified_structured_ref(formula, table_name, run_end)?;
+                    index = end;
                 } else if character.is_ascii_digit() || character == '.' {
                     let consumed = translation.rewrite_at(index, None)?;
                     index = consumed.unwrap_or_else(|| skip_number(formula, index));
@@ -1306,13 +1331,18 @@ mod tests {
             "SUM('Sheet1':'Sheet3'!A1)",
             "[Book.xlsx]Sheet1!A1",
             "'[Book.xlsx]Sheet1'!A1",
-            "Table1[Amount]",
             "'unterminated!A1",
             "'Sheet1'",
+            "Table1[Amount]!A1",
+            "[Book.xlsx]Sheet1",
         ] {
             let result = scan_sheet_references(formula);
             assert!(result.is_err(), "{formula:?} must be rejected");
         }
+        assert_eq!(
+            names("SUM(Table1[Amount])+[@Qty]+Sheet1!B1"),
+            vec!["Sheet1".to_owned()]
+        );
     }
 
     #[test]

@@ -83,7 +83,7 @@ proptest! {
                 }
                 let definitions = vec![("Rate".to_owned(), "A1*2".to_owned())];
                 let result =
-                    crate::eval::evaluate_formula_text(&text, 0, &workbook, &definitions);
+                    crate::eval::evaluate_formula_text_test(&text, 0, &workbook, &definitions);
                 prop_assert!(matches!(
                     result,
                     crate::CellValue::Number(number) if number.is_finite()

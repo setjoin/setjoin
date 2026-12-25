@@ -9,11 +9,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use roxmltree::Node;
 
+use crate::conditional_format::CfStyle;
 use crate::error::{Error, Result};
 use crate::format::{
     builtin_format_code, is_date_format_code, CellFormat, FillDesc, FontDesc, HorizontalAlignment,
     Rgb, VerticalAlignment,
 };
+use crate::value::is_xml_safe_text;
 use crate::xml::{attr_value, escape_attr, parse_xml, set_attr, start_tag_slice, MAIN_NS};
 
 const MAX_FONT_SIZE: f64 = 409.0;
@@ -42,6 +44,11 @@ struct XfDesc {
     wrap_text: bool,
 }
 
+/// Maximum differential formatting (`<dxf>`) entries parsed/stored in `styles.xml`.
+const MAX_DXFS: usize = 2_048;
+/// Maximum byte length of a `<dxf>` `numFmt/@formatCode`.
+pub(crate) const MAX_FORMAT_CODE_BYTES: usize = 1_024;
+
 /// The parsed style table plus any append-only additions.
 #[derive(Clone, Debug)]
 pub(crate) struct StyleTable {
@@ -52,11 +59,14 @@ pub(crate) struct StyleTable {
     fills: Vec<FillDesc>,
     xfs: Vec<XfDesc>,
     raw_xfs: Vec<String>,
+    dxfs: Vec<(CfStyle, bool)>,
     added_num_fmts: Vec<String>,
     added_fonts: Vec<String>,
     added_fills: Vec<String>,
     added_xfs: Vec<String>,
+    added_dxfs: Vec<String>,
     base_num_fmt_count: usize,
+    base_dxf_count: usize,
     modified: bool,
     created_formats: HashMap<String, u32>,
 }
@@ -71,6 +81,57 @@ fn child_named<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a
     element_children(node)
         .into_iter()
         .find(|child| child.tag_name().name() == name)
+}
+
+fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<(CfStyle, bool)> {
+    let mut style = CfStyle::default();
+    let mut matchable = true;
+    for child in element_children(dxf_node) {
+        match child.tag_name().name() {
+            "font" => {
+                for fchild in element_children(child) {
+                    match fchild.tag_name().name() {
+                        "b" => style.bold = Some(bool_attr(fchild, "val").unwrap_or(true)),
+                        "i" => style.italic = Some(bool_attr(fchild, "val").unwrap_or(true)),
+                        "color" => {
+                            if let Some(rgb) = attr_value(fchild, "rgb").and_then(Rgb::from_hex) {
+                                style.font_color = Some(rgb);
+                            } else {
+                                matchable = false;
+                            }
+                        }
+                        _ => matchable = false,
+                    }
+                }
+            }
+            "numFmt" => {
+                if let Some(code) = attr_value(child, "formatCode") {
+                    if code.len() > MAX_FORMAT_CODE_BYTES {
+                        return Err(Error::LimitExceeded(format!(
+                            "dxf formatCode exceeds {MAX_FORMAT_CODE_BYTES} bytes"
+                        )));
+                    }
+                    style.number_format = Some(code.to_owned());
+                }
+            }
+            "fill" => {
+                if let Some(pattern) = child_named(child, "patternFill") {
+                    let color = child_named(pattern, "bgColor")
+                        .or_else(|| child_named(pattern, "fgColor"))
+                        .and_then(|c| attr_value(c, "rgb"))
+                        .and_then(Rgb::from_hex);
+                    if color.is_none() {
+                        matchable = false;
+                    }
+                    style.fill_color = color;
+                } else {
+                    matchable = false;
+                }
+            }
+            _ => matchable = false,
+        }
+    }
+    Ok((style, matchable))
 }
 
 fn parse_u32(value: &str) -> Option<u32> {
@@ -160,11 +221,14 @@ impl StyleTable {
                 "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
                     .to_owned(),
             ],
+            dxfs: Vec::new(),
             added_num_fmts: Vec::new(),
             added_fonts: Vec::new(),
             added_fills: Vec::new(),
             added_xfs: Vec::new(),
+            added_dxfs: Vec::new(),
             base_num_fmt_count: 0,
+            base_dxf_count: 0,
             modified: false,
             created_formats: HashMap::new(),
         }
@@ -377,6 +441,23 @@ impl StyleTable {
             ));
         }
 
+        let mut dxfs = Vec::new();
+        let mut base_dxf_count = 0usize;
+        if let Some(dxfs_node) = child_named(root, "dxfs") {
+            for dxf_node in element_children(dxfs_node) {
+                if dxf_node.tag_name().name() != "dxf" {
+                    continue;
+                }
+                if dxfs.len() >= MAX_DXFS {
+                    return Err(Error::LimitExceeded(format!(
+                        "xl/styles.xml exceeds {MAX_DXFS} <dxf> entries"
+                    )));
+                }
+                base_dxf_count += 1;
+                dxfs.push(parse_dxf_style(dxf_node)?);
+            }
+        }
+
         if xfs_node.range().end > raw.len() {
             return Err(Error::Invalid("xl/styles.xml range error".to_owned()));
         }
@@ -389,11 +470,14 @@ impl StyleTable {
             fills,
             xfs,
             raw_xfs,
+            dxfs,
             added_num_fmts: Vec::new(),
             added_fonts: Vec::new(),
             added_fills: Vec::new(),
             added_xfs: Vec::new(),
+            added_dxfs: Vec::new(),
             base_num_fmt_count,
+            base_dxf_count,
             modified: false,
             created_formats: HashMap::new(),
         })
@@ -741,6 +825,89 @@ impl StyleTable {
         Ok(index)
     }
 
+    /// Look up a parsed or appended differential format (`<dxf>`) by 0-based id.
+    pub(crate) fn dxf(&self, id: u32) -> Option<&CfStyle> {
+        self.dxfs.get(id as usize).map(|(style, _)| style)
+    }
+
+    /// Register (or reuse) a conditional-formatting differential style in `<dxfs>`.
+    pub(crate) fn register_dxf(&mut self, style: &CfStyle) -> Result<u32> {
+        if let Some(code) = &style.number_format {
+            if !is_xml_safe_text(code) {
+                return Err(Error::Unsupported(
+                    "conditional format number_format contains XML-unsafe text".to_owned(),
+                ));
+            }
+            if code.len() > MAX_FORMAT_CODE_BYTES {
+                return Err(Error::LimitExceeded(format!(
+                    "conditional format number_format exceeds {MAX_FORMAT_CODE_BYTES} bytes"
+                )));
+            }
+        }
+        if let Some(pos) = self
+            .dxfs
+            .iter()
+            .position(|(existing, matchable)| *matchable && existing == style)
+        {
+            return Ok(pos as u32);
+        }
+        if self.dxfs.len() >= MAX_DXFS {
+            return Err(Error::LimitExceeded(format!(
+                "xl/styles.xml exceeds {MAX_DXFS} <dxf> entries"
+            )));
+        }
+        let dxf_tag = qn(&self.prefix, "dxf");
+        let mut xml = format!("<{dxf_tag}>");
+        if style.bold.is_some() || style.italic.is_some() || style.font_color.is_some() {
+            let font_tag = qn(&self.prefix, "font");
+            xml.push_str(&format!("<{font_tag}>"));
+            if let Some(bold) = style.bold {
+                xml.push_str(&format!(
+                    "<{} val=\"{}\"/>",
+                    qn(&self.prefix, "b"),
+                    if bold { "1" } else { "0" }
+                ));
+            }
+            if let Some(italic) = style.italic {
+                xml.push_str(&format!(
+                    "<{} val=\"{}\"/>",
+                    qn(&self.prefix, "i"),
+                    if italic { "1" } else { "0" }
+                ));
+            }
+            if let Some(color) = style.font_color {
+                xml.push_str(&format!(
+                    "<{} rgb=\"{}\"/>",
+                    qn(&self.prefix, "color"),
+                    color.to_argb_hex()
+                ));
+            }
+            xml.push_str(&format!("</{font_tag}>"));
+        }
+        if let Some(code) = &style.number_format {
+            xml.push_str(&format!(
+                "<{} numFmtId=\"0\" formatCode=\"{}\"/>",
+                qn(&self.prefix, "numFmt"),
+                escape_attr(code)
+            ));
+        }
+        if let Some(fill) = style.fill_color {
+            let fill_tag = qn(&self.prefix, "fill");
+            let pat_tag = qn(&self.prefix, "patternFill");
+            let bg_tag = qn(&self.prefix, "bgColor");
+            xml.push_str(&format!(
+                "<{fill_tag}><{pat_tag} patternType=\"solid\"><{bg_tag} rgb=\"{}\"/></{pat_tag}></{fill_tag}>",
+                fill.to_argb_hex()
+            ));
+        }
+        xml.push_str(&format!("</{dxf_tag}>"));
+        let id = self.dxfs.len() as u32;
+        self.dxfs.push((style.clone(), true));
+        self.added_dxfs.push(xml);
+        self.modified = true;
+        Ok(id)
+    }
+
     /// Render the style part. Without additions the original bytes are
     /// returned unchanged; otherwise counts and appended entries are patched.
     pub(crate) fn render(&self) -> Result<String> {
@@ -825,6 +992,41 @@ impl StyleTable {
                 );
                 let position = fonts_node.range().start;
                 edits.push((position, position, block));
+            }
+        }
+
+        if !self.added_dxfs.is_empty() {
+            if let Some(dxfs_node) = child_named(root, "dxfs") {
+                let existing = element_children(dxfs_node)
+                    .into_iter()
+                    .filter(|child| child.tag_name().name() == "dxf")
+                    .count();
+                self.push_container_edit(
+                    &self.raw,
+                    dxfs_node.range().start,
+                    dxfs_node.range().end,
+                    existing + self.added_dxfs.len(),
+                    &self.added_dxfs,
+                    &mut edits,
+                )?;
+            } else {
+                // ECMA-376 CT_Stylesheet order places `<dxfs>` before
+                // `<tableStyles>`, `<colors>`, and `<extLst>`.
+                let insert_pos = child_named(root, "tableStyles")
+                    .or_else(|| child_named(root, "colors"))
+                    .or_else(|| child_named(root, "extLst"))
+                    .map(|node| node.range().start)
+                    .or_else(|| self.raw.rfind("</"));
+                if let Some(pos) = insert_pos {
+                    let count = self.base_dxf_count + self.added_dxfs.len();
+                    let block = format!(
+                        "<{} count=\"{count}\">{}</{}>",
+                        qn(&self.prefix, "dxfs"),
+                        self.added_dxfs.concat(),
+                        qn(&self.prefix, "dxfs")
+                    );
+                    edits.push((pos, pos, block));
+                }
             }
         }
 
