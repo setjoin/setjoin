@@ -1,0 +1,337 @@
+-- P02 (#1023, ARCH-046): Office<->Drive versioned handoff, lock expiry,
+-- draining/branch preservation, Drive lock/branch interop, and no-oracle auth.
+BEGIN;
+SELECT plan(54);
+
+SELECT mk_account('p02-owner') AS mb \gset
+SELECT user_id AS u FROM mailboxes WHERE id=:mb \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
+VALUES(:u,1,:u);
+SELECT mk_account('p02-editor') AS editor_mb \gset
+SELECT user_id AS editor_u FROM mailboxes WHERE id=:editor_mb \gset
+SELECT mk_account('p02-revoked') AS rev_mb \gset
+SELECT user_id AS rev_u FROM mailboxes WHERE id=:rev_mb \gset
+SELECT mk_account('p02-revoked2') AS rev2_mb \gset
+SELECT user_id AS rev2_u FROM mailboxes WHERE id=:rev2_mb \gset
+
+SELECT drive_space_create(:u,'P02 Office','regular') AS sid \gset
+SELECT drive_member_grant(:u,:sid,:editor_u,'editor');
+SELECT drive_member_grant(:u,:sid,:rev_u,'editor');
+SELECT drive_member_grant(:u,:sid,:rev2_u,'editor');
+SELECT drive_node_create(:u,:sid,NULL,'file','handoff.docx') AS nid \gset
+SELECT drive_chunk_register(:u,:sid,repeat('1',64),10);
+SELECT drive_chunk_register(:u,:sid,repeat('2',64),20);
+SELECT drive_chunk_register(:u,:sid,repeat('3',64),30);
+SELECT drive_chunk_register(:u,:sid,repeat('4',64),40);
+SELECT drive_chunk_register(:u,:sid,repeat('5',64),50);
+SELECT drive_chunk_register(:u,:sid,repeat('6',64),60);
+SELECT drive_chunk_register(:u,:sid,repeat('7',64),70);
+SELECT drive_chunk_register(:u,:sid,repeat('8',64),80);
+SELECT drive_chunk_register(:u,:sid,repeat('9',64),90);
+SELECT drive_file_put_version(:u,:nid,repeat('a',64),10,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',NULL,
+  format('[{"sha256":"%s","size":10}]',repeat('1',64))::jsonb,'v1','test') AS v1r \gset
+SELECT (:'v1r'::jsonb->>'versionId')::bigint AS v1 \gset
+
+UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.drive','feature.drive_history','feature.office_editing');
+INSERT INTO office_provider_policies(provider_id,enabled,entitlement_state,build_id,config)
+VALUES('p02fake',true,'valid','test-1','{"editorUrl":"https://editor.test/launch","wopiPublicBaseUrl":"https://setjoin.test"}');
+INSERT INTO office_provider_qualifications(
+  provider_id,provider_generation,config_sha256,status,profile,checks,
+  discovery_fingerprint,route_revision,created_by,expires_at
+) SELECT 'p02fake',1,config_sha256,'passed','existing-provider',
+  '{"discovery":"pass","proof":"pass","editor":"pass","wopiSave":"pass"}',
+  repeat('f',64),1,:u,now()+interval '1 hour'
+  FROM office_provider_policies WHERE provider_id='p02fake'
+RETURNING id AS qual_id \gset
+UPDATE office_provider_policies
+   SET generation=2,route_state='active_for_scope',active_qualification_id=:'qual_id'::uuid
+ WHERE provider_id='p02fake';
+INSERT INTO office_provider_health_observations(
+  provider_id,provider_generation,state,capacity_state,facts,expires_at
+) VALUES('p02fake',2,'healthy','available','{"source":"test"}',now()+interval '1 hour');
+
+-- Cohort A: owner, editor, and rev_u share a cohort.
+SELECT office_launch_begin(:u,:nid,:v1,'p02fake','dev-owner','cohort-a',repeat('1',64),3600) AS la \gset
+SELECT office_launch_begin(:editor_u,:nid,:v1,'p02fake','dev-ed','cohort-a',repeat('2',64),3600) AS lb \gset
+SELECT office_launch_begin(:rev_u,:nid,:v1,'p02fake','dev-rev','cohort-a',repeat('3',64),3600) AS lrev \gset
+SELECT (:'la'::jsonb->>'sessionId')::uuid AS sess_a \gset
+SELECT (:'la'::jsonb->>'launchId')::uuid AS la_id \gset
+SELECT (:'lb'::jsonb->>'launchId')::uuid AS lb_id \gset
+SELECT (:'lrev'::jsonb->>'launchId')::uuid AS lrev_id \gset
+
+-- 1. Cross-session office_wopi_file_query after save returns updated versionId and size.
+SELECT office_save_accept(:'la_id'::uuid,repeat('1',64),'p02-save-1',:v1,
+  repeat('b',64),20,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":20}]',repeat('2',64))::jsonb,NULL) AS s1 \gset
+SELECT (:'s1'::jsonb->>'versionId')::bigint AS v2 \gset
+SELECT office_wopi_file_query(:nid,repeat('2',64)) AS q_after \gset
+SELECT is((:'q_after'::jsonb->>'versionId')::bigint,:v2::bigint,
+  '1a: cross-session query sees updated versionId after save');
+SELECT is((:'q_after'::jsonb->>'size')::bigint,20::bigint,
+  '1b: cross-session query sees updated size after save');
+
+-- 2. Authorized editor with expired lease_expires_at -> BZ324, head unchanged.
+UPDATE office_editor_sessions SET lease_expires_at=now()-interval '1 minute' WHERE id=:'sess_a'::uuid;
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-expired-lease',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64))),
+  'BZ324',NULL,'2a: authorized editor with expired lease gets BZ324');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v2::bigint,
+  '2b: expired lease leaves Drive head unchanged');
+UPDATE office_editor_sessions SET lease_expires_at=now()+interval '1 hour' WHERE id=:'sess_a'::uuid;
+
+-- 3. Authorized editor with stale launch.fence_generation -> BZ324, head unchanged.
+UPDATE office_editor_launches SET fence_generation=fence_generation+1 WHERE id=:'la_id'::uuid;
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-stale-fence',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64))),
+  'BZ324',NULL,'3a: authorized editor with stale launch fence gets BZ324');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v2::bigint,
+  '3b: stale launch fence leaves Drive head unchanged');
+UPDATE office_editor_launches SET fence_generation=fence_generation-1 WHERE id=:'la_id'::uuid;
+
+-- 4. Revoked Drive member gets uniform BZ323 on BOTH active and closed/expired/fenced cohorts
+--    and cannot probe existing receipts.
+SELECT office_launch_begin(:rev2_u,:nid,:v2,'p02fake','dev-rev2','cohort-closed',repeat('4',64),3600) AS lrev2 \gset
+SELECT (:'lrev2'::jsonb->>'sessionId')::uuid AS sess_closed \gset
+SELECT (:'lrev2'::jsonb->>'launchId')::uuid AS lrev2_id \gset
+SELECT drive_member_revoke(:u,:sid,:rev_u);
+SELECT drive_member_revoke(:u,:sid,:rev2_u);
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-rev-active',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'lrev_id',repeat('3',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64))),
+  'BZ323',NULL,'4a: revoked member on active cohort gets BZ323');
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-save-1',%s,%L,20,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'lrev_id',repeat('3',64),:v1,repeat('b',64),
+  format('[{"sha256":"%s","size":20}]',repeat('2',64))),
+  'BZ323',NULL,'4b: revoked member cannot probe existing receipt (BZ323, not replay)');
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-save-1',%s,%L,20,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'lrev_id',repeat('3',64),:v1,repeat('0',64),
+  format('[{"sha256":"%s","size":20}]',repeat('2',64))),
+  'BZ323',NULL,'4c: revoked member cannot probe receipt digest mismatch (BZ323, not BZ326)');
+UPDATE office_editor_sessions
+   SET status='closed',lease_expires_at=now()-interval '5 minutes',fence_generation=fence_generation+1
+ WHERE id=:'sess_closed'::uuid;
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-rev-closed',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'lrev2_id',repeat('4',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64))),
+  'BZ323',NULL,'4d: revoked member on closed/expired/fenced cohort still gets BZ323 (no oracle)');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v2::bigint,
+  '4e: revoked member attempts leave Drive head unchanged');
+
+-- 5. Expired office_wopi_locks row -> BZ325 (both matching and mismatched lock hash).
+SELECT office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'LOCK','p02-exp-lock',NULL,1800);
+SELECT encode(digest('p02-exp-lock','sha256'),'hex') AS exp_lock_hash \gset
+UPDATE office_wopi_locks SET expires_at=now()-interval '1 second' WHERE session_id=:'sess_a'::uuid;
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-exp-lock-match',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,%L)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64)),:'exp_lock_hash'),
+  'BZ325',NULL,'5a: expired WOPI lock with matching hash fails closed BZ325');
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-exp-lock-wrong',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,%L)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64)),repeat('f',64)),
+  'BZ325',NULL,'5b: expired WOPI lock with mismatched hash fails closed BZ325');
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-exp-lock-null',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64))),
+  'BZ325',NULL,'5c: expired WOPI lock with NULL hash fails closed BZ325');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v2::bigint,
+  '5d: expired WOPI lock leaves Drive head unchanged');
+
+-- 6. Stale non-null p_lock_hash on unlocked session (and after UNLOCK) -> BZ325.
+UPDATE office_wopi_locks SET expires_at=now()+interval '10 minutes' WHERE session_id=:'sess_a'::uuid;
+SELECT is((office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'UNLOCK','p02-exp-lock',NULL,1800)->>'ok')::boolean,
+  true,'6a: UNLOCK removes WOPI lock row');
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-post-unlock',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,%L)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64)),:'exp_lock_hash'),
+  'BZ325',NULL,'6b: stale non-null lock hash after UNLOCK fails closed BZ325');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v2::bigint,
+  '6c: stale post-UNLOCK lock hash leaves Drive head unchanged');
+SELECT is((office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'LOCK','p02-fence-lock',NULL,1800)->>'ok')::boolean,
+  true,'6d: re-LOCK succeeds');
+SELECT encode(digest('p02-fence-lock','sha256'),'hex') AS fence_lock_hash \gset
+UPDATE office_wopi_locks SET fence_generation=fence_generation+1 WHERE session_id=:'sess_a'::uuid;
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-lock-fence',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,%L)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64)),:'fence_lock_hash'),
+  'BZ325',NULL,'6e: WOPI lock with stale fence_generation fails closed BZ325');
+SELECT office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'UNLOCK','p02-fence-lock',NULL,1800);
+-- Still unlocked: stale lock on genuinely unlocked session fails BZ325, NULL lock succeeds.
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-unlocked-stale',%s,%L,30,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,%L)$$,:'la_id',repeat('1',64),:v2,repeat('c',64),
+  format('[{"sha256":"%s","size":30}]',repeat('3',64)),repeat('a',64)),
+  'BZ325',NULL,'6f: non-null lock hash on unlocked session fails closed BZ325');
+
+-- 7. Stale save creates conflict branch WITHOUT mutating cohort branch_id/base_version_id;
+--    new cohort joiner stays on main; replay returns replayed:true, conflict:true, branchId.
+SELECT office_save_accept(:'la_id'::uuid,repeat('1',64),'p02-stale-branch',:v1,
+  repeat('c',64),30,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":30}]',repeat('3',64))::jsonb,NULL) AS s_stale \gset
+SELECT (:'s_stale'::jsonb->>'branchId')::bigint AS b_stale \gset
+SELECT (:'s_stale'::jsonb->>'versionId')::bigint AS v_stale \gset
+SELECT is((:'s_stale'::jsonb->>'conflict')::boolean,true,
+  '7a: stale save returns conflict=true');
+SELECT ok(:b_stale IS NOT NULL,'7b: stale save returns branchId');
+SELECT is((SELECT branch_id FROM office_editor_sessions WHERE id=:'sess_a'::uuid),NULL::bigint,
+  '7c: stale save leaves cohort session branch_id on main (NULL)');
+SELECT is((SELECT base_version_id FROM office_editor_sessions WHERE id=:'sess_a'::uuid),:v2::bigint,
+  '7d: stale save leaves cohort session base_version_id unchanged');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v2::bigint,
+  '7e: stale save leaves Drive main head unchanged');
+SELECT office_launch_begin(:editor_u,:nid,:v2,'p02fake','dev-joiner','cohort-a',repeat('5',64),3600) AS ljoin \gset
+SELECT is((:'ljoin'::jsonb->>'sessionId')::uuid,:'sess_a'::uuid,
+  '7f: new cohort joiner joins cohort A session');
+SELECT ok(EXISTS(
+             SELECT 1
+               FROM office_editor_launches l
+               JOIN office_editor_sessions s ON s.id=l.session_id
+              WHERE l.id=(:'ljoin'::jsonb->>'launchId')::uuid
+                AND s.branch_id IS NULL),
+  '7g: new cohort joiner session stays on main (branch_id IS NULL)');
+SELECT office_save_accept(:'la_id'::uuid,repeat('1',64),'p02-stale-branch',:v1,
+  repeat('c',64),30,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":30}]',repeat('3',64))::jsonb,NULL) AS s_stale_replay \gset
+SELECT is((:'s_stale_replay'::jsonb->>'replayed')::boolean,true,
+  '7h: branched save replay returns replayed=true');
+SELECT is((:'s_stale_replay'::jsonb->>'conflict')::boolean,true,
+  '7i: branched save replay preserves conflict=true');
+SELECT is((:'s_stale_replay'::jsonb->>'branchId')::bigint,:b_stale::bigint,
+  '7j: branched save replay preserves branchId');
+SELECT is((:'s_stale_replay'::jsonb->>'versionId')::bigint,:v_stale::bigint,
+  '7k: branched save replay preserves versionId');
+
+-- 8. Draining session stays draining after accepted save.
+UPDATE office_editor_sessions SET status='draining' WHERE id=:'sess_a'::uuid;
+SELECT office_save_accept(:'la_id'::uuid,repeat('1',64),'p02-draining-save',:v2,
+  repeat('d',64),40,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":40}]',repeat('4',64))::jsonb,NULL) AS s_drain \gset
+SELECT (:'s_drain'::jsonb->>'versionId')::bigint AS v3 \gset
+SELECT is((SELECT status FROM office_editor_sessions WHERE id=:'sess_a'::uuid),'draining',
+  '8a: draining session remains draining after accepted save');
+SELECT is((SELECT base_version_id FROM office_editor_sessions WHERE id=:'sess_a'::uuid),:v3::bigint,
+  '8b: draining accepted save advances base_version_id');
+UPDATE office_editor_sessions SET status='active' WHERE id=:'sess_a'::uuid;
+
+-- 9. Drive hard lock blocks Office save (BZ149); soft lock auto-branches;
+--    drive_branch_resolve resolves Office conflict branches (ff, adopt, keep_both, discard).
+SELECT drive_file_lock(:u,:nid,'hard',NULL,:v3,'drive-desktop',60);
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-hard-lock',%s,%L,50,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'lb_id',repeat('2',64),:v3,repeat('e',64),
+  format('[{"sha256":"%s","size":50}]',repeat('5',64))),
+  'BZ149',NULL,'9a: Drive hard lock held by another user blocks Office save (BZ149)');
+SELECT drive_file_unlock(:u,:nid,false);
+
+SELECT drive_chunk_register(:editor_u,:sid,repeat('5',64),50);
+SELECT drive_file_lock(:u,:nid,'soft',NULL,:v3,'drive-desktop',60);
+SELECT office_save_accept(:'lb_id'::uuid,repeat('2',64),'p02-soft-lock',:v3,
+  repeat('e',64),50,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":50}]',repeat('5',64))::jsonb,NULL) AS s_soft \gset
+SELECT (:'s_soft'::jsonb->>'branchId')::bigint AS b_soft \gset
+SELECT is((:'s_soft'::jsonb->>'conflict')::boolean,true,
+  '9b: Drive soft lock auto-branches Office save');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v3::bigint,
+  '9c: Drive soft lock leaves main head unchanged');
+SELECT drive_file_unlock(:u,:nid,false);
+
+-- Resolve b_soft via ff (main has not moved since v3).
+SELECT is((drive_branch_resolve(:u,:b_soft,'ff')->>'verb'),'ff',
+  '9d: drive_branch_resolve ff succeeds on Office conflict branch');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),
+  (:'s_soft'::jsonb->>'versionId')::bigint,
+  '9e: ff advances main head to Office conflict branch head');
+
+-- Resolve b_stale via adopt (main has moved past v1).
+SELECT is((drive_branch_resolve(:u,:b_stale,'adopt')->>'verb'),'adopt',
+  '9f: drive_branch_resolve adopt succeeds on stale Office conflict branch');
+SELECT (SELECT head_version_id FROM drive_files WHERE node_id=:nid) AS v_adopt \gset
+
+-- Create a branch for keep_both and another for discard.
+SELECT office_save_accept(:'la_id'::uuid,repeat('1',64),'p02-keep-both',:v1,
+  repeat('7',64),70,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":70}]',repeat('7',64))::jsonb,NULL) AS s_kb \gset
+SELECT (:'s_kb'::jsonb->>'branchId')::bigint AS b_kb \gset
+SELECT is((drive_branch_resolve(:u,:b_kb,'keep_both','handoff-copy')->>'verb'),'keep_both',
+  '9g: drive_branch_resolve keep_both succeeds on Office conflict branch');
+SELECT is((SELECT count(*)::int FROM drive_nodes WHERE space_id=:sid AND name='handoff-copy.docx' AND deleted_at IS NULL),1,
+  '9h: keep_both materializes sibling file');
+
+SELECT office_save_accept(:'la_id'::uuid,repeat('1',64),'p02-discard',:v1,
+  repeat('8',64),80,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":80}]',repeat('8',64))::jsonb,NULL) AS s_disc \gset
+SELECT (:'s_disc'::jsonb->>'branchId')::bigint AS b_disc \gset
+SELECT is((drive_branch_resolve(:u,:b_disc,'discard')->>'verb'),'discard',
+  '9i: drive_branch_resolve discard succeeds on Office conflict branch');
+SELECT is((SELECT status FROM drive_file_branches WHERE id=:b_disc),'discarded',
+  '9j: discarded branch status persisted');
+
+-- 10. drive_lock_list never exposes opaque_lock_value (even for space owner/admin).
+SELECT office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'LOCK','super-secret-wopi-opaque-token',NULL,1800);
+SELECT drive_file_lock(:u,:nid,'soft',NULL,:v_adopt,'drive-desktop',60);
+SELECT drive_lock_list(:u,:sid)::text AS lock_list_json \gset
+SELECT ok(position('super-secret-wopi-opaque-token' in :'lock_list_json')=0,
+  '10a: drive_lock_list never exposes opaque_lock_value to space owner/admin');
+SELECT ok(position('opaque_lock_value' in :'lock_list_json')=0,
+  '10b: drive_lock_list payload omits opaque_lock_value field');
+
+-- 11. Cross-cohort active WOPI lock exclusion (deadlock-free, no opaque value leak).
+SELECT drive_file_unlock(:u,:nid,false);
+SELECT drive_chunk_register(:editor_u,:sid,repeat('c',64),25);
+SELECT office_launch_begin(:editor_u,:nid,:v_adopt,'p02fake','dev-b','cohort-b',repeat('d',64),3600) AS lcohort_b \gset
+SELECT (:'lcohort_b'::jsonb->>'sessionId')::uuid AS sess_b \gset
+SELECT (:'lcohort_b'::jsonb->>'launchId')::uuid AS lb2_id \gset
+SELECT isnt(:'sess_b'::uuid,:'sess_a'::uuid,
+  '11a: cohort B uses an independent session on the same file');
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-cross-cohort-blocked',%s,%L,25,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,NULL)$$,:'lb2_id',repeat('d',64),:v_adopt,repeat('c',64),
+  format('[{"sha256":"%s","size":25}]',repeat('c',64))),
+  'BZ325','WOPI lock mismatch',
+  '11b: cohort B cannot bypass cohort A unexpired WOPI lock with NULL lock hash');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v_adopt::bigint,
+  '11c: blocked cross-cohort save leaves Drive head unchanged');
+SELECT office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'UNLOCK','super-secret-wopi-opaque-token',NULL,1800);
+SELECT office_save_accept(:'lb2_id'::uuid,repeat('d',64),'p02-cross-cohort-ok',:v_adopt,
+  repeat('c',64),25,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  format('[{"sha256":"%s","size":25}]',repeat('c',64))::jsonb,NULL) AS s_cb \gset
+SELECT is((:'s_cb'::jsonb->>'conflict')::boolean,false,
+  '11d: cohort B saves cleanly after cohort A releases WOPI lock');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),
+  (:'s_cb'::jsonb->>'versionId')::bigint,
+  '11e: cohort B save advances Drive head');
+SELECT (:'s_cb'::jsonb->>'versionId')::bigint AS v_after_cb \gset
+
+-- 12. Post-lock expiry checks use clock_timestamp() rather than transaction-start now().
+SELECT office_wopi_lock_apply(:'la_id'::uuid,repeat('1',64),'LOCK','p02-clock-lock',NULL,1800);
+SELECT encode(digest('p02-clock-lock','sha256'),'hex') AS clock_lock_hash \gset
+UPDATE office_wopi_locks SET expires_at=clock_timestamp()+interval '20 milliseconds'
+ WHERE session_id=:'sess_a'::uuid;
+SELECT ok((SELECT expires_at>now() FROM office_wopi_locks WHERE session_id=:'sess_a'::uuid),
+  '12a: short-lived WOPI lock is still unexpired relative to transaction-start now()');
+SELECT pg_sleep(0.06);
+SELECT throws_ok(format($$SELECT office_save_accept(%L::uuid,%L,'p02-clock-expired',%s,%L,25,
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  %L::jsonb,%L)$$,:'la_id',repeat('1',64),:v_after_cb,repeat('c',64),
+  format('[{"sha256":"%s","size":25}]',repeat('c',64)),:'clock_lock_hash'),
+  'BZ325',NULL,
+  '12b: post-lock clock_timestamp() check rejects lock that expired after BEGIN/now()');
+SELECT ok(position('clock_timestamp()' in pg_get_functiondef(
+  'public.office_save_accept(uuid,text,text,bigint,text,bigint,text,jsonb,text)'::regprocedure))>0,
+  '12c: office_save_accept uses clock_timestamp() for post-lock expiry checks');
+
+SELECT * FROM finish();
+ROLLBACK;

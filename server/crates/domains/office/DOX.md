@@ -29,7 +29,11 @@ Office provider configuration is organization-wide.
 All durable mutations call the existing Office/Drive reducers through scoped
 transactions. A chunk's transaction authorizes and takes the advisory lock,
 promotes its verified temporary object, calls the existing registration reducer,
-and commits. Final save is a separate `office_save_accept` transaction.
+and commits. Final save is a separate `office_save_accept` transaction (updated
+in `V013`): live node/provider/write authority (`BZ323`) is checked before
+session/lease/fence checks (`BZ324`), expired or stale WOPI locks fail closed
+(`BZ325`), `draining` stays `draining`, and stale conflict branches keep the
+shared cohort session on main.
 A lost commit returns 503 without an operation ID. Canonical bytes remain for
 recovery. Only temporary upload objects are removed. Saves use 4 MiB
 chunks, 200 MiB bound, lock hash and operation-key derivation.
