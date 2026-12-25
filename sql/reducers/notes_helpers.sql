@@ -51,7 +51,9 @@ AS $$
       SELECT 1 FROM public.users u
        WHERE u.id = p_user_id AND u.enabled
     ) THEN NULL
-    WHEN COALESCE(public.is_guest_account(p_user_id), TRUE) THEN NULL
+    WHEN EXISTS (
+      SELECT 1 FROM public.guest_accounts g WHERE g.user_id = p_user_id
+    ) THEN NULL
     WHEN NOT EXISTS (
       SELECT 1 FROM public.feature_toggles ft
        WHERE ft.key = 'feature.notes' AND ft.enabled
