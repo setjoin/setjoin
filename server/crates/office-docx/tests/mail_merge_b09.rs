@@ -138,6 +138,28 @@ fn make_xlsx(
     build_zip(&references)
 }
 
+fn custom_xlsx(workbook_calc_pr: &str, worksheet_calc_pr: &str, rows: &[String]) -> Vec<u8> {
+    let sheet_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"{SPREADSHEET_NS}\">{worksheet_calc_pr}<sheetData>{}</sheetData></worksheet>",
+        rows.join("")
+    );
+    let workbook = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"{SPREADSHEET_NS}\" xmlns:r=\"{OFFICE_REL_NS}\"><sheets><sheet name=\"Recipients\" sheetId=\"1\" r:id=\"rId1\"/></sheets>{workbook_calc_pr}</workbook>"
+    );
+    let rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"
+    );
+    build_zip(&[
+        ("xl/workbook.xml", workbook.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        (
+            "[Content_Types].xml",
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
+        ),
+    ])
+}
+
 fn csv_bytes(text: &str) -> Vec<u8> {
     text.as_bytes().to_vec()
 }
@@ -1724,6 +1746,290 @@ fn ragged_csv_rows_are_blocked_and_never_rendered() {
     let rendered = mapping.render_valid_records(&table);
     assert_eq!(rendered[0].row_index, 3);
     assert_eq!(rendered[0].rendered, "Bob:001");
+}
+
+#[test]
+fn preview_record_uses_dataset_duplicate_recipient_context() {
+    let table = parse_csv(
+        csv_bytes(
+            "email,name\nalice@example.com,Alice\nALICE@example.com,Alice Again\nbob@example.com,Bob\n",
+        )
+        .as_slice(),
+        &CsvOptions::default(),
+    )
+    .expect("CSV parses");
+    let mapping = MergeMapping::new(
+        "{{name}} <{{email}}>",
+        "email",
+        vec![
+            FieldMapping::new("name", "name", true),
+            FieldMapping::new("email", "email", true),
+        ],
+    )
+    .expect("valid mapping");
+
+    let batch = mapping.preview_batch(&table);
+    assert_eq!(batch.len(), 3);
+    assert!(matches!(&batch[0], PreviewOutcome::Preview(preview) if preview.row_index == 2));
+    assert!(matches!(
+        &batch[1],
+        PreviewOutcome::Blocked { row: 3, diagnostics }
+            if diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                RowDiagnostic::DuplicateRecipient { email, first_row }
+                    if email.eq_ignore_ascii_case("alice@example.com") && *first_row == 2
+            ))
+    ));
+    assert!(matches!(&batch[2], PreviewOutcome::Preview(preview) if preview.row_index == 4));
+
+    let first = mapping.preview_record(&table, &table.rows[0]);
+    assert!(matches!(
+        first,
+        PreviewOutcome::Preview(preview)
+            if preview.row_index == 2 && preview.rendered == "Alice <alice@example.com>"
+    ));
+    let duplicate = mapping.preview_record(&table, &table.rows[1]);
+    assert!(matches!(
+        &duplicate,
+        PreviewOutcome::Blocked { row: 3, diagnostics }
+            if diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                RowDiagnostic::DuplicateRecipient { first_row, .. } if *first_row == 2
+            ))
+    ));
+    let unique = mapping.preview_record(&table, &table.rows[2]);
+    assert!(matches!(
+        unique,
+        PreviewOutcome::Preview(preview)
+            if preview.row_index == 4 && preview.rendered == "Bob <bob@example.com>"
+    ));
+}
+
+#[test]
+fn xlsx_calc_completed_false_and_sheet_full_calc_on_load_are_stale() {
+    let rows = [
+        row_xml(
+            1,
+            &[inline_cell("A1", "email"), inline_cell("B1", "amount")],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\"><f>1+1</f><v>2</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let mapping = MergeMapping::new(
+        "{{email}} {{amount}}",
+        "email",
+        vec![
+            FieldMapping::new("email", "email", true),
+            FieldMapping::new("amount", "amount", true),
+        ],
+    )
+    .expect("valid mapping");
+
+    for calc_completed in ["0", "false"] {
+        let calc_pr = format!("<calcPr calcCompleted=\"{calc_completed}\"/>");
+        let bytes = custom_xlsx(&calc_pr, "", &rows);
+        let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect("parse incomplete-calculation workbook");
+        assert!(
+            matches!(
+                &table.rows[0].cells[1].formula,
+                FormulaStatus::UnconfirmedFormula { formula, reason }
+                    if formula == "1+1" && reason.contains("recalculation")
+            ),
+            "calcCompleted={calc_completed} must mark cached formulas stale"
+        );
+        let outcomes = mapping.preview_batch(&table);
+        assert!(matches!(
+            &outcomes[0],
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    RowDiagnostic::UnconfirmedFormula { column, .. } if column == "amount"
+                ))
+        ));
+        assert!(mapping.render_valid_records(&table).is_empty());
+    }
+
+    let fresh_bytes = custom_xlsx("<calcPr calcCompleted=\"1\"/>", "", &rows);
+    let fresh = parse_xlsx(&fresh_bytes, &XlsxOptions::new("Recipients"))
+        .expect("parse completed-calculation workbook");
+    assert!(matches!(
+        &fresh.rows[0].cells[1].formula,
+        FormulaStatus::ConfirmedValue { formula, value }
+            if formula == "1+1" && value == "2"
+    ));
+
+    for full_calc in ["1", "true"] {
+        let sheet_calc = format!("<sheetCalcPr fullCalcOnLoad=\"{full_calc}\"/>");
+        let bytes = custom_xlsx("", &sheet_calc, &rows);
+        let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect("parse full-recalc worksheet");
+        assert!(
+            matches!(
+                &table.rows[0].cells[1].formula,
+                FormulaStatus::UnconfirmedFormula { formula, reason }
+                    if formula == "1+1" && reason.contains("recalculation")
+            ),
+            "sheetCalcPr fullCalcOnLoad={full_calc} must mark cached formulas stale"
+        );
+        let outcomes = mapping.preview_batch(&table);
+        assert!(matches!(
+            &outcomes[0],
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    RowDiagnostic::UnconfirmedFormula { column, .. } if column == "amount"
+                ))
+        ));
+        assert!(mapping.render_valid_records(&table).is_empty());
+    }
+}
+
+#[test]
+fn xlsx_array_formula_ref_range_marks_non_anchor_cells_as_formula_derived() {
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "amount"),
+                inline_cell("C1", "total"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\"><f t=\"array\" ref=\"B2:B3\">SUM(1,2)</f><v>3</v></c>".to_string(),
+                inline_cell("C2", "literal"),
+            ],
+        ),
+        row_xml(
+            3,
+            &[
+                inline_cell("A3", "bob@example.com"),
+                "<c r=\"B3\"><v>7</v></c>".to_string(),
+                inline_cell("C3", "literal"),
+            ],
+        ),
+    ];
+    let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, None);
+    let strict_options = XlsxOptions {
+        formula_policy: FormulaPolicy::RequireConfirmation,
+        ..XlsxOptions::new("Recipients")
+    };
+    let strict = parse_xlsx(&bytes, &strict_options).expect("parse array formula");
+    assert_eq!(
+        strict.rows[0].cells[2].formula,
+        FormulaStatus::Literal,
+        "cells outside the array range stay literal"
+    );
+    assert!(matches!(
+        &strict.rows[0].cells[1].formula,
+        FormulaStatus::UnconfirmedFormula { .. }
+    ));
+    assert!(matches!(
+        &strict.rows[1].cells[1].formula,
+        FormulaStatus::UnconfirmedFormula { formula, reason }
+            if formula == "SUM(1,2)" && reason.contains("formula range")
+    ));
+    assert_eq!(strict.rows[1].cells[1].value, CellValue::Empty);
+    assert_eq!(
+        strict.rows[1].cells[1].formula.label(),
+        "unconfirmed_formula"
+    );
+
+    let mapping = MergeMapping::new(
+        "{{email}} {{amount}}",
+        "email",
+        vec![
+            FieldMapping::new("email", "email", true),
+            FieldMapping::new("amount", "amount", true),
+        ],
+    )
+    .expect("valid mapping");
+    let outcomes = mapping.preview_batch(&strict);
+    assert!(matches!(
+        &outcomes[0],
+        PreviewOutcome::Blocked { row: 2, .. }
+    ));
+    assert!(matches!(
+        &outcomes[1],
+        PreviewOutcome::Blocked { row: 3, diagnostics }
+            if diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                RowDiagnostic::UnconfirmedFormula { column, .. } if column == "amount"
+            ))
+    ));
+    assert!(mapping.render_valid_records(&strict).is_empty());
+
+    let shared_rows = [
+        row_xml(
+            1,
+            &[inline_cell("A1", "email"), inline_cell("B1", "amount")],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\"><f t=\"shared\" ref=\"B2:B3\" si=\"0\">1+1</f><v>2</v></c>"
+                    .to_string(),
+            ],
+        ),
+        row_xml(
+            3,
+            &[
+                inline_cell("A3", "bob@example.com"),
+                "<c r=\"B3\"><v>4</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let shared_sheets = [("Recipients".to_string(), worksheet_xml(&shared_rows))];
+    let shared_bytes = make_xlsx(false, false, &shared_sheets, None, None);
+    let shared = parse_xlsx(&shared_bytes, &strict_options).expect("parse shared formula");
+    assert!(matches!(
+        &shared.rows[1].cells[1].formula,
+        FormulaStatus::UnconfirmedFormula { reason, .. } if reason.contains("formula range")
+    ));
+    assert_eq!(shared.rows[1].cells[1].value, CellValue::Empty);
+
+    for reference in [
+        "not-a-range",
+        "B2:B3:extra",
+        "B3:B2",
+        "A1:XFD1048576",
+        "A1:ZZ10000",
+    ] {
+        let bad_rows = [
+            row_xml(
+                1,
+                &[inline_cell("A1", "email"), inline_cell("B1", "amount")],
+            ),
+            row_xml(
+                2,
+                &[
+                    inline_cell("A2", "alice@example.com"),
+                    format!(
+                        "<c r=\"B2\"><f t=\"array\" ref=\"{reference}\">SUM(1)</f><v>1</v></c>"
+                    ),
+                ],
+            ),
+        ];
+        let bad_sheets = [("Recipients".to_string(), worksheet_xml(&bad_rows))];
+        let bad_bytes = make_xlsx(false, false, &bad_sheets, None, None);
+        let error = parse_xlsx(&bad_bytes, &XlsxOptions::new("Recipients"))
+            .expect_err("invalid or oversized formula ref must fail closed");
+        assert!(
+            matches!(error, MailMergeError::InvalidXlsx(_)),
+            "formula ref {reference} must be rejected"
+        );
+    }
 }
 
 #[test]

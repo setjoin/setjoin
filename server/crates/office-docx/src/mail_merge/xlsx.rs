@@ -145,6 +145,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
                 DateSystem::Excel1900
             },
             workbook_stale: workbook_info.stale,
+            sheet_stale: false,
             policy: options.formula_policy,
             limits,
             materialized: MaterializedBudget::new(limits.max_materialized_bytes),
@@ -300,6 +301,7 @@ struct CellContext<'a> {
     styles: &'a Styles,
     date_system: DateSystem,
     workbook_stale: bool,
+    sheet_stale: bool,
     policy: FormulaPolicy,
     limits: &'a TableLimits,
     materialized: MaterializedBudget,
@@ -336,9 +338,26 @@ struct SheetRow {
 struct RawCell {
     cell_type: Option<String>,
     style_index: u32,
-    formula: Option<(String, Option<String>, bool)>,
+    formula: Option<RawFormula>,
     cached: Option<String>,
     inline: Option<String>,
+}
+
+struct RawFormula {
+    text: String,
+    kind: Option<String>,
+    calculate_cell: bool,
+    range: Option<FormulaRange>,
+}
+
+struct FormulaRange {
+    reference: String,
+    anchor_ref: String,
+    start_row: usize,
+    start_col: usize,
+    end_row: usize,
+    end_col: usize,
+    formula: String,
 }
 
 fn part_text<'a>(part: &str, bytes: &'a [u8]) -> Result<&'a str, MailMergeError> {
@@ -600,6 +619,16 @@ fn parse_workbook_dom(document: &XmlDocument<'_>) -> Result<WorkbookInfo, MailMe
                         if enabled {
                             info.stale = true;
                         }
+                    }
+                }
+                if let Some(value) = child.attribute("calcCompleted") {
+                    let completed = parse_bool_attr(value).ok_or_else(|| {
+                        MailMergeError::InvalidXlsx(format!(
+                            "calcPr/@calcCompleted is not a boolean: {value:?}"
+                        ))
+                    })?;
+                    if !completed {
+                        info.stale = true;
                     }
                 }
             }
@@ -963,6 +992,27 @@ fn parse_worksheet_dom(
             detail: "root element is not a SpreadsheetML worksheet".to_string(),
         });
     }
+    let mut sheet_stale = false;
+    for child in root.children().filter(Node::is_element) {
+        if child.tag_name().namespace() != Some(SPREADSHEETML_NS)
+            || child.tag_name().name() != "sheetCalcPr"
+        {
+            continue;
+        }
+        if let Some(value) = child.attribute("fullCalcOnLoad") {
+            let enabled = parse_bool_attr(value).ok_or_else(|| {
+                MailMergeError::InvalidXlsx(format!(
+                    "worksheet {sheet_name:?} sheetCalcPr/@fullCalcOnLoad is not a boolean: {value:?}"
+                ))
+            })?;
+            if enabled {
+                sheet_stale = true;
+            }
+        }
+    }
+    if sheet_stale {
+        context.sheet_stale = true;
+    }
     let sheet_data = root
         .children()
         .filter(Node::is_element)
@@ -972,6 +1022,7 @@ fn parse_worksheet_dom(
         })
         .ok_or_else(|| MailMergeError::EmptySheet(sheet_name.to_string()))?;
     let mut rows: Vec<SheetRow> = Vec::new();
+    let mut formula_ranges: Vec<FormulaRange> = Vec::new();
     let mut previous_row = 0usize;
     for row_node in sheet_data.children().filter(Node::is_element) {
         if row_node.tag_name().namespace() != Some(SPREADSHEETML_NS)
@@ -1043,7 +1094,7 @@ fn parse_worksheet_dom(
                 Some(value) => parse_u32_attr(value, &format!("cell {cell_ref} style"))?,
                 None => 0,
             };
-            let mut formula: Option<(String, Option<String>, bool)> = None;
+            let mut formula: Option<RawFormula> = None;
             let mut cached: Option<String> = None;
             let mut inline: Option<String> = None;
             for child in cell_node.children().filter(Node::is_element) {
@@ -1061,25 +1112,48 @@ fn parse_worksheet_dom(
                             })?,
                             None => false,
                         };
-                        formula = Some((element_text(child), kind, calculate_cell));
+                        let formula_text = element_text(child);
+                        let range = match child.attribute("ref") {
+                            Some(reference) => Some(parse_formula_range(
+                                reference,
+                                &cell_ref,
+                                &formula_text,
+                                context.limits,
+                            )?),
+                            None => None,
+                        };
+                        formula = Some(RawFormula {
+                            text: formula_text,
+                            kind,
+                            calculate_cell,
+                            range,
+                        });
                     }
                     "v" => cached = Some(element_text(child)),
                     "is" => inline = Some(collect_rich_text(child)),
                     _ => {}
                 }
             }
-            let raw_cell = RawCell {
+            let mut raw_cell = RawCell {
                 cell_type: cell_node.attribute("t").map(str::to_string),
                 style_index,
                 formula,
                 cached,
                 inline,
             };
+            if let Some(range) = raw_cell
+                .formula
+                .as_mut()
+                .and_then(|formula| formula.range.take())
+            {
+                formula_ranges.push(range);
+            }
             let cell = build_cell(&cell_ref, row_index, column_index + 1, raw_cell, context)?;
             cells.insert(column_index, cell);
         }
         rows.push(SheetRow { row_index, cells });
     }
+    apply_formula_ranges(&mut rows, &formula_ranges, context.limits)?;
     Ok(rows)
 }
 
@@ -1138,6 +1212,163 @@ fn parse_cell_reference(reference: &str) -> Result<(usize, usize), MailMergeErro
     Ok((column - 1, row))
 }
 
+fn parse_range_cell_reference(reference: &str) -> Result<(usize, usize), MailMergeError> {
+    let reference = reference.trim();
+    let without_column_anchor = reference.strip_prefix('$').unwrap_or(reference);
+    let column_end = without_column_anchor
+        .bytes()
+        .position(|byte| !byte.is_ascii_alphabetic())
+        .unwrap_or(without_column_anchor.len());
+    let row_part = without_column_anchor
+        .get(column_end..)
+        .unwrap_or("")
+        .strip_prefix('$')
+        .unwrap_or_else(|| without_column_anchor.get(column_end..).unwrap_or(""));
+    let normalized = format!("{}{}", &without_column_anchor[..column_end], row_part);
+    parse_cell_reference(&normalized)
+}
+
+fn parse_formula_range(
+    reference: &str,
+    cell_ref: &str,
+    formula_text: &str,
+    limits: &TableLimits,
+) -> Result<FormulaRange, MailMergeError> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return Err(MailMergeError::InvalidXlsx(format!(
+            "cell {cell_ref} formula ref is empty"
+        )));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (start, end) = match parts.as_slice() {
+        [single] => {
+            let cell = parse_range_cell_reference(single).map_err(|_| {
+                MailMergeError::InvalidXlsx(format!(
+                    "cell {cell_ref} has invalid formula ref {reference:?}"
+                ))
+            })?;
+            (cell, cell)
+        }
+        [first, second] => {
+            let start = parse_range_cell_reference(first).map_err(|_| {
+                MailMergeError::InvalidXlsx(format!(
+                    "cell {cell_ref} has invalid formula ref {reference:?}"
+                ))
+            })?;
+            let end = parse_range_cell_reference(second).map_err(|_| {
+                MailMergeError::InvalidXlsx(format!(
+                    "cell {cell_ref} has invalid formula ref {reference:?}"
+                ))
+            })?;
+            (start, end)
+        }
+        _ => {
+            return Err(MailMergeError::InvalidXlsx(format!(
+                "cell {cell_ref} has invalid formula ref {reference:?}"
+            )));
+        }
+    };
+    let ((start_col, start_row), (end_col, end_row)) = (start, end);
+    if start_row > end_row || start_col > end_col {
+        return Err(MailMergeError::InvalidXlsx(format!(
+            "cell {cell_ref} formula ref {reference:?} is not an ordered range"
+        )));
+    }
+    let max_rows = limits.max_rows.saturating_add(1);
+    if end_row > max_rows || end_col >= limits.max_columns {
+        return Err(MailMergeError::InvalidXlsx(format!(
+            "cell {cell_ref} formula ref {reference:?} exceeds worksheet limits"
+        )));
+    }
+    let range_rows = end_row.saturating_sub(start_row).saturating_add(1);
+    let range_columns = end_col.saturating_sub(start_col).saturating_add(1);
+    let max_cells = max_rows.saturating_mul(limits.max_columns);
+    let range_cells = range_rows.checked_mul(range_columns).ok_or_else(|| {
+        MailMergeError::InvalidXlsx(format!(
+            "cell {cell_ref} formula ref {reference:?} is oversized"
+        ))
+    })?;
+    if range_cells > max_cells {
+        return Err(MailMergeError::InvalidXlsx(format!(
+            "cell {cell_ref} formula ref {reference:?} is oversized"
+        )));
+    }
+    Ok(FormulaRange {
+        reference: trimmed.to_string(),
+        anchor_ref: cell_ref.to_string(),
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+        formula: formula_text.to_string(),
+    })
+}
+
+fn apply_formula_ranges(
+    rows: &mut [SheetRow],
+    ranges: &[FormulaRange],
+    limits: &TableLimits,
+) -> Result<(), MailMergeError> {
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let max_work = limits
+        .max_rows
+        .saturating_add(1)
+        .saturating_mul(limits.max_columns);
+    let mut work = 0usize;
+    for range in ranges {
+        let start_index = rows.partition_point(|row| row.row_index < range.start_row);
+        for row in rows[start_index..].iter_mut() {
+            if row.row_index > range.end_row {
+                break;
+            }
+            work = work.saturating_add(1);
+            if work > max_work {
+                return Err(MailMergeError::InvalidXlsx(format!(
+                    "formula range {} anchored at {} exceeds range work budget",
+                    range.reference, range.anchor_ref
+                )));
+            }
+            for (_, cell) in row.cells.range_mut(range.start_col..=range.end_col) {
+                work = work.saturating_add(1);
+                if work > max_work {
+                    return Err(MailMergeError::InvalidXlsx(format!(
+                        "formula range {} anchored at {} exceeds range work budget",
+                        range.reference, range.anchor_ref
+                    )));
+                }
+                if !matches!(cell.formula, FormulaStatus::Literal) {
+                    continue;
+                }
+                let reason = format!(
+                    "cell is covered by formula range {} anchored at {}; result requires confirmation",
+                    range.reference, range.anchor_ref
+                );
+                match &cell.value {
+                    CellValue::Error(code) => {
+                        let code = code.clone();
+                        cell.value = CellValue::Empty;
+                        cell.formula = FormulaStatus::FormulaError {
+                            formula: range.formula.clone(),
+                            code,
+                        };
+                    }
+                    _ => {
+                        cell.value = CellValue::Empty;
+                        cell.formula = FormulaStatus::UnconfirmedFormula {
+                            formula: range.formula.clone(),
+                            reason,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn column_letters(mut column: usize) -> String {
     let mut letters = Vec::new();
     loop {
@@ -1183,7 +1414,13 @@ fn build_cell(
         cached,
         inline,
     } = raw;
-    if let Some((formula_text, formula_kind, calculate_cell)) = formula {
+    if let Some(RawFormula {
+        text: formula_text,
+        kind: formula_kind,
+        calculate_cell,
+        range: _,
+    }) = formula
+    {
         return build_formula_cell(
             cell_ref,
             row_index,
@@ -1428,6 +1665,11 @@ fn build_formula_cell(
     if matches!(cell_type, Some("str") | Some("inlineStr") | Some("s")) {
         return Ok(unconfirmed(
             "cached formula string result requires confirmation",
+        ));
+    }
+    if context.sheet_stale {
+        return Ok(unconfirmed(
+            "worksheet requests full recalculation on load; cached value is stale",
         ));
     }
     if context.workbook_stale {

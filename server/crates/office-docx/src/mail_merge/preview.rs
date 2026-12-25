@@ -205,9 +205,26 @@ impl MergeMapping {
         outcomes
     }
 
-    /// Preview one isolated record with no cross-row duplicate context.
+    /// Preview one isolated record using the table's full duplicate-recipient
+    /// context: the first valid occurrence of a recipient renders, while a
+    /// later duplicate is blocked with the same diagnostic as
+    /// [`Self::preview_batch`].
     pub fn preview_record(&self, table: &DataTable, row: &DataRow) -> PreviewOutcome {
         let mut seen_recipients: BTreeMap<String, usize> = BTreeMap::new();
+        let target_position = table
+            .rows
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, row))
+            .or_else(|| {
+                table
+                    .rows
+                    .iter()
+                    .position(|candidate| candidate.row_index == row.row_index)
+            });
+        let prefix_end = target_position.unwrap_or(table.rows.len());
+        for candidate in &table.rows[..prefix_end] {
+            self.register_valid_recipient(table, candidate, &mut seen_recipients);
+        }
         self.evaluate_row(table, row, &mut seen_recipients)
     }
 
@@ -401,6 +418,34 @@ impl MergeMapping {
             fields: snapshot,
             rendered,
         })
+    }
+
+    /// Record a row's valid recipient email as the first occurrence when it is
+    /// not already present, mirroring the duplicate tracking in
+    /// [`Self::evaluate_row`].
+    fn register_valid_recipient(
+        &self,
+        table: &DataTable,
+        row: &DataRow,
+        seen_recipients: &mut BTreeMap<String, usize>,
+    ) {
+        let Some(column_index) = table.header_index(&self.recipient_column) else {
+            return;
+        };
+        let Some(cell) = row.cells.get(column_index) else {
+            return;
+        };
+        if cell_blocks_value(cell) {
+            return;
+        }
+        let Some(email) = cell.display_text() else {
+            return;
+        };
+        if !is_valid_email_address(&email) {
+            return;
+        }
+        let normalized = email.to_ascii_lowercase();
+        seen_recipients.entry(normalized).or_insert(row.row_index);
     }
 }
 
