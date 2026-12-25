@@ -921,9 +921,6 @@ pub fn shift_formula_references(
     column_offset: i64,
 ) -> Result<String> {
     let _ = scan_sheet_references(formula)?;
-    if row_offset == 0 && column_offset == 0 {
-        return Ok(formula.to_owned());
-    }
     let mut shift = CopyShift {
         formula,
         row_offset,
@@ -1644,6 +1641,25 @@ mod tests {
         ] {
             let error = shift_formula_references(formula, 1, 1)
                 .expect_err("unsupported shape must be refused");
+            assert!(
+                error.is_unsupported(),
+                "{formula:?} expected Unsupported, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_shift_refuses_unsupported_shapes_even_at_zero_offset() {
+        for formula in [
+            "A1#+1",
+            "SUM(A1:B2#)",
+            "R1C1+1",
+            "R[1]C[1]",
+            "SUM(Sheet1!A1:Sheet2!B2)",
+            "Sheet1!A1:Sheet2!B2",
+        ] {
+            let error = shift_formula_references(formula, 0, 0)
+                .expect_err("unsupported shape must be refused at zero offset");
             assert!(
                 error.is_unsupported(),
                 "{formula:?} expected Unsupported, got {error:?}"

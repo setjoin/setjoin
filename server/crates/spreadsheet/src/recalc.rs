@@ -266,6 +266,7 @@ struct NameExpansion {
     regions: BTreeSet<Region>,
     used_names: BTreeSet<String>,
     name_cycle: bool,
+    min_cycle_stack: Option<usize>,
     max_depth: usize,
     depth_exceeded: bool,
 }
@@ -276,7 +277,29 @@ struct Collected {
     used_names: BTreeSet<String>,
     max_depth: usize,
     name_cycle: bool,
+    min_cycle_stack: Option<usize>,
     depth_exceeded: bool,
+}
+
+impl Collected {
+    fn record_cycle(&mut self, stack_index: usize) {
+        self.name_cycle = true;
+        self.min_cycle_stack = Some(match self.min_cycle_stack {
+            Some(current) => current.min(stack_index),
+            None => stack_index,
+        });
+    }
+
+    fn merge_cycle(&mut self, index: Option<usize>) {
+        let Some(index) = index else {
+            return;
+        };
+        self.name_cycle = true;
+        self.min_cycle_stack = Some(match self.min_cycle_stack {
+            Some(current) => current.min(index),
+            None => index,
+        });
+    }
 }
 
 struct Collector {
@@ -435,14 +458,14 @@ impl ExpansionContext<'_> {
         let Some(definition) = names.get(&folded) else {
             return Ok(());
         };
-        if self.name_stack.iter().any(|entry| entry == &folded) {
-            output.name_cycle = true;
+        if let Some(stack_index) = self.name_stack.iter().position(|entry| entry == &folded) {
+            output.record_cycle(stack_index);
             return Ok(());
         }
         let Some(program) = definition else {
             return Ok(());
         };
-        if depth + 1 > MAX_FORMULA_DEPTH {
+        if depth + 1 > MAX_FORMULA_DEPTH || self.name_stack.len() >= MAX_FORMULA_DEPTH {
             output.depth_exceeded = true;
             return Ok(());
         }
@@ -450,20 +473,31 @@ impl ExpansionContext<'_> {
         let expansion = if let Some(cached) = self.expansions.get(&key) {
             Rc::clone(cached)
         } else {
+            let stack_base = self.name_stack.len();
             self.name_stack.push(folded.clone());
             let mut collected = Collected::default();
-            self.collect_expression(program, context_sheet, 0, &mut collected)?;
+            let program_base = depth + 1;
+            self.collect_expression(program, context_sheet, program_base, &mut collected)?;
             self.name_stack.pop();
+            let relative_max_depth = collected.max_depth.saturating_sub(program_base);
             let combined_depth_exceeded =
-                collected.depth_exceeded || collected.max_depth > MAX_FORMULA_DEPTH;
+                collected.depth_exceeded || relative_max_depth > MAX_FORMULA_DEPTH;
             let expansion = Rc::new(NameExpansion {
                 regions: collected.regions,
                 used_names: collected.used_names,
                 name_cycle: collected.name_cycle,
-                max_depth: collected.max_depth,
+                min_cycle_stack: collected.min_cycle_stack,
+                max_depth: relative_max_depth,
                 depth_exceeded: combined_depth_exceeded,
             });
-            if !expansion.name_cycle && !expansion.depth_exceeded {
+            // A cycle that reaches an active caller outside this expansion is
+            // context-dependent; every other result (including over-depth and
+            // self/internal cycles) is deterministic and memoized so shared
+            // DAG names expand in linear work.
+            let caller_stack_tainted = expansion
+                .min_cycle_stack
+                .is_some_and(|index| index < stack_base);
+            if !caller_stack_tainted {
                 self.expansions.insert(key, Rc::clone(&expansion));
             }
             expansion
@@ -476,6 +510,7 @@ impl ExpansionContext<'_> {
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
         output.name_cycle |= expansion.name_cycle;
+        output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
             .regions
             .len()
@@ -721,7 +756,20 @@ impl DependencyGraph {
                 }
             }
         }
-        (0..count).filter(|id| !processed[*id]).collect()
+        let mut blocked: BTreeSet<usize> = (0..count)
+            .filter(|id| !processed[*id] || self.nodes[*id].name_cycle)
+            .collect();
+        let mut queue: VecDeque<usize> = blocked.iter().copied().collect();
+        while let Some(id) = queue.pop_front() {
+            if let Some(consumers) = self.dependents.get(id) {
+                for consumer in consumers {
+                    if blocked.insert(*consumer) {
+                        queue.push_back(*consumer);
+                    }
+                }
+            }
+        }
+        blocked
     }
 
     fn nodes_affected_by_grid_edit(&self, edited_sheet: usize, edit: GridEdit) -> BTreeSet<usize> {

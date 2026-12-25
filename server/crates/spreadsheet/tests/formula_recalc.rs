@@ -1880,3 +1880,144 @@ fn upper_and_lower_enforce_the_cell_text_limit() {
     cached_error(&workbook, 0, "B1", "#VALUE!");
     cached_error(&workbook, 0, "B2", "#VALUE!");
 }
+
+#[test]
+fn deep_distinct_defined_name_chain_reports_depth_exceeded_without_stack_overflow() {
+    let mut workbook = Workbook::with_sheet_name("DeepNames").expect("workbook");
+    for index in 0..399 {
+        workbook
+            .set_defined_name(&format!("N_{index}"), &format!("N_{}", index + 1))
+            .unwrap_or_else(|error| panic!("N{index}: {error}"));
+    }
+    workbook.set_defined_name("N_399", "1").expect("N_399");
+
+    // Grid edits expand every defined name even when there are no formulas.
+    workbook.insert_rows(0, 1, 1).expect("name-only row insert");
+    workbook.delete_rows(0, 1, 1).expect("name-only row delete");
+
+    workbook.set_formula(0, a1("A1"), "=N_0").expect("A1");
+    assert_eq!(
+        workbook
+            .evaluate_cell(0, a1("A1"))
+            .expect("evaluate deep chain"),
+        CellValue::Error("#VALUE!".to_owned())
+    );
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental deep chain recalc");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    assert!(!report.has_cycles());
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+
+    workbook
+        .set_formula(0, a1("A1"), "=N_0+1")
+        .expect("A1 formula edit");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental deep chain recalc after edit");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+
+    let report = workbook.recalculate().expect("full deep chain recalc");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    assert!(!report.has_cycles());
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+
+    // A grid edit with formulas present rebuilds the graph and name seeds.
+    workbook.insert_rows(0, 1, 1).expect("formula row insert");
+    workbook.delete_rows(0, 1, 1).expect("formula row delete");
+    workbook.recalculate().expect("recalc after grid edits");
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+}
+
+#[test]
+fn cyclic_defined_name_blocks_formula_and_downstream_dependents() {
+    let build = || {
+        let mut workbook = Workbook::with_sheet_name("NamedCycleDownstream").expect("workbook");
+        workbook
+            .set_defined_name("Loop", "Loop+1")
+            .expect("Loop name");
+        workbook.set_formula(0, a1("A1"), "=Loop").expect("A1");
+        workbook
+            .set_formula(0, a1("B1"), "=IFERROR(A1,42)")
+            .expect("B1");
+        workbook
+            .set_formula(0, a1("C1"), "=ISERROR(A1)")
+            .expect("C1");
+        workbook.set_formula(0, a1("D1"), "=COUNT(A1)").expect("D1");
+        workbook
+    };
+    let expected_cycles = vec![
+        CellLocation {
+            sheet_index: 0,
+            address: a1("A1"),
+        },
+        CellLocation {
+            sheet_index: 0,
+            address: a1("B1"),
+        },
+        CellLocation {
+            sheet_index: 0,
+            address: a1("C1"),
+        },
+        CellLocation {
+            sheet_index: 0,
+            address: a1("D1"),
+        },
+    ];
+    let assert_blocked = |workbook: &Workbook, report: &setjoin_spreadsheet::RecalcReport| {
+        assert!(report.has_cycles());
+        assert_eq!(report.cycle_cells, expected_cycles);
+        for address in ["A1", "B1", "C1", "D1"] {
+            cached_error(workbook, 0, address, "#VALUE!");
+        }
+    };
+
+    let mut full = build();
+    let report = full.recalculate().expect("full named cycle recalc");
+    assert_blocked(&full, &report);
+    let mut incremental = build();
+    let report = incremental
+        .recalculate_incremental()
+        .expect("incremental named cycle recalc");
+    assert_blocked(&incremental, &report);
+    assert_cells_equal(&full, &incremental, "named cycle full vs incremental");
+}
+
+#[test]
+fn truncated_defined_names_are_not_masked_by_error_handling_functions() {
+    let mut workbook = Workbook::with_sheet_name("TruncatedNames").expect("workbook");
+    for index in 0..600 {
+        workbook
+            .set_defined_name(
+                &format!("DeepName{index}"),
+                &format!("DeepName{}", index + 1),
+            )
+            .unwrap_or_else(|error| panic!("DeepName{index}: {error}"));
+    }
+    workbook
+        .set_defined_name("DeepName600", "1")
+        .expect("DeepName600");
+    let formulas = [
+        ("A1", "=IFERROR(DeepName300,42)"),
+        ("A2", "=ISERROR(DeepName300)"),
+        ("A3", "=ISNA(DeepName300)"),
+        ("A4", "=ISBLANK(DeepName300)"),
+        ("A5", "=COUNTA(DeepName300)"),
+    ];
+    for (address, formula) in formulas {
+        workbook
+            .set_formula(0, a1(address), formula)
+            .unwrap_or_else(|error| panic!("set formula {address}: {error}"));
+    }
+    let report = workbook.recalculate().expect("truncated name recalc");
+    assert_eq!(report.total_formulas, formulas.len());
+    assert_eq!(report.recalculated, formulas.len());
+    assert!(!report.has_cycles());
+    for (address, _) in formulas {
+        cached_error(&workbook, 0, address, "#VALUE!");
+    }
+}

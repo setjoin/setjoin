@@ -513,6 +513,11 @@ impl<'a> Parser<'a> {
                     text.push('"');
                     index += 1;
                 } else {
+                    if text.encode_utf16().count() > MAX_TEXT_UNITS {
+                        return Err(format!(
+                            "string literal exceeds {MAX_TEXT_UNITS} UTF-16 code units"
+                        ));
+                    }
                     self.pos = index;
                     return Ok(text);
                 }
@@ -911,6 +916,8 @@ struct EvalContext<'a> {
     name_cache: BTreeMap<(usize, String), Value>,
     budget: &'a mut EvalBudget,
     truncated: bool,
+    /// Number of detected active-stack name cycles during this evaluation.
+    cycle_hits: usize,
 }
 
 impl EvalContext<'_> {
@@ -942,6 +949,9 @@ fn evaluate_expr(
     ctx: &mut EvalContext<'_>,
     depth: usize,
 ) -> Value {
+    if ctx.truncated {
+        return Value::error(ERR_VALUE);
+    }
     if depth > MAX_FORMULA_DEPTH {
         ctx.truncated = true;
         return Value::error(ERR_VALUE);
@@ -949,7 +959,7 @@ fn evaluate_expr(
     if !ctx.charge(1) {
         return Value::error(ERR_VALUE);
     }
-    match expr {
+    let value = match expr {
         Expr::Number(number) => Value::Number(*number),
         Expr::Text(text) => Value::Text(text.clone()),
         Expr::Bool(flag) => Value::Bool(*flag),
@@ -959,6 +969,9 @@ fn evaluate_expr(
         Expr::Name(name) => evaluate_name(name, sheet_index, ctx, depth),
         Expr::Unary { negate, operand } => {
             let value = evaluate_expr(operand, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
             if *negate {
                 match value.coerce_number() {
                     Ok(number) => {
@@ -980,6 +993,9 @@ fn evaluate_expr(
         }
         Expr::Percent(operand) => {
             let value = evaluate_expr(operand, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
             match value.coerce_number() {
                 Ok(number) => {
                     let scaled = number / 100.0;
@@ -994,16 +1010,27 @@ fn evaluate_expr(
         }
         Expr::Binary { op, left, right } => {
             let left = evaluate_expr(left, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
             if let Some(literal) = left.error_literal() {
                 return Value::Error(literal.to_owned());
             }
             let right = evaluate_expr(right, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
             if let Some(literal) = right.error_literal() {
                 return Value::Error(literal.to_owned());
             }
             evaluate_binary(*op, left, right)
         }
         Expr::Call { name, args } => evaluate_call(name, args, sheet_index, ctx, depth),
+    };
+    if ctx.truncated {
+        Value::error(ERR_VALUE)
+    } else {
+        value
     }
 }
 
@@ -1110,15 +1137,17 @@ fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, dept
         return Value::error(ERR_NAME);
     };
     if ctx.name_stack.iter().any(|entry| entry == &folded) {
+        ctx.cycle_hits = ctx.cycle_hits.saturating_add(1);
         return Value::error(ERR_CYCLE);
     }
     let Some(expr) = definition else {
         return Value::error(ERR_VALUE);
     };
+    let hits_before = ctx.cycle_hits;
     ctx.name_stack.push(folded);
     let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
     ctx.name_stack.pop();
-    if !ctx.truncated {
+    if !ctx.truncated && ctx.cycle_hits == hits_before && !contains_cycle_error(&value) {
         ctx.name_cache.insert(key, value.clone());
     }
     value
@@ -1176,6 +1205,9 @@ fn evaluate_reference(
     };
     let mut values = Vec::new();
     for (row_index, row) in sheet.rows.range(row_start..=row_end) {
+        if !ctx.charge(1) {
+            return Value::error(ERR_VALUE);
+        }
         for (column, _cell) in row.cells.range(column_start..=column_end) {
             let Ok(address) = CellAddr::new(*row_index, *column) else {
                 continue;
@@ -1222,6 +1254,9 @@ fn evaluate_call(
     ctx: &mut EvalContext<'_>,
     depth: usize,
 ) -> Value {
+    if ctx.truncated {
+        return Value::error(ERR_VALUE);
+    }
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
         "IF" => {
@@ -1232,6 +1267,9 @@ fn evaluate_call(
                 return Value::error(ERR_VALUE);
             };
             let condition = evaluate_expr(condition, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
             let flag = match condition.coerce_bool() {
                 Ok(flag) => flag,
                 Err(literal) => return Value::Error(literal),
@@ -1247,6 +1285,9 @@ fn evaluate_call(
                 return Value::error(ERR_VALUE);
             };
             let value = evaluate_expr(selected, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
             return value.scalar().unwrap_or_else(Value::Error);
         }
         "IFERROR" | "IFNA" => {
@@ -1257,6 +1298,12 @@ fn evaluate_call(
                 return Value::error(ERR_VALUE);
             };
             let value = evaluate_expr(value, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if value.error_literal() == Some(ERR_CYCLE) {
+                return Value::error(ERR_CYCLE);
+            }
             let should_fallback = match value.error_literal() {
                 Some(literal) => upper == "IFERROR" || literal == ERR_NA,
                 None => false,
@@ -1265,6 +1312,9 @@ fn evaluate_call(
                 return value;
             }
             let fallback = evaluate_expr(fallback, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
             return fallback.scalar().unwrap_or_else(Value::Error);
         }
         "ISERROR" | "ISNA" => {
@@ -1275,6 +1325,12 @@ fn evaluate_call(
                 return Value::error(ERR_VALUE);
             };
             let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if value.error_literal() == Some(ERR_CYCLE) {
+                return Value::error(ERR_CYCLE);
+            }
             return match value.error_literal() {
                 Some(literal) => {
                     if upper == "ISNA" {
@@ -1294,6 +1350,12 @@ fn evaluate_call(
                 return Value::error(ERR_VALUE);
             };
             let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if value.error_literal() == Some(ERR_CYCLE) {
+                return Value::error(ERR_CYCLE);
+            }
             let value = value.dereference();
             return match value {
                 Value::Empty => Value::Bool(true),
@@ -1305,7 +1367,14 @@ fn evaluate_call(
     }
     let mut evaluated = Vec::with_capacity(args.len());
     for argument in args {
-        evaluated.push(evaluate_expr(argument, sheet_index, ctx, depth + 1));
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        evaluated.push(value);
     }
     evaluate_function(&upper, evaluated)
 }
@@ -1394,6 +1463,9 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
         "COUNTA" => {
             let mut count = 0usize;
             for arg in args {
+                if contains_cycle_error(&arg) {
+                    return Value::error(ERR_CYCLE);
+                }
                 count += count_non_empty(arg);
             }
             Value::Number(count as f64)
@@ -1773,6 +1845,15 @@ fn count_non_empty(value: Value) -> usize {
     }
 }
 
+fn contains_cycle_error(value: &Value) -> bool {
+    match value {
+        Value::Error(literal) => literal == ERR_CYCLE,
+        Value::Reference(inner) => contains_cycle_error(inner),
+        Value::Range(items) => items.iter().any(contains_cycle_error),
+        _ => false,
+    }
+}
+
 fn collect_booleans(value: Value, output: &mut Vec<bool>) -> std::result::Result<(), Value> {
     match value {
         Value::Range(items) => {
@@ -1852,7 +1933,13 @@ pub(crate) fn finalize_value(value: Value) -> CellValue {
                 CellValue::Error(ERR_NUM.to_owned())
             }
         }
-        Value::Text(text) => CellValue::Text(text),
+        Value::Text(text) => {
+            if text.encode_utf16().count() > MAX_TEXT_UNITS {
+                CellValue::Error(ERR_VALUE.to_owned())
+            } else {
+                CellValue::Text(text)
+            }
+        }
         Value::Bool(flag) => CellValue::Boolean(flag),
         Value::Error(literal) => {
             if is_supported_error(&literal) {
@@ -1898,8 +1985,12 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
         name_cache: BTreeMap::new(),
         budget,
         truncated: false,
+        cycle_hits: 0,
     };
     let value = evaluate_expr(expr, sheet_index, &mut ctx, 0);
+    if ctx.truncated {
+        return CellValue::Error(ERR_VALUE.to_owned());
+    }
     finalize_value(value)
 }
 
@@ -2213,5 +2304,109 @@ mod tests {
             };
         }
         drop(nested);
+    }
+
+    #[test]
+    fn sparse_empty_column_range_scans_charge_the_work_budget() {
+        let mut workbook = Workbook::with_sheet_name("SparseBudget").expect("workbook");
+        for row in 1..=2000u32 {
+            let address = CellAddr::new(row, 26).expect("Z address");
+            workbook
+                .set_cell_value(0, address, CellValue::Number(1.0))
+                .expect("set sparse value");
+        }
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+
+        let sum_a = parse_formula("SUM(A:A)").expect("SUM(A:A) parse");
+        let mut low_budget = EvalBudget::new(100);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &sum_a,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut low_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(
+            low_budget.remaining, 0,
+            "the row scan must consume the budget instead of evaluating for free"
+        );
+
+        let masked = parse_formula("IFERROR(SUM(A:A),42)").expect("IFERROR parse");
+        let mut low_budget = EvalBudget::new(100);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &masked,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut low_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned()),
+            "budget truncation must not be masked by IFERROR"
+        );
+
+        let mut enough_budget = EvalBudget::new(10_000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &sum_a,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut enough_budget,
+            ),
+            CellValue::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn string_literals_and_finalized_text_enforce_the_text_limit() {
+        let at_limit = format!("\"{}\"", "x".repeat(MAX_TEXT_UNITS));
+        assert!(parse_formula(&at_limit).is_ok());
+        let over_limit = format!("\"{}\"", "x".repeat(MAX_TEXT_UNITS + 1));
+        assert!(parse_formula(&over_limit).is_err());
+
+        let text = "x".repeat(MAX_TEXT_UNITS + 1);
+        assert_eq!(
+            finalize_value(Value::Text(text)),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        let allowed = "x".repeat(MAX_TEXT_UNITS);
+        assert_eq!(
+            finalize_value(Value::Text(allowed.clone())),
+            CellValue::Text(allowed)
+        );
+    }
+
+    #[test]
+    fn defined_name_cycle_errors_propagate_past_error_handlers_consistently() {
+        let definitions = vec![
+            ("A".to_owned(), "B+1".to_owned()),
+            ("B".to_owned(), "IFERROR(A,10)+5".to_owned()),
+            ("Loop".to_owned(), "Loop+1".to_owned()),
+        ];
+        let workbook = workbook();
+        for formula in [
+            "A+B",
+            "B+A",
+            "IFERROR(A,10)",
+            "ISERROR(A)",
+            "ISNA(A)",
+            "ISBLANK(A)",
+            "COUNTA(A)",
+            "IFERROR(Loop,42)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
     }
 }

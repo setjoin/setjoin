@@ -281,9 +281,10 @@ text literals use doubled `""` escaping; error literals come from
 `ERROR_LITERALS`; `TRUE`/`FALSE` literals and zero-argument `TRUE()`/`FALSE()`
 are supported. Function calls accept omitted arguments between commas
 (evaluated as empty). Parser and evaluator recursion is bounded to 256
-expression levels, including iterative binary/postfix chains counted while
-wrapping AST nodes, and AST drops are iterative; a formula over the bound or
-with invalid syntax evaluates to `#VALUE!` instead of overflowing the stack.
+expression levels, including nested defined-name expansion and iterative
+binary/postfix chains counted while wrapping AST nodes, and AST drops are
+iterative; a formula over the bound or with invalid syntax evaluates to
+`#VALUE!` instead of overflowing the stack.
 
 ### References, ranges and defined names
 
@@ -304,7 +305,9 @@ Defined-name recursion is detected internally (never recursing without bound)
 and resolves to the native error `#VALUE!` while `RecalcReport::cycle_cells`
 reports the affected cells. Defined-name evaluation is memoized per caller
 sheet and runs under a hard per-evaluation/per-recalculation work budget;
-exceeding the budget yields `#VALUE!` instead of unbounded CPU or memory work.
+exceeding the budget or depth bound yields `#VALUE!` and fails closed rather
+than being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK` or `COUNTA`;
+unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
@@ -400,11 +403,13 @@ Every formula cell is a graph node whose dependencies are extracted from its
 parsed AST: single cells, cell ranges, whole-row/whole-column ranges,
 cross-sheet references and defined names expanded transitively in the caller
 sheet context. Each defined name's resolved regions and referenced names are
-memoized once per caller sheet, and expansion work is bounded by a hard budget
-whose exhaustion returns a deterministic `LimitExceeded` error rather than
-hanging; shared DAG-style defined names therefore expand linearly instead of
-exponentially during graph build and grid-edit seed collection. Reverse maps
-track single-cell dependencies, range containment and case-folded name use.
+memoized once per caller sheet (including over-depth and cyclic results unless
+tainted by an active caller-stack cycle), and expansion work is bounded by a
+hard budget whose exhaustion returns a deterministic `LimitExceeded` error
+rather than hanging; shared DAG-style defined names therefore expand linearly
+instead of exponentially during graph build and grid-edit seed collection.
+Reverse maps track single-cell dependencies, range containment and case-folded
+name use.
 Mutations add dirty seeds: `set_cell_value`,
 `set_formula`, `clear_cell`, changed/removed defined names, destination cells
 of `copy_cells`, copied formula cells of `copy_sheet`, and translated formula
@@ -557,8 +562,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 98 unit tests (including 11 proptest properties),
-17 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 158
+crate). The current suite is 102 unit tests (including 11 proptest properties),
+20 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 165
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
@@ -575,7 +580,8 @@ value/type, cached result and error), cross-sheet row insertion and
 row/column deletion with `#REF!`, whole-row/whole-column deletion cache
 invalidation, copy-paste offsets, defined-name updates, deterministic
 single/cross-sheet/named cycles and incremental/full parity for downstream
-cycle dependents. Safety tests assert refusal and
+cycle dependents, deep non-cyclic defined-name chains bounded by expansion
+depth, and fail-closed budget/depth truncation. Safety tests assert refusal and
 unchanged originals. The independent `openpyxl` read of saved output is a
 workstream evidence step, not a checked-in test; it does not establish native
 Excel reopen.
