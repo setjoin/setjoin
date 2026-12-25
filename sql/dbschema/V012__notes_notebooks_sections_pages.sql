@@ -4530,10 +4530,12 @@ CREATE OR REPLACE FUNCTION effective_capabilities(
     p_mailbox_id BIGINT,
     p_device_id  BIGINT
 ) RETURNS JSONB AS $$
-    SELECT effective_capabilities(p_mailbox_id)
+BEGIN
+    RETURN effective_capabilities(p_mailbox_id)
         || jsonb_build_object('offline',
              offline_effective_policy(p_mailbox_id, p_device_id));
-$$ LANGUAGE sql STABLE;
+END;
+$$ LANGUAGE plpgsql STABLE;
 
 -- ---- embedded from sql/reducers/rust_admin_user_delete.sql ----
 -- Admin user Delete transaction on the worker credential: reach (domain scope,
