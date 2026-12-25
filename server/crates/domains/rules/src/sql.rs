@@ -512,3 +512,174 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     TEMPLATE_VISIBILITY_SET,
     TEMPLATE_INSTANTIATE,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn denied_audit_contract_projects_only_metadata_fields() {
+        assert_eq!(
+            AUTHORITY_DENIED_AUDIT.params,
+            &[Type::INT8, Type::TEXT, Type::TEXT]
+        );
+        assert_eq!(AUTHORITY_DENIED_AUDIT.scope, SqlScope::UserScoped);
+        let sql = AUTHORITY_DENIED_AUDIT.sql;
+        assert_eq!(sql.matches("jsonb_build_object").count(), 1);
+        assert!(sql.contains(
+            "jsonb_build_object('actor_id',$1::bigint,'surface',$2::text,'operation',$3::text)"
+        ));
+        assert!(sql.contains("'console.denied'"));
+        assert!(sql.contains("'console'"));
+        for forbidden in [
+            "@",
+            "email",
+            "path",
+            "detail",
+            "missingPermission",
+            "rule_name",
+            "conditions",
+            "actions",
+            "address",
+            "mailbox_id",
+        ] {
+            assert!(
+                !sql.contains(forbidden),
+                "console.denied SQL must not carry {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_contracts_keep_transport_then_priority_then_id_order() {
+        assert!(ADMIN_LIST_ALL
+            .sql
+            .contains("ORDER BY is_transport_rule DESC,priority,id"));
+        assert!(ADMIN_FORWARDING_LIST
+            .sql
+            .contains("ORDER BY is_transport_rule DESC,priority,id"));
+        assert!(ADMIN_LIST_BY_MAILBOX.sql.contains("ORDER BY priority,id"));
+        assert!(PERSONAL_LIST
+            .sql
+            .contains("is_transport_rule=FALSE ORDER BY priority,id"));
+        assert_eq!(PERSONAL_LIST.params, &[Type::INT8]);
+        assert_eq!(PERSONAL_LIST.scope, SqlScope::UserScoped);
+    }
+
+    #[test]
+    fn admin_writes_declare_core_audited_reducers_and_personal_writes_are_mailbox_scoped() {
+        for contract in [
+            &ADMIN_CREATE,
+            &ADMIN_UPDATE,
+            &ADMIN_DELETE,
+            &ADMIN_FORWARDING_SAVE,
+            &TEMPLATE_CREATE,
+            &TEMPLATE_UPDATE,
+            &TEMPLATE_DELETE,
+            &TEMPLATE_VISIBILITY_SET,
+            &TEMPLATE_INSTANTIATE,
+        ] {
+            assert!(
+                contract.audit.writes_core_audit(),
+                "{} must write core audit in its reducer",
+                contract.id
+            );
+            assert_eq!(contract.scope, SqlScope::AdminWrite, "{}", contract.id);
+        }
+        for contract in [
+            &PERSONAL_CREATE,
+            &PERSONAL_UPDATE,
+            &PERSONAL_DELETE,
+            &APPLY_RETROACTIVE,
+        ] {
+            assert_eq!(
+                contract.scope,
+                SqlScope::MailboxReadWrite,
+                "{}",
+                contract.id
+            );
+            assert_eq!(contract.audit, SqlAuditPosture::Standard, "{}", contract.id);
+            assert_eq!(
+                contract.params.first(),
+                Some(&Type::INT8),
+                "{}",
+                contract.id
+            );
+        }
+    }
+
+    #[test]
+    fn personal_contracts_bind_actor_and_mailbox_before_user_data_access() {
+        assert_eq!(
+            PERSONAL_CREATE.params,
+            &[
+                Type::INT8,
+                Type::INT8,
+                Type::TEXT,
+                Type::BOOL,
+                Type::INT4,
+                Type::TEXT,
+                Type::TEXT,
+                Type::TEXT,
+                Type::BOOL,
+            ]
+        );
+        assert!(PERSONAL_CREATE
+            .sql
+            .starts_with("SELECT public.rule_personal_create($1,$2,"));
+        assert_eq!(
+            PERSONAL_UPDATE.params,
+            &[
+                Type::INT8,
+                Type::INT8,
+                Type::INT8,
+                Type::TEXT,
+                Type::BOOL,
+                Type::INT4,
+                Type::TEXT,
+                Type::TEXT,
+                Type::TEXT,
+                Type::BOOL,
+            ]
+        );
+        assert!(PERSONAL_UPDATE
+            .sql
+            .starts_with("SELECT public.rule_personal_update($1,$2,$3,"));
+        assert_eq!(
+            PERSONAL_DELETE.params,
+            &[Type::INT8, Type::INT8, Type::INT8]
+        );
+        assert_eq!(
+            PERSONAL_DELETE.sql,
+            "SELECT public.rule_personal_delete($1,$2,$3)::text"
+        );
+        assert_eq!(
+            PERSONAL_REPLAY.params,
+            &[Type::INT8, Type::TEXT, Type::TEXT]
+        );
+        assert_eq!(PERSONAL_REPLAY.scope, SqlScope::MailboxReadOnly);
+        assert_eq!(APPLY_STATUS.scope, SqlScope::UserScoped);
+        assert_eq!(
+            APPLY_STATUS
+                .sql
+                .matches("mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id=$2)")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn catalog_ids_are_unique_and_complete() {
+        assert_eq!(SQL_CONTRACTS.len(), 30);
+        let ids = SQL_CONTRACTS
+            .iter()
+            .map(|contract| contract.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), SQL_CONTRACTS.len());
+        for contract in SQL_CONTRACTS {
+            assert_eq!(contract.domain, "rules", "{}", contract.id);
+            assert!(!contract.sql.is_empty(), "{}", contract.id);
+        }
+    }
+}

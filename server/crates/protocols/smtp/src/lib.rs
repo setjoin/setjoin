@@ -825,3 +825,82 @@ async fn greylisted(
 
 #[cfg(test)]
 mod proptest_test;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_pg::WorkerSkipGuc;
+
+    struct StaticFlags(bool);
+    impl submission::Flags for StaticFlags {
+        fn enabled(&self, _key: &str) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn production_flags_enable_rules_and_vacation_without_any_client() {
+        for enabled in [false, true] {
+            let server = Server::new().with_flags(Arc::new(StaticFlags(enabled)));
+            let effective = server.effective();
+            assert!(
+                effective.features.rules,
+                "server-side rules must stay enabled when feature flags are {enabled}"
+            );
+            assert!(
+                effective.features.vacation,
+                "vacation auto-reply must stay enabled when feature flags are {enabled}"
+            );
+            assert_eq!(effective.greylisting, enabled);
+        }
+        let overridden = Server::new().with_delivery_features(DeliveryFeatures::default());
+        assert!(!overridden.effective().features.rules);
+        assert!(!overridden.effective().features.vacation);
+    }
+
+    #[test]
+    fn skip_guc_updates_keep_rules_and_vacation_enabled_for_production() {
+        let production = DeliveryFeatures {
+            rules: true,
+            vacation: true,
+            journaling: true,
+            retention: true,
+            full_text_search: true,
+            audit: true,
+            external_first_time: true,
+        };
+        assert_eq!(
+            delivery::skip_guc_updates(&production),
+            vec![(WorkerSkipGuc::Fts, false)]
+        );
+        assert_eq!(
+            delivery::skip_guc_updates(&DeliveryFeatures::default()),
+            vec![
+                (WorkerSkipGuc::Rules, true),
+                (WorkerSkipGuc::Vacation, true),
+                (WorkerSkipGuc::Journaling, true),
+                (WorkerSkipGuc::Retention, true),
+                (WorkerSkipGuc::Fts, true),
+                (WorkerSkipGuc::Audit, true),
+                (WorkerSkipGuc::ExternalSenderFirstTime, true),
+            ]
+        );
+        let mixed = DeliveryFeatures {
+            rules: true,
+            vacation: true,
+            journaling: true,
+            retention: false,
+            full_text_search: false,
+            audit: true,
+            external_first_time: false,
+        };
+        assert_eq!(
+            delivery::skip_guc_updates(&mixed),
+            vec![
+                (WorkerSkipGuc::Retention, true),
+                (WorkerSkipGuc::Fts, true),
+                (WorkerSkipGuc::ExternalSenderFirstTime, true),
+            ]
+        );
+    }
+}

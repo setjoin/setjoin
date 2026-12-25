@@ -86,6 +86,7 @@ mod grid;
 mod limits;
 mod model;
 mod names;
+pub mod print_pdf;
 mod recalc;
 mod styles;
 mod value;

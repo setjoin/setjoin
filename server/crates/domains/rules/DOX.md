@@ -154,3 +154,17 @@ with legacy handles.
 SQL contracts are collected in SQL_CONTRACTS. The pgTAP suite
 sql/tests/rule_personal_and_template_crud.pg checks partial writes, rollback of
 audit/state/notify, template scope, and FORCE RLS.
+
+## Offline A07 contract checks
+
+`tests/delivery_oracle.rs` is DB-free: it exercises production `input::*` and
+`authority::*` APIs and pins exact SQL/contract fragments in `sql/reducers/`,
+`sql/dbschema/` (including the merged `V011` migration, zero new DDL) and
+`protocols/smtp` (the `with_flags` branch keeps rules and vacation enabled).
+The DB-free `bins/setjoind/tests/rules_offline.rs` checks the static
+denied-operation projection, admin route table and metadata-only audit
+expectations. Live HTTP/preview/audit execution runs through `rules_oracle`
+with real PostgreSQL commit cuts, while full PostgreSQL 17 delivery, engine,
+vacation, replay and audit execution is covered by pgTAP
+(`rule_engine_or.pg`, `deliver_rules.pg`,
+`rule_personal_and_template_crud.pg`).

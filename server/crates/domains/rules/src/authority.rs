@@ -89,7 +89,32 @@ pub enum DeniedOperation {
 }
 
 impl DeniedOperation {
-    fn metadata(self) -> (&'static str, &'static str) {
+    /// Every denied console operation. Tests and the HTTP audit oracle use this
+    /// exhaustive list; adding an operation requires updating both.
+    pub const ALL: [Self; 19] = [
+        Self::RuleList,
+        Self::RuleCreate,
+        Self::RuleForwardingCreate,
+        Self::RuleInstantiate,
+        Self::RuleRead,
+        Self::RuleUpdate,
+        Self::RuleDelete,
+        Self::RuleForwardingUpdate,
+        Self::RuleTemplateList,
+        Self::RuleTemplateCreate,
+        Self::RuleTemplateRead,
+        Self::RuleTemplateUpdate,
+        Self::RuleTemplateDelete,
+        Self::RuleTemplateResolve,
+        Self::RuleTemplateVisibilityRead,
+        Self::RuleTemplateVisibilitySet,
+        Self::TransportReplay,
+        Self::DlpReplay,
+        Self::Unknown,
+    ];
+
+    /// Content-free `console.denied` projection: surface and operation only.
+    pub fn metadata(self) -> (&'static str, &'static str) {
         match self {
             Self::RuleList => ("rule", "list"),
             Self::RuleCreate => ("rule", "create"),
@@ -138,4 +163,129 @@ pub async fn denied(
             project_text0,
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn denied_operation_metadata_is_exhaustive_and_content_free() {
+        let expected = [
+            (DeniedOperation::RuleList, ("rule", "list")),
+            (DeniedOperation::RuleCreate, ("rule", "create")),
+            (
+                DeniedOperation::RuleForwardingCreate,
+                ("rule", "forwarding_create"),
+            ),
+            (DeniedOperation::RuleInstantiate, ("rule", "instantiate")),
+            (DeniedOperation::RuleRead, ("rule", "read")),
+            (DeniedOperation::RuleUpdate, ("rule", "update")),
+            (DeniedOperation::RuleDelete, ("rule", "delete")),
+            (
+                DeniedOperation::RuleForwardingUpdate,
+                ("rule", "forwarding_update"),
+            ),
+            (DeniedOperation::RuleTemplateList, ("rule_template", "list")),
+            (
+                DeniedOperation::RuleTemplateCreate,
+                ("rule_template", "create"),
+            ),
+            (DeniedOperation::RuleTemplateRead, ("rule_template", "read")),
+            (
+                DeniedOperation::RuleTemplateUpdate,
+                ("rule_template", "update"),
+            ),
+            (
+                DeniedOperation::RuleTemplateDelete,
+                ("rule_template", "delete"),
+            ),
+            (
+                DeniedOperation::RuleTemplateResolve,
+                ("rule_template", "resolve"),
+            ),
+            (
+                DeniedOperation::RuleTemplateVisibilityRead,
+                ("rule_template", "visibility_read"),
+            ),
+            (
+                DeniedOperation::RuleTemplateVisibilitySet,
+                ("rule_template", "visibility_set"),
+            ),
+            (
+                DeniedOperation::TransportReplay,
+                ("transport_policy", "replay"),
+            ),
+            (DeniedOperation::DlpReplay, ("dlp_policy", "replay")),
+            (DeniedOperation::Unknown, ("console", "unknown")),
+        ];
+        assert_eq!(DeniedOperation::ALL.len(), expected.len());
+        let mut metadata = BTreeSet::new();
+        for &(operation, expected_metadata) in &expected {
+            assert_eq!(operation.metadata(), expected_metadata);
+            for value in [operation.metadata().0, operation.metadata().1] {
+                assert!(
+                    value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                    "metadata value {value:?} is not a content-free label"
+                );
+            }
+            assert!(
+                metadata.insert(operation.metadata()),
+                "duplicate denied metadata for {operation:?}"
+            );
+        }
+        assert_eq!(
+            DeniedOperation::ALL.map(DeniedOperation::metadata),
+            expected.map(|(_, metadata)| metadata)
+        );
+        assert_eq!(metadata.len(), DeniedOperation::ALL.len());
+        assert_eq!(DeniedOperation::Unknown.metadata(), ("console", "unknown"));
+        assert_eq!(
+            DeniedOperation::RuleForwardingUpdate.metadata(),
+            ("rule", "forwarding_update")
+        );
+        assert_eq!(
+            DeniedOperation::DlpReplay.metadata(),
+            ("dlp_policy", "replay")
+        );
+    }
+
+    #[test]
+    fn authority_grants_require_an_exact_permission_or_wildcard() {
+        let authority = Authority {
+            permissions: vec!["mail.pipeline".into(), "*".into()],
+            domain: None,
+        };
+        assert!(authority.allows(&PIPELINE));
+        assert_eq!(
+            authority.first_matching(&["reports.read", "*"]),
+            Some("reports.read")
+        );
+        assert_eq!(
+            authority.first_matching(&["mail.pipeline", "*"]),
+            Some("mail.pipeline")
+        );
+        assert_eq!(
+            authority.first_matching(&["domains.read"]),
+            Some("domains.read")
+        );
+        let pipeline_only = Authority {
+            permissions: vec!["mail.pipeline".into()],
+            domain: None,
+        };
+        assert_eq!(pipeline_only.first_matching(&["domains.read"]), None);
+        let wildcard = Authority {
+            permissions: vec!["*".into()],
+            domain: None,
+        };
+        assert_eq!(
+            wildcard.first_matching(&["domains.read"]),
+            Some("domains.read")
+        );
+        let empty = lookup_failed();
+        assert!(!empty.allows(&MAIL_CONSOLE));
+        assert!(!empty.allows(&PIPELINE));
+        assert_eq!(empty.domain, None);
+    }
 }

@@ -649,6 +649,98 @@ bash scripts/guards/check-rust-unwrap-ratchet.sh
 bash scripts/guards/check-agent-docs.sh
 ```
 
+## C08 detail import and print-area PDF (`print_pdf`, #1029)
+
+`src/print_pdf.rs` (pure library, no new dependencies, no runtime wiring) adds
+deterministic C08 capabilities:
+
+- **Strict CSV/detail import** (`parse_csv`, `CsvOptions`, `CsvImport`):
+  RFC 4180 quoting, UTF-8/UTF-16 BOM decoding, explicit delimiter, bounded
+  input/rows/columns/fields, row/column diagnostics, leading-zero preservation,
+  explicit column types (`Text`, `Number`, `Integer`, `Date`, `Boolean`) and
+  per-column previews. A leading `=` stays literal text with a warning unless
+  `allow_formulas` is explicitly enabled; `+`/`-`/`@`/whitespace injection-like
+  prefixes also stay literal text. `to_workbook` writes header/data cells and
+  only creates formulas on explicit opt-in; cached formula values are never
+  treated as calculated results.
+- **Print-area layout and PDF export** (`export_workbook_pdf`,
+  `PrintSettings`, `PdfExport`): explicit `CellRange` print area (or used
+  range), A4/Letter portrait/landscape, margins, percent or fit-to-pages
+  scaling, manual row/column breaks, repeated header rows/columns, header/
+  footer templates with `{page}`/`{pages}`/`{sheet}`, page numbering, and
+  hidden-row/hidden-column omission from preserved XLSX layout. The writer
+  emits deterministic `%PDF-1.4` bytes with an exact xref table and standard
+  Helvetica family fonts (embedded ASCII/WinAnsi width metrics). Text that
+  overflows or is clipped by a page edge is still emitted in full and reported
+  in structured `OverflowDiagnostic` entries; cells are never silently dropped.
+  `PdfExport::save_new` publishes no-clobber like `Workbook::save_new` and
+  fails closed: an existing target (including a dangling symlink) is a
+  `Conflict`, and if the filesystem cannot hard-link the same-directory temp
+  file the call returns `Io` instead of falling back to an overwriting rename.
+  Fit-to-pages scaling searches for the largest scale at which the exact
+  layout paginator's floored whole-item capacity (including repeated bands and
+  manual row/column breaks) satisfies the requested page bound, and returns a
+  `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit. The feasibility
+  search counts pages without allocating chunk vectors and requires repeated
+  bands to fit the page extent even for all-repeated areas, and at least one
+  body item to fit when body content exists; `max_pages` and
+  `max_printed_cells` are enforced against the exact, zero-allocation chunk
+  counts and rendered grid cells before chunk vectors are materialized.
+- **Source binding metadata** (`SourceBinding`, `PrintSettings::source_binding`,
+  `PrintDiagnostics::source_binding`, `PdfExport::source_binding`): callers
+  may supply `SourceBinding { label, revision, sha256 }` (label/revision are
+  optional; `sha256` must be non-empty). When omitted, the exporter computes a
+  canonical SHA-256 digest of the resolved sheet name, print settings, hidden
+  row/column sets, effective breaks and every workbook sheet's cells, values,
+  formulas, caches and resolved cell formats, and returns it with empty
+  label/revision. The effective binding is written deterministically into the
+  PDF `/Info` dictionary (`/Producer`, `/Title`, `/Subject` and `/Keywords`):
+  text strings made only of printable ASCII (`0x20..=0x7E`, which matches
+  PDFDocEncoding) are literal strings, while all other metadata is encoded as
+  UTF-16BE hex (`<FEFF...>`) per ISO 32000-1 §7.9.2.2, never raw WinAnsi/
+  CP1252 bytes. The effective binding is returned on both diagnostics and the
+  export result. This is a content/settings binding only: authoritative
+  upstream server/Drive document version/revision binding is **deferred to the
+  Drive/Office integration owner**, because this pure crate has no server,
+  authentication, Drive or persistence authority and cannot attest to an
+  upstream revision itself.
+
+**Font boundary:** the pure-crate writer has no TrueType/OpenType parser or
+font bytes, so CJK text (and any other character outside WinAnsi/CP1252)
+returns a structured `PrintPdfError::UnsupportedText` naming the sheet, cell
+and code point instead of emitting a corrupt PDF or silently replacing text.
+Cells outside the print area or in hidden rows/columns do not trigger this
+error because they are not printed. Real CJK support needs an approved font
+embedding dependency/profile in a later slice.
+
+**Deferred C08 boundaries (not promised by this slice):**
+
+- CJK font embedding/TrueType subsetting (text outside WinAnsi is refused, not
+  substituted).
+- Excel LTSC 2024 print/layout parity and native Excel/LibreOffice reopen
+  verification of PDF output.
+- Raw `f64` formatting, number-format/currency/percent rendering, merged-cell
+  layout, and per-column/per-row width/height preservation (all columns/rows
+  use `PrintSettings::column_width`/`row_height`; merges are ignored).
+- GBK/GB18030 CSV decoding and locale-specific date parsing/formatting
+  (import accepts UTF-8/UTF-16 BOM with ISO `YYYY-MM-DD` dates and explicit
+  column types).
+- Formula evaluation: formula cells print their formula text, never cached or
+  calculated values.
+- Workbook-embedded print configuration: `_xlnm.Print_Area`, print titles
+  (`_xlnm.Print_Titles`), worksheet `pageSetup`/`pageMargins` and header/footer
+  XML are not read; only the explicit `PrintSettings` fields above apply.
+
+Regression tests live in `tests/print_pdf_c08.rs` (52 tests: CSV quoting/BOM/
+formula safety/typing/bounds, print-area clipping, hidden row/column omission,
+repeat headers, scaling/fit-to-width, exact fit-to-width/fit-to-height
+capacity with repeats/manual breaks, page breaks, numbering, overflow
+diagnostics, CJK refusal, valid PDF structure/xref/Info metadata and
+ASCII/UTF-16BE encoding, computed and caller-supplied source binding,
+deterministic bytes and fail-closed no-clobber save), plus the
+`print_pdf::tests::sha256_matches_known_vectors` unit test.
+Run the same crate commands listed under Verification.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
