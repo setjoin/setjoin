@@ -14,6 +14,7 @@ use crate::model::{
 };
 use crate::ooxml::{append_child_markup, parse_xml, part_text, replace_children};
 use crate::slide::{self, TextEditFailure};
+use crate::transition::{self, SlideTransition, TransitionEffect};
 
 /// Result of admitting an original byte slice.
 ///
@@ -476,6 +477,142 @@ impl PresentationDocument {
         let mut entries = entries;
         entries.insert("ppt/presentation.xml".into(), new_xml.into_bytes());
         self.commit(entries)
+    }
+
+    /// Read the current revision's slide transition configuration for `slide`.
+    pub fn slide_transition(&self, slide: SlideId) -> Result<Option<SlideTransition>, EditError> {
+        let revision = self.current()?;
+        let slide_state = revision
+            .state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        Ok(slide_state.transition.clone())
+    }
+
+    /// Set the slide transition for one slide.
+    ///
+    /// Refuses lossy overwrite of an existing [`TransitionEffect::Unknown`]
+    /// transition (original XML stays untouched, no revision is added). Use
+    /// [`Self::replace_slide_transition`] when an author deliberately replaces
+    /// an unknown transition.
+    pub fn set_slide_transition(
+        &mut self,
+        slide: SlideId,
+        transition: SlideTransition,
+    ) -> Result<(), EditError> {
+        self.set_slide_transition_inner(slide, &transition, false)
+    }
+
+    /// Explicitly replace a slide's transition, including an existing
+    /// [`TransitionEffect::Unknown`] block. Undo restores the verbatim
+    /// original XML.
+    pub fn replace_slide_transition(
+        &mut self,
+        slide: SlideId,
+        transition: SlideTransition,
+    ) -> Result<(), EditError> {
+        self.set_slide_transition_inner(slide, &transition, true)
+    }
+
+    fn set_slide_transition_inner(
+        &mut self,
+        slide: SlideId,
+        transition: &SlideTransition,
+        allow_overwrite_unknown: bool,
+    ) -> Result<(), EditError> {
+        let (mut entries, state, _) = self.editable_parts()?;
+        let slide_state = state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        let xml = part_text(&entries, &slide_state.part)
+            .map_err(to_integrity)?
+            .to_owned();
+        let updated = transition::splice_slide_transition(&xml, transition, allow_overwrite_unknown)
+            .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        if updated == xml {
+            return Ok(());
+        }
+        entries.insert(slide_state.part.clone(), updated.into_bytes());
+        self.commit(entries)
+    }
+
+    /// Remove a known slide transition element from `slide`. Refuses to remove
+    /// an [`TransitionEffect::Unknown`] transition so unknown effects are never
+    /// silently dropped.
+    pub fn clear_slide_transition(&mut self, slide: SlideId) -> Result<(), EditError> {
+        let (mut entries, state, _) = self.editable_parts()?;
+        let slide_state = state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        let xml = part_text(&entries, &slide_state.part)
+            .map_err(to_integrity)?
+            .to_owned();
+        let updated = transition::remove_slide_transition(&xml, false)
+            .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        if updated == xml {
+            return Ok(());
+        }
+        entries.insert(slide_state.part.clone(), updated.into_bytes());
+        self.commit(entries)
+    }
+
+    /// Apply `transition` to every slide in one atomic undo/redo revision.
+    ///
+    /// Fails closed (modifying zero slides and adding no revision) if any slide
+    /// currently carries an [`TransitionEffect::Unknown`] transition that does
+    /// not match `transition` verbatim. Returns the number of slides changed.
+    pub fn apply_transition_to_all(
+        &mut self,
+        transition: SlideTransition,
+    ) -> Result<usize, EditError> {
+        transition
+            .validate()
+            .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        let (mut entries, state, _) = self.editable_parts()?;
+        let mut changed_parts: Vec<(String, String)> = Vec::new();
+        for slide_state in &state.slides {
+            let xml = part_text(&entries, &slide_state.part)
+                .map_err(to_integrity)?
+                .to_owned();
+            let same_unknown = match (&slide_state.transition, &transition.effect) {
+                (
+                    Some(SlideTransition {
+                        effect: TransitionEffect::Unknown { raw_xml: old, .. },
+                        ..
+                    }),
+                    TransitionEffect::Unknown { raw_xml: new, .. },
+                ) => old == new,
+                _ => false,
+            };
+            if slide_state.transition.as_ref().is_some_and(SlideTransition::is_unknown)
+                && !same_unknown
+            {
+                return Err(EditError::InvalidEdit(format!(
+                    "slide {} has an unknown transition; apply_transition_to_all refused to preserve verbatim XML",
+                    slide_state.id
+                )));
+            }
+            let updated = transition::splice_slide_transition(&xml, &transition, false)
+                .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+            if updated != xml {
+                changed_parts.push((slide_state.part.clone(), updated));
+            }
+        }
+        let changed_count = changed_parts.len();
+        if changed_count == 0 {
+            return Ok(0);
+        }
+        for (part, updated) in changed_parts {
+            entries.insert(part, updated.into_bytes());
+        }
+        self.commit(entries)?;
+        Ok(changed_count)
     }
 
     /// Set or clear the hidden flag on one slide. Only `p:sld/@show` changes.
