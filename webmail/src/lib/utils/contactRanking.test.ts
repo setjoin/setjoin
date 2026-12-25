@@ -160,6 +160,8 @@ describe('auto-complete cache', () => {
 
 	it('parses emailDomain safely across angle brackets, quoted display names, uppercase, subdomains, and malformed inputs', () => {
 		expect(emailDomain('User@Sub.Corp.TEST')).toBe('sub.corp.test');
+		expect(emailDomain("o'connor@corp.test")).toBe('corp.test');
+		expect(emailDomain("user@bad'domain.test")).toBe('');
 		expect(emailDomain('Alice <alice@corp.test>')).toBe('corp.test');
 		expect(emailDomain('"alex@corp.test" <e1@vendor.test>')).toBe('vendor.test');
 		expect(emailDomain('"evil@corp.test" <a@b@c.test>')).toBe('');

@@ -162,10 +162,12 @@ export function emailDomain(email: string): string {
     if (!match) return '';
     addr = match[1].trim();
   }
-  if (!addr || /[\s"'<>]/.test(addr)) return '';
+  if (!addr || /[\s"<>]/.test(addr)) return '';
   const at = addr.indexOf('@');
   if (at <= 0 || at === addr.length - 1 || addr.indexOf('@', at + 1) !== -1) return '';
-  return addr.slice(at + 1).toLowerCase();
+  const domain = addr.slice(at + 1);
+  if (domain.includes("'")) return '';
+  return domain.toLowerCase();
 }
 
 /** Minimal card shape shared by directory and personal contact helpers. */

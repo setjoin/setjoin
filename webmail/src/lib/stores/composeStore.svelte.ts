@@ -620,6 +620,12 @@ export class ComposeStore {
 		return this.galValidated && this.#validatedDirectoryEmails.has(email.toLowerCase().trim());
 	}
 
+	#recordRecipientSource(norm: string, source: RecipientCacheSource | undefined) {
+		if (!source) return;
+		if (this.#recipientSources.get(norm) === 'directory') return;
+		this.#recipientSources.set(norm, source);
+	}
+
 	cacheSuggestionSource(s: RecipientSuggestion): RecipientCacheSource {
 		if (s.source === 'local') return 'local';
 		if (s.source === 'directory') return 'directory';
@@ -699,6 +705,7 @@ export class ComposeStore {
 					this.galValidated = true;
 					this.#validatedDirectoryEmails.clear();
 					for (const card of galRes.value) {
+						if (card.source === 'local') continue;
 						for (const addr of extractCardEmails(card)) {
 							this.#validatedDirectoryEmails.add(addr);
 							const domain = emailDomain(addr);
@@ -817,7 +824,7 @@ export class ComposeStore {
 		const display = s.name ? `${s.name} <${s.email}>` : s.email;
 		if (target === 'replyTo') this.replyTo = s.email;
 		else this.#appendRecipientTo(target, display);
-		this.#recipientSources.set(norm, source);
+		this.#recordRecipientSource(norm, s.source);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: s.name || s.email, source, visibility });
 		this.galShow = false;
 		this.galQuery = '';
@@ -902,7 +909,7 @@ export class ComposeStore {
 		if (target === 'replyTo') this.replyTo = addr;
 		else this.#appendRecipientTo(target, display);
 		const norm = addr.toLowerCase().trim();
-		this.#recipientSources.set(norm, source);
+		this.#recordRecipientSource(norm, source);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: name || addr, source, visibility });
 		this.galShow = false;
 		this.galQuery = '';

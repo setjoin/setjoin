@@ -950,6 +950,47 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 			visibility: 'local',
 		});
 	});
+
+	it('keeps session directory source sticky and avoids stamping unsourced cache picks as external', async () => {
+		vi.useFakeTimers();
+		vi.mocked(recordSend).mockReset();
+		vi.mocked(loadSession).mockResolvedValue({} as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'email-1': { id: 'm-sticky' } }, notCreated: {} },
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'sub-1': { id: 's-sticky' } } },
+		} as never);
+
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex Dir', email: 'alex@corp.test', source: 'directory', visibility: 'org' },
+			{ id: 'l1', displayName: 'Local Only', email: 'local@third-party.test', source: 'local', visibility: 'local' },
+		]);
+		c.onGalInput('to', 'alex');
+		await vi.advanceTimersByTimeAsync(200);
+		// Pick directory entry in To, then pick same address as personal contact in Cc -> source stays 'directory'.
+		c.pickContact(c.galResults[0]);
+		c.galTarget = 'cc';
+		c.pickPersonalContact({ id: 'c1', displayName: 'Alex Local', email: 'alex@corp.test' });
+		// Pick unsourced cache entry in Bcc -> source stays undefined (not stamped 'external').
+		c.galTarget = 'bcc';
+		c.pickCacheSuggestion({ email: 'unsourced@sister-corp.test', name: 'Unsourced', count: 1 });
+		// GAL card with source='local' must NOT enter observed org domains or validated directory set.
+		const legacyThirdParty = { email: 'legacy@third-party.test', name: 'Third Party', count: 1 };
+		vi.mocked(suggestRecipients).mockReturnValue([legacyThirdParty]);
+		c.onGalInput('replyTo', 'third');
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['legacy@third-party.test']);
+
+		vi.useRealTimers();
+		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
+		expect(recordSend).toHaveBeenCalledWith('alex@corp.test', 'Alex Dir', 'directory');
+		expect(recordSend).toHaveBeenCalledWith('unsourced@sister-corp.test', 'Unsourced', undefined);
+	});
 });
 
 describe('ComposeStore.createAndSubmit orchestration', () => {
