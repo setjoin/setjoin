@@ -105,11 +105,15 @@ const MAX_DIAGNOSTICS_PER_BATCH: usize = 16 * 1024;
 /// Maximum retained diagnostic bytes (fixed diagnostic slot plus heap text)
 /// across one batch preview.
 const MAX_DIAGNOSTIC_BYTES_PER_BATCH: usize = 2 * 1024 * 1024;
-/// Maximum rendered output bytes (rendered text, recipient and snapshot
-/// strings) charged to one row.
+/// Maximum rendered output bytes (rendered text, recipient, snapshot strings,
+/// and per-entry snapshot storage overhead) charged to one row.
 const MAX_RENDERED_ROW_BYTES: usize = 512 * 1024;
 /// Maximum cumulative rendered output bytes across one batch preview.
 const MAX_BATCH_RENDERED_BYTES: usize = 32 * 1024 * 1024;
+/// Fixed structural overhead charged per retained snapshot `BTreeMap` entry
+/// (covers key/value `String` headers and amortized `BTreeMap` node storage
+/// on 64-bit targets).
+const SNAPSHOT_ENTRY_OVERHEAD_BYTES: usize = 64;
 
 struct DiagnosticBudget {
     remaining_bytes: usize,
@@ -570,7 +574,8 @@ impl MergeMapping {
         for field in &self.fields {
             let value = field_display_value(table, row, field);
             let Some(next_row_bytes) = snapshot_and_recipient_bytes
-                .checked_add(field.placeholder.len())
+                .checked_add(SNAPSHOT_ENTRY_OVERHEAD_BYTES)
+                .and_then(|bytes| bytes.checked_add(field.placeholder.len()))
                 .and_then(|bytes| bytes.checked_add(value.len()))
             else {
                 return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);

@@ -22,8 +22,14 @@ const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationsh
 const OFFICE_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const WORKBOOK_PART: &str = "xl/workbook.xml";
 const WORKBOOK_RELS_PART: &str = "xl/_rels/workbook.xml.rels";
-const SHARED_STRINGS_PART: &str = "xl/sharedStrings.xml";
-const STYLES_PART: &str = "xl/styles.xml";
+const SHARED_STRINGS_REL_TYPES: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings",
+];
+const STYLES_REL_TYPES: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/styles",
+];
 
 /// How formula cached results are confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,25 +114,29 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
             selected.name, selected.rel_id
         )));
     }
-    let worksheet_part = resolve_worksheet_target(&relationship.target)?;
+    let worksheet_part = resolve_workbook_target("worksheet", &relationship.target)?;
 
-    let shared_strings =
-        match reader.read_optional(&mut archive, SHARED_STRINGS_PART, limits.max_part_bytes)? {
-            Some(shared_bytes) => {
-                let text = part_text(SHARED_STRINGS_PART, &shared_bytes)?;
-                let document = parse_xlsx_xml(SHARED_STRINGS_PART, text, limits)?;
-                check_xml_depth(SHARED_STRINGS_PART, &document, limits.max_xml_depth)?;
-                Some(parse_shared_strings_dom(&document)?)
-            }
-            None => None,
-        };
+    let shared_strings_part =
+        resolve_optional_workbook_part(&rels, "sharedStrings", SHARED_STRINGS_REL_TYPES)?;
+    let shared_strings = match shared_strings_part {
+        Some(part) => {
+            let shared_bytes = reader.read_required(&mut archive, &part, limits.max_part_bytes)?;
+            let text = part_text(&part, &shared_bytes)?;
+            let document = parse_xlsx_xml(&part, text, limits)?;
+            check_xml_depth(&part, &document, limits.max_xml_depth)?;
+            Some(parse_shared_strings_dom(&part, &document)?)
+        }
+        None => None,
+    };
 
-    let styles = match reader.read_optional(&mut archive, STYLES_PART, limits.max_part_bytes)? {
-        Some(style_bytes) => {
-            let text = part_text(STYLES_PART, &style_bytes)?;
-            let document = parse_xlsx_xml(STYLES_PART, text, limits)?;
-            check_xml_depth(STYLES_PART, &document, limits.max_xml_depth)?;
-            parse_styles_dom(&document)?
+    let styles_part = resolve_optional_workbook_part(&rels, "styles", STYLES_REL_TYPES)?;
+    let styles = match styles_part {
+        Some(part) => {
+            let style_bytes = reader.read_required(&mut archive, &part, limits.max_part_bytes)?;
+            let text = part_text(&part, &style_bytes)?;
+            let document = parse_xlsx_xml(&part, text, limits)?;
+            check_xml_depth(&part, &document, limits.max_xml_depth)?;
+            parse_styles_dom(&part, &document)?
         }
         None => Styles::default(),
     };
@@ -274,7 +284,7 @@ impl Styles {
                 return Ok(NumberFormatKind::General);
             }
             return Err(MailMergeError::InvalidXlsx(format!(
-                "cell {cell_ref} references style index {style_index}, but {STYLES_PART} defines no cell formats"
+                "cell {cell_ref} references style index {style_index}, but workbook styles define no cell formats"
             )));
         }
         let index = usize::try_from(style_index).map_err(|_| {
@@ -297,6 +307,7 @@ enum NumberFormatKind {
     Time,
     Duration,
     Text,
+    ZeroPadded { width: usize },
 }
 
 struct CellContext<'a> {
@@ -774,7 +785,33 @@ fn parse_rels_dom(
     Ok(relationships)
 }
 
-fn resolve_worksheet_target(target: &str) -> Result<String, MailMergeError> {
+fn resolve_optional_workbook_part(
+    rels: &BTreeMap<String, Relationship>,
+    kind: &str,
+    rel_types: &[&str],
+) -> Result<Option<String>, MailMergeError> {
+    let mut resolved: Option<(&str, String)> = None;
+    for (id, relationship) in rels {
+        if !rel_types.contains(&relationship.rel_type.as_str()) {
+            continue;
+        }
+        if relationship.external {
+            return Err(MailMergeError::InvalidXlsx(format!(
+                "{kind} relationship {id:?} is external"
+            )));
+        }
+        let target_part = resolve_workbook_target(kind, &relationship.target)?;
+        if let Some((previous_id, previous_part)) = &resolved {
+            return Err(MailMergeError::InvalidXlsx(format!(
+                "multiple {kind} relationships in {WORKBOOK_RELS_PART}: {previous_id:?} ({previous_part}) and {id:?} ({target_part})"
+            )));
+        }
+        resolved = Some((id.as_str(), target_part));
+    }
+    Ok(resolved.map(|(_, part)| part))
+}
+
+fn resolve_workbook_target(kind: &str, target: &str) -> Result<String, MailMergeError> {
     let target = target.trim();
     if target.is_empty()
         || target.contains('\0')
@@ -784,7 +821,7 @@ fn resolve_worksheet_target(target: &str) -> Result<String, MailMergeError> {
         || target.contains('?')
     {
         return Err(MailMergeError::InvalidXlsx(format!(
-            "unsafe worksheet relationship target {target:?}"
+            "unsafe {kind} relationship target {target:?}"
         )));
     }
     let relative = match target.strip_prefix('/') {
@@ -798,7 +835,7 @@ fn resolve_worksheet_target(target: &str) -> Result<String, MailMergeError> {
             ".." => {
                 if components.pop().is_none() {
                     return Err(MailMergeError::InvalidXlsx(format!(
-                        "worksheet target {target:?} escapes the package root"
+                        "{kind} target {target:?} escapes the package root"
                     )));
                 }
             }
@@ -807,23 +844,26 @@ fn resolve_worksheet_target(target: &str) -> Result<String, MailMergeError> {
     }
     if components.is_empty() {
         return Err(MailMergeError::InvalidXlsx(format!(
-            "worksheet target {target:?} resolves to nothing"
+            "{kind} target {target:?} resolves to nothing"
         )));
     }
     let resolved = components.join("/");
     if !resolved.starts_with("xl/") || !resolved.ends_with(".xml") {
         return Err(MailMergeError::InvalidXlsx(format!(
-            "worksheet target {target:?} resolves outside xl/*.xml ({resolved})"
+            "{kind} target {target:?} resolves outside xl/*.xml ({resolved})"
         )));
     }
     Ok(resolved)
 }
 
-fn parse_shared_strings_dom(document: &XmlDocument<'_>) -> Result<Vec<String>, MailMergeError> {
+fn parse_shared_strings_dom(
+    part: &str,
+    document: &XmlDocument<'_>,
+) -> Result<Vec<String>, MailMergeError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(SPREADSHEETML_NS) || root.tag_name().name() != "sst" {
         return Err(MailMergeError::InvalidXml {
-            part: SHARED_STRINGS_PART.to_string(),
+            part: part.to_string(),
             detail: "root element is not a SpreadsheetML sst".to_string(),
         });
     }
@@ -875,13 +915,13 @@ fn element_text(node: Node<'_, '_>) -> String {
     output
 }
 
-fn parse_styles_dom(document: &XmlDocument<'_>) -> Result<Styles, MailMergeError> {
+fn parse_styles_dom(part: &str, document: &XmlDocument<'_>) -> Result<Styles, MailMergeError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(SPREADSHEETML_NS)
         || root.tag_name().name() != "styleSheet"
     {
         return Err(MailMergeError::InvalidXml {
-            part: STYLES_PART.to_string(),
+            part: part.to_string(),
             detail: "root element is not a SpreadsheetML styleSheet".to_string(),
         });
     }
@@ -1012,8 +1052,77 @@ fn classify_format_code(code: &str) -> Option<NumberFormatKind> {
     } else if has_time {
         Some(NumberFormatKind::Time)
     } else {
-        None
+        parse_zero_padded_format(code).map(|width| NumberFormatKind::ZeroPadded { width })
     }
+}
+
+fn parse_zero_padded_format(code: &str) -> Option<usize> {
+    let mut sections: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut escaped = false;
+    for (index, character) in code.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quote {
+            if character == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        if in_bracket {
+            if character == ']' {
+                in_bracket = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => in_quote = true,
+            '[' => in_bracket = true,
+            '\\' | '_' | '*' => escaped = true,
+            ';' => {
+                sections.push(&code[start..index]);
+                start = index + character.len_utf8();
+                if sections.len() >= 4 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_quote || in_bracket || escaped {
+        return None;
+    }
+    sections.push(&code[start..]);
+
+    let is_all_zeros = |section: &str| !section.is_empty() && section.bytes().all(|b| b == b'0');
+    let positive = sections.first()?.trim();
+    if positive.len() < 2 || !is_all_zeros(positive) {
+        return None;
+    }
+    let width = positive.len();
+    if let Some(negative) = sections.get(1) {
+        let negative = negative.trim();
+        let digits = negative.strip_prefix('-')?;
+        if digits.len() != width || !is_all_zeros(digits) {
+            return None;
+        }
+    }
+    if let Some(zero) = sections.get(2) {
+        let zero = zero.trim();
+        if zero.len() != width || !is_all_zeros(zero) {
+            return None;
+        }
+    }
+    if let Some(text) = sections.get(3) {
+        if text.trim() != "@" {
+            return None;
+        }
+    }
+    Some(width)
 }
 
 fn parse_worksheet_dom(
@@ -1586,6 +1695,27 @@ fn build_cell(
                     context.materialized.charge(raw_number.len())?;
                     CellValue::Text(raw_number.to_string())
                 }
+                NumberFormatKind::ZeroPadded { width } => {
+                    parse_numeric_number(row_index, column_one_based, raw_number, context.limits)?;
+                    match try_format_zero_padded(
+                        raw_number,
+                        width,
+                        row_index,
+                        column_one_based,
+                        context.limits,
+                    )? {
+                        Some(formatted) => {
+                            context.materialized.charge(formatted.len())?;
+                            CellValue::Text(formatted)
+                        }
+                        None => {
+                            context.materialized.charge(raw_number.len())?;
+                            CellValue::Number {
+                                raw: raw_number.to_string(),
+                            }
+                        }
+                    }
+                }
                 NumberFormatKind::General => {
                     check_cell_size(
                         row_index,
@@ -1611,7 +1741,7 @@ fn build_cell(
                 })?;
                 let list = context.shared_strings.ok_or_else(|| {
                     MailMergeError::InvalidXlsx(format!(
-                        "cell {cell_ref} uses a shared string, but {SHARED_STRINGS_PART} is missing"
+                        "cell {cell_ref} uses a shared string, but no sharedStrings relationship is present in {WORKBOOK_RELS_PART}"
                     ))
                 })?;
                 let text = list.get(index).ok_or_else(|| {
@@ -1848,6 +1978,30 @@ fn build_formula_cell(
                     cached_text.to_string(),
                 )
             }
+            NumberFormatKind::ZeroPadded { width } => {
+                parse_numeric_number(row_index, column_one_based, cached_text, context.limits)?;
+                match try_format_zero_padded(
+                    cached_text,
+                    width,
+                    row_index,
+                    column_one_based,
+                    context.limits,
+                )? {
+                    Some(formatted) => {
+                        context.materialized.charge(formatted.len())?;
+                        (CellValue::Text(formatted.clone()), formatted)
+                    }
+                    None => {
+                        context.materialized.charge(cached_text.len())?;
+                        (
+                            CellValue::Number {
+                                raw: cached_text.to_string(),
+                            },
+                            cached_text.to_string(),
+                        )
+                    }
+                }
+            }
             NumberFormatKind::General => {
                 check_cell_size(
                     row_index,
@@ -1915,6 +2069,99 @@ fn build_formula_cell(
             value: display,
         },
     })
+}
+
+fn try_format_zero_padded(
+    raw: &str,
+    width: usize,
+    row: usize,
+    column: usize,
+    limits: &TableLimits,
+) -> Result<Option<String>, MailMergeError> {
+    let (negative, unsigned) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+    if !unsigned.contains(['e', 'E']) {
+        let (int_part, frac_part) = match unsigned.split_once('.') {
+            Some((int_part, frac_part)) => (int_part, Some(frac_part)),
+            None => (unsigned, None),
+        };
+        if int_part.is_empty() || !int_part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Ok(None);
+        }
+        if let Some(frac) = frac_part {
+            if !frac.bytes().all(|byte| byte == b'0') {
+                return Ok(None);
+            }
+        }
+        let significant = int_part.trim_start_matches('0');
+        let (is_negative, digits) = if significant.is_empty() {
+            (false, "0")
+        } else {
+            (negative, significant)
+        };
+        return format_zero_padded_digits(is_negative, digits, width, row, column, limits)
+            .map(Some);
+    }
+    let Ok(parsed) = raw.parse::<f64>() else {
+        return Ok(None);
+    };
+    if !parsed.is_finite() {
+        return Ok(None);
+    }
+    if parsed == 0.0 {
+        return format_zero_padded_digits(false, "0", width, row, column, limits).map(Some);
+    }
+    // Only convert scientific-notation values that are exact integers in f64.
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if parsed.fract() != 0.0 || parsed.abs() > MAX_EXACT_F64_INT {
+        return Ok(None);
+    }
+    let digits = (parsed.abs() as u64).to_string();
+    format_zero_padded_digits(
+        parsed.is_sign_negative(),
+        &digits,
+        width,
+        row,
+        column,
+        limits,
+    )
+    .map(Some)
+}
+
+fn format_zero_padded_digits(
+    negative: bool,
+    digits: &str,
+    width: usize,
+    row: usize,
+    column: usize,
+    limits: &TableLimits,
+) -> Result<String, MailMergeError> {
+    let padded_len = width.max(digits.len());
+    let total_len =
+        padded_len
+            .checked_add(usize::from(negative))
+            .ok_or(MailMergeError::CellTooLarge {
+                row,
+                column,
+                bytes: usize::MAX,
+                limit: limits.max_cell_bytes,
+            })?;
+    check_cell_size(row, column, total_len, limits)?;
+    let zeros = padded_len.saturating_sub(digits.len());
+    let mut formatted = String::with_capacity(total_len);
+    if negative {
+        formatted.push('-');
+    }
+    for _ in 0..zeros {
+        formatted.push('0');
+    }
+    formatted.push_str(digits);
+    Ok(formatted)
 }
 
 fn parse_numeric_number(

@@ -3033,3 +3033,500 @@ fn xlsx_formula_range_demotes_confirmed_formula_cells_to_unconfirmed() {
         assert!(mapping.render_valid_records(&table).is_empty());
     }
 }
+
+#[test]
+fn preview_output_budget_charges_snapshot_entry_overhead_for_empty_values() {
+    // Astra P1: 1,500 distinct two-byte placeholders mapped to one empty
+    // optional column across 10,000 recipients must hit the 32 MiB batch
+    // output budget via per-entry BTreeMap structural overhead instead of
+    // retaining 15 million entries.
+    let mut fields = Vec::with_capacity(1_500);
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for index in 0..1_500 {
+        let first = ALPHABET[index / ALPHABET.len()] as char;
+        let second = ALPHABET[index % ALPHABET.len()] as char;
+        let name = format!("{first}{second}");
+        assert_eq!(name.len(), 2);
+        fields.push(FieldMapping::new(name, "opt", false));
+    }
+
+    let rows: Vec<DataRow> = (0..10_000)
+        .map(|index| DataRow {
+            row_index: index + 2,
+            cells: vec![
+                Cell::literal_text(format!("r{index}@example.com")),
+                Cell::empty(),
+            ],
+        })
+        .collect();
+    let table = DataTable {
+        format: DataSourceFormat::Csv,
+        version: DataVersion::from_bytes(b"empty-wide-snapshot-batch"),
+        encoding: SourceEncoding::Utf8,
+        sheet: None,
+        headers: vec!["email".to_string(), "opt".to_string()],
+        rows,
+    };
+    let mapping = MergeMapping::new("{{aa}}", "email", fields).expect("valid wide mapping");
+    let outcomes = mapping.preview_batch(&table);
+    assert_eq!(outcomes.len(), 10_000);
+    let mut previews = 0usize;
+    let mut blocked = 0usize;
+    for outcome in &outcomes {
+        match outcome {
+            PreviewOutcome::Preview(_) => previews += 1,
+            PreviewOutcome::Blocked { diagnostics, .. } => {
+                blocked += 1;
+                assert_eq!(diagnostics.len(), 1);
+                assert!(
+                    matches!(
+                        &diagnostics[0],
+                        RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                            if *bytes > *limit && *limit == 32 * 1024 * 1024
+                    ),
+                    "wide empty snapshot row must block with batch OutputBudgetExceeded: {diagnostics:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        previews > 0 && previews < 600,
+        "expected per-entry overhead to cap previews well below 600 rows, got {previews}"
+    );
+    assert_eq!(blocked, 10_000 - previews);
+
+    // Single row with 8,200 distinct empty placeholders also hits the 512 KiB
+    // per-row budget before allocating the snapshot map.
+    let mut row_fields = Vec::with_capacity(8_200);
+    for index in 0..8_200 {
+        row_fields.push(FieldMapping::new(format!("p{index}"), "opt", false));
+    }
+    let single_table = DataTable {
+        format: DataSourceFormat::Csv,
+        version: DataVersion::from_bytes(b"empty-wide-snapshot-row"),
+        encoding: SourceEncoding::Utf8,
+        sheet: None,
+        headers: vec!["email".to_string(), "opt".to_string()],
+        rows: vec![DataRow {
+            row_index: 2,
+            cells: vec![Cell::literal_text("alice@example.com"), Cell::empty()],
+        }],
+    };
+    let single_mapping =
+        MergeMapping::new("ok", "email", row_fields).expect("valid single-row wide mapping");
+    let outcome = single_mapping.preview_record(&single_table, &single_table.rows[0]);
+    assert!(
+        matches!(
+            &outcome,
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.len() == 1
+                    && matches!(
+                        &diagnostics[0],
+                        RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                            if *bytes > *limit && *limit == 512 * 1024
+                    )
+        ),
+        "single-row wide empty snapshot must block with per-row OutputBudgetExceeded: {outcome:?}"
+    );
+}
+
+#[test]
+fn xlsx_resolves_shared_strings_and_styles_via_workbook_relationships() {
+    let custom_shared = shared_strings_xml(&["Alice Relocated"]);
+    let decoy_shared = shared_strings_xml(&["WRONG DECOY"]);
+    let custom_styles = styles_xml(&[0, 14]);
+    let decoy_styles = styles_xml(&[0, 0]);
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "name"),
+                inline_cell("C1", "date"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" t=\"s\"><v>0</v></c>".to_string(),
+                "<c r=\"C2\" s=\"1\"><v>46379</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let sheet_xml = worksheet_xml(&rows);
+    let workbook_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"{SPREADSHEET_NS}\" xmlns:r=\"{OFFICE_REL_NS}\"><sheets><sheet name=\"Recipients\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    );
+
+    // 1. Transitional rels with relocated relative + absolute targets; decoys
+    // at default xl/sharedStrings.xml and xl/styles.xml must be ignored.
+    let transitional_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"custom/strings.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"/xl/custom/styles.xml\"/>\
+</Relationships>"
+    );
+    let relocated_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", transitional_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/custom/strings.xml", custom_shared.as_bytes()),
+        ("xl/custom/styles.xml", custom_styles.as_bytes()),
+        ("xl/sharedStrings.xml", decoy_shared.as_bytes()),
+        ("xl/styles.xml", decoy_styles.as_bytes()),
+    ]);
+    let table = parse_xlsx(&relocated_zip, &XlsxOptions::new("Recipients"))
+        .expect("relocated parts resolve via workbook.xml.rels");
+    assert_eq!(
+        table.rows[0].cells[1].display_text().as_deref(),
+        Some("Alice Relocated")
+    );
+    assert_eq!(
+        table.rows[0].cells[2].display_text().as_deref(),
+        Some("2026-12-23")
+    );
+
+    // 2. Strict OOXML relationship URIs also resolve.
+    let strict_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings\" Target=\"custom/strings.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"http://purl.oclc.org/ooxml/officeDocument/relationships/styles\" Target=\"custom/styles.xml\"/>\
+</Relationships>"
+    );
+    let strict_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", strict_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/custom/strings.xml", custom_shared.as_bytes()),
+        ("xl/custom/styles.xml", custom_styles.as_bytes()),
+    ]);
+    let strict_table =
+        parse_xlsx(&strict_zip, &XlsxOptions::new("Recipients")).expect("strict rels resolve");
+    assert_eq!(
+        strict_table.rows[0].cells[1].display_text().as_deref(),
+        Some("Alice Relocated")
+    );
+    assert_eq!(
+        strict_table.rows[0].cells[2].display_text().as_deref(),
+        Some("2026-12-23")
+    );
+
+    // 3. Missing declared relationship target fails closed even if default path exists.
+    let missing_shared_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", transitional_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/custom/styles.xml", custom_styles.as_bytes()),
+        ("xl/sharedStrings.xml", decoy_shared.as_bytes()),
+    ]);
+    let error = parse_xlsx(&missing_shared_zip, &XlsxOptions::new("Recipients"))
+        .expect_err("missing declared sharedStrings target must fail closed");
+    assert_eq!(
+        error,
+        MailMergeError::MissingPart("xl/custom/strings.xml".to_string())
+    );
+
+    let missing_styles_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", transitional_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/custom/strings.xml", custom_shared.as_bytes()),
+        ("xl/styles.xml", decoy_styles.as_bytes()),
+    ]);
+    let error = parse_xlsx(&missing_styles_zip, &XlsxOptions::new("Recipients"))
+        .expect_err("missing declared styles target must fail closed");
+    assert_eq!(
+        error,
+        MailMergeError::MissingPart("xl/custom/styles.xml".to_string())
+    );
+
+    // 4. Duplicate/conflicting relationships fail closed.
+    let dup_shared_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"custom/strings.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>\
+</Relationships>"
+    );
+    let dup_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", dup_shared_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/custom/strings.xml", custom_shared.as_bytes()),
+        ("xl/sharedStrings.xml", decoy_shared.as_bytes()),
+    ]);
+    let error = parse_xlsx(&dup_zip, &XlsxOptions::new("Recipients"))
+        .expect_err("duplicate sharedStrings relationships must fail closed");
+    assert!(matches!(error, MailMergeError::InvalidXlsx(_)));
+
+    // 5. External TargetMode fails closed.
+    let external_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"https://evil.example/strings.xml\" TargetMode=\"External\"/>\
+</Relationships>"
+    );
+    let external_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", external_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+    let error = parse_xlsx(&external_zip, &XlsxOptions::new("Recipients"))
+        .expect_err("external sharedStrings relationship must fail closed");
+    assert!(matches!(error, MailMergeError::InvalidXlsx(_)));
+
+    // 6. Traversal outside xl/*.xml fails closed.
+    let traversal_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"../../etc/styles.xml\"/>\
+</Relationships>"
+    );
+    let traversal_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", traversal_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+    let error = parse_xlsx(&traversal_zip, &XlsxOptions::new("Recipients"))
+        .expect_err("traversal styles relationship must fail closed");
+    assert!(matches!(error, MailMergeError::InvalidXlsx(_)));
+
+    // 7. Absent relationship must NOT fall back to hardcoded default paths.
+    let no_extra_rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+</Relationships>"
+    );
+    let unreferenced_shared_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", no_extra_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ("xl/sharedStrings.xml", decoy_shared.as_bytes()),
+        ("xl/styles.xml", decoy_styles.as_bytes()),
+    ]);
+    let error = parse_xlsx(&unreferenced_shared_zip, &XlsxOptions::new("Recipients"))
+        .expect_err("unreferenced xl/sharedStrings.xml must not be loaded");
+    assert!(matches!(error, MailMergeError::InvalidXlsx(_)));
+
+    let only_styled_rows = [
+        row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "date")]),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" s=\"1\"><v>46379</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let unreferenced_styles_zip = build_zip(&[
+        ("xl/workbook.xml", workbook_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", no_extra_rels.as_bytes()),
+        (
+            "xl/worksheets/sheet1.xml",
+            worksheet_xml(&only_styled_rows).as_bytes(),
+        ),
+        ("xl/styles.xml", custom_styles.as_bytes()),
+    ]);
+    let error = parse_xlsx(&unreferenced_styles_zip, &XlsxOptions::new("Recipients"))
+        .expect_err("unreferenced xl/styles.xml must not be loaded");
+    assert!(matches!(error, MailMergeError::InvalidXlsx(_)));
+}
+
+#[test]
+fn xlsx_zero_padded_custom_number_formats_preserve_leading_zeros() {
+    let styles = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><styleSheet xmlns=\"{SPREADSHEET_NS}\">\
+<numFmts count=\"4\">\
+<numFmt numFmtId=\"164\" formatCode=\"00000\"/>\
+<numFmt numFmtId=\"165\" formatCode=\"00000;-00000;00000;@\"/>\
+<numFmt numFmtId=\"166\" formatCode=\"00000;(00000)\"/>\
+<numFmt numFmtId=\"167\" formatCode=\"0\"/>\
+</numFmts>\
+<cellXfs count=\"5\">\
+<xf numFmtId=\"0\"/>\
+<xf numFmtId=\"164\"/>\
+<xf numFmtId=\"165\"/>\
+<xf numFmtId=\"166\"/>\
+<xf numFmtId=\"167\"/>\
+</cellXfs>\
+</styleSheet>"
+    );
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "zip"),
+                inline_cell("C1", "multi"),
+                inline_cell("D1", "parens"),
+                inline_cell("E1", "single_zero"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "a@example.com"),
+                "<c r=\"B2\" s=\"1\"><v>123</v></c>".to_string(),
+                "<c r=\"C2\" s=\"2\"><v>123</v></c>".to_string(),
+                "<c r=\"D2\" s=\"3\"><v>123</v></c>".to_string(),
+                "<c r=\"E2\" s=\"4\"><v>123</v></c>".to_string(),
+            ],
+        ),
+        row_xml(
+            3,
+            &[
+                inline_cell("A3", "b@example.com"),
+                "<c r=\"B3\" s=\"1\"><v>-123</v></c>".to_string(),
+                "<c r=\"C3\" s=\"2\"><v>-7</v></c>".to_string(),
+                inline_cell("D3", "ok"),
+                inline_cell("E3", "ok"),
+            ],
+        ),
+        row_xml(
+            4,
+            &[
+                inline_cell("A4", "c@example.com"),
+                "<c r=\"B4\" s=\"1\"><v>123456</v></c>".to_string(),
+                "<c r=\"C4\" s=\"2\"><v>0</v></c>".to_string(),
+                inline_cell("D4", "ok"),
+                inline_cell("E4", "ok"),
+            ],
+        ),
+        row_xml(
+            5,
+            &[
+                inline_cell("A5", "d@example.com"),
+                "<c r=\"B5\" s=\"1\"><v>0</v></c>".to_string(),
+                "<c r=\"C5\" s=\"2\"><v>-0.0</v></c>".to_string(),
+                inline_cell("D5", "ok"),
+                inline_cell("E5", "ok"),
+            ],
+        ),
+        row_xml(
+            6,
+            &[
+                inline_cell("A6", "e@example.com"),
+                "<c r=\"B6\" s=\"1\"><v>123.0</v></c>".to_string(),
+                "<c r=\"C6\" s=\"2\"><v>123.45</v></c>".to_string(),
+                inline_cell("D6", "ok"),
+                inline_cell("E6", "ok"),
+            ],
+        ),
+        row_xml(
+            7,
+            &[
+                inline_cell("A7", "f@example.com"),
+                "<c r=\"B7\" s=\"1\"><f>123</f><v>123</v></c>".to_string(),
+                "<c r=\"C7\" s=\"2\"><v>1.2E+2</v></c>".to_string(),
+                inline_cell("D7", "ok"),
+                inline_cell("E7", "ok"),
+            ],
+        ),
+    ];
+    let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let table =
+        parse_xlsx(&bytes, &XlsxOptions::new("Recipients")).expect("parse zero-padded formats");
+
+    // 00000: positive, negative, overflow without truncation, zero, decimal-zero, formula
+    assert_eq!(
+        table.rows[0].cells[1].value,
+        CellValue::Text("00123".to_string())
+    );
+    assert_eq!(
+        table.rows[1].cells[1].value,
+        CellValue::Text("-00123".to_string())
+    );
+    assert_eq!(
+        table.rows[2].cells[1].value,
+        CellValue::Text("123456".to_string())
+    );
+    assert_eq!(
+        table.rows[3].cells[1].value,
+        CellValue::Text("00000".to_string())
+    );
+    assert_eq!(
+        table.rows[4].cells[1].value,
+        CellValue::Text("00123".to_string())
+    );
+    assert_eq!(
+        table.rows[5].cells[1].value,
+        CellValue::Text("00123".to_string())
+    );
+    assert!(matches!(
+        &table.rows[5].cells[1].formula,
+        FormulaStatus::ConfirmedValue { value, .. } if value == "00123"
+    ));
+
+    // Multi-section 00000;-00000;00000;@, negative zero, non-integer preserved, scientific int
+    assert_eq!(
+        table.rows[0].cells[2].value,
+        CellValue::Text("00123".to_string())
+    );
+    assert_eq!(
+        table.rows[1].cells[2].value,
+        CellValue::Text("-00007".to_string())
+    );
+    assert_eq!(
+        table.rows[2].cells[2].value,
+        CellValue::Text("00000".to_string())
+    );
+    assert_eq!(
+        table.rows[3].cells[2].value,
+        CellValue::Text("00000".to_string())
+    );
+    assert_eq!(
+        table.rows[4].cells[2].value,
+        CellValue::Number {
+            raw: "123.45".to_string()
+        }
+    );
+    assert_eq!(
+        table.rows[5].cells[2].value,
+        CellValue::Text("00120".to_string())
+    );
+
+    // Unsupported parentheses negative section and single "0" stay General.
+    assert_eq!(
+        table.rows[0].cells[3].value,
+        CellValue::Number {
+            raw: "123".to_string()
+        }
+    );
+    assert_eq!(
+        table.rows[0].cells[4].value,
+        CellValue::Number {
+            raw: "123".to_string()
+        }
+    );
+
+    // Preview merge preserves leading zeros.
+    let mapping = MergeMapping::new(
+        "ZIP={{zip}}",
+        "email",
+        vec![
+            FieldMapping::new("email", "email", true),
+            FieldMapping::new("zip", "zip", true),
+        ],
+    )
+    .expect("valid mapping");
+    let PreviewOutcome::Preview(preview) = mapping.preview_record(&table, &table.rows[0]) else {
+        panic!("first row must preview");
+    };
+    assert_eq!(preview.rendered, "ZIP=00123");
+
+    // Zero-padded width exceeding max_cell_bytes fails closed before allocation.
+    let options = XlsxOptions {
+        limits: TableLimits {
+            max_cell_bytes: 4,
+            ..TableLimits::default()
+        },
+        ..XlsxOptions::new("Recipients")
+    };
+    let error =
+        parse_xlsx(&bytes, &options).expect_err("zero-padded output exceeding max_cell_bytes");
+    assert!(matches!(error, MailMergeError::CellTooLarge { .. }));
+}
