@@ -192,6 +192,8 @@ impl Expected {
             .replace("\r\n..", "\r\n.");
         if alias {
             raw.insert_str(0, "Sender: <alice@smtp5.test>\r\n");
+            // Submission strips top-level Bcc: headers before hashing/storing.
+            raw = raw.replace("Bcc: hidden@example.org\r\n", "");
         }
         let raw_ref = format!("blobs/{:x}", Sha256::digest(raw.as_bytes()));
         let addresses = |email| json!([{"email":email}]);
@@ -218,6 +220,7 @@ impl Expected {
         if to == BOB || alias {
             row["mailbox_id"] = json!(INBOX);
             row["is_read"] = json!(false);
+            row["bcc_addrs"] = json!([]);
             self.messages.push(row);
         }
         // The envelope, not Bcc or other MIME headers, defines the events.

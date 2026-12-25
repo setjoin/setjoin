@@ -65,7 +65,10 @@ BEGIN
         'displayName', COALESCE(c.display_name, cm.email)
       ) AS m
       FROM contact_group_members cm
-      LEFT JOIN contacts c ON c.id = cm.contact_id
+      LEFT JOIN (
+        contacts c
+        JOIN addressbooks ab ON ab.id = c.addressbook_id AND ab.mailbox_id = p_mailbox_id
+      ) ON c.id = cm.contact_id
       WHERE cm.group_id = v_row.id
     ) sub;
 
@@ -423,7 +426,10 @@ BEGIN
       'email', COALESCE(cm.email, contact_primary_email(c.emails))
     ) AS r
     FROM contact_group_members cm
-    LEFT JOIN contacts c ON c.id = cm.contact_id
+    LEFT JOIN (
+      contacts c
+      JOIN addressbooks ab ON ab.id = c.addressbook_id AND ab.mailbox_id = p_mailbox_id
+    ) ON c.id = cm.contact_id
     WHERE cm.group_id = p_group_id
       AND COALESCE(cm.email, contact_primary_email(c.emails)) IS NOT NULL
   ) sub;

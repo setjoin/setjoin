@@ -557,6 +557,7 @@ impl OutboundWorker {
         } else {
             raw
         };
+        let raw = crate::message::strip_bcc_headers(&raw);
         let raw =
             crate::mail_auth::sign_outbound(&self.db, &item.from, &raw, item.forward_unwrap).await;
         let (results, last_error) = self.recipients(item, &raw).await;

@@ -617,7 +617,9 @@ BEGIN
       'jobTitle', v_row.job_title,
       'department', v_row.dept_name,
       'avatar', CASE WHEN v_row.avatar_sha256 IS NOT NULL
-        THEN jsonb_build_object('blobId', v_row.avatar_sha256) END
+        THEN jsonb_build_object('blobId', v_row.avatar_sha256) END,
+      'source', 'directory',
+      'visibility', 'org'
     );
   END LOOP;
 

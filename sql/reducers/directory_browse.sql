@@ -117,7 +117,8 @@ BEGIN
     -- T1). Every seam consumer (directory_members/search/tree, gal_search, and
     -- the LDAP People search/base/Compare adapter) inherits the same rule.
     AND NOT EXISTS (SELECT 1 FROM mailboxes pm
-                    WHERE pm.user_id = u.id AND pm.is_primary AND pm.hidden_from_gal)
+                    WHERE pm.user_id = u.id AND pm.is_primary
+                      AND (pm.hidden_from_gal OR NOT pm.enabled))
     -- org-wide: NO domain filter (ADR-004). Caller-existence keeps an unknown
     -- mailbox from listing the org (fail-safe), without re-introducing scope.
     AND EXISTS (SELECT 1 FROM public.mailboxes cm WHERE cm.id = p_mailbox_id)
