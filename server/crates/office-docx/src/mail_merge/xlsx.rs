@@ -282,6 +282,8 @@ impl Styles {
 enum NumberFormatKind {
     General,
     Date,
+    Time,
+    Duration,
     Text,
 }
 
@@ -302,7 +304,7 @@ struct SheetRow {
 struct RawCell {
     cell_type: Option<String>,
     style_index: u32,
-    formula: Option<(String, Option<String>)>,
+    formula: Option<(String, Option<String>, bool)>,
     cached: Option<String>,
     inline: Option<String>,
 }
@@ -849,26 +851,24 @@ fn classify_format(num_fmt_id: u32, custom: Option<&str>) -> NumberFormatKind {
         if trimmed == "@" {
             return NumberFormatKind::Text;
         }
-        if is_date_format_code(code) {
-            return NumberFormatKind::Date;
-        }
-        return NumberFormatKind::General;
+        return classify_format_code(code).unwrap_or(NumberFormatKind::General);
     }
-    if matches!(
-        num_fmt_id,
-        14..=22 | 27..=36 | 45..=47 | 50..=58
-    ) {
-        NumberFormatKind::Date
-    } else {
-        NumberFormatKind::General
+    match num_fmt_id {
+        14..=17 | 22 | 27..=36 | 50..=58 => NumberFormatKind::Date,
+        18..=21 | 45 | 47 => NumberFormatKind::Time,
+        46 => NumberFormatKind::Duration,
+        _ => NumberFormatKind::General,
     }
 }
 
-fn is_date_format_code(code: &str) -> bool {
+fn classify_format_code(code: &str) -> Option<NumberFormatKind> {
     let mut in_quote = false;
     let mut in_bracket = false;
+    let mut bracket_content = String::new();
     let mut characters = code.chars();
-    let mut date_token = false;
+    let mut has_date = false;
+    let mut has_time = false;
+    let mut has_elapsed = false;
     while let Some(character) = characters.next() {
         if in_quote {
             if character == '"' {
@@ -879,22 +879,41 @@ fn is_date_format_code(code: &str) -> bool {
         if in_bracket {
             if character == ']' {
                 in_bracket = false;
+                let token = bracket_content.trim().to_ascii_lowercase();
+                if !token.is_empty() && token.chars().all(|inner| matches!(inner, 'h' | 'm' | 's'))
+                {
+                    has_time = true;
+                    has_elapsed = true;
+                }
+                bracket_content.clear();
+            } else {
+                bracket_content.push(character);
             }
             continue;
         }
         match character {
             '"' => in_quote = true,
-            '[' => in_bracket = true,
+            '[' => {
+                in_bracket = true;
+                bracket_content.clear();
+            }
             '\\' | '_' | '*' => {
                 let _ = characters.next();
             }
-            'y' | 'Y' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'm' | 'M' => {
-                date_token = true;
-            }
+            'y' | 'Y' | 'd' | 'D' => has_date = true,
+            'h' | 'H' | 's' | 'S' | 'm' | 'M' => has_time = true,
             _ => {}
         }
     }
-    date_token
+    if has_date {
+        Some(NumberFormatKind::Date)
+    } else if has_elapsed {
+        Some(NumberFormatKind::Duration)
+    } else if has_time {
+        Some(NumberFormatKind::Time)
+    } else {
+        None
+    }
 }
 
 fn parse_worksheet_dom(
@@ -992,7 +1011,7 @@ fn parse_worksheet_dom(
                 Some(value) => parse_u32_attr(value, &format!("cell {cell_ref} style"))?,
                 None => 0,
             };
-            let mut formula: Option<(String, Option<String>)> = None;
+            let mut formula: Option<(String, Option<String>, bool)> = None;
             let mut cached: Option<String> = None;
             let mut inline: Option<String> = None;
             for child in cell_node.children().filter(Node::is_element) {
@@ -1002,7 +1021,15 @@ fn parse_worksheet_dom(
                 match child.tag_name().name() {
                     "f" => {
                         let kind = child.attribute("t").map(str::to_string);
-                        formula = Some((element_text(child), kind));
+                        let calculate_cell = match child.attribute("ca") {
+                            Some(value) => parse_bool_attr(value).ok_or_else(|| {
+                                MailMergeError::InvalidXlsx(format!(
+                                    "cell {cell_ref} formula ca is not a boolean: {value:?}"
+                                ))
+                            })?,
+                            None => false,
+                        };
+                        formula = Some((element_text(child), kind, calculate_cell));
                     }
                     "v" => cached = Some(element_text(child)),
                     "is" => inline = Some(collect_rich_text(child)),
@@ -1124,7 +1151,7 @@ fn build_cell(
         cached,
         inline,
     } = raw;
-    if let Some((formula_text, formula_kind)) = formula {
+    if let Some((formula_text, formula_kind, calculate_cell)) = formula {
         return build_formula_cell(
             cell_ref,
             row_index,
@@ -1133,6 +1160,7 @@ fn build_cell(
             style_kind,
             formula_text,
             formula_kind,
+            calculate_cell,
             cached,
             context,
         );
@@ -1144,9 +1172,20 @@ fn build_cell(
     let value = match cell_type.as_deref() {
         None | Some("n") => match trimmed_cached {
             Some(raw_number) => match style_kind {
-                NumberFormatKind::Date => {
-                    parse_date_cell(row_index, column_one_based, raw_number, context.date_system)?
-                }
+                NumberFormatKind::Date => parse_date_cell(
+                    row_index,
+                    column_one_based,
+                    raw_number,
+                    context.date_system,
+                    context.limits,
+                )?,
+                NumberFormatKind::Time | NumberFormatKind::Duration => parse_time_cell(
+                    row_index,
+                    column_one_based,
+                    raw_number,
+                    context.date_system,
+                    context.limits,
+                )?,
                 NumberFormatKind::Text => {
                     check_cell_size(
                         row_index,
@@ -1248,9 +1287,11 @@ fn build_formula_cell(
     style_kind: NumberFormatKind,
     formula: String,
     formula_kind: Option<String>,
+    calculate_cell: bool,
     cached: Option<String>,
     context: &CellContext<'_>,
 ) -> Result<Cell, MailMergeError> {
+    check_cell_size(row_index, column_one_based, formula.len(), context.limits)?;
     let unconfirmed = |reason: &str| Cell {
         value: CellValue::Empty,
         formula: FormulaStatus::UnconfirmedFormula {
@@ -1290,6 +1331,11 @@ fn build_formula_cell(
             },
         });
     }
+    if calculate_cell {
+        return Ok(unconfirmed(
+            "cell requests recalculation on load; cached value is stale",
+        ));
+    }
     if context.policy == FormulaPolicy::RequireConfirmation {
         return Ok(unconfirmed("formula result requires explicit confirmation"));
     }
@@ -1314,6 +1360,21 @@ fn build_formula_cell(
                     column_one_based,
                     cached_text,
                     context.date_system,
+                    context.limits,
+                )?;
+                let iso = match &value {
+                    CellValue::Date { iso, .. } => iso.clone(),
+                    _ => String::new(),
+                };
+                (value, iso)
+            }
+            NumberFormatKind::Time | NumberFormatKind::Duration => {
+                let value = parse_time_cell(
+                    row_index,
+                    column_one_based,
+                    cached_text,
+                    context.date_system,
+                    context.limits,
                 )?;
                 let iso = match &value {
                     CellValue::Date { iso, .. } => iso.clone(),
@@ -1414,7 +1475,9 @@ fn parse_date_cell(
     column: usize,
     serial_text: &str,
     system: DateSystem,
+    limits: &TableLimits,
 ) -> Result<CellValue, MailMergeError> {
+    check_cell_size(row, column, serial_text.len(), limits)?;
     let serial = serial_text
         .parse::<f64>()
         .map_err(|_| MailMergeError::InvalidDateSerial {
@@ -1435,16 +1498,43 @@ fn parse_date_cell(
     })
 }
 
+fn parse_time_cell(
+    row: usize,
+    column: usize,
+    serial_text: &str,
+    system: DateSystem,
+    limits: &TableLimits,
+) -> Result<CellValue, MailMergeError> {
+    check_cell_size(row, column, serial_text.len(), limits)?;
+    let serial = serial_text
+        .parse::<f64>()
+        .map_err(|_| MailMergeError::InvalidDateSerial {
+            row,
+            column: column.to_string(),
+            serial: serial_text.to_string(),
+        })?;
+    let iso = excel_serial_to_time(serial).ok_or_else(|| MailMergeError::InvalidDateSerial {
+        row,
+        column: column.to_string(),
+        serial: serial_text.to_string(),
+    })?;
+    Ok(CellValue::Date {
+        serial: Some(serial_text.to_string()),
+        iso,
+        system: Some(system),
+    })
+}
+
 fn excel_serial_to_iso(serial: f64, system: DateSystem) -> Option<String> {
     if !serial.is_finite() {
         return None;
     }
-    let whole = serial.floor();
-    if !whole.is_finite() || whole.abs() > 3_000_000.0 {
+    let whole_value = serial.floor();
+    if !whole_value.is_finite() || whole_value.abs() > 3_000_000.0 {
         return None;
     }
-    let whole = whole as i64;
-    let days = match system {
+    let whole = whole_value as i64;
+    let base_days = match system {
         DateSystem::Excel1900 => {
             if !(1..=2_958_465).contains(&whole) || whole == 60 {
                 return None;
@@ -1462,6 +1552,11 @@ fn excel_serial_to_iso(serial: f64, system: DateSystem) -> Option<String> {
             days_from_civil(1904, 1, 1).checked_add(whole)?
         }
     };
+    let fraction = serial - whole_value;
+    let rounded = (fraction * 86_400.0).round() as i64;
+    let day_carry = rounded.div_euclid(86_400);
+    let total_seconds = rounded.rem_euclid(86_400);
+    let days = base_days.checked_add(day_carry)?;
     let (year, month, day) = civil_from_days(days);
     let minimum_year = match system {
         DateSystem::Excel1900 => 1900,
@@ -1470,9 +1565,7 @@ fn excel_serial_to_iso(serial: f64, system: DateSystem) -> Option<String> {
     if !(minimum_year..=9999).contains(&year) {
         return None;
     }
-    let fraction = serial - whole as f64;
     if fraction > 1e-9 {
-        let total_seconds = ((fraction * 86_400.0).round() as i64).rem_euclid(86_400);
         Some(format!(
             "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
             total_seconds / 3600,
@@ -1482,6 +1575,23 @@ fn excel_serial_to_iso(serial: f64, system: DateSystem) -> Option<String> {
     } else {
         Some(format!("{year:04}-{month:02}-{day:02}"))
     }
+}
+
+fn excel_serial_to_time(serial: f64) -> Option<String> {
+    if !serial.is_finite() || !(0.0..=3_000_000.0).contains(&serial) {
+        return None;
+    }
+    let total_seconds = (serial * 86_400.0).round();
+    if !total_seconds.is_finite() {
+        return None;
+    }
+    let total_seconds = total_seconds as i64;
+    Some(format!(
+        "{:02}:{:02}:{:02}",
+        total_seconds / 3600,
+        (total_seconds % 3600) / 60,
+        total_seconds % 60
+    ))
 }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {

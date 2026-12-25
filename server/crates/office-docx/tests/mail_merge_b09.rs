@@ -906,6 +906,189 @@ fn xlsx_full_calc_on_load_flags_cached_formula_as_unconfirmed() {
 }
 
 #[test]
+fn xlsx_formula_cell_ca_flag_marks_cached_value_unconfirmed_and_blocks_row() {
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "updated"),
+                inline_cell("C1", "volatile"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\"><f ca=\"1\">TODAY()</f><v>46379</v></c>".to_string(),
+                "<c r=\"C2\"><f ca=\"true\">NOW()</f><v>46379.5</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, None);
+    let table =
+        parse_xlsx(&bytes, &XlsxOptions::new("Recipients")).expect("parse volatile formulas");
+    assert!(matches!(
+        &table.rows[0].cells[1].formula,
+        FormulaStatus::UnconfirmedFormula { formula, reason }
+            if formula == "TODAY()" && reason.contains("recalculation")
+    ));
+    assert_eq!(table.rows[0].cells[1].value, CellValue::Empty);
+    assert!(matches!(
+        &table.rows[0].cells[2].formula,
+        FormulaStatus::UnconfirmedFormula { formula, reason }
+            if formula == "NOW()" && reason.contains("recalculation")
+    ));
+    assert_eq!(table.rows[0].cells[2].value, CellValue::Empty);
+
+    let mapping = MergeMapping::new(
+        "{{email}} {{updated}}",
+        "email",
+        vec![
+            FieldMapping::new("email", "email", true),
+            FieldMapping::new("updated", "updated", true),
+        ],
+    )
+    .expect("valid mapping");
+    let outcomes = mapping.preview_batch(&table);
+    assert!(matches!(
+        &outcomes[0],
+        PreviewOutcome::Blocked { row: 2, diagnostics }
+            if diagnostics.iter().any(|diagnostic| matches!(diagnostic, RowDiagnostic::UnconfirmedFormula { column, .. } if column == "updated"))
+    ));
+    assert!(mapping.render_valid_records(&table).is_empty());
+}
+
+#[test]
+fn xlsx_date_serials_round_midnight_forward_with_carry() {
+    let styles = styles_xml(&[0, 14]);
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "date"),
+                inline_cell("C1", "date2"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" s=\"1\"><v>25569.999995</v></c>".to_string(),
+                "<c r=\"C2\" s=\"1\"><v>25569.99999999</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients")).expect("parse midnight dates");
+    for (cell, serial) in [
+        (&table.rows[0].cells[1], "25569.999995"),
+        (&table.rows[0].cells[2], "25569.99999999"),
+    ] {
+        assert_eq!(
+            cell.value,
+            CellValue::Date {
+                serial: Some(serial.to_string()),
+                iso: "1970-01-02T00:00:00".to_string(),
+                system: Some(DateSystem::Excel1900),
+            }
+        );
+        assert_eq!(cell.display_text().as_deref(), Some("1970-01-02T00:00:00"));
+    }
+}
+
+#[test]
+fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
+    let styles = styles_xml(&[0, 20, 21, 46]);
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "start"),
+                inline_cell("C1", "time"),
+                inline_cell("D1", "elapsed"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" s=\"1\"><v>0</v></c>".to_string(),
+                "<c r=\"C2\" s=\"2\"><v>0.5</v></c>".to_string(),
+                "<c r=\"D2\" s=\"3\"><v>1.5</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let sheets_1900 = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes_1900 = make_xlsx(false, false, &sheets_1900, None, Some(&styles));
+    let table_1900 =
+        parse_xlsx(&bytes_1900, &XlsxOptions::new("Recipients")).expect("parse 1900 times");
+    assert_eq!(
+        table_1900.rows[0].cells[1].value,
+        CellValue::Date {
+            serial: Some("0".to_string()),
+            iso: "00:00:00".to_string(),
+            system: Some(DateSystem::Excel1900),
+        }
+    );
+    assert_eq!(
+        table_1900.rows[0].cells[2].value,
+        CellValue::Date {
+            serial: Some("0.5".to_string()),
+            iso: "12:00:00".to_string(),
+            system: Some(DateSystem::Excel1900),
+        }
+    );
+    assert_eq!(
+        table_1900.rows[0].cells[2].display_text().as_deref(),
+        Some("12:00:00")
+    );
+    assert_eq!(
+        table_1900.rows[0].cells[3].value,
+        CellValue::Date {
+            serial: Some("1.5".to_string()),
+            iso: "36:00:00".to_string(),
+            system: Some(DateSystem::Excel1900),
+        }
+    );
+    assert_eq!(
+        table_1900.rows[0].cells[3].display_text().as_deref(),
+        Some("36:00:00")
+    );
+
+    let rows_1904 = [
+        row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "time")]),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" s=\"2\"><v>0.5</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let sheets_1904 = [("Recipients".to_string(), worksheet_xml(&rows_1904))];
+    let bytes_1904 = make_xlsx(true, false, &sheets_1904, None, Some(&styles));
+    let table_1904 =
+        parse_xlsx(&bytes_1904, &XlsxOptions::new("Recipients")).expect("parse 1904 times");
+    assert_eq!(
+        table_1904.rows[0].cells[1].value,
+        CellValue::Date {
+            serial: Some("0.5".to_string()),
+            iso: "12:00:00".to_string(),
+            system: Some(DateSystem::Excel1904),
+        }
+    );
+    assert_eq!(
+        table_1904.rows[0].cells[1].display_text().as_deref(),
+        Some("12:00:00")
+    );
+}
+
+#[test]
 fn xlsx_zip_size_part_xml_depth_and_dtd_guards_fail_closed() {
     let rows = [
         row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "name")]),

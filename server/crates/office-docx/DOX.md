@@ -174,22 +174,29 @@ columns and per-cell UTF-8 bytes.
 **B09-W02 XLSX.** `parse_xlsx` reads `xl/workbook.xml`,
 `xl/_rels/workbook.xml.rels`, optional `xl/sharedStrings.xml` and
 `xl/styles.xml` (minimal built-in/custom date, time and text `@` numFmt
-detection), and only the caller-selected worksheet resolved through its
+detection; time-only and bracketed elapsed `[h]`/`[m]`/`[s]` duration codes
+are distinct from calendar formats requiring `y`/`d`), and only the
+caller-selected worksheet resolved through its
 relationship. Sheet selection is explicit; empty/missing/ambiguous
 (case-insensitive) names, unsafe/external relationship targets, missing parts
 and duplicate/invalid cell references fail closed. Shared strings (including
 rich-text runs), inline strings and text-formatted numeric cells preserve
 leading zeros. Numeric date-formatted cells keep their original serial text and
 format an ISO date/datetime using the workbook date system; invalid/fictitious
-serials (for example 1900 serial 60) error instead of inventing a date. Formula
+serials (for example 1900 serial 60) error instead of inventing a date, and
+second rounding carries across midnight into the next day. Time-only and
+elapsed-duration cells preserve their serial and format as `HH:MM:SS`
+(including elapsed hours >= 24) without fabricating calendar dates. Formula
 cells classify cached scalar values as `ConfirmedValue` only when fresh and
 non-error; missing/empty caches, `t="str"` cached strings and workbooks with
 `calcPr/@fullCalcOnLoad="1"` or `forceFullCalc="1"` are
-`UnconfirmedFormula`, `t="e"` is `FormulaError`, and
+`UnconfirmedFormula`, cells with `f/@ca="1"`/`"true"` are `UnconfirmedFormula`,
+`t="e"` is `FormulaError`, and
 `FormulaPolicy::RequireConfirmation` flags every formula. ZIP input/entry/
 uncompressed/part-size limits, duplicate/unsafe/encrypted entry checks, the
 shared actual-decompressed-byte budget, DTD rejection, XML node/depth limits
-and row/column/cell limits mirror the B01 guard style.
+and row/column/cell limits (including formula and date-serial cell text) mirror
+the B01 guard style.
 
 **Mapping and isolated preview.** One `MergeMapping` (template,
 `recipient_column`, `FieldMapping { placeholder, column, required }`) works
@@ -248,8 +255,9 @@ encoding, Unicode, quoted commas/newlines/`""`, leading zeros, dates, ragged
 rows, strict RFC-4180 errors, delimiter and resource limits, header checks;
 synthetic XLSX explicit/missing/ambiguous sheet selection, shared/inline/rich
 strings, text-format leading zeros, 1900/1904 date serials, confirmed/
-unconfirmed/error formulas, `fullCalcOnLoad` and confirmation policy, ZIP/
-size/depth/DTD guards and missing/unsafe parts; identical mapping output across
+unconfirmed/error formulas, `fullCalcOnLoad`/`f/@ca` and confirmation policy,
+midnight rounding carry, time/duration formats, ZIP/size/depth/DTD guards and
+missing/unsafe parts; identical mapping output across
 CSV and XLSX, record-switch isolation, single-pass substitution, per-row
 diagnostics excluding blocked rows from generation, mapping validation and
 SHA-256 provenance. `src/mail_merge/mod.rs` unit tests pin SHA-256 vectors and
