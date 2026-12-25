@@ -199,7 +199,9 @@ or any runtime.
   snapshots enforce a 32-level nesting bound and a 64 KiB canonical output cap
   (including a pre-parse input byte check) instead of recursing or amplifying
   memory without bound; run properties are shared across character tokens and
-  document fragments enforce a cumulative inline character token cap.
+  document fragments enforce a cumulative inline character token cap plus a
+  cumulative weighted revision-membership entry cap checked before cloning
+  revision sets or emitting tokens.
 - Move revisions preserve source and destination ranges and moved text, with
   distinct deterministic OOXML annotation ids for the paired `w:moveFrom` /
   `w:moveTo` elements and their range markers. Accepting keeps the destination
@@ -236,7 +238,8 @@ round-trip/accept/reject plus unpaired-range and duplicate-id rejection.
 Regression coverage pins split `w:rPrChange` round trips with unique ids,
 31-bit `w14:paraId` round trips for comment ids `0` and `u32::MAX`, property
 nesting/size caps, shared large run properties, the document token cap, linear
-chained-reply parse/serialize, `w:moveFrom` `w:t` text, and threaded reply
+chained-reply parse/serialize, weighted revision-membership amplification
+rejection, `w:moveFrom` `w:t` text, and threaded reply
 `w:commentReference` round trips.
 Native Microsoft Word LTSC 2024 reopen/rendering comparison of these review
 fragments and runtime/UI wiring remain **NOT** covered or verified.

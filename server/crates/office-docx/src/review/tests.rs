@@ -1706,6 +1706,56 @@ fn parser_and_serializer_enforce_revision_nesting_depth_limit() {
 }
 
 #[test]
+fn parser_rejects_deeply_nested_revision_membership_amplification() {
+    const DEPTH: usize = 32;
+    const CHARS: usize = 20_000;
+    const WEIGHTED_PER_CHAR: usize = 1 + 2 * DEPTH + 1;
+    const _: () = assert!(CHARS < super::ooxml::MAX_DOCUMENT_TOKENS);
+    const _: () =
+        assert!(CHARS * WEIGHTED_PER_CHAR > super::ooxml::MAX_REVISION_MEMBERSHIP_ENTRIES);
+
+    let mut xml = String::from("<w:p>");
+    for id in 1..=DEPTH {
+        xml.push_str(&format!(
+            "<w:ins w:id=\"{id}\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">"
+        ));
+    }
+    for id in (DEPTH + 1)..=(DEPTH * 2) {
+        xml.push_str(&format!(
+            "<w:del w:id=\"{id}\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">"
+        ));
+    }
+    let format_id = DEPTH * 2 + 1;
+    xml.push_str(&format!(
+        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"{format_id}\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:delText xml:space=\"preserve\">"
+    ));
+    xml.push_str(&"x".repeat(CHARS));
+    xml.push_str("</w:delText></w:r>");
+    for _ in 0..DEPTH {
+        xml.push_str("</w:del>");
+    }
+    for _ in 0..DEPTH {
+        xml.push_str("</w:ins>");
+    }
+    xml.push_str("</w:p>");
+
+    let started = std::time::Instant::now();
+    let error = parse(&xml, "").expect_err("deep nesting must be rejected");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            &error,
+            ReviewError::MalformedDocument(detail) if detail.contains("revision membership")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "weighted membership rejection took {elapsed:?}"
+    );
+}
+
+#[test]
 fn comments_extended_roundtrip_and_strict_validation() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document

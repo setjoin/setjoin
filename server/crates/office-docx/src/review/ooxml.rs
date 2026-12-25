@@ -36,6 +36,12 @@ pub(super) const MAX_PROPERTY_XML_BYTES: usize = 64 * 1024;
 /// document fragment. Bounds parser memory independently of XML node count.
 pub(super) const MAX_DOCUMENT_TOKENS: usize = 1_000_000;
 
+/// Maximum cumulative weighted revision-membership entries accepted in one
+/// document fragment. Every character token contributes one entry for itself
+/// plus one for each enclosing insertion, deletion, move-source or format
+/// revision, so deep nesting cannot amplify parser memory without bound.
+pub(super) const MAX_REVISION_MEMBERSHIP_ENTRIES: usize = 1_000_000;
+
 /// Largest valid `[MS-DOCX]` comment paragraph id (`w14:paraId`), which must
 /// be non-zero and use at most 31 bits.
 const MAX_COMMENT_PARA_ID: u32 = 0x7FFF_FFFF;
@@ -690,6 +696,7 @@ struct DocBuilder {
     references: Vec<ReferenceEvent>,
     order: usize,
     total_tokens: usize,
+    revision_membership_entries: usize,
     last_char_token: Option<(usize, usize)>,
     used_annotation_ids: BTreeSet<u32>,
     move_range_start_ids: BTreeSet<u32>,
@@ -1007,13 +1014,6 @@ impl DocBuilder {
                         check_attributes(run_child, "document", &[], true)?;
                         let text = parse_text_only(run_child, "document")?;
                         validate_text(&text)?;
-                        let insertions: BTreeSet<u32> = active.insertions.iter().copied().collect();
-                        let deletions: BTreeSet<u32> = active
-                            .deletions
-                            .iter()
-                            .chain(active.move_sources.iter())
-                            .copied()
-                            .collect();
                         let incoming_chars = text.chars().count();
                         if self.total_tokens.saturating_add(incoming_chars) > MAX_DOCUMENT_TOKENS {
                             return Err(malformed(
@@ -1023,7 +1023,35 @@ impl DocBuilder {
                                 ),
                             ));
                         }
+                        let memberships_per_char = 1usize
+                            .saturating_add(active.insertions.len())
+                            .saturating_add(active.deletions.len())
+                            .saturating_add(active.move_sources.len())
+                            .saturating_add(run_formats.len());
+                        let incoming_entries = incoming_chars.saturating_mul(memberships_per_char);
+                        if self
+                            .revision_membership_entries
+                            .saturating_add(incoming_entries)
+                            > MAX_REVISION_MEMBERSHIP_ENTRIES
+                        {
+                            return Err(malformed(
+                                "document",
+                                format!(
+                                    "document exceeds the maximum of {MAX_REVISION_MEMBERSHIP_ENTRIES} weighted revision membership entries"
+                                ),
+                            ));
+                        }
                         self.total_tokens = self.total_tokens.saturating_add(incoming_chars);
+                        self.revision_membership_entries = self
+                            .revision_membership_entries
+                            .saturating_add(incoming_entries);
+                        let insertions: BTreeSet<u32> = active.insertions.iter().copied().collect();
+                        let deletions: BTreeSet<u32> = active
+                            .deletions
+                            .iter()
+                            .chain(active.move_sources.iter())
+                            .copied()
+                            .collect();
                         let properties: Arc<str> = Arc::from(run_props);
                         for ch in text.chars() {
                             self.last_char_token = Some((paragraph_index, tokens.len()));
@@ -2332,7 +2360,8 @@ impl SpanContext<'_> {
                                 properties,
                                 ..
                             }) if *formats == first_formats
-                                && properties.as_ref() == first_properties.as_ref() =>
+                                && (Arc::ptr_eq(properties, &first_properties)
+                                    || properties.as_ref() == first_properties.as_ref()) =>
                             {
                                 text.push(*ch);
                                 index += 1;
