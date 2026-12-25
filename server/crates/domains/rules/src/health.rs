@@ -54,7 +54,7 @@ pub fn diagnose(
         {
             return Err(InvalidSnapshot);
         }
-        if rule.enabled && rule.run_on != RunOn::Client {
+        if rule.enabled && input::server_executes(&rule.run_on) {
             ordered.push(rule);
         }
     }

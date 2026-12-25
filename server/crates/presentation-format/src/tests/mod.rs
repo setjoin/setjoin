@@ -9,6 +9,7 @@ pub(crate) mod fixture;
 mod placeholders;
 mod read_only;
 mod slice;
+mod slideshow;
 mod undo_redo;
 
 #[allow(dead_code)]
