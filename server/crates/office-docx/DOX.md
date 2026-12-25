@@ -195,12 +195,13 @@ or any runtime.
   changes require uniform properties over one contiguous run; paragraph-level
   changes target one paragraph. Malformed `w:rPrChange`/`w:pPrChange` markup,
   invalid snapshots, mixed properties and overlapping formatting changes fail
-  closed. A logical run format revision split across nested `w:ins`/`w:del`
-  boundaries emits a fresh unique deterministic auxiliary `w:id` on each
-  continuation run and re-merges the segments on parse so accept/reject still
-  targets one logical revision. Comment start/end/reference markers break
-  continuation tracking, so distinct formatting revisions separated by a
-  comment marker keep separate ids and independent accept/reject operations.
+  closed. A logical run format revision split across `w:ins`/`w:del` (or
+  move) boundaries without an intervening comment marker emits a fresh unique
+  deterministic auxiliary `w:id` on each continuation run and re-merges the
+  segments on parse so accept/reject still targets one logical revision.
+  Comment start/end/reference markers break continuation tracking, so distinct
+  formatting revisions separated by a comment marker keep separate ids and
+  independent accept/reject operations.
   Formatting property
   snapshots enforce a 32-level nesting bound and a 64 KiB canonical output cap
   (including a pre-parse input byte check) instead of recursing or amplifying

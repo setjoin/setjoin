@@ -62,10 +62,14 @@
 //! * Formatting changes carry the previous canonical inner `w:rPr`/`w:pPr`
 //!   snapshot in `w:rPrChange`/`w:pPrChange`; accepting keeps the current
 //!   formatting, rejecting restores the previous snapshot. A logical format
-//!   revision split across comment markers or `w:ins`/`w:del` boundaries emits
-//!   a fresh unique auxiliary `w:id` per continuation run and re-merges those
-//!   segments on parse. Property snapshots enforce a 32-level nesting bound and
-//!   a 64 KiB canonical byte cap.
+//!   revision split across `w:ins`/`w:del` (or move) boundaries without an
+//!   intervening comment marker emits a fresh unique auxiliary `w:id` per
+//!   continuation run and re-merges those segments on parse, so accept/reject
+//!   still targets one logical revision. Comment start/end/reference markers
+//!   break continuation tracking, so distinct formatting revisions separated
+//!   by a comment marker keep separate ids and independent accept/reject
+//!   operations. Property snapshots enforce a 32-level nesting bound and a
+//!   64 KiB canonical byte cap.
 //! * Move revisions pair `w:moveFrom`/`w:moveTo` with matching
 //!   `w:moveFromRangeStart`/`End` and `w:moveToRangeStart`/`End` markers by
 //!   `w:name`; `w:moveFrom` uses `w:t` (not `w:delText`, which belongs only to

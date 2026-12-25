@@ -257,6 +257,9 @@ fn escape_attribute_capped(
             '>' => Some("&gt;"),
             '"' => Some("&quot;"),
             '\'' => Some("&apos;"),
+            '\t' => Some("&#x9;"),
+            '\n' => Some("&#xA;"),
+            '\r' => Some("&#xD;"),
             _ => None,
         };
         if let Some(escaped) = escaped {
@@ -1244,12 +1247,15 @@ impl DocBuilder {
     /// of the immediately preceding logical `FormatRun` revision.
     ///
     /// A single logical format revision can be split across multiple `<w:r>`
-    /// elements by comment markers or by `w:ins`/`w:del`/move boundaries.
-    /// Serialization assigns each continuation segment a fresh unique `w:id`;
-    /// parsing folds those auxiliary ids back into the first segment's
-    /// logical revision id so accept/reject keeps operating on one revision.
-    /// Two genuinely distinct adjacent revisions have neither a marker token
-    /// between them nor a changed enclosing revision set, so they stay
+    /// elements by `w:ins`/`w:del`/move boundaries without an intervening
+    /// comment marker. Serialization assigns each continuation segment a fresh
+    /// unique `w:id`; parsing folds those auxiliary ids back into the first
+    /// segment's logical revision id so accept/reject keeps operating on one
+    /// revision. Comment start/end/reference markers clear the last character
+    /// token and therefore break continuation tracking, so distinct formatting
+    /// revisions separated by a comment marker keep separate ids and
+    /// independent accept/reject operations. Two genuinely distinct adjacent
+    /// revisions have an unchanged enclosing revision set, so they stay
     /// separate.
     #[allow(clippy::too_many_arguments)]
     fn continuation_format_revision(
@@ -1276,7 +1282,6 @@ impl DocBuilder {
         else {
             return None;
         };
-        let has_marker_boundary = last_char_position + 1 < tokens.len();
         let current_insertions: BTreeSet<u32> = active.insertions.iter().copied().collect();
         let current_deletions: BTreeSet<u32> = active
             .deletions
@@ -1284,10 +1289,7 @@ impl DocBuilder {
             .chain(active.move_sources.iter())
             .copied()
             .collect();
-        if !has_marker_boundary
-            && *insertions == current_insertions
-            && *deletions == current_deletions
-        {
+        if *insertions == current_insertions && *deletions == current_deletions {
             return None;
         }
         if properties.as_ref() != run_props || formats.len() != 1 {
@@ -1994,12 +1996,13 @@ fn node_rank(kind: RevisionKind, side: RevSide) -> u8 {
     }
 }
 
-fn emit_revision_open(out: &mut String, revision: &Revision) {
-    out.push_str(match revision.kind() {
+fn emit_revision_open(out: &mut String, revision: &Revision) -> Result<(), ReviewError> {
+    let tag = match revision.kind() {
         RevisionKind::Insert => "<w:ins",
         RevisionKind::Delete => "<w:del",
-        _ => "<w:revision",
-    });
+        _ => return Err(ReviewError::WrongRevisionKind { id: revision.id() }),
+    };
+    out.push_str(tag);
     out.push_str(" w:id=\"");
     out.push_str(&revision.id().to_string());
     out.push_str("\" w:author=\"");
@@ -2007,14 +2010,17 @@ fn emit_revision_open(out: &mut String, revision: &Revision) {
     out.push_str("\" w:date=\"");
     escape_attribute(out, revision.timestamp_utc().as_str());
     out.push_str("\">");
+    Ok(())
 }
 
-fn emit_revision_close(out: &mut String, revision: &Revision) {
-    out.push_str(match revision.kind() {
+fn emit_revision_close(out: &mut String, revision: &Revision) -> Result<(), ReviewError> {
+    let tag = match revision.kind() {
         RevisionKind::Insert => "</w:ins>",
         RevisionKind::Delete => "</w:del>",
-        _ => "</w:revision>",
-    });
+        _ => return Err(ReviewError::WrongRevisionKind { id: revision.id() }),
+    };
+    out.push_str(tag);
+    Ok(())
 }
 
 fn emit_move_range_start(out: &mut String, element: &str, range_id: u32, revision: &Revision) {
@@ -2295,7 +2301,7 @@ impl SpanContext<'_> {
                         }
                         (_, RevSide::Single) => {
                             let deleted = active_deleted || child.kind == RevisionKind::Delete;
-                            emit_revision_open(out, revision);
+                            emit_revision_open(out, revision)?;
                             self.emit(
                                 child.start,
                                 child.end + 1,
@@ -2306,7 +2312,7 @@ impl SpanContext<'_> {
                                 emitted_format_ids,
                                 out,
                             )?;
-                            emit_revision_close(out, revision);
+                            emit_revision_close(out, revision)?;
                         }
                         _ => {
                             return Err(ReviewError::MalformedDocument(
@@ -2439,6 +2445,7 @@ fn serialize_paragraph(
     move_aux: &BTreeMap<u32, MoveAux>,
     replies: &BTreeMap<u32, Vec<u32>>,
     used_ids: &mut AuxIdAllocator,
+    emitted_format_ids: &mut BTreeSet<u32>,
     out: &mut String,
 ) -> Result<(), ReviewError> {
     out.push_str("<w:p>");
@@ -2566,7 +2573,6 @@ fn serialize_paragraph(
         move_aux,
         replies,
     };
-    let mut emitted_format_ids = BTreeSet::new();
     context.emit(
         0,
         paragraph.tokens.len(),
@@ -2574,7 +2580,7 @@ fn serialize_paragraph(
         false,
         0,
         used_ids,
-        &mut emitted_format_ids,
+        emitted_format_ids,
         out,
     )?;
     out.push_str("</w:p>");
@@ -2628,6 +2634,7 @@ pub(super) fn serialize_document(document: &ReviewDocument) -> Result<String, Re
     out.push_str(WML_NS);
     out.push_str("\">");
     let replies = replies_by_thread_root(&document.comments);
+    let mut emitted_format_ids = BTreeSet::new();
     for paragraph in &document.paragraphs {
         serialize_paragraph(
             document,
@@ -2635,6 +2642,7 @@ pub(super) fn serialize_document(document: &ReviewDocument) -> Result<String, Re
             &move_aux,
             &replies,
             &mut allocator,
+            &mut emitted_format_ids,
             &mut out,
         )?;
     }
