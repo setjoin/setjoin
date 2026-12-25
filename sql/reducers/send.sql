@@ -524,7 +524,7 @@ BEGIN
           p_raw_ref, p_message_id,
           p_from_addr, (SELECT display_name FROM users WHERE id = p_user_id),
           v_rcpt,
-          p_to_addrs, p_cc_addrs, p_bcc_addrs,
+          p_to_addrs, p_cc_addrs, '[]'::JSONB,
           p_subject, p_in_reply_to, p_references_hdr,
           p_body_text, p_body_html,
           p_size_bytes, p_has_attachments, now(),

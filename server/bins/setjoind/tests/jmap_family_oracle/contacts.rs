@@ -97,6 +97,9 @@ impl<'a> Call<'a> {
                     "department":members.then_some("Platform"),"avatar":null});
                 if self.method != "ContactCard/galSearch" {
                     entry["isManager"] = json!(false);
+                } else {
+                    entry["source"] = json!("directory");
+                    entry["visibility"] = json!("org");
                 }
                 if members {
                     self.ok(json!({"accountId":account,"departmentId":s[0].to_string(),"list":[entry],"total":1,"offset":0}))

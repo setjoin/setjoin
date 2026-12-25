@@ -907,6 +907,7 @@ impl Submission {
         let cc_addrs = headers.cc;
         let bcc_addrs = headers.bcc;
         let dlp_attachments = message::attachments(&msg);
+        msg = message::strip_bcc_headers(&msg);
         let has_attachments = !dlp_attachments.is_empty()
             || msg
                 .windows(31)

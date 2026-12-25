@@ -133,7 +133,7 @@ BEGIN
           p_held_group, v_member.id,
           p_raw_ref, p_message_id, p_from_addr, p_from_name,
           (SELECT email FROM mailboxes WHERE id = v_member.id),
-          p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject,
+          p_to_addrs, p_cc_addrs, '[]'::JSONB, p_subject,
           p_in_reply_to, p_references_hdr, p_body_text, p_body_html,
           p_size_bytes, p_has_attachments, p_sent_at,
           p_spf_result, p_dkim_result, p_dmarc_result,
@@ -266,7 +266,7 @@ BEGIN
   ) VALUES (
     v_mailbox.id, v_folder_id,
     p_message_id, p_subject, p_from_addr, p_from_name,
-    p_to_addrs, p_cc_addrs, p_bcc_addrs,
+    p_to_addrs, p_cc_addrs, '[]'::JSONB,
     p_in_reply_to, p_references_hdr,
     -- SP1 encrypted-at-rest: store NO cleartext for the encrypted recipient copy.
     -- raw_ref carries the ciphertext; the FTS trigger blanks body_tsv from a NULL
