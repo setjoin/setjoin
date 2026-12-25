@@ -75,12 +75,13 @@ CREATE OR REPLACE FUNCTION public.notes_notebook_role(
   p_notebook_id UUID
 )
 RETURNS text
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
-  SELECT CASE
+BEGIN
+  RETURN CASE
     WHEN p_user_id IS NULL OR p_notebook_id IS NULL THEN NULL
     WHEN public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN NULL
     WHEN EXISTS (
@@ -89,7 +90,8 @@ AS $$
          AND n.owner_user_id = p_user_id
     ) THEN 'owner'
     ELSE NULL
-  END
+  END;
+END;
 $$;
 
 REVOKE ALL ON FUNCTION public.notes_account_active(BIGINT) FROM PUBLIC;

@@ -173,24 +173,28 @@ CREATE OR REPLACE FUNCTION public.notes_page_ancestor_ids(
   p_page_id UUID
 )
 RETURNS UUID[]
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 AS $$
-  WITH RECURSIVE ancestors AS (
-    SELECT p.id, p.parent_page_id, 1 AS depth
-      FROM public.notes_pages p
-     WHERE p.id = p_page_id
-       AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
-    UNION ALL
-    SELECT parent.id, parent.parent_page_id, a.depth + 1
-      FROM ancestors a
-      JOIN public.notes_pages parent ON parent.id = a.parent_page_id
-     WHERE a.depth < 64
-       AND public.notes_notebook_role(p_user_id, parent.notebook_id) IS NOT NULL
-  )
-  SELECT COALESCE(array_agg(id ORDER BY depth), ARRAY[]::uuid[])
-    FROM ancestors
-   WHERE depth > 1
+BEGIN
+  RETURN (
+    WITH RECURSIVE ancestors AS (
+      SELECT p.id, p.parent_page_id, 1 AS depth
+        FROM public.notes_pages p
+       WHERE p.id = p_page_id
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
+      UNION ALL
+      SELECT parent.id, parent.parent_page_id, a.depth + 1
+        FROM ancestors a
+        JOIN public.notes_pages parent ON parent.id = a.parent_page_id
+       WHERE a.depth < 64
+         AND public.notes_notebook_role(p_user_id, parent.notebook_id) IS NOT NULL
+    )
+    SELECT COALESCE(array_agg(id ORDER BY depth), ARRAY[]::uuid[])
+      FROM ancestors
+     WHERE depth > 1
+  );
+END;
 $$;
 
 -- All page ids in the subtree rooted at p_page_id (root included), within the
@@ -200,21 +204,25 @@ CREATE OR REPLACE FUNCTION public.notes_page_descendant_ids(
   p_page_id UUID
 )
 RETURNS UUID[]
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 AS $$
-  WITH RECURSIVE tree AS (
-    SELECT p.id, 1 AS depth
-      FROM public.notes_pages p
-     WHERE p.id = p_page_id
-       AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
-    UNION ALL
-    SELECT child.id, t.depth + 1
-      FROM tree t
-      JOIN public.notes_pages child ON child.parent_page_id = t.id
-     WHERE t.depth < 1001
-       AND public.notes_notebook_role(p_user_id, child.notebook_id) IS NOT NULL
-  )
-  SELECT COALESCE(array_agg(id), ARRAY[]::uuid[])
-    FROM (SELECT id FROM tree LIMIT 1001) AS bounded
+BEGIN
+  RETURN (
+    WITH RECURSIVE tree AS (
+      SELECT p.id, 1 AS depth
+        FROM public.notes_pages p
+       WHERE p.id = p_page_id
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
+      UNION ALL
+      SELECT child.id, t.depth + 1
+        FROM tree t
+        JOIN public.notes_pages child ON child.parent_page_id = t.id
+       WHERE t.depth < 1001
+         AND public.notes_notebook_role(p_user_id, child.notebook_id) IS NOT NULL
+    )
+    SELECT COALESCE(array_agg(id), ARRAY[]::uuid[])
+      FROM (SELECT id FROM tree LIMIT 1001) AS bounded
+  );
+END;
 $$;

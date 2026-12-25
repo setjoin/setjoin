@@ -17,7 +17,7 @@ LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
-  v_row public.notes_operation_receipts%ROWTYPE;
+  v_row RECORD;
   v_out jsonb;
   v_title text;
   v_copied_from uuid;

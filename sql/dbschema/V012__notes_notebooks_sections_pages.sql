@@ -180,8 +180,8 @@ CREATE TABLE public.notes_pages (
 CREATE INDEX notes_pages_section_notebook_idx ON public.notes_pages (section_id, notebook_id);
 CREATE INDEX notes_pages_owner_idx ON public.notes_pages (owner_user_id);
 CREATE INDEX notes_pages_parent_section_idx ON public.notes_pages (parent_page_id, section_id);
-CREATE INDEX notes_pages_conflict_idx ON public.notes_pages (conflict_of_page_id);
-CREATE INDEX notes_pages_copied_idx ON public.notes_pages (copied_from_page_id);
+CREATE INDEX notes_pages_conflict_idx ON public.notes_pages (conflict_of_page_id, notebook_id);
+CREATE INDEX notes_pages_copied_idx ON public.notes_pages (copied_from_page_id, owner_user_id);
 CREATE INDEX notes_pages_updated_by_idx ON public.notes_pages (updated_by_user_id);
 CREATE INDEX notes_pages_title_trgm_idx ON public.notes_pages USING gin (title gin_trgm_ops);
 CREATE INDEX notes_pages_search_trgm_idx ON public.notes_pages USING gin (search_text gin_trgm_ops);
@@ -352,12 +352,13 @@ CREATE OR REPLACE FUNCTION public.notes_notebook_role(
   p_notebook_id UUID
 )
 RETURNS text
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
-  SELECT CASE
+BEGIN
+  RETURN CASE
     WHEN p_user_id IS NULL OR p_notebook_id IS NULL THEN NULL
     WHEN public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN NULL
     WHEN EXISTS (
@@ -366,7 +367,8 @@ AS $$
          AND n.owner_user_id = p_user_id
     ) THEN 'owner'
     ELSE NULL
-  END
+  END;
+END;
 $$;
 
 REVOKE ALL ON FUNCTION public.notes_account_active(BIGINT) FROM PUBLIC;
@@ -1116,7 +1118,7 @@ LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
-  v_row public.notes_operation_receipts%ROWTYPE;
+  v_row RECORD;
   v_out jsonb;
   v_title text;
   v_copied_from uuid;
@@ -2515,24 +2517,28 @@ CREATE OR REPLACE FUNCTION public.notes_page_ancestor_ids(
   p_page_id UUID
 )
 RETURNS UUID[]
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 AS $$
-  WITH RECURSIVE ancestors AS (
-    SELECT p.id, p.parent_page_id, 1 AS depth
-      FROM public.notes_pages p
-     WHERE p.id = p_page_id
-       AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
-    UNION ALL
-    SELECT parent.id, parent.parent_page_id, a.depth + 1
-      FROM ancestors a
-      JOIN public.notes_pages parent ON parent.id = a.parent_page_id
-     WHERE a.depth < 64
-       AND public.notes_notebook_role(p_user_id, parent.notebook_id) IS NOT NULL
-  )
-  SELECT COALESCE(array_agg(id ORDER BY depth), ARRAY[]::uuid[])
-    FROM ancestors
-   WHERE depth > 1
+BEGIN
+  RETURN (
+    WITH RECURSIVE ancestors AS (
+      SELECT p.id, p.parent_page_id, 1 AS depth
+        FROM public.notes_pages p
+       WHERE p.id = p_page_id
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
+      UNION ALL
+      SELECT parent.id, parent.parent_page_id, a.depth + 1
+        FROM ancestors a
+        JOIN public.notes_pages parent ON parent.id = a.parent_page_id
+       WHERE a.depth < 64
+         AND public.notes_notebook_role(p_user_id, parent.notebook_id) IS NOT NULL
+    )
+    SELECT COALESCE(array_agg(id ORDER BY depth), ARRAY[]::uuid[])
+      FROM ancestors
+     WHERE depth > 1
+  );
+END;
 $$;
 
 -- All page ids in the subtree rooted at p_page_id (root included), within the
@@ -2542,23 +2548,27 @@ CREATE OR REPLACE FUNCTION public.notes_page_descendant_ids(
   p_page_id UUID
 )
 RETURNS UUID[]
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 AS $$
-  WITH RECURSIVE tree AS (
-    SELECT p.id, 1 AS depth
-      FROM public.notes_pages p
-     WHERE p.id = p_page_id
-       AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
-    UNION ALL
-    SELECT child.id, t.depth + 1
-      FROM tree t
-      JOIN public.notes_pages child ON child.parent_page_id = t.id
-     WHERE t.depth < 1001
-       AND public.notes_notebook_role(p_user_id, child.notebook_id) IS NOT NULL
-  )
-  SELECT COALESCE(array_agg(id), ARRAY[]::uuid[])
-    FROM (SELECT id FROM tree LIMIT 1001) AS bounded
+BEGIN
+  RETURN (
+    WITH RECURSIVE tree AS (
+      SELECT p.id, 1 AS depth
+        FROM public.notes_pages p
+       WHERE p.id = p_page_id
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
+      UNION ALL
+      SELECT child.id, t.depth + 1
+        FROM tree t
+        JOIN public.notes_pages child ON child.parent_page_id = t.id
+       WHERE t.depth < 1001
+         AND public.notes_notebook_role(p_user_id, child.notebook_id) IS NOT NULL
+    )
+    SELECT COALESCE(array_agg(id), ARRAY[]::uuid[])
+      FROM (SELECT id FROM tree LIMIT 1001) AS bounded
+  );
+END;
 $$;
 
 -- ---- embedded from sql/reducers/notes_pages.sql ----
@@ -2797,7 +2807,7 @@ DECLARE
   v_section_id     UUID;
   v_notebook_id    UUID;
   v_tree_version   BIGINT;
-  v_cur            public.notes_pages%ROWTYPE;
+  v_cur            RECORD;
   v_title          TEXT;
   v_content        JSONB;
   v_search_text    TEXT;
@@ -3122,7 +3132,7 @@ DECLARE
   v_locked_source     boolean := FALSE;
   v_locked_target     boolean := FALSE;
   v_sec               RECORD;
-  v_page              public.notes_pages%ROWTYPE;
+  v_page              RECORD;
   v_desc_ids          UUID[];
   v_lock_ids          UUID[];
   v_lock_id           UUID;
@@ -3560,7 +3570,7 @@ DECLARE
   v_locked_source boolean := FALSE;
   v_locked_target boolean := FALSE;
   v_sec           RECORD;
-  v_src           public.notes_pages%ROWTYPE;
+  v_src           RECORD;
   v_title         TEXT;
   v_position      BIGINT;
   v_new_id        UUID;
@@ -3816,7 +3826,7 @@ DECLARE
   v_source_section UUID;
   v_source_nb      UUID;
   v_source_tree    BIGINT;
-  v_page           public.notes_pages%ROWTYPE;
+  v_page           RECORD;
   v_desc_ids       UUID[];
   v_section_ids    UUID[];
   v_ref_ids        UUID[];

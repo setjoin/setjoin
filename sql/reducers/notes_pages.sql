@@ -233,7 +233,7 @@ DECLARE
   v_section_id     UUID;
   v_notebook_id    UUID;
   v_tree_version   BIGINT;
-  v_cur            public.notes_pages%ROWTYPE;
+  v_cur            RECORD;
   v_title          TEXT;
   v_content        JSONB;
   v_search_text    TEXT;
@@ -558,7 +558,7 @@ DECLARE
   v_locked_source     boolean := FALSE;
   v_locked_target     boolean := FALSE;
   v_sec               RECORD;
-  v_page              public.notes_pages%ROWTYPE;
+  v_page              RECORD;
   v_desc_ids          UUID[];
   v_lock_ids          UUID[];
   v_lock_id           UUID;
@@ -996,7 +996,7 @@ DECLARE
   v_locked_source boolean := FALSE;
   v_locked_target boolean := FALSE;
   v_sec           RECORD;
-  v_src           public.notes_pages%ROWTYPE;
+  v_src           RECORD;
   v_title         TEXT;
   v_position      BIGINT;
   v_new_id        UUID;
@@ -1252,7 +1252,7 @@ DECLARE
   v_source_section UUID;
   v_source_nb      UUID;
   v_source_tree    BIGINT;
-  v_page           public.notes_pages%ROWTYPE;
+  v_page           RECORD;
   v_desc_ids       UUID[];
   v_section_ids    UUID[];
   v_ref_ids        UUID[];

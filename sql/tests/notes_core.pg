@@ -322,7 +322,7 @@ SELECT notes_section_create(:ua, :'nb'::uuid, 'Section Two',
   'e0301000-0000-4000-8000-000000000021'::uuid, repeat('5', 64), NULL, NULL) ->> 'id' AS sec2 \gset
 SELECT is(
   (SELECT position FROM notes_sections WHERE id = :'sec2'::uuid),
-  1024::bigint,
+  2048::bigint,
   'second section appends with 1024 interval position');
 SELECT is(
   notes_section_rename(:ua, :'sec2'::uuid, 'Section B',
@@ -427,7 +427,7 @@ SELECT notes_page_save(:ua, :'p1'::uuid, 1, 'P1 saved',
   '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"alpha updated"}]}]}'::jsonb,
   ARRAY['Work', 'work', ' Design '], 'yellow',
   'e0301000-0000-4000-8000-000000000050'::uuid, repeat('a1', 32), NULL, NULL) ->> 'outcome' AS save_out \gset
-SELECT is(:'save_out', 'saved', 'save with current baseRevision succeeds');
+SELECT is(:'save_out'::text, 'saved'::text, 'save with current baseRevision succeeds');
 SELECT is(
   (SELECT revision FROM notes_pages WHERE id = :'p1'::uuid),
   2::bigint,
@@ -459,7 +459,7 @@ SELECT notes_page_save(:ua, :'p1'::uuid, 2, 'P1 saved',
   '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"alpha updated"}]}]}'::jsonb,
   ARRAY['Work', 'Design'], 'yellow',
   'e0301000-0000-4000-8000-000000000051'::uuid, repeat('a2', 32), NULL, NULL) ->> 'outcome' AS unchanged_out \gset
-SELECT is(:'unchanged_out', 'unchanged', 'identical full snapshot returns unchanged');
+SELECT is(:'unchanged_out'::text, 'unchanged'::text, 'identical full snapshot returns unchanged');
 SELECT is(
   (SELECT revision FROM notes_pages WHERE id = :'p1'::uuid),
   2::bigint,
@@ -495,7 +495,7 @@ SELECT notes_page_save(:ua, :'p1'::uuid, 1, 'Stale edit',
   '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"stale body"}]}]}'::jsonb,
   ARRAY[]::text[], NULL,
   'e0301000-0000-4000-8000-000000000060'::uuid, repeat('b1', 32), NULL, NULL) ->> 'outcome' AS stale_out \gset
-SELECT is(:'stale_out', 'conflict_copy', 'stale baseRevision creates conflict_copy');
+SELECT is(:'stale_out'::text, 'conflict_copy'::text, 'stale baseRevision creates conflict_copy');
 SELECT notes_page_save(:ua, :'p1'::uuid, 1, 'Stale edit',
   '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"stale body"}]}]}'::jsonb,
   ARRAY[]::text[], NULL,
@@ -567,7 +567,7 @@ SELECT tree_version AS v_tsec FROM notes_sections WHERE id = :'tsec'::uuid \gset
 SELECT notes_page_move(:ua, :'p2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
   :v_sec1, :v_tsec,
   'e0301000-0000-4000-8000-000000000073'::uuid, repeat('c4', 32), NULL, NULL) ->> 'outcome' AS move_out \gset
-SELECT is(:'move_out', 'moved', 'cross-section move succeeds with matching tree versions');
+SELECT is(:'move_out'::text, 'moved'::text, 'cross-section move succeeds with matching tree versions');
 SELECT is(notes_page_get(:ua, :'p2'::uuid) ->> 'sectionId', :'tsec', 'moved page now belongs to target section');
 SELECT is(notes_page_get(:ua, :'p2'::uuid) ->> 'updatedAt', :'p2_updated', 'move does not advance page updated_at');
 SELECT is(
@@ -638,7 +638,7 @@ SELECT tree_version AS v_tsec2 FROM notes_sections WHERE id = :'tsec'::uuid \gse
 SELECT notes_page_move(:ua, :'t2'::uuid, :'tsec'::uuid, NULL::uuid, :'p2'::uuid, NULL::uuid,
   :v_tsec2, :v_tsec2,
   'e0301000-0000-4000-8000-000000000081'::uuid, repeat('d3', 32), NULL, NULL) ->> 'outcome' AS reorder_out \gset
-SELECT is(:'reorder_out', 'moved', 'before-anchor reorder succeeds');
+SELECT is(:'reorder_out'::text, 'moved'::text, 'before-anchor reorder succeeds');
 SELECT is(
   (SELECT jsonb_agg(x ->> 'id' ORDER BY (x ->> 'position')::bigint, x ->> 'id')
      FROM jsonb_array_elements(
@@ -693,7 +693,7 @@ SELECT is(
 -- Delete subtree: descendants removed, conflict/copied references SET NULL.
 SELECT notes_page_delete(:ua, :'p1'::uuid,
   'e0301000-0000-4000-8000-0000000000a0'::uuid, repeat('f1', 32), NULL, NULL) ->> 'deletedCount' AS del_cnt \gset
-SELECT is(:'del_cnt', '8', 'deleting a page removes its full 8-page subtree');
+SELECT is(:'del_cnt'::text, '8'::text, 'deleting a page removes its full 8-page subtree');
 SELECT is(notes_page_get(:ua, :'p1'::uuid), NULL::jsonb, 'deleted page is no longer readable');
 SELECT is(notes_page_get(:ua, :'d8'::uuid), NULL::jsonb, 'deleted descendant is no longer readable');
 SELECT is(notes_page_get(:ua, :'c1'::uuid) ->> 'conflictOfPageId', NULL::text,

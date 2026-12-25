@@ -2501,6 +2501,32 @@ async fn select_count(client: &Client, table: &str, where_clause: &str) -> i64 {
     }
 }
 
+async fn select_count_in_tx(client: &Client, table: &str, where_clause: &str) -> i64 {
+    client
+        .batch_execute("SAVEPOINT sp_sel")
+        .await
+        .expect("SAVEPOINT sp_sel");
+    let sql = format!("SELECT count(*) FROM public.{table} WHERE {where_clause}");
+    let count = match client.query_one(&sql, &[]).await {
+        Ok(row) => row.get(0),
+        // Default-deny tables revoke direct table privileges; roll back to the
+        // savepoint so subsequent probes inside the same transaction can run.
+        Err(e) if e.code().map(|c| c.code()) == Some("42501") => {
+            client
+                .batch_execute("ROLLBACK TO SAVEPOINT sp_sel")
+                .await
+                .expect("ROLLBACK TO SAVEPOINT sp_sel");
+            0
+        }
+        Err(e) => panic!("SELECT failed on {table}: {e}"),
+    };
+    client
+        .batch_execute("RELEASE SAVEPOINT sp_sel")
+        .await
+        .expect("RELEASE SAVEPOINT sp_sel");
+    count
+}
+
 async fn assert_update_denied(app: &Client, probe: &TableProbe, ctx: &str) {
     app.batch_execute("SAVEPOINT sp_upd")
         .await
@@ -3057,7 +3083,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         // (1) Cross-tenant Tenant B (USER_B, MAILBOX_B): SELECT, UPDATE, DELETE, INSERT.
         set_scope(app, Some(USER_B), Some(MAILBOX_B)).await;
         if probe.guc_mode != GucMode::UserAuthSelectOwnerWrite {
-            let sel_b = select_count(app, probe.table, probe.where_a).await;
+            let sel_b = select_count_in_tx(app, probe.table, probe.where_a).await;
             assert_eq!(
                 sel_b, 0,
                 "[{}] Tenant B cross-tenant SELECT must return 0 rows, got {sel_b}",
@@ -3074,7 +3100,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
             GucMode::MailboxOnly => {
                 // (USER_A, MAILBOX_B): matching user_id must NOT unlock mailbox_scoped table!
                 set_scope(app, Some(USER_A), Some(MAILBOX_B)).await;
-                let sel_swapped = select_count(app, probe.table, probe.where_a).await;
+                let sel_swapped = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_swapped, 0,
                     "[{}] swapped GUC (USER_A, MAILBOX_B) must deny SELECT on mailbox-keyed table",
@@ -3093,7 +3119,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
                 // (USER_B, MAILBOX_A): proves app.current_mailbox_id is the active GUC.
                 set_scope(app, Some(USER_B), Some(MAILBOX_A)).await;
-                let sel_mb = select_count(app, probe.table, probe.where_a).await;
+                let sel_mb = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_mb, 1,
                     "[{}] (USER_B, MAILBOX_A) must see Tenant A row via app.current_mailbox_id",
@@ -3103,7 +3129,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
                 if matches!(probe.table, "rules_retro_sweeps" | "rule_applications") {
                     set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
-                    assert_eq!(select_count(app, probe.table, probe.where_a).await, 1);
+                    assert_eq!(select_count_in_tx(app, probe.table, probe.where_a).await, 1);
                     assert_update_denied(app, probe, "own mailbox").await;
                     assert_delete_denied(app, probe, "own mailbox").await;
                     assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, "own mailbox")
@@ -3123,7 +3149,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
             GucMode::UserOnly => {
                 // (USER_B, MAILBOX_A): matching mailbox_id must NOT unlock user-keyed table!
                 set_scope(app, Some(USER_B), Some(MAILBOX_A)).await;
-                let sel_swapped = select_count(app, probe.table, probe.where_a).await;
+                let sel_swapped = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_swapped, 0,
                     "[{}] swapped GUC (USER_B, MAILBOX_A) must deny SELECT on user-keyed table",
@@ -3147,7 +3173,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                     USER_A
                 };
                 set_scope(app, Some(owner_u), Some(MAILBOX_B)).await;
-                let sel_u = select_count(app, probe.table, probe.where_a).await;
+                let sel_u = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_u, 1,
                     "[{}] ({owner_u}, MAILBOX_B) must see Tenant A row via app.current_user_id",
@@ -3178,7 +3204,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                     ("swapped (USER_B, MAILBOX_A)", USER_B, MAILBOX_A),
                 ] {
                     set_scope(app, Some(u), Some(m)).await;
-                    let sel = select_count(app, probe.table, probe.where_a).await;
+                    let sel = select_count_in_tx(app, probe.table, probe.where_a).await;
                     assert_eq!(sel, 0, "[{}] {label} must deny SELECT", probe.table);
                     assert_update_denied(app, probe, label).await;
                     assert_delete_denied(app, probe, label).await;
@@ -3188,7 +3214,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // Matching BOTH GUCs unlocks Tenant A SELECT.
                 set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     1,
                     "[{}] (USER_A, MAILBOX_A) must see Tenant A row",
                     probe.table
@@ -3211,7 +3237,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 }
                 set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     1,
                     "[{}] Tenant A must see own row",
                     probe.table
@@ -3222,7 +3248,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // Even Tenant A is denied on default-deny tables (zero policies for setjoin_app).
                 set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     0,
                     "[{}] default-deny table must hide row even from Tenant A",
                     probe.table
@@ -3243,7 +3269,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // user (`USER_B`) can SELECT Tenant A's meeting, while writes remain strictly owner-only.
                 set_scope(app, Some(USER_B), Some(MAILBOX_B)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     1,
                     "[{}] authenticated Tenant B must see org-visible row (V134:63)",
                     probe.table
@@ -3264,7 +3290,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // (None, MAILBOX_A): mailbox_id alone must NOT satisfy current_user_id IS NOT NULL!
                 set_scope(app, None, Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     0,
                     "[{}] (None, MAILBOX_A) must deny SELECT when app.current_user_id is unset",
                     probe.table
@@ -3276,7 +3302,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         // (3a) Truly-unset GUCs (NULL on fresh connection `app_unset` that NEVER ran `set_config`).
         app_unset.batch_execute("BEGIN").await.expect("BEGIN unset");
         assert_eq!(
-            select_count(app_unset, probe.table, probe.where_a).await,
+            select_count_in_tx(app_unset, probe.table, probe.where_a).await,
             0,
             "[{}] truly-unset (NULL) GUCs must return 0 rows",
             probe.table
@@ -3295,7 +3321,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         // (3b) Empty-string GUCs ('') on `app` also fail closed.
         set_empty_scope(app).await;
         assert_eq!(
-            select_count(app, probe.table, probe.where_a).await,
+            select_count_in_tx(app, probe.table, probe.where_a).await,
             0,
             "[{}] empty ('') GUCs must return 0 rows",
             probe.table
