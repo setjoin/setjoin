@@ -24,12 +24,13 @@
 //! natively with explicit width metrics. Non-WinAnsi text (Chinese, Japanese,
 //! Korean, full-width punctuation and other Unicode scalar values) is emitted
 //! through a Type0 composite font (`/F5`, `/BaseFont /STSong-Light`,
-//! `/Encoding /UniGB-UTF16-H`, `/Subtype /CIDFontType0`, `/DW 1000`) paired
-//! with a minimal per-export `/ToUnicode` CMap covering only emitted glyphs so
-//! text remains selectable and extractable in standard PDF readers without
-//! adding external crates or font binaries. Visual font substitution depends on
-//! host PDF viewer CJK fonts and is **not** embedded font subsetting; native
-//! Microsoft Word / LTSC 2024 viewer comparison remains unverified.
+//! `/Encoding /UniGB-UTF16-H`, `/Subtype /CIDFontType0`,
+//! `/CIDSystemInfo Adobe-GB1-4`, `/DW 1000`) in PDF 1.5 paired with a minimal
+//! per-export `/ToUnicode` CMap covering only emitted glyphs so text remains
+//! selectable and extractable in standard PDF readers without adding external
+//! crates or font binaries. Visual font substitution depends on host PDF viewer
+//! CJK fonts and is **not** embedded font subsetting; native Microsoft Word /
+//! LTSC 2024 viewer comparison remains unverified.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -330,7 +331,7 @@ impl Default for PdfExportOptions {
 /// Export output bytes and deterministic summary metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfExportResult {
-    /// Complete `%PDF-1.4` bytes.
+    /// Complete `%PDF-1.5` bytes.
     pub bytes: Vec<u8>,
     /// Total laid-out pages of the full document prior to page-range filtering.
     pub total_pages: usize,
@@ -548,17 +549,114 @@ fn collapse_newlines(text: &str) -> String {
     text.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ")
 }
 
-fn slice_chars(text: &str, start: usize, end: usize) -> String {
+#[derive(Debug, Clone)]
+struct ExcludedRevisionSpan {
+    paragraph: usize,
+    start: usize,
+    end: usize,
+    kind: RevisionKind,
+}
+
+fn slice_chars_excluding_hidden(
+    text: &str,
+    paragraph: usize,
+    start: usize,
+    end: usize,
+    own_kind: RevisionKind,
+    excluded: &[ExcludedRevisionSpan],
+) -> String {
+    let len = end.saturating_sub(start);
+    let mut hidden = vec![false; len];
+    for ex in excluded {
+        if ex.paragraph != paragraph {
+            continue;
+        }
+        let strictly_nested = ex.start >= start
+            && ex.end <= end
+            && (ex.start > start || ex.end < end);
+        let equal_opposite = ex.start == start
+            && ex.end == end
+            && matches!(
+                (own_kind, ex.kind),
+                (RevisionKind::Insert, RevisionKind::Delete)
+                    | (RevisionKind::Delete, RevisionKind::Insert)
+            );
+        if strictly_nested || equal_opposite {
+            let h_start = ex.start.max(start) - start;
+            let h_end = ex.end.min(end) - start;
+            for flag in &mut hidden[h_start..h_end] {
+                *flag = true;
+            }
+        }
+    }
     text.chars()
         .skip(start)
-        .take(end.saturating_sub(start))
+        .take(len)
+        .enumerate()
+        .filter_map(|(offset, ch)| if hidden[offset] { None } else { Some(ch) })
         .collect()
+}
+
+fn raw_to_accepted_char_offset(
+    raw_offset: usize,
+    removed_flags: &[bool],
+) -> usize {
+    let limit = raw_offset.min(removed_flags.len());
+    removed_flags[..limit].iter().filter(|&&removed| !removed).count()
+}
+
+fn build_removed_char_flags(review: &ReviewDocument) -> Result<Vec<Vec<bool>>, PdfExportError> {
+    let mut flags: Vec<Vec<bool>> = Vec::with_capacity(review.paragraph_count());
+    for idx in 0..review.paragraph_count() {
+        let len = review.raw_paragraph_text(idx)?.chars().count();
+        flags.push(vec![false; len]);
+    }
+    for rev in review.revisions() {
+        match rev.kind() {
+            RevisionKind::Delete => {
+                let span = review.revision_span(rev.id())?;
+                if let Some(p_flags) = flags.get_mut(span.paragraph) {
+                    let end = span.end.min(p_flags.len());
+                    for flag in &mut p_flags[span.start.min(end)..end] {
+                        *flag = true;
+                    }
+                }
+            }
+            RevisionKind::Move => {
+                let mv = review.move_range(rev.id())?;
+                if let Some(p_flags) = flags.get_mut(mv.source.paragraph) {
+                    let end = mv.source.end.min(p_flags.len());
+                    for flag in &mut p_flags[mv.source.start.min(end)..end] {
+                        *flag = true;
+                    }
+                }
+            }
+            RevisionKind::Insert | RevisionKind::FormatChange => {}
+        }
+    }
+    Ok(flags)
 }
 
 fn collect_markup_entries(
     review: &ReviewDocument,
     options: &MarkupOptions,
 ) -> Result<Vec<MarkupEntry>, PdfExportError> {
+    let removed_flags = build_removed_char_flags(review)?;
+    let mut excluded_spans: Vec<ExcludedRevisionSpan> = Vec::new();
+    for rev in review.revisions() {
+        if matches!(rev.kind(), RevisionKind::Insert | RevisionKind::Delete)
+            && !options.includes_revision(rev.id())
+        {
+            let span = review.revision_span(rev.id())?;
+            excluded_spans.push(ExcludedRevisionSpan {
+                paragraph: span.paragraph,
+                start: span.start,
+                end: span.end,
+                kind: rev.kind(),
+            });
+        }
+    }
+
     let mut entries = Vec::new();
     if options.include_revisions {
         for rev in review.revisions() {
@@ -569,10 +667,21 @@ fn collect_markup_entries(
                 RevisionKind::Insert | RevisionKind::Delete => {
                     let span = review.revision_span(rev.id())?;
                     let raw = review.raw_paragraph_text(span.paragraph)?;
-                    let text = slice_chars(&raw, span.start, span.end);
+                    let text = slice_chars_excluding_hidden(
+                        &raw,
+                        span.paragraph,
+                        span.start,
+                        span.end,
+                        rev.kind(),
+                        &excluded_spans,
+                    );
+                    let accepted_offset = removed_flags
+                        .get(span.paragraph)
+                        .map(|f| raw_to_accepted_char_offset(span.start, f))
+                        .unwrap_or(span.start);
                     entries.push(MarkupEntry {
                         paragraph_index: span.paragraph,
-                        char_offset: span.start,
+                        char_offset: accepted_offset,
                         id: rev.id(),
                         kind: if rev.kind() == RevisionKind::Insert {
                             MarkupKind::Insert
@@ -587,14 +696,27 @@ fn collect_markup_entries(
                 }
                 RevisionKind::Move => {
                     let mv = review.move_range(rev.id())?;
+                    let raw_src = review.raw_paragraph_text(mv.source.paragraph)?;
+                    let filtered_text = slice_chars_excluding_hidden(
+                        &raw_src,
+                        mv.source.paragraph,
+                        mv.source.start,
+                        mv.source.end,
+                        RevisionKind::Move,
+                        &excluded_spans,
+                    );
+                    let accepted_offset = removed_flags
+                        .get(mv.destination.paragraph)
+                        .map(|f| raw_to_accepted_char_offset(mv.destination.start, f))
+                        .unwrap_or(mv.destination.start);
                     entries.push(MarkupEntry {
                         paragraph_index: mv.destination.paragraph,
-                        char_offset: mv.destination.start,
+                        char_offset: accepted_offset,
                         id: rev.id(),
                         kind: MarkupKind::Move,
                         author: rev.author().as_str().to_string(),
                         timestamp_utc: rev.timestamp_utc().as_str().to_string(),
-                        text: format!("{} (from p{})", mv.text, mv.source.paragraph),
+                        text: format!("{filtered_text} (from p{})", mv.source.paragraph),
                         resolved: false,
                     });
                 }
@@ -604,9 +726,13 @@ fn collect_markup_entries(
                         .format_change_scope()
                         .map(|s| format!("{s:?}"))
                         .unwrap_or_else(|| "Format".to_string());
+                    let accepted_offset = removed_flags
+                        .get(span.paragraph)
+                        .map(|f| raw_to_accepted_char_offset(span.start, f))
+                        .unwrap_or(span.start);
                     entries.push(MarkupEntry {
                         paragraph_index: span.paragraph,
-                        char_offset: span.start,
+                        char_offset: accepted_offset,
                         id: rev.id(),
                         kind: MarkupKind::FormatChange,
                         author: rev.author().as_str().to_string(),
@@ -628,9 +754,13 @@ fn collect_markup_entries(
             Some(parent_id) => MarkupKind::Reply { parent_id },
             None => MarkupKind::Comment,
         };
+        let accepted_offset = removed_flags
+            .get(anchor.paragraph)
+            .map(|f| raw_to_accepted_char_offset(anchor.start, f))
+            .unwrap_or(anchor.start);
         entries.push(MarkupEntry {
             paragraph_index: anchor.paragraph,
-            char_offset: anchor.start,
+            char_offset: accepted_offset,
             id: comment.id(),
             kind,
             author: comment.author().as_str().to_string(),
@@ -642,6 +772,111 @@ fn collect_markup_entries(
 
     entries.sort_by_key(|entry| (entry.paragraph_index, entry.char_offset, entry.id));
     Ok(entries)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlacedLineAnchor {
+    page_index: usize,
+    line_index_on_page: usize,
+    char_start: usize,
+    char_end: usize,
+    y_twips: i32,
+    height_twips: i32,
+}
+
+#[derive(Debug, Clone)]
+struct AnchoredMarkup<'a> {
+    entry: &'a MarkupEntry,
+    line_index_on_page: Option<usize>,
+    anchor_y_twips: Option<i32>,
+    anchor_height_twips: Option<i32>,
+}
+
+fn build_paragraph_line_spans(layout: &Layout) -> BTreeMap<usize, Vec<PlacedLineAnchor>> {
+    let mut spans: BTreeMap<usize, Vec<PlacedLineAnchor>> = BTreeMap::new();
+    let mut cursor_by_para: BTreeMap<usize, usize> = BTreeMap::new();
+    for page in &layout.pages {
+        for (line_idx_on_page, line) in page.lines.iter().enumerate() {
+            let cursor = cursor_by_para.entry(line.paragraph_index).or_insert(0);
+            let line_chars = line.text.chars().count();
+            let char_start = *cursor;
+            let char_end = char_start + line_chars;
+            *cursor = char_end;
+            spans
+                .entry(line.paragraph_index)
+                .or_default()
+                .push(PlacedLineAnchor {
+                    page_index: page.index,
+                    line_index_on_page: line_idx_on_page,
+                    char_start,
+                    char_end,
+                    y_twips: line.y_twips,
+                    height_twips: line.height_twips,
+                });
+        }
+    }
+    spans
+}
+
+fn resolve_markup_anchor<'a>(
+    entry: &'a MarkupEntry,
+    line_spans: &BTreeMap<usize, Vec<PlacedLineAnchor>>,
+) -> (usize, AnchoredMarkup<'a>) {
+    if let Some(lines) = line_spans.get(&entry.paragraph_index) {
+        if let Some(matched) = lines
+            .iter()
+            .find(|l| entry.char_offset >= l.char_start && entry.char_offset < l.char_end)
+            .or_else(|| lines.last())
+        {
+            return (
+                matched.page_index,
+                AnchoredMarkup {
+                    entry,
+                    line_index_on_page: Some(matched.line_index_on_page),
+                    anchor_y_twips: Some(matched.y_twips),
+                    anchor_height_twips: Some(matched.height_twips),
+                },
+            );
+        }
+    }
+    (
+        0,
+        AnchoredMarkup {
+            entry,
+            line_index_on_page: None,
+            anchor_y_twips: None,
+            anchor_height_twips: None,
+        },
+    )
+}
+
+fn resolve_paragraph_font_sizes_pt(
+    layout_doc: &LayoutDocument,
+    default_half_points: u32,
+) -> Vec<f64> {
+    let default_pt = {
+        let pt = f64::from(default_half_points) / 2.0;
+        if pt > 0.0 {
+            pt
+        } else {
+            DEFAULT_BODY_FONT_PT
+        }
+    };
+    layout_doc
+        .paragraphs()
+        .iter()
+        .map(|p| {
+            let mut max_half_points: Option<u32> = None;
+            for run in &p.runs {
+                if let Some(sz) = run.style.size_half_points.filter(|&s| s > 0) {
+                    max_half_points = Some(max_half_points.map_or(sz, |cur| cur.max(sz)));
+                }
+            }
+            max_half_points
+                .map(|hp| f64::from(hp) / 2.0)
+                .unwrap_or(default_pt)
+        })
+        .collect()
 }
 
 fn export_layout_with_markup(
@@ -666,27 +901,29 @@ fn export_layout_with_markup(
     let layout: Layout = layout_doc.layout(&options.metrics, &options.layout_config)?;
     let total_pages = layout.page_count();
     let exported_pages = options.page_selection.resolve(total_pages)?;
-    let body_font_pt = f64::from(options.layout_config.default_font_size_half_points) / 2.0;
-    let body_font_pt = if body_font_pt > 0.0 {
-        body_font_pt
-    } else {
-        DEFAULT_BODY_FONT_PT
+    let default_body_font_pt = {
+        let pt = f64::from(options.layout_config.default_font_size_half_points) / 2.0;
+        if pt > 0.0 {
+            pt
+        } else {
+            DEFAULT_BODY_FONT_PT
+        }
     };
+    let paragraph_font_pts = resolve_paragraph_font_sizes_pt(
+        layout_doc,
+        options.layout_config.default_font_size_half_points,
+    );
+    let tab_stop_pt = options.layout_config.default_tab_stop_twips.max(1) as f64 / TWIPS_PER_POINT;
 
-    // Map each paragraph index to its first page index in the full layout.
-    let mut paragraph_first_page: BTreeMap<usize, usize> = BTreeMap::new();
-    for placement in &layout.paragraphs {
-        paragraph_first_page.insert(placement.paragraph_index, placement.first_page_index);
-    }
+    // Map every paragraph's laid-out lines to exact accepted character ranges
+    // across all pages so multi-page paragraphs anchor markup on the real page.
+    let line_spans = build_paragraph_line_spans(&layout);
 
-    // Group markup entries by owning 0-based page index.
-    let mut markup_by_page: BTreeMap<usize, Vec<&MarkupEntry>> = BTreeMap::new();
+    // Group markup entries by their exact owning 0-based page index.
+    let mut markup_by_page: BTreeMap<usize, Vec<AnchoredMarkup<'_>>> = BTreeMap::new();
     for entry in markup_entries {
-        let page_idx = paragraph_first_page
-            .get(&entry.paragraph_index)
-            .copied()
-            .unwrap_or(0);
-        markup_by_page.entry(page_idx).or_default().push(entry);
+        let (page_idx, anchored) = resolve_markup_anchor(entry, &line_spans);
+        markup_by_page.entry(page_idx).or_default().push(anchored);
     }
 
     let mut unicode_glyphs: BTreeSet<char> = BTreeSet::new();
@@ -701,9 +938,11 @@ fn export_layout_with_markup(
             .get(&page_idx)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let rendered = render_page(
+        let (rendered, overflow) = render_page(
             page,
-            body_font_pt,
+            default_body_font_pt,
+            &paragraph_font_pts,
+            tab_stop_pt,
             options.auto_detect_links,
             &validated_links,
             page_markup,
@@ -712,6 +951,18 @@ fn export_layout_with_markup(
         hyperlink_count += rendered.hyperlink_count;
         markup_annotation_count += rendered.markup_annotation_count;
         rendered_pages.push(rendered);
+
+        // Emit printable continuation page(s) for any markup callout lines that
+        // did not fit in the originating page's margin/strip area.
+        if !overflow.is_empty() {
+            let cont_pages = render_continuation_markup_pages(
+                page,
+                &overflow,
+                tab_stop_pt,
+                &mut unicode_glyphs,
+            );
+            rendered_pages.extend(cont_pages);
+        }
     }
 
     let used_unicode_font = !unicode_glyphs.is_empty();
@@ -824,14 +1075,22 @@ struct RenderedPage {
     markup_annotation_count: usize,
 }
 
+struct OverflowCallout {
+    rgb: (f64, f64, f64),
+    lines: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_page(
     page: &PageLayout,
-    body_font_pt: f64,
+    default_body_font_pt: f64,
+    paragraph_font_pts: &[f64],
+    tab_stop_pt: f64,
     auto_detect_links: bool,
     explicit_links: &[(&PdfHyperlink, String)],
-    markup_entries: &[&MarkupEntry],
+    markup_entries: &[AnchoredMarkup<'_>],
     unicode_glyphs: &mut BTreeSet<char>,
-) -> RenderedPage {
+) -> (RenderedPage, Vec<OverflowCallout>) {
     let width_pt = page.page_size.width_twips as f64 / TWIPS_PER_POINT;
     let height_pt = page.page_size.height_twips as f64 / TWIPS_PER_POINT;
     let body_left_pt = page.body_rect.x_twips as f64 / TWIPS_PER_POINT;
@@ -842,6 +1101,7 @@ fn render_page(
 
     let mut content: Vec<u8> = Vec::with_capacity(1024);
     let mut annotations: Vec<PdfAnnotation> = Vec::new();
+    let mut overflow_callouts: Vec<OverflowCallout> = Vec::new();
     let mut hyperlink_count = 0usize;
     let mut markup_annotation_count = 0usize;
 
@@ -858,6 +1118,7 @@ fn render_page(
                 x,
                 baseline,
                 CHROME_FONT_PT,
+                tab_stop_pt,
                 "F1",
                 unicode_glyphs,
             );
@@ -865,11 +1126,11 @@ fn render_page(
     }
 
     // 2. Body lines in strict top-to-bottom reading order.
-    let mut paragraph_first_line: BTreeMap<usize, &PlacedLine> = BTreeMap::new();
     for line in &page.lines {
-        paragraph_first_line
-            .entry(line.paragraph_index)
-            .or_insert(line);
+        let line_font_pt = paragraph_font_pts
+            .get(line.paragraph_index)
+            .copied()
+            .unwrap_or(default_body_font_pt);
         let x_pt = line.x_twips as f64 / TWIPS_PER_POINT;
         let baseline_pt = height_pt - line.baseline_y_twips as f64 / TWIPS_PER_POINT;
         if !line.text.is_empty() {
@@ -879,7 +1140,8 @@ fn render_page(
                 &line.text,
                 x_pt,
                 baseline_pt,
-                body_font_pt,
+                line_font_pt,
+                tab_stop_pt,
                 "F1",
                 unicode_glyphs,
             );
@@ -890,7 +1152,8 @@ fn render_page(
             line,
             x_pt,
             baseline_pt,
-            body_font_pt,
+            line_font_pt,
+            tab_stop_pt,
             width_pt,
             height_pt,
             auto_detect_links,
@@ -915,11 +1178,17 @@ fn render_page(
     // 3. Markup layer (empty in CleanCopy — impossible to leak).
     if !markup_entries.is_empty() {
         let bar_x = (body_left_pt - 8.0).max(4.0);
-        for entry in markup_entries {
-            let (r, g, b) = entry.kind.rgb();
-            if let Some(line) = paragraph_first_line.get(&entry.paragraph_index) {
-                let top_y = height_pt - line.y_twips as f64 / TWIPS_PER_POINT;
-                let line_h = (line.height_twips as f64 / TWIPS_PER_POINT).max(body_font_pt);
+        for anchored in markup_entries {
+            let (r, g, b) = anchored.entry.kind.rgb();
+            if let (Some(y_twips), Some(h_twips)) =
+                (anchored.anchor_y_twips, anchored.anchor_height_twips)
+            {
+                let line_font_pt = paragraph_font_pts
+                    .get(anchored.entry.paragraph_index)
+                    .copied()
+                    .unwrap_or(default_body_font_pt);
+                let top_y = height_pt - y_twips as f64 / TWIPS_PER_POINT;
+                let line_h = (h_twips as f64 / TWIPS_PER_POINT).max(line_font_pt);
                 content.extend_from_slice(b"q\n2 w\n");
                 push_rgb(&mut content, r, g, b, true);
                 push_num(&mut content, bar_x);
@@ -935,7 +1204,8 @@ fn render_page(
 
         // Render compact readable markup callouts in right margin when wide
         // enough, otherwise in a clean strip below body without touching body
-        // pagination.
+        // pagination. Any lines that do not fit overflow to printable
+        // continuation page(s).
         let right_margin_pt = width_pt - body_right_pt;
         let footer_top_pt = page
             .footer
@@ -964,48 +1234,69 @@ fn render_page(
         };
 
         let max_chars = ((box_width - 8.0) / (CALLOUT_FONT_PT * 0.55)).max(16.0) as usize;
-        for (idx, entry) in markup_entries.iter().enumerate() {
+        for (idx, anchored) in markup_entries.iter().enumerate() {
+            let entry = anchored.entry;
             let (r, g, b) = entry.kind.rgb();
             let callout = entry.formatted_callout();
             let wrapped = wrap_callout_lines(&callout, max_chars);
             let callout_top = cursor_y;
-            for line_text in &wrapped {
+            let mut printed_any = false;
+            let mut remaining: Vec<String> = Vec::new();
+            for line_text in wrapped {
                 if cursor_y < footer_top_pt + 2.0 {
-                    break;
+                    remaining.push(line_text);
+                    continue;
                 }
                 content.extend_from_slice(b"q\n");
                 push_rgb(&mut content, r, g, b, false);
                 emit_mixed_text_run(
                     &mut content,
-                    line_text,
+                    &line_text,
                     box_x + 4.0,
                     cursor_y,
                     CALLOUT_FONT_PT,
+                    tab_stop_pt,
                     "F1",
                     unicode_glyphs,
                 );
                 content.extend_from_slice(b"Q\n");
                 cursor_y -= CALLOUT_LINE_HEIGHT_PT;
+                printed_any = true;
             }
-            if callout_top > footer_top_pt + 2.0 {
+            if printed_any {
                 content.extend_from_slice(b"q\n1.2 w\n");
                 push_rgb(&mut content, r, g, b, true);
                 push_num(&mut content, box_x);
                 content.push(b' ');
-                push_num(&mut content, (cursor_y + CALLOUT_LINE_HEIGHT_PT - 2.0).max(footer_top_pt));
+                push_num(
+                    &mut content,
+                    (cursor_y + CALLOUT_LINE_HEIGHT_PT - 2.0).max(footer_top_pt),
+                );
                 content.extend_from_slice(b" m ");
                 push_num(&mut content, box_x);
                 content.push(b' ');
                 push_num(&mut content, callout_top + CALLOUT_FONT_PT);
                 content.extend_from_slice(b" l S\nQ\n");
             }
+            if !remaining.is_empty() {
+                overflow_callouts.push(OverflowCallout {
+                    rgb: (r, g, b),
+                    lines: remaining,
+                });
+            }
             cursor_y -= 2.5;
 
-            // Always attach structured PDF /Text annotation anchored near the
-            // owning paragraph line.
-            let anchor_y = paragraph_first_line
-                .get(&entry.paragraph_index)
-                .map(|line| height_pt - line.y_twips as f64 / TWIPS_PER_POINT)
+            // Always attach structured printable PDF /Text annotation anchored
+            // near the exact owning line.
+            let anchor_y = anchored
+                .anchor_y_twips
+                .or_else(|| {
+                    anchored
+                        .line_index_on_page
+                        .and_then(|i| page.lines.get(i))
+                        .map(|l| l.y_twips)
+                })
+                .map(|y| height_pt - y as f64 / TWIPS_PER_POINT)
                 .unwrap_or(height_pt - 36.0 - (idx as f64 * 16.0));
             let annot_x = (body_right_pt + 2.0).min(width_pt - 18.0).max(2.0);
             let annot_y = (anchor_y - 14.0).clamp(2.0, (height_pt - 18.0).max(2.0));
@@ -1035,20 +1326,119 @@ fn render_page(
                 x,
                 baseline,
                 CHROME_FONT_PT,
+                tab_stop_pt,
                 "F1",
                 unicode_glyphs,
             );
         }
     }
 
-    RenderedPage {
-        width_pt,
-        height_pt,
-        content,
-        annotations,
-        hyperlink_count,
-        markup_annotation_count,
+    (
+        RenderedPage {
+            width_pt,
+            height_pt,
+            content,
+            annotations,
+            hyperlink_count,
+            markup_annotation_count,
+        },
+        overflow_callouts,
+    )
+}
+
+fn render_continuation_markup_pages(
+    origin: &PageLayout,
+    overflow: &[OverflowCallout],
+    tab_stop_pt: f64,
+    unicode_glyphs: &mut BTreeSet<char>,
+) -> Vec<RenderedPage> {
+    let width_pt = origin.page_size.width_twips as f64 / TWIPS_PER_POINT;
+    let height_pt = origin.page_size.height_twips as f64 / TWIPS_PER_POINT;
+    let left_pt = (origin.body_rect.x_twips as f64 / TWIPS_PER_POINT).max(36.0);
+    let top_pt = (height_pt - 40.0).max(120.0);
+    let bottom_pt = 36.0;
+    let line_h = 10.5;
+    let font_pt = 8.0;
+
+    let mut pages = Vec::new();
+    let mut part = 1usize;
+    let mut content: Vec<u8> = Vec::new();
+
+    let start_page = |part_num: usize, out: &mut Vec<u8>, glyphs: &mut BTreeSet<char>| -> f64 {
+        out.clear();
+        let hdr = format!(
+            "Markup Continuation - Page {} (part {part_num})",
+            origin.displayed_number
+        );
+        out.extend_from_slice(b"0.25 g\n");
+        emit_mixed_text_run(
+            out,
+            &hdr,
+            left_pt,
+            top_pt,
+            CHROME_FONT_PT,
+            tab_stop_pt,
+            "F1",
+            glyphs,
+        );
+        top_pt - 18.0
+    };
+
+    let mut cursor_y = start_page(part, &mut content, unicode_glyphs);
+
+    for item in overflow {
+        let (r, g, b) = item.rgb;
+        for line in &item.lines {
+            if cursor_y < bottom_pt {
+                pages.push(RenderedPage {
+                    width_pt,
+                    height_pt,
+                    content: std::mem::take(&mut content),
+                    annotations: Vec::new(),
+                    hyperlink_count: 0,
+                    markup_annotation_count: 0,
+                });
+                part += 1;
+                cursor_y = start_page(part, &mut content, unicode_glyphs);
+            }
+            content.extend_from_slice(b"q\n1.2 w\n");
+            push_rgb(&mut content, r, g, b, true);
+            push_num(&mut content, left_pt);
+            content.push(b' ');
+            push_num(&mut content, cursor_y - 2.0);
+            content.extend_from_slice(b" m ");
+            push_num(&mut content, left_pt);
+            content.push(b' ');
+            push_num(&mut content, cursor_y + font_pt);
+            content.extend_from_slice(b" l S\n");
+            push_rgb(&mut content, r, g, b, false);
+            emit_mixed_text_run(
+                &mut content,
+                line,
+                left_pt + 6.0,
+                cursor_y,
+                font_pt,
+                tab_stop_pt,
+                "F1",
+                unicode_glyphs,
+            );
+            content.extend_from_slice(b"Q\n");
+            cursor_y -= line_h;
+        }
+        cursor_y -= 4.0;
     }
+
+    if !content.is_empty() {
+        pages.push(RenderedPage {
+            width_pt,
+            height_pt,
+            content,
+            annotations: Vec::new(),
+            hyperlink_count: 0,
+            markup_annotation_count: 0,
+        });
+    }
+    pages
 }
 
 fn wrap_callout_lines(text: &str, max_width_units: usize) -> Vec<String> {
@@ -1086,6 +1476,7 @@ fn collect_line_links(
     line_x_pt: f64,
     baseline_pt: f64,
     font_pt: f64,
+    tab_stop_pt: f64,
     page_width_pt: f64,
     page_height_pt: f64,
     auto_detect: bool,
@@ -1111,6 +1502,7 @@ fn collect_line_links(
                     line_x_pt,
                     baseline_pt,
                     font_pt,
+                    tab_stop_pt,
                     page_width_pt,
                     page_height_pt,
                 );
@@ -1134,6 +1526,7 @@ fn collect_line_links(
                     line_x_pt,
                     baseline_pt,
                     font_pt,
+                    tab_stop_pt,
                     page_width_pt,
                     page_height_pt,
                 );
@@ -1146,20 +1539,28 @@ fn collect_line_links(
     found
 }
 
+fn scheme_prefix_len(bytes: &[u8]) -> Option<usize> {
+    if bytes
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(8)
+    } else if bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://") || p.eq_ignore_ascii_case(b"mailto:"))
+    {
+        Some(7)
+    } else {
+        None
+    }
+}
+
 fn detect_safe_uris(text: &str) -> Vec<(usize, usize, String)> {
     let mut results = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let rest = &text[i..];
-        let lower = rest.to_ascii_lowercase();
-        let prefix_len = if lower.starts_with("https://") {
-            Some(8)
-        } else if lower.starts_with("http://") || lower.starts_with("mailto:") {
-            Some(7)
-        } else {
-            None
-        };
+        let prefix_len = scheme_prefix_len(&bytes[i..]);
         if let Some(plen) = prefix_len {
             // Ensure scheme starts at a token boundary (not e.g. `myhttps://`).
             let at_boundary = i == 0
@@ -1172,17 +1573,41 @@ fn detect_safe_uris(text: &str) -> Vec<(usize, usize, String)> {
                 while end < bytes.len() {
                     let ch = text[end..].chars().next().unwrap_or(' ');
                     if ch.is_whitespace()
-                        || matches!(ch, '<' | '>' | '"' | '\'' | '{' | '}' | '|' | '\\' | '^' | '`')
-                        || !ch.is_ascii()
+                        || (ch as u32) < 0x20
+                        || ch == '\x7F'
+                        || matches!(
+                            ch,
+                            '<' | '>'
+                                | '"'
+                                | '\''
+                                | '{'
+                                | '}'
+                                | '|'
+                                | '\\'
+                                | '^'
+                                | '`'
+                                | '。'
+                                | '，'
+                                | '；'
+                                | '：'
+                                | '！'
+                                | '？'
+                                | '）'
+                                | '】'
+                                | '」'
+                                | '』'
+                                | '》'
+                                | '、'
+                        )
                     {
                         break;
                     }
                     end += ch.len_utf8();
                 }
-                // Strip trailing sentence punctuation.
+                // Strip trailing ASCII sentence punctuation.
                 let mut trimmed_end = end;
                 while trimmed_end > i + plen {
-                    let last = text.as_bytes()[trimmed_end - 1];
+                    let last = bytes[trimmed_end - 1];
                     if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']') {
                         trimmed_end -= 1;
                     } else {
@@ -1210,11 +1635,13 @@ fn span_rect(
     line_x_pt: f64,
     baseline_pt: f64,
     font_pt: f64,
+    tab_stop_pt: f64,
     page_width_pt: f64,
     page_height_pt: f64,
 ) -> [f64; 4] {
-    let prefix_w = measure_mixed_width_pt(&line_text[..start_byte], font_pt);
-    let span_w = measure_mixed_width_pt(&line_text[start_byte..end_byte], font_pt).max(6.0);
+    let prefix_w = measure_mixed_width_pt(&line_text[..start_byte], font_pt, tab_stop_pt);
+    let span_w =
+        measure_mixed_width_pt(&line_text[start_byte..end_byte], font_pt, tab_stop_pt).max(6.0);
     let llx = (line_x_pt + prefix_w).clamp(0.0, page_width_pt);
     let urx = (llx + span_w).clamp((llx + 1.0).min(page_width_pt), page_width_pt);
     let lly = (baseline_pt - font_pt * 0.25).clamp(0.0, page_height_pt);
@@ -1222,28 +1649,37 @@ fn span_rect(
     [llx, lly, urx, ury]
 }
 
-fn measure_mixed_width_pt(text: &str, font_pt: f64) -> f64 {
-    let mut units: f64 = 0.0;
+fn next_tab_stop_pt(rel_x_pt: f64, tab_stop_pt: f64) -> f64 {
+    let step = tab_stop_pt.max(1.0);
+    let rel = rel_x_pt.max(0.0);
+    ((rel / step).floor() + 1.0) * step
+}
+
+fn measure_mixed_width_pt(text: &str, font_pt: f64, tab_stop_pt: f64) -> f64 {
+    let mut x_pt = 0.0;
     for ch in text.chars() {
         if let Some(byte) = winansi_byte(ch) {
-            units += f64::from(helvetica_width_units(byte, false));
+            x_pt += f64::from(helvetica_width_units(byte, false)) / 1000.0 * font_pt;
         } else if ch == '\t' {
-            units += 4.0 * f64::from(helvetica_width_units(b' ', false));
+            x_pt = next_tab_stop_pt(x_pt, tab_stop_pt);
         } else {
-            units += 1000.0;
+            x_pt += font_pt;
         }
     }
-    units / 1000.0 * font_pt
+    x_pt
 }
 
 /// Emit text containing arbitrary ASCII/WinAnsi and Unicode/CJK characters at
-/// `(x_pt, baseline_pt)` in strict left-to-right order.
+/// `(x_pt, baseline_pt)` in strict left-to-right order, advancing `\t` to the
+/// next deterministic tab-stop column matching the layout config.
+#[allow(clippy::too_many_arguments)]
 fn emit_mixed_text_run(
     out: &mut Vec<u8>,
     text: &str,
     x_pt: f64,
     baseline_pt: f64,
     font_pt: f64,
+    tab_stop_pt: f64,
     latin_font_key: &str,
     unicode_glyphs: &mut BTreeSet<char>,
 ) {
@@ -1300,8 +1736,9 @@ fn emit_mixed_text_run(
     for ch in text.chars() {
         match ch {
             '\t' => {
+                flush_winansi(&mut winansi_buf, out, &mut cursor_x);
                 flush_unicode(&mut unicode_buf, out, &mut cursor_x);
-                winansi_buf.extend_from_slice(b"    ");
+                cursor_x = x_pt + next_tab_stop_pt(cursor_x - x_pt, tab_stop_pt);
             }
             '\r' | '\n' => {}
             c if (c as u32) < 0x20 || c == '\x7F' => {}
@@ -1365,7 +1802,7 @@ fn build_pdf_document(
         objects.push(
             format!(
                 "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light \
-                 /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> \
+                 /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> \
                  /FontDescriptor {desc_id} 0 R /DW 1000 >>"
             )
             .into_bytes(),
@@ -1437,7 +1874,7 @@ fn build_pdf_document(
 
     // Serialize PDF with exact byte offsets in xref table.
     let mut out: Vec<u8> = Vec::with_capacity(4096);
-    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    out.extend_from_slice(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n");
     let mut offsets: Vec<usize> = Vec::with_capacity(objects.len() + 1);
     offsets.push(0);
     for (index, object) in objects.iter().enumerate() {
@@ -1506,7 +1943,7 @@ fn build_annotation_object(annot: &PdfAnnotation) -> Vec<u8> {
         } => {
             out.extend_from_slice(
                 format!(
-                    "<< /Type /Annot /Subtype /Text /Name /Comment \
+                    "<< /Type /Annot /Subtype /Text /Name /Comment /F 4 \
                      /Rect [{:.3} {:.3} {:.3} {:.3}] /C [{:.3} {:.3} {:.3}] /T ",
                     rect[0], rect[1], rect[2], rect[3], rgb.0, rgb.1, rgb.2
                 )
@@ -1552,7 +1989,7 @@ fn build_to_unicode_cmap(glyphs: &BTreeSet<char>) -> Vec<u8> {
         out.push_str("3 begincodespacerange\n");
         out.push_str("<0000> <D7FF>\n");
         out.push_str("<E000> <FFFF>\n");
-        out.push_str("<D8000000> <DBFFFFFF>\n");
+        out.push_str("<D800DC00> <DBFFDFFF>\n");
         out.push_str("endcodespacerange\n");
     }
     for chunk in bmp.chunks(MAX_CMAP_BLOCK_ENTRIES) {
@@ -1790,7 +2227,7 @@ mod tests {
         let cmap = String::from_utf8(build_to_unicode_cmap(&glyphs)).expect("utf8 cmap");
         assert!(cmap.contains("<0000> <D7FF>"));
         assert!(cmap.contains("<E000> <FFFF>"));
-        assert!(cmap.contains("<D8000000> <DBFFFFFF>"));
+        assert!(cmap.contains("<D800DC00> <DBFFDFFF>"));
         assert!(cmap.contains("<4E2D> <4E2D>"));
         assert!(cmap.contains("<6587> <6587>"));
         assert!(cmap.contains("<D840DC00> <D840DC00>"));
@@ -1870,7 +2307,20 @@ mod tests {
         ] {
             assert_eq!(winansi_byte(ch), Some(expected), "char U+{:04X}", ch as u32);
         }
-        assert!(measure_mixed_width_pt("a\t中", 10.0) > 10.0);
+        assert!(measure_mixed_width_pt("a\t中", 10.0, 21.0) > 21.0);
         assert!(parse_positive_page("999999999999999999999999999999", "big").is_err());
+    }
+
+    #[test]
+    fn detect_safe_uris_captures_non_ascii_and_handles_large_whitespace_linearly() {
+        let non_ascii = "参见https://example.com/合同。下一个";
+        let found = detect_safe_uris(non_ascii);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].2, "https://example.com/合同");
+
+        let large = format!("{} https://example.com/ok", " ".repeat(200 * 1024));
+        let found_large = detect_safe_uris(&large);
+        assert_eq!(found_large.len(), 1);
+        assert_eq!(found_large[0].2, "https://example.com/ok");
     }
 }

@@ -108,7 +108,7 @@ fn extract_and_maybe_decompress_stream(object_body: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn parse_and_validate_pdf(bytes: &[u8]) -> ParsedPdf {
-    assert!(bytes.starts_with(b"%PDF-1.4\n"), "missing PDF 1.4 header");
+    assert!(bytes.starts_with(b"%PDF-1.5\n"), "missing PDF 1.5 header");
     assert!(bytes.ends_with(b"%%EOF\n"), "missing EOF marker");
 
     let text = String::from_utf8_lossy(bytes);
@@ -584,10 +584,12 @@ fn cjk_and_supplementary_unicode_emit_type0_and_roundtrip_to_unicode() {
     assert!(all.contains("/Subtype /CIDFontType0"));
     assert!(all.contains("/Encoding /UniGB-UTF16-H"));
     assert!(all.contains("/BaseFont /STSong-Light"));
+    assert!(all.contains("/Supplement 4"));
     assert!(all.contains("/DW 1000"));
     assert!(all.contains("/ToUnicode "));
     assert!(all.contains("<5408> <5408>")); // 合
     assert!(all.contains("<540C> <540C>")); // 同
+    assert!(all.contains("<D800DC00> <DBFFDFFF>")); // exact surrogate codespace
     assert!(all.contains("<D840DC00> <D840DC00>")); // U+20000 surrogate pair
 
     let hex_strings = pdf.decoded_hex_utf16_strings().join(" ");
@@ -765,4 +767,231 @@ fn review_export_retry_after_unsafe_uri_leaves_review_identical() {
     let ok = export_review_pdf(&review, &PdfExportOptions::default()).expect("retry ok");
     parse_and_validate_pdf(&ok.bytes);
     assert_eq!(review.to_ooxml_fragments().expect("after retry"), before);
+}
+
+#[test]
+fn filtered_with_markup_strips_hidden_nested_delete_in_insert_and_insert_in_delete() {
+    // Case A: Delete nested inside visible Insert, Delete hidden via revision_ids.
+    let mut del_in_ins = ReviewDocument::from_text("Prefix suffix.").expect("doc");
+    let ins_at = "Prefix ".chars().count();
+    del_in_ins
+        .track_insertion(
+            0,
+            ins_at,
+            "KEEP_A SECRET_INNER_DEL_龘 KEEP_B",
+            attr(1, "AliceOuter", "2026-12-25T10:00:00Z"),
+        )
+        .expect("outer insert");
+    let inner_start = ins_at + "KEEP_A ".chars().count();
+    let inner_end = inner_start + "SECRET_INNER_DEL_龘".chars().count();
+    del_in_ins
+        .track_deletion(
+            0,
+            inner_start,
+            inner_end,
+            attr(2, "AliceOuter", "2026-12-25T10:01:00Z"),
+        )
+        .expect("inner delete");
+
+    let opts_a = PdfExportOptions {
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions {
+            include_revisions: true,
+            revision_ids: Some(BTreeSet::from([1])),
+            comments: CommentFilter::None,
+        }),
+        ..PdfExportOptions::default()
+    };
+    let res_a = export_review_pdf(&del_in_ins, &opts_a).expect("export del-in-ins");
+    let pdf_a = parse_and_validate_pdf(&res_a.bytes);
+    let raw_a = String::from_utf8_lossy(&res_a.bytes);
+    let all_a = pdf_a.all_searchable_text();
+    let hex_a = pdf_a.decoded_hex_utf16_strings().join("\n");
+    assert!(all_a.contains("[INS #1]"));
+    assert!(all_a.contains("KEEP_A"));
+    assert!(all_a.contains("KEEP_B"));
+    assert!(!res_a.used_unicode_font);
+    for forbidden in ["SECRET_INNER_DEL", "9F98", "龘", "[DEL #2]"] {
+        assert!(!raw_a.contains(forbidden), "raw A leaked {forbidden}");
+        assert!(!all_a.contains(forbidden), "stream A leaked {forbidden}");
+        assert!(!hex_a.contains(forbidden), "hex A leaked {forbidden}");
+    }
+
+    // Case B: Insert nested inside visible Delete, Insert hidden via revision_ids.
+    let mut ins_in_del = ReviewDocument::from_text("Start OUTER_LEFT OUTER_RIGHT end.").expect("doc");
+    let del_start = "Start ".chars().count();
+    let del_end = del_start + "OUTER_LEFT OUTER_RIGHT".chars().count();
+    ins_in_del
+        .track_deletion(
+            0,
+            del_start,
+            del_end,
+            attr(10, "BobOuter", "2026-12-25T10:05:00Z"),
+        )
+        .expect("outer delete");
+    let inner_ins_at = del_start + "OUTER_LEFT ".chars().count();
+    ins_in_del
+        .track_insertion(
+            0,
+            inner_ins_at,
+            "SECRET_INNER_INS_龘 ",
+            attr(11, "BobOuter", "2026-12-25T10:06:00Z"),
+        )
+        .expect("inner insert");
+
+    let opts_b = PdfExportOptions {
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions {
+            include_revisions: true,
+            revision_ids: Some(BTreeSet::from([10])),
+            comments: CommentFilter::None,
+        }),
+        ..PdfExportOptions::default()
+    };
+    let res_b = export_review_pdf(&ins_in_del, &opts_b).expect("export ins-in-del");
+    let pdf_b = parse_and_validate_pdf(&res_b.bytes);
+    let raw_b = String::from_utf8_lossy(&res_b.bytes);
+    let all_b = pdf_b.all_searchable_text();
+    let hex_b = pdf_b.decoded_hex_utf16_strings().join("\n");
+    assert!(all_b.contains("[DEL #10]"));
+    assert!(all_b.contains("OUTER_LEFT"));
+    assert!(all_b.contains("OUTER_RIGHT"));
+    assert!(!res_b.used_unicode_font);
+    for forbidden in ["SECRET_INNER_INS", "9F98", "龘", "[INS #11]"] {
+        assert!(!raw_b.contains(forbidden), "raw B leaked {forbidden}");
+        assert!(!all_b.contains(forbidden), "stream B leaked {forbidden}");
+        assert!(!hex_b.contains(forbidden), "hex B leaked {forbidden}");
+    }
+}
+
+#[test]
+fn multipage_paragraph_anchors_markup_on_actual_page_not_first_page() {
+    // Build a single paragraph with many hard-break lines so it spans >= 2 pages.
+    let mut parts = Vec::new();
+    for i in 0..80 {
+        if i == 2 {
+            parts.push(format!("LINE_{i:02}_PAGE1_MARKER"));
+        } else if i == 70 {
+            parts.push(format!("LINE_{i:02}_PAGE2_MARKER"));
+        } else {
+            parts.push(format!("LINE_{i:02}_FILLER_CONTENT_FOR_MULTIPAGE_PARAGRAPH"));
+        }
+    }
+    let text = parts.join("\n");
+    let p1_offset = text.find("LINE_02_PAGE1_MARKER").expect("p1 marker");
+    let p2_offset = text.find("LINE_70_PAGE2_MARKER").expect("p2 marker");
+
+    let mut review = ReviewDocument::from_text(&text).expect("multipage review");
+    review
+        .add_comment(
+            attr(1, "AliceP1", "2026-12-25T11:00:00Z"),
+            "COMMENT_ON_PAGE_ONE_ONLY",
+            0,
+            p1_offset,
+            p1_offset + "LINE_02_PAGE1_MARKER".len(),
+        )
+        .expect("p1 comment");
+    review
+        .add_comment(
+            attr(2, "BobP2", "2026-12-25T11:01:00Z"),
+            "COMMENT_ON_PAGE_TWO_ONLY",
+            0,
+            p2_offset,
+            p2_offset + "LINE_70_PAGE2_MARKER".len(),
+        )
+        .expect("p2 comment");
+
+    let full_opts = PdfExportOptions {
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+        ..PdfExportOptions::default()
+    };
+    let full = export_review_pdf(&review, &full_opts).expect("full multipage");
+    assert!(full.total_pages >= 2, "expected >= 2 pages, got {}", full.total_pages);
+
+    // Export page 2 alone: page 2 comment MUST appear; page 1 comment MUST NOT.
+    let p2_opts = PdfExportOptions {
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+        page_selection: PdfPageSelection::parse("2").expect("page 2"),
+        ..PdfExportOptions::default()
+    };
+    let p2 = export_review_pdf(&review, &p2_opts).expect("page 2 export");
+    let p2_pdf = parse_and_validate_pdf(&p2.bytes);
+    let p2_all = p2_pdf.all_searchable_text();
+    assert!(p2_all.contains("LINE_70_PAGE2_MARKER"));
+    assert!(p2_all.contains("COMMENT_ON_PAGE_TWO_ONLY"));
+    assert!(p2_all.contains("/F 4"));
+    assert!(!p2_all.contains("COMMENT_ON_PAGE_ONE_ONLY"));
+    assert!(!p2_all.contains("AliceP1"));
+}
+
+#[test]
+fn overflow_markup_callouts_emit_printable_continuation_pages_and_print_flag() {
+    let mut review = ReviewDocument::from_text("Short contract body.").expect("doc");
+    // Add 45 long comments so margin/strip callout area overflows cleanly.
+    for i in 1..=45u32 {
+        let body = format!(
+            "OVERFLOW_COMMENT_{i:02}_TOKEN {}",
+            "Detailed legal review note for clause verification. ".repeat(4)
+        );
+        review
+            .add_comment(
+                attr(i, "OverflowReviewer", "2026-12-25T12:00:00Z"),
+                &body,
+                0,
+                0,
+                5,
+            )
+            .expect("add overflow comment");
+    }
+    let opts = PdfExportOptions {
+        section: Section::a4().with_margins(Margins::all(720)),
+        markup_mode: PdfMarkupMode::WithMarkup(MarkupOptions::all()),
+        ..PdfExportOptions::default()
+    };
+    let res = export_review_pdf(&review, &opts).expect("overflow export");
+    let pdf = parse_and_validate_pdf(&res.bytes);
+    let pages_obj = String::from_utf8_lossy(pdf.object_body(2));
+    let emitted_count: usize = extract_ref_num(&pages_obj, "/Count ");
+    assert!(
+        emitted_count > res.total_pages,
+        "expected continuation pages beyond body page count"
+    );
+
+    // Every single comment token MUST appear inside printable content streams
+    // (not just in /Annot /Contents!).
+    let mut content_streams_text = String::new();
+    for (_, body) in &pdf.objects {
+        if let Some(payload) = extract_and_maybe_decompress_stream(body) {
+            content_streams_text.push_str(&String::from_utf8_lossy(&payload));
+            content_streams_text.push('\n');
+        }
+    }
+    assert!(content_streams_text.contains("Markup Continuation - Page 1"));
+    for i in 1..=45u32 {
+        let token = format!("OVERFLOW_COMMENT_{i:02}_TOKEN");
+        assert!(
+            content_streams_text.contains(&token),
+            "missing printable callout {token} in content streams"
+        );
+    }
+    assert!(pdf.all_searchable_text().contains("/Subtype /Text /Name /Comment /F 4"));
+}
+
+#[test]
+fn non_default_font_size_tab_stops_and_non_ascii_auto_url_are_respected() {
+    let mut layout_doc = LayoutDocument::new(Section::a4());
+    layout_doc.append_paragraph(LayoutParagraph::new(vec![
+        LayoutRun::plain("A\tB\t参见https://example.com/合同。").with_size_half_points(28),
+    ]));
+    let mut opts = PdfExportOptions::default();
+    opts.layout_config = opts.layout_config.with_default_tab_stop_twips(1440); // 72.0 pt
+    let res = export_layout_pdf(&layout_doc, &opts).expect("export sized + tabs");
+    let pdf = parse_and_validate_pdf(&res.bytes);
+    let all = pdf.all_searchable_text();
+
+    // Font size 28 half-points -> 14.000 pt in PDF content stream.
+    assert!(all.contains("/F1 14.000 Tf"), "expected 14pt font size in stream");
+    // Left margin = 72pt; first tab stop = 72 + 72 = 144.000 pt; second = 216.000 pt.
+    assert!(all.contains("144.000 "), "expected tab stop at 144pt");
+    assert!(all.contains("216.000 "), "expected tab stop at 216pt");
+    // Non-ASCII auto-detected URL percent-encoded cleanly, trailing CJK period excluded.
+    assert!(all.contains("/URI (https://example.com/%E5%90%88%E5%90%8C)"));
 }

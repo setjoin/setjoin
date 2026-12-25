@@ -565,7 +565,7 @@ and encoding labels.
 
 ## Contract PDF export slice (B08 / #1072, Refs only)
 
-`setjoin_office_docx::export_pdf` is a pure-Rust, zero-new-dependency PDF 1.4
+`setjoin_office_docx::export_pdf` is a pure-Rust, zero-new-dependency PDF 1.5
 exporter layered over B01 `Document`, B02 `pagination::LayoutDocument`, and B04
 `review::ReviewDocument`. It adds no Cargo dependencies, no filesystem/network/
 database/auth/Drive/runtime wiring, and borrows every input immutably (`&`) so
@@ -583,40 +583,53 @@ any failed export leaves the caller's document bit-for-bit identical for retry.
   lays out the exact same accepted body text (preserving page count, line wraps,
   headers/footers and page numbers) and renders filtered revisions
   (`revision_ids`) and comments (`CommentFilter::{All, UnresolvedOnly,
-  Selected, None}`) as margin change bars, compact callouts and `/Subtype /Text`
-  annotations in reading order; excluded revisions and unselected comments are
-  omitted completely.
+  Selected, None}`) anchored to their exact accepted character offset's
+  `PlacedLine` across multi-page paragraphs, as margin change bars, compact
+  callouts and printable `/Subtype /Text` annotations (`/F 4`). When callout
+  lines exceed the originating page's margin/strip space, printable continuation
+  markup page(s) are emitted so no selected revision or comment is dropped from
+  print output. Excluded revisions (including nested `Insert`/`Delete` inside
+  a visible parent revision) and unselected comments are stripped completely.
 - **Page selection:** `PdfPageSelection::All` or `Ranges(Vec<PageRange>)` /
   `PdfPageSelection::parse("1-3,5")` with strict 1-based validation (empty,
   zero, malformed, reversed and out-of-bounds return
   `PdfExportError::InvalidPageRange`). Pagination runs on the full document
   first so page breaks and displayed page numbers match the full export, while
   only selected pages, glyphs, links and annotations are emitted.
-- **Text encoding and font boundary:** Standard-14 Helvetica Type1 fonts
+- **Text encoding, tabs, and font boundary:** Standard-14 Helvetica Type1 fonts
   (`/F1`-`/F4`) encode ASCII/WinAnsi text natively with explicit `/Widths`.
   Non-WinAnsi/CJK Unicode text (including supplementary-plane surrogate pairs)
   is emitted via a Type0 composite font (`/F5`, `/BaseFont /STSong-Light`,
-  `/Encoding /UniGB-UTF16-H`, `/Subtype /CIDFontType0`, `/DW 1000`, explicit
-  `/FontDescriptor`) plus a per-export `/ToUnicode` CMap restricted to emitted
-  glyphs so text stays selectable and extractable without adding font crates or
-  bundled font binaries. No TrueType/OpenType outline embedding or font
-  subsetting is performed; visual glyph substitution relies on host PDF viewer
-  CJK fonts.
+  `/Encoding /UniGB-UTF16-H`, `/Subtype /CIDFontType0`,
+  `/CIDSystemInfo Adobe-GB1-4`, `/DW 1000`, explicit `/FontDescriptor`) plus a
+  per-export `/ToUnicode` CMap (supplementary codespace `<D800DC00> <DBFFDFFF>`)
+  restricted to emitted glyphs so text stays selectable and extractable without
+  adding font crates or bundled font binaries. Body lines honor resolved
+  paragraph run font sizes and `LayoutConfig::default_tab_stop_twips` tab
+  stops; per-run bold/italic/color/family metadata is not yet carried on B02
+  `PlacedLine`, so body rendering uses Helvetica/Type0 fallback. No
+  TrueType/OpenType outline embedding or font subsetting is performed; visual
+  glyph substitution relies on host PDF viewer CJK fonts.
 - **Safe hyperlinks:** Clickable `/Subtype /Link` `/URI` annotations are
   emitted for explicit `PdfHyperlink` entries (strictly validated upfront) and
-  auto-detected URLs (`http://`, `https://`, `mailto:` only). Unsafe schemes
-  (`javascript:`, `data:`, `file:`, `vbscript:`, `ftp:`), spaces and control
-  bytes are rejected/ignored; non-ASCII UTF-8 bytes are percent-encoded and
-  PDF literal delimiters (`\`, `(`, `)`) are escaped to prevent PDF injection.
+  `O(N)` auto-detected URLs (`http://`, `https://`, `mailto:` only, capturing
+  non-ASCII paths before percent-encoding and stopping at CJK/ASCII prose
+  punctuation). Unsafe schemes (`javascript:`, `data:`, `file:`, `vbscript:`,
+  `ftp:`), spaces and control bytes are rejected/ignored; PDF literal delimiters
+  (`\`, `(`, `)`) are escaped to prevent PDF injection.
 
 `src/export_pdf.rs` unit tests and `tests/export_pdf_b08.rs` cover `CleanCopy`
 zero-byte leakage (including after FlateDecode decompression if present) across
 deleted text, moved-from text, format snapshots, comment bodies, hidden
-revisions, unselected comments, reviewer authors and `/Info`/XMP/`/ToUnicode`,
-`WithMarkup` reading order and identical body pagination, page ranges and
-retry-after-error immutability, exact PDF 1.4 `xref` offsets and balanced
+revisions (including nested `Delete`-in-`Insert` and `Insert`-in-`Delete`),
+unselected comments, reviewer authors and `/Info`/XMP/`/ToUnicode`,
+`WithMarkup` reading order, identical body pagination, multi-page paragraph
+markup anchoring, printable continuation overflow pages, `/F 4` annotation
+print flag, non-default font sizes and tab-stop alignment, page ranges and
+retry-after-error immutability, exact PDF 1.5 `xref` offsets and balanced
 objects, selectable ASCII + CJK + supplementary-plane `/ToUnicode`, multi-section
-B02 headers/footers/page numbers, and hyperlink escaping plus unsafe-scheme
+B02 headers/footers/page numbers, `O(N)` URL scanning on large whitespace,
+non-ASCII auto-detected URLs, and hyperlink escaping plus unsafe-scheme
 refusal.
 
 ## Not covered / unverified
