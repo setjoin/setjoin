@@ -1062,3 +1062,147 @@ fn repeated_placeholder_amplification_fails_closed_before_allocation() {
         [BatchRowError::OutputBudgetExceeded { .. }]
     ));
 }
+
+#[test]
+fn v3_retry_and_existing_draft_binding_hardening() {
+    let tpl_bytes = sample_template_docx();
+    let template = MailMergeTemplate::from_docx_bytes(&tpl_bytes).expect("tpl");
+    let csv = b"email,Name,Invoice,Date,Attachment\n\
+alice@example.com,Alice,INV-1,2024-06-15,ok\n\
+bob@example.com,Bob,INV-2,2024-06-15,missing_ref\n";
+    let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
+    let mut cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    cfg.attachment_column = Some("Attachment".to_string());
+    cfg.attachment_catalog.insert(
+        "ok".to_string(),
+        MailMergeAttachmentSpec::from_bytes("ok.txt", "text/plain", b"ok".to_vec()),
+    );
+
+    let batch = generate_batch(&template, &table, &cfg, &BTreeMap::new()).expect("batch");
+    assert_eq!(batch.generated_count(), 1);
+    assert_eq!(batch.failed_count(), 1);
+    let alice_item = batch.rows[0].item.as_ref().unwrap().clone();
+
+    // 1. Cross-configuration unmodified draft substitution (subject & body) rejected on retry.
+    let mut bad_subj = batch.clone();
+    {
+        let item = bad_subj.rows[0].item.as_mut().unwrap();
+        item.draft.subject = "OTHER_CONFIG_SUBJECT".to_string();
+        item.draft.content_sha256 = item.draft.compute_content_sha256();
+    }
+    assert!(matches!(
+        retry_failed_rows(&bad_subj, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    let mut bad_body = batch.clone();
+    {
+        let item = bad_body.rows[0].item.as_mut().unwrap();
+        item.draft.body_text = "OTHER_CONFIG_BODY".to_string();
+        item.draft.content_sha256 = item.draft.compute_content_sha256();
+    }
+    assert!(matches!(
+        retry_failed_rows(&bad_body, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // 2. Mismatched cross-recipient / cross-source / cross-template existing_drafts rejected in generate_batch.
+    let mut bad_tpl_draft = alice_item.draft.clone();
+    bad_tpl_draft.template_sha256 = "0".repeat(64);
+    bad_tpl_draft.content_sha256 = bad_tpl_draft.compute_content_sha256();
+    let mut ex = BTreeMap::new();
+    ex.insert(alice_item.row_index, bad_tpl_draft);
+    assert!(matches!(
+        generate_batch(&template, &table, &cfg, &ex),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    let mut bad_src_draft = alice_item.draft.clone();
+    bad_src_draft.data_source_sha256 = "f".repeat(64);
+    bad_src_draft.content_sha256 = bad_src_draft.compute_content_sha256();
+    ex.clear();
+    ex.insert(alice_item.row_index, bad_src_draft);
+    assert!(matches!(
+        generate_batch(&template, &table, &cfg, &ex),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    let mut bad_rcpt_draft = alice_item.draft.clone();
+    bad_rcpt_draft.recipient_email = "evil@example.com".to_string();
+    bad_rcpt_draft.content_sha256 = bad_rcpt_draft.compute_content_sha256();
+    ex.clear();
+    ex.insert(alice_item.row_index, bad_rcpt_draft);
+    assert!(matches!(
+        generate_batch(&template, &table, &cfg, &ex),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // 3. Mutated table cell values under unchanged table.version rejected on retry.
+    let mut mutated_table = table.clone();
+    mutated_table.rows[0].cells[1] = Cell::literal_text("Mallory");
+    assert_eq!(mutated_table.version, table.version);
+    assert!(matches!(
+        retry_failed_rows(&batch, &template, &mutated_table, &cfg),
+        Err(BatchError::DataSourceVersionDrift { .. })
+    ));
+
+    // 4. Contradictory Failed row carrying item: Some(...) OR artifact_digests entry rejected.
+    let mut failed_with_item = batch.clone();
+    failed_with_item.rows[1].item = Some(alice_item.clone());
+    assert!(matches!(
+        retry_failed_rows(&failed_with_item, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    let mut failed_with_digest = batch.clone();
+    failed_with_digest
+        .artifact_digests
+        .insert(failed_with_digest.rows[1].row_index, "a".repeat(64));
+    assert!(matches!(
+        retry_failed_rows(&failed_with_digest, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // 5. PDF export option drift rejected with ConfigDrift.
+    let mut pdf_drift_cfg = cfg.clone();
+    pdf_drift_cfg.pdf_options.title = Some("Changed Title".to_string());
+    assert!(matches!(
+        retry_failed_rows(&batch, &template, &table, &pdf_drift_cfg),
+        Err(BatchError::ConfigDrift { .. })
+    ));
+
+    // 6. Protected draft exceeding max_attachments_per_row rejected on retry.
+    let mut too_many_att_batch = batch.clone();
+    let att_extra = MailMergeAttachment::from_bytes("extra.txt", "text/plain", b"x").expect("att");
+    apply_user_draft_edit(
+        &mut too_many_att_batch.rows[0].item.as_mut().unwrap().draft,
+        DraftUserEdit {
+            subject: Some("Edited".to_string()),
+            body_text: None,
+            attachments: Some(vec![alice_item.draft.attachments[0].clone(), att_extra]),
+        },
+    )
+    .expect("edit");
+    let mut tight_att_cfg = cfg.clone();
+    tight_att_cfg.limits.max_attachments_per_row = 1;
+    assert!(matches!(
+        retry_failed_rows(&too_many_att_batch, &template, &table, &tight_att_cfg),
+        Err(BatchError::OutputBudgetExceeded { .. })
+    ));
+
+    // Also verify generate_batch rejects existing_draft exceeding max_attachments_per_row.
+    ex.clear();
+    ex.insert(
+        alice_item.row_index,
+        too_many_att_batch.rows[0]
+            .item
+            .as_ref()
+            .unwrap()
+            .draft
+            .clone(),
+    );
+    assert!(matches!(
+        generate_batch(&template, &table, &tight_att_cfg, &ex),
+        Err(BatchError::OutputBudgetExceeded { .. })
+    ));
+}

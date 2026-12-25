@@ -683,11 +683,15 @@ refusal.
   bad/mismatched email, missing merge field, invalid attachment digest/ref,
   non-`CleanCopy` PDF request, bounded output budgets), surgical
   `retry_failed_rows` (requiring exact `template_sha256`, `data_source_sha256`,
-  `config_sha256`, exact row-set equality with zero absent/orphan rows,
-  per-row email/artifact/manifest SHA-256 verification, and preserved-item
-  output budgets; re-running only `Failed` rows while preserving succeeded rows
-  identically without duplicates), and `apply_user_draft_edit` plus
-  `content_sha256` tamper protection (`SkippedUserModified`). Placeholder
+  `source_content_sha256`, `config_sha256` including PDF export options, exact
+  row-set equality with zero absent/orphan rows, non-contradictory `Failed`
+  rows without items/digests, unblocked previews for preserved rows, per-row
+  email/artifact/manifest/attachment-count/unmodified subject-and-body checks,
+  and preserved-item output budgets; re-running only `Failed` rows while
+  preserving succeeded rows identically without duplicates), and
+  `apply_user_draft_edit` plus `content_sha256` tamper protection
+  (`SkippedUserModified`, verifying row/template/source/recipient binding on
+  `existing_drafts` in `generate_batch`). Placeholder
   substitution pre-computes exact expanded lengths against per-row/batch and
   8 MiB document XML caps before allocation, coalesces run-level template parts
   to catch split opening `{{` braces across runs, and normalizes `\r\n`/`\r`

@@ -451,6 +451,10 @@ pub struct MailMergeBatchResult {
     pub template_sha256: String,
     /// SHA-256 digest of the data source used for this batch.
     pub data_source_sha256: String,
+    /// Deterministic SHA-256 digest covering the in-memory table schema and all
+    /// cell values/formula statuses (prevents post-parse `table.rows` mutation
+    /// under an unchanged `table.version`).
+    pub source_content_sha256: String,
     /// Deterministic SHA-256 manifest digest binding recipient email column,
     /// field mappings, subject/body templates, template digest, and common /
     /// catalog attachment definitions & digests.
@@ -746,6 +750,7 @@ pub fn generate_batch(
     existing_drafts: &BTreeMap<usize, MailMergeDraft>,
 ) -> Result<MailMergeBatchResult, BatchError> {
     let subject_parts = validate_batch_inputs(template, table, config)?;
+    let source_content_sha256 = compute_source_content_sha256(table);
     let config_sha256 = compute_config_sha256(template, config);
     let previews = config.body_mapping.preview_batch(table);
     let mut rows = Vec::with_capacity(table.rows.len());
@@ -761,6 +766,52 @@ pub fn generate_batch(
                         "existing draft keyed at row {} carries row_index {}",
                         row.row_index, existing.row_index
                     ),
+                });
+            }
+            if existing.template_sha256 != template.template_sha256 {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: row.row_index,
+                    detail: format!(
+                        "existing draft template_sha256 mismatch: expected {}, got {}",
+                        template.template_sha256, existing.template_sha256
+                    ),
+                });
+            }
+            if existing.data_source_sha256 != table.version.as_str() {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: row.row_index,
+                    detail: format!(
+                        "existing draft data_source_sha256 mismatch: expected {}, got {}",
+                        table.version.as_str(),
+                        existing.data_source_sha256
+                    ),
+                });
+            }
+            let row_email = match &preview_outcome {
+                PreviewOutcome::Preview(preview) => preview.recipient.clone(),
+                PreviewOutcome::Blocked { .. } => table
+                    .header_index(config.body_mapping.recipient_column())
+                    .and_then(|col_idx| row.cells.get(col_idx))
+                    .and_then(|cell| cell.display_text())
+                    .ok_or_else(|| BatchError::RowBindingMismatch {
+                        row_index: row.row_index,
+                        detail: "cannot resolve row recipient email to verify existing draft"
+                            .to_string(),
+                    })?,
+            };
+            if !existing.recipient_email.eq_ignore_ascii_case(&row_email) {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: row.row_index,
+                    detail: format!(
+                        "existing draft recipient_email {:?} does not match row {:?}",
+                        existing.recipient_email, row_email
+                    ),
+                });
+            }
+            if existing.attachments.len() > config.limits.max_attachments_per_row {
+                return Err(BatchError::OutputBudgetExceeded {
+                    bytes: existing.attachments.len(),
+                    limit: config.limits.max_attachments_per_row,
                 });
             }
             if existing.is_protected_from_overwrite() {
@@ -800,6 +851,7 @@ pub fn generate_batch(
     Ok(MailMergeBatchResult {
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
+        source_content_sha256,
         config_sha256,
         artifact_digests,
         rows,
@@ -810,10 +862,10 @@ pub fn generate_batch(
 /// Surgically retry **only** `Failed` rows from `previous`.
 ///
 /// Rows that previously succeeded or were user-modified/tampered are preserved
-/// bit-for-bit without regeneration or duplication. Template, data-source, and
-/// configuration digests must match `previous`, and `previous.rows` must cover
-/// the exact same row set as `table.rows` (no absent or orphan rows), or the
-/// call fails closed before any work.
+/// bit-for-bit without regeneration or duplication. Template, data-source,
+/// source-content, and configuration digests must match `previous`, and
+/// `previous.rows` must cover the exact same row set as `table.rows` (no
+/// absent or orphan rows), or the call fails closed before any work.
 pub fn retry_failed_rows(
     previous: &MailMergeBatchResult,
     template: &MailMergeTemplate,
@@ -830,6 +882,13 @@ pub fn retry_failed_rows(
         return Err(BatchError::DataSourceVersionDrift {
             expected: previous.data_source_sha256.clone(),
             actual: table.version.as_str().to_string(),
+        });
+    }
+    let source_content_sha256 = compute_source_content_sha256(table);
+    if previous.source_content_sha256 != source_content_sha256 {
+        return Err(BatchError::DataSourceVersionDrift {
+            expected: previous.source_content_sha256.clone(),
+            actual: source_content_sha256,
         });
     }
     let subject_parts = validate_batch_inputs(template, table, config)?;
@@ -867,10 +926,33 @@ pub fn retry_failed_rows(
         }
     }
 
+    let previews = config.body_mapping.preview_batch(table);
+    let preview_by_row: BTreeMap<usize, &PreviewOutcome> = table
+        .rows
+        .iter()
+        .zip(previews.iter())
+        .map(|(row, outcome)| (row.row_index, outcome))
+        .collect();
+
     let mut total_output_bytes = 0usize;
     let mut artifact_digests = BTreeMap::new();
     // Verify and budget preserved rows upfront before regenerating any failed row.
     for prev in &previous.rows {
+        if prev.status == BatchRowStatus::Failed {
+            if prev.item.is_some() {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: prev.row_index,
+                    detail: "failed row must not carry a generated item".to_string(),
+                });
+            }
+            if previous.artifact_digests.contains_key(&prev.row_index) {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: prev.row_index,
+                    detail: "failed row must not carry an artifact manifest digest".to_string(),
+                });
+            }
+            continue;
+        }
         let is_succeeded = matches!(
             prev.status,
             BatchRowStatus::Generated | BatchRowStatus::SkippedAlreadySucceeded
@@ -881,58 +963,68 @@ pub fn retry_failed_rows(
                 detail: "succeeded row is missing generated item".to_string(),
             });
         }
-        let is_preserved = prev.status != BatchRowStatus::Failed
-            || prev
-                .item
-                .as_ref()
-                .is_some_and(|item| item.draft.is_protected_from_overwrite());
-        if is_preserved {
-            if let Some(item) = &prev.item {
-                let row = table_by_row.get(&prev.row_index).ok_or_else(|| {
-                    BatchError::RowBindingMismatch {
-                        row_index: prev.row_index,
-                        detail: "orphan preserved row".to_string(),
-                    }
-                })?;
-                verify_item_binding(
-                    item,
-                    &template.template_sha256,
-                    table.version.as_str(),
-                    prev.row_index,
-                    table,
-                    row,
-                    config,
-                    previous
-                        .artifact_digests
-                        .get(&prev.row_index)
-                        .map(String::as_str),
-                )?;
-                let row_bytes = item_byte_size(item);
-                if row_bytes > config.limits.max_artifact_bytes_per_row {
-                    return Err(BatchError::OutputBudgetExceeded {
-                        bytes: row_bytes,
-                        limit: config.limits.max_artifact_bytes_per_row,
-                    });
-                }
-                let next_total = total_output_bytes.checked_add(row_bytes).ok_or(
-                    BatchError::OutputBudgetExceeded {
-                        bytes: usize::MAX,
-                        limit: config.limits.max_total_batch_bytes,
-                    },
-                )?;
-                if next_total > config.limits.max_total_batch_bytes {
-                    return Err(BatchError::OutputBudgetExceeded {
-                        bytes: next_total,
-                        limit: config.limits.max_total_batch_bytes,
-                    });
-                }
-                total_output_bytes = next_total;
-                artifact_digests.insert(prev.row_index, compute_item_artifact_digest(item));
+        let preview = preview_by_row
+            .get(&prev.row_index)
+            .copied()
+            .ok_or_else(|| BatchError::RowBindingMismatch {
+                row_index: prev.row_index,
+                detail: "preserved row preview is missing".to_string(),
+            })?;
+        let preview_data = match preview {
+            PreviewOutcome::Preview(data) => data,
+            PreviewOutcome::Blocked { .. } => {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: prev.row_index,
+                    detail: "preserved row preview is blocked".to_string(),
+                });
             }
+        };
+        if let Some(item) = &prev.item {
+            let row = table_by_row.get(&prev.row_index).ok_or_else(|| {
+                BatchError::RowBindingMismatch {
+                    row_index: prev.row_index,
+                    detail: "orphan preserved row".to_string(),
+                }
+            })?;
+            verify_item_binding(
+                item,
+                &template.template_sha256,
+                table.version.as_str(),
+                prev.row_index,
+                table,
+                row,
+                config,
+                &subject_parts,
+                preview_data,
+                previous
+                    .artifact_digests
+                    .get(&prev.row_index)
+                    .map(String::as_str),
+            )?;
+            let row_bytes = item_byte_size(item);
+            if row_bytes > config.limits.max_artifact_bytes_per_row {
+                return Err(BatchError::OutputBudgetExceeded {
+                    bytes: row_bytes,
+                    limit: config.limits.max_artifact_bytes_per_row,
+                });
+            }
+            let next_total = total_output_bytes.checked_add(row_bytes).ok_or(
+                BatchError::OutputBudgetExceeded {
+                    bytes: usize::MAX,
+                    limit: config.limits.max_total_batch_bytes,
+                },
+            )?;
+            if next_total > config.limits.max_total_batch_bytes {
+                return Err(BatchError::OutputBudgetExceeded {
+                    bytes: next_total,
+                    limit: config.limits.max_total_batch_bytes,
+                });
+            }
+            total_output_bytes = next_total;
+            artifact_digests.insert(prev.row_index, compute_item_artifact_digest(item));
         }
     }
 
-    let previews = config.body_mapping.preview_batch(table);
     let mut rows = Vec::with_capacity(table.rows.len());
 
     for (row, preview_outcome) in table.rows.iter().zip(previews) {
@@ -1004,6 +1096,7 @@ pub fn retry_failed_rows(
     Ok(MailMergeBatchResult {
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
+        source_content_sha256,
         config_sha256,
         artifact_digests,
         rows,
@@ -1603,6 +1696,8 @@ fn verify_item_binding(
     table: &DataTable,
     row: &crate::mail_merge::DataRow,
     config: &BatchGenerationConfig,
+    subject_parts: &[TemplatePart],
+    preview: &crate::mail_merge::RecipientPreview,
     expected_artifact_digest: Option<&str>,
 ) -> Result<(), BatchError> {
     if item.row_index != expected_row_index
@@ -1623,18 +1718,31 @@ fn verify_item_binding(
             ),
         });
     }
-    if let Some(col_idx) = table.header_index(config.body_mapping.recipient_column()) {
-        if let Some(row_email) = row.cells.get(col_idx).and_then(|c| c.display_text()) {
-            if row_email != item.recipient_email {
-                return Err(BatchError::RowBindingMismatch {
-                    row_index: item.row_index,
-                    detail: format!(
-                        "preserved recipient_email {:?} does not match table row {:?}",
-                        item.recipient_email, row_email
-                    ),
-                });
-            }
-        }
+    let col_idx = table
+        .header_index(config.body_mapping.recipient_column())
+        .ok_or_else(|| BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: format!(
+                "recipient column {:?} is missing from data table",
+                config.body_mapping.recipient_column()
+            ),
+        })?;
+    let row_email = row
+        .cells
+        .get(col_idx)
+        .and_then(|c| c.display_text())
+        .ok_or_else(|| BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: "recipient email cell is missing from preserved row".to_string(),
+        })?;
+    if row_email != item.recipient_email {
+        return Err(BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: format!(
+                "preserved recipient_email {:?} does not match table row {:?}",
+                item.recipient_email, row_email
+            ),
+        });
     }
     let actual_docx_sha = sha256_hex(&item.docx.bytes);
     if item.docx.sha256 != actual_docx_sha {
@@ -1672,12 +1780,42 @@ fn verify_item_binding(
             detail: err.to_string(),
         }
     })?;
+    if item.draft.attachments.len() > config.limits.max_attachments_per_row {
+        return Err(BatchError::OutputBudgetExceeded {
+            bytes: item.draft.attachments.len(),
+            limit: config.limits.max_attachments_per_row,
+        });
+    }
     item.draft.verify_binding(
         expected_template_sha256,
         expected_data_source_sha256,
         expected_row_index,
     )?;
     if !item.draft.is_protected_from_overwrite() {
+        let expected_subject =
+            render_single_pass(subject_parts, &preview.fields, item.draft.subject.len()).map_err(
+                |err| BatchError::RowBindingMismatch {
+                    row_index: item.row_index,
+                    detail: format!(
+                        "cannot verify preserved subject: {}",
+                        err.into_row_error(item.draft.subject.len())
+                    ),
+                },
+            )?;
+        if item.draft.subject != expected_subject {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: item.row_index,
+                detail: "preserved draft subject does not match configured subject template"
+                    .to_string(),
+            });
+        }
+        if item.draft.body_text != preview.rendered {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: item.row_index,
+                detail: "preserved draft body_text does not match configured body mapping"
+                    .to_string(),
+            });
+        }
         let expected_attachments = resolve_row_attachments(table, row, config).map_err(|err| {
             BatchError::RowBindingMismatch {
                 row_index: item.row_index,
@@ -1693,6 +1831,92 @@ fn verify_item_binding(
         }
     }
     Ok(())
+}
+
+fn compute_source_content_sha256(table: &DataTable) -> String {
+    let mut buf = Vec::new();
+    push_lp_str(&mut buf, table.format.label());
+    push_lp_str(&mut buf, table.encoding.label());
+    match &table.sheet {
+        Some(sheet) => {
+            buf.push(1);
+            push_lp_str(&mut buf, sheet);
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&(table.headers.len() as u64).to_be_bytes());
+    for header in &table.headers {
+        push_lp_str(&mut buf, header);
+    }
+    buf.extend_from_slice(&(table.rows.len() as u64).to_be_bytes());
+    for row in &table.rows {
+        buf.extend_from_slice(&(row.row_index as u64).to_be_bytes());
+        buf.extend_from_slice(&(row.cells.len() as u64).to_be_bytes());
+        for cell in &row.cells {
+            match &cell.value {
+                crate::mail_merge::CellValue::Text(s) => {
+                    buf.push(1);
+                    push_lp_str(&mut buf, s);
+                }
+                crate::mail_merge::CellValue::Number { raw } => {
+                    buf.push(2);
+                    push_lp_str(&mut buf, raw);
+                }
+                crate::mail_merge::CellValue::Boolean(b) => {
+                    buf.push(3);
+                    buf.push(u8::from(*b));
+                }
+                crate::mail_merge::CellValue::Date {
+                    serial,
+                    iso,
+                    system,
+                } => {
+                    buf.push(4);
+                    match serial {
+                        Some(s) => {
+                            buf.push(1);
+                            push_lp_str(&mut buf, s);
+                        }
+                        None => buf.push(0),
+                    }
+                    push_lp_str(&mut buf, iso);
+                    match system {
+                        Some(sys) => {
+                            buf.push(1);
+                            push_lp_str(&mut buf, sys.label());
+                        }
+                        None => buf.push(0),
+                    }
+                }
+                crate::mail_merge::CellValue::Error(code) => {
+                    buf.push(5);
+                    push_lp_str(&mut buf, code);
+                }
+                crate::mail_merge::CellValue::Empty => {
+                    buf.push(6);
+                }
+            }
+            match &cell.formula {
+                crate::mail_merge::FormulaStatus::Literal => buf.push(1),
+                crate::mail_merge::FormulaStatus::ConfirmedValue { formula, value } => {
+                    buf.push(2);
+                    push_lp_str(&mut buf, formula);
+                    push_lp_str(&mut buf, value);
+                }
+                crate::mail_merge::FormulaStatus::UnconfirmedFormula { formula, reason } => {
+                    buf.push(3);
+                    push_lp_str(&mut buf, formula);
+                    push_lp_str(&mut buf, reason);
+                }
+                crate::mail_merge::FormulaStatus::FormulaError { formula, code } => {
+                    buf.push(4);
+                    push_lp_str(&mut buf, formula);
+                    push_lp_str(&mut buf, code);
+                }
+            }
+        }
+    }
+    sha256_hex(&buf)
 }
 
 fn compute_item_artifact_digest(item: &GeneratedRecipientItem) -> String {
@@ -1716,6 +1940,19 @@ fn compute_config_sha256(template: &MailMergeTemplate, config: &BatchGenerationC
         buf.push(u8::from(field.required));
     }
     push_lp_str(&mut buf, &config.subject_template);
+    // Bind PDF export options deterministically so layout/title/link/page drift fails closed.
+    let pdf_debug = format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        config.pdf_options.markup_mode,
+        config.pdf_options.title,
+        config.pdf_options.auto_detect_links,
+        config.pdf_options.hyperlinks,
+        config.pdf_options.page_selection,
+        config.pdf_options.section,
+        config.pdf_options.layout_config
+    );
+    push_lp_str(&mut buf, &pdf_debug);
+    push_lp_str(&mut buf, &format!("{:?}", config.pdf_options.metrics));
     buf.extend_from_slice(&(config.common_attachments.len() as u64).to_be_bytes());
     for spec in &config.common_attachments {
         push_attachment_spec_digest(&mut buf, spec);
@@ -2448,6 +2685,66 @@ mod tests {
         cfg.common_attachments[0].expected_sha256 = None;
         let d2 = super::compute_config_sha256(&run_tpl, &cfg);
         assert_ne!(d1, d2);
+
+        // Cover compute_source_content_sha256 across all CellValue & FormulaStatus variants.
+        let mut rich_table = crate::mail_merge::DataTable {
+            format: crate::mail_merge::DataSourceFormat::Xlsx,
+            version: crate::mail_merge::DataVersion::from_bytes(b"v"),
+            encoding: crate::mail_merge::SourceEncoding::Utf8Bom,
+            sheet: Some("Sheet1".to_string()),
+            headers: vec!["A".to_string(), "B".to_string()],
+            rows: vec![crate::mail_merge::DataRow {
+                row_index: 2,
+                cells: vec![
+                    crate::mail_merge::Cell {
+                        value: crate::mail_merge::CellValue::Number {
+                            raw: "12.5".to_string(),
+                        },
+                        formula: crate::mail_merge::FormulaStatus::ConfirmedValue {
+                            formula: "SUM(1,11.5)".to_string(),
+                            value: "12.5".to_string(),
+                        },
+                    },
+                    crate::mail_merge::Cell {
+                        value: crate::mail_merge::CellValue::Boolean(true),
+                        formula: crate::mail_merge::FormulaStatus::UnconfirmedFormula {
+                            formula: "TRUE()".to_string(),
+                            reason: "stale".to_string(),
+                        },
+                    },
+                    crate::mail_merge::Cell {
+                        value: crate::mail_merge::CellValue::Date {
+                            serial: Some("45458".to_string()),
+                            iso: "2024-06-15".to_string(),
+                            system: Some(crate::mail_merge::DateSystem::Excel1900),
+                        },
+                        formula: crate::mail_merge::FormulaStatus::FormulaError {
+                            formula: "1/0".to_string(),
+                            code: "#DIV/0!".to_string(),
+                        },
+                    },
+                    crate::mail_merge::Cell {
+                        value: crate::mail_merge::CellValue::Date {
+                            serial: None,
+                            iso: "2024-06-15".to_string(),
+                            system: None,
+                        },
+                        formula: crate::mail_merge::FormulaStatus::Literal,
+                    },
+                    crate::mail_merge::Cell {
+                        value: crate::mail_merge::CellValue::Error("#REF!".to_string()),
+                        formula: crate::mail_merge::FormulaStatus::Literal,
+                    },
+                    crate::mail_merge::Cell::empty(),
+                ],
+            }],
+        };
+        let s1 = super::compute_source_content_sha256(&rich_table);
+        rich_table.rows[0].cells[0].value = crate::mail_merge::CellValue::Number {
+            raw: "12.6".to_string(),
+        };
+        let s2 = super::compute_source_content_sha256(&rich_table);
+        assert_ne!(s1, s2);
 
         // Cover item_byte_size & Display for RowBindingMismatch.
         let msg = BatchError::RowBindingMismatch {
