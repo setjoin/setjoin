@@ -39,7 +39,11 @@
 //!
 //! A single attached primary display falls back to audience-only rendering
 //! ([`OutputLayout::SingleScreenAudienceOnly`]): the controller never emits a
-//! [`PresenterFrame`] for that surface.
+//! [`PresenterFrame`] for that surface, and that display is never implicitly
+//! promoted to the presenter display when a second display later attaches.
+//! Attaching a second display to a session that began on zero or one display
+//! (or after a primary change) stays shielded with presenter confirmation
+//! required until an explicit [`SlideshowController::confirm_presenter_display`].
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -448,20 +452,31 @@ impl DisplayTopology {
             }
         };
         self.ambiguous_event = !valid;
+        if valid
+            && self.session_active
+            && self.displays.len() == 2
+            && !self.presenter_confirmation_required
+            && self.confirmed_presenter != self.primary
+        {
+            // Promoting a sole audience display to dual-screen presenter
+            // requires explicit confirmation.
+            self.presenter_confirmation_required = true;
+        }
         valid
     }
 
     fn begin_session(&mut self) {
         self.session_active = true;
         self.seen_audience_displays.clear();
-        self.confirmed_presenter = if self.presenter_confirmation_required {
-            None
-        } else {
-            self.primary
-        };
-        let primary = self.primary;
+        self.confirmed_presenter =
+            if self.presenter_confirmation_required || self.displays.len() < 2 {
+                None
+            } else {
+                self.primary
+            };
+        let confirmed = self.confirmed_presenter;
         for display in &self.displays {
-            if Some(*display) != primary {
+            if Some(*display) != confirmed {
                 self.seen_audience_displays.insert(*display);
             }
         }
@@ -490,9 +505,10 @@ impl DisplayTopology {
         } else if !self.seen_audience_displays.is_empty() {
             self.presenter_confirmation_required = true;
         } else {
-            // Entering with no topology yet and attaching the first primary
-            // display is the initial single-screen fallback, not a replacement.
-            self.confirmed_presenter = Some(display);
+            // A sole primary display attached during an active session is the
+            // single-screen audience fallback, never an implicit presenter
+            // selection.
+            self.seen_audience_displays.insert(display);
         }
     }
 
@@ -567,6 +583,10 @@ impl DisplayTopology {
                 if others.next().is_some() {
                     OutputLayout::Shielded {
                         reason: ShieldReason::MultipleAudienceDisplays,
+                    }
+                } else if self.confirmed_presenter != Some(primary) {
+                    OutputLayout::Shielded {
+                        reason: ShieldReason::PrimaryDisplaySwapped,
                     }
                 } else {
                     OutputLayout::DualScreen {

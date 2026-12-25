@@ -476,7 +476,10 @@ proptest! {
                 oracle_audience_displays.clear();
                 oracle_confirmed_presenter = match &transition.layout {
                     OutputLayout::DualScreen { presenter, .. } => Some(presenter.id()),
-                    OutputLayout::SingleScreenAudienceOnly { audience } => Some(audience.id()),
+                    OutputLayout::SingleScreenAudienceOnly { audience } => {
+                        oracle_audience_displays.insert(audience.id());
+                        None
+                    }
                     OutputLayout::Shielded {
                         reason: ShieldReason::PrimaryDisplaySwapped,
                     } => None,
@@ -490,14 +493,15 @@ proptest! {
                 oracle_audience_displays.clear();
             } else if now_presenting {
                 if let OutputLayout::SingleScreenAudienceOnly { audience } = &transition.layout {
-                    if oracle_confirmed_presenter.is_none() {
-                        oracle_confirmed_presenter = Some(audience.id());
+                    if let Some(confirmed) = oracle_confirmed_presenter {
+                        prop_assert_eq!(
+                            confirmed,
+                            audience.id(),
+                            "single-screen output must stay on the confirmed primary display"
+                        );
+                    } else {
+                        oracle_audience_displays.insert(audience.id());
                     }
-                    prop_assert_eq!(
-                        oracle_confirmed_presenter,
-                        Some(audience.id()),
-                        "single-screen output must stay on the confirmed primary display"
-                    );
                 }
             }
 

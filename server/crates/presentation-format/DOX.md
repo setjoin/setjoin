@@ -194,7 +194,12 @@ read-only in the PPTX slice and are supplied by the caller.
   display reconnects as primary; the confirmed presenter and seen-audience
   sets are session-scoped, reset on clean exit, and the pre-present
   dual-screen topology on fullscreen entry is the initial confirmed
-  presenter. Only an explicit
+  presenter. A single-screen entry or a sole primary display attached during
+  an active slideshow is audience-only and is never implicitly confirmed as
+  presenter: attaching a second display later (including zero displays → one
+  projector → laptop secondary, or hot-plugging after a primary change) stays
+  shielded with zero presenter frames until explicit confirmation. Only an
+  explicit
   `SlideshowController::confirm_presenter_display(display)` call (while
   presenting, with an attached display) confirms/reassigns the private
   presenter display, rebinds it and resumes presenter output, refusing an

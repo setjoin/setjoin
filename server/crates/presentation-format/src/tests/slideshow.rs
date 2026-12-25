@@ -582,20 +582,20 @@ fn single_screen_fallback_never_renders_presenter_view_on_audience_surface() {
     let paused = controller.pause_timer().expect("pause single");
     assert!(paused.presenter_frames.is_empty());
 
-    // Attaching the projector creates dual-screen output only after shielding
-    // the old single audience display and blanking the new audience display.
+    // Attaching the projector must not promote the sole audience display to
+    // presenter: every display is shielded until explicit confirmation.
     let attached = controller.handle_display_event(DisplayEvent::DisplayAttached {
         display: A,
         primary: false,
     });
     assert_eq!(
         attached.layout,
-        OutputLayout::DualScreen {
-            presenter: PresenterDisplay::new(P),
-            audience: AudienceDisplay::new(A),
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
         }
     );
-    assert_eq!(attached.audience_frames.len(), 3);
+    assert!(attached.presenter_frames.is_empty());
+    assert_eq!(attached.audience_frames.len(), 2);
     assert_eq!(
         attached.audience_frames[0].content(),
         &AudienceContent::Blank(ShieldReason::DisplayAttached)
@@ -606,24 +606,51 @@ fn single_screen_fallback_never_renders_presenter_view_on_audience_surface() {
     );
     assert_eq!(
         attached.audience_frames[1].content(),
-        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+        &AudienceContent::Blank(ShieldReason::PrimaryDisplaySwapped)
     );
     assert_eq!(
         attached.audience_frames[1].destination(),
         AudienceDisplay::new(A)
     );
-    assert_eq!(attached.audience_frames[2].slide().expect("slide").index, 3);
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&attached.audience_frames);
+
+    let confirmed = controller
+        .confirm_presenter_display(P)
+        .expect("confirm P as presenter");
     assert_eq!(
-        attached.audience_frames[2].destination(),
+        confirmed.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(confirmed.audience_frames.len(), 2);
+    assert_eq!(
+        confirmed.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        confirmed.audience_frames[0].destination(),
         AudienceDisplay::new(A)
     );
-    assert_eq!(attached.presenter_frames.len(), 1);
     assert_eq!(
-        attached.presenter_frames[0].destination(),
+        confirmed.audience_frames[1].slide().expect("slide").index,
+        3
+    );
+    assert_eq!(
+        confirmed.audience_frames[1].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(confirmed.presenter_frames.len(), 1);
+    assert_eq!(
+        confirmed.presenter_frames[0].destination(),
         PresenterDisplay::new(P)
     );
-    assert!(format!("{:?}", attached.presenter_frames[0]).contains(CANARY));
-    assert_no_canary(&attached.audience_frames);
+    assert!(format!("{:?}", confirmed.presenter_frames[0]).contains(CANARY));
+    assert_no_canary(&confirmed.audience_frames);
 
     // Detaching the projector returns to single screen. The old presenter
     // display becomes the audience display, so it is blanked before the slide.
@@ -1523,6 +1550,137 @@ fn zero_displays_shields_until_attach_and_exit_emits_audience_blank() {
         controller.display_topology().attached_displays(),
         vec![P, A]
     );
+}
+
+#[test]
+fn p1_zero_to_one_to_two_displays_requires_presenter_confirmation() {
+    let mut controller = new_controller();
+    let enter = controller
+        .enter_fullscreen()
+        .expect("enter without displays");
+    assert_eq!(
+        enter.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::NoDisplays,
+        }
+    );
+    assert!(enter.is_empty());
+
+    // Projector A attaches during the active slideshow as sole primary. It is
+    // the single-screen audience surface, never an implicit presenter.
+    let attached_a = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: true,
+    });
+    assert_eq!(
+        attached_a.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert!(attached_a.presenter_frames.is_empty());
+    assert!(!controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&attached_a.audience_frames);
+    let next_a = controller
+        .next_slide()
+        .expect("next on sole audience display");
+    assert_eq!(next_a.audience_frames[0].slide().expect("slide").index, 3);
+    assert!(next_a.presenter_frames.is_empty());
+    assert_no_canary(&next_a.audience_frames);
+
+    // Laptop P attaches as secondary. A previously served audience output, so
+    // promotion is refused and every display is blank with no private frames.
+    let attached_p = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: false,
+    });
+    assert_eq!(
+        attached_p.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(attached_p.presenter_frames.is_empty());
+    assert_eq!(attached_p.audience_frames.len(), 2);
+    assert!(attached_p
+        .audience_frames
+        .iter()
+        .all(AudienceFrame::is_blank));
+    let destinations: Vec<DisplayId> = attached_p
+        .audience_frames
+        .iter()
+        .map(|frame| frame.destination().id())
+        .collect();
+    assert!(destinations.contains(&A));
+    assert!(destinations.contains(&P));
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&attached_p.audience_frames);
+    assert!(!format!("{attached_p:?}").contains(CANARY));
+
+    // Timer progress stays shielded with zero private frames.
+    let tick = controller.tick(Duration::from_secs(2));
+    assert!(tick.is_empty());
+
+    // Explicit confirmation of P routes private frames to P only and public
+    // audience frames to A only.
+    let confirmed = controller
+        .confirm_presenter_display(P)
+        .expect("confirm P as presenter");
+    assert_eq!(
+        confirmed.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(confirmed.presenter_frames.len(), 1);
+    assert_eq!(
+        confirmed.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+    assert_eq!(
+        confirmed.presenter_frames[0].speaker_notes().as_str(),
+        format!("{CANARY}-259")
+    );
+    assert_eq!(
+        confirmed.presenter_frames[0]
+            .next_slide_preview()
+            .map(|preview| preview.index),
+        Some(4)
+    );
+    assert_ne!(confirmed.presenter_frames[0].destination().id(), A);
+    assert!(confirmed
+        .audience_frames
+        .iter()
+        .all(|frame| frame.destination().id() == A));
+    assert!(confirmed
+        .audience_frames
+        .iter()
+        .any(|frame| frame.slide().is_some()));
+    assert_no_canary(&confirmed.audience_frames);
+    assert!(!controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+
+    let next = controller.next_slide().expect("next confirmed");
+    assert_eq!(next.presenter_frames.len(), 1);
+    assert_eq!(
+        next.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+    assert_eq!(
+        next.presenter_frames[0].speaker_notes().as_str(),
+        format!("{CANARY}-260")
+    );
+    assert!(next
+        .audience_frames
+        .iter()
+        .all(|frame| frame.destination().id() == A));
+    assert_no_canary(&next.audience_frames);
 }
 
 #[test]
