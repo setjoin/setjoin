@@ -305,9 +305,11 @@ Defined-name recursion is detected internally (never recursing without bound)
 and resolves to the native error `#VALUE!` while `RecalcReport::cycle_cells`
 reports the affected cells. Defined-name evaluation is memoized per caller
 sheet and runs under a hard per-evaluation/per-recalculation work budget;
-exceeding the budget or depth bound yields `#VALUE!` and fails closed rather
-than being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK` or `COUNTA`;
-unbounded CPU or memory work is refused.
+the budget also caps materialized value elements across range cells and cached
+name ranges, and string literals and text transforms charge work proportional
+to their length. Exceeding a budget or depth bound yields `#VALUE!` and fails
+closed rather than being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK` or
+`COUNTA`; unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
@@ -403,11 +405,13 @@ Every formula cell is a graph node whose dependencies are extracted from its
 parsed AST: single cells, cell ranges, whole-row/whole-column ranges,
 cross-sheet references and defined names expanded transitively in the caller
 sheet context. Each defined name's resolved regions and referenced names are
-memoized once per caller sheet (including over-depth and cyclic results unless
-tainted by an active caller-stack cycle), and expansion work is bounded by a
-hard budget whose exhaustion returns a deterministic `LimitExceeded` error
-rather than hanging; shared DAG-style defined names therefore expand linearly
-instead of exponentially during graph build and grid-edit seed collection.
+memoized once per caller sheet when its expansion is depth-complete and free of
+active caller-stack cycles; self-contained cycles keep only the boolean cycle
+flag and depth-truncated expansions are never cached. Expansion work is
+bounded by a hard budget whose exhaustion returns a deterministic
+`LimitExceeded` error rather than hanging; shared DAG-style defined names
+therefore expand linearly instead of exponentially during graph build and
+grid-edit seed collection.
 Reverse maps track single-cell dependencies, range containment and case-folded
 name use.
 Mutations add dirty seeds: `set_cell_value`,

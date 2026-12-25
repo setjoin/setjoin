@@ -2021,3 +2021,130 @@ fn truncated_defined_names_are_not_masked_by_error_handling_functions() {
         cached_error(&workbook, 0, address, "#VALUE!");
     }
 }
+
+#[test]
+fn deep_caller_expansion_does_not_poison_shallow_defined_name() {
+    for (deep, shallow) in [("A1", "A2"), ("Z2", "A1")] {
+        let mut workbook = Workbook::with_sheet_name("DepthCachePoison").expect("workbook");
+        workbook
+            .set_cell_value(0, a1("B1"), CellValue::Number(10.0))
+            .expect("B1");
+        workbook.set_defined_name("MyName", "B1+1").expect("MyName");
+        let deep_formula = format!("={}MyName", "-".repeat(255));
+        workbook
+            .set_formula(0, a1(deep), &deep_formula)
+            .expect("deep formula");
+        workbook
+            .set_formula(0, a1(shallow), "=MyName")
+            .expect("shallow formula");
+
+        let report = workbook.recalculate().expect("full recalc");
+        assert!(!report.has_cycles());
+        cached_error(&workbook, 0, deep, "#VALUE!");
+        cached_number(&workbook, 0, shallow, 11.0);
+
+        // The B1 -> shallow dependency edge must survive the deep expansion.
+        workbook
+            .set_cell_value(0, a1("B1"), CellValue::Number(20.0))
+            .expect("update B1");
+        let report = workbook
+            .recalculate_incremental()
+            .expect("incremental recalc");
+        assert!(!report.has_cycles());
+        cached_number(&workbook, 0, shallow, 21.0);
+        assert_eq!(
+            workbook
+                .evaluate_cell(0, a1(shallow))
+                .expect("evaluate shallow"),
+            CellValue::Number(21.0)
+        );
+    }
+}
+
+#[test]
+fn cyclic_dag_names_memoize_linearly_and_report_cycles() {
+    let build = || {
+        let mut workbook = Workbook::with_sheet_name("CyclicDagNames").expect("workbook");
+        workbook.set_defined_name("Loop", "Loop").expect("Loop");
+        for level in 0..=25 {
+            let formula = if level == 0 {
+                "Loop".to_owned()
+            } else {
+                let previous = format!("DAG_{}", level - 1);
+                format!("{previous}+{previous}")
+            };
+            workbook
+                .set_defined_name(&format!("DAG_{level}"), &formula)
+                .unwrap_or_else(|error| panic!("DAG_{level}: {error}"));
+        }
+        workbook.set_formula(0, a1("A1"), "=Loop").expect("A1");
+        workbook.set_formula(0, a1("B1"), "=DAG_25").expect("B1");
+        workbook
+    };
+    let expected_cycles = vec![
+        CellLocation {
+            sheet_index: 0,
+            address: a1("A1"),
+        },
+        CellLocation {
+            sheet_index: 0,
+            address: a1("B1"),
+        },
+    ];
+    let started = Instant::now();
+
+    let mut workbook = build();
+    let report = workbook.recalculate().expect("full cyclic DAG recalc");
+    assert_eq!(report.cycle_cells, expected_cycles);
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+    cached_error(&workbook, 0, "B1", "#VALUE!");
+
+    let mut incremental = build();
+    let report = incremental
+        .recalculate_incremental()
+        .expect("incremental cyclic DAG recalc");
+    assert_eq!(report.cycle_cells, expected_cycles);
+    cached_error(&incremental, 0, "A1", "#VALUE!");
+    cached_error(&incremental, 0, "B1", "#VALUE!");
+    assert_cells_equal(&workbook, &incremental, "cyclic DAG full vs incremental");
+
+    let mut edited = build();
+    edited.insert_rows(0, 1, 1).expect("insert row");
+    edited.delete_rows(0, 1, 1).expect("delete row");
+    let report = edited.recalculate().expect("recalc after grid edits");
+    assert_eq!(report.cycle_cells, expected_cycles);
+    cached_error(&edited, 0, "A1", "#VALUE!");
+    cached_error(&edited, 0, "B1", "#VALUE!");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cyclic DAG names must resolve linearly, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn wide_sum_range_arguments_are_bounded_by_materialized_value_cap() {
+    let mut workbook = Workbook::with_sheet_name("WideRangeCap").expect("workbook");
+    for row in 1..=100u32 {
+        for column in 1..=10u32 {
+            let address = format!("{}{}", (b'A' + (column - 1) as u8) as char, row);
+            workbook
+                .set_cell_value(0, a1(&address), CellValue::Number(1.0))
+                .expect("set cell");
+        }
+    }
+    let arguments = vec!["A1:J100"; 1001].join(",");
+    workbook
+        .set_formula(0, a1("A101"), &format!("=SUM({arguments})"))
+        .expect("wide formula");
+    let started = Instant::now();
+    let report = workbook.recalculate().expect("wide SUM recalc");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_error(&workbook, 0, "A101", "#VALUE!");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "wide SUM must fail closed quickly, took {:?}",
+        started.elapsed()
+    );
+}

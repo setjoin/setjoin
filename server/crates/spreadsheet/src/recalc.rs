@@ -482,22 +482,30 @@ impl ExpansionContext<'_> {
             let relative_max_depth = collected.max_depth.saturating_sub(program_base);
             let combined_depth_exceeded =
                 collected.depth_exceeded || relative_max_depth > MAX_FORMULA_DEPTH;
+            // A cycle that reaches an active caller outside this expansion is
+            // context-dependent. A self-contained cycle inside this expansion
+            // has no meaning for other callers' stack frames, so drop its raw
+            // stack index and keep only the boolean `name_cycle`.
+            let caller_stack_tainted = collected
+                .min_cycle_stack
+                .is_some_and(|index| index < stack_base);
+            let min_cycle_stack = if caller_stack_tainted {
+                collected.min_cycle_stack
+            } else {
+                None
+            };
             let expansion = Rc::new(NameExpansion {
                 regions: collected.regions,
                 used_names: collected.used_names,
                 name_cycle: collected.name_cycle,
-                min_cycle_stack: collected.min_cycle_stack,
+                min_cycle_stack,
                 max_depth: relative_max_depth,
                 depth_exceeded: combined_depth_exceeded,
             });
-            // A cycle that reaches an active caller outside this expansion is
-            // context-dependent; every other result (including over-depth and
-            // self/internal cycles) is deterministic and memoized so shared
-            // DAG names expand in linear work.
-            let caller_stack_tainted = expansion
-                .min_cycle_stack
-                .is_some_and(|index| index < stack_base);
-            if !caller_stack_tainted {
+            // Depth-truncated expansions stopped early and can differ across
+            // callers, so only depth-complete, self-contained expansions are
+            // memoized; caller-tainted cycles are likewise context-dependent.
+            if !combined_depth_exceeded && !caller_stack_tainted {
                 self.expansions.insert(key, Rc::clone(&expansion));
             }
             expansion

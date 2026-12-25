@@ -32,6 +32,10 @@ pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 pub(crate) const EVAL_WORK_BUDGET: usize = 4_000_000;
 /// Work budget shared by every formula evaluated in one recalculation run.
 pub(crate) const RECALC_EVAL_WORK_BUDGET: usize = 64_000_000;
+/// Hard cap on materialized `Value` elements (range cells, cached defined-name
+/// ranges and their clones) per budget, independent of work units so a small
+/// formula cannot pin gigabytes of heap while staying under the work budget.
+const MAX_EVAL_VALUE_ELEMENTS: usize = 1_000_000;
 
 const ERR_DIV0: &str = "#DIV/0!";
 const ERR_VALUE: &str = "#VALUE!";
@@ -883,11 +887,19 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 /// budget; one recalculation shares a larger budget across all formula cells.
 pub(crate) struct EvalBudget {
     remaining: usize,
+    value_elements_remaining: usize,
 }
 
 impl EvalBudget {
     pub(crate) fn new(limit: usize) -> Self {
-        Self { remaining: limit }
+        Self::with_value_limit(limit, MAX_EVAL_VALUE_ELEMENTS)
+    }
+
+    fn with_value_limit(limit: usize, value_limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            value_elements_remaining: value_limit,
+        }
     }
 
     fn charge(&mut self, units: usize) -> bool {
@@ -899,6 +911,19 @@ impl EvalBudget {
             }
             None => {
                 self.remaining = 0;
+                false
+            }
+        }
+    }
+
+    fn charge_value_elements(&mut self, elements: usize) -> bool {
+        match self.value_elements_remaining.checked_sub(elements) {
+            Some(remaining) => {
+                self.value_elements_remaining = remaining;
+                true
+            }
+            None => {
+                self.value_elements_remaining = 0;
                 false
             }
         }
@@ -928,6 +953,18 @@ impl EvalContext<'_> {
         }
         allowed
     }
+
+    fn charge_text(&mut self, text: &str) -> bool {
+        self.charge(text.len().max(1))
+    }
+
+    fn charge_range_elements(&mut self, elements: usize) -> bool {
+        let allowed = self.budget.charge_value_elements(elements);
+        if !allowed {
+            self.truncated = true;
+        }
+        allowed
+    }
 }
 
 fn value_work_units(value: &Value) -> usize {
@@ -939,6 +976,14 @@ fn value_work_units(value: &Value) -> usize {
         }),
         Value::Reference(inner) => 1usize.saturating_add(value_work_units(inner)),
         Value::Empty | Value::Number(_) | Value::Bool(_) => 1,
+    }
+}
+
+fn value_range_elements(value: &Value) -> usize {
+    match value {
+        Value::Range(items) => items.len(),
+        Value::Reference(inner) => value_range_elements(inner),
+        _ => 0,
     }
 }
 
@@ -961,7 +1006,12 @@ fn evaluate_expr(
     }
     let value = match expr {
         Expr::Number(number) => Value::Number(*number),
-        Expr::Text(text) => Value::Text(text.clone()),
+        Expr::Text(text) => {
+            if !ctx.charge_text(text) {
+                return Value::error(ERR_VALUE);
+            }
+            Value::Text(text.clone())
+        }
         Expr::Bool(flag) => Value::Bool(*flag),
         Expr::Error(literal) => Value::Error(literal.clone()),
         Expr::Missing => Value::Empty,
@@ -1023,7 +1073,7 @@ fn evaluate_expr(
             if let Some(literal) = right.error_literal() {
                 return Value::Error(literal.to_owned());
             }
-            evaluate_binary(*op, left, right)
+            evaluate_binary(*op, left, right, ctx)
         }
         Expr::Call { name, args } => evaluate_call(name, args, sheet_index, ctx, depth),
     };
@@ -1034,7 +1084,7 @@ fn evaluate_expr(
     }
 }
 
-fn evaluate_binary(op: BinaryOp, left: Value, right: Value) -> Value {
+fn evaluate_binary(op: BinaryOp, left: Value, right: Value, ctx: &mut EvalContext<'_>) -> Value {
     match op {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
             let left_number = match left.coerce_number() {
@@ -1094,6 +1144,9 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value) -> Value {
                 Ok(text) => text,
                 Err(literal) => return Value::Error(literal),
             };
+            if !ctx.charge_text(&left_text) || !ctx.charge_text(&right_text) {
+                return Value::error(ERR_VALUE);
+            }
             let mut output = left_text;
             let mut units = output.encode_utf16().count();
             if !append_within_text_limit(&mut output, &mut units, &right_text) {
@@ -1124,8 +1177,12 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value) -> Value {
 fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, depth: usize) -> Value {
     let folded = name.to_lowercase();
     let key = (sheet_index, folded.clone());
-    if let Some(cost) = ctx.name_cache.get(&key).map(value_work_units) {
-        if !ctx.charge(cost) {
+    if let Some((cost, elements)) = ctx
+        .name_cache
+        .get(&key)
+        .map(|value| (value_work_units(value), value_range_elements(value)))
+    {
+        if !ctx.charge(cost) || !ctx.charge_range_elements(elements) {
             return Value::error(ERR_VALUE);
         }
         if let Some(cached) = ctx.name_cache.get(&key) {
@@ -1148,7 +1205,11 @@ fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, dept
     let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
     ctx.name_stack.pop();
     if !ctx.truncated && ctx.cycle_hits == hits_before && !contains_cycle_error(&value) {
-        ctx.name_cache.insert(key, value.clone());
+        // Cloning a range into the cache materializes another full copy, so
+        // charge its elements and refuse oversized entries fail-closed.
+        if ctx.charge_range_elements(value_range_elements(&value)) {
+            ctx.name_cache.insert(key, value.clone());
+        }
     }
     value
 }
@@ -1212,6 +1273,9 @@ fn evaluate_reference(
             let Ok(address) = CellAddr::new(*row_index, *column) else {
                 continue;
             };
+            if !ctx.charge_range_elements(1) {
+                return Value::error(ERR_VALUE);
+            }
             let value = read_cell_value(workbook, overlay, target_sheet, address);
             let cost = value_work_units(&value);
             if !ctx.charge(cost) {
@@ -1366,6 +1430,7 @@ fn evaluate_call(
         _ => {}
     }
     let mut evaluated = Vec::with_capacity(args.len());
+    let mut saw_cycle = false;
     for argument in args {
         if ctx.truncated {
             return Value::error(ERR_VALUE);
@@ -1374,12 +1439,18 @@ fn evaluate_call(
         if ctx.truncated {
             return Value::error(ERR_VALUE);
         }
+        if contains_cycle_error(&value) {
+            saw_cycle = true;
+        }
         evaluated.push(value);
     }
-    evaluate_function(&upper, evaluated)
+    if saw_cycle {
+        return Value::error(ERR_CYCLE);
+    }
+    evaluate_function(&upper, evaluated, ctx)
 }
 
-fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
+fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
     match name {
         "SUM" => {
             let mut total = 0.0;
@@ -1540,7 +1611,7 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
             let Some(exponent) = iter.next() else {
                 return Value::error(ERR_VALUE);
             };
-            evaluate_binary(BinaryOp::Power, base, exponent)
+            evaluate_binary(BinaryOp::Power, base, exponent, ctx)
         }
         "MOD" => {
             if args.len() != 2 {
@@ -1609,6 +1680,9 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
                     Ok(text) => text,
                     Err(value) => return value,
                 };
+                if !ctx.charge_text(&text) {
+                    return Value::error(ERR_VALUE);
+                }
                 if !append_within_text_limit(&mut output, &mut units, &text) {
                     return Value::error(ERR_VALUE);
                 }
@@ -1623,7 +1697,12 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
                 return Value::error(ERR_VALUE);
             };
             match value.coerce_text() {
-                Ok(text) => Value::Number(text.chars().count() as f64),
+                Ok(text) => {
+                    if !ctx.charge_text(&text) {
+                        return Value::error(ERR_VALUE);
+                    }
+                    Value::Number(text.chars().count() as f64)
+                }
                 Err(literal) => Value::Error(literal),
             }
         }
@@ -1636,11 +1715,17 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
             };
             match value.coerce_text() {
                 Ok(text) => {
+                    if !ctx.charge_text(&text) {
+                        return Value::error(ERR_VALUE);
+                    }
                     let converted = match name {
                         "UPPER" => text.to_uppercase(),
                         "LOWER" => text.to_lowercase(),
                         _ => text.split_whitespace().collect::<Vec<_>>().join(" "),
                     };
+                    if !ctx.charge_text(&converted) {
+                        return Value::error(ERR_VALUE);
+                    }
                     if converted.encode_utf16().count() > MAX_TEXT_UNITS {
                         Value::error(ERR_VALUE)
                     } else {
@@ -1665,6 +1750,9 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
                 Ok(text) => text,
                 Err(literal) => return Value::Error(literal),
             };
+            if !ctx.charge_text(&text) {
+                return Value::error(ERR_VALUE);
+            }
             let count = match count_value.coerce_number() {
                 Ok(number) => number.trunc(),
                 Err(literal) => return Value::Error(literal),
@@ -1702,6 +1790,9 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
                 Ok(text) => text,
                 Err(literal) => return Value::Error(literal),
             };
+            if !ctx.charge_text(&text) {
+                return Value::error(ERR_VALUE);
+            }
             let start = match start_value.coerce_number() {
                 Ok(number) => number.trunc(),
                 Err(literal) => return Value::Error(literal),
@@ -2407,6 +2498,174 @@ mod tests {
                 CellValue::Error("#VALUE!".to_owned()),
                 "{formula}"
             );
+        }
+    }
+
+    #[test]
+    fn cycle_errors_are_not_masked_by_unknown_or_malformed_calls() {
+        let definitions = vec![("Loop".to_owned(), "Loop".to_owned())];
+        let workbook = workbook();
+        for formula in [
+            "IFERROR(UNKNOWN(Loop),10)",
+            "IFERROR(ABS(Loop,1),10)",
+            "IFERROR(SUM(1/0,Loop),10)",
+            "IFERROR(CONCAT(Loop,\"x\"),10)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_ranges_respect_the_materialized_value_element_limit() {
+        let mut workbook = Workbook::with_sheet_name("ValueLimit").expect("workbook");
+        for row in 1..=4u32 {
+            workbook
+                .set_cell_value(0, addr(&format!("A{row}")), CellValue::Number(1.0))
+                .expect("set cell");
+        }
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+
+        let wide = parse_formula("SUM(A1:A4,A1:A4,A1:A4)").expect("wide formula");
+        let mut capped = EvalBudget::with_value_limit(100_000, 8);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(&wide, 0, &workbook, &names, &overlay, &mut capped,),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(capped.value_elements_remaining, 0);
+
+        let mut enough = EvalBudget::with_value_limit(100_000, 12);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(&wide, 0, &workbook, &names, &overlay, &mut enough,),
+            CellValue::Number(12.0)
+        );
+
+        let name_definitions = vec![("Big".to_owned(), "A1:A4".to_owned())];
+        let named = parse_defined_name_expressions(&name_definitions);
+        let formula = parse_formula("SUM(Big)").expect("named range formula");
+        let mut exact = EvalBudget::with_value_limit(100_000, 8);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula, 0, &workbook, &named, &overlay, &mut exact,
+            ),
+            CellValue::Number(4.0)
+        );
+        let mut cache_capped = EvalBudget::with_value_limit(100_000, 4);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &named,
+                &overlay,
+                &mut cache_capped,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(cache_capped.value_elements_remaining, 0);
+    }
+
+    #[test]
+    fn string_literals_and_transforms_charge_the_work_budget() {
+        let mut workbook = Workbook::with_sheet_name("StringBudget").expect("workbook");
+        let long_text = "x".repeat(4000);
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Text(long_text.clone()))
+            .expect("A1");
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+
+        let literal = parse_formula(&format!("\"{}\"", "x".repeat(4000))).expect("literal");
+        let mut literal_budget = EvalBudget::new(1000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &literal,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut literal_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(literal_budget.remaining, 0);
+
+        let nested_right = format!(
+            "{}RIGHT(\"{}\",4000){}",
+            "RIGHT(".repeat(8),
+            "x".repeat(4000),
+            ",4000)".repeat(8)
+        );
+        let nested_right = parse_formula(&nested_right).expect("nested RIGHT");
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &nested_right,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut EvalBudget::new(10_000),
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        let mut unconstrained = EvalBudget::new(EVAL_WORK_BUDGET);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &nested_right,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut unconstrained,
+            ),
+            CellValue::Text(long_text.clone())
+        );
+
+        let nested_upper = parse_formula("UPPER(UPPER(UPPER(A1)))").expect("nested UPPER");
+        let mut upper_budget = EvalBudget::new(8000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &nested_upper,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut upper_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(upper_budget.remaining, 0);
+
+        for formula in [
+            "LEN(A1)",
+            "LEFT(A1,10)",
+            "RIGHT(A1,10)",
+            "MID(A1,2,10)",
+            "TRIM(A1)",
+            "LOWER(A1)",
+            "A1&\"x\"",
+            "CONCAT(A1)",
+            "CONCATENATE(A1)",
+        ] {
+            let parsed = parse_formula(formula).expect("string formula");
+            let mut budget = EvalBudget::new(6000);
+            assert_eq!(
+                evaluate_to_cell_value_with_budget(
+                    &parsed,
+                    0,
+                    &workbook,
+                    &names,
+                    &overlay,
+                    &mut budget,
+                ),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+            assert_eq!(budget.remaining, 0, "{formula}");
         }
     }
 }
