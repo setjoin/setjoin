@@ -48,6 +48,7 @@ use crate::Document;
 
 const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MAX_FILENAME_BYTES: usize = 255;
+const MAX_CONTENT_TYPE_BYTES: usize = 255;
 
 /// Default bounded output limits for one per-recipient generation batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +220,9 @@ pub struct MailMergeDraft {
     pub template_sha256: String,
     /// SHA-256 version of the source CSV/XLSX table.
     pub data_source_sha256: String,
+    /// SHA-256 content digest of the parsed [`DataTable`] at generation time
+    /// (immutable across user edits).
+    pub source_content_sha256: String,
     /// SHA-256 manifest digest of the batch configuration that created this
     /// draft (immutable across user edits).
     pub config_sha256: String,
@@ -244,6 +248,7 @@ impl MailMergeDraft {
         push_lp_str(&mut buf, &self.body_text);
         push_lp_str(&mut buf, &self.template_sha256);
         push_lp_str(&mut buf, &self.data_source_sha256);
+        push_lp_str(&mut buf, &self.source_content_sha256);
         push_lp_str(&mut buf, &self.config_sha256);
         buf.extend_from_slice(&(self.row_index as u64).to_be_bytes());
         buf.extend_from_slice(&self.draft_version.to_be_bytes());
@@ -474,6 +479,13 @@ pub struct MailMergeBatchResult {
     /// `row_index`, `recipient_email`, `docx.sha256`, `pdf.sha256`) used to
     /// detect cross-row swaps on retry without blocking user draft edits.
     pub artifact_digests: BTreeMap<usize, String>,
+    /// Deterministic seal over `(template_sha256, data_source_sha256,
+    /// source_content_sha256, config_sha256)` and every row's immutable
+    /// generation facts `(row_index, status, attempt, has_item,
+    /// recipient_email, docx_sha256, pdf_sha256)`. Intentionally excludes
+    /// mutable draft fields so [`apply_user_draft_edit`] between
+    /// [`generate_batch`] and [`retry_failed_rows`] succeeds cleanly.
+    pub batch_state_sha256: String,
     /// Results in source row order (one entry per row; zero duplicates).
     pub rows: Vec<BatchRowResult>,
     /// Summed byte size of all generated/preserved artifacts and draft text.
@@ -765,13 +777,15 @@ pub fn generate_batch(
     config: &BatchGenerationConfig,
     existing_drafts: &BTreeMap<usize, MailMergeDraft>,
 ) -> Result<MailMergeBatchResult, BatchError> {
-    let subject_parts = validate_batch_inputs(template, table, config)?;
-    let source_content_sha256 = compute_source_content_sha256(table);
-    if config.expected_source_content_sha256 != source_content_sha256 {
-        return Err(BatchError::DataSourceVersionDrift {
-            expected: config.expected_source_content_sha256.clone(),
-            actual: source_content_sha256,
-        });
+    let (subject_parts, source_content_sha256) = validate_batch_inputs(template, table, config)?;
+    let table_row_ids: BTreeSet<usize> = table.rows.iter().map(|r| r.row_index).collect();
+    for key in existing_drafts.keys() {
+        if !table_row_ids.contains(key) {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: *key,
+                detail: "existing draft key is absent from data table".to_string(),
+            });
+        }
     }
     let config_sha256 = compute_config_sha256(template, config);
     let previews = config.body_mapping.preview_batch(table);
@@ -806,6 +820,15 @@ pub fn generate_batch(
                         "existing draft data_source_sha256 mismatch: expected {}, got {}",
                         table.version.as_str(),
                         existing.data_source_sha256
+                    ),
+                });
+            }
+            if existing.source_content_sha256 != source_content_sha256 {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: row.row_index,
+                    detail: format!(
+                        "existing draft source_content_sha256 mismatch: expected {source_content_sha256}, got {}",
+                        existing.source_content_sha256
                     ),
                 });
             }
@@ -866,6 +889,7 @@ pub fn generate_batch(
             template,
             table,
             config,
+            &source_content_sha256,
             &config_sha256,
             &subject_parts,
             row,
@@ -880,12 +904,20 @@ pub fn generate_batch(
         rows.push(row_result);
     }
 
+    let batch_state_sha256 = compute_batch_state_sha256(
+        &template.template_sha256,
+        table.version.as_str(),
+        &source_content_sha256,
+        &config_sha256,
+        &rows,
+    );
     Ok(MailMergeBatchResult {
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
         source_content_sha256,
         config_sha256,
         artifact_digests,
+        batch_state_sha256,
         rows,
         total_output_bytes,
     })
@@ -916,14 +948,13 @@ pub fn retry_failed_rows(
             actual: table.version.as_str().to_string(),
         });
     }
-    let source_content_sha256 = compute_source_content_sha256(table);
+    let (subject_parts, source_content_sha256) = validate_batch_inputs(template, table, config)?;
     if previous.source_content_sha256 != source_content_sha256 {
         return Err(BatchError::DataSourceVersionDrift {
             expected: previous.source_content_sha256.clone(),
             actual: source_content_sha256,
         });
     }
-    let subject_parts = validate_batch_inputs(template, table, config)?;
     let config_sha256 = compute_config_sha256(template, config);
     if previous.config_sha256 != config_sha256 {
         return Err(BatchError::ConfigDrift {
@@ -931,7 +962,6 @@ pub fn retry_failed_rows(
             actual: config_sha256,
         });
     }
-
     let table_by_row: BTreeMap<usize, &crate::mail_merge::DataRow> =
         table.rows.iter().map(|row| (row.row_index, row)).collect();
 
@@ -956,6 +986,20 @@ pub fn retry_failed_rows(
                 detail: "table row is absent from previous batch".to_string(),
             });
         }
+    }
+
+    let expected_batch_state = compute_batch_state_sha256(
+        &previous.template_sha256,
+        &previous.data_source_sha256,
+        &previous.source_content_sha256,
+        &previous.config_sha256,
+        &previous.rows,
+    );
+    if previous.batch_state_sha256 != expected_batch_state {
+        return Err(BatchError::RowBindingMismatch {
+            row_index: 0,
+            detail: "previous batch state integrity digest mismatch".to_string(),
+        });
     }
 
     let previews = config.body_mapping.preview_batch(table);
@@ -1031,6 +1075,7 @@ pub fn retry_failed_rows(
                 item,
                 &template.template_sha256,
                 table.version.as_str(),
+                &source_content_sha256,
                 &config_sha256,
                 prev.row_index,
                 table,
@@ -1120,6 +1165,7 @@ pub fn retry_failed_rows(
                     template,
                     table,
                     config,
+                    &source_content_sha256,
                     &config_sha256,
                     &subject_parts,
                     row,
@@ -1136,12 +1182,20 @@ pub fn retry_failed_rows(
         }
     }
 
+    let batch_state_sha256 = compute_batch_state_sha256(
+        &template.template_sha256,
+        table.version.as_str(),
+        &source_content_sha256,
+        &config_sha256,
+        &rows,
+    );
     Ok(MailMergeBatchResult {
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
         source_content_sha256,
         config_sha256,
         artifact_digests,
+        batch_state_sha256,
         rows,
         total_output_bytes,
     })
@@ -1151,7 +1205,7 @@ fn validate_batch_inputs(
     template: &MailMergeTemplate,
     table: &DataTable,
     config: &BatchGenerationConfig,
-) -> Result<Vec<TemplatePart>, BatchError> {
+) -> Result<(Vec<TemplatePart>, String), BatchError> {
     if !matches!(config.pdf_options.markup_mode, PdfMarkupMode::CleanCopy) {
         return Err(BatchConfigError::MarkupModeNotAllowed.into());
     }
@@ -1187,7 +1241,14 @@ fn validate_batch_inputs(
     }
     let subject_parts =
         parse_template(&config.subject_template).map_err(BatchConfigError::MalformedTemplate)?;
-    Ok(subject_parts)
+    let source_content_sha256 = compute_source_content_sha256(table);
+    if config.expected_source_content_sha256 != source_content_sha256 {
+        return Err(BatchError::DataSourceVersionDrift {
+            expected: config.expected_source_content_sha256.clone(),
+            actual: source_content_sha256,
+        });
+    }
+    Ok((subject_parts, source_content_sha256))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1195,6 +1256,7 @@ fn generate_single_row(
     template: &MailMergeTemplate,
     table: &DataTable,
     config: &BatchGenerationConfig,
+    source_content_sha256: &str,
     config_sha256: &str,
     subject_parts: &[TemplatePart],
     row: &crate::mail_merge::DataRow,
@@ -1379,6 +1441,7 @@ fn generate_single_row(
         attachments,
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
+        source_content_sha256: source_content_sha256.to_string(),
         config_sha256: config_sha256.to_string(),
         row_index: row.row_index,
         draft_version: 1,
@@ -1737,6 +1800,7 @@ fn verify_item_binding(
     item: &GeneratedRecipientItem,
     expected_template_sha256: &str,
     expected_data_source_sha256: &str,
+    expected_source_content_sha256: &str,
     expected_config_sha256: &str,
     expected_row_index: usize,
     table: &DataTable,
@@ -1837,6 +1901,15 @@ fn verify_item_binding(
         expected_data_source_sha256,
         expected_row_index,
     )?;
+    if item.draft.source_content_sha256 != expected_source_content_sha256 {
+        return Err(BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: format!(
+                "preserved draft source_content_sha256 mismatch: expected {expected_source_content_sha256}, got {}",
+                item.draft.source_content_sha256
+            ),
+        });
+    }
     if item.draft.config_sha256 != expected_config_sha256 {
         return Err(BatchError::RowBindingMismatch {
             row_index: item.row_index,
@@ -2051,13 +2124,54 @@ fn push_attachment_spec_digest(buf: &mut Vec<u8>, spec: &MailMergeAttachmentSpec
     }
 }
 
+fn compute_batch_state_sha256(
+    template_sha256: &str,
+    data_source_sha256: &str,
+    source_content_sha256: &str,
+    config_sha256: &str,
+    rows: &[BatchRowResult],
+) -> String {
+    let mut buf = Vec::new();
+    push_lp_str(&mut buf, template_sha256);
+    push_lp_str(&mut buf, data_source_sha256);
+    push_lp_str(&mut buf, source_content_sha256);
+    push_lp_str(&mut buf, config_sha256);
+    buf.extend_from_slice(&(rows.len() as u64).to_be_bytes());
+    for row in rows {
+        buf.extend_from_slice(&(row.row_index as u64).to_be_bytes());
+        let status_tag: u8 = match row.status {
+            BatchRowStatus::Generated => 1,
+            BatchRowStatus::Failed => 2,
+            BatchRowStatus::SkippedUserModified => 3,
+            BatchRowStatus::SkippedAlreadySucceeded => 4,
+        };
+        buf.push(status_tag);
+        buf.extend_from_slice(&row.attempt.to_be_bytes());
+        match &row.item {
+            Some(item) => {
+                buf.push(1);
+                push_lp_str(&mut buf, &item.recipient_email);
+                push_lp_str(&mut buf, &item.docx.sha256);
+                push_lp_str(&mut buf, &item.pdf.sha256);
+            }
+            None => buf.push(0),
+        }
+    }
+    sha256_hex(&buf)
+}
+
 fn item_byte_size(item: &GeneratedRecipientItem) -> usize {
+    let attachment_meta_bytes = item.draft.attachments.iter().fold(0usize, |acc, att| {
+        acc.saturating_add(att.filename.len())
+            .saturating_add(att.content_type.len())
+    });
     item.docx
         .bytes
         .len()
         .saturating_add(item.pdf.bytes.len())
         .saturating_add(item.draft.subject.len())
         .saturating_add(item.draft.body_text.len())
+        .saturating_add(attachment_meta_bytes)
 }
 
 fn build_minimal_docx(
@@ -2281,9 +2395,24 @@ fn validate_attachment_filename(filename: &str) -> Result<(), BatchConfigError> 
 }
 
 fn validate_content_type(content_type: &str) -> Result<(), BatchConfigError> {
+    let is_token = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+'
+                    )
+            })
+    };
+    let valid_mime = content_type
+        .split_once('/')
+        .is_some_and(|(main, sub)| !sub.contains('/') && is_token(main) && is_token(sub));
     if content_type.is_empty()
+        || content_type.len() > MAX_CONTENT_TYPE_BYTES
         || content_type != content_type.trim()
         || content_type.chars().any(char::is_control)
+        || !valid_mime
     {
         return Err(BatchConfigError::InvalidAttachment(format!(
             "invalid attachment content_type {content_type:?}"
@@ -2353,6 +2482,9 @@ mod tests {
         assert!(validate_content_type("application/pdf").is_ok());
         assert!(validate_content_type("").is_err());
         assert!(validate_content_type("text/plain\r\n").is_err());
+        assert!(validate_content_type("not-a-mime").is_err());
+        assert!(validate_content_type("text/plain/extra").is_err());
+        assert!(validate_content_type(&format!("text/{}", "a".repeat(255))).is_err());
         let good_hex = sha256_hex(b"ok");
         assert!(validate_sha256_hex(&good_hex, "digest").is_ok());
         assert!(validate_sha256_hex("BAD", "digest").is_err());
@@ -2461,6 +2593,7 @@ mod tests {
             attachments: vec![att.clone()],
             template_sha256: sha256_hex(b"tpl"),
             data_source_sha256: sha256_hex(b"data"),
+            source_content_sha256: sha256_hex(b"src"),
             config_sha256: sha256_hex(b"cfg"),
             row_index: 2,
             draft_version: 1,
@@ -2566,6 +2699,7 @@ mod tests {
             attachments: Vec::new(),
             template_sha256: sha256_hex(b"t"),
             data_source_sha256: sha256_hex(b"d"),
+            source_content_sha256: sha256_hex(b"s"),
             config_sha256: sha256_hex(b"c"),
             row_index: 2,
             draft_version: 1,
@@ -2669,11 +2803,13 @@ mod tests {
         let previews = mapping.preview_batch(&table);
         let subj_parts = crate::mail_merge::preview::parse_template("Subj {{n}}").expect("subj");
         let mut cfg = super::BatchGenerationConfig::new("Subj {{n}}", mapping.clone());
+        cfg.expected_source_content_sha256 = super::compute_data_table_content_sha256(&table);
         cfg.limits.max_total_batch_bytes = 10;
         let res_full = super::generate_single_row(
             &tpl,
             &table,
             &cfg,
+            &cfg.expected_source_content_sha256,
             "cfg",
             &subj_parts,
             &table.rows[0],
@@ -2691,6 +2827,7 @@ mod tests {
             &tpl,
             &table,
             &cfg,
+            &cfg.expected_source_content_sha256,
             "cfg",
             &subj_parts,
             &table.rows[0],
@@ -2707,6 +2844,7 @@ mod tests {
             &tpl,
             &table,
             &cfg,
+            &cfg.expected_source_content_sha256,
             "cfg",
             &subj_parts,
             &table.rows[0],
@@ -2823,5 +2961,163 @@ mod tests {
         }
         .to_string();
         assert!(msg.contains("7"));
+    }
+
+    #[test]
+    fn verify_item_binding_and_retry_invariant_branches() {
+        let table = crate::mail_merge::parse_csv(
+            b"email,N\nalice@example.com,Alice\n",
+            &crate::mail_merge::CsvOptions::with_encoding(crate::mail_merge::SourceEncoding::Utf8),
+        )
+        .expect("csv");
+        let mapping = MergeMapping::new(
+            "Hi {{n}}",
+            "email",
+            vec![crate::mail_merge::FieldMapping::new("n", "N", true)],
+        )
+        .expect("mapping");
+        let tpl_bytes = build_minimal_docx(
+            &["Hi {{n}}".to_string()],
+            crate::Limits::default().max_document_xml_bytes,
+        )
+        .expect("docx");
+        let tpl = MailMergeTemplate::from_docx_bytes(&tpl_bytes).expect("tpl");
+        let mut cfg = super::BatchGenerationConfig::new("Subj {{n}}", mapping.clone());
+        cfg.expected_source_content_sha256 = super::compute_data_table_content_sha256(&table);
+
+        let batch = super::generate_batch(&tpl, &table, &cfg, &std::collections::BTreeMap::new())
+            .expect("batch");
+        let base_item = batch.rows[0].item.as_ref().expect("item").clone();
+        let preview = match &mapping.preview_batch(&table)[0] {
+            crate::mail_merge::PreviewOutcome::Preview(p) => p.clone(),
+            _ => panic!("expected preview"),
+        };
+        let subj_parts = crate::mail_merge::preview::parse_template("Subj {{n}}").expect("subj");
+        let src_sha = batch.source_content_sha256.as_str();
+        let cfg_sha = batch.config_sha256.as_str();
+        let digest = batch
+            .artifact_digests
+            .get(&base_item.row_index)
+            .map(String::as_str);
+
+        let check = |item: &super::GeneratedRecipientItem,
+                     tbl: &crate::mail_merge::DataTable,
+                     row: &crate::mail_merge::DataRow,
+                     dig: Option<&str>| {
+            super::verify_item_binding(
+                item,
+                tpl.template_sha256(),
+                tbl.version.as_str(),
+                src_sha,
+                cfg_sha,
+                base_item.row_index,
+                tbl,
+                row,
+                &cfg,
+                &subj_parts,
+                &preview,
+                dig,
+            )
+        };
+        assert!(check(&base_item, &table, &table.rows[0], digest).is_ok());
+
+        let mut bad_email_pair = base_item.clone();
+        bad_email_pair.recipient_email = "other@example.com".to_string();
+        assert!(check(&bad_email_pair, &table, &table.rows[0], digest).is_err());
+
+        let mut bad_row_email = base_item.clone();
+        bad_row_email.recipient_email = "other@example.com".to_string();
+        bad_row_email.draft.recipient_email = "other@example.com".to_string();
+        assert!(check(&bad_row_email, &table, &table.rows[0], digest).is_err());
+
+        let mut no_email_col = table.clone();
+        no_email_col.headers[0] = "Other".to_string();
+        assert!(check(&base_item, &no_email_col, &no_email_col.rows[0], digest).is_err());
+
+        let mut no_email_cell = table.clone();
+        no_email_cell.rows[0].cells[0] = crate::mail_merge::Cell::empty();
+        assert!(check(&base_item, &no_email_cell, &no_email_cell.rows[0], digest).is_err());
+
+        let mut bad_docx = base_item.clone();
+        bad_docx.docx.sha256 = "0".repeat(64);
+        assert!(check(&bad_docx, &table, &table.rows[0], digest).is_err());
+
+        let mut bad_pdf = base_item.clone();
+        bad_pdf.pdf.sha256 = "0".repeat(64);
+        assert!(check(&bad_pdf, &table, &table.rows[0], digest).is_err());
+
+        assert!(check(&base_item, &table, &table.rows[0], None).is_err());
+
+        let mut bad_att = base_item.clone();
+        bad_att.draft.attachments.push(MailMergeAttachment {
+            filename: "../bad".to_string(),
+            content_type: "text/plain".to_string(),
+            byte_len: 1,
+            sha256: sha256_hex(b"x"),
+        });
+        assert!(check(&bad_att, &table, &table.rows[0], digest).is_err());
+
+        let mut bad_src = base_item.clone();
+        bad_src.draft.source_content_sha256 = "0".repeat(64);
+        bad_src.draft.content_sha256 = bad_src.draft.compute_content_sha256();
+        assert!(check(&bad_src, &table, &table.rows[0], digest).is_err());
+
+        let mut bad_subj = base_item.clone();
+        bad_subj.draft.subject = "WRONG".to_string();
+        bad_subj.draft.content_sha256 = bad_subj.draft.compute_content_sha256();
+        assert!(check(&bad_subj, &table, &table.rows[0], digest).is_err());
+
+        let mut bad_body = base_item.clone();
+        bad_body.draft.body_text = "WRONG".to_string();
+        bad_body.draft.content_sha256 = bad_body.draft.compute_content_sha256();
+        assert!(check(&bad_body, &table, &table.rows[0], digest).is_err());
+
+        // Exercise resealed retry_failed_rows invariant checks (failed w/ item, failed w/ digest,
+        // succeeded w/o item, skipped w/o item w/ digest).
+        let mut failed_item = batch.clone();
+        failed_item.rows[0].status = super::BatchRowStatus::Failed;
+        failed_item.batch_state_sha256 = super::compute_batch_state_sha256(
+            &failed_item.template_sha256,
+            &failed_item.data_source_sha256,
+            &failed_item.source_content_sha256,
+            &failed_item.config_sha256,
+            &failed_item.rows,
+        );
+        assert!(super::retry_failed_rows(&failed_item, &tpl, &table, &cfg).is_err());
+
+        let mut failed_dig = batch.clone();
+        failed_dig.rows[0].status = super::BatchRowStatus::Failed;
+        failed_dig.rows[0].item = None;
+        failed_dig.batch_state_sha256 = super::compute_batch_state_sha256(
+            &failed_dig.template_sha256,
+            &failed_dig.data_source_sha256,
+            &failed_dig.source_content_sha256,
+            &failed_dig.config_sha256,
+            &failed_dig.rows,
+        );
+        assert!(super::retry_failed_rows(&failed_dig, &tpl, &table, &cfg).is_err());
+
+        let mut succ_none = batch.clone();
+        succ_none.rows[0].item = None;
+        succ_none.batch_state_sha256 = super::compute_batch_state_sha256(
+            &succ_none.template_sha256,
+            &succ_none.data_source_sha256,
+            &succ_none.source_content_sha256,
+            &succ_none.config_sha256,
+            &succ_none.rows,
+        );
+        assert!(super::retry_failed_rows(&succ_none, &tpl, &table, &cfg).is_err());
+
+        let mut skip_dig = batch.clone();
+        skip_dig.rows[0].status = super::BatchRowStatus::SkippedUserModified;
+        skip_dig.rows[0].item = None;
+        skip_dig.batch_state_sha256 = super::compute_batch_state_sha256(
+            &skip_dig.template_sha256,
+            &skip_dig.data_source_sha256,
+            &skip_dig.source_content_sha256,
+            &skip_dig.config_sha256,
+            &skip_dig.rows,
+        );
+        assert!(super::retry_failed_rows(&skip_dig, &tpl, &table, &cfg).is_err());
     }
 }

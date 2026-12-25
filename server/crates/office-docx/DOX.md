@@ -693,8 +693,15 @@ refusal.
   `content_sha256` tamper protection (`SkippedUserModified`, verifying
   row/template/source/config/recipient binding on `existing_drafts` in
   `generate_batch`). `BatchGenerationConfig::expected_source_content_sha256`
-  (via `compute_data_table_content_sha256`) pins in-memory table contents on
-  initial `generate_batch` as well. B09's bounded `preview_batch`
+  (via `compute_data_table_content_sha256`) pins in-memory table contents in
+  both `generate_batch` and `retry_failed_rows`, and
+  `MailMergeBatchResult::batch_state_sha256` seals immutable per-row
+  generation state (`row_index`, `status`, `attempt`, `has_item`,
+  `recipient_email`, `docx.sha256`, `pdf.sha256`) while excluding mutable
+  draft edits so `apply_user_draft_edit` between generate and retry passes.
+  In-process callers holding `&mut` ownership of these structs are a trusted
+  boundary; runtime persistence owns cryptographic authentication (HMAC/DB
+  integrity). B09's bounded `preview_batch`
   (`MAX_RENDERED_ROW_BYTES = 512 KiB/row`) runs before B10's per-row/cumulative
   DOCX/PDF artifact budget checks; B10's `render_single_pass` pre-computes
   subject/DOCX/Review expanded lengths with `checked_add` against per-row,

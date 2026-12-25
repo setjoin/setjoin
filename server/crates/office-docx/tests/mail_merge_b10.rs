@@ -467,17 +467,31 @@ carol@example.com,Carol,INV-3,2024-06-15,ok\n";
     let probe = generate_batch(&template, &table, &cfg, &BTreeMap::new()).expect("probe");
     let alice_size = {
         let item = probe.rows[0].item.as_ref().unwrap();
+        let att_meta: usize = item
+            .draft
+            .attachments
+            .iter()
+            .map(|a| a.filename.len() + a.content_type.len())
+            .sum();
         item.docx.bytes.len()
             + item.pdf.bytes.len()
             + item.draft.subject.len()
             + item.draft.body_text.len()
+            + att_meta
     };
     let bob_size = {
         let item = probe.rows[1].item.as_ref().unwrap();
+        let att_meta: usize = item
+            .draft
+            .attachments
+            .iter()
+            .map(|a| a.filename.len() + a.content_type.len())
+            .sum();
         item.docx.bytes.len()
             + item.pdf.bytes.len()
             + item.draft.subject.len()
             + item.draft.body_text.len()
+            + att_meta
     };
     assert!(bob_size > alice_size, "Bob row must exceed Alice row size");
     cfg.limits.max_artifact_bytes_per_row = bob_size - 1;
@@ -961,7 +975,8 @@ bob@example.com,Bob,INV-2,2024-06-15,dup\n";
         Err(BatchError::RowBindingMismatch { .. })
     ));
 
-    // SkippedUserModified without item but WITH existing artifact_digests entry fails closed.
+    // Flipping status from Generated -> SkippedUserModified without matching batch_state_sha256
+    // fails closed immediately (cannot spoof row state across retries).
     let mut skipped_contradictory = batch.clone();
     skipped_contradictory.rows[0].status = BatchRowStatus::SkippedUserModified;
     skipped_contradictory.rows[0].item = None;
@@ -970,16 +985,15 @@ bob@example.com,Bob,INV-2,2024-06-15,dup\n";
         Err(BatchError::RowBindingMismatch { .. })
     ));
 
-    // SkippedUserModified without item AND without artifact_digests entry stays skipped.
+    // Also removing artifact_digests still fails closed because batch_state_sha256 is sealed.
     let mut skipped_prev = skipped_contradictory;
     skipped_prev
         .artifact_digests
         .remove(&skipped_prev.rows[0].row_index);
-    let retried = retry_failed_rows(&skipped_prev, &template, &table, &cfg).expect("retry");
-    assert_eq!(retried.rows[0].status, BatchRowStatus::SkippedUserModified);
-    assert!(retried.rows[0].item.is_none());
-    assert_eq!(retried.rows[1].status, BatchRowStatus::Failed);
-    assert_eq!(retried.rows[1].attempt, 2);
+    assert!(matches!(
+        retry_failed_rows(&skipped_prev, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
 
     // Review template with a static paragraph + quoted CSV CRLF normalization parity.
     let review = ReviewDocument::from_paragraphs(["Static heading.", "Hello {{name}}."])
@@ -1323,4 +1337,104 @@ bob@example.com,Bob,INV-2,2024-06-15,missing_ref\n";
         retry_failed_rows(&bad_retry_batch, &template, &table, &cfg),
         Err(BatchError::RowBindingMismatch { .. })
     ));
+}
+
+#[test]
+fn v5_batch_state_seal_draft_source_content_and_orphan_keys() {
+    let tpl_bytes = sample_template_docx();
+    let template = MailMergeTemplate::from_docx_bytes(&tpl_bytes).expect("tpl");
+    let csv = b"email,Name,Invoice,Date,Attachment\n\
+alice@example.com,Alice,INV-1,2024-06-15,ok\n\
+bob@example.com,Bob,INV-2,2024-06-15,missing_ref\n";
+    let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
+    let mut cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
+    cfg.attachment_column = Some("Attachment".to_string());
+    cfg.attachment_catalog.insert(
+        "ok".to_string(),
+        MailMergeAttachmentSpec::from_bytes("ok.txt", "text/plain", b"ok".to_vec()),
+    );
+
+    // 1. retry_failed_rows enforces caller expected_source_content_sha256 pin too.
+    let mut batch = generate_batch(&template, &table, &cfg, &BTreeMap::new()).expect("batch");
+    let mut bad_pin_cfg = cfg.clone();
+    bad_pin_cfg.expected_source_content_sha256 = "0".repeat(64);
+    assert!(matches!(
+        retry_failed_rows(&batch, &template, &table, &bad_pin_cfg),
+        Err(BatchError::DataSourceVersionDrift { .. })
+    ));
+
+    // 2. Legitimate apply_user_draft_edit between generate_batch and retry_failed_rows PASSES
+    //    batch_state_sha256 verification cleanly.
+    apply_user_draft_edit(
+        &mut batch.rows[0].item.as_mut().unwrap().draft,
+        DraftUserEdit {
+            subject: Some("Alice Edited Subject".to_string()),
+            body_text: Some("Alice edited body.".to_string()),
+            attachments: None,
+        },
+    )
+    .expect("edit");
+    let retried_after_edit =
+        retry_failed_rows(&batch, &template, &table, &cfg).expect("retry passes after user edit");
+    assert_eq!(
+        retried_after_edit.rows[0].status,
+        BatchRowStatus::SkippedUserModified
+    );
+    assert_eq!(
+        retried_after_edit.rows[0]
+            .item
+            .as_ref()
+            .unwrap()
+            .draft
+            .subject,
+        "Alice Edited Subject"
+    );
+
+    // 3. Flipping status or attempt without updating batch_state_sha256 fails closed.
+    let mut flipped_status = batch.clone();
+    flipped_status.rows[0].status = BatchRowStatus::Failed;
+    flipped_status.rows[0].item = None;
+    flipped_status
+        .artifact_digests
+        .remove(&flipped_status.rows[0].row_index);
+    assert!(matches!(
+        retry_failed_rows(&flipped_status, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // 4. Draft source_content_sha256 mismatch rejected in both generate_batch and retry_failed_rows.
+    let mut wrong_src_content = batch.rows[0].item.as_ref().unwrap().draft.clone();
+    wrong_src_content.source_content_sha256 = "f".repeat(64);
+    wrong_src_content.content_sha256 = wrong_src_content.compute_content_sha256();
+    let mut ex = BTreeMap::new();
+    ex.insert(wrong_src_content.row_index, wrong_src_content.clone());
+    assert!(matches!(
+        generate_batch(&template, &table, &cfg, &ex),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    let mut bad_retry_src = batch.clone();
+    bad_retry_src.rows[0].item.as_mut().unwrap().draft = wrong_src_content;
+    assert!(matches!(
+        retry_failed_rows(&bad_retry_src, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // 5. Orphan key in existing_drafts absent from table.rows fails closed in generate_batch.
+    let mut orphan_draft = batch.rows[0].item.as_ref().unwrap().draft.clone();
+    orphan_draft.row_index = 999;
+    orphan_draft.content_sha256 = orphan_draft.compute_content_sha256();
+    ex.clear();
+    ex.insert(999, orphan_draft);
+    assert!(matches!(
+        generate_batch(&template, &table, &cfg, &ex),
+        Err(BatchError::RowBindingMismatch { row_index: 999, .. })
+    ));
+
+    // 6. Malformed or oversized content_type rejected.
+    assert!(MailMergeAttachment::from_bytes("a.bin", "not-a-mime", b"x").is_err());
+    assert!(
+        MailMergeAttachment::from_bytes("a.bin", format!("text/{}", "x".repeat(255)), b"x")
+            .is_err()
+    );
 }
