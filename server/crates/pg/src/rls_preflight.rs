@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio_postgres::{types::Type, Client};
 
-/// Canonical 8 ARCH-018 `SECURITY DEFINER` scope helpers
+/// Canonical 10 ARCH-018 `SECURITY DEFINER` scope helpers
 /// (`docs/adr/ARCH-018-force-rls-scope-helper-recipe.md`).
 ///
-/// `apply_worker_ownership()` is invoked ONLY on these 8 helpers (and strictly
+/// `apply_worker_ownership()` is invoked ONLY on these 10 helpers (and strictly
 /// BEFORE Pass 2 of `provision-roles.sql`) so worker-only
 /// `REVOKE ALL ... FROM setjoin_app` carve-outs always win last.
 pub const CANONICAL_ARCH018_SCOPE_HELPERS: &[&str] = &[
@@ -23,6 +23,8 @@ pub const CANONICAL_ARCH018_SCOPE_HELPERS: &[&str] = &[
     "public.meeting_attendee_role(bigint,bigint)",
     "public.chat_hold_active(bigint)",
     "public.drive_user_can_write_regular(bigint)",
+    "public.notes_account_active(bigint)",
+    "public.notes_notebook_role(bigint,uuid)",
 ];
 
 /// Expected cluster-global Setjoin database roles.

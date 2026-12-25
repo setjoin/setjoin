@@ -121,6 +121,7 @@ setjoin-guests = { path = "../../crates/domains/guests" }
 setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-meet = { path = "../../crates/domains/meet" }
 setjoin-mime = { path = "../../crates/mime" }
+setjoin-notes = { path = "../../crates/domains/notes" }
 setjoin-office = { path = "../../crates/domains/office" }
 setjoin-push = { path = "../../crates/push", features = ["test-loopback"] }
 setjoin-user-settings = { path = "../../crates/domains/user-settings" }
@@ -200,6 +201,10 @@ path = "tests/meet_c_dispatch.rs"
 [[test]]
 name = "meet_dispatch"
 path = "tests/meet_dispatch.rs"
+
+[[test]]
+name = "notes_e03"
+path = "tests/notes_e03.rs"
 
 [[test]]
 name = "setup_control_recorded"

@@ -35,6 +35,7 @@ BEGIN
  DELETE FROM folders WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE user_id=p_id);
  DELETE FROM mailboxes WHERE user_id=p_id;
  DELETE FROM sessions WHERE user_id=p_id;
+ PERFORM notes_purge_user(p_id);
  DELETE FROM users WHERE id=p_id;
  RETURN jsonb_build_object('status',204,'queued',v_queued);
 END;

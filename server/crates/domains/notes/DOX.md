@@ -1,0 +1,119 @@
+# Notes (E03 W0–W1, V012, #999)
+
+`setjoin-notes` owns the Notes domain: canonical v1 document codec, SQL
+contract catalog, typed read/write helpers over `setjoin-pg`, and the
+`/api/notes/*` adapter in `setjoin-http-adapters` (`src/notes.rs`). The
+feature switch `feature.notes` defaults OFF (missing/off returns 404); an
+explicit `user_app_entitlements(app='notes', enabled=true)` row is also
+required and Guests never receive Notes. A missing entitlement returns an
+application-level 403 for concrete Notes routes and records a best-effort
+`app_blocked` audit before any resource lookup.
+
+## Schema and RLS (V012)
+
+`sql/dbschema/V012__notes_notebooks_sections_pages.sql` creates five tables,
+all `ENABLE` + `FORCE ROW LEVEL SECURITY`:
+
+- `notes_notebooks` (standard or one quick-notes container per owner; title
+  1..200; structural guards are triggers).
+- `notes_sections` (notebook FK `RESTRICT`, unique `(notebook_id, position)`,
+  one default section per notebook, `tree_version`).
+- `notes_pages` (owner/notebook/section composite `RESTRICT` FKs, deferred
+  self-parent FK, deferred unique sibling position, notebook-scoped
+  `conflict_of_page_id` and owner-scoped `copied_from_page_id` `SET NULL` with
+  detached-conflict base-revision cleanup, 256 KiB/2000-node/32-depth/8-list-depth
+  canonical content with derived `search_text` ≤64 KiB, `revision`,
+  categories ≤20 × 64 chars, six-token colour palette).
+- `notes_operation_receipts` (PK `(owner_user_id, operation_id)`, 64-hex
+  request digest, closed operation/outcome vocabulary, replay extras).
+- `notes_audit_log` (append-only, closed 12-action vocabulary, zero RLS
+  policies, worker-only SELECT/INSERT and identity sequence; app role has no
+  privilege).
+
+Policies restrict app reads/writes through `notes_account_active(bigint)`,
+`notes_notebook_role(bigint, uuid)` and row ownership predicates (owner direct
+branch on `notes_notebooks_select` for `INSERT ... RETURNING`; receipts require
+an active Notes account). Helpers
+live in `sql/reducers/notes_*.sql` and are embedded verbatim into V012 by the
+repository generator; edit the reducer files and regenerate V012 rather than
+patching generated SQL. The same transaction performs data mutation,
+`tree_version`/`revision` bumps, audit append (`notes_audit_write`) and
+`pg_notify('notes_changed', payload)`; receipts make idempotent replays return
+the first committed response shape and reject digest reuse with BZ339.
+
+Account deletion hooks: `rust_admin_user_delete` and `scim_delete_user`
+`PERFORM notes_purge_user(...)` before deleting the user row; the worker-only
+retention sweep is `notes_prune_operation_receipts(integer)`.
+
+## Reducers
+
+- Core: `notes_notebooks_list`, `notes_notebook_create`, `notes_notebook_rename`,
+  `notes_notebook_delete`, `notes_section_create`, `notes_section_rename`,
+  `notes_section_delete`, `notes_tree`, `notes_page_get`,
+  `notes_page_create`, `notes_page_save`, `notes_page_move`,
+  `notes_page_copy`, `notes_page_delete`, `notes_search`.
+- Quick-notes compatibility: `notes_quick_notes_ensure`,
+  `notes_quick_page_create` (internal/E01 seam; not exposed by the W1 HTTP
+  routes).
+- Helpers: canonical codec, categories/title/colour/link validation, search
+  pattern escaping, position allocation, receipt replay, audit writer.
+- Error band: BZ334 no-oracle notFound; BZ335 invalid arguments with hint
+  slug; BZ336 document/search ceiling; BZ337 allocated revision conflict;
+  BZ338 tree version conflict with current version hints; BZ339 idempotency
+  digest conflict; BZ340/BZ341 non-empty container; BZ342 quick-notes
+  protection; BZ343 depth/subtree limit. See
+  [reducer error codes](../../../../docs/reducer-error-codes.md#BZ334).
+
+## Domain crate
+
+`src/canonical.rs` mirrors the SQL codec/normalization rules byte-for-byte
+(ASCII whitespace trim/collapse, NFC, link allowlist, title/category/search
+bounds, derived search text) for early validation and deterministic tests.
+`src/sql.rs` registers the SQL contracts (user-scoped/auth-pre-scope, standard
+audit, `notes.*` reducer names). `src/lib.rs` exposes typed read/write helpers
+using `TxFactory`; rejected contract failures stay typed. `src/tests.rs` and
+`src/proptest_test.rs` cover codec/validation boundaries (deterministic
+proptest, 256 cases, fixed seed).
+
+## HTTP routes
+
+All routes are `User` scope under `/api/notes` (family 23, 15 registrations):
+`GET|POST /notebooks`, `PATCH|DELETE /notebooks/{id}`,
+`POST /notebooks/{id}/sections`, `GET /notebooks/{id}/tree`,
+`PATCH|DELETE /sections/{id}`, `POST /sections/{id}/pages`,
+`GET /search`, `GET|PATCH|DELETE /{pageId}`,
+`POST /{pageId}/move`, `POST /{pageId}/copy`. Writes require an
+`Idempotency-Key` UUID header. Bodies are strict JSON objects (≤512 KiB),
+reject unknown fields and missing/extra fields. Errors are RFC 9457 Problem
+Details with `cache-control: no-store`: 404 `notes_not_found` (uniform for
+missing/foreign), 400 slugs from the hint, 413 `notes_document_too_large`, 409
+`notes_revision_conflict`/`notes_tree_conflict`/`notes_idempotency_conflict`
+etc., 503 `notes_outcome_unknown` for unacknowledged commits. The OpenAPI
+contract is `contracts/edge/modules/notes.tsp`; the edge route ratchet covers
+all 15 operations.
+
+## Verification
+
+- `cargo test --offline --manifest-path server/Cargo.toml -p setjoin-notes`
+  (unit + proptest; no database required).
+- `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
+  --all-targets --no-deps -- -D warnings`.
+- PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (191
+  assertions), `sql/tests/rls_notes.pg` (54 assertions, live RLS denial/allow
+  via `scripts/guards/rls_coverage.py`), and
+  `sql/tests/feature_toggle_registry.pg` (V335 digest).
+- Concurrency proofs (require `REQUIRE_DB=1` and DB credentials):
+  `notes_concurrent_stale_saves_create_exactly_one_conflict_copy`,
+  `notes_concurrent_same_idempotency_key_replays_one_commit`,
+  `notes_concurrent_moves_serialize_without_deadlock_or_duplicate_positions`,
+  `notes_concurrent_page_creates_keep_unique_positions`,
+  `notes_concurrent_save_and_delete_serialize_without_orphans` in
+  `server/tests/conformance/tests/reducer_concurrency.rs`.
+- Schema migration framing: `cargo test -p setjoin-schema`.
+
+## Out of scope (W2+)
+
+E01 `notes_page_email_refs` source linking, quick-list/from-mail routes,
+Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, release
+registry compatibility digests, and live PostgreSQL/pgTAP execution in this
+Windows sandbox (no Postgres/psql; bash unavailable).

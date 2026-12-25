@@ -24,15 +24,27 @@ BEGIN
     WHEN 'drive'    THEN v_toggle_key := 'feature.drive';
     WHEN 'chat'     THEN v_toggle_key := 'feature.chat';
     WHEN 'meet'     THEN v_toggle_key := 'feature.meet';
+    WHEN 'notes'    THEN v_toggle_key := 'feature.notes';
     ELSE RETURN FALSE;
     END CASE;
+
+    -- Notes is fail-closed: an explicit enabled user_app_entitlements row is
+    -- required (no default-allow), the feature toggle row must exist and be
+    -- enabled, the user must be enabled, and Guest accounts never receive Notes.
+    IF v_toggle_key = 'feature.notes' THEN
+        RETURN EXISTS (SELECT 1 FROM users u WHERE u.id = p_user_id AND u.enabled)
+            AND NOT COALESCE(is_guest_account(p_user_id), TRUE)
+            AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.notes'), FALSE)
+            AND COALESCE((SELECT enabled FROM user_app_entitlements
+                           WHERE user_id = p_user_id AND app = 'notes'), FALSE);
+    END IF;
 
     v_toggle_enabled := v_toggle_key IS NULL OR COALESCE(
         (SELECT enabled FROM feature_toggles WHERE key = v_toggle_key),
         TRUE
     );
 
-    v_is_guest := is_guest_account(p_user_id);
+    v_is_guest := COALESCE(is_guest_account(p_user_id), TRUE);
 
     -- The Guest Accounts program toggle is an independent runtime belt. A
     -- pre-existing guest identity and its derived entitlement rows must become

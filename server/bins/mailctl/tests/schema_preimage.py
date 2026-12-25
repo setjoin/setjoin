@@ -150,6 +150,7 @@ def load_owned_catalog(
     dsn,
     catalog,
     *,
+    v002_routines=False,
     v002_wrapper=False,
     v003_hold=False,
     v004_adapters=False,
@@ -211,6 +212,8 @@ def load_owned_catalog(
         stdout=subprocess.DEVNULL,
         check=True,
     )
+    if v002_routines:
+        load("--single-transaction", "--file", str(mailbox.ROUTINES_PREDECESSOR))
     if v002_wrapper:
         load("--single-transaction", "--file", str(mailbox.PREDECESSOR))
     if v003_hold:
@@ -406,6 +409,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
     v011 = product and len(CATALOG) >= 11
     prefixes = []
     if product:
+        mailbox.check_sources(v012=len(CATALOG) >= 12)
         prefixes.append(CATALOG[:2])
         fresh = mailbox.snapshot(dsn)["routines"]
         assert len(fresh) == 5 and all(r[0] != "check_app_entitlement" for r in fresh)
@@ -483,7 +487,8 @@ def exercise_upgrades(binary, dsn, pending, exercise):
             # on the immediate predecessor of each retirement.
             trials = ((True, [], apply),) if start == 1 else paths
             for historical, checks, success in trials:
-                wrapper = product and start <= 2 and historical
+                old_entitlements = product and start <= 2
+                wrapper = old_entitlements and historical
                 legacy = v004 and (start < 3 or (start == 3 and historical))
                 # V001 supplies the backfill even with current-only V004
                 # replay. Restore the two adapters on both V002/V003 inputs.
@@ -497,6 +502,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                 load_owned_catalog(
                     dsn,
                     prefix,
+                    v002_routines=old_entitlements,
                     v002_wrapper=wrapper,
                     v003_hold=legacy,
                     v004_adapters=old_adapters,

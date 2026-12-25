@@ -5983,6 +5983,7 @@ dependencies = [
  "setjoin-mailboxes",
  "setjoin-meet",
  "setjoin-mime",
+ "setjoin-notes",
  "setjoin-office",
  "setjoin-pg",
  "setjoin-platform",
@@ -6290,6 +6291,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-notes"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "setjoin-authz",
+ "setjoin-contracts",
+ "setjoin-db",
+ "setjoin-pg",
+ "setjoin-sql-catalog",
+ "sha2 0.10.9",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "setjoin-office"
 version = "0.0.0"
 dependencies = [
@@ -6568,6 +6584,7 @@ dependencies = [
  "setjoin-mail-security",
  "setjoin-mailboxes",
  "setjoin-meet",
+ "setjoin-notes",
  "setjoin-office",
  "setjoin-pg",
  "setjoin-platform",
@@ -6779,6 +6796,7 @@ dependencies = [
  "setjoin-mailboxes",
  "setjoin-meet",
  "setjoin-mime",
+ "setjoin-notes",
  "setjoin-office",
  "setjoin-pg",
  "setjoin-platform",

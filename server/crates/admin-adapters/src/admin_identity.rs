@@ -541,7 +541,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     if !setjoin_admin_identity::APPS.contains(&app.as_str()) {
                         let error = crate::problem::Problem::new(
                             422,
-                            "unknown app; must be one of mail, calendar, contacts, tasks, chat, drive, meet",
+                            "unknown app; must be one of mail, calendar, contacts, tasks, chat, drive, meet, notes",
                         )
                         .kind("https://setjoin.com/errors/validation-failed")
                         .title("Validation Failed")

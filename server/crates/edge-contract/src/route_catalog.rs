@@ -51,6 +51,7 @@ pub enum App {
     Chat,
     Drive,
     Meet,
+    Notes,
 }
 
 /// The listener or router that owns a registration. The public gateway can
@@ -1930,6 +1931,30 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("POST", "/admin/agent/grants/{grantId}/revoke"),
             ("GET", "/admin/agent/overview"),
             ("PUT", "/admin/agent/policy"),
+        ],
+    },
+    RouteGroup {
+        scope: Scope::Nested(App::Notes),
+        family: 23,
+        target: Target::LocalRust,
+        mount: Mount::Api,
+        middleware: None,
+        registrations: &[
+            ("GET", "/notes/notebooks"),
+            ("POST", "/notes/notebooks"),
+            ("PATCH", "/notes/notebooks/{id}"),
+            ("DELETE", "/notes/notebooks/{id}"),
+            ("POST", "/notes/notebooks/{id}/sections"),
+            ("GET", "/notes/notebooks/{id}/tree"),
+            ("PATCH", "/notes/sections/{id}"),
+            ("DELETE", "/notes/sections/{id}"),
+            ("POST", "/notes/sections/{id}/pages"),
+            ("GET", "/notes/search"),
+            ("GET", "/notes/{pageId}"),
+            ("PATCH", "/notes/{pageId}"),
+            ("DELETE", "/notes/{pageId}"),
+            ("POST", "/notes/{pageId}/move"),
+            ("POST", "/notes/{pageId}/copy"),
         ],
     },
 ];

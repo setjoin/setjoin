@@ -180,7 +180,7 @@ impl JmapCommands {
             crate::session::effective_caps(tx, &read_cap).await
         };
         let default_effective = || {
-            json!({"apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":false,"meet":false},
+            json!({"apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":false,"meet":false,"notes":false},
             "features":{"external_labels":false,"guest_accounts":false,"guest_invite":false,"agent_access":false},
             "offline":{"allowed":false,"approvalState":"pending","maxOfflineDays":0,"wipeOnLogout":"admin_default","requireApproval":true,"biometricUnlock":false,"windowsSsoUnlock":false}})
         };

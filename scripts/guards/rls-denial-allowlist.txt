@@ -411,3 +411,8 @@ installation_identity	COVERED	backup_recovery_role.pg	setjoin_app cannot read in
 backup_recovery_sets	COVERED	backup_recovery_role.pg	setjoin_app cannot read backup_recovery_sets	V336 protects installation-wide records from direct application access.
 backup_restore_proofs	COVERED	backup_recovery_role.pg	setjoin_app cannot read backup_restore_proofs	V336 protects installation-wide records from direct application access.
 schema_migration_evidence	COVERED	backup_recovery_role.pg	setjoin_app cannot read schema_migration_evidence	V336 protects installation-wide records from direct application access.
+notes_notebooks	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notebooks	FORCE RLS notes_notebooks denial proof under setjoin_app (V012).
+notes_sections	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero sections	FORCE RLS notes_sections denial proof under setjoin_app (V012).
+notes_pages	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero pages	FORCE RLS notes_pages denial proof under setjoin_app (V012).
+notes_operation_receipts	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero receipts	FORCE RLS notes_operation_receipts denial proof under setjoin_app (V012).
+notes_audit_log	COVERED	rls_notes.pg	notes RLS denial: app cannot read or write audit log	FORCE RLS notes_audit_log deny-all (zero policies + revoked table privileges) proof (V012).

@@ -52,6 +52,30 @@ with live organization-wide `system.upgrade`. The server supplies the actor.
 | `office_app_operation_recover_request` | office_app_operation_recover_request.sql | Retired managed Collabora recovery entry point: enforces apps.manage (`BZ323`) then refuses new recovery requests (`BZ327`). | actor, operation, generation, reason | none |
 | `office_app_admin_list` | office_app_admin_list.sql | Secret-free historical revision/operation and readiness admin projection (always advertises `allowedActions: []` and `managedDeliveryEnabled: false`). | actor | none |
 
+### Notes (E03 / V012, #999)
+
+V012 embeds the `notes_*.sql` reducers below and adds canonical v1 Notes tables
+with FORCE RLS. All writes require `p_user_id` matching the transaction GUC,
+check the explicit fail-closed `notes` entitlement plus `feature.notes`, and
+commit data, state bump, `notes_audit_write` audit row and `pg_notify('notes_changed', ...)`
+together. Read helpers are `SECURITY INVOKER` and filter by owner/role; BZ334 is
+the uniform no-oracle notFound.
+
+| Function | File | Purpose | Key Parameters | Notifies/State Bumps |
+|----------|------|---------|----------------|----------------------|
+| `notes_notebooks_list`, `notes_notebook_create`, `notes_notebook_rename`, `notes_notebook_delete` | notes_notebooks.sql | List/create/rename/delete standard notebooks; quick-notes container is hidden/protected | actor, optional notebook/title, operation id, digest, request/IP | audit + `notes_changed` on writes |
+| `notes_section_create`, `notes_section_rename`, `notes_section_delete` | notes_sections.sql | Manage sections in a standard notebook; default/quick protections | actor, notebook/section, title, operation id, digest | audit + `notes_changed` |
+| `notes_tree`, `notes_page_get` | notes_tree.sql | Read notebook tree (sections + ordered page summaries) or one page with canonical content | actor, notebook/page | none |
+| `notes_page_create`, `notes_page_save`, `notes_page_move`, `notes_page_copy`, `notes_page_delete` | notes_pages.sql | Page CRUD/reorder/reparent/copy; stale save commits a conflict copy; delete removes subtree | actor, page/section, content/title/categories/color, expected revisions/tree versions, operation id/digest | audit + revision/tree bump + `notes_changed` |
+| `notes_page_position`, `notes_scope_rebalance`, `notes_scope_next_position`, `notes_page_anchor_position`, `notes_page_ancestor_ids`, `notes_page_descendant_ids` | notes_page_position.sql | Position allocation/rebalance and subtree/depth helpers | actor, section/parent/page/before/after | none (helpers called by page reducers) |
+| `notes_quick_notes_ensure`, `notes_quick_page_create` | notes_quick_notes.sql | E01 quick-notes container/page seam (hidden from W1 routes) | actor, title/content/categories/color, operation id/digest | audit + `notes_changed` |
+| `notes_search` | notes_search.sql | Authorized same-source search over title + derived search_text with optional notebook/section/category filters and keyset cursor | actor, q, filters, limit, cursor | none (READ ONLY intent, STABLE) |
+| `notes_receipt_replay` | notes_receipts.sql | Operation receipt replay helper (same digest returns result; changed digest BZ339) | owner, operation id, kind, digest | none |
+| `notes_*` helpers | notes_helpers.sql | Canonical codec, categories/title/color/link validation, search pattern escaping, `notes_account_active`, `notes_notebook_role`, `notes_audit_actions` | see function definitions | none |
+| `notes_audit_write` | notes_audit_write.sql | Worker-owned SECURITY DEFINER append-only audit writer (actor GUC check, closed actions, no content) | actor, notebook/target/request/operation, action/outcome/IP | inserts `notes_audit_log` |
+| `notes_purge_user` | notes_purge_user.sql | Worker-only account purge before user deletion; retains append-only audit log | user | deletes notes rows/receipts |
+| `notes_prune_operation_receipts` | notes_prune_operation_receipts.sql | Bounded worker-only receipt retention sweep (`notes_operation_receipts_retain_days`, default 30) | batch size | deletes old receipts |
+
 ### Account provisioning (identity lifecycle)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |

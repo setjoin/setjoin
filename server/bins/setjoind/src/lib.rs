@@ -893,7 +893,7 @@ use setjoin_http_adapters::{
     acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels,
     chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive,
     drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap,
-    link_protect, mailboxes, meet, meet_livekit, proxy, retention_audit, rtc, search_facade,
+    link_protect, mailboxes, meet, meet_livekit, notes, proxy, retention_audit, rtc, search_facade,
     setup_control, subscription_sync, surface, Body, BoxError, BoxFuture, Intercept,
     RequestContext, TrustedProxies,
 };

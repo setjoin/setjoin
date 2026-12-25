@@ -234,6 +234,7 @@ impl Intercept for CatchallRoute {
                             App::Chat => "chat",
                             App::Drive => "drive",
                             App::Meet => "meet",
+                            App::Notes => "notes",
                         };
                         let key = format!("feature.{app}");
                         let on=exec.run_public_read_pipelined("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",&[(&key,Type::TEXT)]).await;
