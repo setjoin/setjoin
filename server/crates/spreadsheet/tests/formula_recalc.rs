@@ -2390,6 +2390,62 @@ fn combined_formula_and_defined_name_depth_fails_recalculation_closed() {
 }
 
 #[test]
+fn self_referencing_formula_with_over_depth_name_fails_closed_atomically() {
+    let mut workbook = Workbook::with_sheet_name("OverDepthCycle").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("B1"), CellValue::Number(1.0))
+        .expect("B1");
+    let nested = format!("{}1", "-".repeat(150));
+    workbook
+        .set_defined_name("DeepName", &nested)
+        .expect("DeepName");
+    workbook.set_formula(0, a1("A2"), "=B1+1").expect("A2");
+    workbook.recalculate().expect("baseline recalc");
+    cached_number(&workbook, 0, "A2", 2.0);
+
+    let self_cycle = format!("=A1+{}DeepName", "-".repeat(150));
+    workbook.set_formula(0, a1("A1"), &self_cycle).expect("A1");
+    let before = workbook.to_bytes().expect("serialize before failed cycle");
+    let error = workbook
+        .recalculate_incremental()
+        .expect_err("cycle-blocked over-depth formula must fail closed");
+    match &error {
+        Error::LimitExceeded(message) => assert!(message.contains("depth"), "{message}"),
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+    assert_eq!(
+        workbook
+            .to_bytes()
+            .expect("serialize after failed incremental cycle"),
+        before,
+        "failed incremental recalculation must not mutate workbook state"
+    );
+    assert_eq!(
+        cached(&workbook, 0, "A2"),
+        Some(CellValue::Number(2.0)),
+        "existing cache must survive the failed recalculation"
+    );
+    assert!(
+        cached(&workbook, 0, "A1").is_none(),
+        "cycle-blocked over-depth formula must not commit #VALUE!"
+    );
+
+    let error = workbook
+        .recalculate()
+        .expect_err("full cycle-blocked over-depth recalculation must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert_eq!(
+        cached(&workbook, 0, "A2"),
+        Some(CellValue::Number(2.0)),
+        "existing cache must survive the failed full recalculation"
+    );
+    assert!(
+        cached(&workbook, 0, "A1").is_none(),
+        "cycle-blocked over-depth formula must not commit #VALUE! on full recalc"
+    );
+}
+
+#[test]
 fn malformed_arity_cycle_calls_propagate_cycle_errors() {
     let mut workbook = Workbook::with_sheet_name("MalformedArityCycle").expect("workbook");
     workbook.set_formula(0, a1("A1"), "=B1+1").expect("A1");

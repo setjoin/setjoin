@@ -789,6 +789,59 @@ fn off_column_wide_range_formulas_do_not_scan_other_formula_columns() {
 }
 
 #[test]
+fn many_wide_formulas_fail_closed_during_incremental_graph_parse() {
+    let mut workbook = Workbook::with_sheet_name("WideFormulaParsing").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("Z1"), CellValue::Number(1.0))
+        .expect("Z1");
+    workbook.set_formula(0, a1("A1"), "=Z1+1").expect("A1");
+    workbook.recalculate().expect("initial recalc");
+
+    let literal = "x".repeat(8_000);
+    let wide_formula = format!("=\"{literal}\"");
+    for row in 1..=800u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), &wide_formula)
+            .unwrap_or_else(|error| panic!("set formula B{row}: {error}"));
+    }
+    let before = workbook
+        .to_bytes()
+        .expect("serialize before failed wide parse");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate_incremental()
+        .expect_err("wide formula collection must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("dependency graph"),
+        "expected incremental graph parsing budget failure, got {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "wide formula parse budget should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook
+            .to_bytes()
+            .expect("serialize after failed wide parse"),
+        before,
+        "failed graph parsing must not mutate workbook state"
+    );
+    assert_eq!(
+        workbook
+            .cell(0, a1("A1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(2.0)),
+        "existing clean cache must survive the failed graph parse"
+    );
+    assert!(workbook
+        .cell(0, a1("B1"))
+        .and_then(|cell| cell.cached.clone())
+        .is_none());
+}
+
+#[test]
 fn failed_grid_edits_leave_workbook_and_calc_state_unchanged() {
     let mut workbook = Workbook::with_sheet_name("GridRollback").expect("workbook");
     workbook

@@ -423,8 +423,12 @@ memoized once per caller sheet when its expansion is depth-complete and free of
 active caller-stack cycles; self-contained cycles keep only the boolean cycle
 flag and depth-truncated expansions are never cached. Expansion work is
 bounded by a hard budget that is shared across the entire graph build with
-range-edge materialization; every formula-index entry inspected and every
-inserted dependency edge is charged, and hard edge-count and cumulative
+range-edge materialization; formula text is parsed and dependency-collected one
+formula at a time under that collector, charging each formula's character
+length, AST nodes and literal/identifier metadata before retaining its AST, so
+a large collection of wide formulas fails closed with `Error::LimitExceeded`
+without parsing all formulas first. Every formula-index entry inspected and
+every inserted dependency edge is charged, and hard edge-count and cumulative
 reverse-index caps fail closed with `Error::LimitExceeded` before overlapping
 whole-column/whole-row ranges or many range references can allocate unbounded
 memory or reach sorting. Case-folded defined-name identifiers are interned to
@@ -473,9 +477,12 @@ recovered chain. Each recalculation overwrites `Cell.cached` with the real
 result and retains computed caches on the next save. Evaluation gives every
 cell its own bounded budget and tracks the overall run budget; per-cell or
 overall budget exhaustion and combined formula/defined-name depth truncation
-return `Error::LimitExceeded` without mutating caches, dirty seeds or flags, so
-a heavy cell cannot leave permanent clean `#VALUE!` caches that downstream
-`IFERROR` formulas could mask.
+return `Error::LimitExceeded` without mutating caches, dirty seeds or flags.
+Formula and defined-name depth truncation is checked for every graph node
+before any node is evaluated or assigned cycle-blocked `#VALUE!`, so a
+self-referencing formula that also expands an over-depth name still fails
+closed atomically, and a heavy cell cannot leave permanent clean `#VALUE!`
+caches that downstream `IFERROR` formulas could mask.
 
 ## Values, dates and formats
 
@@ -601,7 +608,7 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The current suite is 114 unit tests (including 11 proptest properties),
-29 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 17 `safety` = 190
+30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
@@ -622,12 +629,14 @@ single/cross-sheet/named cycles and incremental/full parity for downstream
 cycle dependents, deep non-cyclic defined-name chains bounded by expansion
 depth, fail-closed budget/depth truncation for work, materialized elements,
 name-cache bytes and combined formula/name depth, and malformed-arity cycle
-propagation. Safety tests assert refusal and unchanged
+propagation, plus atomic depth truncation of cycle-blocked formulas. Safety
+tests assert refusal and unchanged
 originals, overlapping whole-column dependency-graph edge/budget limits,
 off-column wide-range graph builds, atomic rollback of grid edits after graph
-budget exhaustion, bounded defined-name alias chains over text-heavy ranges,
-long undefined-identifier name graphs with reverse-index/dirty-scan fallback
-bounds, and capped range-expansion reverse indexes. The independent `openpyxl`
+budget exhaustion, large collections of wide formulas failing closed during
+incremental graph parsing, bounded defined-name alias chains over text-heavy
+ranges, long undefined-identifier name graphs with reverse-index/dirty-scan
+fallback bounds, and capped range-expansion reverse indexes. The independent `openpyxl`
 read of saved output is a
 workstream evidence step, not a checked-in test; it does not establish native
 Excel reopen.

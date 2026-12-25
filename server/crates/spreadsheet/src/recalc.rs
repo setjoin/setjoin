@@ -377,6 +377,40 @@ impl Collector {
     }
 }
 
+/// Charge the collector for retaining one parsed formula AST: one unit per AST
+/// node plus payload bytes for identifiers, text/error literals and sheet
+/// qualifiers. The traversal is iterative so a deep AST cannot overflow the
+/// stack while charging.
+fn charge_expression_ast(expression: &Expr, collector: &mut Collector) -> Result<()> {
+    let mut stack = vec![expression];
+    while let Some(node) = stack.pop() {
+        collector.charge(1)?;
+        match node {
+            Expr::Text(text) | Expr::Error(text) | Expr::Name(text) => {
+                collector.charge(text.len())?;
+            }
+            Expr::Reference(reference) => {
+                if let Some(sheet) = &reference.sheet {
+                    collector.charge(sheet.len())?;
+                }
+            }
+            Expr::Call { name, args } => {
+                collector.charge(name.len())?;
+                for argument in args {
+                    stack.push(argument);
+                }
+            }
+            Expr::Unary { operand, .. } | Expr::Percent(operand) => stack.push(operand),
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::Number(_) | Expr::Bool(_) | Expr::Missing => {}
+        }
+    }
+    Ok(())
+}
+
 struct ExpansionContext<'a> {
     workbook: &'a Workbook,
     names: &'a ParsedNames,
@@ -639,6 +673,10 @@ enum DirtyNodes {
 
 impl DependencyGraph {
     fn build(workbook: &Workbook) -> Result<Self> {
+        // The collector starts before any formula text is parsed so AST
+        // parsing and retention are charged incrementally and fail closed
+        // before a large collection of wide formulas can exhaust memory.
+        let mut collector = Collector::new();
         let entries = parse_defined_names(workbook.meta.defined_names.as_deref())?;
         let definitions: Vec<(String, String)> = entries
             .into_iter()
@@ -654,13 +692,11 @@ impl DependencyGraph {
                 if cell.formula.is_none() {
                     continue;
                 }
+                collector.charge(1)?;
                 let id = nodes.len();
                 nodes.push(GraphNode {
                     key: (sheet_index, address),
-                    expression: cell
-                        .formula
-                        .as_deref()
-                        .and_then(|text| parse_formula(text).ok()),
+                    expression: None,
                     name_cycle: false,
                     invalid: false,
                 });
@@ -682,7 +718,6 @@ impl DependencyGraph {
         let node_count = nodes.len();
         let mut expansions: BTreeMap<(usize, u32), Rc<NameExpansion>> = BTreeMap::new();
         let mut interner = NameInterner::new();
-        let mut collector = Collector::new();
         let mut cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
         let mut range_rev: BTreeMap<usize, Vec<(Region, usize)>> = BTreeMap::new();
         let mut name_dependents: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -702,9 +737,17 @@ impl DependencyGraph {
             for (node_id, node) in nodes.iter_mut().enumerate() {
                 let key = node.key;
                 let mut collected = Collected::default();
-                if let Some(expression) = node.expression.as_ref() {
-                    context.name_stack.clear();
-                    context.collect_expression(expression, key.0, 0, &mut collected)?;
+                if let Some(text) = workbook
+                    .cell(key.0, key.1)
+                    .and_then(|cell| cell.formula.as_deref())
+                {
+                    context.collector.charge(text.len())?;
+                    if let Ok(expression) = parse_formula(text) {
+                        charge_expression_ast(&expression, &mut *context.collector)?;
+                        context.name_stack.clear();
+                        context.collect_expression(&expression, key.0, 0, &mut collected)?;
+                        node.expression = Some(expression);
+                    }
                 }
                 node.name_cycle = collected.name_cycle;
                 node.invalid = collected.depth_exceeded;
@@ -1081,6 +1124,15 @@ fn recalculate_with_limits(
     limits: RecalcEvalLimits,
 ) -> Result<RecalcReport> {
     let graph = DependencyGraph::build(workbook)?;
+    // Depth-truncated formulas are rejected before any node is evaluated or
+    // assigned a cycle-blocked `#VALUE!`, so a self-referencing formula that
+    // also expands an over-depth name cannot commit a cache instead of
+    // failing closed atomically.
+    if graph.nodes.iter().any(|node| node.invalid) {
+        return Err(Error::LimitExceeded(
+            "recalculation formula or defined-name depth limit exceeded".to_owned(),
+        ));
+    }
     let full = matches!(mode, RecalcMode::Full);
     let total_formulas = graph.nodes.len();
     let dirty = match graph.dirty_nodes(&workbook.calc, full) {
@@ -1143,10 +1195,6 @@ fn recalculate_with_limits(
         let node = &graph.nodes[id];
         let (result, is_cycle) = if node.name_cycle {
             (CellValue::Error("#VALUE!".to_owned()), true)
-        } else if node.invalid {
-            return Err(Error::LimitExceeded(
-                "recalculation formula or defined-name depth limit exceeded".to_owned(),
-            ));
         } else if let Some(expression) = &node.expression {
             let mut node_budget =
                 EvalBudget::with_value_limit(limits.node_work, limits.node_value_elements);
