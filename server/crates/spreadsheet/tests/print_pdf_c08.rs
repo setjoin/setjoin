@@ -2491,3 +2491,43 @@ fn csv_to_pdf_monthly_report_end_to_end() {
     );
     assert!(result.diagnostics.overflows.is_empty());
 }
+
+#[test]
+fn pdf_hidden_rows_and_columns_in_repeat_bands_are_reported() {
+    let mut workbook = Workbook::with_sheet_name("Sheet1").expect("workbook");
+    set_text(&mut workbook, 0, "A1", "BODY");
+    set_text(&mut workbook, 0, "A4", "HIDDEN_REPEAT_ROW");
+    set_text(&mut workbook, 0, "A6", "HIDDEN_OUTSIDE");
+    set_text(&mut workbook, 0, "D1", "HIDDEN_REPEAT_COL");
+    set_text(&mut workbook, 0, "F1", "HIDDEN_COL_OUTSIDE");
+    let original = workbook.to_bytes().expect("workbook bytes");
+    let patched = replace_part_text(&original, "xl/worksheets/sheet1.xml", |xml| {
+        let with_row4 = xml.replacen("<row r=\"4\">", "<row r=\"4\" hidden=\"1\">", 1);
+        assert!(with_row4 != xml, "row 4 start tag must exist");
+        let with_row6 = with_row4.replacen("<row r=\"6\">", "<row r=\"6\" hidden=\"1\">", 1);
+        assert!(with_row6 != with_row4, "row 6 start tag must exist");
+        let with_cols = with_row6.replacen(
+            "<sheetData>",
+            "<cols><col min=\"4\" max=\"6\" width=\"10\" customWidth=\"1\" hidden=\"1\"/></cols><sheetData>",
+            1,
+        );
+        assert!(with_cols != with_row6, "sheetData must exist");
+        with_cols
+    });
+    let reopened = Workbook::from_bytes(&patched).expect("patched workbook opens");
+    let settings = PrintSettings {
+        sheet_name: Some("Sheet1".to_owned()),
+        area: Some(CellRange::parse("A1:B2").expect("range")),
+        repeat_rows: Some((3, 5)),
+        repeat_columns: Some((3, 5)),
+        ..default_settings()
+    };
+    let result = export(&reopened, &settings);
+    assert_valid_pdf_structure(&result.bytes, 1);
+    assert_eq!(result.diagnostics.hidden_rows, vec![4]);
+    assert_eq!(result.diagnostics.hidden_columns, vec![4, 5]);
+    assert!(!contains_bytes(&result.bytes, b"(HIDDEN_REPEAT_ROW)"));
+    assert!(!contains_bytes(&result.bytes, b"(HIDDEN_REPEAT_COL)"));
+    assert!(!contains_bytes(&result.bytes, b"(HIDDEN_OUTSIDE)"));
+    assert!(!contains_bytes(&result.bytes, b"(HIDDEN_COL_OUTSIDE)"));
+}

@@ -4087,3 +4087,1071 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::date::ExcelDate;
+    use crate::error::Error as SpreadsheetError;
+    use crate::format::{CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
+    use crate::model::{Cell, Sheet, SheetLayout, Workbook};
+    use crate::value::CellValue;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::error::Error as _;
+
+    fn a1(text: &str) -> CellAddr {
+        CellAddr::from_a1(text).expect("test A1 address")
+    }
+
+    fn workbook() -> Workbook {
+        Workbook::with_sheet_name("Sheet1").expect("test workbook")
+    }
+
+    fn settings() -> PrintSettings {
+        PrintSettings {
+            sheet_name: Some("Sheet1".to_owned()),
+            page_numbering: PageNumbering::None,
+            ..PrintSettings::default()
+        }
+    }
+
+    fn exported(workbook: &Workbook, settings: &PrintSettings) -> PdfExport {
+        export_workbook_pdf(workbook, settings).expect("test PDF export")
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    fn sheet_with_cols(cols_xml: &str) -> Sheet {
+        let mut layout = SheetLayout::default();
+        layout
+            .before_data
+            .push(("cols".to_owned(), cols_xml.to_owned()));
+        Sheet {
+            name: "Sheet1".to_owned(),
+            sheet_id: 1,
+            rel_id: "rId1".to_owned(),
+            part: "xl/worksheets/sheet1.xml".to_owned(),
+            rows: BTreeMap::new(),
+            layout,
+        }
+    }
+
+    fn pagination<'a>(
+        breaks: &'a BTreeSet<u32>,
+        body_columns: &'a [u32],
+        body_rows: &'a [u32],
+        repeat_columns: usize,
+        repeat_rows: usize,
+        column_width: f64,
+        row_height: f64,
+    ) -> PaginationInput<'a> {
+        PaginationInput {
+            content_width: 500.0,
+            content_height: 700.0,
+            column_width,
+            row_height,
+            repeat_visible_columns: repeat_columns,
+            repeat_visible_rows: repeat_rows,
+            body_columns,
+            body_rows,
+            column_breaks: breaks,
+            row_breaks: breaks,
+        }
+    }
+
+    #[test]
+    fn error_display_source_and_conversions_cover_every_variant() {
+        let whole = CsvDiagnostic {
+            row: 0,
+            column: 0,
+            kind: CsvDiagnosticKind::Encoding,
+            message: "whole input".to_owned(),
+        };
+        assert_eq!(whole.to_string(), "CSV input: whole input");
+        let located = CsvDiagnostic {
+            row: 2,
+            column: 3,
+            kind: CsvDiagnosticKind::Syntax,
+            message: "bad field".to_owned(),
+        };
+        assert_eq!(located.to_string(), "CSV row 2, column 3: bad field");
+        assert_eq!(
+            PrintPdfError::Csv(located.clone()).to_string(),
+            located.to_string()
+        );
+        assert_eq!(
+            PrintPdfError::Invalid("bad".to_owned()).to_string(),
+            "invalid print/import input: bad"
+        );
+        assert_eq!(
+            PrintPdfError::Unsupported("macro".to_owned()).to_string(),
+            "unsupported print/import content (keep the original): macro"
+        );
+        let cell_text = PrintPdfError::UnsupportedText {
+            sheet: "Sheet1".to_owned(),
+            cell: Some(a1("B2")),
+            character: '中',
+        };
+        let cell_message = cell_text.to_string();
+        assert!(cell_message.contains("character U+4E2D"), "{cell_message}");
+        assert!(cell_message.contains("cell B2"), "{cell_message}");
+        let header_text = PrintPdfError::UnsupportedText {
+            sheet: "Sheet1".to_owned(),
+            cell: None,
+            character: '中',
+        };
+        let header_message = header_text.to_string();
+        assert!(
+            header_message.contains("header/footer text"),
+            "{header_message}"
+        );
+        assert_eq!(
+            PrintPdfError::LimitExceeded("too many".to_owned()).to_string(),
+            "print/import limit exceeded: too many"
+        );
+        assert_eq!(
+            PrintPdfError::Layout("broken".to_owned()).to_string(),
+            "print layout error: broken"
+        );
+        assert_eq!(
+            PrintPdfError::Pdf("bad xref".to_owned()).to_string(),
+            "PDF writer error: bad xref"
+        );
+        assert_eq!(
+            PrintPdfError::Conflict("exists".to_owned()).to_string(),
+            "PDF save conflict: exists"
+        );
+        let io = PrintPdfError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert_eq!(io.to_string(), "PDF I/O error: missing");
+        assert_eq!(
+            io.source().map(|error| error.to_string()),
+            Some("missing".to_owned())
+        );
+        for error in [
+            PrintPdfError::Csv(located),
+            PrintPdfError::Invalid("x".to_owned()),
+            PrintPdfError::Unsupported("x".to_owned()),
+            PrintPdfError::LimitExceeded("x".to_owned()),
+            PrintPdfError::Layout("x".to_owned()),
+            PrintPdfError::Pdf("x".to_owned()),
+            PrintPdfError::Conflict("x".to_owned()),
+        ] {
+            assert!(error.source().is_none(), "non-I/O error has no source");
+        }
+
+        let from_io: PrintPdfError =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        assert!(matches!(from_io, PrintPdfError::Io(_)));
+        assert_eq!(from_io.to_string(), "PDF I/O error: denied");
+
+        let converted_invalid: PrintPdfError =
+            SpreadsheetError::Invalid("bad package".to_owned()).into();
+        assert_eq!(
+            converted_invalid.to_string(),
+            "invalid print/import input: bad package"
+        );
+        let converted_unsupported: PrintPdfError =
+            SpreadsheetError::Unsupported("macro".to_owned()).into();
+        assert_eq!(
+            converted_unsupported.to_string(),
+            "unsupported print/import content (keep the original): macro"
+        );
+        let converted_limit: PrintPdfError =
+            SpreadsheetError::LimitExceeded("too many".to_owned()).into();
+        assert_eq!(
+            converted_limit.to_string(),
+            "print/import limit exceeded: too many"
+        );
+        let converted_conflict: PrintPdfError =
+            SpreadsheetError::Conflict("exists".to_owned()).into();
+        assert_eq!(converted_conflict.to_string(), "PDF save conflict: exists");
+        let converted_io: PrintPdfError =
+            SpreadsheetError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")).into();
+        assert_eq!(converted_io.to_string(), "PDF I/O error: gone");
+    }
+
+    #[test]
+    fn csv_options_fallback_and_zero_bounds_are_validated() {
+        let fallback = CsvOptions::fallback(b';');
+        assert_eq!(fallback, CsvOptions::semicolon());
+        assert_eq!(fallback.delimiter, b';');
+        assert!(fallback.has_header);
+        assert!(!fallback.allow_ragged);
+        assert!(!fallback.allow_formulas);
+        assert_eq!(fallback.max_rows, 10_000);
+        assert_eq!(fallback.max_columns, 1_000);
+        assert_eq!(fallback.max_field_chars, 32_767);
+        assert_eq!(fallback.max_input_bytes, 64 * 1024 * 1024);
+        assert!(fallback.column_types.is_empty());
+
+        let mut bad_rows = CsvOptions::comma();
+        bad_rows.max_rows = 0;
+        let mut bad_columns = CsvOptions::comma();
+        bad_columns.max_columns = 0;
+        let mut bad_field = CsvOptions::comma();
+        bad_field.max_field_chars = 0;
+        let mut bad_input = CsvOptions::comma();
+        bad_input.max_input_bytes = 0;
+        for (options, expected) in [
+            (bad_rows, "max_rows must be at least 1"),
+            (bad_columns, "max_columns must be at least 1"),
+            (bad_field, "max_field_chars must be at least 1"),
+            (bad_input, "max_input_bytes must be at least 1"),
+        ] {
+            let error = parse_csv(b"a\n1\n", &options).expect_err("zero bound must be rejected");
+            match error {
+                PrintPdfError::Invalid(message) => assert_eq!(message, expected),
+                other => panic!("expected Invalid, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn csv_to_workbook_skips_empty_headers_and_empty_cells() {
+        assert_eq!(CellKind::Empty.into_column_kind(), ColumnKind::Empty);
+        let import = parse_csv(b",h2\n,abc\n", &CsvOptions::comma()).expect("CSV parses");
+        assert_eq!(import.headers, vec!["", "h2"]);
+        let workbook = import.to_workbook("Import").expect("workbook builds");
+        assert!(workbook.cell(0, a1("A1")).is_none());
+        assert!(workbook.cell(0, a1("A2")).is_none());
+        assert_eq!(
+            workbook.cell(0, a1("B1")).map(|cell| cell.value.clone()),
+            Some(CellValue::Text("h2".to_owned()))
+        );
+        assert_eq!(
+            workbook.cell(0, a1("B2")).map(|cell| cell.value.clone()),
+            Some(CellValue::Text("abc".to_owned()))
+        );
+        assert_eq!(workbook.sheet(0).expect("sheet").cell_count(), 2);
+    }
+
+    #[test]
+    fn utf16_unpaired_surrogate_is_reported_with_row_and_column() {
+        let bytes = [0xFF, 0xFE, b'a', 0, b'\n', 0, 0x00, 0xD8];
+        let error = parse_csv(&bytes, &CsvOptions::comma())
+            .expect_err("unpaired surrogate must be rejected");
+        match error {
+            PrintPdfError::Csv(diagnostic) => {
+                assert_eq!(diagnostic.kind, CsvDiagnosticKind::Encoding);
+                assert_eq!(diagnostic.row, 2);
+                assert_eq!(diagnostic.column, 1);
+                assert!(
+                    diagnostic.message.contains("0xD800"),
+                    "{}",
+                    diagnostic.message
+                );
+            }
+            other => panic!("expected CSV Encoding diagnostic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_field_terminators_quotes_and_line_endings_are_covered() {
+        let comma = CsvOptions::comma();
+        let no_header = CsvOptions::comma().with_header(false);
+
+        let at_eof = parse_csv(b"h", &comma).expect("single field EOF");
+        assert_eq!(at_eof.headers, vec!["h"]);
+        assert!(at_eof.rows.is_empty());
+
+        let trailing_delimiter =
+            parse_csv(b"a,", &no_header).expect("trailing delimiter ends at EOF");
+        assert_eq!(trailing_delimiter.rows[0].cells.len(), 2);
+        assert_eq!(trailing_delimiter.rows[0].cells[0].raw, "a");
+        assert_eq!(trailing_delimiter.rows[0].cells[1].raw, "");
+        assert_eq!(trailing_delimiter.rows[0].cells[1].kind, CellKind::Empty);
+
+        let quoted_eof = parse_csv(b"\"abc\"", &no_header).expect("quoted field at EOF");
+        assert_eq!(quoted_eof.rows[0].cells[0].raw, "abc");
+
+        let quoted_cr = parse_csv(b"\"a\rb\"", &no_header).expect("quoted lone CR");
+        assert_eq!(quoted_cr.rows[0].cells[0].raw, "a\nb");
+        let quoted_crlf = parse_csv(b"\"a\r\nb\"", &no_header).expect("quoted CRLF");
+        assert_eq!(quoted_crlf.rows[0].cells[0].raw, "a\nb");
+
+        let quoted_cr_after =
+            parse_csv(b"\"a\"\r\"b\"\r", &no_header).expect("quoted CR terminator without LF");
+        assert_eq!(quoted_cr_after.rows.len(), 2);
+        assert_eq!(quoted_cr_after.rows[0].cells[0].raw, "a");
+        assert_eq!(quoted_cr_after.rows[1].cells[0].raw, "b");
+        let quoted_crlf_after =
+            parse_csv(b"\"a\"\r\n\"b\"\r\n", &no_header).expect("quoted CRLF terminator");
+        assert_eq!(quoted_crlf_after.rows.len(), 2);
+
+        let unquoted_cr = parse_csv(b"a\rb\r", &no_header).expect("unquoted lone CR");
+        assert_eq!(unquoted_cr.rows.len(), 2);
+        assert_eq!(unquoted_cr.rows[0].cells[0].raw, "a");
+        assert_eq!(unquoted_cr.rows[1].cells[0].raw, "b");
+        let unquoted_crlf = parse_csv(b"a\r\nb\r\n", &no_header).expect("unquoted CRLF");
+        assert_eq!(unquoted_crlf.rows.len(), 2);
+
+        let bytes = [0xFFu8];
+        let mut index = 0usize;
+        let field = parse_field(&bytes, &mut index, &comma, 1, 1);
+        let field_error = field.err().expect("invalid UTF-8 field must fail");
+        match field_error {
+            PrintPdfError::Csv(diagnostic) => {
+                assert_eq!(diagnostic.kind, CsvDiagnosticKind::Encoding);
+                assert_eq!(diagnostic.row, 1);
+                assert_eq!(diagnostic.column, 1);
+                assert!(
+                    diagnostic.message.contains("not valid UTF-8"),
+                    "{}",
+                    diagnostic.message
+                );
+            }
+            other => panic!("expected invalid UTF-8 field error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn numeric_and_date_scanners_cover_non_numbers_boundaries_and_boolean_false() {
+        assert!(matches!(parse_numeric_text(""), NumericText::NotNumber));
+        assert!(matches!(parse_numeric_text("12."), NumericText::NotNumber));
+        assert!(matches!(parse_numeric_text("abc"), NumericText::NotNumber));
+        assert!(matches!(parse_numeric_text("1e"), NumericText::NotNumber));
+        assert!(matches!(parse_numeric_text("1e-"), NumericText::NotNumber));
+        assert!(matches!(
+            parse_numeric_text("9007199254740992"),
+            NumericText::PrecisionLost
+        ));
+        assert!(matches!(
+            parse_numeric_text("1e999"),
+            NumericText::PrecisionLost
+        ));
+        assert!(matches!(
+            parse_numeric_text("-9007199254740991"),
+            NumericText::Integer(-9_007_199_254_740_991)
+        ));
+        assert!(matches!(
+            parse_numeric_text("1.25e2"),
+            NumericText::Decimal(_)
+        ));
+        assert!(matches!(
+            parse_numeric_text("1.25e+2"),
+            NumericText::Decimal(_)
+        ));
+        assert!(matches!(
+            parse_numeric_text("1.25e-2"),
+            NumericText::Decimal(_)
+        ));
+
+        assert_eq!(parse_iso_date("20a4-01-01"), None);
+        assert_eq!(parse_iso_date("2026-12-23X12:30:00"), None);
+        assert_eq!(parse_iso_date("2026-12-23 12-30-00"), None);
+        assert_eq!(parse_iso_date("2026-12-23 12"), None);
+        assert_eq!(parse_iso_date("2026-12-23 12:30:00 "), None);
+        let datetime = parse_iso_date("2026-12-23T12:30:00").expect("valid datetime");
+        assert_eq!(datetime.to_ymd_hms(), Some((2026, 12, 23, 12, 30, 0)));
+        assert!(is_suspicious_literal("\tplain"));
+        assert!(!is_suspicious_literal("plain"));
+
+        let boolean = parse_csv(
+            b"flag\nFALSE\n",
+            &CsvOptions::comma().with_column_types(vec![ColumnType::Boolean]),
+        )
+        .expect("boolean false parses");
+        assert_eq!(boolean.rows[0].cells[0].value, CellValue::Boolean(false));
+
+        let mut overflow = CsvOptions::comma();
+        overflow.max_rows = usize::MAX;
+        let error = parse_csv(b"h\n1\n", &overflow).expect_err("row count overflow");
+        match error {
+            PrintPdfError::LimitExceeded(message) => {
+                assert_eq!(message, "CSV row limit overflow");
+            }
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cell_range_contains_checks_all_four_bounds() {
+        let range = CellRange::parse("B2:D4").expect("range");
+        assert!(range.contains(a1("B2")));
+        assert!(range.contains(a1("D4")));
+        assert!(range.contains(a1("C3")));
+        assert!(!range.contains(a1("A1")));
+        assert!(!range.contains(a1("E4")));
+        assert!(!range.contains(a1("A3")));
+        assert!(!range.contains(a1("C5")));
+    }
+
+    #[test]
+    fn save_new_relative_path_and_temp_name_collisions_fail_closed() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, a1("A1"), CellValue::Text("x".to_owned()))
+            .expect("set cell");
+        let result = exported(&workbook, &settings());
+
+        let nul_error = result
+            .save_new(std::path::Path::new("bad\0name.pdf"))
+            .expect_err("embedded NUL path must fail");
+        assert!(matches!(nul_error, PrintPdfError::Io(_)), "{nul_error:?}");
+
+        let empty_error = result
+            .save_new(std::path::Path::new(""))
+            .expect_err("empty destination must fail");
+        match &empty_error {
+            PrintPdfError::Conflict(message) => {
+                assert!(message.contains("no file name"), "{message}");
+            }
+            other => panic!("expected Conflict without file name, got {other:?}"),
+        }
+
+        let relative_name = format!("print-pdf-coverage-{}-relative.pdf", std::process::id());
+        let relative = std::path::PathBuf::from(&relative_name);
+        let _ = std::fs::remove_file(&relative);
+        let saved = result.save_new(&relative);
+        let saved_bytes = std::fs::read(&relative);
+        let _ = std::fs::remove_file(&relative);
+        saved.expect("relative path without a parent component saves");
+        assert_eq!(saved_bytes.expect("relative bytes"), result.bytes);
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let target = directory.path().join("report.pdf");
+        let occupied = directory
+            .path()
+            .join(format!(".report.pdf.{}.0.tmp", std::process::id()));
+        std::fs::write(&occupied, b"occupied").expect("seed colliding temp");
+        result
+            .save_new(&target)
+            .expect("save skips colliding temp attempt");
+        assert_eq!(std::fs::read(&target).expect("saved bytes"), result.bytes);
+        assert_eq!(
+            std::fs::read(&occupied).expect("collision preserved"),
+            b"occupied"
+        );
+
+        let blocked = directory.path().join("blocked.pdf");
+        for attempt in 0..64u32 {
+            let candidate = directory.path().join(format!(
+                ".blocked.pdf.{}.{}.tmp",
+                std::process::id(),
+                attempt
+            ));
+            std::fs::write(candidate, b"x").expect("seed blocking temp");
+        }
+        let error = result
+            .save_new(&blocked)
+            .expect_err("exhausted temp names must fail closed");
+        match error {
+            PrintPdfError::Io(inner) => {
+                assert_eq!(inner.kind(), std::io::ErrorKind::AlreadyExists);
+            }
+            other => panic!("expected Io AlreadyExists, got {other:?}"),
+        }
+        assert!(!blocked.exists());
+
+        let long_name = format!("{}.pdf", "a".repeat(240));
+        let long_target = directory.path().join(long_name);
+        #[cfg(windows)]
+        let long_target = std::path::PathBuf::from(format!(r"\\?\{}", long_target.display()));
+        let error = result
+            .save_new(&long_target)
+            .expect_err("overlong temp file name must fail closed");
+        assert!(matches!(error, PrintPdfError::Io(_)), "{error:?}");
+    }
+
+    #[test]
+    fn validate_settings_rejects_non_finite_negative_and_zero_margins() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, a1("A1"), CellValue::Text("x".to_owned()))
+            .expect("set cell");
+        let base = settings();
+        let bad = |settings: PrintSettings| -> PrintPdfError {
+            export_workbook_pdf(&workbook, &settings).expect_err("invalid settings must fail")
+        };
+
+        for (left, expected) in [
+            (f64::NAN, "margin left must be a finite non-negative number"),
+            (-0.5, "margin left must be a finite non-negative number"),
+        ] {
+            let error = bad(PrintSettings {
+                margins: Margins {
+                    left,
+                    ..Margins::default()
+                },
+                ..base.clone()
+            });
+            match error {
+                PrintPdfError::Layout(message) => {
+                    assert!(message.contains(expected), "{message}");
+                }
+                other => panic!("expected Layout error, got {other:?}"),
+            }
+        }
+
+        let vertical = bad(PrintSettings {
+            margins: Margins {
+                top: 500.0,
+                bottom: 400.0,
+                header: 18.0,
+                footer: 18.0,
+                ..Margins::default()
+            },
+            ..base.clone()
+        });
+        match vertical {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(
+                    message,
+                    "top and bottom margins leave no vertical content area"
+                );
+            }
+            other => panic!("expected vertical margin Layout error, got {other:?}"),
+        }
+
+        let footer = bad(PrintSettings {
+            margins: Margins {
+                footer: 0.0,
+                ..Margins::default()
+            },
+            footer_template: Some("footer".to_owned()),
+            ..base.clone()
+        });
+        match footer {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(message, "footer content requires a positive footer margin");
+            }
+            other => panic!("expected footer margin Layout error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn raw_attribute_rejects_malformed_tags_and_parses_whitespace() {
+        assert_eq!(raw_attribute("row hidden=\"1\"", "hidden"), None);
+        assert_eq!(raw_attribute("<row/>", "hidden"), None);
+        assert_eq!(raw_attribute("<row r=\"1\">", "hidden"), None);
+        assert_eq!(
+            raw_attribute("<row hidden = \"1\">", "hidden").as_deref(),
+            Some("1")
+        );
+        assert_eq!(raw_attribute("<row hidden>", "hidden"), None);
+        assert_eq!(
+            raw_attribute("<row hidden= \"1\">", "hidden").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            raw_attribute("<row hidden='1'>", "hidden").as_deref(),
+            Some("1")
+        );
+        assert_eq!(raw_attribute("<row hidden=1>", "hidden"), None);
+        assert_eq!(raw_attribute("<row hidden=\"1>", "hidden"), None);
+    }
+
+    #[test]
+    fn hidden_column_layout_scan_handles_malformed_and_false_entries() {
+        let malformed = sheet_with_cols("<cols><col hidden=\"1\" min=\"1\" max=\"1\"");
+        assert!(sheet_hidden_columns(&malformed).is_empty());
+
+        let mixed = sheet_with_cols(
+            "<cols>\
+             <col min=\"1\" max=\"1\" hidden=\"0\"/>\
+             <col min=\"2\" max=\"3\" hidden=\"true\"/>\
+             <col hidden=\"1\" min=\"4\"/>\
+             <col min=\"20000\" max=\"20000\" hidden=\"1\"/>\
+             <col min=\"0\" max=\"0\" hidden=\"1\"/>\
+             </cols>",
+        );
+        assert_eq!(
+            sheet_hidden_columns(&mixed),
+            BTreeSet::from([1u32, 2, 3, 16_384])
+        );
+    }
+
+    #[test]
+    fn count_chunks_ignores_breaks_not_present_in_items() {
+        let breaks = BTreeSet::from([99u32]);
+        assert_eq!(count_chunks(&[1, 2, 3], 2, &breaks, 10), Some(2));
+        let empty_breaks = BTreeSet::new();
+        assert_eq!(count_chunks(&[], 2, &empty_breaks, 1), Some(1));
+        assert_eq!(count_chunks(&[], 2, &empty_breaks, 0), None);
+        assert_eq!(
+            count_chunks(&[1, 2, 3], 2, &BTreeSet::from([3u32]), 10),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn pagination_capacity_and_fit_checks_report_layout_errors() {
+        let breaks = BTreeSet::new();
+        let empty: [u32; 0] = [];
+        let one = [1u32];
+        let two = [2u32];
+
+        let repeated_columns = pagination(&breaks, &two, &one, 5, 0, 100.0, 20.0);
+        match repeated_columns
+            .column_capacity(1.0)
+            .expect_err("repeated columns fill page width")
+        {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(
+                    message,
+                    "repeated columns occupy the full page width; no room for body columns"
+                );
+            }
+            other => panic!("expected Layout error, got {other:?}"),
+        }
+
+        let empty_board = pagination(&breaks, &one, &empty, 0, 0, 100.0, 20.0);
+        assert_eq!(empty_board.row_capacity(1.0).expect("empty rows"), 1);
+
+        let repeated_rows = pagination(&breaks, &one, &two, 0, 36, 100.0, 20.0);
+        match repeated_rows
+            .row_capacity(1.0)
+            .expect_err("repeated rows fill page height")
+        {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(
+                    message,
+                    "repeated rows occupy the full page height; no room for body rows"
+                );
+            }
+            other => panic!("expected Layout error, got {other:?}"),
+        }
+
+        let fit_empty_too_tall = pagination(&breaks, &one, &empty, 0, 36, 100.0, 20.0);
+        match fit_empty_too_tall
+            .fit_row_chunks(1.0)
+            .expect_err("repeated rows exceed page height")
+        {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(
+                    message,
+                    "repeated rows exceed the page height at this scale"
+                );
+            }
+            other => panic!("expected Layout error, got {other:?}"),
+        }
+        let fit_empty = pagination(&breaks, &one, &empty, 0, 1, 100.0, 20.0);
+        assert_eq!(fit_empty.fit_row_chunks(1.0).expect("fits"), 1);
+
+        let fit_repeated = pagination(&breaks, &one, &two, 0, 36, 100.0, 20.0);
+        match fit_repeated
+            .fit_row_chunks(1.0)
+            .expect_err("repeated rows fill fit height")
+        {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(
+                    message,
+                    "repeated rows occupy the full page height; no room for body rows"
+                );
+            }
+            other => panic!("expected Layout error, got {other:?}"),
+        }
+
+        let fit_tiny_body = pagination(&breaks, &one, &one, 0, 0, 100.0, 20.0);
+        match fit_tiny_body
+            .fit_row_chunks(100.0)
+            .expect_err("body row does not fit at scale")
+        {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(message, "a body row does not fit on the page at this scale");
+            }
+            other => panic!("expected Layout error, got {other:?}"),
+        }
+
+        let fit_empty_columns_too_wide = pagination(&breaks, &empty, &one, 6, 0, 100.0, 20.0);
+        match fit_empty_columns_too_wide
+            .fit_column_chunks(1.0)
+            .expect_err("repeated columns exceed fit width")
+        {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(
+                    message,
+                    "repeated columns exceed the page width at this scale"
+                );
+            }
+            other => panic!("expected Layout error, got {other:?}"),
+        }
+        let fit_columns_ok = pagination(&breaks, &empty, &one, 1, 0, 100.0, 20.0);
+        assert_eq!(fit_columns_ok.fit_column_chunks(1.0).expect("fits"), 1);
+        let fit_column_too_wide = pagination(&breaks, &one, &one, 0, 0, 100.0, 20.0);
+        match fit_column_too_wide
+            .fit_column_chunks(10.0)
+            .expect_err("column does not fit at scale")
+        {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(
+                    message,
+                    "a body column does not fit on the page at this scale"
+                );
+            }
+            other => panic!("expected Layout error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alignment_number_date_and_display_cell_edge_cases() {
+        assert!(matches!(
+            cell_alignment(Some(HorizontalAlignment::Left), false),
+            HorizontalCellAlignment::Left
+        ));
+        assert!(matches!(
+            cell_alignment(Some(HorizontalAlignment::Justify), false),
+            HorizontalCellAlignment::Left
+        ));
+        assert!(matches!(
+            cell_alignment(Some(HorizontalAlignment::Right), true),
+            HorizontalCellAlignment::Right
+        ));
+        for alignment in [
+            HorizontalAlignment::Center,
+            HorizontalAlignment::CenterContinuous,
+            HorizontalAlignment::Distributed,
+            HorizontalAlignment::Fill,
+        ] {
+            assert!(
+                matches!(
+                    cell_alignment(Some(alignment), false),
+                    HorizontalCellAlignment::Center
+                ),
+                "alignment {alignment:?} must center"
+            );
+        }
+        assert!(matches!(
+            cell_alignment(None, true),
+            HorizontalCellAlignment::Right
+        ));
+        assert!(matches!(
+            cell_alignment(None, false),
+            HorizontalCellAlignment::Left
+        ));
+
+        assert_eq!(format_number(0.0), "0");
+        assert_eq!(format_number(-0.0), "0");
+        assert_eq!(format_number(42.0), "42");
+        assert_eq!(format_number(1.5), "1.5");
+
+        let date = ExcelDate::from_ymd(2026, 12, 23).expect("date");
+        assert_eq!(format_date(date), "2026-12-23");
+        let datetime = ExcelDate::from_ymd_hms(2026, 12, 23, 12, 30, 5).expect("datetime");
+        assert_eq!(format_date(datetime), "2026-12-23 12:30:05");
+        let serial_only = ExcelDate::from_serial(60.0).expect("serial 60");
+        assert_eq!(format_date(serial_only), "60");
+
+        let empty = Cell {
+            value: CellValue::Empty,
+            formula: None,
+            cached: None,
+            style: None,
+        };
+        assert_eq!(display_cell(&empty), None);
+        let blank_text = Cell {
+            value: CellValue::Text(String::new()),
+            ..empty.clone()
+        };
+        assert_eq!(display_cell(&blank_text), None);
+        let formula = Cell {
+            value: CellValue::Text("ignored".to_owned()),
+            formula: Some("1+1".to_owned()),
+            ..empty.clone()
+        };
+        assert_eq!(display_cell(&formula), Some(("=1+1".to_owned(), false)));
+        let number = Cell {
+            value: CellValue::Number(0.0),
+            ..empty.clone()
+        };
+        assert_eq!(display_cell(&number), Some(("0".to_owned(), true)));
+        let boolean = Cell {
+            value: CellValue::Boolean(false),
+            ..empty
+        };
+        assert_eq!(display_cell(&boolean), Some(("FALSE".to_owned(), false)));
+    }
+
+    #[test]
+    fn winansi_character_table_and_ascii_widths_are_exact() {
+        let mappings = [
+            ('€', 0x80u8),
+            ('‚', 0x82),
+            ('ƒ', 0x83),
+            ('„', 0x84),
+            ('…', 0x85),
+            ('†', 0x86),
+            ('‡', 0x87),
+            ('ˆ', 0x88),
+            ('‰', 0x89),
+            ('Š', 0x8A),
+            ('‹', 0x8B),
+            ('Œ', 0x8C),
+            ('Ž', 0x8E),
+            ('‘', 0x91),
+            ('’', 0x92),
+            ('“', 0x93),
+            ('”', 0x94),
+            ('•', 0x95),
+            ('–', 0x96),
+            ('—', 0x97),
+            ('˜', 0x98),
+            ('™', 0x99),
+            ('š', 0x9A),
+            ('›', 0x9B),
+            ('œ', 0x9C),
+            ('ž', 0x9E),
+            ('Ÿ', 0x9F),
+        ];
+        for (character, byte) in mappings {
+            assert_eq!(
+                winansi_byte(character),
+                Some(byte),
+                "character {character:?}"
+            );
+        }
+        assert_eq!(winansi_byte('A'), Some(b'A'));
+        assert_eq!(winansi_byte(' '), Some(0x20));
+        assert_eq!(winansi_byte('é'), Some(0xE9));
+        assert_eq!(winansi_byte('中'), None);
+        assert_eq!(winansi_byte('\u{81}'), None);
+
+        let text: String = mappings.iter().map(|(character, _)| *character).collect();
+        let (bytes, width) = encode_text_line(&text, false, 10.0).expect("mapped text");
+        assert_eq!(bytes.len(), mappings.len());
+        assert!(width > 0.0);
+
+        assert_eq!(ascii_width('A', false), 667);
+        assert_eq!(ascii_width('é', false), 556);
+        assert_eq!(ascii_width('中', true), 556);
+    }
+
+    #[test]
+    fn pdf_literal_builder_empty_document_and_format_hashing() {
+        let mut literal = Vec::new();
+        push_pdf_literal(&mut literal, b"a\\b(c)\x7f\x80\n");
+        assert_eq!(literal, b"a\\\\b\\(c\\)\\177\\200\\012".to_vec());
+
+        let binding = SourceBinding {
+            label: None,
+            revision: None,
+            sha256: "00".repeat(32),
+        };
+        let error = build_pdf(&[], 595.28, 841.89, "Sheet1", &binding)
+            .expect_err("empty document must be rejected");
+        match error {
+            PrintPdfError::Pdf(message) => {
+                assert_eq!(message, "a PDF document requires at least one page");
+            }
+            other => panic!("expected Pdf error, got {other:?}"),
+        }
+
+        let mut none_hasher = CanonicalHasher::new();
+        hash_cell_format(&mut none_hasher, None);
+        let none_digest = none_hasher.finish();
+        assert_eq!(none_digest.len(), 64);
+
+        let format = CellFormat::general()
+            .with_number_format("0.00")
+            .with_bold()
+            .with_italic()
+            .with_underline()
+            .with_font_name("Arial")
+            .with_font_size(12.0)
+            .with_font_color(Rgb([1, 2, 3]))
+            .with_fill_color(Rgb([4, 5, 6]))
+            .with_horizontal(HorizontalAlignment::Center)
+            .with_vertical(VerticalAlignment::Top)
+            .with_wrap_text();
+        let mut some_hasher = CanonicalHasher::new();
+        hash_cell_format(&mut some_hasher, Some(format));
+        let some_digest = some_hasher.finish();
+        assert_eq!(some_digest.len(), 64);
+        assert_ne!(some_digest, none_digest);
+    }
+
+    #[test]
+    fn pdf_render_covers_fonts_alignment_blank_lines_grid_off_and_chrome_edges() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, a1("A1"), CellValue::Number(0.0))
+            .expect("set zero");
+        workbook
+            .set_cell_value(0, a1("A2"), CellValue::Text("first\n\nthird".to_owned()))
+            .expect("set multiline");
+        for (address, text) in [
+            ("B1", "center"),
+            ("C1", "right"),
+            ("D1", "left"),
+            ("E1", "bolditalic"),
+        ] {
+            workbook
+                .set_cell_value(0, a1(address), CellValue::Text(text.to_owned()))
+                .expect("set styled text");
+        }
+        workbook
+            .set_cell_format(0, a1("F1"), &CellFormat::general())
+            .expect("empty styled cell");
+        workbook
+            .set_cell_format(
+                0,
+                a1("B1"),
+                &CellFormat::general().with_horizontal(HorizontalAlignment::Center),
+            )
+            .expect("center format");
+        workbook
+            .set_cell_format(
+                0,
+                a1("C1"),
+                &CellFormat::general().with_horizontal(HorizontalAlignment::Right),
+            )
+            .expect("right format");
+        workbook
+            .set_cell_format(
+                0,
+                a1("D1"),
+                &CellFormat::general().with_horizontal(HorizontalAlignment::Left),
+            )
+            .expect("left format");
+        workbook
+            .set_cell_format(
+                0,
+                a1("E1"),
+                &CellFormat::general()
+                    .with_bold()
+                    .with_italic()
+                    .with_font_color(Rgb([10, 20, 30]))
+                    .with_fill_color(Rgb([40, 50, 60])),
+            )
+            .expect("bold italic format");
+
+        let result = exported(
+            &workbook,
+            &PrintSettings {
+                area: Some(CellRange::parse("A1:F2").expect("range")),
+                show_grid_lines: false,
+                header_template: Some(String::new()),
+                footer_template: Some(String::new()),
+                ..settings()
+            },
+        );
+        assert_eq!(result.diagnostics.page_count, 1);
+        assert!(!contains(&result.bytes, b"0.75 0.75 0.75 RG"));
+        assert!(contains(&result.bytes, b"/F2 "));
+        assert!(contains(&result.bytes, b"/F4 "));
+        assert!(contains(&result.bytes, b"(first)"));
+        assert!(contains(&result.bytes, b"(third)"));
+        assert!(contains(&result.bytes, b"(center)"));
+
+        let active = exported(
+            &workbook,
+            &PrintSettings {
+                sheet_name: None,
+                page_numbering: PageNumbering::None,
+                ..PrintSettings::default()
+            },
+        );
+        assert_eq!(active.diagnostics.sheet_name, "Sheet1");
+    }
+
+    #[test]
+    fn export_limits_cover_repeat_spans_breaks_scale_and_page_counts() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, a1("A1"), CellValue::Text("x".to_owned()))
+            .expect("set cell");
+        let base = settings();
+        let bad = |settings: PrintSettings| -> PrintPdfError {
+            export_workbook_pdf(&workbook, &settings).expect_err("limit case must fail")
+        };
+
+        let rows_span = bad(PrintSettings {
+            area: Some(CellRange::parse("A1").expect("range")),
+            max_printed_cells: 1,
+            repeat_rows: Some((1, 2)),
+            ..base.clone()
+        });
+        match rows_span {
+            PrintPdfError::LimitExceeded(message) => {
+                assert_eq!(message, "repeat_rows span 2 exceeds the limit of 1");
+            }
+            other => panic!("expected repeat_rows LimitExceeded, got {other:?}"),
+        }
+
+        let columns_span = bad(PrintSettings {
+            area: Some(CellRange::parse("A1").expect("range")),
+            max_printed_cells: 1,
+            repeat_columns: Some((1, 2)),
+            ..base.clone()
+        });
+        match columns_span {
+            PrintPdfError::LimitExceeded(message) => {
+                assert_eq!(message, "repeat_columns span 2 exceeds the limit of 1");
+            }
+            other => panic!("expected repeat_columns LimitExceeded, got {other:?}"),
+        }
+
+        let break_result = exported(
+            &workbook,
+            &PrintSettings {
+                area: Some(CellRange::parse("A1:C1").expect("range")),
+                repeat_columns: Some((1, 1)),
+                column_breaks: vec![1, 3],
+                ..base.clone()
+            },
+        );
+        assert_eq!(break_result.diagnostics.page_count, 2);
+
+        let scaled = bad(PrintSettings {
+            area: Some(CellRange::parse("A1").expect("range")),
+            column_width: f64::from_bits(1),
+            scaling: Scaling::Percent(0.5),
+            ..base.clone()
+        });
+        match scaled {
+            PrintPdfError::Layout(message) => {
+                assert_eq!(message, "scaled metrics must be finite and positive");
+            }
+            other => panic!("expected scaled metrics Layout error, got {other:?}"),
+        }
+
+        let columns_limit = bad(PrintSettings {
+            area: Some(CellRange::parse("A1:J1").expect("range")),
+            column_width: 400.0,
+            row_height: 20.0,
+            max_pages: 1,
+            max_printed_cells: 100,
+            ..base.clone()
+        });
+        match columns_limit {
+            PrintPdfError::LimitExceeded(message) => {
+                assert_eq!(message, "layout requires more than 1 pages; limit is 1");
+            }
+            other => panic!("expected column chunk LimitExceeded, got {other:?}"),
+        }
+
+        let page_limit = bad(PrintSettings {
+            area: Some(CellRange::parse("A1:B2").expect("range")),
+            column_width: 400.0,
+            row_height: 500.0,
+            max_pages: 2,
+            max_printed_cells: 100,
+            ..base.clone()
+        });
+        match page_limit {
+            PrintPdfError::LimitExceeded(message) => {
+                assert_eq!(message, "layout requires 4 pages; limit is 2");
+            }
+            other => panic!("expected page count LimitExceeded, got {other:?}"),
+        }
+
+        let rendered_limit = bad(PrintSettings {
+            area: Some(CellRange::parse("A1").expect("range")),
+            repeat_rows: Some((2, 3)),
+            repeat_columns: Some((2, 3)),
+            max_printed_cells: 4,
+            ..base
+        });
+        match rendered_limit {
+            PrintPdfError::LimitExceeded(message) => {
+                assert_eq!(message, "layout renders 9 grid cells; limit is 4");
+            }
+            other => panic!("expected rendered cells LimitExceeded, got {other:?}"),
+        }
+    }
+}
