@@ -364,7 +364,7 @@ bash scripts/guards/check-agent-docs.sh
 ## C08 detail import and print-area PDF (`print_pdf`, #1029)
 
 `src/print_pdf.rs` (pure library, no new dependencies, no runtime wiring) adds
-two deterministic C08 capabilities:
+deterministic C08 capabilities:
 
 - **Strict CSV/detail import** (`parse_csv`, `CsvOptions`, `CsvImport`):
   RFC 4180 quoting, UTF-8/UTF-16 BOM decoding, explicit delimiter, bounded
@@ -385,7 +385,29 @@ two deterministic C08 capabilities:
   Helvetica family fonts (embedded ASCII/WinAnsi width metrics). Text that
   overflows or is clipped by a page edge is still emitted in full and reported
   in structured `OverflowDiagnostic` entries; cells are never silently dropped.
-  `PdfExport::save_new` publishes no-clobber like `Workbook::save_new`.
+  `PdfExport::save_new` publishes no-clobber like `Workbook::save_new` and
+  fails closed: an existing target (including a dangling symlink) is a
+  `Conflict`, and if the filesystem cannot hard-link the same-directory temp
+  file the call returns `Io` instead of falling back to an overwriting rename.
+  Fit-to-pages scaling searches for the largest scale at which the exact
+  layout paginator's floored whole-item capacity (including repeated bands and
+  manual row/column breaks) satisfies the requested page bound, and returns a
+  `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit.
+- **Source binding metadata** (`SourceBinding`, `PrintSettings::source_binding`,
+  `PrintDiagnostics::source_binding`, `PdfExport::source_binding`): callers
+  may supply `SourceBinding { label, revision, sha256 }` (label/revision are
+  optional; `sha256` must be non-empty). When omitted, the exporter computes a
+  canonical SHA-256 digest of the resolved sheet name, print settings, hidden
+  row/column sets, effective breaks and every workbook sheet's cells, values,
+  formulas, caches and resolved cell formats, and returns it with empty
+  label/revision. The effective binding is written deterministically into the
+  PDF `/Info` dictionary (`/Subject` and `/Keywords`, with non-WinAnsi
+  metadata encoded as UTF-16BE hex) and returned on both diagnostics and the
+  export result. This is a content/settings binding only: authoritative
+  upstream server/Drive document version/revision binding is **deferred to the
+  Drive/Office integration owner**, because this pure crate has no server,
+  authentication, Drive or persistence authority and cannot attest to an
+  upstream revision itself.
 
 **Font boundary:** the pure-crate writer has no TrueType/OpenType parser or
 font bytes, so CJK text (and any other character outside WinAnsi/CP1252)
@@ -395,11 +417,32 @@ Cells outside the print area or in hidden rows/columns do not trigger this
 error because they are not printed. Real CJK support needs an approved font
 embedding dependency/profile in a later slice.
 
-Regression tests live in `tests/print_pdf_c08.rs` (40 tests: CSV quoting/BOM/
+**Deferred C08 boundaries (not promised by this slice):**
+
+- CJK font embedding/TrueType subsetting (text outside WinAnsi is refused, not
+  substituted).
+- Excel LTSC 2024 print/layout parity and native Excel/LibreOffice reopen
+  verification of PDF output.
+- Raw `f64` formatting, number-format/currency/percent rendering, merged-cell
+  layout, and per-column/per-row width/height preservation (all columns/rows
+  use `PrintSettings::column_width`/`row_height`; merges are ignored).
+- GBK/GB18030 CSV decoding and locale-specific date parsing/formatting
+  (import accepts UTF-8/UTF-16 BOM with ISO `YYYY-MM-DD` dates and explicit
+  column types).
+- Formula evaluation: formula cells print their formula text, never cached or
+  calculated values.
+- Workbook-embedded print configuration: `_xlnm.Print_Area`, print titles
+  (`_xlnm.Print_Titles`), worksheet `pageSetup`/`pageMargins` and header/footer
+  XML are not read; only the explicit `PrintSettings` fields above apply.
+
+Regression tests live in `tests/print_pdf_c08.rs` (44 tests: CSV quoting/BOM/
 formula safety/typing/bounds, print-area clipping, hidden row/column omission,
-repeat headers, scaling/fit-to-width, page breaks, numbering, overflow
-diagnostics, CJK refusal, valid PDF structure/xref, deterministic bytes and
-no-clobber save). Run the same crate commands listed under Verification.
+repeat headers, scaling/fit-to-width, exact fit-to-width/fit-to-height
+capacity with repeats/manual breaks, page breaks, numbering, overflow
+diagnostics, CJK refusal, valid PDF structure/xref/Info metadata, computed and
+caller-supplied source binding, deterministic bytes and fail-closed no-clobber
+save), plus the `print_pdf::tests::sha256_matches_known_vectors` unit test.
+Run the same crate commands listed under Verification.
 
 ## Unverified and next owners
 

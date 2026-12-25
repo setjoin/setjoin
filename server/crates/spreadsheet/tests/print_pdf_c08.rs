@@ -11,7 +11,7 @@ use setjoin_spreadsheet::print_pdf::{
     export_workbook_pdf, import_csv_to_workbook, parse_csv, CellKind, CellRange, ColumnKind,
     ColumnType, CsvDiagnosticKind, CsvImport, CsvOptions, ImportWarningKind, Margins, Orientation,
     OverflowKind, PageNumbering, PaperSize, PdfExport, PrintPdfError, PrintSettings, Scaling,
-    SourceEncoding,
+    SourceBinding, SourceEncoding,
 };
 use setjoin_spreadsheet::{CellAddr, CellFormat, CellValue, ExcelDate, Workbook};
 use support::{a1, fixture, replace_part_text};
@@ -108,7 +108,8 @@ fn assert_valid_pdf_structure(bytes: &[u8], expected_pages: usize) -> Vec<Vec<u8
     let mut parts = header.split_whitespace();
     assert_eq!(parts.next(), Some("0"));
     let entry_count: usize = parts.next().expect("entry count").parse().expect("numeric");
-    assert_eq!(entry_count, 7 + expected_pages * 2);
+    // Catalog, Pages, four fonts, Info object, then two objects per page.
+    assert_eq!(entry_count, 8 + expected_pages * 2);
 
     let mut cursor = xref_offset + b"xref\n".len() + header_end + 1;
     assert_eq!(&bytes[cursor..cursor + 20], b"0000000000 65535 f \n");
@@ -141,6 +142,16 @@ fn assert_valid_pdf_structure(bytes: &[u8], expected_pages: usize) -> Vec<Vec<u8
         &bytes[cursor..],
         format!("/Size {entry_count}").as_bytes()
     ));
+    assert!(
+        contains_bytes(&bytes[cursor..], b"/Info 7 0 R"),
+        "trailer must reference the Info object"
+    );
+    assert!(
+        contains_bytes(bytes, b"7 0 obj\n<< /Producer "),
+        "Info object must carry Producer metadata"
+    );
+    assert!(contains_bytes(bytes, b"/Subject "));
+    assert!(contains_bytes(bytes, b"/Keywords "));
     assert_eq!(
         count_occurrences(bytes, b"/Type /Page "),
         expected_pages,
@@ -961,6 +972,124 @@ fn pdf_output_is_deterministic_byte_for_byte() {
 }
 
 #[test]
+fn pdf_source_binding_records_computed_digest_and_caller_metadata() {
+    let mut workbook = Workbook::with_sheet_name("Sheet1").expect("workbook");
+    set_text(&mut workbook, 0, "A1", "Header");
+    set_number(&mut workbook, 0, "B1", 42.0);
+    let settings = default_settings();
+    let result = export(&workbook, &settings);
+
+    let computed = &result.source_binding;
+    assert_eq!(computed, &result.diagnostics.source_binding);
+    assert_eq!(computed.label, None);
+    assert_eq!(computed.revision, None);
+    assert_eq!(computed.sha256.len(), 64);
+    assert!(
+        computed
+            .sha256
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character)),
+        "digest must be lowercase hex: {}",
+        computed.sha256
+    );
+    assert!(contains_bytes(
+        &result.bytes,
+        b"/Subject (source-binding sha256="
+    ));
+    assert!(contains_bytes(&result.bytes, computed.sha256.as_bytes()));
+    assert!(contains_bytes(
+        &result.bytes,
+        format!("setjoin-source-sha256:{}", computed.sha256).as_bytes()
+    ));
+    let repeated = export(&workbook, &settings);
+    assert_eq!(result.source_binding, repeated.source_binding);
+    assert_eq!(result.bytes, repeated.bytes);
+
+    let mut changed_workbook = workbook.clone();
+    set_text(&mut changed_workbook, 0, "A1", "Changed");
+    let changed_content = export(&changed_workbook, &settings);
+    assert_ne!(
+        changed_content.source_binding.sha256, computed.sha256,
+        "changing workbook content must change the computed digest"
+    );
+    let changed_settings = export(
+        &workbook,
+        &PrintSettings {
+            margins: Margins {
+                left: 40.0,
+                ..Margins::default()
+            },
+            ..settings.clone()
+        },
+    );
+    assert_ne!(
+        changed_settings.source_binding.sha256, computed.sha256,
+        "changing print settings must change the computed digest"
+    );
+
+    let supplied = SourceBinding {
+        label: Some("Drive file 42".to_owned()),
+        revision: Some("rev-7".to_owned()),
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+    };
+    let supplied_export = export(
+        &workbook,
+        &PrintSettings {
+            source_binding: Some(supplied.clone()),
+            ..settings.clone()
+        },
+    );
+    assert_eq!(supplied_export.source_binding, supplied);
+    assert_eq!(supplied_export.diagnostics.source_binding, supplied);
+    assert!(contains_bytes(
+        &supplied_export.bytes,
+        b"source-binding sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; revision=rev-7; label=Drive file 42"
+    ));
+    assert!(contains_bytes(
+        &supplied_export.bytes,
+        b"setjoin-source-revision:rev-7"
+    ));
+    let supplied_again = export(
+        &workbook,
+        &PrintSettings {
+            source_binding: Some(supplied.clone()),
+            ..settings.clone()
+        },
+    );
+    assert_eq!(supplied_export.bytes, supplied_again.bytes);
+
+    // Non-WinAnsi caller metadata is encoded as UTF-16BE hex, not rejected.
+    let unicode = SourceBinding {
+        label: Some("报告".to_owned()),
+        revision: None,
+        sha256: "ab".repeat(32),
+    };
+    let unicode_export = export(
+        &workbook,
+        &PrintSettings {
+            source_binding: Some(unicode),
+            ..settings.clone()
+        },
+    );
+    assert_valid_pdf_structure(&unicode_export.bytes, 1);
+    assert!(contains_bytes(&unicode_export.bytes, b"<FEFF"));
+
+    let empty_digest = export_workbook_pdf(
+        &workbook,
+        &PrintSettings {
+            source_binding: Some(SourceBinding {
+                label: None,
+                revision: None,
+                sha256: "   ".to_owned(),
+            }),
+            ..settings
+        },
+    )
+    .expect_err("empty source digest must be rejected");
+    assert!(matches!(empty_digest, PrintPdfError::Layout(_)));
+}
+
+#[test]
 fn pdf_print_area_clips_cells_outside_and_reports_excluded_count() {
     let mut workbook = Workbook::with_sheet_name("Data").expect("workbook");
     set_text(&mut workbook, 0, "A1", "OUTSIDE");
@@ -1209,6 +1338,95 @@ fn pdf_fit_to_height_packs_tall_content_onto_one_page() {
         (fit_both.diagnostics.effective_scale - expected_scale).abs() < 1e-9,
         "the smaller width/height fit target wins"
     );
+}
+
+#[test]
+fn pdf_fit_to_width_uses_actual_floored_page_capacity() {
+    let mut workbook = Workbook::with_sheet_name("Wide15").expect("workbook");
+    for column in 1..=15u32 {
+        let address = CellAddr::new(1, column).expect("addr");
+        workbook
+            .set_cell_value(0, address, CellValue::Text(format!("C{column}")))
+            .expect("set cell");
+    }
+    let base = PrintSettings {
+        sheet_name: Some("Wide15".to_owned()),
+        area: Some(CellRange::parse("A1:O1").expect("range")),
+        ..default_settings()
+    };
+    let unscaled = export(&workbook, &base);
+    assert_eq!(
+        unscaled.diagnostics.page_count, 3,
+        "15 columns of 72 pt at 100% cannot fit in two A4 portrait pages"
+    );
+
+    // A4 portrait with default 36 pt margins leaves 523.28 pt of content
+    // width; 15 columns at 100% give 7 columns/page (3 pages). The old
+    // fractional estimate asked for ~0.969 which still floored to 7
+    // columns/page; the exact search must land at <= 8 * 72 * scale <= 523.28
+    // and output at most two pages wide.
+    let fitted = export(
+        &workbook,
+        &PrintSettings {
+            scaling: Scaling::fit_to_width(2),
+            ..base
+        },
+    );
+    assert_eq!(fitted.diagnostics.page_count, 2);
+    let scale = fitted.diagnostics.effective_scale;
+    assert!(scale <= 523.28 / (8.0 * 72.0) + 1e-9, "scale {scale}");
+    assert!(scale > 523.28 / (9.0 * 72.0), "scale {scale}");
+    let streams = assert_valid_pdf_structure(&fitted.bytes, 2);
+    let mut seen = Vec::new();
+    for stream in &streams {
+        let mut columns_on_page = 0usize;
+        for column in 1..=15u32 {
+            let label = format!("(C{column})");
+            if contains_bytes(stream, label.as_bytes()) {
+                columns_on_page += 1;
+                seen.push(column);
+            }
+        }
+        assert!(
+            columns_on_page <= 8,
+            "each page must hold at most the floored capacity of 8 columns, got {columns_on_page}"
+        );
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (1..=15u32).collect::<Vec<_>>());
+}
+
+#[test]
+fn pdf_fit_to_height_accounts_for_repeat_rows_and_manual_breaks() {
+    let mut workbook = Workbook::with_sheet_name("TallBreak").expect("workbook");
+    set_text(&mut workbook, 0, "A1", "HDR");
+    for row in 2..=82u32 {
+        let address = CellAddr::new(row, 1).expect("addr");
+        workbook
+            .set_cell_value(0, address, CellValue::Text(format!("R{row}")))
+            .expect("set row");
+    }
+    let settings = PrintSettings {
+        sheet_name: Some("TallBreak".to_owned()),
+        area: Some(CellRange::parse("A1:A82").expect("range")),
+        repeat_rows: Some((1, 1)),
+        row_breaks: vec![43],
+        scaling: Scaling::fit_to_height(2),
+        ..default_settings()
+    };
+    let fitted = export(&workbook, &settings);
+    assert_eq!(fitted.diagnostics.page_count, 2);
+    assert!(fitted.diagnostics.effective_scale < 1.0);
+    let streams = assert_valid_pdf_structure(&fitted.bytes, 2);
+    for stream in &streams {
+        assert!(contains_bytes(stream, b"(HDR)"));
+    }
+    assert!(contains_bytes(&streams[0], b"(R42)"));
+    assert!(!contains_bytes(&streams[0], b"(R43)"));
+    assert!(!contains_bytes(&streams[0], b"(R82)"));
+    assert!(contains_bytes(&streams[1], b"(R43)"));
+    assert!(contains_bytes(&streams[1], b"(R82)"));
+    assert!(!contains_bytes(&streams[1], b"(R42)"));
 }
 
 #[test]
@@ -1856,6 +2074,48 @@ fn pdf_save_new_never_overwrites_an_existing_report() {
     assert_eq!(
         names,
         BTreeSet::from(["existing.pdf".to_owned(), "report.pdf".to_owned(),])
+    );
+}
+
+#[test]
+fn pdf_save_new_fails_closed_on_preexisting_target_without_temp_leftovers() {
+    let mut workbook = Workbook::with_sheet_name("Sheet1").expect("workbook");
+    set_text(&mut workbook, 0, "A1", "New report");
+    let result = export(&workbook, &default_settings());
+    let directory = tempfile::tempdir().expect("tempdir");
+    let target = directory.path().join("existing.pdf");
+    std::fs::write(&target, b"sentinel existing report").expect("seed target");
+
+    let error = result
+        .save_new(&target)
+        .expect_err("pre-existing target must never be overwritten");
+    assert!(matches!(error, PrintPdfError::Conflict(_)));
+    assert_eq!(
+        std::fs::read(&target).expect("target readable"),
+        b"sentinel existing report".as_slice()
+    );
+    let names_after_rejection: BTreeSet<String> = std::fs::read_dir(directory.path())
+        .expect("dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        names_after_rejection,
+        BTreeSet::from(["existing.pdf".to_owned()]),
+        "failed no-clobber save must not leave temp files"
+    );
+
+    let fresh = directory.path().join("fresh.pdf");
+    result.save_new(&fresh).expect("fresh target saves");
+    assert_eq!(std::fs::read(&fresh).expect("fresh bytes"), result.bytes);
+    assert_eq!(
+        std::fs::read(&target).expect("target unchanged"),
+        b"sentinel existing report".as_slice()
     );
 }
 

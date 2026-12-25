@@ -1633,6 +1633,23 @@ pub enum PageNumbering {
     Footer,
 }
 
+/// Deterministic source identity recorded in the PDF `/Info` dictionary.
+///
+/// Callers that know their upstream document identity (for example a Drive
+/// file id and revision) can supply it through [`PrintSettings::source_binding`].
+/// When omitted, the exporter computes a canonical SHA-256 digest of the
+/// workbook content and print settings and records it with no label/revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceBinding {
+    /// Optional human-readable source label (for example a file name).
+    pub label: Option<String>,
+    /// Optional upstream document revision/version token.
+    pub revision: Option<String>,
+    /// Lowercase hex SHA-256 digest (or caller-supplied version token) of the
+    /// source document. Must not be empty.
+    pub sha256: String,
+}
+
 /// Configuration for [`export_workbook_pdf`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrintSettings {
@@ -1674,6 +1691,11 @@ pub struct PrintSettings {
     pub max_pages: usize,
     /// Maximum grid cell positions rendered across all pages.
     pub max_printed_cells: usize,
+    /// Optional caller-supplied source identity. When `None`, the exporter
+    /// computes a canonical SHA-256 digest of the workbook content and
+    /// settings; the effective binding is written into the PDF `/Info`
+    /// dictionary and returned on [`PdfExport`]/[`PrintDiagnostics`].
+    pub source_binding: Option<SourceBinding>,
 }
 
 impl Default for PrintSettings {
@@ -1698,6 +1720,7 @@ impl Default for PrintSettings {
             font_size: 10.0,
             max_pages: 10_000,
             max_printed_cells: 1_000_000,
+            source_binding: None,
         }
     }
 }
@@ -1774,6 +1797,8 @@ pub struct PrintDiagnostics {
     pub formula_cells: Vec<CellAddr>,
     /// Cell and header/footer clipping/overflow diagnostics in render order.
     pub overflows: Vec<OverflowDiagnostic>,
+    /// Effective source identity carried into the PDF `/Info` dictionary.
+    pub source_binding: SourceBinding,
 }
 
 /// Successful PDF export: deterministic bytes plus structured diagnostics.
@@ -1783,6 +1808,8 @@ pub struct PdfExport {
     pub bytes: Vec<u8>,
     /// Layout, clipping and overflow diagnostics.
     pub diagnostics: PrintDiagnostics,
+    /// Effective source identity carried into the PDF `/Info` dictionary.
+    pub source_binding: SourceBinding,
 }
 
 impl PdfExport {
@@ -1799,11 +1826,15 @@ impl PdfExport {
     /// and removed on failure.
     pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), PrintPdfError> {
         let destination = path.as_ref();
-        if destination.exists() {
-            return Err(PrintPdfError::Conflict(format!(
-                "destination already exists and is never overwritten: {}",
-                destination.display()
-            )));
+        match std::fs::symlink_metadata(destination) {
+            Ok(_) => {
+                return Err(PrintPdfError::Conflict(format!(
+                    "destination already exists and is never overwritten: {}",
+                    destination.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(PrintPdfError::Io(error)),
         }
         let file_name = destination.file_name().ok_or_else(|| {
             PrintPdfError::Conflict("destination path has no file name".to_owned())
@@ -1863,27 +1894,20 @@ impl PdfExport {
                 let _ = std::fs::remove_file(&temp_path);
                 Ok(())
             }
-            Err(_) => {
-                if destination.exists() {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(PrintPdfError::Conflict(format!(
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    || std::fs::symlink_metadata(destination).is_ok()
+                {
+                    Err(PrintPdfError::Conflict(format!(
                         "destination already exists and is never overwritten: {}",
                         destination.display()
-                    )));
-                }
-                match std::fs::rename(&temp_path, destination) {
-                    Ok(()) => Ok(()),
-                    Err(rename_error) => {
-                        let _ = std::fs::remove_file(&temp_path);
-                        if destination.exists() {
-                            Err(PrintPdfError::Conflict(format!(
-                                "destination already exists and is never overwritten: {}",
-                                destination.display()
-                            )))
-                        } else {
-                            Err(PrintPdfError::Io(rename_error))
-                        }
-                    }
+                    )))
+                } else {
+                    // Never fall back to rename: it would silently clobber an
+                    // existing target on filesystems/races where hard links
+                    // are unsupported. Fail closed instead.
+                    Err(PrintPdfError::Io(error))
                 }
             }
         }
@@ -1982,6 +2006,13 @@ fn validate_settings(settings: &PrintSettings) -> Result<(), PrintPdfError> {
                     "fit-to-pages targets must be at least 1 page".to_owned(),
                 ));
             }
+        }
+    }
+    if let Some(binding) = &settings.source_binding {
+        if binding.sha256.trim().is_empty() {
+            return Err(PrintPdfError::Layout(
+                "source_binding.sha256 must not be empty".to_owned(),
+            ));
         }
     }
     if !settings.column_width.is_finite() || settings.column_width <= 0.0 {
@@ -2180,22 +2211,6 @@ fn count_visible(low: u32, high: u32, hidden: &BTreeSet<u32>) -> usize {
     total.saturating_sub(hidden_count)
 }
 
-fn fit_scale(
-    target_pages: u32,
-    content_extent: f64,
-    body_count: usize,
-    repeat_count: usize,
-    item_size: f64,
-) -> f64 {
-    let pages = f64::from(target_pages);
-    let used = body_count as f64 * item_size + pages * repeat_count as f64 * item_size;
-    if used <= 0.0 {
-        1.0
-    } else {
-        (pages * content_extent / used).min(1.0)
-    }
-}
-
 fn chunk_items(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> Vec<Vec<u32>> {
     let capacity = capacity.max(1);
     let mut chunks: Vec<Vec<u32>> = Vec::new();
@@ -2216,6 +2231,123 @@ fn chunk_items(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> Vec<Ve
         chunks.push(Vec::new());
     }
     chunks
+}
+
+struct PaginationInput<'a> {
+    content_width: f64,
+    content_height: f64,
+    column_width: f64,
+    row_height: f64,
+    repeat_visible_columns: usize,
+    repeat_visible_rows: usize,
+    body_columns: &'a [u32],
+    body_rows: &'a [u32],
+    column_breaks: &'a BTreeSet<u32>,
+    row_breaks: &'a BTreeSet<u32>,
+}
+
+struct Pagination {
+    capacity_columns: usize,
+    capacity_rows: usize,
+    column_chunks: Vec<Vec<u32>>,
+    row_chunks: Vec<Vec<u32>>,
+}
+
+impl PaginationInput<'_> {
+    fn column_chunks(&self, scale: f64) -> Result<(usize, Vec<Vec<u32>>), PrintPdfError> {
+        let col_width = self.column_width * scale;
+        let body_count = self.body_columns.len();
+        let capacity = if body_count == 0 {
+            1
+        } else {
+            let available = self.content_width - self.repeat_visible_columns as f64 * col_width;
+            if available <= 0.0 {
+                return Err(PrintPdfError::Layout(
+                    "repeated columns occupy the full page width; no room for body columns"
+                        .to_owned(),
+                ));
+            }
+            let raw = (available + 1e-9) / col_width;
+            if raw >= body_count as f64 {
+                body_count
+            } else {
+                raw.floor().max(1.0) as usize
+            }
+        };
+        let chunks = chunk_items(self.body_columns, capacity, self.column_breaks);
+        Ok((capacity, chunks))
+    }
+
+    fn row_chunks(&self, scale: f64) -> Result<(usize, Vec<Vec<u32>>), PrintPdfError> {
+        let row_height = self.row_height * scale;
+        let body_count = self.body_rows.len();
+        let capacity = if body_count == 0 {
+            1
+        } else {
+            let available = self.content_height - self.repeat_visible_rows as f64 * row_height;
+            if available <= 0.0 {
+                return Err(PrintPdfError::Layout(
+                    "repeated rows occupy the full page height; no room for body rows".to_owned(),
+                ));
+            }
+            let raw = (available + 1e-9) / row_height;
+            if raw >= body_count as f64 {
+                body_count
+            } else {
+                raw.floor().max(1.0) as usize
+            }
+        };
+        let chunks = chunk_items(self.body_rows, capacity, self.row_breaks);
+        Ok((capacity, chunks))
+    }
+
+    fn paginate(&self, scale: f64) -> Result<Pagination, PrintPdfError> {
+        let (capacity_columns, column_chunks) = self.column_chunks(scale)?;
+        let (capacity_rows, row_chunks) = self.row_chunks(scale)?;
+        Ok(Pagination {
+            capacity_columns,
+            capacity_rows,
+            column_chunks,
+            row_chunks,
+        })
+    }
+}
+
+fn fit_axis_scale<F>(axis: &str, target: u32, mut page_count_at: F) -> Result<f64, PrintPdfError>
+where
+    F: FnMut(f64) -> Result<usize, PrintPdfError>,
+{
+    let target_pages = usize::try_from(target).unwrap_or(usize::MAX);
+    let minimum = MIN_EFFECTIVE_SCALE;
+    let min_pages = page_count_at(minimum)?;
+    if min_pages > target_pages {
+        return Err(PrintPdfError::Layout(format!(
+            "cannot fit content into {target} page(s) {axis} at the minimum scale {minimum}; \
+             manual breaks or repeat bands require {min_pages} page(s)"
+        )));
+    }
+    let maximum = 1.0f64;
+    if matches!(page_count_at(maximum), Ok(pages) if pages <= target_pages) {
+        return Ok(maximum);
+    }
+    let mut low = minimum;
+    let mut high = maximum;
+    for _ in 0..128 {
+        let mid = (low + high) / 2.0;
+        if !(mid > low && mid < high) {
+            break;
+        }
+        let feasible = match page_count_at(mid) {
+            Ok(pages) => pages <= target_pages,
+            Err(_) => false,
+        };
+        if feasible {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2510,18 +2642,483 @@ fn font_object(base_font: &str, bold: bool) -> Vec<u8> {
     .into_bytes()
 }
 
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut schedule = [0u32; 64];
+        for (index, slot) in schedule.iter_mut().take(16).enumerate() {
+            let offset = index * 4;
+            *slot = u32::from_be_bytes([
+                block[offset],
+                block[offset + 1],
+                block[offset + 2],
+                block[offset + 3],
+            ]);
+        }
+        for index in 16..64 {
+            let s0 = schedule[index - 15].rotate_right(7)
+                ^ schedule[index - 15].rotate_right(18)
+                ^ (schedule[index - 15] >> 3);
+            let s1 = schedule[index - 2].rotate_right(17)
+                ^ schedule[index - 2].rotate_right(19)
+                ^ (schedule[index - 2] >> 10);
+            schedule[index] = schedule[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(schedule[index - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = self.state[0];
+        let mut b = self.state[1];
+        let mut c = self.state[2];
+        let mut d = self.state[3];
+        let mut e = self.state[4];
+        let mut f = self.state[5];
+        let mut g = self.state[6];
+        let mut h = self.state[7];
+        for index in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[index])
+                .wrapping_add(schedule[index]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        let mut index = self.buffer_len + 1;
+        if index > 56 {
+            for byte in &mut self.buffer[index..64] {
+                *byte = 0;
+            }
+            let block = self.buffer;
+            self.compress(&block);
+            index = 0;
+        }
+        for byte in &mut self.buffer[index..56] {
+            *byte = 0;
+        }
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+        let mut digest = [0u8; 32];
+        for (slot, &word) in digest
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.state.iter())
+        {
+            *slot = word.to_be_bytes();
+        }
+        digest
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+const SOURCE_DIGEST_VERSION: &[u8] = b"setjoin-spreadsheet-print-pdf-source-v1";
+
+struct CanonicalHasher {
+    hasher: Sha256,
+}
+
+impl CanonicalHasher {
+    fn new() -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(SOURCE_DIGEST_VERSION);
+        Self { hasher }
+    }
+
+    fn tag(&mut self, tag: u8) {
+        self.hasher.update(&[tag]);
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.tag(u8::from(value));
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.hasher.update(&value.to_le_bytes());
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.hasher.update(&value.to_le_bytes());
+    }
+
+    fn f64(&mut self, value: f64) {
+        self.u64(value.to_bits());
+    }
+
+    fn string(&mut self, value: &str) {
+        self.u64(value.len() as u64);
+        self.hasher.update(value.as_bytes());
+    }
+
+    fn opt_string(&mut self, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                self.tag(1);
+                self.string(value);
+            }
+            None => self.tag(0),
+        }
+    }
+
+    fn opt_u32(&mut self, value: Option<u32>) {
+        match value {
+            Some(value) => {
+                self.tag(1);
+                self.u32(value);
+            }
+            None => self.tag(0),
+        }
+    }
+
+    fn opt_f64(&mut self, value: Option<f64>) {
+        match value {
+            Some(value) => {
+                self.tag(1);
+                self.f64(value);
+            }
+            None => self.tag(0),
+        }
+    }
+
+    fn opt_rgb(&mut self, value: Option<crate::format::Rgb>) {
+        match value {
+            Some(rgb) => {
+                self.tag(1);
+                self.hasher.update(&rgb.0);
+            }
+            None => self.tag(0),
+        }
+    }
+
+    fn finish(self) -> String {
+        hex_lower(&self.hasher.finalize())
+    }
+}
+
+fn hash_cell_value(hasher: &mut CanonicalHasher, value: &CellValue) {
+    match value {
+        CellValue::Empty => hasher.tag(0),
+        CellValue::Text(text) => {
+            hasher.tag(1);
+            hasher.string(text);
+        }
+        CellValue::Number(number) => {
+            hasher.tag(2);
+            hasher.f64(*number);
+        }
+        CellValue::Date(date) => {
+            hasher.tag(3);
+            hasher.f64(date.serial());
+        }
+        CellValue::Boolean(value) => {
+            hasher.tag(4);
+            hasher.bool(*value);
+        }
+        CellValue::Error(literal) => {
+            hasher.tag(5);
+            hasher.string(literal);
+        }
+    }
+}
+
+fn hash_cell_format(hasher: &mut CanonicalHasher, format: Option<crate::format::CellFormat>) {
+    match format {
+        None => hasher.tag(0),
+        Some(format) => {
+            hasher.tag(1);
+            hasher.string(&format.number_format);
+            hasher.bool(format.bold);
+            hasher.bool(format.italic);
+            hasher.bool(format.underline);
+            hasher.opt_string(format.font_name.as_deref());
+            hasher.opt_f64(format.font_size);
+            hasher.opt_rgb(format.font_color);
+            hasher.opt_rgb(format.fill_color);
+            hasher.opt_string(format.horizontal.map(HorizontalAlignment::as_str));
+            hasher.opt_string(
+                format
+                    .vertical
+                    .map(crate::format::VerticalAlignment::as_str),
+            );
+            hasher.bool(format.wrap_text);
+        }
+    }
+}
+
+struct SourceDigestInput<'a> {
+    workbook: &'a Workbook,
+    sheet_name: &'a str,
+    settings: &'a PrintSettings,
+    print_area: CellRange,
+    hidden_rows: &'a BTreeSet<u32>,
+    hidden_columns: &'a BTreeSet<u32>,
+    row_breaks: &'a BTreeSet<u32>,
+    column_breaks: &'a BTreeSet<u32>,
+}
+
+fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
+    let SourceDigestInput {
+        workbook,
+        sheet_name,
+        settings,
+        print_area,
+        hidden_rows,
+        hidden_columns,
+        row_breaks,
+        column_breaks,
+    } = input;
+    let mut hasher = CanonicalHasher::new();
+    hasher.string(sheet_name);
+    hasher.tag(match settings.paper {
+        PaperSize::A4 => 0,
+        PaperSize::Letter => 1,
+    });
+    hasher.tag(match settings.orientation {
+        Orientation::Portrait => 0,
+        Orientation::Landscape => 1,
+    });
+    let margins = settings.margins;
+    for value in [
+        margins.top,
+        margins.right,
+        margins.bottom,
+        margins.left,
+        margins.header,
+        margins.footer,
+    ] {
+        hasher.f64(value);
+    }
+    hasher.u32(print_area.start().row());
+    hasher.u32(print_area.start().column());
+    hasher.u32(print_area.end().row());
+    hasher.u32(print_area.end().column());
+    match settings.scaling {
+        Scaling::Percent(percent) => {
+            hasher.tag(0);
+            hasher.f64(percent);
+        }
+        Scaling::FitToPages { wide, tall } => {
+            hasher.tag(1);
+            hasher.opt_u32(wide);
+            hasher.opt_u32(tall);
+        }
+    }
+    for breaks in [row_breaks, column_breaks] {
+        hasher.u64(breaks.len() as u64);
+        for &item in breaks {
+            hasher.u32(item);
+        }
+    }
+    for repeat in [settings.repeat_rows, settings.repeat_columns] {
+        match repeat {
+            Some((first, last)) => {
+                hasher.tag(1);
+                hasher.u32(first);
+                hasher.u32(last);
+            }
+            None => hasher.tag(0),
+        }
+    }
+    hasher.tag(match settings.page_numbering {
+        PageNumbering::None => 0,
+        PageNumbering::Header => 1,
+        PageNumbering::Footer => 2,
+    });
+    hasher.opt_string(settings.header_template.as_deref());
+    hasher.opt_string(settings.footer_template.as_deref());
+    hasher.bool(settings.show_grid_lines);
+    hasher.f64(settings.column_width);
+    hasher.f64(settings.row_height);
+    hasher.f64(settings.font_size);
+    hasher.u64(settings.max_pages as u64);
+    hasher.u64(settings.max_printed_cells as u64);
+    for hidden in [hidden_rows, hidden_columns] {
+        hasher.u64(hidden.len() as u64);
+        for &item in hidden {
+            hasher.u32(item);
+        }
+    }
+    hasher.u64(workbook.sheet_count() as u64);
+    for index in 0..workbook.sheet_count() {
+        let Some(sheet) = workbook.sheet(index) else {
+            continue;
+        };
+        hasher.string(sheet.name());
+        hasher.u32(sheet.sheet_id());
+        hasher.u64(sheet.cell_count() as u64);
+        for (address, cell) in sheet.cells() {
+            hasher.u32(address.row());
+            hasher.u32(address.column());
+            hash_cell_value(&mut hasher, &cell.value);
+            hasher.opt_string(cell.formula.as_deref());
+            match &cell.cached {
+                Some(value) => {
+                    hasher.tag(1);
+                    hash_cell_value(&mut hasher, value);
+                }
+                None => hasher.tag(0),
+            }
+            hash_cell_format(&mut hasher, workbook.cell_format(index, address));
+        }
+    }
+    hasher.finish()
+}
+
+fn push_pdf_metadata_string(out: &mut Vec<u8>, text: &str) {
+    let mut encoded = Vec::with_capacity(text.len());
+    let mut winansi = true;
+    for character in text.chars() {
+        match winansi_byte(character) {
+            Some(byte) => encoded.push(byte),
+            None => {
+                winansi = false;
+                break;
+            }
+        }
+    }
+    if winansi {
+        out.push(b'(');
+        push_pdf_literal(out, &encoded);
+        out.push(b')');
+    } else {
+        out.extend_from_slice(b"<FEFF");
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(format!("{unit:04X}").as_bytes());
+        }
+        out.push(b'>');
+    }
+}
+
+fn build_info_object(sheet_name: &str, source_binding: &SourceBinding) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"<< /Producer ");
+    push_pdf_metadata_string(&mut out, "Setjoin spreadsheet PDF writer");
+    out.extend_from_slice(b" /Title ");
+    push_pdf_metadata_string(&mut out, &format!("{sheet_name} print export"));
+    out.extend_from_slice(b" /Subject ");
+    let subject = format!(
+        "source-binding sha256={}; revision={}; label={}",
+        source_binding.sha256,
+        source_binding.revision.as_deref().unwrap_or(""),
+        source_binding.label.as_deref().unwrap_or("")
+    );
+    push_pdf_metadata_string(&mut out, &subject);
+    out.extend_from_slice(b" /Keywords ");
+    let keywords = match &source_binding.revision {
+        Some(revision) => format!(
+            "setjoin-source-sha256:{};setjoin-source-revision:{}",
+            source_binding.sha256, revision
+        ),
+        None => format!("setjoin-source-sha256:{}", source_binding.sha256),
+    };
+    push_pdf_metadata_string(&mut out, &keywords);
+    out.extend_from_slice(b" >>");
+    out
+}
+
 fn build_pdf(
     page_contents: &[Vec<u8>],
     page_width: f64,
     page_height: f64,
+    sheet_name: &str,
+    source_binding: &SourceBinding,
 ) -> Result<Vec<u8>, PrintPdfError> {
     if page_contents.is_empty() {
         return Err(PrintPdfError::Pdf(
             "a PDF document requires at least one page".to_owned(),
         ));
     }
-    const FIRST_PAGE_OBJECT: usize = 7;
-    let mut objects: Vec<Vec<u8>> = Vec::with_capacity(6 + page_contents.len() * 2);
+    const INFO_OBJECT: usize = 7;
+    const FIRST_PAGE_OBJECT: usize = 8;
+    let mut objects: Vec<Vec<u8>> = Vec::with_capacity(7 + page_contents.len() * 2);
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
     let kids: Vec<String> = (0..page_contents.len())
         .map(|index| format!("{} 0 R", FIRST_PAGE_OBJECT + index * 2))
@@ -2538,6 +3135,7 @@ fn build_pdf(
     objects.push(font_object("Helvetica-Bold", true));
     objects.push(font_object("Helvetica-Oblique", false));
     objects.push(font_object("Helvetica-BoldOblique", true));
+    objects.push(build_info_object(sheet_name, source_binding));
     for (index, content) in page_contents.iter().enumerate() {
         let page_object = FIRST_PAGE_OBJECT + index * 2;
         let content_object = page_object + 1;
@@ -2578,8 +3176,8 @@ fn build_pdf(
     }
     out.extend_from_slice(
         format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-            objects.len() + 1
+            "trailer\n<< /Size {} /Root 1 0 R /Info {INFO_OBJECT} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1,
         )
         .as_bytes(),
     );
@@ -3105,85 +3703,6 @@ pub fn export_workbook_pdf(
     let content_width = page_width - margins.left - margins.right;
     let content_height = page_height - margins.top - margins.bottom;
 
-    let scale = match settings.scaling {
-        Scaling::Percent(percent) => percent / 100.0,
-        Scaling::FitToPages { wide, tall } => {
-            let mut candidate = 1.0f64;
-            if let Some(wide) = wide {
-                candidate = candidate.min(fit_scale(
-                    wide,
-                    content_width,
-                    body_columns_count,
-                    repeat_visible_columns,
-                    settings.column_width,
-                ));
-            }
-            if let Some(tall) = tall {
-                candidate = candidate.min(fit_scale(
-                    tall,
-                    content_height,
-                    body_rows_count,
-                    repeat_visible_rows,
-                    settings.row_height,
-                ));
-            }
-            candidate
-        }
-    };
-    if !scale.is_finite() || scale < MIN_EFFECTIVE_SCALE || scale > 1_000.0 {
-        return Err(PrintPdfError::Layout(format!(
-            "effective scale {scale} is outside the supported range {MIN_EFFECTIVE_SCALE}..=1000"
-        )));
-    }
-    let col_width = settings.column_width * scale;
-    let row_height = settings.row_height * scale;
-    let font_size = settings.font_size * scale;
-    let padding = 2.0 * scale;
-    if !col_width.is_finite()
-        || !row_height.is_finite()
-        || !font_size.is_finite()
-        || col_width <= 0.0
-        || row_height <= 0.0
-        || font_size <= 0.0
-    {
-        return Err(PrintPdfError::Layout(
-            "scaled metrics must be finite and positive".to_owned(),
-        ));
-    }
-
-    let repeat_columns_width = repeat_visible_columns as f64 * col_width;
-    let repeat_rows_height = repeat_visible_rows as f64 * row_height;
-    let body_available_width = content_width - repeat_columns_width;
-    let body_available_height = content_height - repeat_rows_height;
-    let capacity_columns = if body_columns_count == 0 {
-        1
-    } else if body_available_width <= 0.0 {
-        return Err(PrintPdfError::Layout(
-            "repeated columns occupy the full page width; no room for body columns".to_owned(),
-        ));
-    } else {
-        let raw = (body_available_width + 1e-9) / col_width;
-        if raw >= body_columns_count as f64 {
-            body_columns_count
-        } else {
-            raw.floor().max(1.0) as usize
-        }
-    };
-    let capacity_rows = if body_rows_count == 0 {
-        1
-    } else if body_available_height <= 0.0 {
-        return Err(PrintPdfError::Layout(
-            "repeated rows occupy the full page height; no room for body rows".to_owned(),
-        ));
-    } else {
-        let raw = (body_available_height + 1e-9) / row_height;
-        if raw >= body_rows_count as f64 {
-            body_rows_count
-        } else {
-            raw.floor().max(1.0) as usize
-        }
-    };
-
     let row_breaks: BTreeSet<u32> = settings
         .row_breaks
         .iter()
@@ -3210,6 +3729,69 @@ pub fn export_workbook_pdf(
                     .is_some_and(|(first, last)| *column >= first && *column <= last)
         })
         .collect();
+
+    let (area_rows, repeat_rows_vec, body_rows) =
+        repeat_and_body_rows(print_area, settings.repeat_rows, &hidden_rows);
+    let (area_columns, repeat_columns_vec, body_columns) =
+        repeat_and_body_columns(print_area, settings.repeat_columns, &hidden_columns);
+
+    let pagination_input = PaginationInput {
+        content_width,
+        content_height,
+        column_width: settings.column_width,
+        row_height: settings.row_height,
+        repeat_visible_columns,
+        repeat_visible_rows,
+        body_columns: &body_columns,
+        body_rows: &body_rows,
+        column_breaks: &column_breaks,
+        row_breaks: &row_breaks,
+    };
+
+    let scale = match settings.scaling {
+        Scaling::Percent(percent) => percent / 100.0,
+        Scaling::FitToPages { wide, tall } => {
+            let mut candidate = 1.0f64;
+            if let Some(wide) = wide {
+                candidate = candidate.min(fit_axis_scale("wide", wide, |candidate_scale| {
+                    Ok(pagination_input.column_chunks(candidate_scale)?.1.len())
+                })?);
+            }
+            if let Some(tall) = tall {
+                candidate = candidate.min(fit_axis_scale("tall", tall, |candidate_scale| {
+                    Ok(pagination_input.row_chunks(candidate_scale)?.1.len())
+                })?);
+            }
+            candidate
+        }
+    };
+    if !scale.is_finite() || scale < MIN_EFFECTIVE_SCALE || scale > 1_000.0 {
+        return Err(PrintPdfError::Layout(format!(
+            "effective scale {scale} is outside the supported range {MIN_EFFECTIVE_SCALE}..=1000"
+        )));
+    }
+    let col_width = settings.column_width * scale;
+    let row_height = settings.row_height * scale;
+    let font_size = settings.font_size * scale;
+    let padding = 2.0 * scale;
+    if !col_width.is_finite()
+        || !row_height.is_finite()
+        || !font_size.is_finite()
+        || col_width <= 0.0
+        || row_height <= 0.0
+        || font_size <= 0.0
+    {
+        return Err(PrintPdfError::Layout(
+            "scaled metrics must be finite and positive".to_owned(),
+        ));
+    }
+
+    let Pagination {
+        capacity_columns,
+        capacity_rows,
+        column_chunks,
+        row_chunks,
+    } = pagination_input.paginate(scale)?;
 
     let auto_row_chunks = if body_rows_count == 0 {
         1
@@ -3244,12 +3826,6 @@ pub fn export_workbook_pdf(
         )));
     }
 
-    let (area_rows, repeat_rows_vec, body_rows) =
-        repeat_and_body_rows(print_area, settings.repeat_rows, &hidden_rows);
-    let (area_columns, repeat_columns_vec, body_columns) =
-        repeat_and_body_columns(print_area, settings.repeat_columns, &hidden_columns);
-    let row_chunks = chunk_items(&body_rows, capacity_rows, &row_breaks);
-    let column_chunks = chunk_items(&body_columns, capacity_columns, &column_breaks);
     let page_count = row_chunks.len().saturating_mul(column_chunks.len());
     if page_count == 0 || page_count > settings.max_pages {
         return Err(PrintPdfError::LimitExceeded(format!(
@@ -3350,7 +3926,30 @@ pub fn export_workbook_pdf(
         .filter(relevant_hidden_columns)
         .collect();
 
-    let bytes = build_pdf(&page_contents, page_width, page_height)?;
+    let source_binding = match &settings.source_binding {
+        Some(binding) => binding.clone(),
+        None => SourceBinding {
+            label: None,
+            revision: None,
+            sha256: compute_source_digest(SourceDigestInput {
+                workbook,
+                sheet_name: sheet.name(),
+                settings,
+                print_area,
+                hidden_rows: &hidden_rows,
+                hidden_columns: &hidden_columns,
+                row_breaks: &row_breaks,
+                column_breaks: &column_breaks,
+            }),
+        },
+    };
+    let bytes = build_pdf(
+        &page_contents,
+        page_width,
+        page_height,
+        sheet.name(),
+        &source_binding,
+    )?;
     let diagnostics = PrintDiagnostics {
         sheet_name: sheet.name().to_owned(),
         page_count: page_contents.len(),
@@ -3364,6 +3963,37 @@ pub fn export_workbook_pdf(
         hidden_columns: hidden_columns_vec,
         formula_cells: formula_cells.into_iter().collect(),
         overflows,
+        source_binding: source_binding.clone(),
     };
-    Ok(PdfExport { bytes, diagnostics })
+    Ok(PdfExport {
+        bytes,
+        diagnostics,
+        source_binding,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hex_lower, Sha256};
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        let empty = Sha256::new().finalize();
+        assert_eq!(
+            hex_lower(&empty),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut abc = Sha256::new();
+        abc.update(b"abc");
+        assert_eq!(
+            hex_lower(&abc.finalize()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut two_blocks = Sha256::new();
+        two_blocks.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            hex_lower(&two_blocks.finalize()),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
 }
