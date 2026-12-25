@@ -222,7 +222,7 @@ SELECT is(notes_color_validate('yellow'), 'yellow', 'valid color token accepted'
 SELECT is(notes_color_validate(NULL), NULL::text, 'NULL color is legal');
 SELECT throws_ok($$ SELECT notes_color_validate('red') $$,
   'BZ335', NULL, 'unknown color token raises BZ335');
-SELECT is(notes_like_pattern('100%_\\'), '%100\%\_\\%', 'LIKE pattern escapes %, _ and backslash literally');
+SELECT is(notes_like_pattern('100%_\'), '%100\%\_\\%', 'LIKE pattern escapes %, _ and backslash literally');
 
 -- ── Movers under setjoin_app with GUC = Tenant A ────────────────────────────
 SET LOCAL ROLE setjoin_app;
