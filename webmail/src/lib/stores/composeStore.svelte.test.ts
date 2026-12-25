@@ -903,6 +903,53 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
 		expect(recordSend).toHaveBeenCalledWith('other-org-user@sister-corp.test', undefined, undefined);
 	});
+
+	it('retains observed secondary org domains across replacement searches until resetOwnedState', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd2', displayName: 'Sister User', email: 'u1@sister-corp.test', source: 'directory', visibility: 'org' },
+		]);
+		c.onGalInput('to', 'sister');
+		await vi.advanceTimersByTimeAsync(200);
+		expect(c.galResults).toHaveLength(1);
+
+		// Subsequent search clears galResults, but sister-corp.test remains observed.
+		const legacySecondary = { email: 'legacy-d2@sister-corp.test', name: 'Legacy', count: 3 };
+		vi.mocked(suggestRecipients).mockReturnValue([legacySecondary]);
+		c.onGalInput('to', 'legacy');
+		expect(c.galResults).toEqual([]);
+		expect(c.cacheSuggestions).toEqual([]);
+		c.pickCacheSuggestion(legacySecondary);
+		expect(c.to).toBe('');
+
+		// Reset clears observed org domains.
+		c.resetOwnedState();
+		c.onGalInput('to', 'legacy');
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['legacy-d2@sister-corp.test']);
+	});
+
+	it('prunes recipientMeta when an address is removed from a field so manual re-typing does not resurrect stale provenance', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex Dir', email: 'alex@corp.test', source: 'directory', visibility: 'org' },
+		]);
+		c.onGalInput('to', 'alex');
+		await vi.advanceTimersByTimeAsync(200);
+		c.pickContact(c.galResults[0]);
+		expect(c.confirmationSnapshot().to[0]).toMatchObject({ source: 'directory', visibility: 'org' });
+
+		// User clears To field and manually types the address back.
+		c.to = '';
+		c.onGalInput('to', '');
+		c.to = 'alex@corp.test';
+		expect(c.confirmationSnapshot().to[0]).toMatchObject({
+			email: 'alex@corp.test',
+			source: 'external',
+			visibility: 'local',
+		});
+	});
 });
 
 describe('ComposeStore.createAndSubmit orchestration', () => {

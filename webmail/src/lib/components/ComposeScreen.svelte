@@ -2285,7 +2285,7 @@
 	.gal-cache-x:hover { background: var(--surface-hover); color: var(--text-primary); }
 	.gal-cache-x:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
-	.recipient-badge { display: inline-flex; align-items: center; flex: none; padding: 1px var(--space-1); border-radius: var(--radius-sm); font-size: var(--text-2xs); font-weight: 500; line-height: 1.3; background: var(--surface-sidebar); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
+	.recipient-badge { display: inline-flex; align-items: center; flex: none; padding: var(--space-0-5) var(--space-1); border-radius: var(--radius-sm); font-size: var(--text-2xs); font-weight: 500; line-height: 1.3; background: var(--surface-sidebar); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
 	.recipient-badge--directory { background: var(--accent-subtle); color: var(--accent-fg-on-subtle); border-color: var(--border-accent); }
 	.recipient-badge--local { background: var(--surface-sidebar); color: var(--text-secondary); }
 	.recipient-badge--group { background: var(--info-bg); color: var(--info-fg); border-color: transparent; }

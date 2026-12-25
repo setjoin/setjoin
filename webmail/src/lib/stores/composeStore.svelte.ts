@@ -58,6 +58,7 @@ import {
 	collectCardEmailSet,
 	collectLocalOrgDomains,
 	extractCardEmails,
+	emailDomain,
 	isEmailInDomainSet
 } from '$lib/utils/contactRanking';
 import type { RecipientCacheSource, RecipientSuggestion } from '$lib/utils/contactRanking';
@@ -216,6 +217,7 @@ export class ComposeStore {
 	#galSeq = 0;
 	#ownerToken = 0;
 	#validatedDirectoryEmails = new SvelteSet<string>();
+	#observedOrgDomains = new SvelteSet<string>();
 	#recipientSources = new SvelteMap<string, RecipientCacheSource>();
 	#recipientMeta = new SvelteMap<string, { displayName: string; source: RecipientSource; visibility: RecipientVisibility }>();
 	#mailtipsTimer: ReturnType<typeof setTimeout> | null = null;
@@ -593,7 +595,21 @@ export class ComposeStore {
 	}
 
 	#localOrgDomains(): Set<string> {
-		return collectLocalOrgDomains(this.localDomains, [this.fromEmail], this.galResults);
+		return collectLocalOrgDomains(
+			[...this.localDomains, ...this.#observedOrgDomains],
+			[this.fromEmail],
+			this.galResults
+		);
+	}
+
+	#pruneFieldMeta(field: 'to' | 'cc' | 'bcc' | 'replyTo', raw: string) {
+		const present = this.parseAddrList(raw).map((addr) => addr.email.toLowerCase().trim());
+		const prefix = `${field}\0`;
+		for (const key of [...this.#recipientMeta.keys()]) {
+			if (key.startsWith(prefix) && !present.includes(key.slice(prefix.length))) {
+				this.#recipientMeta.delete(key);
+			}
+		}
 	}
 
 	#isLocalOrgDomain(email: string): boolean {
@@ -645,6 +661,7 @@ export class ComposeStore {
 		this.galTarget = target;
 		this.galQuery = val;
 		this.galActive = -1;
+		this.#pruneFieldMeta(target, val);
 		const seq = ++this.#galSeq;
 		if (this.#galTimer) clearTimeout(this.#galTimer);
 		// Any query change clears prior remote results and invalidates the previous
@@ -684,6 +701,8 @@ export class ComposeStore {
 					for (const card of galRes.value) {
 						for (const addr of extractCardEmails(card)) {
 							this.#validatedDirectoryEmails.add(addr);
+							const domain = emailDomain(addr);
+							if (domain) this.#observedOrgDomains.add(domain);
 						}
 					}
 				} else {
@@ -1196,6 +1215,7 @@ export class ComposeStore {
 		this.#galSeq += 1;
 		this.#ownerToken += 1;
 		this.#validatedDirectoryEmails.clear();
+		this.#observedOrgDomains.clear();
 		this.#recipientSources.clear();
 		this.#recipientMeta.clear();
 		this.batchDone = 0;

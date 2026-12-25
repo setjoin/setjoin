@@ -164,7 +164,11 @@ export async function updateContact(id: string, contactData: Partial<ContactCard
 	if (!confirmed) {
 		throw new Error('The server did not confirm the edit. Please try again.');
 	}
-	if (owner !== ownerRevision || oldEmails.length === 0) return;
+	if (owner !== ownerRevision) return;
+	contacts.update((list) =>
+		list.map((card) => (card.id === id ? { ...card, ...contactData } : card))
+	);
+	if (oldEmails.length === 0) return;
 	const hasEmailPatch = contactData.email !== undefined || contactData.emails !== undefined;
 	const nextEmails = hasEmailPatch ? new Set(contactEmails(contactData)) : null;
 	const hasNamePatch =

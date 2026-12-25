@@ -140,6 +140,7 @@ describe('auto-complete cache', () => {
 		recordSend('dir@corp.test', 'Dir Alex', 'directory');
 		recordSend('dir@corp.test'); // reinforcement keeps source
 		recordSend('dir@corp.test', 'Dir Alex', 'external'); // must NOT downgrade directory
+		recordSend('dir@corp.test', 'Dir Alex', 'local'); // must NOT downgrade directory to local
 		recordSend('ext@vendor.test', 'Ext Alex', 'external');
 		recordSend('loc@personal.test', 'Local Alex', 'local');
 		recordSend('tampered@vendor.test', 'Tampered', 'org' as never);

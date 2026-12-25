@@ -130,6 +130,16 @@ describe('contact changes', () => {
 		expect(suggestRecipients('m1@p.test')).toHaveLength(0);
 		expect(suggestRecipients('m2@p.test')).toHaveLength(0);
 		expect(suggestRecipients('keep@personal.test')).toHaveLength(1);
+
+		// Confirmed edit A -> B updates the stored snapshot so subsequent delete before reload purges B.
+		contacts.set([{ id: '13', displayName: 'Renamed', emails: [{ type: 'work', address: 'old@p.test' }] }]);
+		respond({ updated: ['13'] });
+		await updateContact('13', { emails: [{ type: 'work', address: 'new@p.test' }] });
+		expect(get(contacts)[0].emails).toEqual([{ type: 'work', address: 'new@p.test' }]);
+		recordSend('new@p.test', 'Renamed', 'local');
+		respond({ destroyed: ['13'] });
+		await deleteContact('13');
+		expect(suggestRecipients('new@p.test')).toHaveLength(0);
 	});
 });
 

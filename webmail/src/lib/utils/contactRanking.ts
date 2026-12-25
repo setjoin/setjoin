@@ -295,11 +295,10 @@ export function recordSend(email: string, name?: string, source?: RecipientCache
   const resolvedName = (name && name.trim()) || entryName(prev);
   const prevSource = entrySource(prev);
   const incomingSource = isValidSource(source) ? source : undefined;
-  // Never downgrade an already-recorded directory entry to un-sourced or external.
+  // Once recorded as directory, keep it sticky until deleted/invalidated so
+  // neither untracked, external, nor local sends can downgrade org validation.
   const resolvedSource =
-    prevSource === 'directory' && (!incomingSource || incomingSource === 'external')
-      ? 'directory'
-      : (incomingSource ?? prevSource);
+    prevSource === 'directory' ? 'directory' : (incomingSource ?? prevSource);
   // `at` restamps bounded retention on every reinforcement: a label survives
   // only while the user keeps sending to the address that learned it.
   const next: { count: number; name?: string; source?: RecipientCacheSource; at: number } = {
