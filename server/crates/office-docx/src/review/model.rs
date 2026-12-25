@@ -398,7 +398,7 @@ impl ReviewDocument {
                 count: char_count,
             });
         };
-        target.tokens.splice(insert_index..insert_index, new_tokens);
+        insert_tokens_outside_comment_markers(&mut target.tokens, insert_index, new_tokens);
         self.revisions
             .insert(id, Revision::new(attribution, RevisionKind::Insert));
         Ok(())

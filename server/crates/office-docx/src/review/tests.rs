@@ -845,10 +845,7 @@ fn accept_all_and_reject_all_produce_clean_text_and_preserve_comments() {
     assert_eq!(accepted.rejected_text(), accepted_preview);
     assert_eq!(accepted.revision_count(), 0);
     assert_eq!(accepted.comment_count(), 1);
-    assert_eq!(
-        accepted.comment_anchor_text(1).expect("anchor"),
-        "fair terms"
-    );
+    assert_eq!(accepted.comment_anchor_text(1).expect("anchor"), "terms");
     let accepted_fragments = accepted.to_ooxml_fragments().expect("serialize");
     assert!(!accepted_fragments.document_xml.contains("<w:ins"));
     assert!(!accepted_fragments.document_xml.contains("<w:del"));
@@ -1211,6 +1208,139 @@ fn comment_markers_survive_revisions_and_sibling_comment_anchor_is_untouched() {
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
     assert_eq!(parsed, document);
     assert_eq!(parsed.comment_count(), 2);
+}
+
+#[test]
+fn insertion_between_adjacent_comments_stays_outside_both_anchors() {
+    let mut document = ReviewDocument::from_text("alpha beta").expect("document");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "first", 0, 0, 6)
+        .expect("comment 1");
+    document
+        .add_comment(alice(2, "2026-12-23T09:00:00Z"), "second", 0, 6, 10)
+        .expect("comment 2");
+    assert_eq!(document.comment_anchor_text(1).expect("anchor 1"), "alpha ");
+    assert_eq!(document.comment_anchor_text(2).expect("anchor 2"), "beta");
+
+    document
+        .track_insertion(0, 6, "mid ", bob(3, "2026-12-23T09:01:00Z"))
+        .expect("insert");
+    document.validate().expect("valid pending insertion");
+    assert_eq!(document.raw_text(), "alpha mid beta");
+    assert_eq!(document.comment_anchor_text(1).expect("anchor 1"), "alpha ");
+    assert_eq!(document.comment_anchor_text(2).expect("anchor 2"), "beta");
+    let pending_fragments = document.to_ooxml_fragments().expect("serialize pending");
+    let reparsed_pending =
+        ReviewDocument::from_ooxml_fragments(&pending_fragments).expect("reparse pending");
+    assert_eq!(reparsed_pending, document);
+    assert_eq!(
+        reparsed_pending.comment_anchor_text(2).expect("anchor 2"),
+        "beta"
+    );
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(3).expect("accept insertion");
+    accepted.validate().expect("valid accepted insertion");
+    assert_eq!(accepted.raw_text(), "alpha mid beta");
+    assert_eq!(accepted.comment_anchor_text(1).expect("anchor 1"), "alpha ");
+    assert_eq!(accepted.comment_anchor_text(2).expect("anchor 2"), "beta");
+    let fragments = accepted.to_ooxml_fragments().expect("serialize accepted");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse accepted");
+    assert_eq!(reparsed, accepted);
+    assert_eq!(reparsed.comment_anchor_text(1).expect("anchor 1"), "alpha ");
+    assert_eq!(reparsed.comment_anchor_text(2).expect("anchor 2"), "beta");
+}
+
+#[test]
+fn insertion_at_zero_boundary_stays_outside_comment_anchor() {
+    let mut document = ReviewDocument::from_text("abcde").expect("document");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "all", 0, 0, 5)
+        .expect("comment");
+    document
+        .track_insertion(0, 0, "XY", bob(2, "2026-12-23T09:01:00Z"))
+        .expect("insert at start");
+    assert_eq!(document.raw_text(), "XYabcde");
+    assert_eq!(document.comment_anchor_text(1).expect("anchor"), "abcde");
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(2).expect("accept insertion");
+    accepted.validate().expect("valid accepted insertion");
+    assert_eq!(accepted.raw_text(), "XYabcde");
+    assert_eq!(accepted.comment_anchor_text(1).expect("anchor"), "abcde");
+    assert_eq!(
+        accepted.comment_anchor(1).expect("anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 2,
+            end: 7
+        }
+    );
+}
+
+#[test]
+fn insertion_after_collapsed_sibling_comment_stays_outside_both_comments() {
+    let mut document = ReviewDocument::from_text("ab").expect("document");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "collapsed", 0, 0, 1)
+        .expect("comment 1");
+    document
+        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "sibling", 0, 1, 2)
+        .expect("comment 2");
+    document
+        .track_deletion(0, 0, 1, alice(3, "2026-12-23T09:02:00Z"))
+        .expect("delete a");
+    document.accept_revision(3).expect("accept deletion");
+    assert_eq!(document.raw_text(), "b");
+    assert_eq!(document.comment_anchor_text(1).expect("collapsed"), "");
+    assert_eq!(document.comment_anchor_text(2).expect("sibling"), "b");
+
+    document
+        .track_insertion(0, 0, "X", alice(4, "2026-12-23T09:03:00Z"))
+        .expect("insert");
+    document.validate().expect("valid pending insertion");
+    assert_eq!(document.raw_text(), "Xb");
+    assert_eq!(document.comment_anchor_text(1).expect("collapsed"), "");
+    assert_eq!(document.comment_anchor_text(2).expect("sibling"), "b");
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(4).expect("accept insertion");
+    accepted.validate().expect("valid accepted insertion");
+    assert_eq!(accepted.raw_text(), "Xb");
+    assert_eq!(accepted.comment_anchor_text(1).expect("collapsed"), "");
+    assert_eq!(accepted.comment_anchor_text(2).expect("sibling"), "b");
+    let fragments = accepted.to_ooxml_fragments().expect("serialize accepted");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse accepted");
+    assert_eq!(reparsed, accepted);
+    assert_eq!(reparsed.comment_anchor_text(1).expect("collapsed"), "");
+    assert_eq!(reparsed.comment_anchor_text(2).expect("sibling"), "b");
+}
+
+#[test]
+fn insertion_strictly_inside_comment_anchor_stays_inside_comment() {
+    let mut document = ReviewDocument::from_text("abcde").expect("document");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "all", 0, 0, 5)
+        .expect("comment");
+    document
+        .track_insertion(0, 1, "XYZ", bob(2, "2026-12-23T09:01:00Z"))
+        .expect("insert inside");
+    assert_eq!(document.raw_text(), "aXYZbcde");
+    assert_eq!(document.comment_anchor_text(1).expect("anchor"), "aXYZbcde");
+    assert_eq!(
+        document.revision_span(2).expect("span"),
+        RevisionSpan {
+            paragraph: 0,
+            start: 1,
+            end: 4
+        }
+    );
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(2).expect("accept insertion");
+    accepted.validate().expect("valid accepted insertion");
+    assert_eq!(accepted.raw_text(), "aXYZbcde");
+    assert_eq!(accepted.comment_anchor_text(1).expect("anchor"), "aXYZbcde");
 }
 
 #[test]
