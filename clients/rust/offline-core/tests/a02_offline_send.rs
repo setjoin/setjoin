@@ -1393,3 +1393,111 @@ fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revok
     assert_eq!(persisted.receipt_id.as_deref(), Some("rcpt-mid-1"));
     assert_eq!(persisted.operation_id, q_mid.operation_id);
 }
+
+#[test]
+fn a02_reconcile_mid_flight_revoke_still_commits_confirmed_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a02-pass-reconcile-mid");
+    let owner = register_owner(&core, "101", "m1@example.test", NOW_MS);
+    core.a02_set_send_right(&owner, "101", "mbox-1", true, NOW_MS)
+        .unwrap();
+    let session = open_unlocked_session(core.clone(), &owner, "101", NOW_MS);
+
+    let make_unconfirmed = |draft_id: &str, queue_id: &str, t: i64| {
+        session
+            .save_draft(
+                &draft_input(draft_id, "mbox-1", &["b@e"], "S", "B", vec![]),
+                NOW_MS,
+            )
+            .unwrap();
+        let queued = session.queue_send(draft_id, queue_id, t).unwrap();
+        let tr = MockTransport::new(Some(core.clone()));
+        tr.push_verify(Ok(true));
+        tr.push_lookup(ReceiptLookup::Absent);
+        tr.push_submit(SubmitOutcome::UnknownLostResponse);
+        let unc = session.attempt_send_queued(queue_id, &tr, t + 1).unwrap();
+        assert_eq!(unc.state, A02OutboxState::Unconfirmed);
+        queued
+    };
+
+    struct RevokeOnLookup {
+        core: Arc<OfflineCore>,
+        owner: String,
+        revoke_license: bool,
+        digest: String,
+        receipt_id: String,
+        ts: i64,
+    }
+    impl A02Transport for RevokeOnLookup {
+        fn verify_send_auth(
+            &self,
+            _owner_id: &str,
+            _account_id: &str,
+            _sender_mailbox_id: &str,
+        ) -> Result<bool, TransportError> {
+            Ok(true)
+        }
+        fn submit(&self, _req: &A02SubmitRequest) -> SubmitOutcome {
+            panic!("reconcile must never submit")
+        }
+        fn lookup_receipt(
+            &self,
+            _owner_id: &str,
+            _account_id: &str,
+            _sender_mailbox_id: &str,
+            _operation_id: &str,
+        ) -> ReceiptLookup {
+            if self.revoke_license {
+                self.core
+                    .a01_set_offline_license(&self.owner, "101", NOW_MS + DAY_MS, true, self.ts)
+                    .unwrap();
+            } else {
+                self.core
+                    .a02_set_send_right(&self.owner, "101", "mbox-1", false, self.ts)
+                    .unwrap();
+            }
+            ReceiptLookup::Committed {
+                receipt_id: self.receipt_id.clone(),
+                attachment_digest: self.digest.clone(),
+            }
+        }
+    }
+
+    // Case A: offline license revoked mid-flight during lookup_receipt.
+    let q_lic = make_unconfirmed("d-rec-lic", "q-rec-lic", NOW_MS + 1);
+    let tr_lic = RevokeOnLookup {
+        core: core.clone(),
+        owner: owner.clone(),
+        revoke_license: true,
+        digest: q_lic.attachment_digest.clone(),
+        receipt_id: "rcpt-rec-mid-lic".into(),
+        ts: NOW_MS + 5,
+    };
+    assert_eq!(
+        session.reconcile_unconfirmed("q-rec-lic", &tr_lic, NOW_MS + 5),
+        Err(A02Error::AccessDenied(A01AccessState::LicenseRevoked))
+    );
+    core.a01_set_offline_license(&owner, "101", NOW_MS + 30 * DAY_MS, false, NOW_MS + 10)
+        .unwrap();
+    let persisted_lic = session.get_outbox("q-rec-lic", NOW_MS + 11).unwrap().unwrap();
+    assert_eq!(persisted_lic.state, A02OutboxState::Confirmed);
+    assert_eq!(persisted_lic.receipt_id.as_deref(), Some("rcpt-rec-mid-lic"));
+
+    // Case B: send right revoked mid-flight during lookup_receipt.
+    let q_sr = make_unconfirmed("d-rec-sr", "q-rec-sr", NOW_MS + 20);
+    let tr_sr = RevokeOnLookup {
+        core: core.clone(),
+        owner: owner.clone(),
+        revoke_license: false,
+        digest: q_sr.attachment_digest.clone(),
+        receipt_id: "rcpt-rec-mid-sr".into(),
+        ts: NOW_MS + 25,
+    };
+    assert_eq!(
+        session.reconcile_unconfirmed("q-rec-sr", &tr_sr, NOW_MS + 25),
+        Err(A02Error::AuthRevoked)
+    );
+    let persisted_sr = session.get_outbox("q-rec-sr", NOW_MS + 26).unwrap().unwrap();
+    assert_eq!(persisted_sr.state, A02OutboxState::Confirmed);
+    assert_eq!(persisted_sr.receipt_id.as_deref(), Some("rcpt-rec-mid-sr"));
+}
