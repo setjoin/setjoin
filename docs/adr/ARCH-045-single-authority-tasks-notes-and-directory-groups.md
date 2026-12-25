@@ -2,7 +2,7 @@
 
 - **Status:** Accepted product architecture direction (pre-GA)
 - **Date:** 2026-12-25
-- **Authority:** Domain-modeling grill session (`Refs #948`); Notes direction tracked in [`#999`](https://github.com/setjoin/setjoin/issues/999) / [`#998`](https://github.com/setjoin/setjoin/issues/998) with schema proposal `V012` in [PR #1224](https://github.com/setjoin/setjoin/pull/1224) (not yet merged on this baseline commit)
+- **Authority:** Domain-modeling grill session (`Refs #948`); canonical vocabulary in [`CONTEXT.md`](../../CONTEXT.md); Notes direction tracked in [`#999`](https://github.com/setjoin/setjoin/issues/999) / [`#998`](https://github.com/setjoin/setjoin/issues/998) with schema proposal `V012` in [PR #1224](https://github.com/setjoin/setjoin/pull/1224) (not yet merged on this baseline commit)
 
 ## Context
 
@@ -27,11 +27,14 @@ In addition, offline mail send recovery (`A02`) and unauthorized Free/Busy reads
 
 3. **`public.directory_groups` is the sole organization-wide group membership authority.**
    - `public.distribution_groups` (SMTP fan-out, moderation, external-sender rules, SCIM metadata) and Conditional Access policies (replacing standalone membership in `public.user_group_members`) reference `directory_groups.id` rather than maintaining three diverging membership tables.
+   - **Mailbox-recipient and nested-group preservation:** `public.directory_group_members` is `user_id`-keyed (`NOT NULL`), while `public.distribution_group_members` is `mailbox_id`-keyed and supports unbound/shared mailbox recipients and nested distribution groups (recursive up to depth 10 across [`sql/reducers/deliver_internal.sql`](../../sql/reducers/deliver_internal.sql) and [`sql/reducers/expand_group.sql`](../../sql/reducers/expand_group.sql)). Converging org user membership onto `directory_groups` must preserve mailbox-recipient and depth-bounded nested-group edges for SMTP fan-out (either via typed group-member edges or by keeping explicit mailbox/nested-group edges alongside `directory_groups` user membership).
+   - **Conditional Access lockout guards & dynamic-group prohibition:** Retiring `public.user_group_members` requires atomic migration of `V222` Conditional Access admin-lockout triggers in [`sql/reducers/ca_lockout_guard.sql`](../../sql/reducers/ca_lockout_guard.sql) (`trg_ca_reachability_user_groups_fence`, `trg_ca_reachability_user_groups_validate`, `BZ080`). Conditional Access lockout-sensitive rules and `public.admin_scope_set_members` (fenced by `trg_admin_authority_scope_members_fence`, alongside `trg_admin_authority_group_members_fence` on `distribution_group_members`) **forbid `kind = 'dynamic'` groups** and must be restricted to static groups.
+   - **Switch disposition:** `feature.directory_group_authority` ([`server/crates/schema/src/feature_registry.rs:289`](../../server/crates/schema/src/feature_registry.rs#L289)) remains **default-OFF** until the authority cutover and all trigger/parity tests pass.
    - Keep `public.admin_role_groups` (RBAC, Separation of Duties, JIT elevation) and personal `public.contact_groups` strictly separate — they serve distinct security and personal-address-book domains.
 
 4. **Lock fail-closed interaction defaults for offline send and Free/Busy.**
    - **`A02` offline send (`Unconfirmed Send`):** An outgoing message whose submission request loses its connection or response with no verifiable server receipt stops in `Unconfirmed`. The client requires explicit user confirmation to resend or return the message to draft; it never silently auto-resends.
-   - **`A04` Free/Busy (`Free/Busy Unknown`):** Unauthorized Free/Busy queries return a distinct fourth state, `Unknown`, never coerced to `Free`. UI renders `Unknown` visually distinct and warns without blocking invite creation.
+   - **`A04` Free/Busy (`Free/Busy Unknown`):** [`sql/dbschema/V009__calendar_availability.sql`](../../sql/dbschema/V009__calendar_availability.sql) / [`sql/reducers/calendar_query_availability.sql`](../../sql/reducers/calendar_query_availability.sql) already emits `state: 'unknown'` for unauthorized personal availability. `A04` unifies legacy [`sql/reducers/calendar_freebusy_multi.sql`](../../sql/reducers/calendar_freebusy_multi.sql) onto this existing `V009` contract rather than creating a parallel availability API. Unauthorized queries never coerce `Unknown` to `Free`, and UI renders `Unknown` visually distinct while warning without blocking invite creation.
 
 ## Consequences
 

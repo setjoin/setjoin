@@ -2,7 +2,7 @@
 
 - **Status:** Accepted product architecture direction
 - **Date:** 2026-12-25
-- **Authority:** Domain-modeling grill session (`Refs #948`); consistent with [ARCH-020](ARCH-020-drive-effective-access-module.md), [DES-009](DES-009-chat-bound-drive-space-governance.md), and the native Office engine ownership direction (`ARCH-043`, tracked outside this baseline commit — see [`server/DOX.md`](../../server/DOX.md))
+- **Authority:** Domain-modeling grill session (`Refs #948`); canonical vocabulary in [`CONTEXT.md`](../../CONTEXT.md); consistent with [ARCH-020](ARCH-020-drive-effective-access-module.md), [DES-009](DES-009-chat-bound-drive-space-governance.md), and the native Office engine ownership direction (`ARCH-043`, tracked outside this baseline commit — see [`server/DOX.md`](../../server/DOX.md))
 
 ## Context
 
