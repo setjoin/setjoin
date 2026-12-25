@@ -664,6 +664,7 @@ fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, Edit
 /// (`Body` family).
 pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, EditError> {
     let state = parse_state(entries).map_err(integrity_reason)?;
+    let slide_raw_ids = collect_slide_raw_placeholder_ids(entries, &state.slides);
 
     let presentation_rels = parse_rels(
         entries,
@@ -696,6 +697,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
     let mut master_drafts: Vec<MasterDraft> = Vec::new();
     let mut layout_drafts: Vec<SlideLayout> = Vec::new();
     let mut chrome_rekeys: Vec<ChromeRekey> = Vec::new();
+    let mut synthetic_ids_by_layout: BTreeMap<LayoutId, BTreeSet<u32>> = BTreeMap::new();
 
     let master_parts: Vec<String> = entries
         .keys()
@@ -876,6 +878,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                             .map(|placeholder| placeholder.id.0)
                     }),
             )
+            .chain(slide_raw_ids.iter().copied())
             .max()
             .unwrap_or(0);
         let mut next_synthetic = u64::from(max_raw_id) + 1;
@@ -917,8 +920,11 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                     match final_master.get(&idx) {
                         Some(existing) if existing.kind == kind => {}
                         Some(_) => {
-                            let synthetic =
-                                allocate_placeholder_id(&final_master, &mut next_synthetic)?;
+                            let synthetic = allocate_placeholder_id(
+                                &final_master,
+                                &slide_raw_ids,
+                                &mut next_synthetic,
+                            )?;
                             let synthesized = MasterPlaceholder::new(
                                 PlaceholderId(synthetic),
                                 kind,
@@ -940,7 +946,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             } else if used_indices.is_empty() {
                 for placeholder in &originals {
                     let target_id = if final_master.contains_key(&placeholder.id.0) {
-                        allocate_placeholder_id(&final_master, &mut next_synthetic)?
+                        allocate_placeholder_id(&final_master, &slide_raw_ids, &mut next_synthetic)?
                     } else {
                         placeholder.id.0
                     };
@@ -958,8 +964,11 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                     match final_master.get(&idx) {
                         Some(existing) if existing.kind == kind => {}
                         Some(_) => {
-                            let synthetic =
-                                allocate_placeholder_id(&final_master, &mut next_synthetic)?;
+                            let synthetic = allocate_placeholder_id(
+                                &final_master,
+                                &slide_raw_ids,
+                                &mut next_synthetic,
+                            )?;
                             let mut bound = template.clone();
                             bound.id = PlaceholderId(synthetic);
                             final_master.insert(synthetic, bound);
@@ -977,7 +986,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         continue;
                     }
                     let target_id = if final_master.contains_key(&placeholder.id.0) {
-                        allocate_placeholder_id(&final_master, &mut next_synthetic)?
+                        allocate_placeholder_id(&final_master, &slide_raw_ids, &mut next_synthetic)?
                     } else {
                         placeholder.id.0
                     };
@@ -990,10 +999,15 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                 let Some(&synthetic) = rekeyed_indices.get(&raw_idx) else {
                     continue;
                 };
+                let layout_id = layout_drafts[layout_index].id;
                 let layout_draft = &mut layout_drafts[layout_index];
                 layout_draft.placeholders[placeholder_index].id = PlaceholderId(synthetic);
+                synthetic_ids_by_layout
+                    .entry(layout_id)
+                    .or_default()
+                    .insert(synthetic);
                 chrome_rekeys.push(ChromeRekey {
-                    layout_id: layout_draft.id,
+                    layout_id,
                     raw_idx,
                     kind,
                     synthetic,
@@ -1033,6 +1047,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         let xml = part_text(entries, &slide_state.part).map_err(integrity_reason)?;
         let mut elements = parse_slide_elements(xml, &slide_state.part)?;
         for element in &mut elements {
+            let element_id = element.id;
             let Some(reference) = element.placeholder.as_mut() else {
                 continue;
             };
@@ -1040,11 +1055,22 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                 continue;
             };
             let mut idx = raw_idx;
-            if let Some(rekey) = chrome_rekeys.iter().find(|rekey| {
+            let rekey = chrome_rekeys.iter().find(|rekey| {
                 rekey.layout_id == layout_key
                     && rekey.raw_idx == raw_idx
                     && reference.kind.is_none_or(|kind| kind == rekey.kind)
-            }) {
+            });
+            if rekey.is_none()
+                && synthetic_ids_by_layout
+                    .get(&layout_key)
+                    .is_some_and(|ids| ids.contains(&raw_idx))
+            {
+                return Err(invalid_edit(format!(
+                    "unresolved-placeholder: slide {} element {} binds placeholder idx {raw_idx}, which layout {layout_key} does not define",
+                    slide_state.id, element_id
+                )));
+            }
+            if let Some(rekey) = rekey {
                 // An omitted slide `type` follows the layout's original raw
                 // idx only when the layout still defines a placeholder there;
                 // otherwise it follows the re-keyed chrome placeholder.
@@ -1102,16 +1128,59 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
 
 fn allocate_placeholder_id(
     used: &BTreeMap<u32, MasterPlaceholder>,
+    reserved: &BTreeSet<u32>,
     next: &mut u64,
 ) -> Result<u32, EditError> {
-    loop {
+    while *next <= u64::from(u32::MAX) {
         let candidate = u32::try_from(*next)
             .map_err(|_| invalid_edit("master placeholder id space is exhausted"))?;
         *next += 1;
-        if !used.contains_key(&candidate) {
+        if !used.contains_key(&candidate) && !reserved.contains(&candidate) {
             return Ok(candidate);
         }
     }
+    // A raw slide placeholder index may sit at `u32::MAX`, pushing the direct
+    // allocation cursor past the representable range. Scan the whole `u32`
+    // space for an id unused by the master and unreserved by raw slide indices
+    // before failing closed.
+    for candidate in 0..=u32::MAX {
+        if !used.contains_key(&candidate) && !reserved.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(invalid_edit("master placeholder id space is exhausted"))
+}
+
+fn collect_slide_raw_placeholder_ids(entries: &Entries, slides: &[SlideState]) -> BTreeSet<u32> {
+    let mut ids = BTreeSet::new();
+    for slide_state in slides {
+        let Ok(xml) = part_text(entries, &slide_state.part) else {
+            continue;
+        };
+        let Ok(doc) = parse_xml(&slide_state.part, xml) else {
+            continue;
+        };
+        let root = doc.root_element();
+        let Some(sp_tree) = child(root, PM_NS, "cSld").and_then(|c| child(c, PM_NS, "spTree"))
+        else {
+            continue;
+        };
+        for candidate in element_children(sp_tree) {
+            if !is_el(candidate, PM_NS, "sp") {
+                continue;
+            }
+            let Some(ph) = child(candidate, PM_NS, "nvSpPr")
+                .and_then(|nv| child(nv, PM_NS, "nvPr"))
+                .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
+            else {
+                continue;
+            };
+            if let Ok(idx) = parse_placeholder_idx(ph, &slide_state.part) {
+                ids.insert(idx);
+            }
+        }
+    }
+    ids
 }
 
 fn ensure_unique_layout_placeholder_ids(layout: &SlideLayout) -> Result<(), EditError> {

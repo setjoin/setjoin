@@ -4740,3 +4740,232 @@ fn reapply_layout_materializes_geometry_into_rotation_only_xfrm() {
     assert_eq!(text_layout.box_width_emu, 900);
     assert_eq!(text_layout.box_height_emu, 580);
 }
+
+#[test]
+fn orphaned_slide_placeholder_idx_never_binds_to_synthetic_chrome_id() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Master: title(0), body(1), dt(2), ftr(3), sldNum(4).
+    let master = fixture::read_part(&base, fixture::MASTER_PART)
+        .replacen(
+            "<p:ph type=\"subTitle\" idx=\"2\"/>",
+            "<p:ph type=\"dt\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "</p:spTree>",
+            &format!(
+                "{}{}</p:spTree>",
+                extra_placeholder_shape(
+                    8,
+                    "Master Footer",
+                    "<p:ph type=\"ftr\" idx=\"3\"/>",
+                    Some(geometry(0, 0, 100, 100)),
+                ),
+                extra_placeholder_shape(
+                    9,
+                    "Master Slide Number",
+                    "<p:ph type=\"sldNum\" idx=\"4\"/>",
+                    Some(geometry(0, 0, 100, 100)),
+                ),
+            ),
+            1,
+        );
+    assert!(master.contains("<p:ph type=\"title\"/>"));
+    assert!(master.contains("<p:ph type=\"body\" idx=\"1\"/>"));
+    assert!(master.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    assert!(master.contains("<p:ph type=\"ftr\" idx=\"3\"/>"));
+    assert!(master.contains("<p:ph type=\"sldNum\" idx=\"4\"/>"));
+
+    // Layout 1 defines only content obj(2).
+    let layout1 = remove_shape_markup(
+        &fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        ),
+        "name=\"Layout Body\"",
+    );
+    assert!(layout1.contains("<p:ph type=\"obj\" idx=\"2\"/>"));
+    assert!(!layout1.contains("<p:ph type=\"body\""));
+
+    // Layout 2 defines only chrome dt(2), which must be re-keyed to a
+    // synthetic id because master content obj(2) occupies idx 2 in memory.
+    let layout2 = remove_shape_markup(
+        &remove_shape_markup(
+            &fixture::read_part(&base, fixture::LAYOUT2_PART).replacen(
+                "<p:ph type=\"title\"/>",
+                "<p:ph type=\"dt\" idx=\"2\"/>",
+                1,
+            ),
+            "name=\"Layout Body\"",
+        ),
+        "name=\"Layout Subtitle\"",
+    );
+    assert!(layout2.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    assert!(!layout2.contains("<p:ph type=\"title\""));
+    assert!(!layout2.contains("<p:ph type=\"body\""));
+    assert!(!layout2.contains("<p:ph type=\"subTitle\""));
+
+    // Slide on layout 2 carries orphaned idx 5 placeholders.
+    let slide = remove_shape_markup(
+        &remove_shape_markup(
+            &fixture::read_part(&base, fixture::SLIDE_PART),
+            "name=\"Title 1\"",
+        ),
+        "name=\"Content Placeholder 2\"",
+    );
+    let slide = slide.replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}{}</p:spTree>",
+            extra_placeholder_shape(2, "Orphan", "<p:ph idx=\"5\"/>", None),
+            extra_placeholder_shape(3, "Orphan Date", "<p:ph type=\"dt\" idx=\"5\"/>", None,),
+            extra_placeholder_shape(4, "Orphan Body", "<p:ph type=\"body\" idx=\"5\"/>", None,),
+        ),
+        1,
+    );
+    assert!(slide.contains("<p:ph idx=\"5\"/>"));
+    assert!(slide.contains("<p:ph type=\"dt\" idx=\"5\"/>"));
+    assert!(slide.contains("<p:ph type=\"body\" idx=\"5\"/>"));
+
+    let slide_rels = fixture::read_part(&base, fixture::SLIDE_RELS_PART).replacen(
+        "../slideLayouts/slideLayout1.xml",
+        "../slideLayouts/slideLayout2.xml",
+        1,
+    );
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(
+                &fixture::with_part(
+                    &fixture::with_part(&base, fixture::MASTER_PART, &master),
+                    fixture::LAYOUT1_PART,
+                    &layout1,
+                ),
+                fixture::LAYOUT2_PART,
+                &layout2,
+            ),
+            fixture::SLIDE_PART,
+            &slide,
+        ),
+        fixture::SLIDE_RELS_PART,
+        &slide_rels,
+    );
+    let document = editable_document(bytes);
+    let error = document
+        .inheritance_engine()
+        .expect_err("orphaned slide idx 5 must fail closed");
+    assert!(matches!(error, EditError::InvalidEdit(_)), "got {error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("unresolved-placeholder"),
+        "orphaned idx 5 must report an unresolved placeholder: {message}"
+    );
+    assert!(
+        message.contains("idx 5"),
+        "error must retain the orphaned raw idx: {message}"
+    );
+    assert!(
+        !message.contains("placeholder-kind-mismatch"),
+        "orphaned idx 5 must not be misdiagnosed as a kind mismatch: {message}"
+    );
+}
+
+#[test]
+fn slide_placeholder_idx_u32_max_does_not_overflow_synthetic_id_allocation() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Master: title(0), body(1), dt(2).
+    let master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "<p:ph type=\"subTitle\" idx=\"2\"/>",
+        "<p:ph type=\"dt\" idx=\"2\"/>",
+        1,
+    );
+    assert!(master.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+
+    // Layout 1 content obj(2) collides with master dt(2), forcing the layout 2
+    // dt(2) chrome placeholder to allocate a synthetic id.
+    let layout1 = remove_shape_markup(
+        &fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        ),
+        "name=\"Layout Body\"",
+    );
+    assert!(layout1.contains("<p:ph type=\"obj\" idx=\"2\"/>"));
+
+    let layout2 = remove_shape_markup(
+        &fixture::read_part(&base, fixture::LAYOUT2_PART)
+            .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"dt\" idx=\"2\"/>", 1)
+            .replacen(
+                "<p:ph type=\"body\" idx=\"1\"/>",
+                "<p:ph type=\"body\" idx=\"4294967295\"/>",
+                1,
+            ),
+        "name=\"Layout Subtitle\"",
+    );
+    assert!(layout2.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    assert!(layout2.contains("<p:ph type=\"body\" idx=\"4294967295\"/>"));
+
+    let slide = remove_shape_markup(
+        &remove_shape_markup(
+            &fixture::read_part(&base, fixture::SLIDE_PART),
+            "name=\"Title 1\"",
+        ),
+        "name=\"Content Placeholder 2\"",
+    );
+    let slide = slide.replacen(
+        "</p:spTree>",
+        &format!(
+            "{}</p:spTree>",
+            extra_placeholder_shape(2, "Max Index", "<p:ph idx=\"4294967295\"/>", None),
+        ),
+        1,
+    );
+    assert!(slide.contains("<p:ph idx=\"4294967295\"/>"));
+    let slide_rels = fixture::read_part(&base, fixture::SLIDE_RELS_PART).replacen(
+        "../slideLayouts/slideLayout1.xml",
+        "../slideLayouts/slideLayout2.xml",
+        1,
+    );
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(
+                &fixture::with_part(
+                    &fixture::with_part(&base, fixture::MASTER_PART, &master),
+                    fixture::LAYOUT1_PART,
+                    &layout1,
+                ),
+                fixture::LAYOUT2_PART,
+                &layout2,
+            ),
+            fixture::SLIDE_PART,
+            &slide,
+        ),
+        fixture::SLIDE_RELS_PART,
+        &slide_rels,
+    );
+    let document = editable_document(bytes);
+    let engine = document
+        .inheritance_engine()
+        .expect("u32::MAX slide idx must not exhaust synthetic id allocation");
+    let stored_layout2 = engine.layout(LayoutId(2)).expect("layout 2");
+    let date = stored_layout2
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.kind == PlaceholderKind::Date)
+        .expect("re-keyed layout date");
+    assert_ne!(date.id.0, u32::MAX);
+    assert!(stored_layout2
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.id == PlaceholderId(u32::MAX)
+            && placeholder.kind == PlaceholderKind::Body));
+    let resolved = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("u32::MAX slide placeholder resolves");
+    assert_eq!(resolved.placeholder, Some(PlaceholderId(u32::MAX)));
+}
