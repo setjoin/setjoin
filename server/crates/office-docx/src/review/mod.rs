@@ -1,12 +1,14 @@
 //! Pure dual-author Word review and tracked-changes model (B04 / #1025).
 //!
 //! This module is an independent, deterministic slice: it models threaded
-//! comments with anchored ranges plus `w:ins`/`w:del` tracked revisions with
-//! immutable `(author, timestamp_utc, id)` attribution, supports per-revision,
-//! per-author and all-in-one accept/reject, and serializes/parses deterministic
-//! OOXML fragments. It has no database, network, Drive, runtime or filesystem
-//! authority and is not wired into [`Document`](crate::Document); the existing
-//! B01 slice continues to treat comments and tracked changes as read-only.
+//! comments with anchored ranges plus all four tracked-change kinds
+//! (`w:ins`, `w:del`, `w:rPrChange`/`w:pPrChange`, and paired
+//! `w:moveFrom`/`w:moveTo`) with immutable `(author, timestamp_utc, id)`
+//! attribution, supports per-revision, per-author and all-in-one accept/reject,
+//! and serializes/parses deterministic OOXML fragments. It has no database,
+//! network, Drive, runtime or filesystem authority and is not wired into
+//! [`Document`](crate::Document); the existing B01 slice continues to treat
+//! comments and tracked changes as read-only.
 //!
 //! # Semantics
 //!
@@ -42,10 +44,23 @@
 //!   Parsing and serialization also enforce a maximum `w:ins`/`w:del` nesting
 //!   depth of 64, returning [`ReviewError::RevisionNestingTooDeep`] instead of
 //!   overflowing the stack.
-//! * Thread metadata is serialized on `w:comment` as auxiliary `w:parent` and
-//!   `w:resolved` attributes; the fragment model is deterministic and
-//!   round-trips, but native Microsoft Word reopen of threaded extensions is
-//!   not claimed.
+//! * Comment threading and resolved state use the standard MS-DOCX extension:
+//!   each comment's final `<w:p>` carries `w14:paraId` (namespace
+//!   `http://schemas.microsoft.com/office/word/2010/wordml`), and a separate
+//!   `<w15:commentsEx>` fragment (namespace
+//!   `http://schemas.microsoft.com/office/word/2012/wordml`) carries
+//!   `w15:commentEx` entries with `w15:paraId`, optional `w15:paraIdParent`,
+//!   and `w15:done="1"|"0"`. Non-standard `w:parent`/`w:resolved` attributes on
+//!   `w:comment` are rejected, and `commentsEx` paraIds, parents and done
+//!   values are validated fail-closed.
+//! * Formatting changes carry the previous canonical inner `w:rPr`/`w:pPr`
+//!   snapshot in `w:rPrChange`/`w:pPrChange`; accepting keeps the current
+//!   formatting, rejecting restores the previous snapshot.
+//! * Move revisions pair `w:moveFrom`/`w:moveTo` with matching
+//!   `w:moveFromRangeStart`/`End` and `w:moveToRangeStart`/`End` markers by
+//!   `w:name`; accepting keeps the destination and removes the source,
+//!   rejecting keeps the source and removes the destination. Unpaired ranges
+//!   fail closed.
 
 mod error;
 mod model;
@@ -58,6 +73,7 @@ mod tests;
 pub use error::ReviewError;
 pub use model::ReviewDocument;
 pub use types::{
-    ApplyOutcome, Attribution, Author, Comment, CommentAnchor, CommentId, OoxmlFragments, Revision,
-    RevisionId, RevisionKind, RevisionSpan, TimestampUtc,
+    ApplyOutcome, Attribution, Author, Comment, CommentAnchor, CommentId, FormatChangeScope,
+    FormatChangeTarget, MoveRange, OoxmlFragments, Revision, RevisionId, RevisionKind,
+    RevisionSpan, TimestampUtc,
 };

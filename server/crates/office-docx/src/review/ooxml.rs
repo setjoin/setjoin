@@ -1,5 +1,7 @@
 //! Deterministic OOXML fragment serialization and strict round-trip parsing
-//! for comments plus `w:ins`/`w:del`.
+//! for comments (`w:comments` + `w15:commentsEx`) and tracked changes
+//! (`w:ins`, `w:del`, `w:rPrChange`/`w:pPrChange`, and `w:moveFrom`/`w:moveTo`
+//! with paired range markers).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,41 +10,54 @@ use roxmltree::{Document as XmlDocument, Node, ParsingOptions};
 use super::error::ReviewError;
 use super::model::{Paragraph, ReviewDocument, Token};
 use super::types::{
-    validate_comment_body, validate_text, Attribution, Author, Comment, Revision, RevisionKind,
-    TimestampUtc,
+    validate_comment_body, validate_move_name, validate_text, Attribution, Author, Comment,
+    Revision, RevisionDetail, RevisionKind, TimestampUtc,
 };
 use crate::package::WML_NS;
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const W14_NS: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+const W15_NS: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
 
 /// Maximum nesting depth of `w:ins`/`w:del` wrappers accepted by the parser
 /// and emitted by the serializer.
 pub(super) const MAX_REVIEW_NESTING_DEPTH: usize = 64;
 
+fn parsing_options<'a>() -> ParsingOptions<'a> {
+    ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 1_000_000,
+        ..ParsingOptions::default()
+    }
+}
+
 fn parse_xml_fragment<'a>(
     fragment: &'static str,
     xml: &'a str,
 ) -> Result<XmlDocument<'a>, ReviewError> {
-    let options = ParsingOptions {
-        allow_dtd: false,
-        nodes_limit: 1_000_000,
-        ..ParsingOptions::default()
-    };
-    XmlDocument::parse_with_options(xml, options).map_err(|error| ReviewError::MalformedXml {
-        fragment,
-        detail: error.to_string(),
+    XmlDocument::parse_with_options(xml, parsing_options()).map_err(|error| {
+        ReviewError::MalformedXml {
+            fragment,
+            detail: error.to_string(),
+        }
     })
 }
 
 fn malformed(fragment: &'static str, detail: impl Into<String>) -> ReviewError {
+    let detail = detail.into();
     match fragment {
-        "comments" => ReviewError::MalformedComments(detail.into()),
-        _ => ReviewError::MalformedDocument(detail.into()),
+        "comments" => ReviewError::MalformedComments(detail),
+        "comments_extended" => ReviewError::MalformedCommentsExtended(detail),
+        _ => ReviewError::MalformedDocument(detail),
     }
 }
 
 fn is_wml(node: Node<'_, '_>, name: &str) -> bool {
     node.tag_name().namespace() == Some(WML_NS) && node.tag_name().name() == name
+}
+
+fn is_ns(node: Node<'_, '_>, namespace: &str, name: &str) -> bool {
+    node.tag_name().namespace() == Some(namespace) && node.tag_name().name() == name
 }
 
 fn check_top_level(document: &XmlDocument<'_>, fragment: &'static str) -> Result<(), ReviewError> {
@@ -166,6 +181,371 @@ fn parse_text_only(node: Node<'_, '_>, fragment: &'static str) -> Result<String,
     Ok(text)
 }
 
+fn escape_text(out: &mut String, text: &str) {
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(character),
+        }
+    }
+}
+
+fn escape_attribute(out: &mut String, text: &str) {
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(character),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PropertyKind {
+    Run,
+    Paragraph,
+}
+
+impl PropertyKind {
+    fn wrapper(self) -> &'static str {
+        match self {
+            Self::Run => "rPr",
+            Self::Paragraph => "pPr",
+        }
+    }
+
+    fn change(self) -> &'static str {
+        match self {
+            Self::Run => "rPrChange",
+            Self::Paragraph => "pPrChange",
+        }
+    }
+}
+
+struct ParsedFormatChange {
+    id: u32,
+    author: Author,
+    timestamp: TimestampUtc,
+    previous: String,
+}
+
+struct ParsedProperties {
+    current: String,
+    change: Option<ParsedFormatChange>,
+}
+
+fn forbidden_property_child(name: &str) -> bool {
+    matches!(
+        name,
+        "rPrChange"
+            | "pPrChange"
+            | "ins"
+            | "del"
+            | "moveFrom"
+            | "moveTo"
+            | "moveFromRangeStart"
+            | "moveFromRangeEnd"
+            | "moveToRangeStart"
+            | "moveToRangeEnd"
+            | "commentRangeStart"
+            | "commentRangeEnd"
+            | "commentReference"
+    )
+}
+
+fn canonical_property_element(
+    node: Node<'_, '_>,
+    fragment: &'static str,
+    out: &mut String,
+) -> Result<(), ReviewError> {
+    if node.tag_name().namespace() != Some(WML_NS) {
+        return Err(malformed(
+            fragment,
+            format!(
+                "unsupported property element {} in foreign namespace",
+                node.tag_name().name()
+            ),
+        ));
+    }
+    let name = node.tag_name().name();
+    if forbidden_property_child(name) {
+        return Err(malformed(
+            fragment,
+            format!("w:{name} is not allowed inside a formatting property snapshot"),
+        ));
+    }
+    let mut attributes: Vec<(&str, &str)> = Vec::new();
+    for attribute in node.attributes() {
+        if attribute.namespace() != Some(WML_NS) {
+            return Err(malformed(
+                fragment,
+                format!(
+                    "unexpected attribute {} on w:{name} in formatting properties",
+                    attribute.name()
+                ),
+            ));
+        }
+        attributes.push((attribute.name(), attribute.value()));
+    }
+    attributes.sort_by(|left, right| left.0.cmp(right.0));
+    out.push_str("<w:");
+    out.push_str(name);
+    for (attribute_name, value) in attributes {
+        out.push_str(" w:");
+        out.push_str(attribute_name);
+        out.push_str("=\"");
+        escape_attribute(out, value);
+        out.push('"');
+    }
+    let mut children_xml = String::new();
+    let mut has_children = false;
+    for child in node.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                return Err(malformed(
+                    fragment,
+                    format!("unexpected text inside formatting property w:{name}"),
+                ));
+            }
+            continue;
+        }
+        if !child.is_element() {
+            return Err(malformed(
+                fragment,
+                format!("unexpected XML node inside formatting property w:{name}"),
+            ));
+        }
+        has_children = true;
+        canonical_property_element(child, fragment, &mut children_xml)?;
+    }
+    if has_children {
+        out.push('>');
+        out.push_str(&children_xml);
+        out.push_str("</w:");
+        out.push_str(name);
+        out.push('>');
+    } else {
+        out.push_str("/>");
+    }
+    Ok(())
+}
+
+fn canonical_property_children(
+    wrapper: Node<'_, '_>,
+    fragment: &'static str,
+) -> Result<String, ReviewError> {
+    let mut out = String::new();
+    for child in wrapper.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                return Err(malformed(
+                    fragment,
+                    format!("unexpected text inside w:{}", wrapper.tag_name().name()),
+                ));
+            }
+            continue;
+        }
+        if !child.is_element() {
+            return Err(malformed(
+                fragment,
+                format!("unexpected XML node inside w:{}", wrapper.tag_name().name()),
+            ));
+        }
+        canonical_property_element(child, fragment, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn parse_property_change_node(
+    node: Node<'_, '_>,
+    fragment: &'static str,
+    kind: PropertyKind,
+) -> Result<ParsedFormatChange, ReviewError> {
+    let change_name = kind.change();
+    check_attributes(node, fragment, &["id", "author", "date"], false)?;
+    let id = parse_u32(
+        required_wml_attr(node, fragment, "id")?,
+        fragment,
+        &format!("w:id in w:{change_name}"),
+    )?;
+    let author = Author::new(required_wml_attr(node, fragment, "author")?)?;
+    let timestamp = TimestampUtc::new(required_wml_attr(node, fragment, "date")?)?;
+    let mut wrapper: Option<Node<'_, '_>> = None;
+    for child in node.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                return Err(malformed(
+                    fragment,
+                    format!("unexpected text inside w:{change_name}"),
+                ));
+            }
+            continue;
+        }
+        if !child.is_element() {
+            return Err(malformed(
+                fragment,
+                format!("unexpected XML node inside w:{change_name}"),
+            ));
+        }
+        if wrapper.is_some() {
+            return Err(malformed(
+                fragment,
+                format!(
+                    "w:{change_name} must contain exactly one w:{} snapshot",
+                    kind.wrapper()
+                ),
+            ));
+        }
+        if !is_wml(child, kind.wrapper()) {
+            return Err(malformed(
+                fragment,
+                format!(
+                    "w:{change_name} must contain a w:{} snapshot, found w:{}",
+                    kind.wrapper(),
+                    child.tag_name().name()
+                ),
+            ));
+        }
+        wrapper = Some(child);
+    }
+    let Some(wrapper) = wrapper else {
+        return Err(malformed(
+            fragment,
+            format!(
+                "w:{change_name} is missing its previous w:{} snapshot",
+                kind.wrapper()
+            ),
+        ));
+    };
+    check_attributes(wrapper, fragment, &[], false)?;
+    let previous = canonical_property_children(wrapper, fragment)?;
+    Ok(ParsedFormatChange {
+        id,
+        author,
+        timestamp,
+        previous,
+    })
+}
+
+fn parse_properties_node(
+    node: Node<'_, '_>,
+    fragment: &'static str,
+    kind: PropertyKind,
+) -> Result<ParsedProperties, ReviewError> {
+    if !is_wml(node, kind.wrapper()) {
+        return Err(malformed(
+            fragment,
+            format!(
+                "expected w:{}, found w:{}",
+                kind.wrapper(),
+                node.tag_name().name()
+            ),
+        ));
+    }
+    check_attributes(node, fragment, &[], false)?;
+    let mut current = String::new();
+    let mut change: Option<ParsedFormatChange> = None;
+    let mut saw_change = false;
+    for child in node.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                return Err(malformed(
+                    fragment,
+                    format!("unexpected text inside w:{}", kind.wrapper()),
+                ));
+            }
+            continue;
+        }
+        if !child.is_element() {
+            return Err(malformed(
+                fragment,
+                format!("unexpected XML node inside w:{}", kind.wrapper()),
+            ));
+        }
+        if child.tag_name().namespace() != Some(WML_NS) {
+            return Err(malformed(
+                fragment,
+                format!(
+                    "unsupported element {} inside w:{}",
+                    child.tag_name().name(),
+                    kind.wrapper()
+                ),
+            ));
+        }
+        let local = child.tag_name().name();
+        if local == kind.change() {
+            if saw_change {
+                return Err(malformed(
+                    fragment,
+                    format!("duplicate w:{local} inside w:{}", kind.wrapper()),
+                ));
+            }
+            change = Some(parse_property_change_node(child, fragment, kind)?);
+            saw_change = true;
+            continue;
+        }
+        if saw_change {
+            return Err(malformed(
+                fragment,
+                format!(
+                    "w:{} must be the last child of w:{}",
+                    kind.change(),
+                    kind.wrapper()
+                ),
+            ));
+        }
+        if forbidden_property_child(local) {
+            return Err(malformed(
+                fragment,
+                format!("w:{local} is not allowed inside w:{}", kind.wrapper()),
+            ));
+        }
+        canonical_property_element(child, fragment, &mut current)?;
+    }
+    Ok(ParsedProperties { current, change })
+}
+
+fn normalize_properties(kind: PropertyKind, inner_xml: &str) -> Result<String, ReviewError> {
+    let mut xml = String::new();
+    xml.push_str("<w:");
+    xml.push_str(kind.wrapper());
+    xml.push_str(" xmlns:w=\"");
+    xml.push_str(WML_NS);
+    xml.push_str("\">");
+    xml.push_str(inner_xml);
+    xml.push_str("</w:");
+    xml.push_str(kind.wrapper());
+    xml.push('>');
+    let document = XmlDocument::parse_with_options(&xml, parsing_options()).map_err(|error| {
+        ReviewError::InvalidFormatting(format!("malformed w:{} XML: {error}", kind.wrapper()))
+    })?;
+    let root = document.root_element();
+    if !is_wml(root, kind.wrapper()) {
+        return Err(ReviewError::InvalidFormatting(format!(
+            "expected w:{} root",
+            kind.wrapper()
+        )));
+    }
+    if let Err(error) = check_attributes(root, "document", &[], false) {
+        return Err(ReviewError::InvalidFormatting(error.to_string()));
+    }
+    canonical_property_children(root, "document")
+        .map_err(|error| ReviewError::InvalidFormatting(error.to_string()))
+}
+
+pub(super) fn normalize_run_properties(inner_xml: &str) -> Result<String, ReviewError> {
+    normalize_properties(PropertyKind::Run, inner_xml)
+}
+
+pub(super) fn normalize_paragraph_properties(inner_xml: &str) -> Result<String, ReviewError> {
+    normalize_properties(PropertyKind::Paragraph, inner_xml)
+}
+
 #[derive(Debug, Clone)]
 struct MarkerEvent {
     comment_id: u32,
@@ -190,12 +570,56 @@ struct ParsedDocumentParts {
     references: Vec<ReferenceEvent>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveSide {
+    From,
+    To,
+}
+
+#[derive(Debug, Clone)]
+struct MoveContentInfo {
+    id: u32,
+    author: Author,
+    timestamp: TimestampUtc,
+}
+
+struct OpenMoveRange {
+    side: MoveSide,
+    marker_id: u32,
+    name: String,
+    author: Author,
+    timestamp: TimestampUtc,
+    content: Option<MoveContentInfo>,
+}
+
+struct CompletedMoveRange {
+    side: MoveSide,
+    name: String,
+    author: Author,
+    timestamp: TimestampUtc,
+    content: MoveContentInfo,
+}
+
+#[derive(Default)]
+struct ParagraphMoveState {
+    open: Option<OpenMoveRange>,
+}
+
+#[derive(Default)]
+struct MoveGroup {
+    from: Option<CompletedMoveRange>,
+    to: Option<CompletedMoveRange>,
+}
+
 #[derive(Default)]
 struct DocBuilder {
     revisions: BTreeMap<u32, Revision>,
     markers: Vec<MarkerEvent>,
     references: Vec<ReferenceEvent>,
     order: usize,
+    used_annotation_ids: BTreeSet<u32>,
+    move_range_start_ids: BTreeSet<u32>,
+    completed_move_ranges: Vec<CompletedMoveRange>,
 }
 
 #[derive(Default)]
@@ -203,6 +627,7 @@ struct ActiveRevisions {
     insertions: Vec<u32>,
     deletions: Vec<u32>,
     depth: usize,
+    move_depth: usize,
 }
 
 impl DocBuilder {
@@ -212,6 +637,14 @@ impl DocBuilder {
         order
     }
 
+    fn register_annotation_id(&mut self, id: u32) -> Result<(), ReviewError> {
+        if self.used_annotation_ids.insert(id) {
+            Ok(())
+        } else {
+            Err(ReviewError::DuplicateRevisionId(id))
+        }
+    }
+
     fn parse_children<'a, 'i>(
         &mut self,
         parent: Node<'a, 'i>,
@@ -219,6 +652,7 @@ impl DocBuilder {
         tokens: &mut Vec<Token>,
         char_count: &mut usize,
         active: &mut ActiveRevisions,
+        move_state: &mut ParagraphMoveState,
     ) -> Result<(), ReviewError> {
         for child in parent.children() {
             if child.is_text() {
@@ -236,174 +670,482 @@ impl DocBuilder {
                     "unexpected XML node in document fragment",
                 ));
             }
-            if child.tag_name().namespace() != Some(WML_NS) {
-                return Err(ReviewError::UnsupportedElement(format!(
-                    "{} in namespace {:?}",
-                    child.tag_name().name(),
-                    child.tag_name().namespace()
-                )));
-            }
-            let local = child.tag_name().name();
-            match local {
-                "ins" | "del" => {
-                    if active.depth >= MAX_REVIEW_NESTING_DEPTH {
-                        return Err(ReviewError::RevisionNestingTooDeep {
-                            limit: MAX_REVIEW_NESTING_DEPTH,
-                        });
-                    }
-                    let kind = if local == "ins" {
-                        RevisionKind::Insert
-                    } else {
-                        RevisionKind::Delete
-                    };
-                    check_attributes(child, "document", &["id", "author", "date"], false)?;
-                    let id = parse_u32(
-                        required_wml_attr(child, "document", "id")?,
+            self.parse_element(
+                child,
+                paragraph_index,
+                tokens,
+                char_count,
+                active,
+                move_state,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn parse_element<'a, 'i>(
+        &mut self,
+        child: Node<'a, 'i>,
+        paragraph_index: usize,
+        tokens: &mut Vec<Token>,
+        char_count: &mut usize,
+        active: &mut ActiveRevisions,
+        move_state: &mut ParagraphMoveState,
+    ) -> Result<(), ReviewError> {
+        if child.tag_name().namespace() != Some(WML_NS) {
+            return Err(ReviewError::UnsupportedElement(format!(
+                "{} in namespace {:?}",
+                child.tag_name().name(),
+                child.tag_name().namespace()
+            )));
+        }
+        let local = child.tag_name().name();
+        match local {
+            "ins" | "del" => {
+                if active.move_depth > 0 {
+                    return Err(malformed(
                         "document",
-                        "w:id in revision",
-                    )?;
-                    let author = Author::new(required_wml_attr(child, "document", "author")?)?;
-                    let timestamp =
-                        TimestampUtc::new(required_wml_attr(child, "document", "date")?)?;
-                    if self.revisions.contains_key(&id) {
-                        return Err(ReviewError::DuplicateRevisionId(id));
-                    }
-                    self.revisions.insert(
-                        id,
-                        Revision::new(Attribution::new(id, author, timestamp), kind),
-                    );
-                    let before = *char_count;
-                    if kind == RevisionKind::Insert {
-                        active.insertions.push(id);
-                    } else {
-                        active.deletions.push(id);
-                    }
-                    active.depth += 1;
-                    let result =
-                        self.parse_children(child, paragraph_index, tokens, char_count, active);
-                    active.depth -= 1;
-                    if kind == RevisionKind::Insert {
-                        active.insertions.pop();
-                    } else {
-                        active.deletions.pop();
-                    }
-                    result?;
-                    if *char_count == before {
-                        return Err(ReviewError::EmptyRevision(id));
-                    }
+                        format!("w:{local} is not allowed inside a move revision"),
+                    ));
                 }
-                "r" => {
-                    check_attributes(child, "document", &[], false)?;
-                    let mut saw_content = false;
-                    for run_child in child.children() {
-                        if run_child.is_text() {
-                            if !run_child.text().unwrap_or("").trim().is_empty() {
-                                return Err(malformed(
-                                    "document",
-                                    "non-whitespace text directly inside w:r",
-                                ));
-                            }
-                            continue;
-                        }
-                        if !run_child.is_element() {
-                            return Err(malformed("document", "unexpected XML node inside w:r"));
-                        }
-                        if saw_content {
+                if active.depth >= MAX_REVIEW_NESTING_DEPTH {
+                    return Err(ReviewError::RevisionNestingTooDeep {
+                        limit: MAX_REVIEW_NESTING_DEPTH,
+                    });
+                }
+                let kind = if local == "ins" {
+                    RevisionKind::Insert
+                } else {
+                    RevisionKind::Delete
+                };
+                check_attributes(child, "document", &["id", "author", "date"], false)?;
+                let id = parse_u32(
+                    required_wml_attr(child, "document", "id")?,
+                    "document",
+                    "w:id in revision",
+                )?;
+                let author = Author::new(required_wml_attr(child, "document", "author")?)?;
+                let timestamp = TimestampUtc::new(required_wml_attr(child, "document", "date")?)?;
+                self.register_annotation_id(id)?;
+                self.revisions.insert(
+                    id,
+                    Revision::new(Attribution::new(id, author, timestamp), kind),
+                );
+                let before = *char_count;
+                if kind == RevisionKind::Insert {
+                    active.insertions.push(id);
+                } else {
+                    active.deletions.push(id);
+                }
+                active.depth += 1;
+                let result = self.parse_children(
+                    child,
+                    paragraph_index,
+                    tokens,
+                    char_count,
+                    active,
+                    move_state,
+                );
+                active.depth -= 1;
+                if kind == RevisionKind::Insert {
+                    active.insertions.pop();
+                } else {
+                    active.deletions.pop();
+                }
+                result?;
+                if *char_count == before {
+                    return Err(ReviewError::EmptyRevision(id));
+                }
+            }
+            "moveFrom" | "moveTo" => {
+                if active.depth > 0 || active.move_depth > 0 {
+                    return Err(malformed(
+                        "document",
+                        format!(
+                            "w:{local} must not be nested inside another revision or move range"
+                        ),
+                    ));
+                }
+                let side = if local == "moveFrom" {
+                    MoveSide::From
+                } else {
+                    MoveSide::To
+                };
+                check_attributes(child, "document", &["id", "author", "date"], false)?;
+                let id = parse_u32(
+                    required_wml_attr(child, "document", "id")?,
+                    "document",
+                    "w:id in move revision",
+                )?;
+                let author = Author::new(required_wml_attr(child, "document", "author")?)?;
+                let timestamp = TimestampUtc::new(required_wml_attr(child, "document", "date")?)?;
+                self.register_annotation_id(id)?;
+                let Some(open) = move_state.open.as_ref() else {
+                    return Err(ReviewError::UnpairedMoveRange(format!(
+                        "w:{local} is not enclosed by its move range markers"
+                    )));
+                };
+                if open.side != side {
+                    return Err(ReviewError::UnpairedMoveRange(format!(
+                        "w:{local} does not match the enclosing move range side"
+                    )));
+                }
+                if open.content.is_some() {
+                    return Err(ReviewError::UnpairedMoveRange(format!(
+                        "move range {:?} contains multiple w:{local} elements",
+                        open.name
+                    )));
+                }
+                let before = *char_count;
+                active.move_depth += 1;
+                if side == MoveSide::From {
+                    active.deletions.push(id);
+                } else {
+                    active.insertions.push(id);
+                }
+                let result = self.parse_children(
+                    child,
+                    paragraph_index,
+                    tokens,
+                    char_count,
+                    active,
+                    move_state,
+                );
+                if side == MoveSide::From {
+                    active.deletions.pop();
+                } else {
+                    active.insertions.pop();
+                }
+                active.move_depth -= 1;
+                result?;
+                if *char_count == before {
+                    return Err(ReviewError::EmptyRevision(id));
+                }
+                if let Some(open) = move_state.open.as_mut() {
+                    open.content = Some(MoveContentInfo {
+                        id,
+                        author,
+                        timestamp,
+                    });
+                }
+            }
+            "r" => {
+                check_attributes(child, "document", &[], false)?;
+                let mut run_props = String::new();
+                let mut run_change: Option<ParsedFormatChange> = None;
+                let mut saw_rpr = false;
+                let mut saw_content = false;
+                let mut content_node: Option<Node<'a, 'i>> = None;
+                for run_child in child.children() {
+                    if run_child.is_text() {
+                        if !run_child.text().unwrap_or("").trim().is_empty() {
                             return Err(malformed(
                                 "document",
-                                "w:r contains multiple content elements",
+                                "non-whitespace text directly inside w:r",
                             ));
                         }
-                        saw_content = true;
-                        if run_child.tag_name().namespace() != Some(WML_NS) {
-                            return Err(ReviewError::UnsupportedElement(format!(
-                                "w:r/{} in namespace {:?}",
-                                run_child.tag_name().name(),
-                                run_child.tag_name().namespace()
-                            )));
+                        continue;
+                    }
+                    if !run_child.is_element() {
+                        return Err(malformed("document", "unexpected XML node inside w:r"));
+                    }
+                    if !saw_content && is_wml(run_child, "rPr") {
+                        if saw_rpr {
+                            return Err(malformed("document", "duplicate w:rPr inside w:r"));
                         }
-                        match run_child.tag_name().name() {
-                            "t" | "delText" => {
-                                let is_del_text = run_child.tag_name().name() == "delText";
-                                let expect_del_text = !active.deletions.is_empty();
-                                if is_del_text != expect_del_text {
-                                    return Err(malformed(
-                                        "document",
-                                        if expect_del_text {
-                                            "text inside w:del must use w:delText"
-                                        } else {
-                                            "w:delText outside w:del is not allowed"
-                                        },
-                                    ));
-                                }
-                                check_attributes(run_child, "document", &[], true)?;
-                                let text = parse_text_only(run_child, "document")?;
-                                validate_text(&text)?;
-                                let insertions: BTreeSet<u32> =
-                                    active.insertions.iter().copied().collect();
-                                let deletions: BTreeSet<u32> =
-                                    active.deletions.iter().copied().collect();
-                                for ch in text.chars() {
-                                    tokens.push(Token::Char {
-                                        ch,
-                                        insertions: insertions.clone(),
-                                        deletions: deletions.clone(),
-                                    });
-                                    *char_count += 1;
-                                }
-                            }
-                            "commentReference" => {
-                                check_attributes(run_child, "document", &["id"], false)?;
-                                let id = parse_u32(
-                                    required_wml_attr(run_child, "document", "id")?,
-                                    "document",
-                                    "w:id in commentReference",
-                                )?;
-                                ensure_no_element_children(run_child, "document")?;
-                                let order = self.next_order();
-                                self.references.push(ReferenceEvent {
-                                    comment_id: id,
-                                    paragraph: paragraph_index,
-                                    offset: *char_count,
-                                    order,
-                                });
-                            }
-                            other => {
-                                return Err(ReviewError::UnsupportedElement(format!(
-                                    "w:r/w:{other}"
-                                )));
-                            }
+                        saw_rpr = true;
+                        let parsed =
+                            parse_properties_node(run_child, "document", PropertyKind::Run)?;
+                        run_props = parsed.current;
+                        run_change = parsed.change;
+                        continue;
+                    }
+                    if saw_content {
+                        return Err(malformed(
+                            "document",
+                            "w:r contains multiple content elements",
+                        ));
+                    }
+                    saw_content = true;
+                    content_node = Some(run_child);
+                }
+                let mut run_formats = BTreeSet::new();
+                if let Some(change) = run_change {
+                    if active.move_depth > 0 {
+                        return Err(malformed(
+                            "document",
+                            "formatting changes inside move revisions are not supported",
+                        ));
+                    }
+                    let ParsedFormatChange {
+                        id,
+                        author,
+                        timestamp,
+                        previous,
+                    } = change;
+                    self.register_annotation_id(id)?;
+                    self.revisions.insert(
+                        id,
+                        Revision::new_format_run(Attribution::new(id, author, timestamp), previous),
+                    );
+                    run_formats.insert(id);
+                }
+                let Some(run_child) = content_node else {
+                    return Err(malformed("document", "empty w:r element"));
+                };
+                if run_child.tag_name().namespace() != Some(WML_NS) {
+                    return Err(ReviewError::UnsupportedElement(format!(
+                        "w:r/{} in namespace {:?}",
+                        run_child.tag_name().name(),
+                        run_child.tag_name().namespace()
+                    )));
+                }
+                match run_child.tag_name().name() {
+                    "t" | "delText" => {
+                        let is_del_text = run_child.tag_name().name() == "delText";
+                        let expect_del_text = !active.deletions.is_empty();
+                        if is_del_text != expect_del_text {
+                            return Err(malformed(
+                                "document",
+                                if expect_del_text {
+                                    "text inside w:del must use w:delText"
+                                } else {
+                                    "w:delText outside w:del is not allowed"
+                                },
+                            ));
+                        }
+                        check_attributes(run_child, "document", &[], true)?;
+                        let text = parse_text_only(run_child, "document")?;
+                        validate_text(&text)?;
+                        let insertions: BTreeSet<u32> = active.insertions.iter().copied().collect();
+                        let deletions: BTreeSet<u32> = active.deletions.iter().copied().collect();
+                        for ch in text.chars() {
+                            tokens.push(Token::Char {
+                                ch,
+                                insertions: insertions.clone(),
+                                deletions: deletions.clone(),
+                                formats: run_formats.clone(),
+                                properties: run_props.clone(),
+                            });
+                            *char_count += 1;
                         }
                     }
-                    if !saw_content {
-                        return Err(malformed("document", "empty w:r element"));
+                    "commentReference" => {
+                        if !run_props.is_empty() || !run_formats.is_empty() || saw_rpr {
+                            return Err(malformed(
+                                "document",
+                                "w:commentReference run must not carry w:rPr",
+                            ));
+                        }
+                        check_attributes(run_child, "document", &["id"], false)?;
+                        let id = parse_u32(
+                            required_wml_attr(run_child, "document", "id")?,
+                            "document",
+                            "w:id in commentReference",
+                        )?;
+                        ensure_no_element_children(run_child, "document")?;
+                        let order = self.next_order();
+                        self.references.push(ReferenceEvent {
+                            comment_id: id,
+                            paragraph: paragraph_index,
+                            offset: *char_count,
+                            order,
+                        });
+                    }
+                    other => {
+                        return Err(ReviewError::UnsupportedElement(format!("w:r/w:{other}")));
                     }
                 }
-                "commentRangeStart" | "commentRangeEnd" => {
-                    check_attributes(child, "document", &["id"], false)?;
-                    let id = parse_u32(
-                        required_wml_attr(child, "document", "id")?,
+            }
+            "commentRangeStart" | "commentRangeEnd" => {
+                check_attributes(child, "document", &["id"], false)?;
+                let id = parse_u32(
+                    required_wml_attr(child, "document", "id")?,
+                    "document",
+                    "w:id in comment range marker",
+                )?;
+                ensure_no_element_children(child, "document")?;
+                let is_start = local == "commentRangeStart";
+                let order = self.next_order();
+                self.markers.push(MarkerEvent {
+                    comment_id: id,
+                    paragraph: paragraph_index,
+                    offset: *char_count,
+                    order,
+                    start: is_start,
+                });
+                tokens.push(if is_start {
+                    Token::CommentStart(id)
+                } else {
+                    Token::CommentEnd(id)
+                });
+            }
+            "moveFromRangeStart" | "moveToRangeStart" => {
+                if active.depth > 0 || active.move_depth > 0 {
+                    return Err(malformed(
                         "document",
-                        "w:id in comment range marker",
-                    )?;
-                    ensure_no_element_children(child, "document")?;
-                    let is_start = local == "commentRangeStart";
-                    let order = self.next_order();
-                    self.markers.push(MarkerEvent {
-                        comment_id: id,
-                        paragraph: paragraph_index,
-                        offset: *char_count,
-                        order,
-                        start: is_start,
-                    });
-                    tokens.push(if is_start {
-                        Token::CommentStart(id)
-                    } else {
-                        Token::CommentEnd(id)
-                    });
+                        "move range markers must not be nested inside revisions",
+                    ));
                 }
-                other => {
-                    return Err(ReviewError::UnsupportedElement(format!("w:{other}")));
+                if move_state.open.is_some() {
+                    return Err(ReviewError::UnpairedMoveRange(
+                        "nested or overlapping move range markers".to_string(),
+                    ));
+                }
+                let side = if local == "moveFromRangeStart" {
+                    MoveSide::From
+                } else {
+                    MoveSide::To
+                };
+                check_attributes(child, "document", &["id", "name", "author", "date"], false)?;
+                let marker_id = parse_u32(
+                    required_wml_attr(child, "document", "id")?,
+                    "document",
+                    "w:id in move range start",
+                )?;
+                let name = required_wml_attr(child, "document", "name")?;
+                validate_move_name(name)
+                    .map_err(|error| malformed("document", error.to_string()))?;
+                let author = Author::new(required_wml_attr(child, "document", "author")?)?;
+                let timestamp = TimestampUtc::new(required_wml_attr(child, "document", "date")?)?;
+                ensure_no_element_children(child, "document")?;
+                if !self.move_range_start_ids.insert(marker_id) {
+                    return Err(ReviewError::DuplicateMoveRangeId(marker_id));
+                }
+                move_state.open = Some(OpenMoveRange {
+                    side,
+                    marker_id,
+                    name: name.to_string(),
+                    author,
+                    timestamp,
+                    content: None,
+                });
+            }
+            "moveFromRangeEnd" | "moveToRangeEnd" => {
+                if active.depth > 0 || active.move_depth > 0 {
+                    return Err(malformed(
+                        "document",
+                        "move range markers must not be nested inside revisions",
+                    ));
+                }
+                let side = if local == "moveFromRangeEnd" {
+                    MoveSide::From
+                } else {
+                    MoveSide::To
+                };
+                check_attributes(child, "document", &["id"], false)?;
+                let marker_id = parse_u32(
+                    required_wml_attr(child, "document", "id")?,
+                    "document",
+                    "w:id in move range end",
+                )?;
+                ensure_no_element_children(child, "document")?;
+                let Some(open) = move_state.open.take() else {
+                    return Err(ReviewError::UnpairedMoveRange(format!(
+                        "w:{local} has no matching range start"
+                    )));
+                };
+                if open.side != side || open.marker_id != marker_id {
+                    return Err(ReviewError::UnpairedMoveRange(format!(
+                        "w:{local} id {marker_id} does not match the open move range"
+                    )));
+                }
+                let Some(content) = open.content else {
+                    return Err(ReviewError::UnpairedMoveRange(format!(
+                        "move range {:?} is missing its move element",
+                        open.name
+                    )));
+                };
+                self.completed_move_ranges.push(CompletedMoveRange {
+                    side,
+                    name: open.name,
+                    author: open.author,
+                    timestamp: open.timestamp,
+                    content,
+                });
+            }
+            "pPr" => {
+                return Err(malformed(
+                    "document",
+                    "w:pPr must be the first child of w:p",
+                ));
+            }
+            other => {
+                return Err(ReviewError::UnsupportedElement(format!("w:{other}")));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_moves(&mut self, paragraphs: &mut [Paragraph]) -> Result<(), ReviewError> {
+        let mut groups: BTreeMap<String, MoveGroup> = BTreeMap::new();
+        for range in std::mem::take(&mut self.completed_move_ranges) {
+            let group = groups.entry(range.name.clone()).or_default();
+            let slot = match range.side {
+                MoveSide::From => &mut group.from,
+                MoveSide::To => &mut group.to,
+            };
+            if slot.is_some() {
+                return Err(ReviewError::UnpairedMoveRange(format!(
+                    "multiple move ranges share name {:?}",
+                    range.name
+                )));
+            }
+            *slot = Some(range);
+        }
+        let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+        for (name, group) in groups {
+            let Some(from) = group.from else {
+                return Err(ReviewError::UnpairedMoveRange(format!(
+                    "move range {name:?} is missing w:moveFrom"
+                )));
+            };
+            let Some(to) = group.to else {
+                return Err(ReviewError::UnpairedMoveRange(format!(
+                    "move range {name:?} is missing w:moveTo"
+                )));
+            };
+            if from.content.author != to.content.author
+                || from.content.timestamp != to.content.timestamp
+                || from.author != from.content.author
+                || from.timestamp != from.content.timestamp
+                || to.author != to.content.author
+                || to.timestamp != to.content.timestamp
+            {
+                return Err(ReviewError::MoveAttributionMismatch {
+                    id: from.content.id,
+                });
+            }
+            self.revisions.insert(
+                from.content.id,
+                Revision::new_move(
+                    Attribution::new(from.content.id, from.content.author, from.content.timestamp),
+                    from.name,
+                ),
+            );
+            if remap.insert(to.content.id, from.content.id).is_some() {
+                return Err(ReviewError::InvalidFormatting(
+                    "duplicate moveTo revision id".to_string(),
+                ));
+            }
+        }
+        for paragraph in paragraphs {
+            for token in &mut paragraph.tokens {
+                if let Token::Char { insertions, .. } = token {
+                    let mut replacement: Option<(u32, u32)> = None;
+                    for &candidate in insertions.iter() {
+                        if let Some(&from_id) = remap.get(&candidate) {
+                            replacement = Some((candidate, from_id));
+                            break;
+                        }
+                    }
+                    if let Some((to_id, from_id)) = replacement {
+                        insertions.remove(&to_id);
+                        if !insertions.insert(from_id) {
+                            return Err(ReviewError::InvalidFormatting(
+                                "move destination collides with another revision id".to_string(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -453,16 +1195,75 @@ fn parse_document_fragment(xml: &str) -> Result<ParsedDocumentParts, ReviewError
         let mut tokens = Vec::new();
         let mut char_count = 0usize;
         let mut active = ActiveRevisions::default();
+        let mut move_state = ParagraphMoveState::default();
         let paragraph_index = paragraphs.len();
-        builder.parse_children(
-            child,
-            paragraph_index,
-            &mut tokens,
-            &mut char_count,
-            &mut active,
-        )?;
-        paragraphs.push(Paragraph { tokens });
+        let mut ppr = String::new();
+        let mut ppr_change = None;
+        let mut saw_ppr = false;
+        let mut saw_content = false;
+        for paragraph_child in child.children() {
+            if paragraph_child.is_text() {
+                if !paragraph_child.text().unwrap_or("").trim().is_empty() {
+                    return Err(malformed(
+                        "document",
+                        "non-whitespace text where paragraph content is expected",
+                    ));
+                }
+                continue;
+            }
+            if !paragraph_child.is_element() {
+                return Err(malformed("document", "unexpected XML node inside w:p"));
+            }
+            if !saw_content && is_wml(paragraph_child, "pPr") {
+                if saw_ppr {
+                    return Err(malformed("document", "duplicate w:pPr inside w:p"));
+                }
+                saw_ppr = true;
+                let parsed =
+                    parse_properties_node(paragraph_child, "document", PropertyKind::Paragraph)?;
+                ppr = parsed.current;
+                if let Some(change) = parsed.change {
+                    let ParsedFormatChange {
+                        id,
+                        author,
+                        timestamp,
+                        previous,
+                    } = change;
+                    builder.register_annotation_id(id)?;
+                    builder.revisions.insert(
+                        id,
+                        Revision::new_format_paragraph(
+                            Attribution::new(id, author, timestamp),
+                            previous,
+                        ),
+                    );
+                    ppr_change = Some(id);
+                }
+                continue;
+            }
+            saw_content = true;
+            builder.parse_element(
+                paragraph_child,
+                paragraph_index,
+                &mut tokens,
+                &mut char_count,
+                &mut active,
+                &mut move_state,
+            )?;
+        }
+        if let Some(open) = move_state.open {
+            return Err(ReviewError::UnpairedMoveRange(format!(
+                "move range {:?} is not closed before the end of its paragraph",
+                open.name
+            )));
+        }
+        paragraphs.push(Paragraph {
+            tokens,
+            ppr,
+            ppr_change,
+        });
     }
+    builder.finish_moves(&mut paragraphs)?;
     Ok(ParsedDocumentParts {
         paragraphs,
         revisions: builder.revisions,
@@ -471,8 +1272,24 @@ fn parse_document_fragment(xml: &str) -> Result<ParsedDocumentParts, ReviewError
     })
 }
 
-fn parse_comment_paragraph(node: Node<'_, '_>) -> Result<String, ReviewError> {
-    check_attributes(node, "comments", &[], false)?;
+fn parse_comment_paragraph(node: Node<'_, '_>) -> Result<(String, Option<String>), ReviewError> {
+    let mut para_id: Option<String> = None;
+    for attribute in node.attributes() {
+        if attribute.namespace() == Some(W14_NS) && attribute.name() == "paraId" {
+            let normalized = validate_comment_para_id(attribute.value())?;
+            if para_id.replace(normalized).is_some() {
+                return Err(malformed(
+                    "comments",
+                    "comment w:p carries multiple w14:paraId attributes",
+                ));
+            }
+            continue;
+        }
+        return Err(malformed(
+            "comments",
+            format!("unexpected attribute {} on comment w:p", attribute.name()),
+        ));
+    }
     let mut run: Option<Node<'_, '_>> = None;
     for child in node.children() {
         if child.is_text() {
@@ -545,10 +1362,22 @@ fn parse_comment_paragraph(node: Node<'_, '_>) -> Result<String, ReviewError> {
     check_attributes(text, "comments", &[], true)?;
     let value = parse_text_only(text, "comments")?;
     validate_text(&value)?;
-    Ok(value)
+    Ok((value, para_id))
 }
 
-fn parse_comments_fragment(xml: &str) -> Result<BTreeMap<u32, Comment>, ReviewError> {
+fn validate_comment_para_id(value: &str) -> Result<String, ReviewError> {
+    if value.len() != 8 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ReviewError::InvalidCommentParaId(value.to_string()));
+    }
+    Ok(value.to_ascii_uppercase())
+}
+
+struct ParsedComments {
+    comments: BTreeMap<u32, Comment>,
+    comment_by_para: BTreeMap<String, u32>,
+}
+
+fn parse_comments_fragment(xml: &str) -> Result<ParsedComments, ReviewError> {
     let document = parse_xml_fragment("comments", xml)?;
     check_top_level(&document, "comments")?;
     let root = document.root_element();
@@ -563,6 +1392,8 @@ fn parse_comments_fragment(xml: &str) -> Result<BTreeMap<u32, Comment>, ReviewEr
     }
     check_attributes(root, "comments", &[], false)?;
     let mut comments = BTreeMap::new();
+    let mut comment_by_para = BTreeMap::new();
+    let mut used_paras = BTreeSet::new();
     for child in root.children() {
         if child.is_text() {
             if !child.text().unwrap_or("").trim().is_empty() {
@@ -585,12 +1416,17 @@ fn parse_comments_fragment(xml: &str) -> Result<BTreeMap<u32, Comment>, ReviewEr
                 child.tag_name().name()
             )));
         }
-        check_attributes(
-            child,
-            "comments",
-            &["id", "author", "date", "parent", "resolved"],
-            false,
-        )?;
+        if child.attribute((WML_NS, "parent")).is_some() {
+            return Err(ReviewError::NonStandardCommentAttribute(
+                "w:parent".to_string(),
+            ));
+        }
+        if child.attribute((WML_NS, "resolved")).is_some() {
+            return Err(ReviewError::NonStandardCommentAttribute(
+                "w:resolved".to_string(),
+            ));
+        }
+        check_attributes(child, "comments", &["id", "author", "date"], false)?;
         let id = parse_u32(
             required_wml_attr(child, "comments", "id")?,
             "comments",
@@ -598,19 +1434,8 @@ fn parse_comments_fragment(xml: &str) -> Result<BTreeMap<u32, Comment>, ReviewEr
         )?;
         let author = Author::new(required_wml_attr(child, "comments", "author")?)?;
         let timestamp = TimestampUtc::new(required_wml_attr(child, "comments", "date")?)?;
-        let parent = match child.attribute((WML_NS, "parent")) {
-            Some(value) => Some(parse_u32(value, "comments", "w:parent in comment")?),
-            None => None,
-        };
-        let resolved = match child.attribute((WML_NS, "resolved")) {
-            Some("true") => true,
-            Some("false") => false,
-            Some(_) => {
-                return Err(malformed("comments", "w:resolved must be true or false"));
-            }
-            None => false,
-        };
         let mut lines = Vec::new();
+        let mut comment_para_id: Option<String> = None;
         for paragraph in child.children() {
             if paragraph.is_text() {
                 if !paragraph.text().unwrap_or("").trim().is_empty() {
@@ -633,7 +1458,20 @@ fn parse_comments_fragment(xml: &str) -> Result<BTreeMap<u32, Comment>, ReviewEr
                     paragraph.tag_name().name()
                 )));
             }
-            lines.push(parse_comment_paragraph(paragraph)?);
+            let (line, para_id) = parse_comment_paragraph(paragraph)?;
+            if let Some(para_id) = para_id {
+                if comment_para_id.is_some() {
+                    return Err(malformed(
+                        "comments",
+                        "w:comment carries more than one w14:paraId",
+                    ));
+                }
+                if !used_paras.insert(para_id.clone()) {
+                    return Err(ReviewError::DuplicateCommentParaId(para_id));
+                }
+                comment_para_id = Some(para_id);
+            }
+            lines.push(line);
         }
         if lines.is_empty() {
             return Err(malformed(
@@ -643,17 +1481,145 @@ fn parse_comments_fragment(xml: &str) -> Result<BTreeMap<u32, Comment>, ReviewEr
         }
         let body = lines.join("\n");
         validate_comment_body(&body)?;
-        let comment = Comment::new(
-            Attribution::new(id, author, timestamp),
-            body,
-            parent,
-            resolved,
-        );
+        let comment = Comment::new(Attribution::new(id, author, timestamp), body, None, false);
         if comments.insert(id, comment).is_some() {
             return Err(ReviewError::DuplicateCommentId(id));
         }
+        if let Some(para_id) = comment_para_id {
+            if comment_by_para.insert(para_id.clone(), id).is_some() {
+                return Err(ReviewError::DuplicateCommentParaId(para_id));
+            }
+        }
     }
-    Ok(comments)
+    Ok(ParsedComments {
+        comments,
+        comment_by_para,
+    })
+}
+
+fn parse_comments_extended(xml: &str, parsed: &mut ParsedComments) -> Result<(), ReviewError> {
+    if xml.trim().is_empty() {
+        return Ok(());
+    }
+    let document = parse_xml_fragment("comments_extended", xml)?;
+    check_top_level(&document, "comments_extended")?;
+    let root = document.root_element();
+    if !is_ns(root, W15_NS, "commentsEx") {
+        return Err(malformed(
+            "comments_extended",
+            format!(
+                "root element must be w15:commentsEx in namespace {W15_NS}, found {{{:?}}}{}",
+                root.tag_name().namespace(),
+                root.tag_name().name()
+            ),
+        ));
+    }
+    if let Some(attribute) = root.attributes().next() {
+        return Err(malformed(
+            "comments_extended",
+            format!(
+                "unexpected attribute {} on w15:commentsEx",
+                attribute.name()
+            ),
+        ));
+    }
+    let mut seen_ex_para_ids: BTreeSet<String> = BTreeSet::new();
+    for child in root.children() {
+        if child.is_text() {
+            if !child.text().unwrap_or("").trim().is_empty() {
+                return Err(malformed(
+                    "comments_extended",
+                    "non-whitespace text directly under w15:commentsEx",
+                ));
+            }
+            continue;
+        }
+        if !child.is_element() {
+            return Err(malformed(
+                "comments_extended",
+                "unexpected XML node directly under w15:commentsEx",
+            ));
+        }
+        if !is_ns(child, W15_NS, "commentEx") {
+            return Err(ReviewError::UnsupportedElement(format!(
+                "w15:commentsEx/{{{:?}}}{}",
+                child.tag_name().namespace(),
+                child.tag_name().name()
+            )));
+        }
+        let mut para_id_raw: Option<&str> = None;
+        let mut parent_para_id_raw: Option<&str> = None;
+        let mut done_raw: Option<&str> = None;
+        for attribute in child.attributes() {
+            let name = attribute.name();
+            if attribute.namespace() != Some(W15_NS)
+                || !matches!(name, "paraId" | "paraIdParent" | "done")
+            {
+                return Err(malformed(
+                    "comments_extended",
+                    format!("unexpected attribute {name} on w15:commentEx"),
+                ));
+            }
+            match name {
+                "paraId" => para_id_raw = Some(attribute.value()),
+                "paraIdParent" => parent_para_id_raw = Some(attribute.value()),
+                "done" => done_raw = Some(attribute.value()),
+                _ => {}
+            }
+        }
+        let Some(para_id_raw) = para_id_raw else {
+            return Err(malformed(
+                "comments_extended",
+                "w15:commentEx is missing w15:paraId",
+            ));
+        };
+        let para_id = validate_comment_para_id(para_id_raw)?;
+        let done = match done_raw {
+            Some("0") => false,
+            Some("1") => true,
+            Some(other) => {
+                return Err(malformed(
+                    "comments_extended",
+                    format!("w15:done must be \"0\" or \"1\", found {other:?}"),
+                ));
+            }
+            None => {
+                return Err(malformed(
+                    "comments_extended",
+                    "w15:commentEx is missing w15:done",
+                ));
+            }
+        };
+        let parent_para_id = match parent_para_id_raw {
+            Some(value) => Some(validate_comment_para_id(value)?),
+            None => None,
+        };
+        ensure_no_element_children(child, "comments_extended")?;
+        if !seen_ex_para_ids.insert(para_id.clone()) {
+            return Err(ReviewError::DuplicateCommentParaId(para_id));
+        }
+        let Some(&comment_id) = parsed.comment_by_para.get(&para_id) else {
+            return Err(ReviewError::UnknownCommentParaId(para_id));
+        };
+        let parent_id = match parent_para_id {
+            Some(parent) => {
+                let Some(&parent_id) = parsed.comment_by_para.get(&parent) else {
+                    return Err(ReviewError::DanglingCommentExParent {
+                        para_id,
+                        parent_para_id: parent,
+                    });
+                };
+                Some(parent_id)
+            }
+            None => None,
+        };
+        let Some(comment) = parsed.comments.get_mut(&comment_id) else {
+            return Err(ReviewError::UnknownCommentParaId(para_id));
+        };
+        comment.parent = parent_id;
+        comment.resolved = done;
+    }
+    Ok(())
 }
 
 fn validate_reference_events(
@@ -710,8 +1676,10 @@ fn validate_reference_events(
 pub(super) fn parse_ooxml(
     document_xml: &str,
     comments_xml: &str,
+    comments_extended_xml: &str,
 ) -> Result<ReviewDocument, ReviewError> {
-    let comments = parse_comments_fragment(comments_xml)?;
+    let mut parsed_comments = parse_comments_fragment(comments_xml)?;
+    parse_comments_extended(comments_extended_xml, &mut parsed_comments)?;
     let parts = parse_document_fragment(document_xml)?;
     let ParsedDocumentParts {
         paragraphs,
@@ -722,49 +1690,42 @@ pub(super) fn parse_ooxml(
     let document = ReviewDocument {
         paragraphs,
         revisions,
-        comments,
+        comments: parsed_comments.comments,
     };
     document.validate()?;
     validate_reference_events(&document.comments, &markers, &references)?;
     Ok(document)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevSide {
+    Single,
+    MoveFrom,
+    MoveTo,
+}
+
 struct RevNode {
     id: u32,
     kind: RevisionKind,
+    side: RevSide,
     start: usize,
     end: usize,
     children: Vec<usize>,
 }
 
-fn kind_rank(kind: RevisionKind) -> u8 {
-    match kind {
-        RevisionKind::Insert => 0,
-        RevisionKind::Delete => 1,
-    }
+struct MoveAux {
+    to_id: u32,
+    from_range_id: u32,
+    to_range_id: u32,
 }
 
-fn escape_text(out: &mut String, text: &str) {
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(character),
-        }
-    }
-}
-
-fn escape_attribute(out: &mut String, text: &str) {
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(character),
-        }
+fn node_rank(kind: RevisionKind, side: RevSide) -> u8 {
+    match (kind, side) {
+        (RevisionKind::Insert, _) => 0,
+        (RevisionKind::Delete, _) => 1,
+        (RevisionKind::Move, RevSide::MoveFrom) => 2,
+        (RevisionKind::Move, RevSide::MoveTo) => 3,
+        _ => 4,
     }
 }
 
@@ -772,6 +1733,7 @@ fn emit_revision_open(out: &mut String, revision: &Revision) {
     out.push_str(match revision.kind() {
         RevisionKind::Insert => "<w:ins",
         RevisionKind::Delete => "<w:del",
+        _ => "<w:revision",
     });
     out.push_str(" w:id=\"");
     out.push_str(&revision.id().to_string());
@@ -786,11 +1748,88 @@ fn emit_revision_close(out: &mut String, revision: &Revision) {
     out.push_str(match revision.kind() {
         RevisionKind::Insert => "</w:ins>",
         RevisionKind::Delete => "</w:del>",
+        _ => "</w:revision>",
     });
 }
 
-fn emit_run(out: &mut String, text: &str, deleted: bool) {
+fn emit_move_range_start(out: &mut String, element: &str, range_id: u32, revision: &Revision) {
+    out.push_str("<w:");
+    out.push_str(element);
+    out.push_str("RangeStart w:id=\"");
+    out.push_str(&range_id.to_string());
+    out.push('"');
+    if let Some(name) = revision.move_name() {
+        out.push_str(" w:name=\"");
+        escape_attribute(out, name);
+        out.push('"');
+    }
+    out.push_str(" w:author=\"");
+    escape_attribute(out, revision.author().as_str());
+    out.push_str("\" w:date=\"");
+    escape_attribute(out, revision.timestamp_utc().as_str());
+    out.push_str("\"/>");
+}
+
+fn emit_move_open(out: &mut String, element: &str, id: u32, revision: &Revision) {
+    out.push_str("<w:");
+    out.push_str(element);
+    out.push_str(" w:id=\"");
+    out.push_str(&id.to_string());
+    out.push_str("\" w:author=\"");
+    escape_attribute(out, revision.author().as_str());
+    out.push_str("\" w:date=\"");
+    escape_attribute(out, revision.timestamp_utc().as_str());
+    out.push_str("\">");
+}
+
+fn emit_move_close(out: &mut String, element: &str, range_id: u32) {
+    out.push_str("</w:");
+    out.push_str(element);
+    out.push_str("><w:");
+    out.push_str(element);
+    out.push_str("RangeEnd w:id=\"");
+    out.push_str(&range_id.to_string());
+    out.push_str("\"/>");
+}
+
+fn emit_change(out: &mut String, element: &str, revision: &Revision, previous: &str) {
+    out.push_str("<w:");
+    out.push_str(element);
+    out.push_str(" w:id=\"");
+    out.push_str(&revision.id().to_string());
+    out.push_str("\" w:author=\"");
+    escape_attribute(out, revision.author().as_str());
+    out.push_str("\" w:date=\"");
+    escape_attribute(out, revision.timestamp_utc().as_str());
+    out.push_str("\"><w:");
+    out.push_str(if element == "rPrChange" { "rPr" } else { "pPr" });
+    out.push('>');
+    out.push_str(previous);
+    out.push_str("</w:");
+    out.push_str(if element == "rPrChange" { "rPr" } else { "pPr" });
+    out.push_str("></w:");
+    out.push_str(element);
+    out.push('>');
+}
+
+fn emit_run(
+    out: &mut String,
+    text: &str,
+    deleted: bool,
+    properties: &str,
+    format_change: Option<(&Revision, &str)>,
+) {
     out.push_str("<w:r>");
+    if let Some((revision, previous)) = format_change {
+        out.push_str("<w:rPr>");
+        out.push_str(properties);
+        emit_change(out, "rPrChange", revision, previous);
+        out.push_str("</w:rPr>");
+    } else if !properties.is_empty() {
+        out.push_str("<w:rPr>");
+        out.push_str(properties);
+        out.push_str("</w:rPr>");
+    }
     out.push_str(if deleted {
         "<w:delText xml:space=\"preserve\">"
     } else {
@@ -822,6 +1861,7 @@ struct SpanContext<'a> {
     tokens: &'a [Token],
     nodes: &'a [RevNode],
     revisions: &'a BTreeMap<u32, Revision>,
+    move_aux: &'a BTreeMap<u32, MoveAux>,
 }
 
 impl SpanContext<'_> {
@@ -858,17 +1898,62 @@ impl SpanContext<'_> {
                         .revisions
                         .get(&child.id)
                         .ok_or(ReviewError::RevisionNotFound(child.id))?;
-                    let deleted = active_deleted || child.kind == RevisionKind::Delete;
-                    emit_revision_open(out, revision);
-                    self.emit(
-                        child.start,
-                        child.end + 1,
-                        &child.children,
-                        deleted,
-                        depth + 1,
-                        out,
-                    )?;
-                    emit_revision_close(out, revision);
+                    match (child.kind, child.side) {
+                        (RevisionKind::Move, RevSide::MoveFrom) => {
+                            let aux = self.move_aux.get(&child.id).ok_or_else(|| {
+                                ReviewError::MalformedDocument(
+                                    "missing move auxiliary ids while serializing".to_string(),
+                                )
+                            })?;
+                            emit_move_range_start(out, "moveFrom", aux.from_range_id, revision);
+                            emit_move_open(out, "moveFrom", revision.id(), revision);
+                            self.emit(
+                                child.start,
+                                child.end + 1,
+                                &child.children,
+                                true,
+                                depth + 1,
+                                out,
+                            )?;
+                            emit_move_close(out, "moveFrom", aux.from_range_id);
+                        }
+                        (RevisionKind::Move, RevSide::MoveTo) => {
+                            let aux = self.move_aux.get(&child.id).ok_or_else(|| {
+                                ReviewError::MalformedDocument(
+                                    "missing move auxiliary ids while serializing".to_string(),
+                                )
+                            })?;
+                            emit_move_range_start(out, "moveTo", aux.to_range_id, revision);
+                            emit_move_open(out, "moveTo", aux.to_id, revision);
+                            self.emit(
+                                child.start,
+                                child.end + 1,
+                                &child.children,
+                                false,
+                                depth + 1,
+                                out,
+                            )?;
+                            emit_move_close(out, "moveTo", aux.to_range_id);
+                        }
+                        (_, RevSide::Single) => {
+                            let deleted = active_deleted || child.kind == RevisionKind::Delete;
+                            emit_revision_open(out, revision);
+                            self.emit(
+                                child.start,
+                                child.end + 1,
+                                &child.children,
+                                deleted,
+                                depth + 1,
+                                out,
+                            )?;
+                            emit_revision_close(out, revision);
+                        }
+                        _ => {
+                            return Err(ReviewError::MalformedDocument(
+                                "inconsistent revision side while serializing".to_string(),
+                            ));
+                        }
+                    }
                     index = child.end + 1;
                     child_cursor += 1;
                     continue;
@@ -892,11 +1977,35 @@ impl SpanContext<'_> {
                 ));
             };
             match token {
-                Token::Char { .. } => {
+                Token::Char {
+                    formats,
+                    properties,
+                    ..
+                } => {
+                    let first_formats = formats.clone();
+                    let first_properties = properties.clone();
+                    let format_change = if let Some(&format_id) = first_formats.iter().next() {
+                        let revision = self
+                            .revisions
+                            .get(&format_id)
+                            .ok_or(ReviewError::RevisionNotFound(format_id))?;
+                        let previous = match revision.detail() {
+                            RevisionDetail::FormatRun { previous } => previous.as_str(),
+                            _ => return Err(ReviewError::WrongRevisionKind { id: format_id }),
+                        };
+                        Some((revision, previous))
+                    } else {
+                        None
+                    };
                     let mut text = String::new();
                     while index < limit {
                         match self.tokens.get(index) {
-                            Some(Token::Char { ch, .. }) => {
+                            Some(Token::Char {
+                                ch,
+                                formats,
+                                properties,
+                                ..
+                            }) if *formats == first_formats && *properties == first_properties => {
                                 text.push(*ch);
                                 index += 1;
                             }
@@ -908,7 +2017,7 @@ impl SpanContext<'_> {
                             "expected text token while serializing".to_string(),
                         ));
                     }
-                    emit_run(out, &text, active_deleted);
+                    emit_run(out, &text, active_deleted, &first_properties, format_change);
                 }
                 Token::CommentStart(id) => {
                     emit_comment_start(out, *id);
@@ -932,10 +2041,27 @@ impl SpanContext<'_> {
 fn serialize_paragraph(
     document: &ReviewDocument,
     paragraph: &Paragraph,
+    move_aux: &BTreeMap<u32, MoveAux>,
     out: &mut String,
 ) -> Result<(), ReviewError> {
     out.push_str("<w:p>");
-    let mut spans: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    if !paragraph.ppr.is_empty() || paragraph.ppr_change.is_some() {
+        out.push_str("<w:pPr>");
+        out.push_str(&paragraph.ppr);
+        if let Some(id) = paragraph.ppr_change {
+            let revision = document
+                .revisions
+                .get(&id)
+                .ok_or(ReviewError::RevisionNotFound(id))?;
+            let previous = match revision.detail() {
+                RevisionDetail::FormatParagraph { previous } => previous.as_str(),
+                _ => return Err(ReviewError::WrongRevisionKind { id }),
+            };
+            emit_change(out, "pPrChange", revision, previous);
+        }
+        out.push_str("</w:pPr>");
+    }
+    let mut spans: BTreeMap<(u32, u8), (usize, usize)> = BTreeMap::new();
     for (token_index, token) in paragraph.tokens.iter().enumerate() {
         if let Token::Char {
             insertions,
@@ -943,32 +2069,45 @@ fn serialize_paragraph(
             ..
         } = token
         {
-            for id in insertions.iter().chain(deletions.iter()) {
-                match spans.get_mut(id) {
-                    Some((start, end)) => {
-                        if token_index < *start {
-                            *start = token_index;
-                        }
-                        if token_index > *end {
-                            *end = token_index;
-                        }
-                    }
-                    None => {
-                        spans.insert(*id, (token_index, token_index));
-                    }
-                }
+            for id in insertions {
+                let Some(revision) = document.revisions.get(id) else {
+                    return Err(ReviewError::RevisionNotFound(*id));
+                };
+                let side_key = match revision.kind() {
+                    RevisionKind::Insert => 0u8,
+                    RevisionKind::Move => 2u8,
+                    _ => return Err(ReviewError::WrongRevisionKind { id: *id }),
+                };
+                update_span(&mut spans, *id, side_key, token_index);
+            }
+            for id in deletions {
+                let Some(revision) = document.revisions.get(id) else {
+                    return Err(ReviewError::RevisionNotFound(*id));
+                };
+                let side_key = match revision.kind() {
+                    RevisionKind::Delete => 0u8,
+                    RevisionKind::Move => 1u8,
+                    _ => return Err(ReviewError::WrongRevisionKind { id: *id }),
+                };
+                update_span(&mut spans, *id, side_key, token_index);
             }
         }
     }
     let mut nodes: Vec<RevNode> = Vec::with_capacity(spans.len());
-    for (id, (start, end)) in spans {
+    for ((id, side_key), (start, end)) in spans {
         let revision = document
             .revisions
             .get(&id)
             .ok_or(ReviewError::RevisionNotFound(id))?;
+        let side = match side_key {
+            0 => RevSide::Single,
+            1 => RevSide::MoveFrom,
+            _ => RevSide::MoveTo,
+        };
         nodes.push(RevNode {
             id,
             kind: revision.kind(),
+            side,
             start,
             end,
             children: Vec::new(),
@@ -982,7 +2121,7 @@ fn serialize_paragraph(
         (
             node.start,
             std::cmp::Reverse(node.end),
-            kind_rank(node.kind),
+            node_rank(node.kind, node.side),
             node.id,
         )
     });
@@ -1027,28 +2166,87 @@ fn serialize_paragraph(
         tokens: &paragraph.tokens,
         nodes: &nodes,
         revisions: &document.revisions,
+        move_aux,
     };
     context.emit(0, paragraph.tokens.len(), &roots, false, 0, out)?;
     out.push_str("</w:p>");
     Ok(())
 }
 
+fn update_span(
+    spans: &mut BTreeMap<(u32, u8), (usize, usize)>,
+    id: u32,
+    side_key: u8,
+    token_index: usize,
+) {
+    match spans.get_mut(&(id, side_key)) {
+        Some((start, end)) => {
+            if token_index < *start {
+                *start = token_index;
+            }
+            if token_index > *end {
+                *end = token_index;
+            }
+        }
+        None => {
+            spans.insert((id, side_key), (token_index, token_index));
+        }
+    }
+}
+
+fn allocate_auxiliary_id(used: &mut BTreeSet<u32>) -> Result<u32, ReviewError> {
+    let mut candidate = 1u32;
+    loop {
+        if !used.contains(&candidate) {
+            used.insert(candidate);
+            return Ok(candidate);
+        }
+        candidate = candidate
+            .checked_add(1)
+            .ok_or(ReviewError::RevisionIdSpaceExhausted)?;
+    }
+}
+
 pub(super) fn serialize_document(document: &ReviewDocument) -> Result<String, ReviewError> {
+    let mut used: BTreeSet<u32> = document.revisions.keys().copied().collect();
+    let mut move_aux: BTreeMap<u32, MoveAux> = BTreeMap::new();
+    for (&id, revision) in &document.revisions {
+        if revision.kind() != RevisionKind::Move {
+            continue;
+        }
+        let to_id = allocate_auxiliary_id(&mut used)?;
+        let from_range_id = allocate_auxiliary_id(&mut used)?;
+        let to_range_id = allocate_auxiliary_id(&mut used)?;
+        move_aux.insert(
+            id,
+            MoveAux {
+                to_id,
+                from_range_id,
+                to_range_id,
+            },
+        );
+    }
     let mut out = String::new();
     out.push_str("<w:body xmlns:w=\"");
     out.push_str(WML_NS);
     out.push_str("\">");
     for paragraph in &document.paragraphs {
-        serialize_paragraph(document, paragraph, &mut out)?;
+        serialize_paragraph(document, paragraph, &move_aux, &mut out)?;
     }
     out.push_str("</w:body>");
     Ok(out)
+}
+
+fn comment_para_id(comment_id: u32) -> String {
+    format!("{:08X}", comment_id ^ 0xC07A_00A5)
 }
 
 pub(super) fn serialize_comments(document: &ReviewDocument) -> String {
     let mut out = String::new();
     out.push_str("<w:comments xmlns:w=\"");
     out.push_str(WML_NS);
+    out.push_str("\" xmlns:w14=\"");
+    out.push_str(W14_NS);
     out.push_str("\">");
     for comment in document.comments.values() {
         out.push_str("<w:comment w:id=\"");
@@ -1057,26 +2255,46 @@ pub(super) fn serialize_comments(document: &ReviewDocument) -> String {
         escape_attribute(&mut out, comment.author().as_str());
         out.push_str("\" w:date=\"");
         escape_attribute(&mut out, comment.timestamp_utc().as_str());
-        out.push('"');
-        if let Some(parent) = comment.parent_id() {
-            out.push_str(" w:parent=\"");
-            out.push_str(&parent.to_string());
-            out.push('"');
-        }
-        out.push_str(" w:resolved=\"");
-        out.push_str(if comment.is_resolved() {
-            "true"
-        } else {
-            "false"
-        });
         out.push_str("\">");
-        for line in comment.body().split('\n') {
-            out.push_str("<w:p><w:r><w:t xml:space=\"preserve\">");
+        let para_id = comment_para_id(comment.id());
+        let lines: Vec<&str> = comment.body().split('\n').collect();
+        let last_index = lines.len().saturating_sub(1);
+        for (index, line) in lines.iter().enumerate() {
+            if index == last_index {
+                out.push_str("<w:p w14:paraId=\"");
+                out.push_str(&para_id);
+                out.push_str("\">");
+            } else {
+                out.push_str("<w:p>");
+            }
+            out.push_str("<w:r><w:t xml:space=\"preserve\">");
             escape_text(&mut out, line);
             out.push_str("</w:t></w:r></w:p>");
         }
         out.push_str("</w:comment>");
     }
     out.push_str("</w:comments>");
+    out
+}
+
+pub(super) fn serialize_comments_extended(document: &ReviewDocument) -> String {
+    let mut out = String::new();
+    out.push_str("<w15:commentsEx xmlns:w15=\"");
+    out.push_str(W15_NS);
+    out.push_str("\">");
+    for comment in document.comments.values() {
+        out.push_str("<w15:commentEx w15:paraId=\"");
+        out.push_str(&comment_para_id(comment.id()));
+        out.push('"');
+        if let Some(parent) = comment.parent_id() {
+            out.push_str(" w15:paraIdParent=\"");
+            out.push_str(&comment_para_id(parent));
+            out.push('"');
+        }
+        out.push_str(" w15:done=\"");
+        out.push_str(if comment.is_resolved() { "1" } else { "0" });
+        out.push_str("\"/>");
+    }
+    out.push_str("</w15:commentsEx>");
     out
 }

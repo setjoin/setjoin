@@ -153,9 +153,24 @@ or any runtime.
   deletion. Comment range markers survive accept/reject; sibling comments are
   never dropped, and a range whose text is removed collapses to an empty
   anchor.
-- Tracked insertions (`w:ins`) and deletions (`w:del`) carry revision ids,
-  author and UTC timestamp attribution. Revision ranges must be contiguous in
-  one paragraph and disjoint-or-nested (laminar); crossing ranges are rejected
+- Comment threading and resolved state use the standard MS-DOCX extension
+  representation instead of auxiliary attributes on `w:comment`. Each
+  `w:comment`'s final `<w:p>` carries `w14:paraId`
+  (`http://schemas.microsoft.com/office/word/2010/wordml`), and a separate
+  `<w15:commentsEx>` fragment (`word/commentsExtended.xml` equivalent,
+  namespace `http://schemas.microsoft.com/office/word/2012/wordml`) carries
+  `<w15:commentEx w15:paraId="..." [w15:paraIdParent="..."] w15:done="1"|"0"/>`.
+  Non-standard `w:parent`/`w:resolved` attributes on `w:comment` are rejected
+  fail-closed (`ReviewError::NonStandardCommentAttribute`). Parsing rejects
+  malformed `w14:paraId` values, duplicate `paraId`s, `w15:commentEx` entries
+  naming unknown comments, dangling `w15:paraIdParent` references, and missing
+  or invalid `w15:done` values.
+- All four tracked-change kinds carry revision ids, author and UTC timestamp
+  attribution: insertions (`w:ins`), deletions (`w:del`), formatting changes
+  (`w:rPrChange`/`w:pPrChange`), and moves (`w:moveFrom`/`w:moveTo` with
+  paired `w:moveFromRangeStart`/`End` and `w:moveToRangeStart`/`End` range
+  markers matched by `w:name`). Revision ranges must be contiguous in one
+  paragraph and disjoint-or-nested (laminar); crossing ranges are rejected
   atomically. Inserting strictly inside an existing revision range is allowed
   only when every enclosing revision has the same author; the new text inherits
   only those same-author annotations, keeping nested revisions contiguous.
@@ -163,27 +178,47 @@ or any runtime.
   with `ReviewError::OverlappingRevisions` and leaves the document unchanged;
   newly inserted text is never annotated with another author's insertion or
   deletion revisions.
+- Formatting changes store the current canonical inner `w:rPr`/`w:pPr`
+  property XML on the target run range or paragraph and the previous snapshot
+  in the revision. Accepting keeps the current formatting and removes the
+  `*PrChange` element; rejecting restores the previous snapshot. Run-level
+  changes require uniform properties over one contiguous run; paragraph-level
+  changes target one paragraph. Malformed `w:rPrChange`/`w:pPrChange` markup,
+  invalid snapshots, mixed properties and overlapping formatting changes fail
+  closed.
+- Move revisions preserve source and destination ranges and moved text, with
+  distinct deterministic OOXML annotation ids for the paired `w:moveFrom` /
+  `w:moveTo` elements and their range markers. Accepting keeps the destination
+  and removes the source; rejecting keeps the source and removes the
+  destination. Unpaired or mismatched move ranges, duplicate move range ids,
+  duplicate revision ids, attribution mismatches and source/destination text
+  mismatches fail closed (`ReviewError::UnpairedMoveRange`,
+  `DuplicateMoveRangeId`, `MoveAttributionMismatch`, `MoveTextMismatch`).
 - Accept/reject work per revision, per author, and for all revisions,
   producing clean final text with no orphaned revision metadata or markers.
   Author isolation is strict: rejecting author A's revision preserves author
   B's disjoint revisions. A nested revision whose entire text disappears is
   removed transparently and reported in `ApplyOutcome::cascade_removed`.
 - `to_ooxml_fragments` / `from_ooxml_fragments` serialize and strictly parse
-  canonical `<w:body>` and `<w:comments>` fragments with escaped text and
-  attributes. Parsing rejects malformed XML/DTD, unknown elements/attributes,
-  duplicate ids, empty revisions, missing/duplicate/misplaced comment ranges
-  or references, reply markers/references, unknown parents/cycles, and
+  canonical `<w:body>`, `<w:comments>` and `<w15:commentsEx>` fragments with
+  escaped text and attributes; `from_ooxml_with_extended` accepts the third
+  fragment explicitly and `from_ooxml` parses without `w15:commentsEx`.
+  Parsing rejects malformed XML/DTD, unknown elements/attributes, duplicate
+  ids, empty revisions, missing/duplicate/misplaced comment ranges or
+  references, reply markers/references, unknown parents/cycles, and
   `w:ins`/`w:del` nesting deeper than 64 levels instead of silently dropping
-  revisions; serialization enforces the same 64-level nesting bound. Threaded
-  metadata uses auxiliary
-  `w:parent`/`w:resolved` attributes on `w:comment`.
+  revisions; serialization enforces the same 64-level nesting bound.
 
 `src/review/tests.rs` and `tests/review_b04.rs` cover validation, nested and
 crossing revisions, cross-author nested-insertion rejection, revision nesting
 depth bounds, comment/golden fragment escaping, malformed fragment rejection, a
-two-author contract-review relay, and a fixed-seed mixed-operation round-trip
-sequence. Native Microsoft Word reopen/rendering of these review fragments,
-formatting/move revisions, and runtime wiring are **NOT** covered or verified.
+two-author contract-review relay, a fixed-seed mixed-operation round-trip
+sequence, `w15:commentsEx` threading/resolved round trips and fail-closed
+`w:parent`/`w:resolved`/paraId rejections, formatting-change
+round-trip/accept/reject and malformed snapshot rejection, and move
+round-trip/accept/reject plus unpaired-range and duplicate-id rejection.
+Native Microsoft Word LTSC 2024 reopen/rendering comparison of these review
+fragments and runtime/UI wiring remain **NOT** covered or verified.
 
 ## Verification
 
@@ -240,9 +275,11 @@ through a saved copy. The proptest admission guard lists this crate.
   `RunStyle` subset and drops unexposed raw properties; use `RunFormat::Keep`
   for lossless reuse of an existing run's raw `w:rPr`. Style references are not
   resolved against `word/styles.xml`.
-- No tracked-change creation or acceptance, fields, lists, page breaks, section
-  editing, or non-body parts (headers/footers/comments/footnotes/tables remain
-  read-only).
+- The B01 `Document` package parser still treats comments and tracked changes
+  (including formatting and move revisions) as read-only; only the separate
+  pure `review` model creates and accepts them. Fields, lists, page breaks,
+  section editing, and non-body parts (headers/footers/comments/footnotes/
+  tables remain read-only in `Document`).
 - No runtime/HTTP/Drive/version/conflict-copy/auth/tenant/migration/toggle/
   deployment wiring; no production data, real documents, credentials or logs.
 - No claim that a saved copy opens in Word without repair; only the synthetic

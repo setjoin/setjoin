@@ -114,13 +114,22 @@ impl Attribution {
     }
 }
 
-/// Tracked insertion (`w:ins`) or deletion (`w:del`).
+/// Kind of a tracked revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RevisionKind {
-    /// Text inserted by a tracked change; kept on accept, removed on reject.
+    /// Text inserted by a tracked change (`w:ins`); kept on accept, removed on
+    /// reject.
     Insert,
-    /// Text deleted by a tracked change; removed on accept, kept on reject.
+    /// Text deleted by a tracked change (`w:del`); removed on accept, kept on
+    /// reject.
     Delete,
+    /// Formatting changed by `w:rPrChange`/`w:pPrChange`; accepting keeps the
+    /// current formatting, rejecting restores the previous snapshot.
+    FormatChange,
+    /// Text moved by a paired `w:moveFrom`/`w:moveTo` and matching range
+    /// markers; accepting keeps the destination and removes the source,
+    /// rejecting keeps the source and removes the destination.
+    Move,
 }
 
 impl RevisionKind {
@@ -129,20 +138,102 @@ impl RevisionKind {
         match self {
             Self::Insert => "insert",
             Self::Delete => "delete",
+            Self::FormatChange => "format_change",
+            Self::Move => "move",
         }
     }
 }
 
-/// A tracked revision: immutable attribution plus insertion/deletion kind.
+/// Whether a formatting revision targets a run range or a whole paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FormatChangeScope {
+    /// Run-level `w:rPrChange` targeting a contiguous run range.
+    Run,
+    /// Paragraph-level `w:pPrChange` targeting one paragraph.
+    Paragraph,
+}
+
+/// Current target of a tracked formatting change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatChangeTarget {
+    /// Run-level formatting change over `start..end` characters of
+    /// `paragraph`'s raw text.
+    Run {
+        /// Paragraph index.
+        paragraph: usize,
+        /// Inclusive character start offset.
+        start: usize,
+        /// Exclusive character end offset.
+        end: usize,
+    },
+    /// Paragraph-level formatting change on `paragraph`.
+    Paragraph {
+        /// Paragraph index.
+        paragraph: usize,
+    },
+}
+
+/// Resolved source and destination of a tracked move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveRange {
+    /// Move group name shared by the paired `w:moveFrom`/`w:moveTo` range
+    /// markers (`w:name`).
+    pub name: String,
+    /// Source span (`w:moveFrom`) in the document raw text.
+    pub source: RevisionSpan,
+    /// Destination span (`w:moveTo`) in the document raw text.
+    pub destination: RevisionSpan,
+    /// Moved text shared by source and destination.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RevisionDetail {
+    Text,
+    FormatRun { previous: String },
+    FormatParagraph { previous: String },
+    Move { name: String },
+}
+
+/// A tracked revision: immutable attribution plus kind-specific detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revision {
     pub(super) attribution: Attribution,
     pub(super) kind: RevisionKind,
+    pub(super) detail: RevisionDetail,
 }
 
 impl Revision {
     pub(super) fn new(attribution: Attribution, kind: RevisionKind) -> Self {
-        Self { attribution, kind }
+        Self {
+            attribution,
+            kind,
+            detail: RevisionDetail::Text,
+        }
+    }
+
+    pub(super) fn new_format_run(attribution: Attribution, previous: String) -> Self {
+        Self {
+            attribution,
+            kind: RevisionKind::FormatChange,
+            detail: RevisionDetail::FormatRun { previous },
+        }
+    }
+
+    pub(super) fn new_format_paragraph(attribution: Attribution, previous: String) -> Self {
+        Self {
+            attribution,
+            kind: RevisionKind::FormatChange,
+            detail: RevisionDetail::FormatParagraph { previous },
+        }
+    }
+
+    pub(super) fn new_move(attribution: Attribution, name: String) -> Self {
+        Self {
+            attribution,
+            kind: RevisionKind::Move,
+            detail: RevisionDetail::Move { name },
+        }
     }
 
     /// Immutable attribution.
@@ -165,9 +256,45 @@ impl Revision {
         self.attribution.timestamp_utc()
     }
 
-    /// Insertion or deletion kind.
+    /// Revision kind.
     pub fn kind(&self) -> RevisionKind {
         self.kind
+    }
+
+    /// Scope of a formatting revision, or `None` for other kinds.
+    pub fn format_change_scope(&self) -> Option<FormatChangeScope> {
+        match (&self.kind, &self.detail) {
+            (RevisionKind::FormatChange, RevisionDetail::FormatRun { .. }) => {
+                Some(FormatChangeScope::Run)
+            }
+            (RevisionKind::FormatChange, RevisionDetail::FormatParagraph { .. }) => {
+                Some(FormatChangeScope::Paragraph)
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical inner XML of the previous `w:rPr`/`w:pPr` snapshot for a
+    /// formatting revision, or `None` for other kinds.
+    pub fn previous_format_xml(&self) -> Option<&str> {
+        match &self.detail {
+            RevisionDetail::FormatRun { previous }
+            | RevisionDetail::FormatParagraph { previous } => Some(previous),
+            _ => None,
+        }
+    }
+
+    /// Move group name (`w:name`) for a move revision, or `None` for other
+    /// kinds.
+    pub fn move_name(&self) -> Option<&str> {
+        match &self.detail {
+            RevisionDetail::Move { name } => Some(name),
+            _ => None,
+        }
+    }
+
+    pub(super) fn detail(&self) -> &RevisionDetail {
+        &self.detail
     }
 }
 
@@ -296,19 +423,38 @@ impl ApplyOutcome {
 /// Deterministic OOXML fragments for the review model.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OoxmlFragments {
-    /// `<w:body>` fragment containing paragraphs, `w:ins`, `w:del` and comment
-    /// range/reference markers.
+    /// `<w:body>` fragment containing paragraphs, tracked revisions and
+    /// comment range/reference markers.
     pub document_xml: String,
-    /// `<w:comments>` fragment containing root comments and replies.
+    /// `<w:comments>` fragment containing root comments, replies, and the
+    /// `w14:paraId` link on each comment's final paragraph.
     pub comments_xml: String,
+    /// `<w15:commentsEx>` fragment (`word/commentsExtended.xml` equivalent)
+    /// carrying comment threading (`w15:paraIdParent`) and resolved state
+    /// (`w15:done`), linked by `w15:paraId`.
+    pub comments_extended_xml: String,
 }
 
 impl OoxmlFragments {
-    /// Build a fragment pair.
+    /// Build a fragment pair without comment extension metadata.
     pub fn new(document_xml: impl Into<String>, comments_xml: impl Into<String>) -> Self {
         Self {
             document_xml: document_xml.into(),
             comments_xml: comments_xml.into(),
+            comments_extended_xml: String::new(),
+        }
+    }
+
+    /// Build all three review fragments including `w15:commentsEx`.
+    pub fn new_with_comments_extended(
+        document_xml: impl Into<String>,
+        comments_xml: impl Into<String>,
+        comments_extended_xml: impl Into<String>,
+    ) -> Self {
+        Self {
+            document_xml: document_xml.into(),
+            comments_xml: comments_xml.into(),
+            comments_extended_xml: comments_extended_xml.into(),
         }
     }
 }
@@ -329,6 +475,24 @@ pub(super) fn validate_text(text: &str) -> Result<(), ReviewError> {
         if !is_valid_text_char(character) {
             return Err(ReviewError::InvalidXmlCharacter { character });
         }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_move_name(name: &str) -> Result<(), ReviewError> {
+    if name.trim().is_empty() {
+        return Err(ReviewError::InvalidFormatting(
+            "move group name must not be empty".to_string(),
+        ));
+    }
+    validate_text(name)?;
+    if name
+        .chars()
+        .any(|character| matches!(character, '\t' | '\n' | '\r'))
+    {
+        return Err(ReviewError::InvalidFormatting(
+            "move group name must not contain tab or line-break characters".to_string(),
+        ));
     }
     Ok(())
 }

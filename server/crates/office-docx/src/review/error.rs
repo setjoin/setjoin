@@ -89,6 +89,39 @@ pub enum ReviewError {
     UnexpectedCommentMarker(u32),
     /// A reply comment carries a `w:commentReference`.
     UnexpectedCommentReference(u32),
+    /// `w:comment` carries a non-standard attribute such as `w:parent` or
+    /// `w:resolved`; thread metadata must use `w15:commentsEx`.
+    NonStandardCommentAttribute(String),
+    /// A comment paragraph has a malformed `w14:paraId`.
+    InvalidCommentParaId(String),
+    /// Two comment paragraphs or `w15:commentEx` entries share a `paraId`.
+    DuplicateCommentParaId(String),
+    /// A `w15:commentEx` references a `w15:paraId` with no matching comment
+    /// paragraph.
+    UnknownCommentParaId(String),
+    /// A `w15:commentEx` has a `w15:paraIdParent` with no matching comment
+    /// paragraph.
+    DanglingCommentExParent {
+        para_id: String,
+        parent_para_id: String,
+    },
+    /// Formatting property XML (or its `w:rPrChange`/`w:pPrChange` snapshot)
+    /// is malformed or cannot be applied to the selected target.
+    InvalidFormatting(String),
+    /// A `w:moveFrom`/`w:moveTo` range marker pair is missing or does not
+    /// pair by `w:name`.
+    UnpairedMoveRange(String),
+    /// Two move range markers reuse the same bookmark id.
+    DuplicateMoveRangeId(u32),
+    /// Paired `w:moveFrom`/`w:moveTo` elements disagree on author or date.
+    MoveAttributionMismatch { id: u32 },
+    /// Source and destination text of a move revision differ.
+    MoveTextMismatch { id: u32 },
+    /// A move destination insertion point falls strictly inside the source
+    /// range.
+    MoveDestinationInsideSource,
+    /// No free numeric id remains for a move's auxiliary OOXML annotation.
+    RevisionIdSpaceExhausted,
     /// An XML fragment is not well-formed.
     MalformedXml {
         fragment: &'static str,
@@ -98,6 +131,8 @@ pub enum ReviewError {
     MalformedDocument(String),
     /// The comments fragment is structurally malformed.
     MalformedComments(String),
+    /// The `w15:commentsEx` extension fragment is structurally malformed.
+    MalformedCommentsExtended(String),
     /// An element outside the supported review fragment subset was found.
     UnsupportedElement(String),
 }
@@ -209,6 +244,42 @@ impl fmt::Display for ReviewError {
             Self::UnexpectedCommentReference(id) => {
                 write!(f, "reply comment {id} must not have a comment reference")
             }
+            Self::NonStandardCommentAttribute(attribute) => write!(
+                f,
+                "non-standard attribute {attribute} on w:comment; thread and resolved state must use w15:commentsEx"
+            ),
+            Self::InvalidCommentParaId(value) => {
+                write!(f, "invalid comment w14:paraId: {value:?}")
+            }
+            Self::DuplicateCommentParaId(value) => {
+                write!(f, "duplicate comment paraId: {value:?}")
+            }
+            Self::UnknownCommentParaId(value) => write!(
+                f,
+                "w15:commentEx references unknown comment paraId {value:?}"
+            ),
+            Self::DanglingCommentExParent {
+                para_id,
+                parent_para_id,
+            } => write!(
+                f,
+                "w15:commentEx paraId {para_id:?} has dangling paraIdParent {parent_para_id:?}"
+            ),
+            Self::InvalidFormatting(detail) => write!(f, "invalid formatting: {detail}"),
+            Self::UnpairedMoveRange(detail) => write!(f, "unpaired move range: {detail}"),
+            Self::DuplicateMoveRangeId(id) => write!(f, "move range id {id} is already used"),
+            Self::MoveAttributionMismatch { id } => {
+                write!(f, "move revision {id} has mismatched author/date across move parts")
+            }
+            Self::MoveTextMismatch { id } => {
+                write!(f, "move revision {id} source and destination text differ")
+            }
+            Self::MoveDestinationInsideSource => {
+                write!(f, "move destination cannot be inserted inside the move source range")
+            }
+            Self::RevisionIdSpaceExhausted => {
+                write!(f, "no free numeric id remains for revision serialization")
+            }
             Self::MalformedXml { fragment, detail } => {
                 write!(f, "malformed {fragment} XML fragment: {detail}")
             }
@@ -217,6 +288,9 @@ impl fmt::Display for ReviewError {
             }
             Self::MalformedComments(detail) => {
                 write!(f, "malformed comments fragment: {detail}")
+            }
+            Self::MalformedCommentsExtended(detail) => {
+                write!(f, "malformed commentsEx fragment: {detail}")
             }
             Self::UnsupportedElement(detail) => {
                 write!(f, "unsupported review fragment element: {detail}")

@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::error::ReviewError;
 use super::types::{
-    is_valid_text_char, validate_comment_body, validate_text, ApplyOutcome, Attribution, Author,
-    Comment, CommentAnchor, CommentId, OoxmlFragments, Revision, RevisionId, RevisionKind,
-    RevisionSpan,
+    is_valid_text_char, validate_comment_body, validate_move_name, validate_text, ApplyOutcome,
+    Attribution, Author, Comment, CommentAnchor, CommentId, FormatChangeTarget, MoveRange,
+    OoxmlFragments, Revision, RevisionDetail, RevisionId, RevisionKind, RevisionSpan,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub(super) enum Token {
         ch: char,
         insertions: BTreeSet<RevisionId>,
         deletions: BTreeSet<RevisionId>,
+        formats: BTreeSet<RevisionId>,
+        properties: String,
     },
     CommentStart(CommentId),
     CommentEnd(CommentId),
@@ -23,6 +25,8 @@ pub(super) enum Token {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Paragraph {
     pub(super) tokens: Vec<Token>,
+    pub(super) ppr: String,
+    pub(super) ppr_change: Option<RevisionId>,
 }
 
 /// A pure review document combining tracked insertions/deletions and threaded
@@ -45,6 +49,25 @@ struct RevisionTrack {
     paragraph: usize,
     first: usize,
     last: usize,
+}
+
+#[derive(Debug)]
+struct MoveTrack {
+    paragraph: usize,
+    first: usize,
+    last: usize,
+    text: String,
+}
+
+#[derive(Debug)]
+struct FormatTrack {
+    paragraph: usize,
+    last_order: usize,
+    first_char: usize,
+    last_char: usize,
+    properties: String,
+    insertions: BTreeSet<RevisionId>,
+    deletions: BTreeSet<RevisionId>,
 }
 
 #[derive(Debug, Default)]
@@ -81,9 +104,15 @@ impl ReviewDocument {
                     ch,
                     insertions: BTreeSet::new(),
                     deletions: BTreeSet::new(),
+                    formats: BTreeSet::new(),
+                    properties: String::new(),
                 })
                 .collect();
-            parsed.push(Paragraph { tokens });
+            parsed.push(Paragraph {
+                tokens,
+                ppr: String::new(),
+                ppr_change: None,
+            });
         }
         let document = Self {
             paragraphs: parsed,
@@ -264,12 +293,18 @@ impl ReviewDocument {
         let mut insert_at: Option<usize> = None;
         let mut previous_ins: Option<BTreeSet<RevisionId>> = None;
         let mut previous_del: Option<BTreeSet<RevisionId>> = None;
+        let mut previous_props: Option<String> = None;
+        let mut previous_formats: Option<BTreeSet<RevisionId>> = None;
         let mut next_ins: Option<BTreeSet<RevisionId>> = None;
         let mut next_del: Option<BTreeSet<RevisionId>> = None;
+        let mut next_props: Option<String> = None;
+        let mut next_formats: Option<BTreeSet<RevisionId>> = None;
         for (token_index, token) in tokens.iter().enumerate() {
             if let Token::Char {
                 insertions,
                 deletions,
+                formats,
+                properties,
                 ..
             } = token
             {
@@ -277,10 +312,14 @@ impl ReviewDocument {
                     insert_at = Some(token_index);
                     next_ins = Some(insertions.clone());
                     next_del = Some(deletions.clone());
+                    next_props = Some(properties.clone());
+                    next_formats = Some(formats.clone());
                     break;
                 }
                 previous_ins = Some(insertions.clone());
                 previous_del = Some(deletions.clone());
+                previous_props = Some(properties.clone());
+                previous_formats = Some(formats.clone());
                 char_count += 1;
             }
         }
@@ -311,13 +350,30 @@ impl ReviewDocument {
             let Some(revision) = self.revisions.get(enclosing) else {
                 return Err(ReviewError::RevisionNotFound(*enclosing));
             };
-            if revision.author() != attribution.author() {
+            if !matches!(revision.kind(), RevisionKind::Insert | RevisionKind::Delete)
+                || revision.author() != attribution.author()
+            {
                 return Err(ReviewError::OverlappingRevisions {
                     first: (*enclosing).min(id),
                     second: (*enclosing).max(id),
                 });
             }
         }
+        if let (Some(previous), Some(next)) = (&previous_formats, &next_formats) {
+            let shared_formats: BTreeSet<RevisionId> =
+                previous.intersection(next).copied().collect();
+            for enclosing in shared_formats {
+                if let Some(revision) = self.revisions.get(&enclosing) {
+                    if revision.kind() == RevisionKind::FormatChange {
+                        return Err(ReviewError::OverlappingRevisions {
+                            first: enclosing.min(id),
+                            second: enclosing.max(id),
+                        });
+                    }
+                }
+            }
+        }
+        let inherited_properties = previous_props.or(next_props).unwrap_or_default();
         let mut insertions = inherited_insertions;
         let deletions = inherited_deletions;
         insertions.insert(id);
@@ -327,6 +383,8 @@ impl ReviewDocument {
                 ch,
                 insertions: insertions.clone(),
                 deletions: deletions.clone(),
+                formats: BTreeSet::new(),
+                properties: inherited_properties.clone(),
             })
             .collect();
         let Some(insert_index) = insert_at else {
@@ -409,6 +467,369 @@ impl ReviewDocument {
         Ok(())
     }
 
+    /// Track a run-level formatting change over `start..end` characters of
+    /// `paragraph`, replacing the current uniform run properties with
+    /// `new_properties_xml`.
+    ///
+    /// `new_properties_xml` is the canonicalizable inner XML of `w:rPr`
+    /// (for example `<w:b/><w:color w:val="FF0000"/>`). The previous snapshot
+    /// is stored on the revision; accepting keeps the new properties while
+    /// rejecting restores the previous snapshot.
+    pub fn track_run_format_change(
+        &mut self,
+        paragraph: usize,
+        start: usize,
+        end: usize,
+        new_properties_xml: &str,
+        attribution: Attribution,
+    ) -> Result<(), ReviewError> {
+        self.apply_candidate(|candidate| {
+            candidate.track_run_format_change_inner(
+                paragraph,
+                start,
+                end,
+                new_properties_xml,
+                attribution,
+            )
+        })
+    }
+
+    fn track_run_format_change_inner(
+        &mut self,
+        paragraph: usize,
+        start: usize,
+        end: usize,
+        new_properties_xml: &str,
+        attribution: Attribution,
+    ) -> Result<(), ReviewError> {
+        let id = attribution.id();
+        if self.revisions.contains_key(&id) {
+            return Err(ReviewError::DuplicateRevisionId(id));
+        }
+        let new_properties = super::ooxml::normalize_run_properties(new_properties_xml)?;
+        let paragraph_count = self.paragraphs.len();
+        let target =
+            self.paragraphs
+                .get_mut(paragraph)
+                .ok_or(ReviewError::ParagraphOutOfRange {
+                    index: paragraph,
+                    count: paragraph_count,
+                })?;
+        let char_count = target
+            .tokens
+            .iter()
+            .filter(|token| matches!(token, Token::Char { .. }))
+            .count();
+        if end > char_count || start > char_count {
+            return Err(ReviewError::RangeOutOfRange {
+                paragraph,
+                start,
+                end,
+                count: char_count,
+            });
+        }
+        if start >= end {
+            return Err(ReviewError::EmptyRange {
+                paragraph,
+                start,
+                end,
+            });
+        }
+        let mut char_index = 0usize;
+        let mut selected = Vec::new();
+        let mut previous_properties: Option<String> = None;
+        for (token_index, token) in target.tokens.iter().enumerate() {
+            if let Token::Char {
+                formats,
+                properties,
+                ..
+            } = token
+            {
+                if char_index >= start && char_index < end {
+                    if let Some(existing) = formats.iter().next().copied() {
+                        return Err(ReviewError::OverlappingRevisions {
+                            first: existing.min(id),
+                            second: existing.max(id),
+                        });
+                    }
+                    match &previous_properties {
+                        Some(previous) if previous != properties => {
+                            return Err(ReviewError::InvalidFormatting(
+                                "run formatting change requires uniform properties across the range"
+                                    .to_string(),
+                            ));
+                        }
+                        None => previous_properties = Some(properties.clone()),
+                        Some(_) => {}
+                    }
+                    selected.push(token_index);
+                }
+                char_index += 1;
+            }
+        }
+        let Some(previous) = previous_properties else {
+            return Err(ReviewError::EmptyRange {
+                paragraph,
+                start,
+                end,
+            });
+        };
+        for token_index in selected {
+            if let Some(Token::Char {
+                formats,
+                properties,
+                ..
+            }) = target.tokens.get_mut(token_index)
+            {
+                *properties = new_properties.clone();
+                formats.insert(id);
+            }
+        }
+        self.revisions
+            .insert(id, Revision::new_format_run(attribution, previous));
+        Ok(())
+    }
+
+    /// Track a paragraph-level formatting change on `paragraph`, replacing the
+    /// current `w:pPr` property children with `new_properties_xml`.
+    pub fn track_paragraph_format_change(
+        &mut self,
+        paragraph: usize,
+        new_properties_xml: &str,
+        attribution: Attribution,
+    ) -> Result<(), ReviewError> {
+        self.apply_candidate(|candidate| {
+            candidate.track_paragraph_format_change_inner(
+                paragraph,
+                new_properties_xml,
+                attribution,
+            )
+        })
+    }
+
+    fn track_paragraph_format_change_inner(
+        &mut self,
+        paragraph: usize,
+        new_properties_xml: &str,
+        attribution: Attribution,
+    ) -> Result<(), ReviewError> {
+        let id = attribution.id();
+        if self.revisions.contains_key(&id) {
+            return Err(ReviewError::DuplicateRevisionId(id));
+        }
+        let new_properties = super::ooxml::normalize_paragraph_properties(new_properties_xml)?;
+        let paragraph_count = self.paragraphs.len();
+        let target =
+            self.paragraphs
+                .get_mut(paragraph)
+                .ok_or(ReviewError::ParagraphOutOfRange {
+                    index: paragraph,
+                    count: paragraph_count,
+                })?;
+        if let Some(existing) = target.ppr_change {
+            return Err(ReviewError::OverlappingRevisions {
+                first: existing.min(id),
+                second: existing.max(id),
+            });
+        }
+        let previous = std::mem::replace(&mut target.ppr, new_properties);
+        target.ppr_change = Some(id);
+        self.revisions
+            .insert(id, Revision::new_format_paragraph(attribution, previous));
+        Ok(())
+    }
+
+    /// Track a move of `source_start..source_end` characters in
+    /// `source_paragraph` to `destination_index` in `destination_paragraph`.
+    ///
+    /// The source text stays in the raw view marked as the move source and a
+    /// copy is inserted at the destination marked as the move destination.
+    /// Accepting keeps the destination and removes the source; rejecting keeps
+    /// the source and removes the destination.
+    pub fn track_move(
+        &mut self,
+        source_paragraph: usize,
+        source_start: usize,
+        source_end: usize,
+        destination_paragraph: usize,
+        destination_index: usize,
+        attribution: Attribution,
+    ) -> Result<(), ReviewError> {
+        self.apply_candidate(|candidate| {
+            candidate.track_move_inner(
+                source_paragraph,
+                source_start,
+                source_end,
+                destination_paragraph,
+                destination_index,
+                attribution,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn track_move_inner(
+        &mut self,
+        source_paragraph: usize,
+        source_start: usize,
+        source_end: usize,
+        destination_paragraph: usize,
+        destination_index: usize,
+        attribution: Attribution,
+    ) -> Result<(), ReviewError> {
+        let id = attribution.id();
+        if self.revisions.contains_key(&id) {
+            return Err(ReviewError::DuplicateRevisionId(id));
+        }
+        let paragraph_count = self.paragraphs.len();
+        let source =
+            self.paragraphs
+                .get(source_paragraph)
+                .ok_or(ReviewError::ParagraphOutOfRange {
+                    index: source_paragraph,
+                    count: paragraph_count,
+                })?;
+        let source_char_count = source
+            .tokens
+            .iter()
+            .filter(|token| matches!(token, Token::Char { .. }))
+            .count();
+        if source_end > source_char_count || source_start > source_char_count {
+            return Err(ReviewError::RangeOutOfRange {
+                paragraph: source_paragraph,
+                start: source_start,
+                end: source_end,
+                count: source_char_count,
+            });
+        }
+        if source_start >= source_end {
+            return Err(ReviewError::EmptyRange {
+                paragraph: source_paragraph,
+                start: source_start,
+                end: source_end,
+            });
+        }
+        if source_paragraph == destination_paragraph
+            && destination_index > source_start
+            && destination_index < source_end
+        {
+            return Err(ReviewError::MoveDestinationInsideSource);
+        }
+        let destination =
+            self.paragraphs
+                .get(destination_paragraph)
+                .ok_or(ReviewError::ParagraphOutOfRange {
+                    index: destination_paragraph,
+                    count: paragraph_count,
+                })?;
+        let destination_char_count = destination
+            .tokens
+            .iter()
+            .filter(|token| matches!(token, Token::Char { .. }))
+            .count();
+        if destination_index > destination_char_count {
+            return Err(ReviewError::PositionOutOfRange {
+                paragraph: destination_paragraph,
+                index: destination_index,
+                count: destination_char_count,
+            });
+        }
+        let mut moved = Vec::new();
+        let mut char_index = 0usize;
+        for token in &source.tokens {
+            if let Token::Char {
+                ch,
+                insertions,
+                deletions,
+                formats,
+                properties,
+            } = token
+            {
+                if char_index >= source_start && char_index < source_end {
+                    let existing = insertions
+                        .iter()
+                        .chain(deletions.iter())
+                        .chain(formats.iter())
+                        .next()
+                        .copied();
+                    if let Some(existing) = existing {
+                        return Err(ReviewError::OverlappingRevisions {
+                            first: existing.min(id),
+                            second: existing.max(id),
+                        });
+                    }
+                    moved.push((*ch, properties.clone()));
+                }
+                char_index += 1;
+            }
+        }
+        // Annotate the source characters as the move source.
+        let mut char_index = 0usize;
+        if let Some(source) = self.paragraphs.get_mut(source_paragraph) {
+            for token in &mut source.tokens {
+                if let Token::Char { deletions, .. } = token {
+                    if char_index >= source_start && char_index < source_end {
+                        deletions.insert(id);
+                    }
+                    char_index += 1;
+                }
+            }
+        }
+        let name = self.unique_move_name(id);
+        {
+            let Some(destination) = self.paragraphs.get_mut(destination_paragraph) else {
+                return Err(ReviewError::ParagraphOutOfRange {
+                    index: destination_paragraph,
+                    count: self.paragraphs.len(),
+                });
+            };
+            let insert_index = boundary_token_index(&destination.tokens, destination_index).ok_or(
+                ReviewError::PositionOutOfRange {
+                    paragraph: destination_paragraph,
+                    index: destination_index,
+                    count: destination_char_count,
+                },
+            )?;
+            let destination_tokens: Vec<Token> = moved
+                .into_iter()
+                .map(|(ch, properties)| Token::Char {
+                    ch,
+                    insertions: BTreeSet::from([id]),
+                    deletions: BTreeSet::new(),
+                    formats: BTreeSet::new(),
+                    properties,
+                })
+                .collect();
+            destination
+                .tokens
+                .splice(insert_index..insert_index, destination_tokens);
+        }
+        self.revisions
+            .insert(id, Revision::new_move(attribution, name));
+        Ok(())
+    }
+
+    fn unique_move_name(&self, id: RevisionId) -> String {
+        let mut used = BTreeSet::new();
+        for revision in self.revisions.values() {
+            if let Some(name) = revision.move_name() {
+                used.insert(name.to_string());
+            }
+        }
+        let base = format!("move{id}");
+        if !used.contains(&base) {
+            return base;
+        }
+        let mut suffix = 1u32;
+        loop {
+            let candidate = format!("move{id}-{suffix}");
+            if !used.contains(&candidate) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
     /// Look up a revision by id.
     pub fn revision(&self, revision_id: RevisionId) -> Option<&Revision> {
         self.revisions.get(&revision_id)
@@ -425,9 +846,45 @@ impl ReviewDocument {
     }
 
     /// Character span of a revision in the document's raw text.
+    ///
+    /// For a move revision this returns the source span; use
+    /// [`ReviewDocument::move_range`] to inspect both source and destination.
+    /// For a paragraph-level formatting change the whole paragraph's raw
+    /// characters are returned.
     pub fn revision_span(&self, revision_id: RevisionId) -> Result<RevisionSpan, ReviewError> {
-        if !self.revisions.contains_key(&revision_id) {
-            return Err(ReviewError::RevisionNotFound(revision_id));
+        let revision = self
+            .revisions
+            .get(&revision_id)
+            .ok_or(ReviewError::RevisionNotFound(revision_id))?;
+        match revision.kind() {
+            RevisionKind::Move => return Ok(self.move_range(revision_id)?.source),
+            RevisionKind::FormatChange => {
+                return match self.format_change_target(revision_id)? {
+                    FormatChangeTarget::Run {
+                        paragraph,
+                        start,
+                        end,
+                    } => Ok(RevisionSpan {
+                        paragraph,
+                        start,
+                        end,
+                    }),
+                    FormatChangeTarget::Paragraph { paragraph } => {
+                        let count = self
+                            .paragraph(paragraph)?
+                            .tokens
+                            .iter()
+                            .filter(|token| matches!(token, Token::Char { .. }))
+                            .count();
+                        Ok(RevisionSpan {
+                            paragraph,
+                            start: 0,
+                            end: count,
+                        })
+                    }
+                };
+            }
+            RevisionKind::Insert | RevisionKind::Delete => {}
         }
         for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
             let mut char_index = 0usize;
@@ -458,6 +915,159 @@ impl ReviewDocument {
             }
         }
         Err(ReviewError::EmptyRevision(revision_id))
+    }
+
+    /// Current target of a formatting change revision.
+    pub fn format_change_target(
+        &self,
+        revision_id: RevisionId,
+    ) -> Result<FormatChangeTarget, ReviewError> {
+        let revision = self
+            .revisions
+            .get(&revision_id)
+            .ok_or(ReviewError::RevisionNotFound(revision_id))?;
+        if revision.kind() != RevisionKind::FormatChange {
+            return Err(ReviewError::WrongRevisionKind { id: revision_id });
+        }
+        match revision.detail() {
+            RevisionDetail::FormatRun { .. } => {
+                for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
+                    let mut char_index = 0usize;
+                    let mut first: Option<usize> = None;
+                    let mut last = 0usize;
+                    for token in &paragraph.tokens {
+                        if let Token::Char { formats, .. } = token {
+                            if formats.contains(&revision_id) {
+                                if first.is_none() {
+                                    first = Some(char_index);
+                                }
+                                last = char_index;
+                            }
+                            char_index += 1;
+                        }
+                    }
+                    if let Some(start) = first {
+                        return Ok(FormatChangeTarget::Run {
+                            paragraph: paragraph_index,
+                            start,
+                            end: last + 1,
+                        });
+                    }
+                }
+                Err(ReviewError::EmptyRevision(revision_id))
+            }
+            RevisionDetail::FormatParagraph { .. } => {
+                for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
+                    if paragraph.ppr_change == Some(revision_id) {
+                        return Ok(FormatChangeTarget::Paragraph {
+                            paragraph: paragraph_index,
+                        });
+                    }
+                }
+                Err(ReviewError::EmptyRevision(revision_id))
+            }
+            RevisionDetail::Text | RevisionDetail::Move { .. } => {
+                Err(ReviewError::WrongRevisionKind { id: revision_id })
+            }
+        }
+    }
+
+    /// Resolved source and destination of a move revision.
+    pub fn move_range(&self, revision_id: RevisionId) -> Result<MoveRange, ReviewError> {
+        let revision = self
+            .revisions
+            .get(&revision_id)
+            .ok_or(ReviewError::RevisionNotFound(revision_id))?;
+        if revision.kind() != RevisionKind::Move {
+            return Err(ReviewError::WrongRevisionKind { id: revision_id });
+        }
+        let name = revision
+            .move_name()
+            .ok_or(ReviewError::WrongRevisionKind { id: revision_id })?
+            .to_string();
+        let (source, source_text) = self.annotation_span_with_text(revision_id, true)?;
+        let (destination, _) = self.annotation_span_with_text(revision_id, false)?;
+        Ok(MoveRange {
+            name,
+            source,
+            destination,
+            text: source_text,
+        })
+    }
+
+    fn annotation_span_with_text(
+        &self,
+        revision_id: RevisionId,
+        source: bool,
+    ) -> Result<(RevisionSpan, String), ReviewError> {
+        for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
+            let mut char_index = 0usize;
+            let mut first: Option<usize> = None;
+            let mut last = 0usize;
+            let mut text = String::new();
+            for token in &paragraph.tokens {
+                if let Token::Char {
+                    ch,
+                    insertions,
+                    deletions,
+                    ..
+                } = token
+                {
+                    let annotated = if source {
+                        deletions.contains(&revision_id)
+                    } else {
+                        insertions.contains(&revision_id)
+                    };
+                    if annotated {
+                        if first.is_none() {
+                            first = Some(char_index);
+                        }
+                        last = char_index;
+                        text.push(*ch);
+                    }
+                    char_index += 1;
+                }
+            }
+            if let Some(start) = first {
+                return Ok((
+                    RevisionSpan {
+                        paragraph: paragraph_index,
+                        start,
+                        end: last + 1,
+                    },
+                    text,
+                ));
+            }
+        }
+        Err(ReviewError::EmptyRevision(revision_id))
+    }
+
+    /// Current canonical inner `w:rPr` property XML at a raw character index.
+    pub fn run_properties_at(
+        &self,
+        paragraph: usize,
+        char_index: usize,
+    ) -> Result<&str, ReviewError> {
+        let target = self.paragraph(paragraph)?;
+        let mut index = 0usize;
+        for token in &target.tokens {
+            if let Token::Char { properties, .. } = token {
+                if index == char_index {
+                    return Ok(properties);
+                }
+                index += 1;
+            }
+        }
+        Err(ReviewError::PositionOutOfRange {
+            paragraph,
+            index: char_index,
+            count: index,
+        })
+    }
+
+    /// Current canonical inner `w:pPr` property XML for a paragraph.
+    pub fn paragraph_properties(&self, paragraph: usize) -> Result<&str, ReviewError> {
+        Ok(&self.paragraph(paragraph)?.ppr)
     }
 
     fn mutate_add_comment(
@@ -739,76 +1349,119 @@ impl ReviewDocument {
         revision_id: RevisionId,
         decision: Decision,
     ) -> Result<Vec<RevisionId>, ReviewError> {
-        let kind = match self.revisions.get(&revision_id) {
-            Some(revision) => revision.kind(),
-            None => return Err(ReviewError::RevisionNotFound(revision_id)),
-        };
-        let removes_text = matches!(
-            (decision, kind),
-            (Decision::Accept, RevisionKind::Delete) | (Decision::Reject, RevisionKind::Insert)
-        );
-        if removes_text {
+        let revision = self
+            .revisions
+            .get(&revision_id)
+            .cloned()
+            .ok_or(ReviewError::RevisionNotFound(revision_id))?;
+        let kind = revision.kind();
+        if kind == RevisionKind::FormatChange {
+            let previous_run = match revision.detail() {
+                RevisionDetail::FormatRun { previous } => Some(previous.clone()),
+                _ => None,
+            };
+            let previous_paragraph = match revision.detail() {
+                RevisionDetail::FormatParagraph { previous } => Some(previous.clone()),
+                _ => None,
+            };
             for paragraph in &mut self.paragraphs {
-                paragraph.tokens.retain(|token| match token {
-                    Token::Char {
-                        insertions,
-                        deletions,
-                        ..
-                    } => match kind {
-                        RevisionKind::Insert => !insertions.contains(&revision_id),
-                        RevisionKind::Delete => !deletions.contains(&revision_id),
-                    },
-                    _ => true,
-                });
-            }
-            self.revisions.remove(&revision_id);
-            let mut present = BTreeSet::new();
-            for paragraph in &self.paragraphs {
-                for token in &paragraph.tokens {
-                    if let Token::Char {
-                        insertions,
-                        deletions,
-                        ..
-                    } = token
-                    {
-                        present.extend(insertions.iter().copied());
-                        present.extend(deletions.iter().copied());
+                if paragraph.ppr_change == Some(revision_id) {
+                    match decision {
+                        Decision::Accept => {
+                            paragraph.ppr_change = None;
+                        }
+                        Decision::Reject => {
+                            if let Some(previous) = &previous_paragraph {
+                                paragraph.ppr = previous.clone();
+                            }
+                            paragraph.ppr_change = None;
+                        }
                     }
                 }
-            }
-            let orphaned: Vec<RevisionId> = self
-                .revisions
-                .keys()
-                .copied()
-                .filter(|id| !present.contains(id))
-                .collect();
-            for id in &orphaned {
-                self.revisions.remove(id);
-            }
-            Ok(orphaned)
-        } else {
-            for paragraph in &mut self.paragraphs {
                 for token in &mut paragraph.tokens {
                     if let Token::Char {
-                        insertions,
-                        deletions,
+                        formats,
+                        properties,
                         ..
                     } = token
                     {
-                        match kind {
-                            RevisionKind::Insert => {
-                                insertions.remove(&revision_id);
-                            }
-                            RevisionKind::Delete => {
-                                deletions.remove(&revision_id);
+                        if formats.remove(&revision_id) && decision == Decision::Reject {
+                            if let Some(previous) = &previous_run {
+                                *properties = previous.clone();
                             }
                         }
                     }
                 }
             }
             self.revisions.remove(&revision_id);
-            Ok(Vec::new())
+            return Ok(Vec::new());
         }
+        let remove_from_deletions = matches!(
+            (decision, kind),
+            (Decision::Accept, RevisionKind::Delete) | (Decision::Accept, RevisionKind::Move)
+        );
+        let remove_from_insertions = matches!(
+            (decision, kind),
+            (Decision::Reject, RevisionKind::Insert) | (Decision::Reject, RevisionKind::Move)
+        );
+        if remove_from_deletions || remove_from_insertions {
+            for paragraph in &mut self.paragraphs {
+                paragraph.tokens.retain(|token| match token {
+                    Token::Char {
+                        insertions,
+                        deletions,
+                        ..
+                    } => {
+                        !(remove_from_deletions && deletions.contains(&revision_id))
+                            && !(remove_from_insertions && insertions.contains(&revision_id))
+                    }
+                    _ => true,
+                });
+            }
+        }
+        for paragraph in &mut self.paragraphs {
+            for token in &mut paragraph.tokens {
+                if let Token::Char {
+                    insertions,
+                    deletions,
+                    ..
+                } = token
+                {
+                    insertions.remove(&revision_id);
+                    deletions.remove(&revision_id);
+                }
+            }
+        }
+        self.revisions.remove(&revision_id);
+        let mut present = BTreeSet::new();
+        for paragraph in &self.paragraphs {
+            if let Some(id) = paragraph.ppr_change {
+                present.insert(id);
+            }
+            for token in &paragraph.tokens {
+                if let Token::Char {
+                    insertions,
+                    deletions,
+                    formats,
+                    ..
+                } = token
+                {
+                    present.extend(insertions.iter().copied());
+                    present.extend(deletions.iter().copied());
+                    present.extend(formats.iter().copied());
+                }
+            }
+        }
+        let orphaned: Vec<RevisionId> = self
+            .revisions
+            .keys()
+            .copied()
+            .filter(|id| !present.contains(id))
+            .collect();
+        for id in &orphaned {
+            self.revisions.remove(id);
+        }
+        Ok(orphaned)
     }
 
     /// Accept one tracked revision.
@@ -882,15 +1535,23 @@ impl ReviewDocument {
     pub fn accept_all(&mut self) -> ApplyOutcome {
         let applied: Vec<RevisionId> = self.revisions.keys().copied().collect();
         for paragraph in &mut self.paragraphs {
+            paragraph.ppr_change = None;
             let mut tokens = Vec::with_capacity(paragraph.tokens.len());
             for token in paragraph.tokens.drain(..) {
                 match token {
-                    Token::Char { ch, deletions, .. } => {
+                    Token::Char {
+                        ch,
+                        deletions,
+                        properties,
+                        ..
+                    } => {
                         if deletions.is_empty() {
                             tokens.push(Token::Char {
                                 ch,
                                 insertions: BTreeSet::new(),
                                 deletions: BTreeSet::new(),
+                                formats: BTreeSet::new(),
+                                properties,
                             });
                         }
                     }
@@ -907,16 +1568,47 @@ impl ReviewDocument {
     /// revision annotations left. Comment markers are preserved.
     pub fn reject_all(&mut self) -> ApplyOutcome {
         let applied: Vec<RevisionId> = self.revisions.keys().copied().collect();
+        let mut run_previous: BTreeMap<RevisionId, String> = BTreeMap::new();
+        let mut paragraph_previous: BTreeMap<RevisionId, String> = BTreeMap::new();
+        for (id, revision) in &self.revisions {
+            match revision.detail() {
+                RevisionDetail::FormatRun { previous } => {
+                    run_previous.insert(*id, previous.clone());
+                }
+                RevisionDetail::FormatParagraph { previous } => {
+                    paragraph_previous.insert(*id, previous.clone());
+                }
+                _ => {}
+            }
+        }
         for paragraph in &mut self.paragraphs {
+            if let Some(id) = paragraph.ppr_change.take() {
+                if let Some(previous) = paragraph_previous.get(&id) {
+                    paragraph.ppr = previous.clone();
+                }
+            }
             let mut tokens = Vec::with_capacity(paragraph.tokens.len());
             for token in paragraph.tokens.drain(..) {
                 match token {
-                    Token::Char { ch, insertions, .. } => {
+                    Token::Char {
+                        ch,
+                        insertions,
+                        formats,
+                        mut properties,
+                        ..
+                    } => {
+                        if let Some(format_id) = formats.iter().next() {
+                            if let Some(previous) = run_previous.get(format_id) {
+                                properties = previous.clone();
+                            }
+                        }
                         if insertions.is_empty() {
                             tokens.push(Token::Char {
                                 ch,
                                 insertions: BTreeSet::new(),
                                 deletions: BTreeSet::new(),
+                                formats: BTreeSet::new(),
+                                properties,
                             });
                         }
                     }
@@ -929,24 +1621,38 @@ impl ReviewDocument {
         ApplyOutcome::new(applied, Vec::new())
     }
 
-    /// Serialize the model into deterministic `<w:body>` and `<w:comments>`
-    /// fragments.
+    /// Serialize the model into deterministic `<w:body>`, `<w:comments>` and
+    /// `<w15:commentsEx>` fragments.
     pub fn to_ooxml_fragments(&self) -> Result<OoxmlFragments, ReviewError> {
         self.validate()?;
         Ok(OoxmlFragments {
             document_xml: super::ooxml::serialize_document(self)?,
             comments_xml: super::ooxml::serialize_comments(self),
+            comments_extended_xml: super::ooxml::serialize_comments_extended(self),
         })
     }
 
     /// Parse and strictly validate deterministic review fragments.
     pub fn from_ooxml_fragments(fragments: &OoxmlFragments) -> Result<Self, ReviewError> {
-        super::ooxml::parse_ooxml(&fragments.document_xml, &fragments.comments_xml)
+        super::ooxml::parse_ooxml(
+            &fragments.document_xml,
+            &fragments.comments_xml,
+            &fragments.comments_extended_xml,
+        )
     }
 
-    /// Parse and strictly validate review fragments.
+    /// Parse and strictly validate review fragments without `w15:commentsEx`.
     pub fn from_ooxml(document_xml: &str, comments_xml: &str) -> Result<Self, ReviewError> {
-        super::ooxml::parse_ooxml(document_xml, comments_xml)
+        super::ooxml::parse_ooxml(document_xml, comments_xml, "")
+    }
+
+    /// Parse and strictly validate review fragments including `w15:commentsEx`.
+    pub fn from_ooxml_with_extended(
+        document_xml: &str,
+        comments_xml: &str,
+        comments_extended_xml: &str,
+    ) -> Result<Self, ReviewError> {
+        super::ooxml::parse_ooxml(document_xml, comments_xml, comments_extended_xml)
     }
 
     pub(super) fn validate(&self) -> Result<(), ReviewError> {
@@ -984,16 +1690,59 @@ impl ReviewDocument {
                 }
             }
         }
+        let mut move_names: BTreeSet<String> = BTreeSet::new();
         for (&id, revision) in &self.revisions {
             if revision.id() != id {
                 return Err(ReviewError::MalformedDocument(
                     "revision attribution id does not match its key".to_string(),
                 ));
             }
+            match (revision.kind(), revision.detail()) {
+                (RevisionKind::Insert | RevisionKind::Delete, RevisionDetail::Text) => {}
+                (
+                    RevisionKind::FormatChange,
+                    RevisionDetail::FormatRun { .. } | RevisionDetail::FormatParagraph { .. },
+                ) => {}
+                (RevisionKind::Move, RevisionDetail::Move { name }) => {
+                    validate_move_name(name)?;
+                    if !move_names.insert(name.clone()) {
+                        return Err(ReviewError::InvalidFormatting(format!(
+                            "duplicate move group name {name:?}"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(ReviewError::MalformedDocument(
+                        "revision detail does not match its kind".to_string(),
+                    ));
+                }
+            }
         }
 
         let mut revision_tracks: BTreeMap<RevisionId, RevisionTrack> = BTreeMap::new();
+        let mut move_source_tracks: BTreeMap<RevisionId, MoveTrack> = BTreeMap::new();
+        let mut move_destination_tracks: BTreeMap<RevisionId, MoveTrack> = BTreeMap::new();
+        let mut format_tracks: BTreeMap<RevisionId, FormatTrack> = BTreeMap::new();
+        let mut paragraph_format_tracks: BTreeMap<RevisionId, usize> = BTreeMap::new();
         let mut markers: BTreeMap<CommentId, MarkerTrack> = BTreeMap::new();
+        for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
+            if let Some(id) = paragraph.ppr_change {
+                let Some(revision) = self.revisions.get(&id) else {
+                    return Err(ReviewError::RevisionNotFound(id));
+                };
+                if !matches!(revision.detail(), RevisionDetail::FormatParagraph { .. }) {
+                    return Err(ReviewError::WrongRevisionKind { id });
+                }
+                if paragraph_format_tracks
+                    .insert(id, paragraph_index)
+                    .is_some()
+                {
+                    return Err(ReviewError::InvalidFormatting(
+                        "paragraph formatting change targets multiple paragraphs".to_string(),
+                    ));
+                }
+            }
+        }
         let mut token_order = 0usize;
         for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
             let mut char_index = 0usize;
@@ -1005,6 +1754,8 @@ impl ReviewDocument {
                         ch,
                         insertions,
                         deletions,
+                        formats,
+                        properties,
                     } => {
                         if !is_valid_text_char(*ch) {
                             return Err(ReviewError::InvalidXmlCharacter { character: *ch });
@@ -1013,28 +1764,87 @@ impl ReviewDocument {
                             let Some(revision) = self.revisions.get(id) else {
                                 return Err(ReviewError::RevisionNotFound(*id));
                             };
-                            if revision.kind() != RevisionKind::Insert {
-                                return Err(ReviewError::WrongRevisionKind { id: *id });
+                            match revision.kind() {
+                                RevisionKind::Insert => {
+                                    update_revision_track(
+                                        &mut revision_tracks,
+                                        *id,
+                                        paragraph_index,
+                                        char_index,
+                                    )?;
+                                }
+                                RevisionKind::Move => {
+                                    if deletions.contains(id) {
+                                        return Err(ReviewError::InvalidFormatting(format!(
+                                            "move revision {id} marks a character as both source and destination"
+                                        )));
+                                    }
+                                    update_move_track(
+                                        &mut move_destination_tracks,
+                                        *id,
+                                        paragraph_index,
+                                        char_index,
+                                        *ch,
+                                    )?;
+                                }
+                                _ => return Err(ReviewError::WrongRevisionKind { id: *id }),
                             }
-                            update_revision_track(
-                                &mut revision_tracks,
-                                *id,
-                                paragraph_index,
-                                char_index,
-                            )?;
                         }
                         for id in deletions {
                             let Some(revision) = self.revisions.get(id) else {
                                 return Err(ReviewError::RevisionNotFound(*id));
                             };
-                            if revision.kind() != RevisionKind::Delete {
+                            match revision.kind() {
+                                RevisionKind::Delete => {
+                                    update_revision_track(
+                                        &mut revision_tracks,
+                                        *id,
+                                        paragraph_index,
+                                        char_index,
+                                    )?;
+                                }
+                                RevisionKind::Move => {
+                                    if insertions.contains(id) {
+                                        return Err(ReviewError::InvalidFormatting(format!(
+                                            "move revision {id} marks a character as both source and destination"
+                                        )));
+                                    }
+                                    update_move_track(
+                                        &mut move_source_tracks,
+                                        *id,
+                                        paragraph_index,
+                                        char_index,
+                                        *ch,
+                                    )?;
+                                }
+                                _ => return Err(ReviewError::WrongRevisionKind { id: *id }),
+                            }
+                        }
+                        if formats.len() > 1 {
+                            let mut ids = formats.iter().copied();
+                            let first = ids.next().unwrap_or(0);
+                            let second = ids.next().unwrap_or(0);
+                            return Err(ReviewError::OverlappingRevisions {
+                                first: first.min(second),
+                                second: first.max(second),
+                            });
+                        }
+                        for id in formats {
+                            let Some(revision) = self.revisions.get(id) else {
+                                return Err(ReviewError::RevisionNotFound(*id));
+                            };
+                            if !matches!(revision.detail(), RevisionDetail::FormatRun { .. }) {
                                 return Err(ReviewError::WrongRevisionKind { id: *id });
                             }
-                            update_revision_track(
-                                &mut revision_tracks,
+                            update_format_track(
+                                &mut format_tracks,
                                 *id,
                                 paragraph_index,
+                                order,
                                 char_index,
+                                properties,
+                                insertions,
+                                deletions,
                             )?;
                         }
                         char_index += 1;
@@ -1096,32 +1906,106 @@ impl ReviewDocument {
                 return Err(ReviewError::CommentRangeOutOfOrder(id));
             }
         }
-        for &id in self.revisions.keys() {
-            if !revision_tracks.contains_key(&id) {
-                return Err(ReviewError::EmptyRevision(id));
+        for (&id, revision) in &self.revisions {
+            match revision.kind() {
+                RevisionKind::Insert | RevisionKind::Delete => {
+                    if !revision_tracks.contains_key(&id) {
+                        return Err(ReviewError::EmptyRevision(id));
+                    }
+                }
+                RevisionKind::Move => {
+                    let Some(source) = move_source_tracks.get(&id) else {
+                        return Err(ReviewError::EmptyRevision(id));
+                    };
+                    let Some(destination) = move_destination_tracks.get(&id) else {
+                        return Err(ReviewError::EmptyRevision(id));
+                    };
+                    if source.text != destination.text {
+                        return Err(ReviewError::MoveTextMismatch { id });
+                    }
+                }
+                RevisionKind::FormatChange => match revision.detail() {
+                    RevisionDetail::FormatRun { .. } => {
+                        if !format_tracks.contains_key(&id) {
+                            return Err(ReviewError::EmptyRevision(id));
+                        }
+                    }
+                    RevisionDetail::FormatParagraph { .. } => {
+                        if !paragraph_format_tracks.contains_key(&id) {
+                            return Err(ReviewError::EmptyRevision(id));
+                        }
+                    }
+                    _ => {
+                        return Err(ReviewError::MalformedDocument(
+                            "format revision detail does not match its kind".to_string(),
+                        ));
+                    }
+                },
             }
         }
-        let spans: Vec<(RevisionId, usize, usize, usize)> = revision_tracks
-            .iter()
-            .map(|(id, track)| (*id, track.paragraph, track.first, track.last))
-            .collect();
+        let mut spans: Vec<(RevisionId, RevisionKind, usize, usize, usize)> = Vec::new();
+        for (&id, track) in &revision_tracks {
+            let Some(revision) = self.revisions.get(&id) else {
+                continue;
+            };
+            spans.push((
+                id,
+                revision.kind(),
+                track.paragraph,
+                track.first,
+                track.last,
+            ));
+        }
+        for (&id, track) in &move_source_tracks {
+            spans.push((
+                id,
+                RevisionKind::Move,
+                track.paragraph,
+                track.first,
+                track.last,
+            ));
+        }
+        for (&id, track) in &move_destination_tracks {
+            spans.push((
+                id,
+                RevisionKind::Move,
+                track.paragraph,
+                track.first,
+                track.last,
+            ));
+        }
+        for (&id, track) in &format_tracks {
+            spans.push((
+                id,
+                RevisionKind::FormatChange,
+                track.paragraph,
+                track.first_char,
+                track.last_char,
+            ));
+        }
+        spans.sort_by_key(|&(id, _, paragraph, first, last)| (id, paragraph, first, last));
         for (left_index, left) in spans.iter().enumerate() {
             for right in spans.iter().skip(left_index + 1) {
-                let (left_id, left_paragraph, left_first, left_last) = *left;
-                let (right_id, right_paragraph, right_first, right_last) = *right;
-                if left_paragraph != right_paragraph {
+                let (left_id, left_kind, left_paragraph, left_first, left_last) = *left;
+                let (right_id, right_kind, right_paragraph, right_first, right_last) = *right;
+                if left_id == right_id || left_paragraph != right_paragraph {
                     continue;
                 }
                 let overlaps = left_first <= right_last && right_first <= left_last;
-                if overlaps {
-                    let left_contains = left_first <= right_first && right_last <= left_last;
-                    let right_contains = right_first <= left_first && left_last <= right_last;
-                    if !left_contains && !right_contains {
-                        return Err(ReviewError::OverlappingRevisions {
-                            first: left_id,
-                            second: right_id,
-                        });
-                    }
+                if !overlaps {
+                    continue;
+                }
+                let involves_move =
+                    left_kind == RevisionKind::Move || right_kind == RevisionKind::Move;
+                let both_format = left_kind == RevisionKind::FormatChange
+                    && right_kind == RevisionKind::FormatChange;
+                let left_contains = left_first <= right_first && right_last <= left_last;
+                let right_contains = right_first <= left_first && left_last <= right_last;
+                if involves_move || both_format || (!left_contains && !right_contains) {
+                    return Err(ReviewError::OverlappingRevisions {
+                        first: left_id.min(right_id),
+                        second: left_id.max(right_id),
+                    });
                 }
             }
         }
@@ -1147,6 +2031,89 @@ fn update_revision_track(
                 paragraph,
                 first: char_index,
                 last: char_index,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn update_move_track(
+    tracks: &mut BTreeMap<RevisionId, MoveTrack>,
+    id: RevisionId,
+    paragraph: usize,
+    char_index: usize,
+    ch: char,
+) -> Result<(), ReviewError> {
+    if let Some(track) = tracks.get_mut(&id) {
+        if track.paragraph != paragraph || track.last.checked_add(1) != Some(char_index) {
+            return Err(ReviewError::NonContiguousRevision(id));
+        }
+        track.last = char_index;
+        track.text.push(ch);
+    } else {
+        tracks.insert(
+            id,
+            MoveTrack {
+                paragraph,
+                first: char_index,
+                last: char_index,
+                text: ch.to_string(),
+            },
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_format_track(
+    tracks: &mut BTreeMap<RevisionId, FormatTrack>,
+    id: RevisionId,
+    paragraph: usize,
+    order: usize,
+    char_index: usize,
+    properties: &str,
+    insertions: &BTreeSet<RevisionId>,
+    deletions: &BTreeSet<RevisionId>,
+) -> Result<(), ReviewError> {
+    if let Some(track) = tracks.get_mut(&id) {
+        if track.paragraph != paragraph || track.last_order.checked_add(1) != Some(order) {
+            return Err(ReviewError::InvalidFormatting(format!(
+                "run formatting change {id} must cover one contiguous run"
+            )));
+        }
+        if track.properties != properties {
+            return Err(ReviewError::InvalidFormatting(format!(
+                "run formatting change {id} has mixed run properties"
+            )));
+        }
+        if &track.insertions != insertions || &track.deletions != deletions {
+            let mut other = id;
+            if let Some(candidate) = track
+                .insertions
+                .symmetric_difference(insertions)
+                .chain(track.deletions.symmetric_difference(deletions))
+                .next()
+            {
+                other = *candidate;
+            }
+            return Err(ReviewError::OverlappingRevisions {
+                first: id.min(other),
+                second: id.max(other),
+            });
+        }
+        track.last_order = order;
+        track.last_char = char_index;
+    } else {
+        tracks.insert(
+            id,
+            FormatTrack {
+                paragraph,
+                last_order: order,
+                first_char: char_index,
+                last_char: char_index,
+                properties: properties.to_string(),
+                insertions: insertions.clone(),
+                deletions: deletions.clone(),
             },
         );
     }

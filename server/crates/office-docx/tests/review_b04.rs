@@ -3,14 +3,19 @@
 //! documents, credentials, network, database or runtime wiring are involved.
 
 use setjoin_office_docx::review::{
-    Attribution, Author, CommentAnchor, ReviewDocument, ReviewError, RevisionKind, RevisionSpan,
+    Attribution, Author, CommentAnchor, FormatChangeScope, FormatChangeTarget, ReviewDocument,
+    ReviewError, RevisionKind, RevisionSpan,
 };
 
 const WML: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
+const W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
 const DOC_OPEN: &str =
     "<w:body xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">";
 const COMMENTS_OPEN: &str =
-    "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">";
+    "<w:comments xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\">";
+const COMMENTS_EX_OPEN: &str =
+    "<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\">";
 
 fn attribution(id: u32, author: &str, timestamp: &str) -> Attribution {
     Attribution::parse(id, author, timestamp).expect("valid attribution")
@@ -30,6 +35,14 @@ fn parse_fragments(
     document_body: &str,
     comments_body: &str,
 ) -> Result<ReviewDocument, ReviewError> {
+    parse_fragments_ext(document_body, comments_body, "")
+}
+
+fn parse_fragments_ext(
+    document_body: &str,
+    comments_body: &str,
+    comments_extended_body: &str,
+) -> Result<ReviewDocument, ReviewError> {
     let document_xml = if document_body.starts_with("<w:body") {
         document_body.to_string()
     } else {
@@ -40,7 +53,14 @@ fn parse_fragments(
     } else {
         format!("{COMMENTS_OPEN}{comments_body}</w:comments>")
     };
-    ReviewDocument::from_ooxml(&document_xml, &comments_xml)
+    let comments_extended_xml = if comments_extended_body.is_empty() {
+        String::new()
+    } else if comments_extended_body.starts_with("<w15:commentsEx") {
+        comments_extended_body.to_string()
+    } else {
+        format!("{COMMENTS_EX_OPEN}{comments_extended_body}</w15:commentsEx>")
+    };
+    ReviewDocument::from_ooxml_with_extended(&document_xml, &comments_xml, &comments_extended_xml)
 }
 
 #[test]
@@ -176,7 +196,15 @@ fn two_author_contract_review_relay_end_to_end() {
     let midpoint = document.to_ooxml_fragments().expect("serialize midpoint");
     assert!(midpoint.document_xml.contains("<w:ins "));
     assert!(midpoint.document_xml.contains("<w:del "));
-    assert!(midpoint.comments_xml.contains("w:parent=\"1\""));
+    assert!(!midpoint.comments_xml.contains("w:parent"));
+    assert!(!midpoint.comments_xml.contains("w:resolved"));
+    assert!(midpoint.comments_xml.contains("w14:paraId=\""));
+    assert!(midpoint
+        .comments_extended_xml
+        .contains("<w15:commentEx w15:paraId=\""));
+    assert!(midpoint
+        .comments_extended_xml
+        .contains("w15:paraIdParent=\""));
     let parsed_midpoint = ReviewDocument::from_ooxml_fragments(&midpoint).expect("parse midpoint");
     assert_eq!(parsed_midpoint, document);
     assert_eq!(
@@ -687,9 +715,9 @@ fn ooxml_fragments_escape_xml_and_roundtrip_nested_revisions_and_multiline_comme
     assert!(fragments
         .document_xml
         .starts_with(&format!("<w:body xmlns:w=\"{WML}\">")));
-    assert!(fragments
-        .comments_xml
-        .starts_with(&format!("<w:comments xmlns:w=\"{WML}\">")));
+    assert!(fragments.comments_xml.starts_with(&format!(
+        "<w:comments xmlns:w=\"{WML}\" xmlns:w14=\"{W14}\">"
+    )));
     assert!(fragments.document_xml.contains("Café"));
     assert!(fragments
         .document_xml
@@ -704,8 +732,15 @@ fn ooxml_fragments_escape_xml_and_roundtrip_nested_revisions_and_multiline_comme
     assert!(fragments
         .comments_xml
         .contains("w:author=\"A &amp; B &lt;&quot;&apos;&gt;\""));
-    assert!(fragments.comments_xml.contains("w:parent=\"1\""));
-    assert!(fragments.comments_xml.contains("w:resolved=\"true\""));
+    assert!(!fragments.comments_xml.contains("w:parent"));
+    assert!(!fragments.comments_xml.contains("w:resolved"));
+    assert!(fragments.comments_extended_xml.contains(
+        "<w15:commentsEx xmlns:w15=\"http://schemas.microsoft.com/office/word/2012/wordml\">"
+    ));
+    assert!(fragments
+        .comments_extended_xml
+        .contains("w15:paraIdParent=\""));
+    assert!(fragments.comments_extended_xml.contains("w15:done=\"1\""));
     assert!(fragments
         .comments_xml
         .contains("Line 1 &amp; &lt;not a tag&gt;"));
@@ -802,14 +837,12 @@ fn strict_malformed_and_missing_reference_rejections() {
         Err(ReviewError::UnknownCommentReference(9))
     ));
     assert!(matches!(
-        parse_fragments(
+        parse_fragments_ext(
             &format!("<w:p>{good_markers}</w:p>"),
-            "<w:comment w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\" w:parent=\"9\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
+            "<w:comment w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\" w:parent=\"9\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>",
+            ""
         ),
-        Err(ReviewError::UnknownCommentParent {
-            comment_id: 1,
-            parent_id: 9
-        })
+        Err(ReviewError::NonStandardCommentAttribute(ref name)) if name == "w:parent"
     ));
 
     // Revision fragments: missing metadata, duplicate id, empty wrapper,
@@ -870,18 +903,23 @@ fn strict_malformed_and_missing_reference_rejections() {
         Err(ReviewError::DuplicateCommentId(1))
     ));
     // Reply markers/references are rejected.
-    let reply = "<w:comment w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\" w:parent=\"1\"><w:p><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
+    let reply = "<w:comment w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"BBBBBBBB\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
+    let root_with_para = "<w:comment w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"AAAAAAAA\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
+    let reply_ext =
+        "<w15:commentEx w15:paraId=\"BBBBBBBB\" w15:paraIdParent=\"AAAAAAAA\" w15:done=\"0\"/>";
     assert!(matches!(
-        parse_fragments(
+        parse_fragments_ext(
             &format!("<w:p>{good_markers}<w:commentRangeStart w:id=\"2\"/><w:commentRangeEnd w:id=\"2\"/></w:p>"),
-            &format!("{good_comment}{reply}")
+            &format!("{root_with_para}{reply}"),
+            reply_ext
         ),
         Err(ReviewError::UnexpectedCommentMarker(2))
     ));
     assert!(matches!(
-        parse_fragments(
+        parse_fragments_ext(
             &format!("<w:p>{good_markers}<w:r><w:commentReference w:id=\"2\"/></w:r></w:p>"),
-            &format!("{good_comment}{reply}")
+            &format!("{root_with_para}{reply}"),
+            reply_ext
         ),
         Err(ReviewError::UnexpectedCommentReference(2))
     ));
@@ -1676,4 +1714,446 @@ fn deterministic_mixed_operation_sequence_keeps_roundtrip_invariants() {
             assert_stable_roundtrip(&rejected);
         }
     }
+}
+
+#[test]
+fn comments_extended_roundtrip_threading_and_nonstandard_rejection() {
+    let mut document =
+        ReviewDocument::from_paragraphs(["threaded terms", "sibling terms"]).expect("document");
+    let (first_start, first_end) = char_range("threaded terms", "terms");
+    let (second_start, second_end) = char_range("sibling terms", "terms");
+    document
+        .add_comment(
+            attribution(1, "Alice", "2026-12-23T09:00:00Z"),
+            "Root comment\nwith a second line.",
+            0,
+            first_start,
+            first_end,
+        )
+        .expect("root");
+    document
+        .reply_to_comment(
+            1,
+            attribution(2, "Bob", "2026-12-23T09:01:00Z"),
+            "Threaded reply.",
+        )
+        .expect("reply");
+    document
+        .add_comment(
+            attribution(3, "Alice", "2026-12-23T09:02:00Z"),
+            "Sibling.",
+            1,
+            second_start,
+            second_end,
+        )
+        .expect("sibling");
+    document.resolve_comment(1).expect("resolve thread");
+    let fragments = document.to_ooxml_fragments().expect("serialize");
+    assert!(!fragments.comments_xml.contains("w:parent"));
+    assert!(!fragments.comments_xml.contains("w:resolved"));
+    assert_eq!(fragments.comments_xml.matches("w14:paraId=").count(), 3);
+    assert!(fragments.comments_xml.contains("xmlns:w14="));
+    assert!(fragments
+        .comments_extended_xml
+        .starts_with(&format!("<w15:commentsEx xmlns:w15=\"{W15}\">")));
+    assert_eq!(
+        fragments
+            .comments_extended_xml
+            .matches("<w15:commentEx ")
+            .count(),
+        3
+    );
+    assert!(fragments
+        .comments_extended_xml
+        .contains("w15:paraIdParent="));
+    assert!(fragments.comments_extended_xml.contains("w15:done=\"1\""));
+    assert!(fragments.comments_extended_xml.contains("w15:done=\"0\""));
+
+    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
+    assert_eq!(parsed, document);
+    assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
+    assert!(parsed.comment(1).expect("root").is_resolved());
+    assert!(parsed.comment(2).expect("reply").is_resolved());
+    assert!(!parsed.comment(3).expect("sibling").is_resolved());
+    assert_eq!(parsed.comment(2).expect("reply").parent_id(), Some(1));
+    assert_eq!(parsed.comment(2).expect("reply").author().as_str(), "Bob");
+    assert_eq!(
+        parsed.comment(2).expect("reply").timestamp_utc().as_str(),
+        "2026-12-23T09:01:00Z"
+    );
+
+    // Crafted commentsEx with w14:paraId links and w15:done="1".
+    let markers = "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r>";
+    let root = "<w:comment w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"0A0B0C0D\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
+    let reply = "<w:comment w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"1A1B1C1D\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
+    let parsed = parse_fragments_ext(
+        &format!("<w:p>{markers}</w:p>"),
+        &format!("{root}{reply}"),
+        "<w15:commentEx w15:paraId=\"0A0B0C0D\" w15:done=\"1\"/><w15:commentEx w15:paraId=\"1A1B1C1D\" w15:paraIdParent=\"0A0B0C0D\" w15:done=\"1\"/>",
+    )
+    .expect("valid crafted commentsEx");
+    assert!(parsed.comment(1).expect("root").is_resolved());
+    assert!(parsed.comment(2).expect("reply").is_resolved());
+    assert_eq!(parsed.comment(2).expect("reply").parent_id(), Some(1));
+
+    // Non-standard w:parent / w:resolved on w:comment are rejected.
+    for attribute in ["w:parent=\"2\"", "w:resolved=\"true\""] {
+        let comment = format!(
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\" {attribute}><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
+        );
+        let error = parse_fragments(&format!("<w:p>{markers}</w:p>"), &comment)
+            .expect_err("non-standard comment attribute must fail closed");
+        assert!(
+            matches!(error, ReviewError::NonStandardCommentAttribute(_)),
+            "unexpected error: {error:?}"
+        );
+    }
+    // Duplicate paraId, unknown paraId and dangling parent fail closed.
+    assert!(matches!(
+        parse_fragments_ext(
+            &format!("<w:p>{markers}</w:p>"),
+            root,
+            "<w15:commentEx w15:paraId=\"0A0B0C0D\" w15:done=\"0\"/><w15:commentEx w15:paraId=\"0a0b0c0d\" w15:done=\"1\"/>"
+        ),
+        Err(ReviewError::DuplicateCommentParaId(_))
+    ));
+    assert!(matches!(
+        parse_fragments_ext(
+            &format!("<w:p>{markers}</w:p>"),
+            root,
+            "<w15:commentEx w15:paraId=\"FFFFFFFF\" w15:done=\"0\"/>"
+        ),
+        Err(ReviewError::UnknownCommentParaId(_))
+    ));
+    assert!(matches!(
+        parse_fragments_ext(
+            &format!("<w:p>{markers}</w:p>"),
+            &format!("{root}{reply}"),
+            "<w15:commentEx w15:paraId=\"1A1B1C1D\" w15:paraIdParent=\"EEEEEEEE\" w15:done=\"0\"/>"
+        ),
+        Err(ReviewError::DanglingCommentExParent { .. })
+    ));
+    assert!(matches!(
+        parse_fragments_ext(
+            &format!("<w:p>{markers}</w:p>"),
+            root,
+            "<w15:commentEx w15:paraId=\"0A0B0C0D\" w15:done=\"maybe\"/>"
+        ),
+        Err(ReviewError::MalformedCommentsExtended(_))
+    ));
+}
+
+#[test]
+fn format_change_roundtrip_accept_reject_and_fail_closed() {
+    let mut document =
+        ReviewDocument::from_paragraphs(["format this text", "second"]).expect("document");
+    document
+        .track_run_format_change(
+            0,
+            0,
+            6,
+            "<w:b/><w:u w:val=\"single\"/>",
+            attribution(10, "Alice", "2026-12-23T09:00:00Z"),
+        )
+        .expect("run format");
+    document
+        .track_paragraph_format_change(
+            0,
+            "<w:jc w:val=\"right\"/>",
+            attribution(11, "Bob", "2026-12-23T09:01:00Z"),
+        )
+        .expect("paragraph format");
+    assert_eq!(
+        document.revision(10).expect("rev 10").kind(),
+        RevisionKind::FormatChange
+    );
+    assert_eq!(
+        document.revision(10).expect("rev 10").format_change_scope(),
+        Some(FormatChangeScope::Run)
+    );
+    assert_eq!(
+        document.revision(10).expect("rev 10").author().as_str(),
+        "Alice"
+    );
+    assert_eq!(
+        document
+            .revision(10)
+            .expect("rev 10")
+            .timestamp_utc()
+            .as_str(),
+        "2026-12-23T09:00:00Z"
+    );
+    assert_eq!(
+        document.revision(11).expect("rev 11").format_change_scope(),
+        Some(FormatChangeScope::Paragraph)
+    );
+    assert_eq!(
+        document.format_change_target(10).expect("target 10"),
+        FormatChangeTarget::Run {
+            paragraph: 0,
+            start: 0,
+            end: 6
+        }
+    );
+    assert_eq!(
+        document.format_change_target(11).expect("target 11"),
+        FormatChangeTarget::Paragraph { paragraph: 0 }
+    );
+    let fragments = document.to_ooxml_fragments().expect("serialize");
+    assert!(fragments.document_xml.contains(
+        "<w:rPr><w:b/><w:u w:val=\"single\"/><w:rPrChange w:id=\"10\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr></w:rPr></w:rPrChange></w:rPr>"
+    ));
+    assert!(fragments.document_xml.contains(
+        "<w:pPr><w:jc w:val=\"right\"/><w:pPrChange w:id=\"11\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:pPr></w:pPr></w:pPrChange></w:pPr>"
+    ));
+    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
+    assert_eq!(parsed, document);
+    assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(10).expect("accept run format");
+    accepted
+        .accept_revision(11)
+        .expect("accept paragraph format");
+    assert_eq!(accepted.revision_count(), 0);
+    assert_eq!(
+        accepted.run_properties_at(0, 0).expect("kept run format"),
+        "<w:b/><w:u w:val=\"single\"/>"
+    );
+    assert_eq!(
+        accepted
+            .paragraph_properties(0)
+            .expect("kept paragraph format"),
+        "<w:jc w:val=\"right\"/>"
+    );
+    let accepted_fragments = accepted.to_ooxml_fragments().expect("serialize accepted");
+    assert!(!accepted_fragments.document_xml.contains("w:rPrChange"));
+    assert!(!accepted_fragments.document_xml.contains("w:pPrChange"));
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&accepted_fragments).expect("reparse accepted"),
+        accepted
+    );
+
+    let mut rejected = document.clone();
+    rejected.reject_revision(10).expect("reject run format");
+    rejected
+        .reject_revision(11)
+        .expect("reject paragraph format");
+    assert_eq!(rejected.revision_count(), 0);
+    assert_eq!(rejected.run_properties_at(0, 0).expect("restored run"), "");
+    assert_eq!(
+        rejected
+            .paragraph_properties(0)
+            .expect("restored paragraph"),
+        ""
+    );
+    let rejected_fragments = rejected.to_ooxml_fragments().expect("serialize rejected");
+    assert!(!rejected_fragments.document_xml.contains("w:rPrChange"));
+    assert!(!rejected_fragments.document_xml.contains("w:pPrChange"));
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&rejected_fragments).expect("reparse rejected"),
+        rejected
+    );
+
+    // Fail-closed validation for malformed formatting changes.
+    let malformed_cases = [
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr><w:rPrChange w:id=\"2\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/></w:rPr><w:t>x</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"not-a-date\"><w:rPr/></w:rPrChange></w:rPr><w:t>x</w:t></w:r></w:p>",
+        "<w:p><w:pPr><w:jc w:val=\"center\"/><w:pPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:pPr/></w:pPrChange><w:jc w:val=\"left\"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>",
+    ];
+    for body in malformed_cases {
+        assert!(
+            parse_fragments(body, "").is_err(),
+            "malformed format change must be rejected: {body}"
+        );
+    }
+    let mut invalid = ReviewDocument::from_text("abc").expect("doc");
+    let before = invalid.clone();
+    assert!(matches!(
+        invalid.track_run_format_change(
+            0,
+            0,
+            2,
+            "<w:b>",
+            attribution(1, "Alice", "2026-12-23T09:00:00Z")
+        ),
+        Err(ReviewError::InvalidFormatting(_))
+    ));
+    assert_eq!(invalid, before);
+    assert!(matches!(
+        invalid.track_run_format_change(
+            0,
+            0,
+            2,
+            "<w:b/>",
+            attribution(1, "Alice", "2026-12-23T09:00:00Z")
+        ),
+        Ok(())
+    ));
+    let with_format = invalid.clone();
+    assert!(matches!(
+        invalid.track_run_format_change(
+            0,
+            0,
+            2,
+            "<w:i/>",
+            attribution(2, "Bob", "2026-12-23T09:01:00Z")
+        ),
+        Err(ReviewError::OverlappingRevisions {
+            first: 1,
+            second: 2
+        })
+    ));
+    assert_eq!(invalid, with_format);
+}
+
+#[test]
+fn move_revision_roundtrip_accept_reject_and_unpaired_range_rejection() {
+    let mut document =
+        ReviewDocument::from_paragraphs(["move alpha here", "destination"]).expect("document");
+    let (source_start, source_end) = char_range("move alpha here", "alpha");
+    document
+        .track_move(
+            0,
+            source_start,
+            source_end,
+            1,
+            11,
+            attribution(20, "Alice", "2026-12-23T09:00:00Z"),
+        )
+        .expect("track move");
+    let revision = document.revision(20).expect("move revision");
+    assert_eq!(revision.kind(), RevisionKind::Move);
+    assert_eq!(revision.author().as_str(), "Alice");
+    assert_eq!(revision.timestamp_utc().as_str(), "2026-12-23T09:00:00Z");
+    let range = document.move_range(20).expect("move range");
+    assert_eq!(range.name, revision.move_name().expect("move name"));
+    assert_eq!(
+        range.source,
+        RevisionSpan {
+            paragraph: 0,
+            start: source_start,
+            end: source_end
+        }
+    );
+    assert_eq!(
+        range.destination,
+        RevisionSpan {
+            paragraph: 1,
+            start: 11,
+            end: 16
+        }
+    );
+    assert_eq!(range.text, "alpha");
+    assert_eq!(document.raw_text(), "move alpha here\ndestinationalpha");
+    assert_eq!(document.accepted_text(), "move  here\ndestinationalpha");
+    assert_eq!(document.rejected_text(), "move alpha here\ndestination");
+
+    let fragments = document.to_ooxml_fragments().expect("serialize move");
+    assert!(fragments.document_xml.contains("<w:moveFromRangeStart "));
+    assert!(fragments.document_xml.contains("<w:moveFrom w:id=\"20\""));
+    assert!(fragments.document_xml.contains("<w:moveFromRangeEnd "));
+    assert!(fragments.document_xml.contains("<w:moveToRangeStart "));
+    assert!(fragments.document_xml.contains("<w:moveTo w:id=\""));
+    assert!(fragments.document_xml.contains("<w:moveToRangeEnd "));
+    assert!(fragments
+        .document_xml
+        .contains("<w:delText xml:space=\"preserve\">alpha</w:delText>"));
+    assert!(fragments
+        .document_xml
+        .contains("<w:t xml:space=\"preserve\">alpha</w:t>"));
+    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse move");
+    assert_eq!(parsed, document);
+    assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(20).expect("accept move");
+    assert_eq!(accepted.revision_count(), 0);
+    assert_eq!(accepted.raw_text(), "move  here\ndestinationalpha");
+    assert!(!accepted
+        .to_ooxml_fragments()
+        .expect("serialize accepted")
+        .document_xml
+        .contains("w:moveFrom"));
+    let mut rejected = document.clone();
+    rejected.reject_revision(20).expect("reject move");
+    assert_eq!(rejected.revision_count(), 0);
+    assert_eq!(rejected.raw_text(), "move alpha here\ndestination");
+    assert!(!rejected
+        .to_ooxml_fragments()
+        .expect("serialize rejected")
+        .document_xml
+        .contains("w:moveTo"));
+
+    // Unpaired ranges, duplicate ids and malformed move markup fail closed.
+    let start = "<w:moveFromRangeStart w:id=\"1\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/>";
+    let from = "<w:moveFrom w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText>alpha</w:delText></w:r></w:moveFrom>";
+    let from_end = "<w:moveFromRangeEnd w:id=\"1\"/>";
+    let to_start = "<w:moveToRangeStart w:id=\"3\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/>";
+    let to = "<w:moveTo w:id=\"4\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>alpha</w:t></w:r></w:moveTo>";
+    let to_end = "<w:moveToRangeEnd w:id=\"3\"/>";
+    let paired = format!("<w:p>{start}{from}{from_end}{to_start}{to}{to_end}</w:p>");
+    assert!(ReviewDocument::from_ooxml(
+        &format!("{DOC_OPEN}{paired}</w:body>"),
+        &format!("{COMMENTS_OPEN}</w:comments>")
+    )
+    .is_ok());
+
+    let unpaired_cases = [
+        format!("<w:p>{start}{from}</w:p>"),
+        format!("<w:p>{start}{from}{from_end}</w:p>"),
+        format!("<w:p>{from}</w:p>"),
+        format!("<w:p>{from_end}</w:p>"),
+        format!("<w:p>{start}{from}{from_end}{to_start}{to}</w:p>"),
+        format!("<w:p>{to_start}{to}{to_end}</w:p>"),
+        format!(
+            "<w:p>{start}{from}{from_end}{}{to}{to_end}</w:p>",
+            to_start.replace("moveA", "moveB")
+        ),
+    ];
+    for body in unpaired_cases {
+        let error = parse_fragments(&body, "").expect_err("unpaired move must fail closed");
+        assert!(
+            matches!(error, ReviewError::UnpairedMoveRange(_)),
+            "expected UnpairedMoveRange, got {error:?}"
+        );
+    }
+    // Duplicate annotation id between moveFrom and moveTo.
+    let duplicate = format!(
+        "<w:p>{start}{from}{from_end}{to_start}{}{to_end}</w:p>",
+        to.replace("w:id=\"4\"", "w:id=\"2\"")
+    );
+    assert!(matches!(
+        parse_fragments(&duplicate, ""),
+        Err(ReviewError::DuplicateRevisionId(2))
+    ));
+    // Duplicate move range start id.
+    let duplicate_range = format!(
+        "<w:p>{start}{from}{from_end}{}{to}{to_end}</w:p>",
+        to_start.replace("id=\"3\"", "id=\"1\"")
+    );
+    assert!(matches!(
+        parse_fragments(&duplicate_range, ""),
+        Err(ReviewError::DuplicateMoveRangeId(1))
+    ));
+    // Source/destination text mismatch.
+    let mismatch = format!(
+        "<w:p>{start}{from}{from_end}{to_start}{}{to_end}</w:p>",
+        to.replace(">alpha<", ">beta<")
+    );
+    assert!(matches!(
+        parse_fragments(&mismatch, ""),
+        Err(ReviewError::MoveTextMismatch { id: 2 })
+    ));
+    // Author/date mismatch.
+    let attr_mismatch = format!(
+        "<w:p>{start}{from}{from_end}{to_start}{}{to_end}</w:p>",
+        to.replace("Alice", "Bob")
+    );
+    assert!(matches!(
+        parse_fragments(&attr_mismatch, ""),
+        Err(ReviewError::MoveAttributionMismatch { id: 2 })
+    ));
 }
