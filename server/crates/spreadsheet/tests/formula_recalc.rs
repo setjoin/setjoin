@@ -2471,3 +2471,84 @@ fn malformed_arity_cycle_calls_propagate_cycle_errors() {
     cached_error(&workbook, 0, "A1", "#VALUE!");
     cached_error(&workbook, 0, "B1", "#VALUE!");
 }
+
+fn build_defined_name_ring(sheet_name: &str, length: usize) -> Workbook {
+    let mut workbook = Workbook::with_sheet_name(sheet_name).expect("workbook");
+    for index in 1..=length {
+        let next = if index == length { 1 } else { index + 1 };
+        workbook
+            .set_defined_name(&format!("Name_{index:03}"), &format!("Name_{next:03}"))
+            .unwrap_or_else(|error| panic!("Name_{index:03}: {error}"));
+    }
+    workbook
+}
+
+#[test]
+fn cyclic_defined_name_ring_cache_is_order_independent() {
+    let build = |first: &str, second: &str| {
+        let mut workbook = build_defined_name_ring("NameRing", 129);
+        workbook
+            .set_formula(0, a1("A1"), &format!("={first}"))
+            .expect("A1");
+        workbook
+            .set_formula(0, a1("A2"), &format!("={second}"))
+            .expect("A2");
+        workbook
+    };
+    let expected_cycles = vec![
+        CellLocation {
+            sheet_index: 0,
+            address: a1("A1"),
+        },
+        CellLocation {
+            sheet_index: 0,
+            address: a1("A2"),
+        },
+    ];
+
+    let mut ordering_a = build("Name_001", "Name_002");
+    let report_a = ordering_a.recalculate().expect("ordering A recalc");
+    let mut ordering_b = build("Name_002", "Name_001");
+    let report_b = ordering_b.recalculate().expect("ordering B recalc");
+
+    for (workbook, report) in [(&ordering_a, &report_a), (&ordering_b, &report_b)] {
+        assert!(report.has_cycles());
+        assert_eq!(report.cycle_cells, expected_cycles);
+        for address in ["A1", "A2"] {
+            cached_error(workbook, 0, address, "#VALUE!");
+        }
+    }
+    assert_eq!(report_a.cycle_cells, report_b.cycle_cells);
+}
+
+#[test]
+fn over_depth_defined_name_ring_fails_closed_in_both_orderings() {
+    for (first, second) in [("Name_001", "Name_002"), ("Name_002", "Name_001")] {
+        let build = || {
+            let mut workbook = build_defined_name_ring("DeepNameRing", 260);
+            workbook
+                .set_formula(0, a1("A1"), &format!("={first}"))
+                .expect("A1");
+            workbook
+                .set_formula(0, a1("A2"), &format!("={second}"))
+                .expect("A2");
+            workbook
+        };
+
+        let mut full = build();
+        let error = full
+            .recalculate()
+            .expect_err("over-depth name ring full recalc must fail closed");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        let mut incremental = build();
+        let error = incremental
+            .recalculate_incremental()
+            .expect_err("over-depth name ring incremental recalc must fail closed");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        for workbook in [&full, &incremental] {
+            for address in ["A1", "A2"] {
+                assert!(cached(workbook, 0, address).is_none());
+            }
+        }
+    }
+}

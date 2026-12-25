@@ -600,8 +600,28 @@ impl ExpansionContext<'_> {
             return Ok(());
         }
         let key = (context_sheet, name_id);
-        let expansion = if let Some(cached) = self.expansions.get(&key) {
-            Rc::clone(cached)
+        // A cached cyclic expansion can reach a defined name that is active on
+        // the current caller's stack. Reusing it there would hide the cycle
+        // from the caller and charge the expansion's full depth again, so
+        // fall through and re-expand against the active stack instead.
+        let cached_hit = self.expansions.get(&key).cloned();
+        let mut reusable = None;
+        if let Some(cached) = cached_hit {
+            if cached.name_cycle {
+                self.collector.charge(self.name_stack.len().max(1))?;
+                if !self
+                    .name_stack
+                    .iter()
+                    .any(|active| cached.used_names.contains(active))
+                {
+                    reusable = Some(cached);
+                }
+            } else {
+                reusable = Some(cached);
+            }
+        }
+        let expansion = if let Some(cached) = reusable {
+            cached
         } else {
             let stack_base = self.name_stack.len();
             self.name_stack.push(name_id);
