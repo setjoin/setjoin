@@ -100,17 +100,25 @@ fn kinsoku_boundaries_prevent_forbidden_line_breaks() {
     assert_eq!(layout.pages[0].lines.len(), 2);
     assert_eq!(layout.paragraphs[0].line_count, 2);
 
-    // Breaking after "（" would leave opening punctuation at line end. The
-    // legal boundary is before "（", keeping it with "续".
-    let mut document = LayoutDocument::new(section.clone());
-    document.append_paragraph(mixed_paragraph("中文（续"));
+    // Width 720 holds three CJK glyphs, so "（" fits on line 1 by raw width.
+    // With Kinsoku it moves to line 2; without Kinsoku it stays on line 1.
+    let opening_section = simple_section(720, 3000);
+    let mut document = LayoutDocument::new(opening_section.clone());
+    document.append_paragraph(mixed_paragraph("中文（续").with_kinsoku(true));
     let layout = document
         .layout(&table, &cfg)
         .expect("kinsoku opening layout");
     assert_eq!(page_line_texts(&layout, 0), vec!["中文", "（续"]);
+    let mut document = LayoutDocument::new(opening_section);
+    document.append_paragraph(mixed_paragraph("中文（续").with_kinsoku(false));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("kinsoku opening disabled layout");
+    assert_eq!(page_line_texts(&layout, 0), vec!["中文（", "续"]);
 
     // A mixed contract paragraph keeps Kinsoku on every wrapped boundary.
-    let mut document = LayoutDocument::new(simple_section(600, 4000));
+    // Width 720 holds "甲方（" by raw width, so "（" is a real Kinsoku choice.
+    let mut document = LayoutDocument::new(simple_section(720, 4000));
     document.append_paragraph(mixed_paragraph(
         "甲方（Party A）：星河科技有限公司。Contract 2027。",
     ));
@@ -119,6 +127,8 @@ fn kinsoku_boundaries_prevent_forbidden_line_breaks() {
         .expect("mixed contract layout");
     let page_lines = &layout.pages[0].lines;
     assert!(page_lines.len() > 2);
+    assert_eq!(page_lines[0].text, "甲方");
+    assert!(page_lines[1].text.starts_with('（'));
     for (index, line) in page_lines.iter().enumerate() {
         let chars: Vec<char> = line.text.chars().collect();
         if index > 0 {
@@ -138,6 +148,17 @@ fn kinsoku_boundaries_prevent_forbidden_line_breaks() {
             );
         }
     }
+    let mut document = LayoutDocument::new(simple_section(720, 4000));
+    document.append_paragraph(
+        mixed_paragraph("甲方（Party A）：星河科技有限公司。Contract 2027。").with_kinsoku(false),
+    );
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("mixed contract disabled layout");
+    assert_eq!(
+        layout.pages[0].lines[0].text, "甲方（",
+        "without Kinsoku the fitting opening bracket stays on line 1"
+    );
 
     // Kinsoku can be disabled per paragraph; then "。" may start a line.
     let mut document = LayoutDocument::new(section);
@@ -179,14 +200,31 @@ fn kinsoku_enforces_closing_and_currency_rules_across_spaces() {
         }
     }
 
+    // "合同（ 甲方": width 780 fits "合同（ " by raw width, but a break after
+    // the space would strand the opening bracket at line end, so the break
+    // moves before "（".
+    let mut document = LayoutDocument::new(simple_section(780, 3000));
+    document.append_paragraph(mixed_paragraph("合同（ 甲方"));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("kinsoku opening space layout");
+    assert_eq!(page_line_texts(&layout, 0), vec!["合同", "（ 甲方"]);
+    let mut document = LayoutDocument::new(simple_section(780, 3000));
+    document.append_paragraph(mixed_paragraph("合同（ 甲方").with_kinsoku(false));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("kinsoku opening space disabled layout");
+    assert_eq!(page_line_texts(&layout, 0), vec!["合同（ ", "甲方"]);
+
     // Full-width currency prefixes stay with the following amount instead of
-    // being stranded at the end of a line.
+    // being stranded at the end of a line. Width 720 holds "金额￥" and
+    // "金额＄" by raw width, so Kinsoku alone decides the break.
     for prefix in ['￥', '＄'] {
         assert!(kinsoku_forbids_line_end(prefix));
         assert!(!kinsoku_forbids_line_start(prefix));
         let text = format!("金额{prefix}100");
-        let mut document = LayoutDocument::new(simple_section(600, 3000));
-        document.append_paragraph(mixed_paragraph(&text));
+        let mut document = LayoutDocument::new(simple_section(720, 3000));
+        document.append_paragraph(mixed_paragraph(&text).with_kinsoku(true));
         let layout = document
             .layout(&table, &cfg)
             .expect("currency prefix layout");
@@ -200,6 +238,19 @@ fn kinsoku_enforces_closing_and_currency_rules_across_spaces() {
                 .iter()
                 .any(|line| line.text.ends_with(prefix)),
             "currency prefix must not end a line"
+        );
+        let mut document = LayoutDocument::new(simple_section(720, 3000));
+        document.append_paragraph(mixed_paragraph(&text).with_kinsoku(false));
+        let layout = document
+            .layout(&table, &cfg)
+            .expect("currency prefix disabled layout");
+        assert_eq!(
+            page_line_texts(&layout, 0),
+            vec![format!("金额{prefix}"), "100".to_string()]
+        );
+        assert!(
+            layout.pages[0].lines[0].text.ends_with(prefix),
+            "without Kinsoku the fitting currency prefix stays on line 1"
         );
     }
 
@@ -399,6 +450,43 @@ fn widow_orphan_keep_lines_and_keep_with_next_control_page_breaks() {
         .expect("unkept boundary layout");
     assert_eq!(option_lines(&layout, 0), vec!["a", "b", "c"]);
     assert_eq!(option_lines(&layout, 1), vec!["d", "e"]);
+}
+
+#[test]
+fn widow_orphan_control_avoids_single_line_continuation_fragments() {
+    let table = metrics();
+    let cfg = config();
+    // Body height 1000 with line heights 300, 300, 300, 300, 300, 500.
+    // Greedy filling would choose 3 / 1 / 2 or 3 / 2 / 1 and strand a single
+    // line, so widow/orphan feasibility requires the legal 2 / 2 / 2 split.
+    let mut document = LayoutDocument::new(simple_section(2000, 1000));
+    document.append_paragraph(LayoutParagraph::new(vec![
+        mixed_run("a\nb\nc\nd\ne\n").with_size_half_points(30),
+        mixed_run("f").with_size_half_points(50),
+    ]));
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("widow fragment layout");
+    assert_eq!(layout.page_count(), 3);
+    assert_eq!(page_line_texts(&layout, 0), vec!["a", "b"]);
+    assert_eq!(page_line_texts(&layout, 1), vec!["c", "d"]);
+    assert_eq!(page_line_texts(&layout, 2), vec!["e", "f"]);
+    let heights: Vec<Vec<i32>> = layout
+        .pages
+        .iter()
+        .map(|page| page.lines.iter().map(|line| line.height_twips).collect())
+        .collect();
+    assert_eq!(
+        heights,
+        vec![vec![300, 300], vec![300, 300], vec![300, 500]]
+    );
+    for page in &layout.pages {
+        assert_eq!(
+            page.lines.len(),
+            2,
+            "no page may hold a single-line continuation fragment"
+        );
+    }
 }
 
 fn option_lines(layout: &setjoin_office_docx::pagination::Layout, page: usize) -> Vec<String> {

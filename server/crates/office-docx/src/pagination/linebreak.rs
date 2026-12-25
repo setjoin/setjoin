@@ -177,14 +177,14 @@ pub(crate) fn line_text(glyphs: &[Glyph], start: usize, end: usize) -> String {
     out
 }
 
-fn boundary_is_kinsoku_safe(glyphs: &[Glyph], end: usize, kinsoku: bool) -> bool {
+fn boundary_is_kinsoku_safe(glyphs: &[Glyph], start: usize, end: usize, kinsoku: bool) -> bool {
     if !kinsoku {
         return true;
     }
     // Spaces hang at the line end or lead the next line, so a break next to
     // them still must not expose opening/closing punctuation at the visible
     // line edge.
-    let ends_safely = glyphs[..end]
+    let ends_safely = glyphs[start..end]
         .iter()
         .rev()
         .find(|glyph| !glyph.is_space)
@@ -230,7 +230,10 @@ pub(crate) fn choose_line_end(
             break;
         }
         max_fitting = end;
-        if end == length || may_break_between(&glyphs[end - 1], &glyphs[end], kinsoku) {
+        if end == length
+            || (may_break_between(&glyphs[end - 1], &glyphs[end], kinsoku)
+                && boundary_is_kinsoku_safe(glyphs, start, end, kinsoku))
+        {
             best_legal = Some(end);
         }
     }
@@ -248,14 +251,14 @@ pub(crate) fn choose_line_end(
         return fitting_end;
     }
     for end in ((start + 1)..=fitting_end).rev() {
-        if boundary_is_kinsoku_safe(glyphs, end, true) {
+        if boundary_is_kinsoku_safe(glyphs, start, end, true) {
             return end;
         }
     }
     // No fitting boundary satisfies Kinsoku. Extend past the line width by the
     // smallest number of glyphs that restores both boundary rules.
     for end in (fitting_end + 1)..=length {
-        if boundary_is_kinsoku_safe(glyphs, end, true) {
+        if boundary_is_kinsoku_safe(glyphs, start, end, true) {
             return end;
         }
     }
@@ -347,6 +350,26 @@ mod tests {
         let closing = glyph(')', 100);
         assert!(!may_break_between(&space, &closing, true));
         assert!(!may_break_between(&space, &closing, false));
+    }
+
+    #[test]
+    fn kinsoku_boundary_checks_skip_spaces_and_ignore_previous_lines() {
+        assert_eq!(
+            wrapped_ranges("合同（ 甲方", 420),
+            vec!["合同".to_string(), "（ 甲方".to_string()]
+        );
+        assert_eq!(
+            wrapped_ranges("金额￥ 100", 500),
+            vec!["金额".to_string(), "￥ 100".to_string()]
+        );
+        assert_eq!(
+            wrapped_ranges("foo ( bar", 500),
+            vec!["foo ".to_string(), "( bar".to_string()]
+        );
+        // A line consisting only of spaces must not inherit the opening
+        // punctuation that ended an earlier line when scanning backwards.
+        let glyphs = vec![glyph('（', 100), glyph(' ', 100), glyph('a', 100)];
+        assert!(boundary_is_kinsoku_safe(&glyphs, 1, 2, true));
     }
 
     #[test]

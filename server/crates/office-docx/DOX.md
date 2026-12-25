@@ -185,8 +185,9 @@ enabled per paragraph (`kinsoku: bool`, default true) and exposed as
 punctuation/brackets such as `（「《【“([{` plus full-width currency prefixes
 `＄￥`). Kinsoku line-start/line-end and ASCII closing/opening rules also apply
 immediately after a space so a break at a space never starts the next line with
-forbidden punctuation. Trailing spaces hang outside
-measured line width; leading spaces count once content follows. `\n` forces a
+forbidden punctuation or strands opening punctuation at the line end. Trailing
+spaces hang outside measured line width; leading spaces count once content
+follows. `\n` forces a
 soft line break, `\t` advances by `LayoutConfig::default_tab_stop_twips`, and
 `\r` is ordinary text unless normalized by the caller. Alignment shifts line
 `x` (center/right) without expanding justified spaces.
@@ -204,9 +205,10 @@ on one page both previous after and current before apply.
 
 **Pagination invariants.** Break opportunities are legal unless: an internal
 break violates `keep_lines_together`; an internal break violates widow/orphan
-control (a split requires at least two lines on each side, so paragraphs of
-three or fewer lines stay together unless taller than a page); or a boundary
-break exits a paragraph whose `keep_with_next` is set. Explicit
+control (each page fragment keeps at least two lines and the remaining
+paragraph stays splittable across later pages without single-line fragments, so
+paragraphs of three or fewer lines stay together unless taller than a page); or
+a boundary break exits a paragraph whose `keep_with_next` is set. Explicit
 `page_break_before` forces a new page with `PageStartCause::PageBreakBefore`
 when not already at page top. Greedy page filling chooses the latest legal
 break that fits the body height; if no legal break exists on an otherwise

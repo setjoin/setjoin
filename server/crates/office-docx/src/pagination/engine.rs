@@ -741,15 +741,64 @@ fn build_paragraph_lines(
     Ok(lines)
 }
 
-fn break_allowed(previous: &LineBox, next: &LineBox) -> bool {
+/// Whether the lines `lines[start..end]` of one paragraph can be placed on
+/// subsequent pages without any page holding a single-line fragment.
+fn paragraph_remainder_is_feasible(
+    lines: &[LineBox],
+    start: usize,
+    end: usize,
+    body_height: i64,
+) -> bool {
+    let count = end.saturating_sub(start);
+    if count < 2 {
+        return false;
+    }
+    let mut reachable = vec![false; count + 1];
+    reachable[0] = true;
+    for offset in 0..count {
+        if !reachable[offset] {
+            continue;
+        }
+        let mut used = 0i64;
+        for index in offset..count {
+            used = used.saturating_add(i64::from(lines[start + index].height_twips));
+            if used > body_height {
+                break;
+            }
+            if index + 1 - offset >= 2 {
+                reachable[index + 1] = true;
+            }
+        }
+    }
+    reachable[count]
+}
+
+fn break_allowed(lines: &[LineBox], cursor: usize, index: usize, body_height: i64) -> bool {
+    let previous = &lines[index];
+    let next = &lines[index + 1];
     if !next.is_first_in_paragraph {
         if next.keep_lines_together {
             return false;
         }
         if next.widow_orphan_control {
-            let lines_before = next.line_index;
+            // Count the fragment of this paragraph already placed on the
+            // current page; cumulative paragraph line count would miss a
+            // single-line continuation fragment.
+            let mut fragment_start = index;
+            while fragment_start > cursor
+                && lines[fragment_start - 1].paragraph_index == previous.paragraph_index
+            {
+                fragment_start -= 1;
+            }
+            let lines_on_page = index + 1 - fragment_start;
             let lines_after = next.paragraph_line_count.saturating_sub(next.line_index);
-            if lines_before < 2 || lines_after < 2 {
+            if lines_on_page < 2 || lines_after < 2 {
+                return false;
+            }
+            let paragraph_end = (index + 1..lines.len())
+                .find(|&candidate| lines[candidate].paragraph_index != previous.paragraph_index)
+                .unwrap_or(lines.len());
+            if !paragraph_remainder_is_feasible(lines, index + 1, paragraph_end, body_height) {
                 return false;
             }
         }
@@ -792,7 +841,7 @@ fn select_page_end(lines: &[LineBox], cursor: usize, body_height: i64) -> usize 
         if next == total {
             return total;
         }
-        if break_allowed(&lines[index], &lines[next]) {
+        if break_allowed(lines, cursor, index, body_height) {
             best_legal = Some(next);
         }
     }
