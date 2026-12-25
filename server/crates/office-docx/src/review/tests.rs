@@ -2810,6 +2810,82 @@ fn large_run_properties_are_shared_and_document_token_cap_fails_closed() {
 }
 
 #[test]
+fn adjacent_runs_with_identical_large_properties_coalesce_quickly() {
+    let overhead = "<w:x w:val=\"\"/>".len();
+    let filler = "A".repeat(super::ooxml::MAX_PROPERTY_XML_BYTES - overhead);
+    let rpr = format!("<w:rPr><w:x w:val=\"{filler}\"/></w:rPr>");
+    let tail = "B".repeat(100_000);
+    let body = format!(
+        "<w:p><w:r>{rpr}<w:t xml:space=\"preserve\">A</w:t></w:r><w:r>{rpr}<w:t xml:space=\"preserve\">{tail}</w:t></w:r></w:p>"
+    );
+    let xml = format!("{DOC_OPEN}{body}</w:body>");
+
+    let started = std::time::Instant::now();
+    let document = parse(&xml, "").expect("adjacent large-property runs parse");
+    let serialized = super::ooxml::serialize_document(&document).expect("serialize");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "adjacent identical large run properties round trip took {elapsed:?}"
+    );
+    assert_eq!(
+        document.raw_paragraph_text(0).expect("text"),
+        format!("A{tail}")
+    );
+    assert_eq!(serialized.matches("<w:r>").count(), 1);
+    assert_eq!(
+        serialized.matches("<w:t xml:space=\"preserve\">").count(),
+        1
+    );
+
+    let shared_properties: std::sync::Arc<str> = {
+        let mut properties = document.paragraphs[0]
+            .tokens
+            .iter()
+            .filter_map(|token| match token {
+                super::model::Token::Char { properties, .. } => Some(properties),
+                _ => None,
+            });
+        let first = properties.next().expect("first char token");
+        assert!(!first.is_empty());
+        for property in properties {
+            assert!(
+                std::sync::Arc::ptr_eq(first, property),
+                "identical run properties across runs must share one Arc"
+            );
+        }
+        std::sync::Arc::clone(first)
+    };
+
+    let reparsed = parse(&serialized, "").expect("reparse coalesced run");
+    assert_eq!(reparsed, document);
+
+    // Force the second run's tokens onto a distinct-but-equal Arc<str> to
+    // exercise SpanContext::emit's content-fallback match directly.
+    let mut split = document;
+    let replacement: std::sync::Arc<str> = std::sync::Arc::from(shared_properties.as_ref());
+    let mut first_token = true;
+    for token in &mut split.paragraphs[0].tokens {
+        if let super::model::Token::Char { properties, .. } = token {
+            if first_token {
+                first_token = false;
+            } else {
+                *properties = std::sync::Arc::clone(&replacement);
+            }
+        }
+    }
+    let started = std::time::Instant::now();
+    let reserialized =
+        super::ooxml::serialize_document(&split).expect("serialize distinct property Arcs");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "distinct-Arc fallback serialization took {elapsed:?}"
+    );
+    assert_eq!(reserialized, serialized);
+}
+
+#[test]
 fn chained_comment_replies_parse_and_serialize_linearly() {
     const REPLY_COUNT: u32 = 1000;
     let mut comments = String::from(

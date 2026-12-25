@@ -700,6 +700,7 @@ struct DocBuilder {
     last_char_token: Option<(usize, usize)>,
     used_annotation_ids: BTreeSet<u32>,
     move_range_start_ids: BTreeSet<u32>,
+    interned_run_properties: BTreeSet<Arc<str>>,
     completed_move_ranges: Vec<CompletedMoveRange>,
 }
 
@@ -1052,7 +1053,15 @@ impl DocBuilder {
                             .chain(active.move_sources.iter())
                             .copied()
                             .collect();
-                        let properties: Arc<str> = Arc::from(run_props);
+                        let properties: Arc<str> = if let Some(existing) =
+                            self.interned_run_properties.get(run_props.as_str())
+                        {
+                            Arc::clone(existing)
+                        } else {
+                            let shared: Arc<str> = Arc::from(run_props);
+                            self.interned_run_properties.insert(Arc::clone(&shared));
+                            shared
+                        };
                         for ch in text.chars() {
                             self.last_char_token = Some((paragraph_index, tokens.len()));
                             tokens.push(Token::Char {
@@ -2332,7 +2341,7 @@ impl SpanContext<'_> {
                         });
                     }
                     let first_formats = formats.clone();
-                    let first_properties = Arc::clone(properties);
+                    let mut current_properties = Arc::clone(properties);
                     let format_change = if let Some(&format_id) = first_formats.iter().next() {
                         let revision = self
                             .revisions
@@ -2359,10 +2368,13 @@ impl SpanContext<'_> {
                                 formats,
                                 properties,
                                 ..
-                            }) if *formats == first_formats
-                                && (Arc::ptr_eq(properties, &first_properties)
-                                    || properties.as_ref() == first_properties.as_ref()) =>
-                            {
+                            }) if *formats == first_formats => {
+                                if !Arc::ptr_eq(properties, &current_properties) {
+                                    if properties.as_ref() != current_properties.as_ref() {
+                                        break;
+                                    }
+                                    current_properties = Arc::clone(properties);
+                                }
                                 text.push(*ch);
                                 index += 1;
                             }
@@ -2378,7 +2390,7 @@ impl SpanContext<'_> {
                         out,
                         &text,
                         active_deleted,
-                        first_properties.as_ref(),
+                        current_properties.as_ref(),
                         format_change,
                     );
                 }
