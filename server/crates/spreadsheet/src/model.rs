@@ -1698,4 +1698,63 @@ mod tests {
             .cell_format(0, empty)
             .is_some_and(|resolved| resolved.bold && resolved.number_format == "0.00%"));
     }
+
+    #[test]
+    fn evaluate_cell_returns_empty_and_literal_without_formula() {
+        let mut workbook = Workbook::with_sheet_name("Data").expect("workbook");
+        assert_eq!(
+            workbook.evaluate_cell(0, addr("A1")).expect("empty"),
+            CellValue::Empty
+        );
+        workbook
+            .set_cell_value(0, addr("B2"), CellValue::Number(42.5))
+            .expect("number");
+        assert_eq!(
+            workbook.evaluate_cell(0, addr("B2")).expect("literal"),
+            CellValue::Number(42.5)
+        );
+    }
+
+    #[test]
+    fn copy_sheet_rewrites_formulas_and_copy_range_clears_and_validates_limits() {
+        let mut workbook = Workbook::with_sheet_name("Src").expect("workbook");
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(10.0))
+            .expect("A1");
+        workbook
+            .set_formula(0, addr("B1"), "=Src!A1+1")
+            .expect("B1 formula");
+        let copy_idx = workbook.copy_sheet(0, Some("Dst")).expect("copy_sheet");
+        assert_eq!(
+            workbook
+                .cell(copy_idx, addr("B1"))
+                .and_then(|c| c.formula.as_deref()),
+            Some("'Dst'!A1+1")
+        );
+
+        // Copy range clearing destination cells and removing empty destination row.
+        workbook
+            .set_cell_value(0, addr("D5"), CellValue::Number(99.0))
+            .expect("D5");
+        workbook
+            .copy_cells(0, addr("C1"), addr("C1"), 0, addr("D5"))
+            .expect("clear dest via empty source");
+        assert!(workbook.cell(0, addr("D5")).is_none());
+
+        // Destination extending past MAX_COLUMN fails with Conflict.
+        let overflow = workbook.copy_cells(0, addr("A1"), addr("B1"), 0, addr("XFD1"));
+        assert!(matches!(overflow, Err(Error::Conflict(_))), "{overflow:?}");
+
+        // Shifted formula growing beyond MAX_FORMULA_CHARS fails with Conflict.
+        let fit_terms = MAX_FORMULA_CHARS / 3;
+        let long_formula = std::iter::repeat_n("A1", fit_terms)
+            .collect::<Vec<_>>()
+            .join("+");
+        assert!(long_formula.len() <= MAX_FORMULA_CHARS);
+        let mut wb2 = Workbook::with_sheet_name("Limit").expect("wb2");
+        wb2.set_formula(0, addr("A1"), &format!("={long_formula}"))
+            .expect("set max-length formula");
+        let err = wb2.copy_cells(0, addr("A1"), addr("A1"), 0, addr("B10"));
+        assert!(matches!(err, Err(Error::Conflict(_))), "{err:?}");
+    }
 }

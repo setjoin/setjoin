@@ -3060,4 +3060,260 @@ mod tests {
             assert_eq!(budget.remaining, 0, "{formula}");
         }
     }
+
+    #[test]
+    fn parser_edge_cases_cover_quotes_exponents_whole_rows_cross_sheet_and_depth() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(4.0))
+            .expect("A1");
+        workbook
+            .set_cell_value(0, addr("A2"), CellValue::Number(6.0))
+            .expect("A2");
+        workbook
+            .set_cell_value(1, addr("B1"), CellValue::Number(9.0))
+            .expect("B1");
+
+        // Unquoted sheet qualifier, escaped quotes, signed scientific notation,
+        // whole-row range, omitted IF argument, cross-sheet range (#REF!).
+        assert_eq!(eval(&workbook, 1, "Sheet1!A1"), CellValue::Number(4.0));
+        assert_eq!(
+            eval(&workbook, 0, "\"a\"\"b\""),
+            CellValue::Text("a\"b".to_owned())
+        );
+        assert_eq!(eval(&workbook, 0, "1e+2+5e-1"), CellValue::Number(100.5));
+        assert_eq!(eval(&workbook, 0, "SUM(1:2)"), CellValue::Number(10.0));
+        assert_eq!(eval(&workbook, 0, "IF(FALSE,1,)"), CellValue::Number(0.0));
+        assert_eq!(
+            eval(&workbook, 0, "SUM(Sheet1!A1:'Quoted Sheet'!B1)"),
+            CellValue::Error(ERR_REF.to_owned())
+        );
+
+        // Unterminated string, exponent without digits, invalid range endpoint,
+        // and formula nesting beyond MAX_FORMULA_DEPTH must fail to parse.
+        assert!(parse_formula("\"unterminated").is_err());
+        assert!(parse_formula("1e+").is_err());
+        assert!(parse_formula("A1:123").is_err());
+        let too_deep = format!(
+            "{}1{}",
+            "(".repeat(MAX_FORMULA_DEPTH + 4),
+            ")".repeat(MAX_FORMULA_DEPTH + 4)
+        );
+        assert!(parse_formula(&too_deep).is_err());
+    }
+
+    #[test]
+    fn value_coercion_comparison_type_rank_and_budget_accounting_edges() {
+        assert!(matches!(
+            Value::from_cell_value(&CellValue::Empty),
+            Value::Empty
+        ));
+        assert_eq!(
+            Value::Range(vec![Value::Number(1.0)]).scalar(),
+            Err(ERR_VALUE.to_owned())
+        );
+
+        for value in [
+            Value::Error(ERR_NA.to_owned()),
+            Value::Range(vec![Value::Number(1.0)]),
+        ] {
+            assert!(value.clone().coerce_number().is_err());
+            assert!(value.clone().coerce_text().is_err());
+            assert!(value.coerce_bool().is_err());
+        }
+        let wrapped = Value::Reference(Box::new(Value::Number(1.0)));
+        assert_eq!(wrapped.clone().coerce_number(), Ok(1.0));
+        assert_eq!(wrapped.clone().coerce_text(), Ok("1".to_owned()));
+        assert_eq!(wrapped.coerce_bool(), Ok(true));
+        assert_eq!(Value::Empty.coerce_text(), Ok(String::new()));
+        assert_eq!(Value::Empty.coerce_bool(), Ok(false));
+        assert_eq!(format_number(0.0), "0");
+        assert_eq!(parse_number_text("   "), None);
+        assert_eq!(parse_number_text("1e9999"), None);
+
+        assert_eq!(
+            compare_values(Value::Empty, Value::Empty),
+            Ok(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_values(Value::Empty, Value::Bool(true)),
+            Ok(Ordering::Less)
+        );
+        assert_eq!(
+            compare_values(Value::Bool(true), Value::Number(1.0)),
+            Ok(Ordering::Greater)
+        );
+        assert!(type_rank(&Value::Error(ERR_NA.to_owned())).is_err());
+        assert!(type_rank(&Value::Range(vec![])).is_err());
+        assert!(type_rank(&Value::Reference(Box::new(Value::Empty))).is_err());
+
+        assert!(value_work_units(&Value::Range(vec![Value::Number(1.0)])) >= 2);
+        assert!(value_work_units(&Value::Reference(Box::new(Value::Empty))) >= 2);
+        assert!(value_cache_bytes(&Value::Error(ERR_NA.to_owned())) > 0);
+        assert_eq!(
+            finalize_value(Value::Number(f64::INFINITY)),
+            CellValue::Error(ERR_NUM.to_owned())
+        );
+        // Nested range/reference rejection in aggregate collectors.
+        let mut state = 0.0;
+        let mut noop = |_state: &mut f64, _value: f64| Ok(());
+        assert!(collect_reference_number(Value::Range(vec![]), &mut state, &mut noop).is_err());
+        let mut numbers = Vec::new();
+        assert!(collect_reference_plain_number(Value::Range(vec![]), &mut numbers).is_err());
+        assert!(collect_plain_numbers(Value::Error(ERR_NA.to_owned()), &mut numbers).is_err());
+        let mut booleans = Vec::new();
+        assert!(collect_reference_boolean(Value::Range(vec![]), &mut booleans).is_err());
+        assert!(count_numbers(Value::Error(ERR_NA.to_owned())).is_err());
+        assert_eq!(count_numbers(Value::Number(3.0)), Ok(1));
+        assert_eq!(count_numbers(Value::Text("nope".to_owned())), Ok(0));
+        assert_eq!(count_numbers(Value::Empty), Ok(0));
+        assert_eq!(count_non_empty(Value::Empty), 0);
+        assert_eq!(count_non_empty(Value::Number(1.0)), 1);
+        assert!(flatten_text(Value::Error(ERR_NA.to_owned())).is_err());
+        assert_eq!(
+            flatten_text(Value::Reference(Box::new(Value::Text("ok".to_owned())))),
+            Ok("ok".to_owned())
+        );
+    }
+
+    #[test]
+    fn operator_error_propagation_missing_sheet_and_unparseable_name_edges() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(1e308))
+            .expect("A1");
+
+        let cases = [
+            ("+A1", CellValue::Number(1e308)),
+            ("+#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("#N/A+1", CellValue::Error(ERR_NA.to_owned())),
+            ("1+#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("A1*10", CellValue::Error(ERR_NUM.to_owned())),
+            ("#N/A^2", CellValue::Error(ERR_NA.to_owned())),
+            ("2^#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("10^400", CellValue::Error(ERR_NUM.to_owned())),
+            ("#N/A&\"x\"", CellValue::Error(ERR_NA.to_owned())),
+            ("\"x\"&#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("#N/A=1", CellValue::Error(ERR_NA.to_owned())),
+            ("Missing!A1", CellValue::Error(ERR_REF.to_owned())),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+
+        // Unparseable defined name and out-of-bounds sheet index fail cleanly.
+        let mut names = ParsedNames::new();
+        names.insert("broken".to_owned(), None);
+        let overlay = ResultOverlay::new();
+        let broken = parse_formula("broken").expect("parse name ref");
+        assert_eq!(
+            evaluate_to_cell_value(&broken, 0, &workbook, &names, &overlay),
+            CellValue::Error(ERR_VALUE.to_owned())
+        );
+        let cell_ref = parse_formula("A1").expect("parse A1");
+        assert_eq!(
+            evaluate_to_cell_value(&cell_ref, 99, &workbook, &names, &overlay),
+            CellValue::Error(ERR_REF.to_owned())
+        );
+    }
+
+    #[test]
+    fn conditional_info_aggregate_logical_math_and_text_function_error_and_range_edges() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(2.0))
+            .expect("A1");
+        workbook
+            .set_cell_value(0, addr("A2"), CellValue::Boolean(true))
+            .expect("A2");
+        workbook
+            .set_cell_value(0, addr("A3"), CellValue::Text("hello".to_owned()))
+            .expect("A3");
+        // A4 left empty.
+        workbook
+            .set_cell_value(0, addr("B1"), CellValue::Number(1e308))
+            .expect("B1");
+        workbook
+            .set_cell_value(0, addr("B2"), CellValue::Number(1e308))
+            .expect("B2");
+        workbook
+            .set_cell_value(0, addr("C1"), CellValue::Error(ERR_NA.to_owned()))
+            .expect("C1");
+
+        let cases = [
+            // Conditional and info edge cases.
+            ("IF()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("IF(FALSE,1,2)", CellValue::Number(2.0)),
+            ("IFERROR()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("IFERROR(5,9)", CellValue::Number(5.0)),
+            ("ISERROR()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ISERROR(A1)", CellValue::Boolean(false)),
+            ("ISBLANK()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ISBLANK(A4)", CellValue::Boolean(true)),
+            ("ISBLANK(A1)", CellValue::Boolean(false)),
+            ("ISBLANK(A1:A2)", CellValue::Error(ERR_VALUE.to_owned())),
+            // Aggregate edge cases.
+            ("SUM(B1,B2)", CellValue::Error(ERR_NUM.to_owned())),
+            ("PRODUCT()", CellValue::Number(0.0)),
+            ("PRODUCT(C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("PRODUCT(B1,2)", CellValue::Error(ERR_NUM.to_owned())),
+            ("AVERAGE(B1,B2)", CellValue::Error(ERR_NUM.to_owned())),
+            ("AVERAGE(C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("COUNT(A1:A4)", CellValue::Number(1.0)),
+            ("COUNT(1,\"2\",\"nope\",TRUE,)", CellValue::Number(3.0)),
+            ("COUNT(C1)", CellValue::Number(0.0)),
+            ("COUNT(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("COUNTA(A1:A4,A1,A4,7)", CellValue::Number(5.0)),
+            // Logical edge cases over scalars and ranges.
+            ("AND()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("OR()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("AND(A1:A4)", CellValue::Boolean(true)),
+            ("OR(A1:A4)", CellValue::Boolean(true)),
+            ("AND(A3,A4)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("AND(C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("AND(A1:A2,C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("NOT()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("NOT(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            // Math edge cases.
+            ("LN(0)", CellValue::Error(ERR_NUM.to_owned())),
+            ("LN(1)", CellValue::Number(0.0)),
+            ("POWER(2)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MOD(1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MOD(#N/A,2)", CellValue::Error(ERR_NA.to_owned())),
+            ("MOD(2,#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("MOD(1,0)", CellValue::Error(ERR_DIV0.to_owned())),
+            ("MOD(1e308,1e-308)", CellValue::Error(ERR_NUM.to_owned())),
+            ("ROUND(1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ROUND(#N/A,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("ROUND(1,#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("ROUND(1,20)", CellValue::Error(ERR_NUM.to_owned())),
+            ("ROUND(1e308,10)", CellValue::Error(ERR_NUM.to_owned())),
+            // Text and arity edge cases.
+            ("CONCAT(A1:A3)", CellValue::Text("2TRUEhello".to_owned())),
+            ("CONCAT(A1:A2,C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("CONCAT(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("LEN()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("LEN(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("LOWER()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("LOWER(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("TRIM(\"  a   b  \")", CellValue::Text("a b".to_owned())),
+            ("LEFT(\"abc\")", CellValue::Error(ERR_VALUE.to_owned())),
+            ("LEFT(#N/A,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("LEFT(\"abc\",#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("LEFT(\"abc\",-1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MID(\"abc\",1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MID(#N/A,1,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("MID(\"abc\",#N/A,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("MID(\"abc\",1,#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("MID(\"abc\",0,1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MID(\"abc\",1,-1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("VALUE()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("TRUE(1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ABS()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ABS(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+    }
 }

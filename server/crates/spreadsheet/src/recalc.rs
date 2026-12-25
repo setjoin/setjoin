@@ -1777,4 +1777,94 @@ mod tests {
         assert!(!workbook.calc.dirty_all);
         assert!(workbook.drop_caches_on_save);
     }
+
+    #[test]
+    fn dirty_sheet_remap_and_grid_edit_transform_cover_all_branches() {
+        let mut state = CalcState::default();
+        state.dirty_cells.insert((0, addr("A1")));
+        state.dirty_cells.insert((1, addr("B2")));
+        state.dirty_cells.insert((3, addr("C3")));
+
+        // No-op move leaves dirty cells unchanged.
+        let before = state.dirty_cells.clone();
+        remap_dirty_sheet_indices_for_move(&mut state, 1, 1);
+        assert_eq!(state.dirty_cells, before);
+
+        // Moving sheet 2 before sheet 1 shifts sheet 1 right while sheet 0 and 3 stay put.
+        remap_dirty_sheet_indices_for_move(&mut state, 2, 1);
+        assert!(state.dirty_cells.contains(&(0, addr("A1"))));
+        assert!(state.dirty_cells.contains(&(2, addr("B2"))));
+        assert!(state.dirty_cells.contains(&(3, addr("C3"))));
+
+        // DeleteColumns shifts columns strictly to the right of the deleted range.
+        state.dirty_cells.clear();
+        state.dirty_cells.insert((0, addr("E1")));
+        transform_dirty_for_grid_edit(&mut state, 0, GridEdit::DeleteColumns { at: 2, count: 2 });
+        assert_eq!(state.dirty_cells, BTreeSet::from([(0, addr("C1"))]));
+
+        // Once dirty_all is set, grid edits are a no-op.
+        state.dirty_all = true;
+        transform_dirty_for_grid_edit(&mut state, 0, GridEdit::DeleteColumns { at: 1, count: 1 });
+        assert!(state.dirty_all);
+
+        // Region intersection returns false for edits targeting a different sheet.
+        let region = Region {
+            sheet: 0,
+            row_start: 1,
+            row_end: 5,
+            column_start: 1,
+            column_end: 5,
+        };
+        assert!(!region.intersects_grid_edit(1, GridEdit::InsertRows { at: 2, count: 1 }));
+    }
+
+    #[test]
+    fn name_interner_enforces_byte_budget() {
+        let mut interner = NameInterner::new();
+        let mut collector = Collector::new();
+        let huge = "x".repeat(MAX_NAME_CACHE_BYTES + 1);
+        let error = interner
+            .intern(&huge, &mut collector)
+            .expect_err("interner must reject names exceeding MAX_NAME_CACHE_BYTES");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        assert!(error.to_string().contains("name interner"), "{error}");
+    }
+
+    #[test]
+    fn recalculate_handles_cyclic_defined_names_duplicate_edges_and_undefined_names() {
+        let mut workbook = Workbook::with_sheet_name("Names").expect("workbook");
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(5.0))
+            .expect("A1");
+        workbook
+            .set_formula(0, addr("B1"), "=A1+A1")
+            .expect("duplicate dep edge");
+        workbook
+            .set_formula(0, addr("C1"), "=LoopA")
+            .expect("cyclic name ref");
+        workbook
+            .set_formula(0, addr("D1"), "=MissingName")
+            .expect("undefined name ref");
+        workbook.set_defined_name("LoopA", "=LoopB").expect("LoopA");
+        workbook.set_defined_name("LoopB", "=LoopA").expect("LoopB");
+
+        let report = recalculate(&mut workbook, RecalcMode::Full).expect("recalc");
+        assert_eq!(report.recalculated, 3);
+        assert_eq!(
+            workbook.cell(0, addr("B1")).and_then(|c| c.cached.clone()),
+            Some(CellValue::Number(10.0))
+        );
+        assert_eq!(
+            workbook.cell(0, addr("C1")).and_then(|c| c.cached.clone()),
+            Some(CellValue::Error("#VALUE!".to_owned()))
+        );
+        assert!(report.cycle_cells.contains(&CellLocation {
+            sheet_index: 0,
+            address: addr("C1"),
+        }));
+        assert_eq!(
+            workbook.cell(0, addr("D1")).and_then(|c| c.cached.clone()),
+            Some(CellValue::Error("#NAME?".to_owned()))
+        );
+    }
 }

@@ -340,4 +340,50 @@ mod tests {
             assert!(error.to_string().contains(expected), "{formula:?}: {error}");
         }
     }
+
+    #[test]
+    fn parse_and_serialize_handle_whitespace_multiple_roots_namespaced_attrs_and_xml_safety() {
+        assert_eq!(
+            parse_defined_names(Some("   \n\t  ")).expect("whitespace fragment"),
+            Vec::new()
+        );
+        for raw in [
+            "<!-- comment only -->",
+            "<definedNames/><definedNames/>",
+            "<definedNames xmlns:x=\"urn:test\"><definedName name=\"a\" x:b=\"1\">A1</definedName></definedNames>",
+        ] {
+            assert!(
+                parse_defined_names(Some(raw)).is_err(),
+                "{raw:?} must be rejected"
+            );
+        }
+
+        // Duplicate name attributes are deduplicated, and missing name attr is synthesized.
+        let entries = vec![
+            DefinedNameEntry {
+                name: "Dup".to_owned(),
+                formula: "A1".to_owned(),
+                attrs: vec![
+                    ("name".to_owned(), "Dup".to_owned()),
+                    ("name".to_owned(), "Shadow".to_owned()),
+                ],
+            },
+            DefinedNameEntry {
+                name: "Synth".to_owned(),
+                formula: "B2".to_owned(),
+                attrs: vec![("hidden".to_owned(), "1".to_owned())],
+            },
+        ];
+        let xml = serialize_defined_names(&entries).expect("serialized");
+        assert!(xml.contains("name=\"Dup\""), "{xml}");
+        assert!(!xml.contains("Shadow"), "{xml}");
+        assert!(xml.contains("hidden=\"1\" name=\"Synth\""), "{xml}");
+
+        // XML-unsafe control characters are rejected in both names and formulas.
+        let sheets = vec!["Sheet1".to_owned()];
+        assert!(validate_defined_name("Bad\u{0007}Name").is_err());
+        let err = validate_defined_name_formula("=\"bad\u{0007}text\"", &sheets)
+            .expect_err("unsafe formula");
+        assert!(err.is_unsupported(), "{err:?}");
+    }
 }

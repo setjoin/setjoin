@@ -1666,4 +1666,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn copy_shift_handles_mixed_range_endpoints_and_whole_range_spill_or_zero_axis() {
+        assert_eq!(
+            shift_formula_references("SUM(A1:B$2)+SUM($A$1:B2)", 2, 3),
+            Ok("SUM(D3:E$2)+SUM($A$1:E4)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A:A)+SUM(1:1)", 2, 0),
+            Ok("SUM(A:A)+SUM(3:3)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A:A)+SUM(1:1)", 0, 2),
+            Ok("SUM(C:C)+SUM(1:1)".to_owned())
+        );
+        for formula in ["SUM(A:A#)", "SUM(1:1#)"] {
+            let error = shift_formula_references(formula, 1, 1)
+                .expect_err("spill operator on whole range must be refused");
+            assert!(error.is_unsupported(), "{formula:?}: {error:?}");
+        }
+    }
 }
