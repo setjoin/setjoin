@@ -2911,6 +2911,107 @@ fn adjacent_comments_added_right_to_left_stay_disjoint_after_move() {
 }
 
 #[test]
+fn moving_text_past_collapsed_nested_comment_stays_outside_both_threads() {
+    let mut document = ReviewDocument::from_text("abc").expect("document");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "outer", 0, 0, 2)
+        .expect("outer comment");
+    document
+        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "inner", 0, 0, 1)
+        .expect("inner comment");
+    document
+        .track_deletion(0, 0, 1, alice(3, "2026-12-23T09:02:00Z"))
+        .expect("delete a");
+    document.accept_revision(3).expect("accept deletion");
+    assert_eq!(document.raw_text(), "bc");
+    assert_eq!(document.comment_anchor_text(1).expect("outer anchor"), "b");
+    assert_eq!(
+        document
+            .comment_anchor_text(2)
+            .expect("inner collapsed anchor"),
+        ""
+    );
+
+    document
+        .track_move(0, 1, 2, 0, 0, alice(4, "2026-12-23T09:03:00Z"))
+        .expect("move c before b");
+    let mut accepted = document.clone();
+    accepted.accept_revision(4).expect("accept move");
+    accepted.validate().expect("valid document");
+    assert_eq!(accepted.raw_text(), "cb");
+    assert_eq!(accepted.comment_anchor_text(1).expect("outer anchor"), "b");
+    assert_eq!(
+        accepted
+            .comment_anchor_text(2)
+            .expect("inner collapsed anchor"),
+        ""
+    );
+    assert_eq!(
+        accepted.comment_anchor(1).expect("outer anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 1,
+            end: 2
+        }
+    );
+    assert_eq!(
+        accepted.comment_anchor(2).expect("inner anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 1,
+            end: 1
+        }
+    );
+    let fragments = accepted.to_ooxml_fragments().expect("serialize accepted");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse accepted");
+    assert_eq!(reparsed.comment_anchor_text(1).expect("outer anchor"), "b");
+    assert_eq!(reparsed.comment_anchor_text(2).expect("inner anchor"), "");
+}
+
+#[test]
+fn moving_text_at_adjacent_comment_boundary_stays_outside_both_comments() {
+    let mut document = ReviewDocument::from_text("abc").expect("document");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "a", 0, 0, 1)
+        .expect("comment on a");
+    document
+        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "b", 0, 1, 2)
+        .expect("comment on b");
+    assert_eq!(document.comment_anchor_text(1).expect("a anchor"), "a");
+    assert_eq!(document.comment_anchor_text(2).expect("b anchor"), "b");
+
+    document
+        .track_move(0, 2, 3, 0, 1, alice(3, "2026-12-23T09:02:00Z"))
+        .expect("move c before b");
+    let mut accepted = document.clone();
+    accepted.accept_revision(3).expect("accept move");
+    accepted.validate().expect("valid document");
+    assert_eq!(accepted.raw_text(), "acb");
+    assert_eq!(accepted.comment_anchor_text(1).expect("a anchor"), "a");
+    assert_eq!(accepted.comment_anchor_text(2).expect("b anchor"), "b");
+    assert_eq!(
+        accepted.comment_anchor(1).expect("a anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 1
+        }
+    );
+    assert_eq!(
+        accepted.comment_anchor(2).expect("b anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 2,
+            end: 3
+        }
+    );
+    let fragments = accepted.to_ooxml_fragments().expect("serialize accepted");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse accepted");
+    assert_eq!(reparsed.comment_anchor_text(1).expect("a anchor"), "a");
+    assert_eq!(reparsed.comment_anchor_text(2).expect("b anchor"), "b");
+}
+
+#[test]
 fn move_from_uses_w_t_not_del_text_and_roundtrips() {
     let crafted = "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>";
     let parsed = parse(crafted, "").expect("parse moveFrom with w:t");

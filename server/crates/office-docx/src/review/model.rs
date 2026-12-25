@@ -790,23 +790,13 @@ impl ReviewDocument {
                     count: self.paragraphs.len(),
                 });
             };
-            let mut insert_index = boundary_token_index(&destination.tokens, destination_index)
-                .ok_or(ReviewError::PositionOutOfRange {
+            let insert_index = boundary_token_index(&destination.tokens, destination_index).ok_or(
+                ReviewError::PositionOutOfRange {
                     paragraph: destination_paragraph,
                     index: destination_index,
                     count: destination_char_count,
-                })?;
-            // Inserting moved content at a position anchored by a comment range
-            // start must stay outside that comment's range so accepting the
-            // move cannot expand an unrelated comment anchor.
-            while insert_index > 0
-                && matches!(
-                    destination.tokens.get(insert_index - 1),
-                    Some(Token::CommentStart(_))
-                )
-            {
-                insert_index -= 1;
-            }
+                },
+            )?;
             let destination_tokens: Vec<Token> = moved
                 .into_iter()
                 .map(|(ch, properties)| Token::Char {
@@ -817,9 +807,14 @@ impl ReviewDocument {
                     properties,
                 })
                 .collect();
-            destination
-                .tokens
-                .splice(insert_index..insert_index, destination_tokens);
+            // Moved content must sit outside every comment that starts or ends
+            // at this boundary so accepting the move cannot expand an unrelated
+            // comment anchor (including collapsed nested ranges).
+            insert_tokens_outside_comment_markers(
+                &mut destination.tokens,
+                insert_index,
+                destination_tokens,
+            );
         }
         self.revisions
             .insert(id, Revision::new_move(attribution, name));
@@ -2169,6 +2164,46 @@ fn boundary_token_index(tokens: &[Token], char_offset: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn is_comment_marker(token: &Token) -> bool {
+    matches!(token, Token::CommentStart(_) | Token::CommentEnd(_))
+}
+
+fn insert_tokens_outside_comment_markers(
+    tokens: &mut Vec<Token>,
+    insert_index: usize,
+    new_tokens: Vec<Token>,
+) {
+    let mut run_start = insert_index.min(tokens.len());
+    while run_start > 0 && is_comment_marker(&tokens[run_start - 1]) {
+        run_start -= 1;
+    }
+    let mut run_end = insert_index.min(tokens.len());
+    while run_end < tokens.len() && is_comment_marker(&tokens[run_end]) {
+        run_end += 1;
+    }
+    let starts_in_run: BTreeSet<CommentId> = tokens[run_start..run_end]
+        .iter()
+        .filter_map(|token| match token {
+            Token::CommentStart(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for token in &tokens[run_start..run_end] {
+        match token {
+            Token::CommentEnd(id) if !starts_in_run.contains(id) => before.push(token.clone()),
+            Token::CommentStart(_) | Token::CommentEnd(_) => after.push(token.clone()),
+            Token::Char { .. } => {}
+        }
+    }
+    let mut replacement = Vec::with_capacity(before.len() + new_tokens.len() + after.len());
+    replacement.extend(before);
+    replacement.extend(new_tokens);
+    replacement.extend(after);
+    tokens.splice(run_start..run_end, replacement);
 }
 
 fn comment_start_offset(tokens: &[Token], comment_id: CommentId) -> Option<usize> {
