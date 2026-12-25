@@ -1153,7 +1153,13 @@ fn parse_worksheet_dom(
         }
         rows.push(SheetRow { row_index, cells });
     }
-    apply_formula_ranges(&mut rows, &formula_ranges, context.limits)?;
+    let limits = context.limits;
+    apply_formula_ranges(
+        &mut rows,
+        &formula_ranges,
+        limits,
+        &mut context.materialized,
+    )?;
     Ok(rows)
 }
 
@@ -1309,6 +1315,7 @@ fn apply_formula_ranges(
     rows: &mut [SheetRow],
     ranges: &[FormulaRange],
     limits: &TableLimits,
+    materialized: &mut MaterializedBudget,
 ) -> Result<(), MailMergeError> {
     if ranges.is_empty() {
         return Ok(());
@@ -1319,19 +1326,16 @@ fn apply_formula_ranges(
         .saturating_mul(limits.max_columns);
     let mut work = 0usize;
     for range in ranges {
+        let reason = format!(
+            "cell is covered by formula range {} anchored at {}; result requires confirmation",
+            range.reference, range.anchor_ref
+        );
         let start_index = rows.partition_point(|row| row.row_index < range.start_row);
         for row in rows[start_index..].iter_mut() {
             if row.row_index > range.end_row {
                 break;
             }
-            work = work.saturating_add(1);
-            if work > max_work {
-                return Err(MailMergeError::InvalidXlsx(format!(
-                    "formula range {} anchored at {} exceeds range work budget",
-                    range.reference, range.anchor_ref
-                )));
-            }
-            for (_, cell) in row.cells.range_mut(range.start_col..=range.end_col) {
+            for column in range.start_col..=range.end_col {
                 work = work.saturating_add(1);
                 if work > max_work {
                     return Err(MailMergeError::InvalidXlsx(format!(
@@ -1339,28 +1343,44 @@ fn apply_formula_ranges(
                         range.reference, range.anchor_ref
                     )));
                 }
-                if !matches!(cell.formula, FormulaStatus::Literal) {
-                    continue;
-                }
-                let reason = format!(
-                    "cell is covered by formula range {} anchored at {}; result requires confirmation",
-                    range.reference, range.anchor_ref
-                );
-                match &cell.value {
-                    CellValue::Error(code) => {
-                        let code = code.clone();
-                        cell.value = CellValue::Empty;
-                        cell.formula = FormulaStatus::FormulaError {
-                            formula: range.formula.clone(),
-                            code,
-                        };
+                match row.cells.entry(column) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let bytes = range.formula.len().saturating_add(reason.len());
+                        materialized.charge(bytes)?;
+                        entry.insert(Cell {
+                            value: CellValue::Empty,
+                            formula: FormulaStatus::UnconfirmedFormula {
+                                formula: range.formula.clone(),
+                                reason: reason.clone(),
+                            },
+                        });
                     }
-                    _ => {
-                        cell.value = CellValue::Empty;
-                        cell.formula = FormulaStatus::UnconfirmedFormula {
-                            formula: range.formula.clone(),
-                            reason,
-                        };
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        let cell = entry.get_mut();
+                        if !matches!(cell.formula, FormulaStatus::Literal) {
+                            continue;
+                        }
+                        match &cell.value {
+                            CellValue::Error(code) => {
+                                let bytes = range.formula.len().saturating_add(code.len());
+                                materialized.charge(bytes)?;
+                                let code = code.clone();
+                                cell.value = CellValue::Empty;
+                                cell.formula = FormulaStatus::FormulaError {
+                                    formula: range.formula.clone(),
+                                    code,
+                                };
+                            }
+                            _ => {
+                                let bytes = range.formula.len().saturating_add(reason.len());
+                                materialized.charge(bytes)?;
+                                cell.value = CellValue::Empty;
+                                cell.formula = FormulaStatus::UnconfirmedFormula {
+                                    formula: range.formula.clone(),
+                                    reason: reason.clone(),
+                                };
+                            }
+                        }
                     }
                 }
             }

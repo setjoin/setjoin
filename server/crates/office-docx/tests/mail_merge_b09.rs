@@ -2033,6 +2033,109 @@ fn xlsx_array_formula_ref_range_marks_non_anchor_cells_as_formula_derived() {
 }
 
 #[test]
+fn xlsx_formula_range_propagation_is_bounded_by_materialized_budget() {
+    let formula = "A".repeat(30 * 1024);
+    let mut rows = vec![row_xml(
+        1,
+        &[inline_cell("A1", "email"), inline_cell("B1", "amount")],
+    )];
+    for row_index in 2..=11 {
+        let mut cells = Vec::with_capacity(256);
+        if row_index == 2 {
+            cells.push(format!(
+                "<c r=\"A2\"><f t=\"array\" ref=\"A2:IV11\">{formula}</f></c>"
+            ));
+            cells.extend(vec!["<c/>".to_string(); 255]);
+        } else {
+            cells.extend(vec!["<c/>".to_string(); 256]);
+        }
+        rows.push(row_xml(row_index, &cells));
+    }
+    let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, None);
+    let error = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+        .expect_err("formula range propagation must exhaust the materialized budget");
+    assert_eq!(error.code(), "materialized_too_large");
+    assert!(matches!(
+        error,
+        MailMergeError::MaterializedTooLarge { bytes, limit }
+            if bytes > limit && limit == TableLimits::default().max_materialized_bytes
+    ));
+}
+
+#[test]
+fn xlsx_sparse_formula_range_cells_are_unconfirmed_and_block_output() {
+    let mapping = MergeMapping::new(
+        "{{email}} {{first}} {{second}}",
+        "email",
+        vec![
+            FieldMapping::new("email", "email", true),
+            FieldMapping::new("first", "first", true),
+            FieldMapping::new("second", "second", true),
+        ],
+    )
+    .expect("valid mapping");
+    for kind in ["array", "shared"] {
+        let si = if kind == "shared" { " si=\"0\"" } else { "" };
+        let rows = [
+            row_xml(
+                1,
+                &[
+                    inline_cell("A1", "anchor"),
+                    inline_cell("B1", "first"),
+                    inline_cell("C1", "second"),
+                    inline_cell("D1", "email"),
+                ],
+            ),
+            row_xml(
+                2,
+                &[
+                    format!(
+                        "<c r=\"A2\"><f t=\"{kind}\" ref=\"A2:C2\"{si}>SUM(1,2)</f><v>3</v></c>"
+                    ),
+                    inline_cell("D2", "alice@example.com"),
+                ],
+            ),
+        ];
+        let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+        let bytes = make_xlsx(false, false, &sheets, None, None);
+        let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect("parse sparse formula range");
+        assert_eq!(table.headers, ["anchor", "first", "second", "email"]);
+        for column in [1usize, 2] {
+            let cell = &table.rows[0].cells[column];
+            assert!(
+                matches!(
+                    &cell.formula,
+                    FormulaStatus::UnconfirmedFormula { formula, reason }
+                        if formula == "SUM(1,2)" && reason.contains("formula range")
+                ),
+                "{kind} sparse column {column} must be an unconfirmed formula, got {:?}",
+                cell.formula
+            );
+            assert_ne!(cell.formula.label(), "literal");
+            assert_eq!(cell.value, CellValue::Empty);
+        }
+        let outcomes = mapping.preview_batch(&table);
+        assert!(matches!(
+            &outcomes[0],
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    RowDiagnostic::UnconfirmedFormula { column, .. } if column == "first"
+                ))
+                && diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    RowDiagnostic::UnconfirmedFormula { column, .. } if column == "second"
+                ))
+        ));
+        assert!(mapping.render_valid_records(&table).is_empty());
+        let record = mapping.preview_record(&table, &table.rows[0]);
+        assert!(matches!(record, PreviewOutcome::Blocked { row: 2, .. }));
+    }
+}
+
+#[test]
 fn data_version_is_sha256_provenance_of_exact_input_bytes() {
     assert_eq!(
         DataVersion::from_bytes(b"abc").as_str(),
