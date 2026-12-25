@@ -52,13 +52,13 @@ pub(crate) fn sheet_names_equal(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
 }
 
-fn is_unquoted_sheet_char(character: char) -> bool {
+pub(crate) fn is_unquoted_sheet_char(character: char) -> bool {
     character.is_alphanumeric()
         || matches!(character, '_' | '.' | '\\')
         || (!character.is_ascii() && !character.is_whitespace())
 }
 
-fn skip_double_quoted(formula: &str, start: usize) -> Result<usize> {
+pub(crate) fn skip_double_quoted(formula: &str, start: usize) -> Result<usize> {
     let mut index = start + 1;
     while index < formula.len() {
         let character = formula[index..]
@@ -79,7 +79,7 @@ fn skip_double_quoted(formula: &str, start: usize) -> Result<usize> {
     ))
 }
 
-fn match_error_literal(formula: &str) -> Option<usize> {
+pub(crate) fn match_error_literal(formula: &str) -> Option<usize> {
     // Longest match first so `#N/A` cannot shadow a longer literal.
     let mut candidates: Vec<&str> = ERROR_LITERALS.to_vec();
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.len()));
@@ -270,17 +270,17 @@ pub fn rewrite_sheet_references(formula: &str, from: &str, to: &str) -> Result<(
 
 /// One parsed A1 cell reference token, with its `$` anchors.
 #[derive(Clone, Copy, Debug)]
-struct CellRefToken {
-    start: usize,
-    end: usize,
-    abs_column: bool,
-    column: u32,
-    abs_row: bool,
-    row: u32,
+pub(crate) struct CellRefToken {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) abs_column: bool,
+    pub(crate) column: u32,
+    pub(crate) abs_row: bool,
+    pub(crate) row: u32,
 }
 
 impl CellRefToken {
-    fn render(&self, column: u32, row: u32) -> String {
+    pub(crate) fn render(&self, column: u32, row: u32) -> String {
         let mut out = String::with_capacity(12);
         if self.abs_column {
             out.push('$');
@@ -296,15 +296,15 @@ impl CellRefToken {
 
 /// One parsed whole-row (`2:4`) or whole-column (`B:D`) reference token.
 #[derive(Clone, Copy, Debug)]
-struct WholeRangeToken {
-    start: usize,
+pub(crate) struct WholeRangeToken {
+    pub(crate) start: usize,
     /// Byte offset of the `:` separating the two endpoints.
-    first_end: usize,
-    end: usize,
-    abs_start: bool,
-    abs_end: bool,
-    start_value: u32,
-    end_value: u32,
+    pub(crate) first_end: usize,
+    pub(crate) end: usize,
+    pub(crate) abs_start: bool,
+    pub(crate) abs_end: bool,
+    pub(crate) start_value: u32,
+    pub(crate) end_value: u32,
 }
 
 /// A sheet qualifier decoded from a quoted or unquoted token, plus the byte
@@ -314,7 +314,7 @@ struct Qualifier {
     start: usize,
 }
 
-fn render_column(mut column: u32) -> String {
+pub(crate) fn render_column(mut column: u32) -> String {
     let mut letters = Vec::new();
     while column > 0 {
         let remainder = (column - 1) % 26;
@@ -325,7 +325,7 @@ fn render_column(mut column: u32) -> String {
     letters.into_iter().collect()
 }
 
-fn render_whole(abs: bool, value: u32, rows: bool) -> String {
+pub(crate) fn render_whole(abs: bool, value: u32, rows: bool) -> String {
     let mut out = String::new();
     if abs {
         out.push('$');
@@ -338,11 +338,11 @@ fn render_whole(abs: bool, value: u32, rows: bool) -> String {
     out
 }
 
-fn is_identifier_continue(character: char) -> bool {
+pub(crate) fn is_identifier_continue(character: char) -> bool {
     is_unquoted_sheet_char(character) || character == '$'
 }
 
-fn column_from_letters(letters: &str) -> Option<u32> {
+pub(crate) fn column_from_letters(letters: &str) -> Option<u32> {
     if letters.is_empty()
         || letters.len() > 3
         || !letters.bytes().all(|byte| byte.is_ascii_alphabetic())
@@ -358,7 +358,7 @@ fn column_from_letters(letters: &str) -> Option<u32> {
     (column <= CellAddr::MAX_COLUMN).then_some(column)
 }
 
-fn parse_cell_ref_at(formula: &str, pos: usize) -> Option<CellRefToken> {
+pub(crate) fn parse_cell_ref_at(formula: &str, pos: usize) -> Option<CellRefToken> {
     let bytes = formula.as_bytes();
     let mut index = pos;
     let abs_column = bytes.get(index) == Some(&b'$');
@@ -408,7 +408,7 @@ fn whole_range_boundary_ok(formula: &str, end: usize) -> bool {
     }
 }
 
-fn parse_whole_row_range(formula: &str, pos: usize) -> Option<WholeRangeToken> {
+pub(crate) fn parse_whole_row_range(formula: &str, pos: usize) -> Option<WholeRangeToken> {
     let bytes = formula.as_bytes();
     let mut index = pos;
     let abs_start = bytes.get(index) == Some(&b'$');
@@ -459,7 +459,7 @@ fn parse_whole_row_range(formula: &str, pos: usize) -> Option<WholeRangeToken> {
     })
 }
 
-fn parse_whole_column_range(formula: &str, pos: usize) -> Option<WholeRangeToken> {
+pub(crate) fn parse_whole_column_range(formula: &str, pos: usize) -> Option<WholeRangeToken> {
     let bytes = formula.as_bytes();
     let mut index = pos;
     let abs_start = bytes.get(index) == Some(&b'$');
@@ -499,7 +499,7 @@ fn parse_whole_column_range(formula: &str, pos: usize) -> Option<WholeRangeToken
     })
 }
 
-fn identifier_run_end(formula: &str, start: usize) -> usize {
+pub(crate) fn identifier_run_end(formula: &str, start: usize) -> usize {
     let mut index = start;
     while let Some(character) = formula[index..].chars().next() {
         if is_unquoted_sheet_char(character) {
@@ -513,7 +513,7 @@ fn identifier_run_end(formula: &str, start: usize) -> usize {
 
 /// True for an R1C1-shaped identifier (`R1C1`). Excel stores formulas in A1
 /// notation in this profile; translating such a token is not attempted.
-fn is_r1c1_reference(text: &str) -> bool {
+pub(crate) fn is_r1c1_reference(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() < 4 || !matches!(bytes[0], b'R' | b'r') {
         return false;
@@ -534,7 +534,7 @@ fn is_r1c1_reference(text: &str) -> bool {
     index > column_start && index == bytes.len()
 }
 
-fn parse_quoted_qualifier(formula: &str, quote_start: usize) -> Result<(String, usize)> {
+pub(crate) fn parse_quoted_qualifier(formula: &str, quote_start: usize) -> Result<(String, usize)> {
     let mut index = quote_start + 1;
     let mut name = String::new();
     let mut closed = false;
@@ -566,7 +566,10 @@ fn parse_quoted_qualifier(formula: &str, quote_start: usize) -> Result<(String, 
 }
 
 /// Parse an optional sheet qualifier immediately after a range colon.
-fn parse_qualifier_after_colon(formula: &str, pos: usize) -> Result<(Option<String>, usize)> {
+pub(crate) fn parse_qualifier_after_colon(
+    formula: &str,
+    pos: usize,
+) -> Result<(Option<String>, usize)> {
     let Some(first) = formula[pos..].chars().next() else {
         return Ok((None, pos));
     };
@@ -587,7 +590,7 @@ fn parse_qualifier_after_colon(formula: &str, pos: usize) -> Result<(Option<Stri
 
 /// Consume a numeric literal so exponents such as `1E5` are not mistaken for
 /// the cell reference `E5`.
-fn skip_number(formula: &str, start: usize) -> usize {
+pub(crate) fn skip_number(formula: &str, start: usize) -> usize {
     let bytes = formula.as_bytes();
     let mut index = start;
     if bytes.get(index) == Some(&b'.') {
@@ -897,6 +900,274 @@ impl<'a> Translation<'a> {
         }
         if changed {
             self.changed_groups += 1;
+        }
+        Ok(Some(range.end))
+    }
+}
+
+/// Rewrite relative references in a formula by a row/column offset, as a
+/// copy-paste or fill operation would.
+///
+/// `$`-anchored row/column components stay fixed while relative components
+/// move by the offset. A reference or range endpoint that leaves the worksheet
+/// grid becomes `#REF!` (replacing the whole qualified token). Sheet qualifiers
+/// and `$` anchors are preserved; string/error literals, function names and
+/// defined-name identifiers keep their bytes. Dynamic-array spill references
+/// (`A1#`), R1C1-shaped identifiers and ranges whose endpoints name different
+/// sheets are outside the profile and return `Error::Unsupported`.
+pub fn shift_formula_references(
+    formula: &str,
+    row_offset: i64,
+    column_offset: i64,
+) -> Result<String> {
+    let _ = scan_sheet_references(formula)?;
+    let mut shift = CopyShift {
+        formula,
+        row_offset,
+        column_offset,
+        edits: Vec::new(),
+    };
+    let mut index = 0usize;
+    while index < formula.len() {
+        let character = formula[index..]
+            .chars()
+            .next()
+            .ok_or_else(|| Error::Invalid("formula text ended unexpectedly".to_owned()))?;
+        match character {
+            '"' => {
+                index = skip_double_quoted(formula, index)?;
+            }
+            '\'' => {
+                let (name, after) = parse_quoted_qualifier(formula, index)?;
+                let consumed = shift.rewrite_at(after, Some(Qualifier { name, start: index }))?;
+                index = consumed.unwrap_or(after);
+            }
+            '#' => {
+                if let Some(length) = match_error_literal(&formula[index..]) {
+                    index += length;
+                } else {
+                    index += 1;
+                }
+            }
+            '[' | ']' => {
+                return Err(Error::Unsupported(
+                    "external workbook and structured references are not supported".to_owned(),
+                ));
+            }
+            _ if character == '$' => {
+                let consumed = shift.rewrite_at(index, None)?;
+                index = consumed.unwrap_or(index + 1);
+            }
+            _ if is_unquoted_sheet_char(character) => {
+                let run_end = identifier_run_end(formula, index);
+                if formula.as_bytes().get(run_end) == Some(&b'!') {
+                    let name = formula[index..run_end].to_owned();
+                    let after = run_end + 1;
+                    let consumed =
+                        shift.rewrite_at(after, Some(Qualifier { name, start: index }))?;
+                    index = consumed.unwrap_or(after);
+                } else if character.is_ascii_digit() || character == '.' {
+                    let consumed = shift.rewrite_at(index, None)?;
+                    index = consumed.unwrap_or_else(|| skip_number(formula, index));
+                } else {
+                    match shift.rewrite_at(index, None)? {
+                        Some(end) => index = end,
+                        None => {
+                            let run = &formula[index..run_end];
+                            if is_r1c1_reference(run) {
+                                return Err(Error::Unsupported(format!(
+                                    "R1C1-style reference {run:?} is not supported for \
+                                     formula copy offsets"
+                                )));
+                            }
+                            index = run_end;
+                        }
+                    }
+                }
+            }
+            _ => {
+                index += character.len_utf8();
+            }
+        }
+    }
+    let mut result = formula.to_owned();
+    for (span, replacement) in shift.edits.into_iter().rev() {
+        result.replace_range(span, &replacement);
+    }
+    Ok(result)
+}
+
+struct CopyShift<'a> {
+    formula: &'a str,
+    row_offset: i64,
+    column_offset: i64,
+    edits: Vec<(Range<usize>, String)>,
+}
+
+impl<'a> CopyShift<'a> {
+    fn shifted(value: u32, offset: i64, limit: u32) -> Option<u32> {
+        let shifted = i64::from(value).checked_add(offset)?;
+        if shifted < 1 || shifted > i64::from(limit) {
+            None
+        } else {
+            u32::try_from(shifted).ok()
+        }
+    }
+
+    fn spill_error() -> Error {
+        Error::Unsupported(
+            "dynamic-array spill references (#) are not supported for formula copy offsets"
+                .to_owned(),
+        )
+    }
+
+    fn rewrite_at(&mut self, pos: usize, qualifier: Option<Qualifier>) -> Result<Option<usize>> {
+        let formula = self.formula;
+        if let Some(first) = parse_cell_ref_at(formula, pos) {
+            let group_start = qualifier
+                .as_ref()
+                .map_or(first.start, |qualifier| qualifier.start);
+            if formula.as_bytes().get(first.end) == Some(&b'#') {
+                return Err(Self::spill_error());
+            }
+            if formula.as_bytes().get(first.end) == Some(&b':') {
+                let (second_qualifier, second_pos) =
+                    parse_qualifier_after_colon(formula, first.end + 1)?;
+                if let Some(second) = parse_cell_ref_at(formula, second_pos) {
+                    if formula.as_bytes().get(second.end) == Some(&b'#') {
+                        return Err(Self::spill_error());
+                    }
+                    let first_sheet = qualifier.as_ref().map(|q| q.name.as_str());
+                    let second_sheet = second_qualifier.as_deref().or(first_sheet);
+                    let same_sheet = match (first_sheet, second_sheet) {
+                        (None, None) => true,
+                        (Some(left), Some(right)) => sheet_names_equal(left, right),
+                        _ => false,
+                    };
+                    if !same_sheet {
+                        return Err(Error::Unsupported(format!(
+                            "range {:?} spans different worksheets; formula copy offsets cannot \
+                             translate it safely",
+                            &formula[first.start..second.end]
+                        )));
+                    }
+                    let first_column = if first.abs_column {
+                        Some(first.column)
+                    } else {
+                        Self::shifted(first.column, self.column_offset, CellAddr::MAX_COLUMN)
+                    };
+                    let first_row = if first.abs_row {
+                        Some(first.row)
+                    } else {
+                        Self::shifted(first.row, self.row_offset, CellAddr::MAX_ROW)
+                    };
+                    let second_column = if second.abs_column {
+                        Some(second.column)
+                    } else {
+                        Self::shifted(second.column, self.column_offset, CellAddr::MAX_COLUMN)
+                    };
+                    let second_row = if second.abs_row {
+                        Some(second.row)
+                    } else {
+                        Self::shifted(second.row, self.row_offset, CellAddr::MAX_ROW)
+                    };
+                    let (
+                        Some(first_column),
+                        Some(first_row),
+                        Some(second_column),
+                        Some(second_row),
+                    ) = (first_column, first_row, second_column, second_row)
+                    else {
+                        self.edits
+                            .push((group_start..second.end, "#REF!".to_owned()));
+                        return Ok(Some(second.end));
+                    };
+                    let new_first = first.render(first_column, first_row);
+                    let new_second = second.render(second_column, second_row);
+                    if formula[first.start..first.end] != new_first {
+                        self.edits.push((first.start..first.end, new_first));
+                    }
+                    if formula[second.start..second.end] != new_second {
+                        self.edits.push((second.start..second.end, new_second));
+                    }
+                    return Ok(Some(second.end));
+                }
+            }
+            let new_column = if first.abs_column {
+                Some(first.column)
+            } else {
+                Self::shifted(first.column, self.column_offset, CellAddr::MAX_COLUMN)
+            };
+            let new_row = if first.abs_row {
+                Some(first.row)
+            } else {
+                Self::shifted(first.row, self.row_offset, CellAddr::MAX_ROW)
+            };
+            let (Some(new_column), Some(new_row)) = (new_column, new_row) else {
+                self.edits
+                    .push((group_start..first.end, "#REF!".to_owned()));
+                return Ok(Some(first.end));
+            };
+            let rendered = first.render(new_column, new_row);
+            if formula[first.start..first.end] != rendered {
+                self.edits.push((first.start..first.end, rendered));
+            }
+            return Ok(Some(first.end));
+        }
+
+        if let Some(range) = parse_whole_row_range(formula, pos) {
+            return self.rewrite_whole_range(pos, qualifier, range, true);
+        }
+        if let Some(range) = parse_whole_column_range(formula, pos) {
+            return self.rewrite_whole_range(pos, qualifier, range, false);
+        }
+        Ok(None)
+    }
+
+    fn rewrite_whole_range(
+        &mut self,
+        pos: usize,
+        qualifier: Option<Qualifier>,
+        range: WholeRangeToken,
+        rows: bool,
+    ) -> Result<Option<usize>> {
+        let formula = self.formula;
+        let group_start = qualifier.as_ref().map_or(pos, |qualifier| qualifier.start);
+        if formula.as_bytes().get(range.end) == Some(&b'#') {
+            return Err(Self::spill_error());
+        }
+        let (offset, limit) = if rows {
+            (self.row_offset, CellAddr::MAX_ROW)
+        } else {
+            (self.column_offset, CellAddr::MAX_COLUMN)
+        };
+        if offset == 0 {
+            return Ok(Some(range.end));
+        }
+        let new_start = if range.abs_start {
+            Some(range.start_value)
+        } else {
+            Self::shifted(range.start_value, offset, limit)
+        };
+        let new_end = if range.abs_end {
+            Some(range.end_value)
+        } else {
+            Self::shifted(range.end_value, offset, limit)
+        };
+        let (Some(new_start), Some(new_end)) = (new_start, new_end) else {
+            self.edits
+                .push((group_start..range.end, "#REF!".to_owned()));
+            return Ok(Some(range.end));
+        };
+        let rendered_start = render_whole(range.abs_start, new_start, rows);
+        let rendered_end = render_whole(range.abs_end, new_end, rows);
+        if formula[range.start..range.first_end] != rendered_start {
+            self.edits
+                .push((range.start..range.first_end, rendered_start));
+        }
+        if formula[range.first_end + 1..range.end] != rendered_end {
+            self.edits
+                .push((range.first_end + 1..range.end, rendered_end));
         }
         Ok(Some(range.end))
     }
@@ -1281,5 +1552,139 @@ mod tests {
             translate_on_sheet(column_formula, "Grid", insert).expect("column insert");
         let (restored, _) = translate_on_sheet(&inserted, "Grid", delete).expect("column delete");
         assert_eq!(restored, column_formula);
+    }
+
+    #[test]
+    fn copy_shift_preserves_anchors_qualifiers_and_non_references() {
+        assert_eq!(
+            shift_formula_references("A1+$A$1+$A1+A$1", 2, 3),
+            Ok("D3+$A$1+$A3+D$1".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A1:B2)", 1, 1),
+            Ok("SUM(B2:C3)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM($A$1:$B2)", 1, 1),
+            Ok("SUM($A$1:$B3)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("'Data Set'!$B$2:C4*2", 1, 1),
+            Ok("'Data Set'!$B$2:D5*2".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("'Lookup''s'!A1", 1, 1),
+            Ok("'Lookup''s'!B2".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A:A)+SUM($B:D)+SUM(1:2)+SUM($3:$4)", 1, 2),
+            Ok("SUM(C:C)+SUM($B:F)+SUM(2:3)+SUM($3:$4)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references(
+                "IF(LOG10(B2)>0,\"A1:B2\",\"#REF!\")&Rate+A1_total+#DIV/0!",
+                1,
+                1
+            ),
+            Ok("IF(LOG10(C3)>0,\"A1:B2\",\"#REF!\")&Rate+A1_total+#DIV/0!".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("A1+$A$1", 0, 0),
+            Ok("A1+$A$1".to_owned())
+        );
+    }
+
+    #[test]
+    fn copy_shift_turns_out_of_grid_references_into_ref_errors() {
+        assert_eq!(
+            shift_formula_references("A1+$A$1", -1, 0),
+            Ok("#REF!+$A$1".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("Sheet2!A1", -1, 0),
+            Ok("#REF!".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A1:B2)", -1, 0),
+            Ok("SUM(#REF!)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A1:B2)", 0, -1),
+            Ok("SUM(#REF!)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A:A)", 0, -1),
+            Ok("SUM(#REF!)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(1:1)", -1, 0),
+            Ok("SUM(#REF!)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("A1", i64::MAX, 0),
+            Ok("#REF!".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("XFD1", 0, 1),
+            Ok("#REF!".to_owned())
+        );
+    }
+
+    #[test]
+    fn copy_shift_refuses_unsupported_shapes() {
+        for formula in [
+            "A1#+1",
+            "SUM(A1:B2#)",
+            "R1C1+1",
+            "SUM(Sheet1!A1:Sheet2!B2)",
+            "SUM(A1:Sheet2!B2)",
+        ] {
+            let error = shift_formula_references(formula, 1, 1)
+                .expect_err("unsupported shape must be refused");
+            assert!(
+                error.is_unsupported(),
+                "{formula:?} expected Unsupported, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_shift_refuses_unsupported_shapes_even_at_zero_offset() {
+        for formula in [
+            "A1#+1",
+            "SUM(A1:B2#)",
+            "R1C1+1",
+            "R[1]C[1]",
+            "SUM(Sheet1!A1:Sheet2!B2)",
+            "Sheet1!A1:Sheet2!B2",
+        ] {
+            let error = shift_formula_references(formula, 0, 0)
+                .expect_err("unsupported shape must be refused at zero offset");
+            assert!(
+                error.is_unsupported(),
+                "{formula:?} expected Unsupported, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_shift_handles_mixed_range_endpoints_and_whole_range_spill_or_zero_axis() {
+        assert_eq!(
+            shift_formula_references("SUM(A1:B$2)+SUM($A$1:B2)", 2, 3),
+            Ok("SUM(D3:E$2)+SUM($A$1:E4)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A:A)+SUM(1:1)", 2, 0),
+            Ok("SUM(A:A)+SUM(3:3)".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("SUM(A:A)+SUM(1:1)", 0, 2),
+            Ok("SUM(C:C)+SUM(1:1)".to_owned())
+        );
+        for formula in ["SUM(A:A#)", "SUM(1:1#)"] {
+            let error = shift_formula_references(formula, 1, 1)
+                .expect_err("spill operator on whole range must be refused");
+            assert!(error.is_unsupported(), "{formula:?}: {error:?}");
+        }
     }
 }

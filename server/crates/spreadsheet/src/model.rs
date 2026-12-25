@@ -14,10 +14,15 @@ use crate::error::{with_context, Error, Result};
 use crate::format::{is_date_format_code, CellFormat};
 use crate::formula::{
     normalize_formula, rewrite_sheet_references, scan_sheet_references, sheet_names_equal,
-    translate_formula_references,
+    shift_formula_references, translate_formula_references,
 };
 use crate::grid::{self, FragmentRewrite, GridEdit};
 use crate::limits::Limits;
+use crate::names::{self, DefinedName};
+use crate::recalc::{
+    self, remap_dirty_sheet_indices_for_move, shift_dirty_sheet_indices,
+    transform_dirty_for_grid_edit, CalcState, RecalcMode, RecalcReport,
+};
 use crate::styles::StyleTable;
 use crate::value::{is_xml_safe_text, CellValue};
 use crate::xml::{strip_attr_in_elements, MAIN_NS, OFFICE_REL_NS};
@@ -30,8 +35,10 @@ const MAX_SHEET_NAME_CHARS: usize = 31;
 pub const DEFAULT_DATE_FORMAT: &str = "yyyy-mm-dd";
 
 /// One cell entry. A cell with a formula keeps `value == Empty`; its last
-/// cached formula result (if any) is in `cached` and is never treated as a
-/// computed value by this slice.
+/// cached formula result (if any) is in `cached`. A value loaded from XLSX
+/// `<v>` is only a file cache: formula evaluation ignores it, and
+/// `Workbook::recalculate` / `Workbook::recalculate_incremental` overwrite it
+/// with the engine's real result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cell {
     /// Literal value, or `Empty` when `formula` is set.
@@ -193,6 +200,8 @@ pub struct Workbook {
     pub(crate) drop_caches_on_save: bool,
     /// Ask the consuming spreadsheet application to recalculate on open.
     pub(crate) full_calc_on_load: bool,
+    /// Dependency-driven calculation state and pending dirty seeds.
+    pub(crate) calc: CalcState,
 }
 
 impl Default for Workbook {
@@ -226,6 +235,7 @@ impl Workbook {
             sheet_indexed_metadata: false,
             drop_caches_on_save: true,
             full_calc_on_load: true,
+            calc: CalcState::default(),
         }
     }
 
@@ -566,6 +576,7 @@ impl Workbook {
             },
         };
         self.sheets.insert(index, sheet);
+        shift_dirty_sheet_indices(&mut self.calc, index);
         if index <= self.active {
             self.active += 1;
         }
@@ -655,11 +666,15 @@ impl Workbook {
             }
         }
         let mut rewritten_any = false;
+        let mut copied_formula_cells: Vec<CellAddr> = Vec::new();
         for (row_index, row) in copy.rows.iter_mut() {
             for (column, cell) in row.cells.iter_mut() {
                 let Some(formula) = cell.formula.as_deref() else {
                     continue;
                 };
+                if let Ok(address) = CellAddr::new(*row_index, *column) {
+                    copied_formula_cells.push(address);
+                }
                 let (rewritten, count) = rewrite_sheet_references(formula, &source_name, &name)?;
                 if rewritten.chars().count() > MAX_FORMULA_CHARS {
                     let address = CellAddr::new(*row_index, *column)?;
@@ -677,6 +692,10 @@ impl Workbook {
         }
         let insert_at = source + 1;
         self.sheets.insert(insert_at, copy);
+        shift_dirty_sheet_indices(&mut self.calc, insert_at);
+        for address in copied_formula_cells {
+            self.calc.mark_cell(insert_at, address);
+        }
         if insert_at <= self.active {
             self.active += 1;
         }
@@ -699,6 +718,7 @@ impl Workbook {
         }
         let sheet = self.sheets.remove(from);
         self.sheets.insert(to, sheet);
+        remap_dirty_sheet_indices_for_move(&mut self.calc, from, to);
         let active = self.active;
         self.active = if active == from {
             to
@@ -838,6 +858,8 @@ impl Workbook {
             }
         };
         let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
+        let names_before = names::parse_defined_names(self.meta.defined_names.as_deref())?;
+        transform_dirty_for_grid_edit(&mut self.calc, sheet_index, edit);
 
         // Move rows and cells first, so formula text can be translated at the
         // cells' new addresses. Grid overflow is a conflict, never truncation.
@@ -932,6 +954,7 @@ impl Workbook {
 
         // Translate formulas in every sheet. Unqualified references resolve to
         // their own sheet; explicit qualifiers resolve by name.
+        let mut dirty_formula_cells: Vec<(usize, CellAddr)> = Vec::new();
         for (index, sheet) in self.sheets.iter_mut().enumerate() {
             let formula_sheet = sheet_names[index].as_str();
             for (row_index, row) in sheet.rows.iter_mut() {
@@ -956,9 +979,13 @@ impl Workbook {
                     if changed > 0 || translated != formula {
                         cell.formula = Some(translated);
                         cell.cached = None;
+                        dirty_formula_cells.push((index, address));
                     }
                 }
             }
+        }
+        for (sheet_index, address) in dirty_formula_cells {
+            self.calc.mark_cell(sheet_index, address);
         }
 
         // Merge ranges and column groups follow the same range arithmetic.
@@ -1022,6 +1049,32 @@ impl Workbook {
                     self.meta.defined_names = Some(text);
                 }
             }
+        }
+        let names_after = names::parse_defined_names(self.meta.defined_names.as_deref())?;
+        let before_map: BTreeMap<String, String> = names_before
+            .into_iter()
+            .map(|entry| (entry.name.to_lowercase(), entry.formula))
+            .collect();
+        let after_map: BTreeMap<String, String> = names_after
+            .into_iter()
+            .map(|entry| (entry.name.to_lowercase(), entry.formula))
+            .collect();
+        for (name, formula) in &before_map {
+            if after_map.get(name) != Some(formula) {
+                self.calc.mark_name(name);
+            }
+        }
+        for name in after_map.keys() {
+            if !before_map.contains_key(name) {
+                self.calc.mark_name(name);
+            }
+        }
+        let affected = recalc::grid_edit_affected_seeds(self, sheet_index, edit)?;
+        for (sheet_index, address) in affected.cells {
+            self.calc.mark_cell(sheet_index, address);
+        }
+        for name in affected.names {
+            self.calc.mark_name(&name);
         }
 
         // Any structural edit can invalidate caches; the consuming application
@@ -1090,6 +1143,7 @@ impl Workbook {
         cell.style = new_style;
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
+        self.calc.mark_cell(sheet_index, addr);
         Ok(())
     }
 
@@ -1134,6 +1188,7 @@ impl Workbook {
         cell.style = existing_style;
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
+        self.calc.mark_cell(sheet_index, addr);
         Ok(())
     }
 
@@ -1167,6 +1222,7 @@ impl Workbook {
         if removed {
             self.drop_caches_on_save = true;
             self.full_calc_on_load = true;
+            self.calc.mark_cell(sheet_index, addr);
         }
         Ok(())
     }
@@ -1243,6 +1299,266 @@ impl Workbook {
     pub fn cell_format(&self, sheet_index: usize, addr: CellAddr) -> Option<CellFormat> {
         let cell = self.sheets.get(sheet_index)?.cell(addr)?;
         self.styles.format(cell.style.unwrap_or(0))
+    }
+
+    /// Evaluate one cell without trusting a cached `<v>` value.
+    ///
+    /// Literal cells return their stored value. Formula cells are evaluated by
+    /// a full recalculation of a clone, so a deliberately stale XLSX cache is
+    /// never returned as a computed result.
+    pub fn evaluate_cell(&self, sheet_index: usize, addr: CellAddr) -> Result<CellValue> {
+        self.ensure_sheet_index(sheet_index)?;
+        let Some(cell) = self.cell(sheet_index, addr) else {
+            return Ok(CellValue::Empty);
+        };
+        if cell.formula.is_none() {
+            return Ok(cell.value.clone());
+        }
+        let mut clone = self.clone();
+        recalc::recalculate(&mut clone, RecalcMode::Full)?;
+        Ok(clone
+            .cell(sheet_index, addr)
+            .and_then(|cell| cell.cached.clone())
+            .unwrap_or(CellValue::Empty))
+    }
+
+    /// Explicitly recalculate every formula cell in the workbook.
+    ///
+    /// The dependency graph is rebuilt from current parsed ASTs and any
+    /// defined names. Every formula cell is re-evaluated (ignoring file
+    /// caches), cycle members and their dependents deterministically become
+    /// the native Excel error `#VALUE!` while being listed in
+    /// `RecalcReport::cycle_cells`, and the recomputed results replace
+    /// `Cell.cached`. The next save writes these values with computed caches
+    /// retained; the non-native `#CYCLE!` literal is never produced or saved.
+    pub fn recalculate(&mut self) -> Result<RecalcReport> {
+        recalc::recalculate(self, RecalcMode::Full)
+    }
+
+    /// Recalculate only formulas made dirty by edits since the last run.
+    ///
+    /// A workbook that has not been calculated yet (for example one opened
+    /// from XLSX) falls back to a full calculation, ensuring stale `<v>`
+    /// caches can never satisfy a formula result. Dirty seeds are propagated
+    /// through single-cell references, ranges, defined names, cross-sheet
+    /// references and transitive formula dependencies before topological
+    /// evaluation.
+    pub fn recalculate_incremental(&mut self) -> Result<RecalcReport> {
+        recalc::recalculate(self, RecalcMode::Incremental)
+    }
+
+    /// Workbook-scoped defined names in authored order.
+    pub fn defined_names(&self) -> Result<Vec<DefinedName>> {
+        Ok(
+            names::parse_defined_names(self.meta.defined_names.as_deref())?
+                .into_iter()
+                .map(DefinedName::from)
+                .collect(),
+        )
+    }
+
+    /// Formula text for a workbook-scoped defined name (case-insensitive).
+    pub fn defined_name(&self, name: &str) -> Result<Option<String>> {
+        let folded = name.to_lowercase();
+        Ok(
+            names::parse_defined_names(self.meta.defined_names.as_deref())?
+                .into_iter()
+                .find(|entry| entry.name.to_lowercase() == folded)
+                .map(|entry| entry.formula),
+        )
+    }
+
+    /// Add or replace a workbook-scoped defined name.
+    ///
+    /// The name is validated against Excel's naming rules and the formula
+    /// checks sheet qualifiers against current worksheets. The change marks
+    /// dependent formulas dirty for incremental recalculation and requests a
+    /// full recalculation on the next save until recalculated.
+    pub fn set_defined_name(&mut self, name: &str, formula: &str) -> Result<()> {
+        names::validate_defined_name(name)?;
+        let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
+        let normalized = names::validate_defined_name_formula(formula, &sheet_names)?;
+        let mut entries = names::parse_defined_names(self.meta.defined_names.as_deref())?;
+        let folded = name.to_lowercase();
+        let canonical = if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.name.to_lowercase() == folded)
+        {
+            entry.formula = normalized;
+            entry.name.clone()
+        } else {
+            entries.push(names::DefinedNameEntry {
+                name: name.to_owned(),
+                formula: normalized,
+                attrs: vec![("name".to_owned(), name.to_owned())],
+            });
+            name.to_owned()
+        };
+        self.meta.defined_names = names::serialize_defined_names(&entries);
+        self.calc.mark_name(&canonical);
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(())
+    }
+
+    /// Remove a workbook-scoped defined name (case-insensitive).
+    ///
+    /// Returns `true` when an entry was removed.
+    pub fn remove_defined_name(&mut self, name: &str) -> Result<bool> {
+        let mut entries = names::parse_defined_names(self.meta.defined_names.as_deref())?;
+        let folded = name.to_lowercase();
+        let Some(position) = entries
+            .iter()
+            .position(|entry| entry.name.to_lowercase() == folded)
+        else {
+            return Ok(false);
+        };
+        let removed = entries.remove(position);
+        self.meta.defined_names = names::serialize_defined_names(&entries);
+        self.calc.mark_name(&removed.name);
+        self.drop_caches_on_save = true;
+        self.full_calc_on_load = true;
+        Ok(true)
+    }
+
+    /// Copy a rectangular cell range to another location, shifting relative
+    /// formula references by the destination offset.
+    ///
+    /// `source_first..=source_last` must be a valid non-reversed range and the
+    /// destination must fit inside the worksheet grid. Absolute `$` anchors are
+    /// preserved, out-of-bounds shifted references become `#REF!`, and copied
+    /// formula cells lose their cached results. Only explicit source and
+    /// destination cells are visited, so a large empty range never allocates a
+    /// dense rectangle. The operation is atomic: any error leaves the workbook
+    /// unchanged.
+    pub fn copy_cells(
+        &mut self,
+        source_sheet: usize,
+        source_first: CellAddr,
+        source_last: CellAddr,
+        dest_sheet: usize,
+        dest_first: CellAddr,
+    ) -> Result<()> {
+        self.ensure_sheet_index(source_sheet)?;
+        self.ensure_sheet_index(dest_sheet)?;
+        if source_first.row() > source_last.row() || source_first.column() > source_last.column() {
+            return Err(Error::Conflict(
+                "copy source range must not be reversed".to_owned(),
+            ));
+        }
+        let row_count = source_last.row() - source_first.row() + 1;
+        let column_count = source_last.column() - source_first.column() + 1;
+        dest_first
+            .row()
+            .checked_add(row_count - 1)
+            .filter(|row| *row <= CellAddr::MAX_ROW)
+            .ok_or_else(|| {
+                Error::Conflict(
+                    "copy destination would extend past the worksheet row limit".to_owned(),
+                )
+            })?;
+        dest_first
+            .column()
+            .checked_add(column_count - 1)
+            .filter(|column| *column <= CellAddr::MAX_COLUMN)
+            .ok_or_else(|| {
+                Error::Conflict(
+                    "copy destination would extend past the worksheet column limit".to_owned(),
+                )
+            })?;
+        let row_offset = i64::from(dest_first.row()) - i64::from(source_first.row());
+        let column_offset = i64::from(dest_first.column()) - i64::from(source_first.column());
+        let dest_last_row = dest_first.row() + row_count - 1;
+        let dest_last_column = dest_first.column() + column_count - 1;
+        // Snapshot only explicit source cells inside the rectangle. A large
+        // empty copy range therefore costs O(existing cells), never a dense
+        // `rows * columns` allocation.
+        let mut source_cells: Vec<(u32, u32, Cell)> = Vec::new();
+        {
+            let sheet = self.sheets.get(source_sheet).ok_or_else(|| {
+                Error::Conflict(format!("sheet index {source_sheet} does not exist"))
+            })?;
+            for (&row_index, row) in sheet.rows.range(source_first.row()..=source_last.row()) {
+                for (&column, cell) in row
+                    .cells
+                    .range(source_first.column()..=source_last.column())
+                {
+                    source_cells.push((
+                        row_index - source_first.row(),
+                        column - source_first.column(),
+                        cell.clone(),
+                    ));
+                }
+            }
+        }
+        let mut candidate = self.clone();
+        let mut dirty: Vec<CellAddr> = Vec::new();
+        // Clear destination cells whose corresponding source cell is blank,
+        // walking only rows/cells that actually exist in the destination.
+        {
+            let sheet = candidate.sheets.get_mut(dest_sheet).ok_or_else(|| {
+                Error::Conflict(format!("sheet index {dest_sheet} does not exist"))
+            })?;
+            let mut rows_to_remove = Vec::new();
+            for (&row_index, row) in sheet.rows.range_mut(dest_first.row()..=dest_last_row) {
+                let mut to_clear = Vec::new();
+                for &column in row
+                    .cells
+                    .range(dest_first.column()..=dest_last_column)
+                    .map(|(column, _)| column)
+                {
+                    let rel_row = row_index - dest_first.row();
+                    let rel_column = column - dest_first.column();
+                    let present = source_cells
+                        .binary_search_by_key(&(rel_row, rel_column), |(row, column, _)| {
+                            (*row, *column)
+                        })
+                        .is_ok();
+                    if !present {
+                        to_clear.push(column);
+                    }
+                }
+                for column in to_clear {
+                    if row.cells.remove(&column).is_some() {
+                        dirty.push(CellAddr::new(row_index, column)?);
+                    }
+                }
+                if row.cells.is_empty() && row_has_no_attributes(&row.open) {
+                    rows_to_remove.push(row_index);
+                }
+            }
+            for row_index in rows_to_remove {
+                sheet.rows.remove(&row_index);
+            }
+        }
+        for (rel_row, rel_column, mut cell) in source_cells {
+            let dest_address =
+                CellAddr::new(dest_first.row() + rel_row, dest_first.column() + rel_column)?;
+            if let Some(formula) = &cell.formula {
+                let shifted = shift_formula_references(formula, row_offset, column_offset)?;
+                if shifted.chars().count() > MAX_FORMULA_CHARS {
+                    return Err(Error::Conflict(format!(
+                        "copied formula at {dest_address} exceeds \
+                         {MAX_FORMULA_CHARS} characters"
+                    )));
+                }
+                cell.formula = Some(shifted);
+                cell.cached = None;
+            }
+            let sheet = candidate.sheets.get_mut(dest_sheet).ok_or_else(|| {
+                Error::Conflict(format!("sheet index {dest_sheet} does not exist"))
+            })?;
+            let row = sheet.rows.entry(dest_address.row()).or_default();
+            row.cells.insert(dest_address.column(), cell);
+            dirty.push(dest_address);
+        }
+        for address in dirty {
+            candidate.calc.mark_cell(dest_sheet, address);
+        }
+        candidate.drop_caches_on_save = true;
+        candidate.full_calc_on_load = true;
+        *self = candidate;
+        Ok(())
     }
 
     /// Formula cache and calculation hints as they would be written now.
@@ -1381,5 +1697,64 @@ mod tests {
         assert!(workbook
             .cell_format(0, empty)
             .is_some_and(|resolved| resolved.bold && resolved.number_format == "0.00%"));
+    }
+
+    #[test]
+    fn evaluate_cell_returns_empty_and_literal_without_formula() {
+        let mut workbook = Workbook::with_sheet_name("Data").expect("workbook");
+        assert_eq!(
+            workbook.evaluate_cell(0, addr("A1")).expect("empty"),
+            CellValue::Empty
+        );
+        workbook
+            .set_cell_value(0, addr("B2"), CellValue::Number(42.5))
+            .expect("number");
+        assert_eq!(
+            workbook.evaluate_cell(0, addr("B2")).expect("literal"),
+            CellValue::Number(42.5)
+        );
+    }
+
+    #[test]
+    fn copy_sheet_rewrites_formulas_and_copy_range_clears_and_validates_limits() {
+        let mut workbook = Workbook::with_sheet_name("Src").expect("workbook");
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(10.0))
+            .expect("A1");
+        workbook
+            .set_formula(0, addr("B1"), "=Src!A1+1")
+            .expect("B1 formula");
+        let copy_idx = workbook.copy_sheet(0, Some("Dst")).expect("copy_sheet");
+        assert_eq!(
+            workbook
+                .cell(copy_idx, addr("B1"))
+                .and_then(|c| c.formula.as_deref()),
+            Some("'Dst'!A1+1")
+        );
+
+        // Copy range clearing destination cells and removing empty destination row.
+        workbook
+            .set_cell_value(0, addr("D5"), CellValue::Number(99.0))
+            .expect("D5");
+        workbook
+            .copy_cells(0, addr("C1"), addr("C1"), 0, addr("D5"))
+            .expect("clear dest via empty source");
+        assert!(workbook.cell(0, addr("D5")).is_none());
+
+        // Destination extending past MAX_COLUMN fails with Conflict.
+        let overflow = workbook.copy_cells(0, addr("A1"), addr("B1"), 0, addr("XFD1"));
+        assert!(matches!(overflow, Err(Error::Conflict(_))), "{overflow:?}");
+
+        // Shifted formula growing beyond MAX_FORMULA_CHARS fails with Conflict.
+        let fit_terms = MAX_FORMULA_CHARS / 3;
+        let long_formula = std::iter::repeat_n("A1", fit_terms)
+            .collect::<Vec<_>>()
+            .join("+");
+        assert!(long_formula.len() <= MAX_FORMULA_CHARS);
+        let mut wb2 = Workbook::with_sheet_name("Limit").expect("wb2");
+        wb2.set_formula(0, addr("A1"), &format!("={long_formula}"))
+            .expect("set max-length formula");
+        let err = wb2.copy_cells(0, addr("A1"), addr("A1"), 0, addr("B10"));
+        assert!(matches!(err, Err(Error::Conflict(_))), "{err:?}");
     }
 }

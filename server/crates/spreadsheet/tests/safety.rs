@@ -5,6 +5,7 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use setjoin_spreadsheet::{CellAddr, CellFormat, CellValue, Error, ExcelDate, Limits, Workbook};
 use support::{
@@ -725,6 +726,7 @@ fn public_value_types_validate_dates_errors_and_addresses() {
     assert!(ExcelDate::from_ymd(2024, 2, 29).is_ok());
     assert!(ExcelDate::from_serial(f64::NAN).is_err());
     assert!(setjoin_spreadsheet::is_supported_error("#N/A"));
+    assert!(!setjoin_spreadsheet::is_supported_error("#CYCLE!"));
     assert!(!setjoin_spreadsheet::is_supported_error("#BOGUS!"));
     assert!(CellAddr::from_a1("A0").is_err());
     assert!(CellAddr::from_a1("XFE1").is_err());
@@ -733,4 +735,426 @@ fn public_value_types_validate_dates_errors_and_addresses() {
     assert!(setjoin_spreadsheet::validate_sheet_name(&"x".repeat(32)).is_err());
     assert!(setjoin_spreadsheet::validate_sheet_name("OK name").is_ok());
     let _ = CellValue::Empty;
+}
+
+#[test]
+fn overlapping_whole_column_formulas_fail_closed_with_limit_exceeded() {
+    let mut workbook = Workbook::with_sheet_name("WholeColumnGraph").expect("workbook");
+    for row in 1..=1_050u32 {
+        workbook
+            .set_formula(0, a1(&format!("A{row}")), "=SUM(A:A)")
+            .unwrap_or_else(|error| panic!("set formula A{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("overlapping whole-column graph must fail closed");
+    assert!(
+        matches!(error, Error::LimitExceeded(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "overlapping whole-column graph took too long: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed graph build must not mutate workbook state"
+    );
+}
+
+#[test]
+fn off_column_wide_range_formulas_do_not_scan_other_formula_columns() {
+    let mut workbook = Workbook::with_sheet_name("OffColumnRanges").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Number(1.0))
+        .expect("A1");
+    for row in 1..=20_000u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), "=SUM(A:A)")
+            .unwrap_or_else(|error| panic!("set formula B{row}: {error}"));
+    }
+    let started = Instant::now();
+    workbook
+        .insert_rows(0, 1, 1)
+        .expect("off-column wide-range graph build must stay within budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "off-column wide-range graph build took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn many_wide_formulas_fail_closed_during_incremental_graph_parse() {
+    let mut workbook = Workbook::with_sheet_name("WideFormulaParsing").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("Z1"), CellValue::Number(1.0))
+        .expect("Z1");
+    workbook.set_formula(0, a1("A1"), "=Z1+1").expect("A1");
+    workbook.recalculate().expect("initial recalc");
+
+    let literal = "x".repeat(8_000);
+    let wide_formula = format!("=\"{literal}\"");
+    for row in 1..=800u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), &wide_formula)
+            .unwrap_or_else(|error| panic!("set formula B{row}: {error}"));
+    }
+    let before = workbook
+        .to_bytes()
+        .expect("serialize before failed wide parse");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate_incremental()
+        .expect_err("wide formula collection must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("dependency graph"),
+        "expected incremental graph parsing budget failure, got {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "wide formula parse budget should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook
+            .to_bytes()
+            .expect("serialize after failed wide parse"),
+        before,
+        "failed graph parsing must not mutate workbook state"
+    );
+    assert_eq!(
+        workbook
+            .cell(0, a1("A1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(2.0)),
+        "existing clean cache must survive the failed graph parse"
+    );
+    assert!(workbook
+        .cell(0, a1("B1"))
+        .and_then(|cell| cell.cached.clone())
+        .is_none());
+}
+
+#[test]
+fn failed_grid_edits_leave_workbook_and_calc_state_unchanged() {
+    let mut workbook = Workbook::with_sheet_name("GridRollback").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("B1"), CellValue::Number(10.0))
+        .expect("B1");
+    workbook.set_formula(0, a1("C1"), "=B1+1").expect("C1");
+    workbook.set_formula(0, a1("D1"), "=1+1").expect("D1");
+    workbook.recalculate().expect("initial recalc");
+    workbook
+        .set_cell_value(0, a1("B1"), CellValue::Number(20.0))
+        .expect("edit B1");
+    for row in 1..=1_050u32 {
+        workbook
+            .set_formula(0, a1(&format!("A{row}")), "=SUM(A:A)")
+            .unwrap_or_else(|error| panic!("set formula A{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before");
+
+    let error = workbook
+        .insert_rows(0, 1, 1)
+        .expect_err("insert_rows must fail closed");
+    assert!(
+        matches!(error, Error::LimitExceeded(_)),
+        "unexpected insert_rows error: {error:?}"
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after insert_rows"),
+        before,
+        "failed insert_rows mutated the workbook"
+    );
+    let error = workbook
+        .delete_rows(0, 1, 1)
+        .expect_err("delete_rows must fail closed");
+    assert!(
+        matches!(error, Error::LimitExceeded(_)),
+        "unexpected delete_rows error: {error:?}"
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after delete_rows"),
+        before,
+        "failed delete_rows mutated the workbook"
+    );
+
+    for row in 1..=1_050u32 {
+        workbook
+            .clear_cell(0, a1(&format!("A{row}")))
+            .expect("clear over-limit formula");
+    }
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental recalc after rollback");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(
+        report.dirty, 1,
+        "the pending B1 edit seed and clean state must survive failed edits"
+    );
+    assert_eq!(report.recalculated, 1);
+    assert_eq!(
+        workbook
+            .cell(0, a1("C1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(21.0))
+    );
+    assert_eq!(
+        workbook
+            .cell(0, a1("D1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(2.0))
+    );
+}
+
+#[test]
+fn defined_name_alias_chain_over_text_range_is_bounded_by_cache_bytes() {
+    let mut workbook = Workbook::with_sheet_name("NameCacheBudget").expect("workbook");
+    let text = "中".repeat(30_000);
+    for row in 1..=12u32 {
+        workbook
+            .set_cell_value(0, a1(&format!("A{row}")), CellValue::Text(text.clone()))
+            .expect("set text cell");
+    }
+    workbook
+        .set_defined_name("HeavyBase", "A1:A12")
+        .expect("heavy base name");
+    for level in 1..=8 {
+        let previous = if level == 1 {
+            "HeavyBase".to_owned()
+        } else {
+            format!("HeavyAlias{}", level - 1)
+        };
+        workbook
+            .set_defined_name(&format!("HeavyAlias{level}"), &previous)
+            .unwrap_or_else(|error| panic!("HeavyAlias{level}: {error}"));
+    }
+    workbook
+        .set_defined_name("SmallBase", "A1:A2")
+        .expect("small base name");
+    workbook
+        .set_defined_name("SmallAlias", "SmallBase")
+        .expect("small alias name");
+    workbook
+        .set_formula(0, a1("B1"), "=SUM(HeavyAlias8)")
+        .expect("heavy formula");
+    workbook
+        .set_formula(0, a1("B2"), "=SUM(SmallAlias)")
+        .expect("small formula");
+
+    let before = workbook.to_bytes().expect("serialize before failed recalc");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("text-heavy alias chain must fail recalculation closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded name cache should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed cache-byte recalculation must not mutate workbook state"
+    );
+    for address in ["B1", "B2"] {
+        assert!(workbook
+            .cell(0, a1(address))
+            .and_then(|cell| cell.cached.clone())
+            .is_none());
+    }
+
+    workbook
+        .clear_cell(0, a1("B1"))
+        .expect("clear heavy formula");
+    let report = workbook
+        .recalculate()
+        .expect("small alias chain still evaluates after clearing heavy formula");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    assert_eq!(
+        workbook
+            .cell(0, a1("B2"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(0.0)),
+        "small alias chain still evaluates"
+    );
+}
+
+#[test]
+fn chained_defined_names_with_long_undefined_identifiers_fail_closed() {
+    let mut workbook = Workbook::with_sheet_name("LongNameRefs").expect("workbook");
+    let mut identifiers = Vec::new();
+    for index in 0..(20 * 29) {
+        let suffix = format!("{index:05}");
+        let identifier = format!("X{}{}", suffix, "z".repeat(255 - 1 - suffix.len()));
+        assert_eq!(identifier.len(), 255);
+        identifiers.push(identifier);
+    }
+    let mut previous: Option<String> = None;
+    for level in 0..20usize {
+        let start = level * 29;
+        let mut parts: Vec<String> = identifiers[start..start + 29].to_vec();
+        if let Some(previous) = &previous {
+            parts.push(previous.clone());
+        }
+        let formula = parts.join("+");
+        assert!(formula.len() <= 8192);
+        let name = format!("Chain{level}");
+        workbook
+            .set_defined_name(&name, &formula)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        previous = Some(name);
+    }
+    for row in 1..=8_000u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), "=Chain19")
+            .unwrap_or_else(|error| panic!("B{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before failed recalc");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("long chained name graph must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("dependency graph"),
+        "expected dependency-graph budget failure, got {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded name graph build should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed name graph build must not mutate workbook state"
+    );
+}
+
+#[test]
+fn defined_name_range_expansion_reverse_index_is_capped() {
+    let mut workbook = Workbook::with_sheet_name("RangeReverseCap").expect("workbook");
+    let mut ranges = Vec::new();
+    for (first, second) in [("A", "B"), ("C", "D"), ("E", "F"), ("G", "H")] {
+        for index in 0..200u32 {
+            let row = index * 2 + 1;
+            ranges.push(format!("{first}{row}:{second}{row}"));
+        }
+    }
+    let formula = format!("SUM({})", ranges.join(","));
+    assert!(formula.len() <= 8192, "{}", formula.len());
+    workbook
+        .set_defined_name("R", &formula)
+        .expect("range expansion name");
+    for row in 1..=1_300u32 {
+        workbook
+            .set_formula(0, a1(&format!("J{row}")), "=IF(TRUE, 1, R)")
+            .unwrap_or_else(|error| panic!("J{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before failed recalc");
+    let mut incremental = workbook.clone();
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("reverse range expansion must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("reverse index"),
+        "expected reverse-index cap, got {error}"
+    );
+    let incremental_error = incremental
+        .recalculate_incremental()
+        .expect_err("incremental reverse range expansion must fail closed");
+    assert!(
+        matches!(incremental_error, Error::LimitExceeded(_)),
+        "{incremental_error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded reverse-index build should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed reverse-index build must not mutate workbook state"
+    );
+    assert_eq!(
+        incremental
+            .to_bytes()
+            .expect("serialize incremental after failed recalc"),
+        before,
+        "failed incremental reverse-index build must not mutate workbook state"
+    );
+}
+
+#[test]
+fn cached_result_text_budget_fails_closed_atomically() {
+    let mut workbook = Workbook::with_sheet_name("CachedResultBudget").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Text("x".to_owned()))
+        .expect("A1");
+    for row in 2..=15u32 {
+        let formula = format!("=A{}&A{}", row - 1, row - 1);
+        workbook
+            .set_formula(0, a1(&format!("A{row}")), &formula)
+            .unwrap_or_else(|error| panic!("set formula A{row}: {error}"));
+    }
+    // A15 holds 16,384 chars. A chain makes every intermediate result an
+    // active overlay value charged twice (assignment + overlay); ~2,042 chain
+    // nodes push the cumulative payload bytes past the 64 MiB budget while
+    // staying well under the overall work budget.
+    workbook.set_formula(0, a1("B1"), "=A15").expect("B1");
+    for row in 2..=2_200u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), &format!("=B{}", row - 1))
+            .unwrap_or_else(|error| panic!("set formula B{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("default cached result budget must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("cached result budget"),
+        "expected cached result budget failure, got {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "cached result budget should fail fast without OOM, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed cache-budget recalculation must not mutate workbook state"
+    );
+    for row in 2..=15u32 {
+        assert!(
+            workbook
+                .cell(0, a1(&format!("A{row}")))
+                .and_then(|cell| cell.cached.clone())
+                .is_none(),
+            "formula cache A{row} must stay untouched after failure"
+        );
+    }
+    for row in 1..=2_200u32 {
+        assert!(
+            workbook
+                .cell(0, a1(&format!("B{row}")))
+                .and_then(|cell| cell.cached.clone())
+                .is_none(),
+            "formula cache B{row} must stay untouched after failure"
+        );
+    }
 }
