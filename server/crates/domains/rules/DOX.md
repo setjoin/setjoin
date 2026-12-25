@@ -157,7 +157,7 @@ audit/state/notify, template scope, and FORCE RLS.
 
 ## Offline A07 delivery oracle
 
-`delivery_oracle_tests.rs` carries a DB-free executable model for #978 / A07:
+`tests/delivery_oracle.rs` carries a DB-free executable model for #978 / A07:
 ordered server rules (transport first, priority then ID), `stop_processing`,
 disabled and client-only rules, AND/OR/NOT condition groups including personal
 `protected` and exception predicates, action ordering, `rule_applications`
@@ -187,4 +187,4 @@ or migration tools; those remain in Linux + PostgreSQL 17 CI lanes
 (`rule_engine_or.pg`, `rule_engine.pg`, `deliver_rules.pg`,
 `auto_reply_internal_external.pg`, `rule_applications.pg`,
 `rule_personal_and_template_crud.pg`). No migration or DDL is added by this
-offline slice; merged V011 remains the only migration.
+offline slice; merged V011 remains the only rule-audit migration.

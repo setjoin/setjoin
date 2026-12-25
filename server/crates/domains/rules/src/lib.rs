@@ -625,6 +625,3 @@ pub async fn replay_transport(
     )
     .await
 }
-
-#[cfg(test)]
-mod delivery_oracle_tests;

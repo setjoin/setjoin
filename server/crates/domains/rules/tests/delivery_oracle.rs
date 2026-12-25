@@ -5,8 +5,8 @@
 //! keep the Rust validation whitelists, the SQL reducers, the SMTP worker wiring
 //! and the V011 forward migration from drifting on a host without PostgreSQL.
 
-use crate::input;
 use setjoin_edge_contract::generated::{RuleConditionProgram, RunOn};
+use setjoin_rules::input;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -547,7 +547,11 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
         .find("let Some(flags) = &self.flags else")
         .expect("SMTP flags branch")
         + effective_at;
-    let branch = &smtp_lib[flags_at..];
+    let effective_end = smtp_lib[flags_at..]
+        .find("\n    pub fn ")
+        .map(|offset| flags_at + offset)
+        .expect("SMTP effective() end");
+    let branch = &smtp_lib[flags_at..effective_end];
     assert!(
         branch.contains("rules: true,"),
         "production SMTP flags must keep rules enabled"
@@ -570,7 +574,7 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
 
     let runtime = normalize_sql(&read_repo("server/bins/setjoind/src/smtp_runtime.rs"));
     assert!(runtime.contains("let worker_dsn = get(\"DB_WORKER_DSN\");"));
-    assert!(runtime.contains("setjoin_pg::WorkerPool::from_dsn"));
+    assert!(runtime.contains("from_dsn(worker_dsn.as_deref().unwrap_or_default(), 8)"));
     let inbound_start = runtime
         .find("let inbound_server = || -> Server")
         .expect("SMTP inbound server builder");
@@ -2784,7 +2788,7 @@ fn offline_a07_sql_contracts_match_the_rust_oracle() {
         &update,
         "run_on = COALESCE(NULLIF(p_run_on, ''), r.run_on),",
     );
-    let list = normalize_sql(crate::sql::PERSONAL_LIST.sql);
+    let list = normalize_sql(setjoin_rules::sql::PERSONAL_LIST.sql);
     assert!(list.contains("run_on"), "personal list projects run_on");
     assert!(
         !list.contains("'client'") && !list.contains("run_on =") && !list.contains("run_on <>"),

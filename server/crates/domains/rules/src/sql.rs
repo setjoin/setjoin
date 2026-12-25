@@ -580,10 +580,9 @@ mod tests {
             &TEMPLATE_VISIBILITY_SET,
             &TEMPLATE_INSTANTIATE,
         ] {
-            assert_eq!(
-                contract.audit,
-                SqlAuditPosture::ReducerWritesCoreAudit,
-                "{}",
+            assert!(
+                contract.audit.writes_core_audit(),
+                "{} must write core audit in its reducer",
                 contract.id
             );
             assert_eq!(contract.scope, SqlScope::AdminWrite, "{}", contract.id);

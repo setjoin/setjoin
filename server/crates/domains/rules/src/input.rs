@@ -74,7 +74,8 @@ pub fn validate_personal_program_size(
     Ok(())
 }
 
-pub(crate) fn run_on(value: &RunOn) -> &'static str {
+/// Persisted wire label for a `run_on` value.
+pub fn run_on(value: &RunOn) -> &'static str {
     match value {
         RunOn::Server => "server",
         RunOn::Client => "client",
@@ -90,7 +91,7 @@ pub(crate) fn run_on_or_default(value: Option<&RunOn>) -> &'static str {
 
 /// Server delivery executes `server` and `both` rules; `client` is explicitly client-only.
 pub fn server_executes(value: &RunOn) -> bool {
-    !matches!(value, RunOn::Client)
+    matches!(value, RunOn::Server | RunOn::Both)
 }
 
 /// The client engine executes `client` and `both` rules; `server` is explicitly server-only.
