@@ -5138,3 +5138,79 @@ fn synthetic_chrome_ids_reserve_raw_master_layout_and_slide_placeholder_ids() {
             && placeholder.id != PlaceholderId(3)
             && placeholder.id != PlaceholderId(u32::MAX)));
 }
+
+#[test]
+fn reapply_layout_unbinds_omitted_type_title_preserving_previous_layout_geometry() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Slide binds its title shape with a bare <p:ph/> (omitted type and idx 0),
+    // inheriting the title placeholder at idx 0 from layout 1.
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph/>",
+        1,
+    );
+    assert!(slide.contains("<p:ph/>"));
+    // Target layout 2 lacks idx 0 completely (only keeps its subtitle at idx 2).
+    let layout2 = remove_shape_markup(
+        &fixture::read_part(&base, fixture::LAYOUT2_PART),
+        "<p:ph type=\"title\"/>",
+    );
+    assert!(!layout2.contains("<p:ph type=\"title\"/>"));
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::SLIDE_PART, &slide),
+        fixture::LAYOUT2_PART,
+        &layout2,
+    );
+    let mut document = editable_document(bytes);
+    let slide_bounds = geometry(0, 0, 12_192_000, 6_858_000);
+    assert!(fixture::read_part(&base, "ppt/presentation.xml")
+        .contains("cx=\"12192000\" cy=\"6858000\""));
+    assert_ne!(fixture::LAYOUT1_TITLE, slide_bounds);
+
+    let before_title = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("bare placeholder resolves before reapply");
+    assert_eq!(before_title.placeholder, Some(PlaceholderId(0)));
+    assert_eq!(before_title.geometry, fixture::LAYOUT1_TITLE);
+
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply layout lacking idx 0");
+    let snapshot = document.snapshot();
+    let unbound_shape = snapshot.slides[0]
+        .shapes
+        .iter()
+        .find(|shape| shape.id == ObjectId(2))
+        .expect("original title shape remains");
+    assert_eq!(unbound_shape.placeholder, None);
+
+    let saved = document
+        .to_bytes()
+        .expect("save deck after unbinding bare title");
+    let saved_slide = fixture::read_part(&saved, fixture::SLIDE_PART);
+    assert!(!saved_slide.contains("<p:ph/>"));
+    assert!(saved_slide.contains(&format!(
+        "<a:off x=\"{}\" y=\"{}\"/>",
+        fixture::LAYOUT1_TITLE.x,
+        fixture::LAYOUT1_TITLE.y
+    )));
+    assert!(saved_slide.contains(&format!(
+        "<a:ext cx=\"{}\" cy=\"{}\"/>",
+        fixture::LAYOUT1_TITLE.width,
+        fixture::LAYOUT1_TITLE.height
+    )));
+
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened deck extracts cleanly");
+    let title = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("unbound bare title resolves after reopen");
+    assert_eq!(title.placeholder, None);
+    assert_eq!(title.geometry, fixture::LAYOUT1_TITLE);
+    assert_ne!(title.geometry, slide_bounds);
+    assert_eq!(title.geometry_source, ResolutionSource::SlideElement);
+}

@@ -1673,7 +1673,7 @@ fn placeholder_geometry_for_binding(
     entries: &Entries,
     part: Option<&str>,
     idx: u32,
-    kind: PlaceholderKind,
+    kind: Option<PlaceholderKind>,
 ) -> Result<Option<Geometry>, EditError> {
     let Some(part) = part else {
         return Ok(None);
@@ -1688,7 +1688,8 @@ fn placeholder_geometry_for_binding(
     Ok(shapes
         .into_iter()
         .find(|placeholder| {
-            placeholder.idx == idx && placeholder_kinds_compatible(placeholder.kind, kind)
+            placeholder.idx == idx
+                && kind.is_none_or(|kind| placeholder_kinds_compatible(placeholder.kind, kind))
         })
         .and_then(|placeholder| placeholder.geometry))
 }
@@ -1775,15 +1776,15 @@ pub(crate) fn reapply_layout(
         let Some(binding_kind) = binding.kind else {
             // An omitted slide `type` inherits the matched layout placeholder
             // role at this `idx`. When no such target placeholder exists there
-            // is nothing to inherit; OOXML defaults `type` to `obj`, so unbound
-            // it as an ordinary text shape instead of leaving an orphaned
-            // binding that fails extraction on reopen.
+            // is nothing to inherit; resolve geometry from the previous layout
+            // by `idx` alone before falling back to slide bounds so inherited
+            // title or chrome placeholders keep their geometry when unbound.
             if seeds_at_idx.is_empty() {
                 let geometry = placeholder_geometry_for_binding(
                     entries,
                     previous_layout_part.as_deref(),
                     binding_idx,
-                    PlaceholderKind::Object,
+                    None,
                 )?
                 .unwrap_or(slide_bounds);
                 rewrites.insert(shape.id, PlaceholderRewrite::Unbind { geometry });
@@ -1796,7 +1797,7 @@ pub(crate) fn reapply_layout(
                     entries,
                     previous_layout_part.as_deref(),
                     binding_idx,
-                    binding_kind,
+                    Some(binding_kind),
                 )?
                 .unwrap_or(slide_bounds);
                 rewrites.insert(shape.id, PlaceholderRewrite::Unbind { geometry });
