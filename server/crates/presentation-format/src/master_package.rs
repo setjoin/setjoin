@@ -141,6 +141,12 @@ fn parse_rels(
         let Some(target) = candidate.attribute("Target") else {
             continue;
         };
+        if candidate
+            .attribute("TargetMode")
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("External"))
+        {
+            continue;
+        }
         let resolved = resolve_relationship_target(source_part, target)?;
         relationships.push(RelationshipEntry {
             kind: kind.to_owned(),
@@ -249,17 +255,28 @@ fn parse_color_element(element: Node<'_, '_>) -> Result<Option<ColorRef>, EditEr
         if transform_node.tag_name().namespace() != Some(A_NS) {
             continue;
         }
-        let value = transform_node
-            .attribute("val")
-            .and_then(|raw| raw.parse::<u32>().ok())
-            .unwrap_or(0);
-        match transform_node.tag_name().name() {
-            "tint" => transforms.push(ColorTransform::Tint(value)),
-            "shade" => transforms.push(ColorTransform::Shade(value)),
-            "alpha" => transforms.push(ColorTransform::Alpha(value)),
-            "alphaMod" => transforms.push(ColorTransform::AlphaMod(value)),
-            _ => {}
+        let transform_name = transform_node.tag_name().name();
+        let constructor: fn(u32) -> ColorTransform = match transform_name {
+            "tint" => ColorTransform::Tint,
+            "shade" => ColorTransform::Shade,
+            "alpha" => ColorTransform::Alpha,
+            "alphaMod" => ColorTransform::AlphaMod,
+            _ => continue,
+        };
+        let raw = transform_node.attribute("val").ok_or_else(|| {
+            invalid_edit(format!("a:{transform_name} color transform is missing val"))
+        })?;
+        let value = raw.parse::<u32>().map_err(|_| {
+            invalid_edit(format!(
+                "a:{transform_name} color transform val {raw:?} is not a non-negative integer"
+            ))
+        })?;
+        if value > 100_000 {
+            return Err(invalid_edit(format!(
+                "a:{transform_name} color transform val {value} exceeds 100000"
+            )));
         }
+        transforms.push(constructor(value));
     }
     Ok(Some(ColorRef { source, transforms }))
 }
@@ -393,6 +410,16 @@ struct ParsedPlaceholderShape {
     text_style: TextStyle,
 }
 
+/// Effective placeholder role: an omitted `type` defaults to `obj` per OOXML
+/// `CT_Placeholder`, while present non-text or unknown types return `None` so
+/// they stay outside the text-placeholder slice.
+fn effective_placeholder_kind(ph: Node<'_, '_>) -> Option<PlaceholderKind> {
+    match ph.attribute("type") {
+        Some(raw) => PlaceholderKind::parse(raw),
+        None => Some(PlaceholderKind::Object),
+    }
+}
+
 fn parse_placeholder_shapes(
     xml: &str,
     part: &str,
@@ -413,10 +440,9 @@ fn parse_placeholder_shapes(
         else {
             continue;
         };
-        let kind = ph
-            .attribute("type")
-            .and_then(PlaceholderKind::parse)
-            .unwrap_or(PlaceholderKind::Object);
+        let Some(kind) = effective_placeholder_kind(ph) else {
+            continue;
+        };
         let idx = ph
             .attribute("idx")
             .and_then(|raw| raw.parse::<u32>().ok())
@@ -895,16 +921,15 @@ pub(crate) fn set_theme_font_family(
 }
 
 fn placeholder_selector_matches(
-    placeholder_kind: Option<PlaceholderKind>,
+    placeholder_kind: PlaceholderKind,
     placeholder_idx: Option<u32>,
     selector: PlaceholderRef,
 ) -> bool {
     if selector.kind.is_none() && selector.idx.is_none() {
         return false;
     }
-    let effective_kind = placeholder_kind.unwrap_or(PlaceholderKind::Object);
     let effective_idx = placeholder_idx.unwrap_or(0);
-    selector.kind.is_none_or(|kind| kind == effective_kind)
+    selector.kind.is_none_or(|kind| kind == placeholder_kind)
         && selector.idx.is_none_or(|idx| idx == effective_idx)
 }
 
@@ -949,7 +974,9 @@ pub(crate) fn set_placeholder_geometry(
         else {
             continue;
         };
-        let kind = ph.attribute("type").and_then(PlaceholderKind::parse);
+        let Some(kind) = effective_placeholder_kind(ph) else {
+            continue;
+        };
         let idx = ph.attribute("idx").and_then(|raw| raw.parse::<u32>().ok());
         if placeholder_selector_matches(kind, idx, selector) {
             matched = Some(candidate);
@@ -1008,23 +1035,16 @@ pub(crate) fn set_placeholder_geometry(
     Ok(true)
 }
 
-fn slide_binding_matches(
-    binding: Option<PlaceholderRef>,
-    layout_kind: PlaceholderKind,
-    layout_idx: u32,
-) -> bool {
+fn slide_binding_matches(binding: Option<PlaceholderRef>, layout_idx: u32) -> bool {
     let Some(binding) = binding else {
         return false;
     };
-    if let Some(kind) = binding.kind {
-        if kind != layout_kind {
-            return false;
-        }
-    }
-    match binding.idx {
-        Some(idx) => idx == layout_idx,
-        None => binding.kind.is_some(),
-    }
+    // OOXML `CT_Placeholder` defaults: `idx` defaults to 0 and slide
+    // placeholders inherit from the layout placeholder with the same effective
+    // `idx` (MS-OI29500 §2.1.1127). `type` is role metadata (default `obj`), so
+    // a slide `body` placeholder matches a layout `<p:ph idx="1"/>` and cannot
+    // consume multiple distinct layout `idx` placeholders with one binding.
+    binding.idx.unwrap_or(0) == layout_idx
 }
 
 /// Reapply a layout to one slide purely through standard OOXML parts:
@@ -1082,7 +1102,7 @@ pub(crate) fn reapply_layout(
         let present = parsed
             .shapes
             .iter()
-            .any(|shape| slide_binding_matches(shape.placeholder, kind, layout_idx));
+            .any(|shape| slide_binding_matches(shape.placeholder, layout_idx));
         if present {
             continue;
         }

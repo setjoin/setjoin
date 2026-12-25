@@ -320,6 +320,13 @@ fn to_i64_saturating(value: u128) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// Whitespace that is a legal soft line-break opportunity. U+00A0 is
+/// whitespace in Unicode but glues its neighbours as a non-breaking space, so
+/// it is measured and carried inside narrow tokens instead.
+fn is_breakable_space(c: char) -> bool {
+    c.is_whitespace() && c != '\u{00A0}'
+}
+
 fn wrap_paragraph(
     paragraph: &str,
     em_emu: u128,
@@ -345,7 +352,9 @@ fn wrap_paragraph(
         };
     while index < chars.len() {
         let c = chars[index];
-        if c.is_whitespace() && c != '\t' && c != '\u{00A0}' {
+        if is_breakable_space(c) {
+            // Breakable whitespace (including `\t`) advances by its measured
+            // width and is discarded when it would start a wrapped line.
             let width = char_width_emu(c, em_emu);
             if current_width > 0 && current_width.saturating_add(width) > max_width {
                 // Wrap before the space; a leading space on the new line is
@@ -365,13 +374,16 @@ fn wrap_paragraph(
             current_width = current_width.saturating_add(width);
             index += 1;
         } else {
-            // Contiguous narrow word: keep Latin/Complex Script words together
+            // Contiguous narrow token: keep Latin/Complex Script words together
             // when possible and fall back to per-character breaks only when a
-            // single word cannot fit the box width.
+            // single word cannot fit the box width. U+00A0 is included here as
+            // a non-breaking glue character, and every iteration advances
+            // `index` because the outer branch already excluded breakable
+            // whitespace and wide East Asian characters.
             let start = index;
             while index < chars.len() {
                 let next = chars[index];
-                if next.is_whitespace() || is_wide_east_asian(next) {
+                if is_breakable_space(next) || is_wide_east_asian(next) {
                     break;
                 }
                 index += 1;
@@ -428,6 +440,9 @@ pub fn layout_text(
     let mut lines: Vec<WrappedLine> = Vec::new();
     if !text.is_empty() {
         for paragraph in text.split('\n') {
+            // Strip the carriage return of CRLF; the paragraph break itself is
+            // represented by the split above.
+            let paragraph = paragraph.strip_suffix('\r').unwrap_or(paragraph);
             wrap_paragraph(paragraph, em_emu, box_width, &mut lines, &resolved_fonts);
         }
     }

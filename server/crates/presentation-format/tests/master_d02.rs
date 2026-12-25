@@ -12,7 +12,16 @@ use setjoin_presentation_format::master_theme::{
     PlaceholderRef, ResolutionSource, RgbColor, Slide, SlideElement, SlideId, SlideLayout,
     SlideMaster, TextStyle, TextStyleSlot, Theme, ThemeColorSlot, ThemeId,
 };
-use setjoin_presentation_format::{open, OpenOutcome};
+use setjoin_presentation_format::{open, EditError, OpenOutcome, PresentationDocument};
+
+fn editable_document(bytes: Vec<u8>) -> PresentationDocument {
+    match open(bytes) {
+        OpenOutcome::Editable(document) => document,
+        OpenOutcome::ReadOnly(read_only) => {
+            panic!("fixture must be editable: {:?}", read_only.reasons())
+        }
+    }
+}
 
 fn scheme() -> ColorScheme {
     ColorScheme::from_array([
@@ -2620,6 +2629,26 @@ mod pptx_roundtrip_fixture {
         file.read_to_string(&mut out).expect("utf-8 part");
         out
     }
+
+    pub fn with_part(bytes: &[u8], name: &str, content: &str) -> Vec<u8> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip open");
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).expect("zip entry");
+            let entry_name = entry.name().expect("zip name").into_owned();
+            let mut data = Vec::new();
+            if entry_name == name {
+                data.extend_from_slice(content.as_bytes());
+            } else {
+                entry.read_to_end(&mut data).expect("zip read");
+            }
+            writer.start_file(entry_name, options).expect("zip entry");
+            writer.write_all(&data).expect("zip write");
+        }
+        writer.finish().expect("zip finish").into_inner()
+    }
 }
 
 #[test]
@@ -2859,4 +2888,327 @@ fn save_reopen_reapply_layout_round_trip_preserves_structured_text() {
     assert!(slide_back.contains("Hello 世界"));
     assert!(slide_back.contains("<a:srgbClr val=\"FF0000\"/>"));
     assert!(slide_back.contains("x=\"999\" y=\"888\""));
+}
+
+#[test]
+fn layout_text_handles_tabs_nbsp_and_crlf_without_hanging() {
+    let resolved = setjoin_presentation_format::master_theme::ResolvedFontSet {
+        latin: "Aptos".to_owned(),
+        east_asian: "Microsoft YaHei".to_owned(),
+        complex_script: "Arial".to_owned(),
+    };
+    let catalog = FontCatalog::new()
+        .with_family("Aptos")
+        .with_family("Microsoft YaHei")
+        .with_family("Arial");
+    // At 18 pt a narrow glyph is 114_300 EMU and a line is 274_320 EMU. The
+    // 457_200 EMU box is two em wide, so the tab-terminated first token and
+    // the NBSP-glued second token wrap deterministically.
+    let box_geometry = geometry(0, 0, 457_200, 10 * 274_320);
+    let layout = layout_text(
+        "a\tb\u{00A0}c\r\nd",
+        &resolved,
+        DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+        box_geometry,
+        &catalog,
+    )
+    .expect("text with tab, NBSP and CRLF lays out");
+    assert_eq!(layout.lines.len(), 3);
+    assert_eq!(layout.lines[0].text, "a\t");
+    assert_eq!(layout.lines[0].width_emu, 228_600);
+    assert_eq!(layout.lines[1].text, "b\u{00A0}c");
+    assert_eq!(layout.lines[1].width_emu, 342_900);
+    assert_eq!(layout.lines[2].text, "d");
+    assert_eq!(layout.lines[2].width_emu, 114_300);
+    assert_eq!(layout.required_width_emu, 342_900);
+    assert_eq!(layout.required_height_emu, 3 * 274_320);
+    assert!(!layout.overflow);
+    assert!(layout.lines.iter().all(|line| !line.text.contains('\r')));
+}
+
+#[test]
+fn non_text_placeholders_are_skipped_for_engine_extraction_and_geometry_edits() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let shape = |id: u32, name: &str, ph: &str, x: i64, y: i64| {
+        format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"100\" cy=\"100\"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></p:txBody></p:sp>"
+        )
+    };
+    let layout_extra = [
+        shape(10, "Picture Placeholder 9", "<p:ph type=\"pic\"/>", 11, 12),
+        shape(11, "Chart Placeholder 10", "<p:ph type=\"chart\"/>", 31, 32),
+        shape(12, "Table Placeholder 11", "<p:ph type=\"tbl\"/>", 41, 42),
+        shape(
+            13,
+            "Object Placeholder 12",
+            "<p:ph type=\"obj\" idx=\"3\"/>",
+            51,
+            52,
+        ),
+    ]
+    .concat();
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "</p:grpSpPr>",
+        &format!("</p:grpSpPr>{layout_extra}"),
+        1,
+    );
+    let master_extra = shape(
+        20,
+        "Master Picture Placeholder 19",
+        "<p:ph type=\"pic\"/>",
+        61,
+        62,
+    );
+    let master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "</p:grpSpPr>",
+        &format!("</p:grpSpPr>{master_extra}"),
+        1,
+    );
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout),
+        fixture::MASTER_PART,
+        &master,
+    );
+    let mut document = editable_document(bytes);
+
+    let engine = document
+        .inheritance_engine()
+        .expect("non-text placeholders must not collide with text placeholder ids");
+    let stored_layout = engine.layout(LayoutId(1)).expect("layout 1");
+    let mut layout_placeholders: Vec<(u32, PlaceholderKind)> = stored_layout
+        .placeholders
+        .iter()
+        .map(|placeholder| (placeholder.id.0, placeholder.kind))
+        .collect();
+    layout_placeholders.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        layout_placeholders,
+        vec![
+            (0, PlaceholderKind::Title),
+            (1, PlaceholderKind::Body),
+            (3, PlaceholderKind::Object),
+        ]
+    );
+    let stored_master = engine.master(MasterId(1)).expect("master 1");
+    let mut master_ids: Vec<u32> = stored_master
+        .placeholders
+        .iter()
+        .map(|placeholder| placeholder.id.0)
+        .collect();
+    master_ids.sort_unstable();
+    assert_eq!(master_ids, vec![0, 1, 2, 3]);
+    assert!(stored_master
+        .placeholders
+        .iter()
+        .all(|placeholder| placeholder.kind != PlaceholderKind::Object || placeholder.id.0 == 3));
+
+    document
+        .set_placeholder_geometry(
+            fixture::LAYOUT1_PART,
+            PlaceholderRef::by_kind(PlaceholderKind::Object),
+            geometry(777, 888, 99, 100),
+        )
+        .expect("text Object placeholder geometry persisted");
+    let saved = document.to_bytes().expect("save");
+    let saved_layout = fixture::read_part(&saved, fixture::LAYOUT1_PART);
+    assert!(saved_layout.contains("x=\"11\" y=\"12\""));
+    assert!(saved_layout.contains("x=\"31\" y=\"32\""));
+    assert!(saved_layout.contains("x=\"41\" y=\"42\""));
+    assert!(saved_layout.contains("x=\"777\" y=\"888\""));
+    assert_eq!(saved_layout.matches("x=\"777\" y=\"888\"").count(), 1);
+}
+
+#[test]
+fn reapply_layout_is_idempotent_for_bare_and_implicit_idx_placeholders() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+
+    // Bare <p:ph/> has effective type="obj" and idx=0. Reapplying a layout
+    // whose placeholder is also bare must not duplicate the slide shape.
+    let bare_slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph/>",
+        1,
+    );
+    assert!(bare_slide.contains("<p:ph/>"));
+    let bare_layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph/>",
+        1,
+    );
+    assert!(bare_layout.contains("<p:ph/>"));
+    let bare_bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::SLIDE_PART, &bare_slide),
+        fixture::LAYOUT1_PART,
+        &bare_layout,
+    );
+    let mut bare_document = editable_document(bare_bytes);
+    bare_document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("first reapply");
+    bare_document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("second reapply");
+    let bare_snapshot = bare_document.snapshot();
+    assert_eq!(bare_snapshot.slides[0].shapes.len(), 2);
+    let saved_bare = fixture::read_part(
+        &bare_document.to_bytes().expect("save bare"),
+        fixture::SLIDE_PART,
+    );
+    assert_eq!(saved_bare.matches("<p:ph/>").count(), 1);
+
+    // A slide `type="body" idx="1"` placeholder binds to a layout
+    // `<p:ph idx="1"/>` (effective obj) by idx without duplicating idx 1.
+    let implicit_layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:ph type=\"body\" idx=\"1\"/>",
+        "<p:ph idx=\"1\"/>",
+        1,
+    );
+    assert!(implicit_layout.contains("<p:ph idx=\"1\"/>"));
+    let implicit_bytes = fixture::with_part(&base, fixture::LAYOUT1_PART, &implicit_layout);
+    let mut implicit_document = editable_document(implicit_bytes);
+    implicit_document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply implicit obj layout");
+    assert_eq!(implicit_document.snapshot().slides[0].shapes.len(), 2);
+    let saved_implicit = fixture::read_part(
+        &implicit_document.to_bytes().expect("save implicit"),
+        fixture::SLIDE_PART,
+    );
+    assert_eq!(saved_implicit.matches("idx=\"1\"").count(), 1);
+}
+
+#[test]
+fn reapply_layout_materializes_distinct_multi_body_idx_placeholders() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"body\" idx=\"1\"/>",
+        "<p:ph type=\"body\"/>",
+        1,
+    );
+    assert!(slide.contains("<p:ph type=\"body\"/>"));
+    let layout = fixture::read_part(&base, fixture::LAYOUT2_PART).replacen(
+        "<p:ph type=\"subTitle\" idx=\"2\"/>",
+        "<p:ph type=\"body\" idx=\"2\"/>",
+        1,
+    );
+    assert!(layout.contains("<p:ph type=\"body\" idx=\"1\"/>"));
+    assert!(layout.contains("<p:ph type=\"body\" idx=\"2\"/>"));
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::SLIDE_PART, &slide),
+        fixture::LAYOUT2_PART,
+        &layout,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply multi-body layout");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 4);
+    let bindings: Vec<Option<PlaceholderRef>> = snapshot.slides[0]
+        .shapes
+        .iter()
+        .map(|shape| shape.placeholder)
+        .collect();
+    assert_eq!(
+        bindings,
+        vec![
+            Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Title),
+                idx: None,
+            }),
+            Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Body),
+                idx: None,
+            }),
+            Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Body),
+                idx: Some(1),
+            }),
+            Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Body),
+                idx: Some(2),
+            }),
+        ]
+    );
+    let saved_slide = fixture::read_part(
+        &document.to_bytes().expect("save multi-body"),
+        fixture::SLIDE_PART,
+    );
+    assert_eq!(saved_slide.matches("<p:ph type=\"body\"/>").count(), 1);
+    assert_eq!(
+        saved_slide
+            .matches("<p:ph type=\"body\" idx=\"1\"/>")
+            .count(),
+        1
+    );
+    assert_eq!(
+        saved_slide
+            .matches("<p:ph type=\"body\" idx=\"2\"/>")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn invalid_color_transform_values_return_invalid_edit() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let theme_xml = fixture::read_part(&base, fixture::THEME_PART);
+    let slot = "<a:accent1><a:srgbClr val=\"2563EB\"/></a:accent1>";
+    assert!(theme_xml.contains(slot));
+    for transform in ["tint", "shade", "alpha", "alphaMod"] {
+        for attribute in [
+            "",
+            " val=\"50%\"",
+            " val=\"-1\"",
+            " val=\"abc\"",
+            " val=\"100001\"",
+        ] {
+            let replacement = format!(
+                "<a:accent1><a:srgbClr val=\"2563EB\"><a:{transform}{attribute}/></a:srgbClr></a:accent1>"
+            );
+            let modified = theme_xml.replace(slot, &replacement);
+            assert_ne!(modified, theme_xml);
+            let bytes = fixture::with_part(&base, fixture::THEME_PART, &modified);
+            let document = editable_document(bytes);
+            let error = document
+                .inheritance_engine()
+                .expect_err("invalid transform val must fail closed");
+            assert!(
+                matches!(error, EditError::InvalidEdit(_)),
+                "expected InvalidEdit for {transform}{attribute}, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains(transform),
+                "error detail should name {transform}: {error}"
+            );
+        }
+    }
+
+    // A valid bounded transform is still accepted by the color parser.
+    let master_xml = fixture::read_part(&base, fixture::MASTER_PART);
+    let bg = "<a:schemeClr val=\"bg1\"/>";
+    assert!(master_xml.contains(bg));
+    let modified_master = master_xml.replace(
+        bg,
+        "<a:schemeClr val=\"bg1\"><a:tint val=\"50000\"/></a:schemeClr>",
+    );
+    let bytes = fixture::with_part(&base, fixture::MASTER_PART, &modified_master);
+    let document = editable_document(bytes);
+    let engine = document
+        .inheritance_engine()
+        .expect("valid tint transform parses");
+    let master = engine.master(MasterId(1)).expect("master 1");
+    let background = master.background.as_ref().expect("master background");
+    assert_eq!(
+        background.color.transforms,
+        vec![ColorTransform::Tint(50_000)]
+    );
 }
