@@ -231,6 +231,7 @@ struct BundledCatalogs {
     queues: Catalog,
     attachments: Catalog,
     a01: Catalog,
+    a02: Catalog,
 }
 
 // Every sync page can request a version acknowledgement. Build these fixed
@@ -245,12 +246,15 @@ fn bundled_catalogs() -> Result<&'static BundledCatalogs, OfflineError> {
     crate::schema::apply_generic(&generic)?;
     let a01 = Connection::open_in_memory()?;
     crate::a01::apply_schema(&a01)?;
+    let a02 = Connection::open_in_memory()?;
+    crate::a02::apply_schema(&a02)?;
     let catalogs = BundledCatalogs {
         generic: catalog(&generic)?,
         base: expected_group(&MAIL_MANIFEST_STEPS[0])?,
         queues: expected_group(&MAIL_MANIFEST_STEPS[1])?,
         attachments: expected_group(&MAIL_MANIFEST_STEPS[2])?,
         a01: catalog(&a01)?,
+        a02: catalog(&a02)?,
     };
     Ok(CATALOGS.get_or_init(|| catalogs))
 }
@@ -292,10 +296,11 @@ pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, Offlin
         ],
         "58812430798da16514f4f49f1db5f8f316e140b9a570d308877d39dc02346183",
     )?;
-    // A01 (#972) additive owner-scoped cache tables. Pre-A01 v3 stores have
-    // none of them and are upgraded in-place by `apply_schema` inside the same
-    // native transaction; partial/unknown A01 shapes are refused.
+    // A01 (#972) and A02 (#973) additive owner-scoped tables. Pre-A01 and
+    // pre-A02 v3 stores are upgraded in-place by `apply_schema` inside the same
+    // native transaction; partial/unknown shapes and (a01=false, a02=true) are refused.
     let a01_present = match_group(&mut disk, &bundled.a01, false)? > 0;
+    let a02_present = match_group(&mut disk, &bundled.a02, false)? > 0;
     if !disk.is_empty() || current == capture || (current && blobs) {
         return Err(unexpected());
     }
@@ -309,10 +314,18 @@ pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, Offlin
     // Unversioned one-shot stores may have completed just part of v2. Only a
     // subset of the exact bundled v2 statements can be safely replayed.
     let full_v2 = optional_count == bundled.queues.len();
-    let version = match (current, full_v2, a01_present, marker.as_deref()) {
-        (true, true, _, Some("3")) => 3,
-        (false, true, false, Some("2") | None) => 2,
-        (false, false, false, Some("1") | None) => 1,
+    let version = match (
+        current,
+        full_v2,
+        a01_present,
+        a02_present,
+        marker.as_deref(),
+    ) {
+        (true, true, false, false, Some("3")) => 3,
+        (true, true, true, false, Some("3")) => 3,
+        (true, true, true, true, Some("3")) => 3,
+        (false, true, false, false, Some("2") | None) => 2,
+        (false, false, false, false, Some("1") | None) => 1,
         _ => return Err(unexpected()),
     };
     Ok(DetectedSchema { version })
@@ -471,6 +484,9 @@ pub(crate) fn open_registered(conn: &Connection, profile: &str) -> Result<(), Of
         }
     }
     migrate(&tx, "mail", MAIL_SCHEMA_VERSION)?;
+    // Cold-start crash recovery runs strictly once before publishing the
+    // connection to `OfflineCore.stores`, so it cannot race live submissions.
+    crate::a02::recover_interrupted_submissions(&tx)?;
     if fresh {
         crate::schema::apply_generic(&tx)?;
         tx.execute(
@@ -505,6 +521,7 @@ fn migrate(tx: &Transaction<'_>, app_key: &str, target_version: i64) -> Result<i
     }
     if app_key == "mail" && plan.resulting_version >= 3 {
         crate::a01::apply_schema(tx)?;
+        crate::a02::apply_schema(tx)?;
     }
     if !plan.steps.is_empty() {
         tx.execute(
