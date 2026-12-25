@@ -1607,4 +1607,333 @@ mod tests {
             Some("application/problem+json")
         );
     }
+
+    fn test_ctx() -> RequestContext {
+        RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                proto: "https",
+            },
+        }
+    }
+
+    fn empty_req(uri: &str, method: Method) -> Request<Body> {
+        use http_body_util::BodyExt;
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .expect("request")
+    }
+
+    #[test]
+    fn method_kind_and_path_helpers_reject_non_notes_inputs() {
+        assert_eq!(method_kind(&Method::GET), Some(MethodKind::Get));
+        assert_eq!(method_kind(&Method::HEAD), Some(MethodKind::Get));
+        assert_eq!(method_kind(&Method::POST), Some(MethodKind::Post));
+        assert_eq!(method_kind(&Method::PATCH), Some(MethodKind::Patch));
+        assert_eq!(method_kind(&Method::DELETE), Some(MethodKind::Delete));
+        assert_eq!(method_kind(&Method::PUT), None);
+        assert_eq!(method_kind(&Method::OPTIONS), None);
+
+        assert!(is_page_segment("00000000-0000-4000-8000-000000000001"));
+        assert!(!is_page_segment(""));
+        for reserved in RESERVED_PAGE_SEGMENTS {
+            assert!(!is_page_segment(reserved));
+        }
+
+        assert_eq!(page_id_from_path("/notes/abc"), None);
+        assert_eq!(page_id_from_path("/api/chat/abc"), None);
+        assert_eq!(collection_id_from_path("/notes/notebooks/abc"), None);
+        assert_eq!(collection_id_from_path("/api/drive/notebooks/abc"), None);
+    }
+
+    #[test]
+    fn idempotency_key_validates_nonzero_uuid_header() {
+        let missing = empty_req("/api/notes/notebooks", Method::POST);
+        assert_eq!(idempotency_key(&missing), None);
+
+        let mut bad = empty_req("/api/notes/notebooks", Method::POST);
+        bad.headers_mut()
+            .insert("idempotency-key", "not-a-uuid".parse().unwrap());
+        assert_eq!(idempotency_key(&bad), None);
+
+        let mut zero = empty_req("/api/notes/notebooks", Method::POST);
+        zero.headers_mut().insert(
+            "idempotency-key",
+            "00000000-0000-0000-0000-000000000000".parse().unwrap(),
+        );
+        assert_eq!(idempotency_key(&zero), None);
+
+        let mut valid = empty_req("/api/notes/notebooks", Method::POST);
+        valid.headers_mut().insert(
+            "idempotency-key",
+            " 91000100-0000-4000-8000-000000000001 ".parse().unwrap(),
+        );
+        assert_eq!(
+            idempotency_key(&valid).map(setjoin_notes::uuid_text),
+            Some("91000100-0000-4000-8000-000000000001".to_owned())
+        );
+    }
+
+    #[test]
+    fn body_deserializers_handle_double_option_color_and_unknown_fields() {
+        let title: TitleBody = serde_json::from_value(json!({"title": "Work"})).unwrap();
+        assert_eq!(title.title, "Work");
+        assert!(serde_json::from_value::<TitleBody>(json!({"title": "Work", "x": 1})).is_err());
+
+        let create: CreatePageBody = serde_json::from_value(json!({})).unwrap();
+        assert!(create.title.is_none());
+        assert!(create.content.is_none());
+        assert!(create.parent_page_id.is_none());
+        assert!(create.before_page_id.is_none());
+        assert!(create.after_page_id.is_none());
+
+        let omitted: SavePageBody = serde_json::from_value(json!({
+            "baseRevision": 1,
+            "title": "T",
+            "content": {"type": "doc", "content": []},
+            "categories": []
+        }))
+        .unwrap();
+        assert_eq!(omitted.color, None);
+
+        let cleared: SavePageBody = serde_json::from_value(json!({
+            "baseRevision": 1,
+            "title": "T",
+            "content": {"type": "doc", "content": []},
+            "categories": ["a"],
+            "color": null
+        }))
+        .unwrap();
+        assert_eq!(cleared.color, Some(None));
+
+        let set: SavePageBody = serde_json::from_value(json!({
+            "baseRevision": 2,
+            "title": "T",
+            "content": {"type": "doc", "content": []},
+            "categories": [],
+            "color": "yellow"
+        }))
+        .unwrap();
+        assert_eq!(set.color, Some(Some("yellow".to_owned())));
+        assert!(serde_json::from_value::<SavePageBody>(json!({
+            "baseRevision": 1,
+            "title": "T",
+            "content": {"type": "doc", "content": []},
+            "categories": [],
+            "color": 42
+        }))
+        .is_err());
+
+        let copy: CopyPageBody = serde_json::from_value(json!({
+            "targetSectionId": "00000000-0000-4000-8000-000000000002",
+            "title": "Copy"
+        }))
+        .unwrap();
+        assert_eq!(copy.title.as_deref(), Some("Copy"));
+        assert!(copy.target_parent_page_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn response_helpers_map_outcomes_conflicts_and_read_errors() {
+        use http_body_util::BodyExt;
+        let c = test_ctx();
+
+        let ok = json_response(201, &json!({"id": "1"}), &c, "req-1".into());
+        assert_eq!(ok.status().as_u16(), 201);
+        assert_eq!(
+            ok.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some(NO_STORE)
+        );
+
+        let blank = notes_problem(500, "err", "", "/api/notes/x", &c, "req-2".into(), None);
+        let blank_body: Value =
+            serde_json::from_slice(&blank.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(blank_body["type"], "about:blank");
+
+        let conflict_failure = StatementFailure {
+            sqlstate: Some("BZ337".into()),
+            message: "conflict".into(),
+            hint: Some(
+                json!({
+                    "slug": "notes_revision_conflict",
+                    "currentSourceTreeVersion": 1,
+                    "currentTargetTreeVersion": 2,
+                    "currentRevision": 3,
+                    "conflictCopyId": "abc",
+                    "conflictCopyRevision": 1
+                })
+                .to_string(),
+            ),
+        };
+        let extras = conflict_extras(&conflict_failure);
+        assert_eq!(extras["currentSourceTreeVersion"], 1);
+        assert_eq!(extras["currentTargetTreeVersion"], 2);
+        assert_eq!(extras["currentRevision"], 3);
+        assert_eq!(extras["conflictCopyId"], "abc");
+        assert_eq!(extras["conflictCopyRevision"], 1);
+
+        let bz040 = failure_response(
+            &StatementFailure {
+                sqlstate: Some("BZ040".into()),
+                message: "bad".into(),
+                hint: None,
+            },
+            "/api/notes/x",
+            &c,
+            "req-3".into(),
+        );
+        assert_eq!(bz040.status().as_u16(), 400);
+
+        // committed_json branches
+        assert_eq!(
+            committed_json(
+                CommandOutcome::Committed(json!({"ok": true})),
+                200,
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            200
+        );
+        assert_eq!(
+            committed_json(
+                CommandOutcome::Unknown {
+                    operation: setjoin_contracts::ids::OperationId([1; 16]),
+                },
+                200,
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            503
+        );
+        assert_eq!(
+            committed_json(
+                CommandOutcome::RolledBack(Rejection::Statement(StatementFailure {
+                    sqlstate: Some("BZ334".into()),
+                    message: "nf".into(),
+                    hint: None,
+                })),
+                200,
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            404
+        );
+        assert_eq!(
+            committed_json(
+                CommandOutcome::RolledBack(Rejection::Body(StatementFailure {
+                    sqlstate: Some("BZ339".into()),
+                    message: "idem".into(),
+                    hint: None,
+                })),
+                200,
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            409
+        );
+        assert_eq!(
+            committed_json(
+                CommandOutcome::RolledBack(Rejection::Unavailable),
+                200,
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            503
+        );
+
+        // committed_no_content branches
+        assert_eq!(
+            committed_no_content(
+                CommandOutcome::Committed(json!({})),
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            204
+        );
+        assert_eq!(
+            committed_no_content(
+                CommandOutcome::Unknown {
+                    operation: setjoin_contracts::ids::OperationId([2; 16]),
+                },
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            503
+        );
+        assert_eq!(
+            committed_no_content(
+                CommandOutcome::RolledBack(Rejection::Body(StatementFailure {
+                    sqlstate: Some("BZ340".into()),
+                    message: "not empty".into(),
+                    hint: None,
+                })),
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            409
+        );
+        assert_eq!(
+            committed_no_content(
+                CommandOutcome::RolledBack(Rejection::Unavailable),
+                "/api/notes/x",
+                &c,
+                "r".into()
+            )
+            .status()
+            .as_u16(),
+            503
+        );
+
+        // read_failure branches
+        assert_eq!(
+            read_failure(JsonBodyError::TooLarge, "/api/notes/x", &c, "r".into())
+                .status()
+                .as_u16(),
+            413
+        );
+        assert_eq!(
+            read_failure(JsonBodyError::Invalid, "/api/notes/x", &c, "r".into())
+                .status()
+                .as_u16(),
+            400
+        );
+        assert_eq!(
+            read_failure(JsonBodyError::Trailing, "/api/notes/x", &c, "r".into())
+                .status()
+                .as_u16(),
+            400
+        );
+    }
 }

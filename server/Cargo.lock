@@ -6796,6 +6796,7 @@ dependencies = [
  "setjoin-mailboxes",
  "setjoin-meet",
  "setjoin-mime",
+ "setjoin-notes",
  "setjoin-office",
  "setjoin-pg",
  "setjoin-platform",

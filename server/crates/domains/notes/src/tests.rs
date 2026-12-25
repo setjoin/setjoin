@@ -372,3 +372,154 @@ fn empty_document_shape_is_stable() {
     assert_eq!(search_text(&doc("hello")).unwrap(), "hello");
     assert_eq!(normalize_title("e\u{0301}").unwrap(), "\u{00e9}");
 }
+
+#[test]
+fn canonical_edge_cases_cover_remaining_validation_branches() {
+    // normalize_required_title happy path
+    assert_eq!(normalize_required_title("  Title  ").unwrap(), "Title");
+    // category_matches with blank/whitespace filter matches all
+    assert!(category_matches(&["Work".to_string()], "   "));
+    assert!(category_matches(&[], ""));
+    // validate_category_filter None, valid normalized, and > CATEGORY_LEN_MAX
+    assert_eq!(validate_category_filter(None).unwrap(), None);
+    assert_eq!(
+        validate_category_filter(Some("  Work   Items ")).unwrap(),
+        Some("Work Items".into())
+    );
+    assert_eq!(
+        validate_category_filter(Some(&"a".repeat(CATEGORY_LEN_MAX + 1))).unwrap_err(),
+        NotesError::InvalidCategory
+    );
+    // validate_search_cursor None and valid
+    assert_eq!(validate_search_cursor(None).unwrap(), None);
+    assert_eq!(
+        validate_search_cursor(Some(
+            "v1|2026-01-01T00:00:00Z|00000000-0000-4000-8000-000000000001"
+        ))
+        .unwrap()
+        .as_deref(),
+        Some("v1|2026-01-01T00:00:00Z|00000000-0000-4000-8000-000000000001")
+    );
+    // validate_href: http/https missing "//" and empty mailto:
+    assert_eq!(
+        validate_href("https:example.com").unwrap_err(),
+        NotesError::InvalidLink
+    );
+    assert_eq!(
+        validate_href("http:example.com").unwrap_err(),
+        NotesError::InvalidLink
+    );
+    assert_eq!(
+        validate_href("mailto:").unwrap_err(),
+        NotesError::InvalidLink
+    );
+
+    // Mark validation edge cases
+    let mark_cases = [
+        (
+            json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"bold","extra":true}]}]}]}),
+            NotesError::InvalidDocument,
+        ),
+        (
+            json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"italic","attrs":{}}]}]}]}),
+            NotesError::InvalidDocument,
+        ),
+        (
+            json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"link","attrs":{"href":"https://example.com","title":"x"}}]}]}]}),
+            NotesError::InvalidLink,
+        ),
+        (
+            json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"link","attrs":{"notHref":"https://example.com"}}]}]}]}),
+            NotesError::InvalidLink,
+        ),
+    ];
+    for (content, expected) in mark_cases {
+        assert_eq!(validate_content(&content).unwrap_err(), expected);
+    }
+
+    // Node parent/child and forbidden-field rules
+    let node_cases = [
+        // doc nested inside listItem (parent.is_some())
+        json!({"type":"doc","content":[{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[]},{"type":"doc","content":[]}]}]}]}),
+        // non-doc at root
+        json!({"type":"paragraph","content":[]}),
+        // listItem inside listItem
+        json!({"type":"doc","content":[{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[]},{"type":"listItem","content":[{"type":"paragraph","content":[]}]}]}]}]}),
+        // taskItem inside listItem
+        json!({"type":"doc","content":[{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"paragraph","content":[]},{"type":"taskItem","content":[{"type":"paragraph","content":[]}]}]}]}]}),
+        // attrs on paragraph
+        json!({"type":"doc","content":[{"type":"paragraph","attrs":{},"content":[]}]}),
+        // marks on paragraph
+        json!({"type":"doc","content":[{"type":"paragraph","marks":[],"content":[]}]}),
+        // text field on paragraph
+        json!({"type":"doc","content":[{"type":"paragraph","text":"bad","content":[]}]}),
+        // content field on text
+        json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","content":[]}]}]}),
+        // orderedList unknown attr
+        json!({"type":"doc","content":[{"type":"orderedList","attrs":{"bad":1},"content":[]}]}),
+        // taskItem unknown attr
+        json!({"type":"doc","content":[{"type":"taskList","content":[{"type":"taskItem","attrs":{"bad":true},"content":[{"type":"paragraph","content":[]}]}]}]}),
+        // doc direct child that is text (disallowed by doc child check)
+        json!({"type":"doc","content":[{"type":"text","text":"oops"}]}),
+        // doc missing content field
+        json!({"type":"doc"}),
+    ];
+    for content in node_cases {
+        assert_eq!(
+            validate_content(&content).unwrap_err(),
+            NotesError::InvalidDocument,
+            "{content}"
+        );
+    }
+
+    // Valid empty attrs objects for orderedList and taskItem
+    validate_content(&json!({
+        "type": "doc",
+        "content": [
+            {"type": "orderedList", "attrs": {}, "content": []},
+            {"type": "taskList", "content": [
+                {"type": "taskItem", "attrs": {}, "content": [{"type": "paragraph", "content": []}]}
+            ]}
+        ]
+    }))
+    .unwrap();
+
+    // Node count > CONTENT_NODES_MAX (2000) while remaining under byte limit
+    let many_texts: Vec<Value> = (0..CONTENT_NODES_MAX)
+        .map(|_| json!({"type":"text","text":"a"}))
+        .collect();
+    let too_many_nodes = json!({
+        "type": "doc",
+        "content": [{"type": "paragraph", "content": many_texts}]
+    });
+    assert_eq!(
+        validate_content(&too_many_nodes).unwrap_err(),
+        NotesError::DocumentTooLarge
+    );
+
+    // Byte length > CONTENT_BYTES_MAX (262_144)
+    let big_chunks: Vec<Value> = (0..15)
+        .map(|_| json!({"type":"text","text":"a".repeat(TEXT_NODE_MAX)}))
+        .collect();
+    let too_many_bytes = json!({
+        "type": "doc",
+        "content": [{"type": "paragraph", "content": big_chunks}]
+    });
+    assert_eq!(
+        validate_content(&too_many_bytes).unwrap_err(),
+        NotesError::DocumentTooLarge
+    );
+
+    // search_text > SEARCH_TEXT_BYTES_MAX (65_536)
+    let long_search = json!({
+        "type": "doc",
+        "content": [{
+            "type": "paragraph",
+            "content": [{"type": "text", "text": "a".repeat(SEARCH_TEXT_BYTES_MAX + 1)}]
+        }]
+    });
+    assert_eq!(
+        search_text(&long_search).unwrap_err(),
+        NotesError::DocumentTooLarge
+    );
+}
