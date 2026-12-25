@@ -1334,7 +1334,7 @@ mod tests {
             "'unterminated!A1",
             "'Sheet1'",
             "Table1[Amount]!A1",
-            "[Bare]",
+            "[Book.xlsx]Sheet1",
         ] {
             let result = scan_sheet_references(formula);
             assert!(result.is_err(), "{formula:?} must be rejected");

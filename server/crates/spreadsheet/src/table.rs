@@ -668,14 +668,25 @@ fn parse_column_selector(text: &str, full_inner: &str) -> Result<(String, Option
     )))
 }
 
-/// Parse an unqualified structured reference (`[@Col]` or `[@[Col Name]]`) at `pos`.
-/// External workbook references (`[Book.xlsx]Sheet1!A1`) are rejected as `Error::Unsupported`.
+/// Parse an unqualified structured reference (`[@Col]`, `[[#This Row],[Qty]]`,
+/// `[#All]`, or `[Amount]`) at `pos`. External workbook references
+/// (`[Book.xlsx]Sheet1!A1`, `[Book.xlsx]Sheet1`, etc.) are rejected as
+/// `Error::Unsupported`.
 pub(crate) fn parse_unqualified_structured_ref_at(
     formula: &str,
     pos: usize,
 ) -> Result<(StructuredRef, usize)> {
     let (inner, end) = read_balanced_brackets(formula, pos)?;
-    if formula[end..].starts_with('!') || !inner.trim_start().starts_with('@') {
+    if let Some(next) = formula[end..].chars().next() {
+        if next == '!' || next == '\'' || next == '[' || next.is_alphanumeric() || next == '_' {
+            return Err(Error::Unsupported(
+                "external workbook and structured references in formulas are not supported"
+                    .to_owned(),
+            ));
+        }
+    }
+    let trimmed = inner.trim();
+    if trimmed.contains(".xls") {
         return Err(Error::Unsupported(
             "external workbook and structured references in formulas are not supported".to_owned(),
         ));
@@ -1260,7 +1271,7 @@ pub(crate) fn apply_grid_edit_to_tables(
                     let mut existing_names: BTreeSet<String> = table
                         .columns
                         .iter()
-                        .map(|c| c.name.to_lowercase())
+                        .map(|c| c.name.trim().to_lowercase())
                         .collect();
                     let mut new_cols = Vec::with_capacity(count as usize);
                     for _ in 0..count {
@@ -1281,7 +1292,7 @@ pub(crate) fn apply_grid_edit_to_tables(
                     table.columns.splice(insert_idx..insert_idx, new_cols);
                     table.end = CellAddr::new(table.end.row(), new_end)?;
                     if let Some((af_s, af_e)) = table.auto_filter_ref {
-                        let (_, e) = shift_range_for_insert(
+                        let (s, e) = shift_range_for_insert(
                             af_s.column(),
                             af_e.column(),
                             at,
@@ -1289,13 +1300,21 @@ pub(crate) fn apply_grid_edit_to_tables(
                             CellAddr::MAX_COLUMN,
                             "columns",
                         )?;
-                        let rel_insert = at.saturating_sub(af_s.column());
-                        if let Some(inner) = &table.auto_filter_inner_xml {
-                            table.auto_filter_inner_xml =
-                                shift_filter_column_ids_for_insert(inner, rel_insert, count);
+                        if at <= af_e.column() && at > af_s.column() {
+                            let rel_insert = at - af_s.column();
+                            if let Some(inner) = &table.auto_filter_inner_xml {
+                                table.auto_filter_inner_xml = shift_filter_column_ids_for_insert(
+                                    inner,
+                                    &table.root_namespaces,
+                                    rel_insert,
+                                    count,
+                                )?;
+                            }
                         }
-                        table.auto_filter_ref =
-                            Some((af_s, CellAddr::new(af_e.row(), e.min(new_end))?));
+                        table.auto_filter_ref = Some((
+                            CellAddr::new(af_s.row(), s.min(new_end))?,
+                            CellAddr::new(af_e.row(), e.min(new_end))?,
+                        ));
                     }
                     modified = true;
                 }
@@ -1345,12 +1364,22 @@ pub(crate) fn apply_grid_edit_to_tables(
                         table.start = CellAddr::new(table.start.row(), ns)?;
                         table.end = CellAddr::new(table.end.row(), ne)?;
                         if let Some((af_s, af_e)) = table.auto_filter_ref {
-                            if let Some(inner) = &table.auto_filter_inner_xml {
-                                let rel_start = at.saturating_sub(af_s.column());
-                                let rel_end = del_end.saturating_sub(af_s.column());
-                                table.auto_filter_inner_xml = shift_filter_column_ids_for_delete(
-                                    inner, rel_start, rel_end, count,
-                                );
+                            if del_end >= af_s.column() && at <= af_e.column() {
+                                if let Some(inner) = &table.auto_filter_inner_xml {
+                                    let overlap_start = at.max(af_s.column());
+                                    let overlap_end = del_end.min(af_e.column());
+                                    let rel_start = overlap_start - af_s.column();
+                                    let rel_end = overlap_end - af_s.column();
+                                    let deleted_in_af = overlap_end - overlap_start + 1;
+                                    table.auto_filter_inner_xml =
+                                        shift_filter_column_ids_for_delete(
+                                            inner,
+                                            &table.root_namespaces,
+                                            rel_start,
+                                            rel_end,
+                                            deleted_in_af,
+                                        )?;
+                                }
                             }
                             table.auto_filter_ref =
                                 shift_range_for_delete(af_s.column(), af_e.column(), at, count)
@@ -1388,27 +1417,52 @@ pub(crate) fn apply_grid_edit_to_tables(
     Ok(dirty_names)
 }
 
+fn wrap_auto_filter_inner(inner: &str, root_namespaces: &[(String, String)]) -> (String, usize) {
+    let mut open = format!("<root xmlns=\"{MAIN_NS}\"");
+    for (name, uri) in root_namespaces {
+        open.push(' ');
+        open.push_str(name);
+        open.push_str("=\"");
+        open.push_str(&escape_attr(uri));
+        open.push('"');
+    }
+    open.push('>');
+    let prefix_len = open.len();
+    open.push_str(inner);
+    open.push_str("</root>");
+    (open, prefix_len)
+}
+
 /// Shift 0-based `filterColumn/@colId` attributes inside preserved `<autoFilter>`
 /// children when columns are inserted inside the table.
-fn shift_filter_column_ids_for_insert(inner: &str, rel_at: u32, count: u32) -> Option<String> {
-    let wrapped = format!("<root xmlns=\"{MAIN_NS}\">{inner}</root>");
-    let doc = parse_xml(&wrapped, "autoFilter children").ok()?;
-    let prefix_len = format!("<root xmlns=\"{MAIN_NS}\">").len();
+fn shift_filter_column_ids_for_insert(
+    inner: &str,
+    root_namespaces: &[(String, String)],
+    rel_at: u32,
+    count: u32,
+) -> Result<Option<String>> {
+    let (wrapped, prefix_len) = wrap_auto_filter_inner(inner, root_namespaces);
+    let doc = parse_xml(&wrapped, "autoFilter children")?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for child in doc.root_element().children().filter(Node::is_element) {
         if child.tag_name().name() != "filterColumn" {
             continue;
         }
         if let Some(raw_id) = attr_value(child, "colId") {
-            if let Ok(col_id) = raw_id.trim().parse::<u32>() {
-                if col_id >= rel_at {
-                    let new_id = col_id.saturating_add(count);
-                    let raw_elem = &wrapped[child.range()];
-                    let updated = crate::xml::set_attr(raw_elem, "colId", &new_id.to_string());
-                    let start = child.range().start.saturating_sub(prefix_len);
-                    let end = child.range().end.saturating_sub(prefix_len);
-                    edits.push((start, end, updated));
-                }
+            let col_id = raw_id.trim().parse::<u32>().map_err(|_| {
+                Error::Invalid(format!(
+                    "autoFilter filterColumn has invalid colId {raw_id:?}"
+                ))
+            })?;
+            if col_id >= rel_at {
+                let new_id = col_id
+                    .checked_add(count)
+                    .ok_or_else(|| Error::Conflict("filterColumn colId overflow".to_owned()))?;
+                let raw_elem = &wrapped[child.range()];
+                let updated = crate::xml::set_attr(raw_elem, "colId", &new_id.to_string());
+                let start = child.range().start.saturating_sub(prefix_len);
+                let end = child.range().end.saturating_sub(prefix_len);
+                edits.push((start, end, updated));
             }
         }
     }
@@ -1416,37 +1470,40 @@ fn shift_filter_column_ids_for_insert(inner: &str, rel_at: u32, count: u32) -> O
     for (start, end, replacement) in edits.into_iter().rev() {
         out.replace_range(start..end, &replacement);
     }
-    (!out.is_empty()).then_some(out)
+    Ok((!out.is_empty()).then_some(out))
 }
 
 /// Drop or decrement 0-based `filterColumn/@colId` attributes when columns are
 /// deleted inside the table.
 fn shift_filter_column_ids_for_delete(
     inner: &str,
+    root_namespaces: &[(String, String)],
     rel_start: u32,
     rel_end: u32,
     count: u32,
-) -> Option<String> {
-    let wrapped = format!("<root xmlns=\"{MAIN_NS}\">{inner}</root>");
-    let doc = parse_xml(&wrapped, "autoFilter children").ok()?;
-    let prefix_len = format!("<root xmlns=\"{MAIN_NS}\">").len();
+) -> Result<Option<String>> {
+    let (wrapped, prefix_len) = wrap_auto_filter_inner(inner, root_namespaces);
+    let doc = parse_xml(&wrapped, "autoFilter children")?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for child in doc.root_element().children().filter(Node::is_element) {
         if child.tag_name().name() != "filterColumn" {
             continue;
         }
         if let Some(raw_id) = attr_value(child, "colId") {
-            if let Ok(col_id) = raw_id.trim().parse::<u32>() {
-                let start = child.range().start.saturating_sub(prefix_len);
-                let end = child.range().end.saturating_sub(prefix_len);
-                if col_id >= rel_start && col_id <= rel_end {
-                    edits.push((start, end, String::new()));
-                } else if col_id > rel_end {
-                    let new_id = col_id.saturating_sub(count);
-                    let raw_elem = &wrapped[child.range()];
-                    let updated = crate::xml::set_attr(raw_elem, "colId", &new_id.to_string());
-                    edits.push((start, end, updated));
-                }
+            let col_id = raw_id.trim().parse::<u32>().map_err(|_| {
+                Error::Invalid(format!(
+                    "autoFilter filterColumn has invalid colId {raw_id:?}"
+                ))
+            })?;
+            let start = child.range().start.saturating_sub(prefix_len);
+            let end = child.range().end.saturating_sub(prefix_len);
+            if col_id >= rel_start && col_id <= rel_end {
+                edits.push((start, end, String::new()));
+            } else if col_id > rel_end {
+                let new_id = col_id.saturating_sub(count);
+                let raw_elem = &wrapped[child.range()];
+                let updated = crate::xml::set_attr(raw_elem, "colId", &new_id.to_string());
+                edits.push((start, end, updated));
             }
         }
     }
@@ -1454,7 +1511,7 @@ fn shift_filter_column_ids_for_delete(
     for (start, end, replacement) in edits.into_iter().rev() {
         out.replace_range(start..end, &replacement);
     }
-    (!out.trim().is_empty()).then_some(out)
+    Ok((!out.trim().is_empty()).then_some(out))
 }
 
 /// Shift owning sheet indices when a worksheet is inserted at `inserted_at`.

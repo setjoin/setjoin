@@ -1849,6 +1849,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     .into_iter()
     .collect();
     let mut sheet_table_rels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut seen_table_parts: BTreeSet<String> = BTreeSet::new();
     for sheet in &raw_sheets {
         expected.insert(sheet.part.clone());
         if let Some(rels_path) = sheet_rels_part(&sheet.part) {
@@ -1857,6 +1858,11 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
                 let table_rels = parse_sheet_rels(rels_xml, &rels_path)?;
                 expected.insert(rels_path);
                 for table_path in table_rels.values() {
+                    if !seen_table_parts.insert(table_path.clone()) {
+                        return Err(Error::Invalid(format!(
+                            "table part {table_path:?} is referenced by more than one worksheet"
+                        )));
+                    }
                     expected.insert(table_path.clone());
                 }
                 sheet_table_rels.insert(sheet.part.clone(), table_rels);

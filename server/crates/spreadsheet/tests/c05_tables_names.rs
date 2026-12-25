@@ -2628,3 +2628,628 @@ fn v3_invariants_cover_cross_sheet_rules_colid_shift_dxfs_order_and_nested_undo(
         assert!(Workbook::from_bytes(&write_zip_entries(&e)).is_err(), "{extra}");
     }
 }
+
+#[test]
+fn v4_col_id_overlap_copy_rules_unqualified_refs_and_dxf_safety() {
+    // 1. Left-overlapping delete_columns across B1:E4 table with autoFilter colIds.
+    let mut wb = Workbook::with_sheet_name("S").expect("wb");
+    wb.set_cell_value(0, a1("B1"), CellValue::Text("ColB".to_owned()))
+        .expect("b1");
+    wb.set_cell_value(0, a1("C1"), CellValue::Text("ColC".to_owned()))
+        .expect("c1");
+    wb.set_cell_value(0, a1("D1"), CellValue::Text("ColD".to_owned()))
+        .expect("d1");
+    wb.set_cell_value(0, a1("E1"), CellValue::Text("ColE".to_owned()))
+        .expect("e1");
+    let mut tbl_wb = wb.clone();
+    tbl_wb
+        .add_table(0, "Tbl", a1("B1"), a1("E4"), 1, 0, true)
+        .expect("add table");
+    let base_bytes = tbl_wb.to_bytes().expect("bytes");
+    let mut entries = read_zip_entries(&base_bytes);
+    let txml = String::from_utf8(entries["xl/tables/table1.xml"].clone()).expect("txml utf8");
+    let txml = txml.replace(
+        "<autoFilter ref=\"B1:E4\"/>",
+        "<autoFilter ref=\"B1:E4\"><filterColumn colId=\"0\"><filters><filter val=\"x\"/></filters></filterColumn><filterColumn colId=\"1\"><filters><filter val=\"y\"/></filters></filterColumn><filterColumn colId=\"2\"><filters><filter val=\"z\"/></filters></filterColumn></autoFilter>",
+    );
+    entries.insert("xl/tables/table1.xml".to_owned(), txml.into_bytes());
+    let mut af_wb = Workbook::from_bytes(&write_zip_entries(&entries)).expect("reopen af");
+    // Delete columns A:B (1..=2): overlaps only col B (colId 0) of B1:E4.
+    af_wb.delete_columns(0, 1, 2).expect("delete A:B");
+    let after_bytes = af_wb.to_bytes().expect("after bytes");
+    let after_entries = read_zip_entries(&after_bytes);
+    let after_txml =
+        String::from_utf8(after_entries["xl/tables/table1.xml"].clone()).expect("after txml");
+    assert!(after_txml.contains("ref=\"A1:C4\""), "{after_txml}");
+    assert!(
+        after_txml.contains("colId=\"0\"><filters><filter val=\"y\"/>"),
+        "colId=1 should become colId=0: {after_txml}"
+    );
+    assert!(
+        after_txml.contains("colId=\"1\"><filters><filter val=\"z\"/>"),
+        "colId=2 should become colId=1: {after_txml}"
+    );
+    assert!(
+        !after_txml.contains("val=\"x\""),
+        "deleted col B filter should be dropped: {after_txml}"
+    );
+
+    // 2. Narrower autoFilter stays right when inserting column left of af_s inside table.
+    let mut nar_entries = read_zip_entries(&base_bytes);
+    let nar_txml =
+        String::from_utf8(nar_entries["xl/tables/table1.xml"].clone()).expect("nar txml");
+    let nar_txml = nar_txml.replace(
+        "<autoFilter ref=\"B1:E4\"/>",
+        "<autoFilter ref=\"D1:E4\"><filterColumn colId=\"0\"><filters><filter val=\"keep\"/></filters></filterColumn></autoFilter>",
+    );
+    nar_entries.insert("xl/tables/table1.xml".to_owned(), nar_txml.into_bytes());
+    let mut nar_wb = Workbook::from_bytes(&write_zip_entries(&nar_entries)).expect("reopen nar");
+    nar_wb.insert_columns(0, 3, 1).expect("insert col C");
+    let nar_after = read_zip_entries(&nar_wb.to_bytes().expect("nar bytes"));
+    let nar_after_txml = String::from_utf8(nar_after["xl/tables/table1.xml"].clone()).expect("t");
+    assert!(
+        nar_after_txml.contains("ref=\"E1:F4\""),
+        "narrow autoFilter should shift right: {nar_after_txml}"
+    );
+    assert!(
+        nar_after_txml.contains("colId=\"0\""),
+        "narrow autoFilter colId should stay 0: {nar_after_txml}"
+    );
+
+    // 3. copy_cells copies & shifts overlapping DV and CF rules + atomic undo.
+    let mut cp = Workbook::with_sheet_name("Main").expect("cp");
+    cp.set_cell_value(0, a1("A1"), CellValue::Number(10.0))
+        .expect("a1");
+    cp.set_cell_value(0, a1("B1"), CellValue::Number(5.0))
+        .expect("b1");
+    cp.add_data_validation(
+        0,
+        DataValidationRule {
+            sqref: vec![(a1("A1"), a1("A2"))],
+            kind: ValidationType::CustomFormula,
+            operator: ValidationOperator::Equal,
+            error_style: ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some("=A1>B1".to_owned()),
+            formula2: None,
+            error_title: Some("T".to_owned()),
+            error_message: Some("M".to_owned()),
+            show_error_message: true,
+        },
+    )
+    .expect("dv");
+    cp.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("A1"), a1("A2"))],
+            1,
+            false,
+            CfRuleKind::Expression {
+                formula: "=A1>B1".to_owned(),
+            },
+            CfStyle {
+                bold: Some(true),
+                ..CfStyle::default()
+            },
+        ),
+    )
+    .expect("cf");
+    cp.save_undo_point("before copy");
+    // Copy A2:A2 (sub-range of A1:A2 rule!) to D5:D5.
+    cp.copy_cells(0, a1("A2"), a1("A2"), 0, a1("D5"))
+        .expect("copy_cells");
+    assert_eq!(cp.data_validations(0).len(), 2);
+    assert_eq!(cp.data_validations(0)[1].sqref, vec![(a1("D5"), a1("D5"))]);
+    assert_eq!(
+        cp.data_validations(0)[1].formula1.as_deref(),
+        Some("=D5>E5")
+    );
+    assert_eq!(cp.conditional_formats(0).len(), 2);
+    assert_eq!(
+        cp.conditional_formats(0)[1].sqref,
+        vec![(a1("D5"), a1("D5"))]
+    );
+    assert!(matches!(
+        &cp.conditional_formats(0)[1].kind,
+        CfRuleKind::Expression { formula } if formula == "=D5>E5"
+    ));
+    cp.undo().expect("undo copy");
+    assert_eq!(cp.data_validations(0).len(), 1);
+    assert_eq!(cp.conditional_formats(0).len(), 1);
+
+    // 4. Formula DV starting with `="` is NOT an inline list: survives insert_rows and blocks delete_sheet.
+    let mut eq_wb = Workbook::with_sheet_name("Main").expect("eq_wb");
+    let data_idx = eq_wb.add_sheet("Data").expect("data sheet");
+    eq_wb
+        .set_cell_value(data_idx, a1("A2"), CellValue::Number(1.0))
+        .expect("d a2");
+    eq_wb
+        .add_data_validation(
+            0,
+            DataValidationRule {
+                sqref: vec![(a1("A1"), a1("A1"))],
+                kind: ValidationType::CustomFormula,
+                operator: ValidationOperator::Equal,
+                error_style: ValidationErrorStyle::Stop,
+                allow_blank: false,
+                formula1: Some("=\"x\"&Data!A2=\"x1\"".to_owned()),
+                formula2: None,
+                error_title: None,
+                error_message: None,
+                show_error_message: true,
+            },
+        )
+        .expect("eq dv");
+    eq_wb.insert_rows(data_idx, 1, 1).expect("insert row");
+    assert_eq!(
+        eq_wb.data_validations(0)[0].formula1.as_deref(),
+        Some("=\"x\"&Data!A3=\"x1\"")
+    );
+    assert!(matches!(
+        eq_wb.delete_sheet(data_idx),
+        Err(setjoin_spreadsheet::Error::Conflict(_))
+    ));
+
+    // 5. Unqualified structured refs [Amount] and [[#This Row],[Qty]] resolve/recalculate.
+    let mut uq = Workbook::with_sheet_name("S").expect("uq");
+    uq.set_cell_value(0, a1("A1"), CellValue::Text("Qty".to_owned()))
+        .expect("h1");
+    uq.set_cell_value(0, a1("B1"), CellValue::Text("Amount".to_owned()))
+        .expect("h2");
+    uq.set_cell_value(0, a1("A2"), CellValue::Number(3.0))
+        .expect("q2");
+    uq.set_formula(0, a1("B2"), "[[#This Row],[Qty]]*10")
+        .expect("b2");
+    uq.set_cell_value(0, a1("A3"), CellValue::Number(4.0))
+        .expect("q3");
+    uq.set_formula(0, a1("B3"), "[@Qty]*10").expect("b3");
+    uq.set_formula(0, a1("B4"), "SUM([Amount])").expect("b4");
+    uq.add_table(0, "Sales", a1("A1"), a1("B4"), 1, 1, false)
+        .expect("add sales");
+    uq.set_formula(0, a1("C1"), "SUM(Sales[Amount])")
+        .expect("c1");
+    assert_eq!(
+        uq.evaluate_cell(0, a1("B2")).expect("calc b2"),
+        CellValue::Number(30.0)
+    );
+    assert_eq!(
+        uq.evaluate_cell(0, a1("B3")).expect("calc b3"),
+        CellValue::Number(40.0)
+    );
+    assert_eq!(
+        uq.evaluate_cell(0, a1("B4")).expect("calc b4"),
+        CellValue::Number(70.0)
+    );
+    assert_eq!(
+        uq.evaluate_cell(0, a1("C1")).expect("calc c1"),
+        CellValue::Number(70.0)
+    );
+    uq.set_cell_value(0, a1("A2"), CellValue::Number(5.0))
+        .expect("update q2");
+    assert_eq!(
+        uq.evaluate_cell(0, a1("B2")).expect("recalc b2"),
+        CellValue::Number(50.0)
+    );
+    assert_eq!(
+        uq.evaluate_cell(0, a1("B4")).expect("recalc b4"),
+        CellValue::Number(90.0)
+    );
+    assert_eq!(
+        uq.evaluate_cell(0, a1("C1")).expect("recalc c1"),
+        CellValue::Number(90.0)
+    );
+
+    // 6. Duplicate table XML target across two sheets is rejected before duplicate parse.
+    let mut dup_wb = Workbook::with_sheet_name("S1").expect("dup");
+    dup_wb.add_sheet("S2").expect("s2");
+    dup_wb
+        .set_cell_value(0, a1("A1"), CellValue::Text("Col".to_owned()))
+        .expect("dup h");
+    dup_wb
+        .add_table(0, "Shared", a1("A1"), a1("A2"), 1, 0, false)
+        .expect("add shared");
+    let mut dup_e = read_zip_entries(&dup_wb.to_bytes().expect("dup bytes"));
+    let s2 = String::from_utf8(dup_e["xl/worksheets/sheet2.xml"].clone()).expect("s2");
+    dup_e.insert(
+        "xl/worksheets/sheet2.xml".to_owned(),
+        s2.replace(
+            "</worksheet>",
+            "<tableParts count=\"1\"><tablePart r:id=\"rId99\"/></tableParts></worksheet>",
+        )
+        .into_bytes(),
+    );
+    dup_e.insert(
+        "xl/worksheets/_rels/sheet2.xml.rels".to_owned(),
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId99\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table\" Target=\"../tables/table1.xml\"/></Relationships>".to_vec(),
+    );
+    assert!(Workbook::from_bytes(&write_zip_entries(&dup_e)).is_err());
+
+    // 7. CellIs Equal =B1 text comparison hit/miss.
+    let mut ct = Workbook::with_sheet_name("CT").expect("ct");
+    ct.set_cell_value(0, a1("A1"), CellValue::Text("Alpha".to_owned()))
+        .expect("a1");
+    ct.set_cell_value(0, a1("B1"), CellValue::Text("alpha".to_owned()))
+        .expect("b1");
+    ct.set_cell_value(0, a1("A2"), CellValue::Text("Beta".to_owned()))
+        .expect("a2");
+    ct.set_cell_value(0, a1("B2"), CellValue::Text("Gamma".to_owned()))
+        .expect("b2");
+    ct.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("A1"), a1("A2"))],
+            1,
+            false,
+            CfRuleKind::CellIs {
+                operator: CfOperator::Equal,
+                formulas: vec!["=B1".to_owned()],
+            },
+            CfStyle {
+                bold: Some(true),
+                ..CfStyle::default()
+            },
+        ),
+    )
+    .expect("ct cf");
+    assert_eq!(
+        ct.evaluate_conditional_formatting(0, a1("A1"))
+            .expect("eval a1")
+            .resolved_style
+            .bold,
+        Some(true)
+    );
+    assert_eq!(
+        ct.evaluate_conditional_formatting(0, a1("A2"))
+            .expect("eval a2")
+            .resolved_style
+            .bold,
+        None
+    );
+
+    // 8. Invalid stopIfTrue="maybe" rejected.
+    let mut st = Workbook::with_sheet_name("ST").expect("st");
+    st.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("A1"), a1("A1"))],
+            1,
+            true,
+            CfRuleKind::Expression {
+                formula: "1".to_owned(),
+            },
+            CfStyle::default(),
+        ),
+    )
+    .expect("st cf");
+    let mut st_e = read_zip_entries(&st.to_bytes().expect("st bytes"));
+    let st_s1 = String::from_utf8(st_e["xl/worksheets/sheet1.xml"].clone()).expect("s1");
+    st_e.insert(
+        "xl/worksheets/sheet1.xml".to_owned(),
+        st_s1
+            .replace("stopIfTrue=\"1\"", "stopIfTrue=\"maybe\"")
+            .into_bytes(),
+    );
+    assert!(Workbook::from_bytes(&write_zip_entries(&st_e)).is_err());
+
+    // 9. Programmatic CfStyle number_format length & XML safety validated.
+    let mut nf = Workbook::with_sheet_name("NF").expect("nf");
+    assert!(matches!(
+        nf.add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                vec![(a1("A1"), a1("A1"))],
+                1,
+                false,
+                CfRuleKind::Expression {
+                    formula: "1".to_owned(),
+                },
+                CfStyle {
+                    number_format: Some("0".repeat(1_100)),
+                    ..CfStyle::default()
+                },
+            ),
+        ),
+        Err(setjoin_spreadsheet::Error::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        nf.add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                vec![(a1("A1"), a1("A1"))],
+                1,
+                false,
+                CfRuleKind::Expression {
+                    formula: "1".to_owned(),
+                },
+                CfStyle {
+                    number_format: Some("0\u{0000}".to_owned()),
+                    ..CfStyle::default()
+                },
+            ),
+        ),
+        Err(setjoin_spreadsheet::Error::Unsupported(_))
+    ));
+
+    // 10. Pre-existing <dxf> with unparsed <border> is NOT reused by register_dxf.
+    let mut dx = Workbook::with_sheet_name("DX").expect("dx");
+    dx.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("A1"), a1("A1"))],
+            1,
+            false,
+            CfRuleKind::Expression {
+                formula: "1".to_owned(),
+            },
+            CfStyle {
+                bold: Some(true),
+                ..CfStyle::default()
+            },
+        ),
+    )
+    .expect("dx cf1");
+    let mut dx_e = read_zip_entries(&dx.to_bytes().expect("dx bytes"));
+    let styles_xml = String::from_utf8(dx_e["xl/styles.xml"].clone()).expect("styles");
+    let styles_with_border = styles_xml.replace(
+        "<dxf><font><b val=\"1\"/></font></dxf>",
+        "<dxf><font><b val=\"1\"/></font><border><left style=\"thin\"/></border></dxf>",
+    );
+    assert_ne!(styles_xml, styles_with_border);
+    dx_e.insert("xl/styles.xml".to_owned(), styles_with_border.into_bytes());
+    let mut dx2 = Workbook::from_bytes(&write_zip_entries(&dx_e)).expect("reopen dx2");
+    dx2.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("A2"), a1("A2"))],
+            2,
+            false,
+            CfRuleKind::Expression {
+                formula: "1".to_owned(),
+            },
+            CfStyle {
+                bold: Some(true),
+                ..CfStyle::default()
+            },
+        ),
+    )
+    .expect("dx cf2");
+    let dx2_e = read_zip_entries(&dx2.to_bytes().expect("dx2 bytes"));
+    let dx2_styles = String::from_utf8(dx2_e["xl/styles.xml"].clone()).expect("dx2 styles");
+    assert!(
+        dx2_styles.contains("<dxfs count=\"2\">"),
+        "bordered dxf must not be reused: {dx2_styles}"
+    );
+
+    // 11. Extra coverage for copy_cells (Between DV, inline List DV, CellIs/Text CF,
+    //     non-overlapping skip, limit exceeded), unmatchable DXF font/fill, and bad colId.
+    let mut cp2 = Workbook::with_sheet_name("S").expect("cp2");
+    cp2.add_data_validation(
+        0,
+        DataValidationRule {
+            sqref: vec![(a1("A1"), a1("A2"))],
+            kind: ValidationType::Decimal,
+            operator: ValidationOperator::Between,
+            error_style: ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some("=B1".to_owned()),
+            formula2: Some("=C1".to_owned()),
+            error_title: None,
+            error_message: None,
+            show_error_message: true,
+        },
+    )
+    .expect("dv between");
+    cp2.add_data_validation(
+        0,
+        DataValidationRule {
+            sqref: vec![(a1("A1"), a1("A1"))],
+            kind: ValidationType::List,
+            operator: ValidationOperator::Equal,
+            error_style: ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some("\"Yes,No\"".to_owned()),
+            formula2: None,
+            error_title: None,
+            error_message: None,
+            show_error_message: true,
+        },
+    )
+    .expect("dv list");
+    cp2.add_data_validation(
+        0,
+        DataValidationRule {
+            sqref: vec![(a1("Z9"), a1("Z9"))],
+            kind: ValidationType::None,
+            operator: ValidationOperator::Equal,
+            error_style: ValidationErrorStyle::Information,
+            allow_blank: true,
+            formula1: None,
+            formula2: None,
+            error_title: None,
+            error_message: None,
+            show_error_message: false,
+        },
+    )
+    .expect("dv skip");
+    cp2.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("A1"), a1("A2"))],
+            1,
+            false,
+            CfRuleKind::CellIs {
+                operator: CfOperator::Between,
+                formulas: vec!["=B1".to_owned(), "=C1".to_owned()],
+            },
+            CfStyle::default(),
+        ),
+    )
+    .expect("cf cellis");
+    cp2.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("A1"), a1("A1"))],
+            2,
+            false,
+            CfRuleKind::ContainsText {
+                text: "ok".to_owned(),
+            },
+            CfStyle::default(),
+        ),
+    )
+    .expect("cf text");
+    cp2.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(a1("Z9"), a1("Z9"))],
+            3,
+            false,
+            CfRuleKind::Expression {
+                formula: "1".to_owned(),
+            },
+            CfStyle::default(),
+        ),
+    )
+    .expect("cf skip");
+    cp2.copy_cells(0, a1("A1"), a1("A1"), 0, a1("D4"))
+        .expect("cp2 copy");
+    assert_eq!(cp2.data_validations(0).len(), 5);
+    assert_eq!(cp2.data_validations(0)[3].formula1.as_deref(), Some("=E4"));
+    assert_eq!(cp2.data_validations(0)[3].formula2.as_deref(), Some("=F4"));
+    assert_eq!(
+        cp2.data_validations(0)[4].formula1.as_deref(),
+        Some("\"Yes,No\"")
+    );
+    assert_eq!(cp2.conditional_formats(0).len(), 5);
+    assert!(matches!(
+        &cp2.conditional_formats(0)[3].kind,
+        CfRuleKind::CellIs { formulas, .. } if formulas == &vec!["=E4".to_owned(), "=F4".to_owned()]
+    ));
+
+    // copy_cells enforces dest_sheet DV and CF rule caps atomically.
+    let mut lim_wb = Workbook::with_sheet_name("Src").expect("lim");
+    let dst = lim_wb.add_sheet("Dst").expect("dst");
+    lim_wb
+        .add_data_validation(
+            0,
+            DataValidationRule {
+                sqref: vec![(a1("A1"), a1("A1"))],
+                kind: ValidationType::None,
+                operator: ValidationOperator::Equal,
+                error_style: ValidationErrorStyle::Information,
+                allow_blank: true,
+                formula1: None,
+                formula2: None,
+                error_title: None,
+                error_message: None,
+                show_error_message: false,
+            },
+        )
+        .expect("src dv");
+    for _ in 0..2_048 {
+        lim_wb
+            .add_data_validation(
+                dst,
+                DataValidationRule {
+                    sqref: vec![(a1("B1"), a1("B1"))],
+                    kind: ValidationType::None,
+                    operator: ValidationOperator::Equal,
+                    error_style: ValidationErrorStyle::Information,
+                    allow_blank: true,
+                    formula1: None,
+                    formula2: None,
+                    error_title: None,
+                    error_message: None,
+                    show_error_message: false,
+                },
+            )
+            .expect("dst dv");
+    }
+    assert!(matches!(
+        lim_wb.copy_cells(0, a1("A1"), a1("A1"), dst, a1("A1")),
+        Err(setjoin_spreadsheet::Error::LimitExceeded(_))
+    ));
+    let mut lim_cf = Workbook::with_sheet_name("Src").expect("lim cf");
+    let dst_cf = lim_cf.add_sheet("Dst").expect("dst cf");
+    lim_cf
+        .add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                vec![(a1("A1"), a1("A1"))],
+                1,
+                false,
+                CfRuleKind::Expression {
+                    formula: "1".to_owned(),
+                },
+                CfStyle::default(),
+            ),
+        )
+        .expect("src cf");
+    for _ in 0..2_048 {
+        lim_cf
+            .add_conditional_format(
+                dst_cf,
+                ConditionalFormatRule::new(
+                    vec![(a1("B1"), a1("B1"))],
+                    1,
+                    false,
+                    CfRuleKind::Expression {
+                        formula: "1".to_owned(),
+                    },
+                    CfStyle::default(),
+                ),
+            )
+            .expect("dst cf");
+    }
+    assert!(matches!(
+        lim_cf.copy_cells(0, a1("A1"), a1("A1"), dst_cf, a1("A1")),
+        Err(setjoin_spreadsheet::Error::LimitExceeded(_))
+    ));
+
+    // Unmatchable DXF variants (theme color, underline, gradient fill) must not be reused.
+    for extra_dxf in [
+        "<dxf><font><b val=\"1\"/><color theme=\"1\"/></font></dxf>",
+        "<dxf><font><b val=\"1\"/><u/></font></dxf>",
+        "<dxf><fill><gradientFill degree=\"90\"/></fill></dxf>",
+    ] {
+        let mut e = dx_e.clone();
+        let s = styles_xml.replace("<dxf><font><b val=\"1\"/></font></dxf>", extra_dxf);
+        e.insert("xl/styles.xml".to_owned(), s.into_bytes());
+        let mut w = Workbook::from_bytes(&write_zip_entries(&e)).expect("reopen unmatchable dxf");
+        w.add_conditional_format(
+            0,
+            ConditionalFormatRule::new(
+                vec![(a1("A2"), a1("A2"))],
+                2,
+                false,
+                CfRuleKind::Expression {
+                    formula: "1".to_owned(),
+                },
+                CfStyle {
+                    bold: Some(true),
+                    ..CfStyle::default()
+                },
+            ),
+        )
+        .expect("add bold cf");
+        let out = read_zip_entries(&w.to_bytes().expect("out bytes"));
+        let out_s = String::from_utf8(out["xl/styles.xml"].clone()).expect("out styles");
+        assert!(out_s.contains("<dxfs count=\"2\">"), "{extra_dxf}: {out_s}");
+    }
+
+    // Bad filterColumn colId fails closed on insert_columns / delete_columns.
+    let mut bad_e = read_zip_entries(&base_bytes);
+    let bad_txml = String::from_utf8(bad_e["xl/tables/table1.xml"].clone()).expect("bad txml");
+    bad_e.insert(
+        "xl/tables/table1.xml".to_owned(),
+        bad_txml
+            .replace(
+                "<autoFilter ref=\"B1:E4\"/>",
+                "<autoFilter ref=\"B1:E4\"><filterColumn colId=\"bad\"/></autoFilter>",
+            )
+            .into_bytes(),
+    );
+    let mut bad_wb = Workbook::from_bytes(&write_zip_entries(&bad_e)).expect("reopen bad colId");
+    assert!(bad_wb.insert_columns(0, 3, 1).is_err());
+    assert!(bad_wb.delete_columns(0, 1, 2).is_err());
+}

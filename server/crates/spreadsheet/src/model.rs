@@ -935,8 +935,8 @@ impl Workbook {
             if let Some(rules) = self.data_validations.get(sheet_idx) {
                 for rule in rules {
                     for formula in [&rule.formula1, &rule.formula2].into_iter().flatten() {
-                        let body = formula.trim().trim_start_matches('=');
-                        if !(body.starts_with('"') && body.ends_with('"')) {
+                        if !validation::is_inline_list_literal(formula) {
+                            let body = formula.trim().trim_start_matches('=');
                             if let Ok(refs) = scan_sheet_references(body) {
                                 if refs
                                     .iter()
@@ -2731,6 +2731,128 @@ impl Workbook {
         for address in dirty {
             candidate.calc.mark_cell(dest_sheet, address);
         }
+        // Copy and translate overlapping data validation & conditional formatting rules.
+        let src_dvs: Vec<DataValidationRule> = self
+            .data_validations
+            .get(source_sheet)
+            .cloned()
+            .unwrap_or_default();
+        let src_cfs: Vec<ConditionalFormatRule> = self
+            .conditional_formats
+            .get(source_sheet)
+            .cloned()
+            .unwrap_or_default();
+        if !src_dvs.is_empty() || !src_cfs.is_empty() {
+            candidate.ensure_sheet_rule_vecs_len(candidate.sheets.len());
+        }
+        for rule in src_dvs {
+            let clipped = clip_and_shift_sqref(
+                &rule.sqref,
+                source_first,
+                source_last,
+                row_offset,
+                column_offset,
+            )?;
+            if clipped.is_empty() {
+                continue;
+            }
+            let (d_row, d_col) = match (rule.sqref.first(), clipped.first()) {
+                (Some((src_anchor, _)), Some((dst_anchor, _))) => (
+                    i64::from(dst_anchor.row()) - i64::from(src_anchor.row()),
+                    i64::from(dst_anchor.column()) - i64::from(src_anchor.column()),
+                ),
+                _ => (row_offset, column_offset),
+            };
+            let mut copied = rule;
+            copied.sqref = clipped;
+            if let Some(f1) = copied.formula1.take() {
+                copied.formula1 = Some(shift_copied_rule_formula(&f1, d_row, d_col, true)?);
+            }
+            if let Some(f2) = copied.formula2.take() {
+                copied.formula2 = Some(shift_copied_rule_formula(&f2, d_row, d_col, true)?);
+            }
+            copied.validate()?;
+            let list = &mut candidate.data_validations[dest_sheet];
+            if list.len() >= validation::MAX_VALIDATIONS_PER_SHEET {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} data validation rules",
+                    validation::MAX_VALIDATIONS_PER_SHEET
+                )));
+            }
+            let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+            if total_sqref.saturating_add(copied.sqref.len())
+                > validation::MAX_SQREF_RANGES_PER_SHEET
+            {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} total data validation sqref ranges",
+                    validation::MAX_SQREF_RANGES_PER_SHEET
+                )));
+            }
+            list.push(copied);
+        }
+        for rule in src_cfs {
+            let clipped = clip_and_shift_sqref(
+                &rule.sqref,
+                source_first,
+                source_last,
+                row_offset,
+                column_offset,
+            )?;
+            if clipped.is_empty() {
+                continue;
+            }
+            let (d_row, d_col) = match (rule.sqref.first(), clipped.first()) {
+                (Some((src_anchor, _)), Some((dst_anchor, _))) => (
+                    i64::from(dst_anchor.row()) - i64::from(src_anchor.row()),
+                    i64::from(dst_anchor.column()) - i64::from(src_anchor.column()),
+                ),
+                _ => (row_offset, column_offset),
+            };
+            let mut copied = rule;
+            copied.sqref = clipped;
+            match &mut copied.kind {
+                conditional_format::CfRuleKind::Expression { formula } => {
+                    *formula = shift_copied_rule_formula(formula, d_row, d_col, false)?;
+                }
+                conditional_format::CfRuleKind::CellIs { formulas, .. } => {
+                    for formula in formulas.iter_mut() {
+                        *formula = shift_copied_rule_formula(formula, d_row, d_col, false)?;
+                    }
+                }
+                conditional_format::CfRuleKind::ContainsText { .. }
+                | conditional_format::CfRuleKind::NotContainsText { .. }
+                | conditional_format::CfRuleKind::BeginsWith { .. }
+                | conditional_format::CfRuleKind::EndsWith { .. } => {}
+            }
+            copied.validate()?;
+            let list = &mut candidate.conditional_formats[dest_sheet];
+            if list.len() >= conditional_format::MAX_CF_RULES_PER_SHEET {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} conditional formatting rules",
+                    conditional_format::MAX_CF_RULES_PER_SHEET
+                )));
+            }
+            let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+            if total_sqref.saturating_add(copied.sqref.len())
+                > validation::MAX_SQREF_RANGES_PER_SHEET
+            {
+                return Err(Error::LimitExceeded(format!(
+                    "sheet {dest_sheet} exceeds {} total conditional formatting sqref ranges",
+                    validation::MAX_SQREF_RANGES_PER_SHEET
+                )));
+            }
+            let next_id = list
+                .iter()
+                .map(|r| r.id)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::Conflict("conditional format rule id space exhausted".to_owned())
+                })?;
+            copied.id = next_id;
+            list.push(copied);
+        }
         candidate.drop_caches_on_save = true;
         candidate.full_calc_on_load = true;
         let saved_undo = std::mem::take(&mut self.undo);
@@ -2743,6 +2865,65 @@ impl Workbook {
     pub(crate) fn write_hints(&self) -> (bool, bool) {
         (self.drop_caches_on_save, self.full_calc_on_load)
     }
+}
+
+/// Clip `sqref` rectangles to `source_first..=source_last` and translate them
+/// by `(row_offset, column_offset)`.
+fn clip_and_shift_sqref(
+    sqref: &[(CellAddr, CellAddr)],
+    source_first: CellAddr,
+    source_last: CellAddr,
+    row_offset: i64,
+    column_offset: i64,
+) -> Result<Vec<(CellAddr, CellAddr)>> {
+    let mut clipped = Vec::new();
+    for &(start, end) in sqref {
+        let ov_r0 = start.row().max(source_first.row());
+        let ov_r1 = end.row().min(source_last.row());
+        let ov_c0 = start.column().max(source_first.column());
+        let ov_c1 = end.column().min(source_last.column());
+        if ov_r0 <= ov_r1 && ov_c0 <= ov_c1 {
+            let dst_r0 = (i64::from(ov_r0) + row_offset) as u32;
+            let dst_r1 = (i64::from(ov_r1) + row_offset) as u32;
+            let dst_c0 = (i64::from(ov_c0) + column_offset) as u32;
+            let dst_c1 = (i64::from(ov_c1) + column_offset) as u32;
+            clipped.push((
+                CellAddr::new(dst_r0, dst_c0)?,
+                CellAddr::new(dst_r1, dst_c1)?,
+            ));
+        }
+    }
+    Ok(clipped)
+}
+
+/// Shift formula references inside a copied DV or CF rule, skipping inline DV
+/// list literals and preserving a leading `=`.
+fn shift_copied_rule_formula(
+    formula: &str,
+    row_offset: i64,
+    column_offset: i64,
+    skip_inline_list: bool,
+) -> Result<String> {
+    if skip_inline_list && validation::is_inline_list_literal(formula) {
+        return Ok(formula.to_owned());
+    }
+    let has_leading_eq = formula.trim_start().starts_with('=');
+    let body = formula.trim().trim_start_matches('=');
+    let shifted = match shift_formula_references(body, row_offset, column_offset) {
+        Ok(s) => s,
+        Err(_) => return Ok(formula.to_owned()),
+    };
+    let out = if has_leading_eq {
+        format!("={shifted}")
+    } else {
+        shifted
+    };
+    if out.chars().count() > MAX_FORMULA_CHARS {
+        return Err(Error::Conflict(format!(
+            "copied rule formula exceeds {MAX_FORMULA_CHARS} characters"
+        )));
+    }
+    Ok(out)
 }
 
 /// Extend rule `sqref` rectangles whose bottom edge sits at a table's old

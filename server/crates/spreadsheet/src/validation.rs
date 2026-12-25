@@ -50,6 +50,13 @@ pub(crate) fn shift_rule_formula_for_cell(
     shift_formula_references(formula, row_off, col_off).unwrap_or_else(|_| formula.to_owned())
 }
 
+/// True when `formula` is an inline quoted list literal (e.g. `"Open,Closed"`),
+/// NOT a formula expression beginning with `=`.
+pub(crate) fn is_inline_list_literal(formula: &str) -> bool {
+    let trimmed = formula.trim();
+    !trimmed.starts_with('=') && trimmed.starts_with('"') && trimmed.ends_with('"')
+}
+
 /// Translate references inside a rule formula for a structural grid edit.
 pub(crate) fn translate_rule_formula_for_grid_edit(
     formula: &str,
@@ -58,11 +65,10 @@ pub(crate) fn translate_rule_formula_for_grid_edit(
     edit: GridEdit,
 ) -> String {
     let has_leading_eq = formula.trim_start().starts_with('=');
-    let body = formula.trim().trim_start_matches('=');
-    // Keep inline quoted list strings (e.g. `"Open,Closed"`) untouched.
-    if body.starts_with('"') && body.ends_with('"') {
+    if is_inline_list_literal(formula) {
         return formula.to_owned();
     }
+    let body = formula.trim().trim_start_matches('=');
     match translate_formula_references(body, Some(formula_sheet), edited_sheet, edit) {
         Ok((translated, _)) => {
             if has_leading_eq {

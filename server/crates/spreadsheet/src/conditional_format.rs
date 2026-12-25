@@ -13,7 +13,7 @@ use crate::eval;
 use crate::format::{CellFormat, Rgb};
 use crate::model::Workbook;
 use crate::validation::{
-    apply_grid_edit_to_sqref, format_sqref, parse_sqref, shift_for_rule_anchor,
+    apply_grid_edit_to_sqref, format_sqref, parse_sqref, parse_xml_bool, shift_for_rule_anchor,
     shift_rule_formula_for_cell, translate_rule_formula_for_grid_edit, MAX_SQREF_RANGES_PER_RULE,
     MAX_SQREF_RANGES_PER_SHEET,
 };
@@ -194,6 +194,12 @@ impl ConditionalFormatRule {
                         "cellIs conditional formatting requires at least one formula".to_owned(),
                     ));
                 }
+                let max_formulas =
+                    if matches!(operator, CfOperator::Between | CfOperator::NotBetween) {
+                        2
+                    } else {
+                        1
+                    };
                 if matches!(operator, CfOperator::Between | CfOperator::NotBetween)
                     && formulas.len() < 2
                 {
@@ -201,6 +207,11 @@ impl ConditionalFormatRule {
                         "between/notBetween conditional formatting requires two formulas"
                             .to_owned(),
                     ));
+                }
+                if formulas.len() > max_formulas {
+                    return Err(Error::Invalid(format!(
+                        "cellIs operator {operator:?} accepts at most {max_formulas} formula(s)"
+                    )));
                 }
                 for f in formulas {
                     if !is_xml_safe_text(f) {
@@ -227,6 +238,19 @@ impl ConditionalFormatRule {
                         "cfRule text contains XML-unsafe characters".to_owned(),
                     ));
                 }
+            }
+        }
+        if let Some(code) = &self.style.number_format {
+            if !is_xml_safe_text(code) {
+                return Err(Error::Unsupported(
+                    "conditional format number_format contains XML-unsafe text".to_owned(),
+                ));
+            }
+            if code.len() > crate::styles::MAX_FORMAT_CODE_BYTES {
+                return Err(Error::LimitExceeded(format!(
+                    "conditional format number_format exceeds {} bytes",
+                    crate::styles::MAX_FORMAT_CODE_BYTES
+                )));
             }
         }
         Ok(())
@@ -296,11 +320,28 @@ fn cell_matches_rule(
                 CellValue::Number(n) if n.is_finite() => *n,
                 CellValue::Date(d) => d.serial(),
                 _ => {
-                    // Fallback to case-insensitive text equality for Equal/NotEqual.
-                    let first = formulas
-                        .first()
-                        .map(|s| s.trim().trim_matches('"').to_lowercase())
-                        .unwrap_or_default();
+                    // Fallback to case-insensitive text equality for Equal/NotEqual,
+                    // evaluating formula operands (shifted to candidate cell) first.
+                    let first = match formulas.first() {
+                        Some(raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.starts_with('=') {
+                                let shifted = shift_for_rule_anchor(trimmed, &rule.sqref, addr);
+                                match eval::evaluate_formula_text(
+                                    workbook,
+                                    sheet_index,
+                                    Some(addr),
+                                    &shifted,
+                                )? {
+                                    CellValue::Error(_) => return Ok(false),
+                                    other => value_as_text(&other).to_lowercase(),
+                                }
+                            } else {
+                                trimmed.trim_matches('"').to_lowercase()
+                            }
+                        }
+                        None => String::new(),
+                    };
                     let text = value_as_text(value).to_lowercase();
                     return Ok(match operator {
                         CfOperator::Equal => text == first,
@@ -448,7 +489,10 @@ pub(crate) fn parse_conditional_formatting(
             .trim()
             .parse::<u32>()
             .map_err(|_| Error::Invalid(format!("{part}: invalid cfRule priority")))?;
-        let stop_if_true = matches!(attr_value(child, "stopIfTrue"), Some("1" | "true"));
+        let stop_if_true = match attr_value(child, "stopIfTrue") {
+            Some(v) => parse_xml_bool(v, part, "stopIfTrue")?,
+            None => false,
+        };
         let dxf_id = match attr_value(child, "dxfId") {
             Some(v) => Some(
                 v.trim()
