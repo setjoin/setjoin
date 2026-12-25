@@ -571,9 +571,8 @@ fn slice_chars_excluding_hidden(
         if ex.paragraph != paragraph {
             continue;
         }
-        let strictly_nested = ex.start >= start
-            && ex.end <= end
-            && (ex.start > start || ex.end < end);
+        let strictly_nested =
+            ex.start >= start && ex.end <= end && (ex.start > start || ex.end < end);
         let equal_opposite = ex.start == start
             && ex.end == end
             && matches!(
@@ -597,12 +596,12 @@ fn slice_chars_excluding_hidden(
         .collect()
 }
 
-fn raw_to_accepted_char_offset(
-    raw_offset: usize,
-    removed_flags: &[bool],
-) -> usize {
+fn raw_to_accepted_char_offset(raw_offset: usize, removed_flags: &[bool]) -> usize {
     let limit = raw_offset.min(removed_flags.len());
-    removed_flags[..limit].iter().filter(|&&removed| !removed).count()
+    removed_flags[..limit]
+        .iter()
+        .filter(|&&removed| !removed)
+        .count()
 }
 
 fn build_removed_char_flags(review: &ReviewDocument) -> Result<Vec<Vec<bool>>, PdfExportError> {
@@ -746,7 +745,10 @@ fn collect_markup_entries(
     }
 
     for comment in review.comments() {
-        if !options.comments.includes(comment.id(), comment.is_resolved()) {
+        if !options
+            .comments
+            .includes(comment.id(), comment.is_resolved())
+        {
             continue;
         }
         let anchor = review.comment_anchor(comment.id())?;
@@ -955,22 +957,14 @@ fn export_layout_with_markup(
         // Emit printable continuation page(s) for any markup callout lines that
         // did not fit in the originating page's margin/strip area.
         if !overflow.is_empty() {
-            let cont_pages = render_continuation_markup_pages(
-                page,
-                &overflow,
-                tab_stop_pt,
-                &mut unicode_glyphs,
-            );
+            let cont_pages =
+                render_continuation_markup_pages(page, &overflow, tab_stop_pt, &mut unicode_glyphs);
             rendered_pages.extend(cont_pages);
         }
     }
 
     let used_unicode_font = !unicode_glyphs.is_empty();
-    let bytes = build_pdf_document(
-        &rendered_pages,
-        options.title.as_deref(),
-        &unicode_glyphs,
-    )?;
+    let bytes = build_pdf_document(&rendered_pages, options.title.as_deref(), &unicode_glyphs)?;
 
     Ok(PdfExportResult {
         bytes,
@@ -1032,7 +1026,9 @@ pub fn validate_hyperlink_uri(uri: &str) -> Result<String, PdfExportError> {
         let scheme = uri.split(':').next().unwrap_or(uri);
         return Err(PdfExportError::UnsafeHyperlinkUri {
             uri: uri.to_string(),
-            detail: format!("disallowed URI scheme {scheme:?}; only http, https and mailto are allowed"),
+            detail: format!(
+                "disallowed URI scheme {scheme:?}; only http, https and mailto are allowed"
+            ),
         });
     }
     Ok(percent_encode_non_ascii(uri))
@@ -1316,9 +1312,8 @@ fn render_page(
     if let Some(footer) = &page.footer {
         if !footer.text.is_empty() {
             let x = footer.rect.x_twips as f64 / TWIPS_PER_POINT;
-            let baseline = height_pt
-                - (footer.rect.y_twips as f64 / TWIPS_PER_POINT)
-                - CHROME_FONT_PT;
+            let baseline =
+                height_pt - (footer.rect.y_twips as f64 / TWIPS_PER_POINT) - CHROME_FONT_PT;
             content.extend_from_slice(b"0 g\n");
             emit_mixed_text_run(
                 &mut content,
@@ -1854,8 +1849,9 @@ fn build_pdf_document(
         objects.push(page_dict.into_bytes());
 
         let mut stream = Vec::with_capacity(page.content.len() + 64);
-        stream
-            .extend_from_slice(format!("<< /Length {} >>\nstream\n", page.content.len()).as_bytes());
+        stream.extend_from_slice(
+            format!("<< /Length {} >>\nstream\n", page.content.len()).as_bytes(),
+        );
         stream.extend_from_slice(&page.content);
         stream.extend_from_slice(b"\nendstream");
         objects.push(stream);

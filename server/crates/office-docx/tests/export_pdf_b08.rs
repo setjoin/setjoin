@@ -129,7 +129,11 @@ fn parse_and_validate_pdf(bytes: &[u8]) -> ParsedPdf {
     let xref_section = String::from_utf8_lossy(&bytes[xref_offset..]);
     let mut lines = xref_section.lines();
     assert_eq!(lines.next(), Some("xref"));
-    let header_parts: Vec<&str> = lines.next().expect("xref range").split_whitespace().collect();
+    let header_parts: Vec<&str> = lines
+        .next()
+        .expect("xref range")
+        .split_whitespace()
+        .collect();
     assert_eq!(header_parts.len(), 2);
     assert_eq!(header_parts[0], "0");
     let count: usize = header_parts[1].parse().expect("xref count");
@@ -503,12 +507,10 @@ fn page_ranges_preserve_full_doc_numbering_and_exclude_unselected_pages() {
 
     let mut layout_doc = LayoutDocument::new(section);
     layout_doc.append_paragraph(LayoutParagraph::text("PAGE_ONE_ALPHA"));
-    layout_doc.append_paragraph(
-        LayoutParagraph::text("PAGE_TWO_BETA").with_page_break_before(true),
-    );
-    layout_doc.append_paragraph(
-        LayoutParagraph::text("PAGE_THREE_GAMMA").with_page_break_before(true),
-    );
+    layout_doc
+        .append_paragraph(LayoutParagraph::text("PAGE_TWO_BETA").with_page_break_before(true));
+    layout_doc
+        .append_paragraph(LayoutParagraph::text("PAGE_THREE_GAMMA").with_page_break_before(true));
 
     let full = export_layout_pdf(&layout_doc, &PdfExportOptions::default()).expect("full export");
     assert_eq!(full.total_pages, 3);
@@ -695,8 +697,8 @@ fn b01_document_export_and_retry_after_readonly_or_error_leave_source_unchanged(
         &[("word/comments.xml", b"<w:comments/>")],
     );
     let ro_doc = Document::open(&ro_bytes).expect("open readonly docx");
-    let err = export_document_pdf(&ro_doc, &PdfExportOptions::default())
-        .expect_err("readonly refused");
+    let err =
+        export_document_pdf(&ro_doc, &PdfExportOptions::default()).expect_err("readonly refused");
     assert!(matches!(
         err,
         PdfExportError::Layout(LayoutError::ReadOnlyDocument { .. })
@@ -713,8 +715,10 @@ fn multisection_layout_with_missing_font_and_margin_callout_strip() {
     s2.footers = HeaderFooterBinding::new().with_odd(HeaderFooterContent::page_of_total());
 
     let mut layout_doc = LayoutDocument::new(s1);
-    layout_doc.append_paragraph(LayoutParagraph::new(vec![LayoutRun::plain("Missing font run")
-        .with_latin_font("NonExistentFontXYZ")]));
+    layout_doc.append_paragraph(LayoutParagraph::new(vec![LayoutRun::plain(
+        "Missing font run",
+    )
+    .with_latin_font("NonExistentFontXYZ")]));
     layout_doc.push_section(s2);
     layout_doc
         .append_paragraph_in_section(1, LayoutParagraph::text("Landscape section 2"))
@@ -817,7 +821,8 @@ fn filtered_with_markup_strips_hidden_nested_delete_in_insert_and_insert_in_dele
     }
 
     // Case B: Insert nested inside visible Delete, Insert hidden via revision_ids.
-    let mut ins_in_del = ReviewDocument::from_text("Start OUTER_LEFT OUTER_RIGHT end.").expect("doc");
+    let mut ins_in_del =
+        ReviewDocument::from_text("Start OUTER_LEFT OUTER_RIGHT end.").expect("doc");
     let del_start = "Start ".chars().count();
     let del_end = del_start + "OUTER_LEFT OUTER_RIGHT".chars().count();
     ins_in_del
@@ -872,7 +877,9 @@ fn multipage_paragraph_anchors_markup_on_actual_page_not_first_page() {
         } else if i == 70 {
             parts.push(format!("LINE_{i:02}_PAGE2_MARKER"));
         } else {
-            parts.push(format!("LINE_{i:02}_FILLER_CONTENT_FOR_MULTIPAGE_PARAGRAPH"));
+            parts.push(format!(
+                "LINE_{i:02}_FILLER_CONTENT_FOR_MULTIPAGE_PARAGRAPH"
+            ));
         }
     }
     let text = parts.join("\n");
@@ -904,7 +911,11 @@ fn multipage_paragraph_anchors_markup_on_actual_page_not_first_page() {
         ..PdfExportOptions::default()
     };
     let full = export_review_pdf(&review, &full_opts).expect("full multipage");
-    assert!(full.total_pages >= 2, "expected >= 2 pages, got {}", full.total_pages);
+    assert!(
+        full.total_pages >= 2,
+        "expected >= 2 pages, got {}",
+        full.total_pages
+    );
 
     // Export page 2 alone: page 2 comment MUST appear; page 1 comment MUST NOT.
     let p2_opts = PdfExportOptions {
@@ -972,15 +983,18 @@ fn overflow_markup_callouts_emit_printable_continuation_pages_and_print_flag() {
             "missing printable callout {token} in content streams"
         );
     }
-    assert!(pdf.all_searchable_text().contains("/Subtype /Text /Name /Comment /F 4"));
+    assert!(pdf
+        .all_searchable_text()
+        .contains("/Subtype /Text /Name /Comment /F 4"));
 }
 
 #[test]
 fn non_default_font_size_tab_stops_and_non_ascii_auto_url_are_respected() {
     let mut layout_doc = LayoutDocument::new(Section::a4());
-    layout_doc.append_paragraph(LayoutParagraph::new(vec![
-        LayoutRun::plain("A\tB\t参见https://example.com/合同。").with_size_half_points(28),
-    ]));
+    layout_doc.append_paragraph(LayoutParagraph::new(vec![LayoutRun::plain(
+        "A\tB\t参见https://example.com/合同。",
+    )
+    .with_size_half_points(28)]));
     let mut opts = PdfExportOptions::default();
     opts.layout_config = opts.layout_config.with_default_tab_stop_twips(1440); // 72.0 pt
     let res = export_layout_pdf(&layout_doc, &opts).expect("export sized + tabs");
@@ -988,7 +1002,10 @@ fn non_default_font_size_tab_stops_and_non_ascii_auto_url_are_respected() {
     let all = pdf.all_searchable_text();
 
     // Font size 28 half-points -> 14.000 pt in PDF content stream.
-    assert!(all.contains("/F1 14.000 Tf"), "expected 14pt font size in stream");
+    assert!(
+        all.contains("/F1 14.000 Tf"),
+        "expected 14pt font size in stream"
+    );
     // Left margin = 72pt; first tab stop = 72 + 72 = 144.000 pt; second = 216.000 pt.
     assert!(all.contains("144.000 "), "expected tab stop at 144pt");
     assert!(all.contains("216.000 "), "expected tab stop at 216pt");
