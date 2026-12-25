@@ -274,3 +274,113 @@ pub fn parse_csv(bytes: &[u8], options: &CsvOptions) -> Result<DataTable, MailMe
         rows,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_csv, CsvOptions};
+    use crate::mail_merge::{Cell, MailMergeError, SourceEncoding, TableLimits};
+
+    #[test]
+    fn trailing_delimiter_at_eof_produces_empty_final_cell() {
+        let table = parse_csv(b"email,note\na@example.com,", &CsvOptions::default())
+            .expect("parse trailing delimiter csv");
+        assert_eq!(table.headers, vec!["email", "note"]);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(
+            table.rows[0].cells,
+            vec![Cell::literal_text("a@example.com"), Cell::empty()]
+        );
+    }
+
+    #[test]
+    fn quoted_and_unquoted_line_endings_and_eof() {
+        let opts = CsvOptions::default();
+
+        // Quoted field followed by CRLF, and quoted field ending at EOF
+        let crlf_quoted = b"a,b\n\"x\",\"y\"\r\n\"p\",\"q\"";
+        let table = parse_csv(crlf_quoted, &opts).expect("parse quoted crlf and eof");
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(
+            table.rows[0].cells,
+            vec![Cell::literal_text("x"), Cell::literal_text("y")]
+        );
+        assert_eq!(
+            table.rows[1].cells,
+            vec![Cell::literal_text("p"), Cell::literal_text("q")]
+        );
+
+        // Unquoted field followed by CRLF, lone CR, and EOF
+        let unquoted = b"a,b\n1,2\r\n3,4\r5,6";
+        let table = parse_csv(unquoted, &opts).expect("parse unquoted line endings");
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(
+            table.rows[0].cells,
+            vec![Cell::literal_text("1"), Cell::literal_text("2")]
+        );
+        assert_eq!(
+            table.rows[1].cells,
+            vec![Cell::literal_text("3"), Cell::literal_text("4")]
+        );
+        assert_eq!(
+            table.rows[2].cells,
+            vec![Cell::literal_text("5"), Cell::literal_text("6")]
+        );
+
+        // Unquoted field ending with LF at EOF
+        let lf = b"a,b\n7,8\n";
+        let table = parse_csv(lf, &opts).expect("parse unquoted lf");
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(
+            table.rows[0].cells,
+            vec![Cell::literal_text("7"), Cell::literal_text("8")]
+        );
+    }
+
+    #[test]
+    fn quoted_field_cell_size_limits_on_escaped_quote_and_char() {
+        let opts = CsvOptions {
+            encoding: SourceEncoding::Utf8,
+            delimiter: b',',
+            limits: TableLimits {
+                max_cell_bytes: 2,
+                ..TableLimits::default()
+            },
+        };
+
+        // Escaped quote pushes value length from 2 to 3 bytes
+        let err = parse_csv(b"a\n\"xx\"\"\"", &opts).expect_err("escaped quote exceeds limit");
+        assert_eq!(
+            err,
+            MailMergeError::CellTooLarge {
+                row: 2,
+                column: 1,
+                bytes: 3,
+                limit: 2,
+            }
+        );
+
+        // Regular character pushes value length from 2 to 3 bytes
+        let err = parse_csv(b"a\n\"abc\"", &opts).expect_err("quoted char exceeds limit");
+        assert_eq!(
+            err,
+            MailMergeError::CellTooLarge {
+                row: 2,
+                column: 1,
+                bytes: 3,
+                limit: 2,
+            }
+        );
+
+        // Multi-byte UTF-8 char pushing past limit
+        let err = parse_csv("a\n\"éé\"".as_bytes(), &opts).expect_err("utf8 char exceeds limit");
+        assert_eq!(
+            err,
+            MailMergeError::CellTooLarge {
+                row: 2,
+                column: 1,
+                bytes: 4,
+                limit: 2,
+            }
+        );
+    }
+}

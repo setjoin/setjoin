@@ -806,4 +806,328 @@ mod tests {
             Err(super::MailMergeError::UnsupportedEncoding(_))
         ));
     }
+
+    #[test]
+    fn enum_labels_and_cell_display_text_variants() {
+        use super::{Cell, CellValue, DataSourceFormat, DateSystem, FormulaStatus};
+
+        assert_eq!(DataSourceFormat::Csv.label(), "csv");
+        assert_eq!(DataSourceFormat::Xlsx.label(), "xlsx");
+
+        assert_eq!(SourceEncoding::Utf8.label(), "utf-8");
+        assert_eq!(SourceEncoding::Utf8Bom.label(), "utf-8-bom");
+
+        assert_eq!(DateSystem::Excel1900.label(), "1900");
+        assert_eq!(DateSystem::Excel1904.label(), "1904");
+
+        assert_eq!(FormulaStatus::Literal.label(), "literal");
+        assert_eq!(
+            FormulaStatus::ConfirmedValue {
+                formula: "1+1".to_string(),
+                value: "2".to_string(),
+            }
+            .label(),
+            "confirmed_value"
+        );
+        assert_eq!(
+            FormulaStatus::UnconfirmedFormula {
+                formula: "SUM(A1:A2)".to_string(),
+                reason: "missing cache".to_string(),
+            }
+            .label(),
+            "unconfirmed_formula"
+        );
+        assert_eq!(
+            FormulaStatus::FormulaError {
+                formula: "1/0".to_string(),
+                code: "#DIV/0!".to_string(),
+            }
+            .label(),
+            "formula_error"
+        );
+
+        assert_eq!(
+            Cell::literal(CellValue::Text("00123".to_string())).display_text(),
+            Some("00123".to_string())
+        );
+        assert_eq!(
+            Cell::literal(CellValue::Number {
+                raw: "42.5".to_string()
+            })
+            .display_text(),
+            Some("42.5".to_string())
+        );
+        assert_eq!(
+            Cell::literal(CellValue::Boolean(true)).display_text(),
+            Some("TRUE".to_string())
+        );
+        assert_eq!(
+            Cell::literal(CellValue::Boolean(false)).display_text(),
+            Some("FALSE".to_string())
+        );
+        assert_eq!(
+            Cell::literal(CellValue::Date {
+                serial: Some("45000".to_string()),
+                iso: "2023-03-15".to_string(),
+                system: Some(DateSystem::Excel1900),
+            })
+            .display_text(),
+            Some("2023-03-15".to_string())
+        );
+        assert_eq!(
+            Cell::literal(CellValue::Error("#N/A".to_string())).display_text(),
+            None
+        );
+        assert_eq!(Cell::empty().display_text(), None);
+        assert_eq!(
+            Cell {
+                value: CellValue::Text("stale".to_string()),
+                formula: FormulaStatus::UnconfirmedFormula {
+                    formula: "A1".to_string(),
+                    reason: "stale".to_string(),
+                },
+            }
+            .display_text(),
+            None
+        );
+        assert_eq!(
+            Cell {
+                value: CellValue::Text("err".to_string()),
+                formula: FormulaStatus::FormulaError {
+                    formula: "1/0".to_string(),
+                    code: "#DIV/0!".to_string(),
+                },
+            }
+            .display_text(),
+            None
+        );
+    }
+
+    #[test]
+    fn mail_merge_error_codes_and_display_cover_all_variants() {
+        use super::MailMergeError;
+
+        let cases: Vec<(MailMergeError, &str, &str)> = vec![
+            (
+                MailMergeError::UnsupportedEncoding("latin1".to_string()),
+                "unsupported_encoding",
+                "unsupported source encoding label \"latin1\"; supported: utf-8, utf-8-bom",
+            ),
+            (
+                MailMergeError::InvalidEncoding {
+                    encoding: SourceEncoding::Utf8,
+                    detail: "bad byte".to_string(),
+                },
+                "invalid_encoding",
+                "input is not valid utf-8: bad byte",
+            ),
+            (
+                MailMergeError::InputTooLarge {
+                    bytes: 12,
+                    limit: 10,
+                },
+                "input_too_large",
+                "input is 12 bytes, limit is 10",
+            ),
+            (
+                MailMergeError::InvalidDelimiter(0x00),
+                "invalid_delimiter",
+                "CSV delimiter byte 0x00 is not supported",
+            ),
+            (
+                MailMergeError::MalformedCsv {
+                    row: 2,
+                    column: 3,
+                    detail: "bad quote".to_string(),
+                },
+                "malformed_csv",
+                "malformed CSV at row 2 column 3: bad quote",
+            ),
+            (
+                MailMergeError::TooManyRows {
+                    rows: 11,
+                    limit: 10,
+                },
+                "too_many_rows",
+                "source has 11 data rows, limit is 10",
+            ),
+            (
+                MailMergeError::TooManyColumns {
+                    columns: 5,
+                    limit: 4,
+                },
+                "too_many_columns",
+                "source has 5 columns, limit is 4",
+            ),
+            (
+                MailMergeError::CellTooLarge {
+                    row: 3,
+                    column: 2,
+                    bytes: 9,
+                    limit: 8,
+                },
+                "cell_too_large",
+                "cell at row 3 column 2 is 9 bytes, limit is 8",
+            ),
+            (
+                MailMergeError::MaterializedTooLarge {
+                    bytes: 100,
+                    limit: 50,
+                },
+                "materialized_too_large",
+                "materialized cell text is 100 bytes, limit is 50",
+            ),
+            (
+                MailMergeError::EmptyHeaders,
+                "empty_headers",
+                "source has no header row",
+            ),
+            (
+                MailMergeError::EmptyHeader { column: 2 },
+                "empty_header",
+                "header at column 2 is empty",
+            ),
+            (
+                MailMergeError::DuplicateHeader {
+                    name: "Email".to_string(),
+                },
+                "duplicate_header",
+                "duplicate header name \"Email\"",
+            ),
+            (
+                MailMergeError::PackageTooLarge {
+                    bytes: 200,
+                    limit: 100,
+                },
+                "package_too_large",
+                "XLSX package is 200 bytes, limit is 100",
+            ),
+            (
+                MailMergeError::TooManyEntries {
+                    declared: 9,
+                    limit: 8,
+                },
+                "too_many_entries",
+                "XLSX package declares 9 entries, limit is 8",
+            ),
+            (
+                MailMergeError::UnsafeEntryName("../evil".to_string()),
+                "unsafe_entry_name",
+                "unsafe ZIP entry name: ../evil",
+            ),
+            (
+                MailMergeError::EncryptedEntry("xl/secret.xml".to_string()),
+                "encrypted_entry",
+                "ZIP entry is encrypted: xl/secret.xml",
+            ),
+            (
+                MailMergeError::DuplicateEntry("xl/workbook.xml".to_string()),
+                "duplicate_entry",
+                "duplicate ZIP entry name: xl/workbook.xml",
+            ),
+            (
+                MailMergeError::UncompressedTooLarge {
+                    bytes: 1024,
+                    limit: 512,
+                },
+                "uncompressed_too_large",
+                "uncompressed size 1024 exceeds limit 512",
+            ),
+            (
+                MailMergeError::PartTooLarge {
+                    part: "xl/styles.xml".to_string(),
+                    bytes: 30,
+                    limit: 20,
+                },
+                "part_too_large",
+                "part xl/styles.xml is 30 bytes, limit is 20",
+            ),
+            (
+                MailMergeError::InvalidZip("corrupt".to_string()),
+                "invalid_zip",
+                "invalid XLSX ZIP package: corrupt",
+            ),
+            (
+                MailMergeError::MissingPart("xl/workbook.xml".to_string()),
+                "missing_part",
+                "required XLSX part is missing: xl/workbook.xml",
+            ),
+            (
+                MailMergeError::InvalidXml {
+                    part: "xl/workbook.xml".to_string(),
+                    detail: "bad tag".to_string(),
+                },
+                "invalid_xml",
+                "invalid XML in xl/workbook.xml: bad tag",
+            ),
+            (
+                MailMergeError::XmlTooDeep {
+                    part: "xl/workbook.xml".to_string(),
+                    depth: 65,
+                    limit: 64,
+                },
+                "xml_too_deep",
+                "XML in xl/workbook.xml nests to depth 65, limit is 64",
+            ),
+            (
+                MailMergeError::InvalidXlsx("bad sheet".to_string()),
+                "invalid_xlsx",
+                "invalid XLSX workbook: bad sheet",
+            ),
+            (
+                MailMergeError::EmptySheet("Sheet1".to_string()),
+                "empty_sheet",
+                "worksheet \"Sheet1\" has no header row",
+            ),
+            (
+                MailMergeError::InvalidSheetName(" ".to_string()),
+                "invalid_sheet_name",
+                "invalid worksheet name \" \"",
+            ),
+            (
+                MailMergeError::MissingSheet {
+                    requested: "Data".to_string(),
+                    available: vec!["One".to_string(), "Two".to_string()],
+                },
+                "missing_sheet",
+                "worksheet \"Data\" was not found; available sheets: One, Two",
+            ),
+            (
+                MailMergeError::AmbiguousSheet("data".to_string()),
+                "ambiguous_sheet",
+                "worksheet name \"data\" is ambiguous",
+            ),
+            (
+                MailMergeError::InvalidDateSerial {
+                    row: 2,
+                    column: "3".to_string(),
+                    serial: "60".to_string(),
+                },
+                "invalid_date_serial",
+                "date serial \"60\" at row 2 column 3 is not a valid Gregorian date",
+            ),
+            (
+                MailMergeError::InvalidMapping("bad col".to_string()),
+                "invalid_mapping",
+                "invalid merge mapping: bad col",
+            ),
+            (
+                MailMergeError::MalformedTemplate { offset: 7 },
+                "malformed_template",
+                "template placeholder is missing its closing '}}' near offset 7",
+            ),
+            (
+                MailMergeError::DuplicateFieldMapping {
+                    placeholder: "name".to_string(),
+                },
+                "duplicate_field_mapping",
+                "placeholder \"name\" is mapped more than once",
+            ),
+        ];
+
+        for (error, expected_code, expected_display) in cases {
+            assert_eq!(error.code(), expected_code);
+            assert_eq!(error.to_string(), expected_display);
+        }
+    }
 }

@@ -876,3 +876,392 @@ fn is_valid_email_address(value: &str) -> bool {
             .chars()
             .all(|character| character.is_ascii_alphabetic())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cell_display_str, check_output_budget, column_name, is_valid_email_address,
+        DiagnosticBudget, FieldMapping, MergeMapping, OutputBudget, PreviewOutcome, RowDiagnostic,
+        MAX_BATCH_RENDERED_BYTES, MAX_RENDERED_ROW_BYTES,
+    };
+    use crate::mail_merge::{
+        Cell, CellValue, DataRow, DataSourceFormat, DataTable, DataVersion, DateSystem,
+        FormulaStatus, MailMergeError, SourceEncoding,
+    };
+    use std::collections::BTreeMap;
+
+    fn make_table(headers: &[&str], rows: Vec<DataRow>) -> DataTable {
+        DataTable {
+            format: DataSourceFormat::Csv,
+            version: DataVersion::from_bytes(b"unit-test"),
+            encoding: SourceEncoding::Utf8,
+            sheet: None,
+            headers: headers.iter().map(|h| h.to_string()).collect(),
+            rows,
+        }
+    }
+
+    #[test]
+    fn row_diagnostic_codes_cover_all_variants() {
+        let cases = [
+            (
+                RowDiagnostic::RaggedRow {
+                    expected: 2,
+                    found: 1,
+                },
+                "ragged_row",
+            ),
+            (
+                RowDiagnostic::MissingRequiredValue {
+                    field: "name".to_string(),
+                    column: "Name".to_string(),
+                },
+                "missing_required_value",
+            ),
+            (
+                RowDiagnostic::MissingPlaceholderField {
+                    placeholder: "name".to_string(),
+                    column: None,
+                },
+                "missing_placeholder_field",
+            ),
+            (
+                RowDiagnostic::DuplicateRecipient {
+                    email: "a@example.com".to_string(),
+                    first_row: 2,
+                },
+                "duplicate_recipient",
+            ),
+            (
+                RowDiagnostic::InvalidEmailAddress {
+                    column: "email".to_string(),
+                    value: "bad".to_string(),
+                },
+                "invalid_email_address",
+            ),
+            (
+                RowDiagnostic::UnconfirmedFormula {
+                    column: "total".to_string(),
+                    formula: "1+1".to_string(),
+                    reason: "stale".to_string(),
+                },
+                "unconfirmed_formula",
+            ),
+            (
+                RowDiagnostic::FormulaError {
+                    column: "total".to_string(),
+                    formula: "1/0".to_string(),
+                    code: "#DIV/0!".to_string(),
+                },
+                "formula_error",
+            ),
+            (RowDiagnostic::ForeignRow { row_index: 9 }, "foreign_row"),
+            (
+                RowDiagnostic::DiagnosticsTruncated { omitted: 3 },
+                "diagnostics_truncated",
+            ),
+            (
+                RowDiagnostic::OutputBudgetExceeded {
+                    bytes: 10,
+                    limit: 5,
+                },
+                "output_budget_exceeded",
+            ),
+        ];
+        for (diag, expected) in cases {
+            assert_eq!(diag.code(), expected);
+        }
+    }
+
+    #[test]
+    fn mapping_validation_and_accessors() {
+        let err = MergeMapping::new(
+            "Hi {{name}}",
+            "email",
+            vec![FieldMapping::new("name", "  ", true)],
+        )
+        .expect_err("empty source column must fail");
+        assert_eq!(
+            err,
+            MailMergeError::InvalidMapping(
+                "placeholder \"name\" has an empty source column".to_string()
+            )
+        );
+
+        let err = MergeMapping::new("Hi {{bad{name}}", "email", vec![])
+            .expect_err("brace in template placeholder must fail");
+        assert_eq!(
+            err,
+            MailMergeError::InvalidMapping("invalid template placeholder at offset 3".to_string())
+        );
+
+        let mapping = MergeMapping::new(
+            "Hi {{name}}!",
+            "email",
+            vec![FieldMapping::new("name", "Name", true)],
+        )
+        .expect("valid mapping");
+        assert_eq!(mapping.template(), "Hi {{name}}!");
+        assert_eq!(mapping.recipient_column(), "email");
+        assert_eq!(mapping.fields(), &[FieldMapping::new("name", "Name", true)]);
+    }
+
+    #[test]
+    fn evaluate_row_covers_literal_error_and_missing_recipients() {
+        let mapping = MergeMapping::new(
+            "Hi {{name}}!",
+            "email",
+            vec![FieldMapping::new("name", "Name", false)],
+        )
+        .expect("mapping");
+
+        // Missing recipient header + literal CellValue::Error in extra ragged cell
+        let table = make_table(
+            &["Name"],
+            vec![DataRow {
+                row_index: 2,
+                cells: vec![
+                    Cell::literal_text("Alice"),
+                    Cell::literal(CellValue::Error("#REF!".to_string())),
+                ],
+            }],
+        );
+        let outcomes = mapping.preview_batch(&table);
+        assert_eq!(
+            outcomes,
+            vec![PreviewOutcome::Blocked {
+                row: 2,
+                diagnostics: vec![
+                    RowDiagnostic::RaggedRow {
+                        expected: 1,
+                        found: 2,
+                    },
+                    RowDiagnostic::FormulaError {
+                        column: "column_2".to_string(),
+                        formula: String::new(),
+                        code: "#REF!".to_string(),
+                    },
+                    RowDiagnostic::MissingRequiredValue {
+                        field: "recipient_email".to_string(),
+                        column: "email".to_string(),
+                    },
+                ],
+            }]
+        );
+        assert_eq!(column_name(&table, 5), "column_6");
+
+        // Recipient column exists in headers, but row is short, empty cell, and whitespace cell
+        let table = make_table(
+            &["Name", "email"],
+            vec![
+                DataRow {
+                    row_index: 2,
+                    cells: vec![Cell::literal_text("Short")],
+                },
+                DataRow {
+                    row_index: 3,
+                    cells: vec![Cell::literal_text("Empty"), Cell::empty()],
+                },
+                DataRow {
+                    row_index: 4,
+                    cells: vec![Cell::literal_text("Blank"), Cell::literal_text("   ")],
+                },
+                DataRow {
+                    row_index: 5,
+                    cells: vec![
+                        Cell::literal_text("Blocked"),
+                        Cell::literal(CellValue::Error("#VALUE!".to_string())),
+                    ],
+                },
+                DataRow {
+                    row_index: 6,
+                    cells: vec![Cell::literal_text("Invalid"), Cell::literal_text("nope")],
+                },
+                DataRow {
+                    row_index: 7,
+                    cells: vec![
+                        Cell::literal_text("Ok"),
+                        Cell::literal_text("ok@example.com"),
+                    ],
+                },
+            ],
+        );
+        let outcomes = mapping.preview_batch(&table);
+        assert!(matches!(
+            &outcomes[0],
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.contains(&RowDiagnostic::MissingRequiredValue {
+                    field: "recipient_email".to_string(),
+                    column: "email".to_string(),
+                })
+        ));
+        assert!(matches!(
+            &outcomes[1],
+            PreviewOutcome::Blocked { row: 3, diagnostics }
+                if diagnostics == &[RowDiagnostic::MissingRequiredValue {
+                    field: "recipient_email".to_string(),
+                    column: "email".to_string(),
+                }]
+        ));
+        assert!(matches!(
+            &outcomes[2],
+            PreviewOutcome::Blocked { row: 4, diagnostics }
+                if diagnostics == &[RowDiagnostic::MissingRequiredValue {
+                    field: "recipient_email".to_string(),
+                    column: "email".to_string(),
+                }]
+        ));
+        // preview_record on the last row walks register_valid_recipient over all prior rows
+        let last_preview = mapping.preview_record(&table, &table.rows[5]);
+        assert!(matches!(
+            last_preview,
+            PreviewOutcome::Preview(preview) if preview.rendered == "Hi Ok!" && preview.recipient == "ok@example.com"
+        ));
+
+        // Also cover register_valid_recipient when the recipient header itself is missing
+        let missing_header_table = make_table(
+            &["Name"],
+            vec![
+                DataRow {
+                    row_index: 2,
+                    cells: vec![Cell::literal_text("A")],
+                },
+                DataRow {
+                    row_index: 3,
+                    cells: vec![Cell::literal_text("B")],
+                },
+            ],
+        );
+        assert!(matches!(
+            mapping.preview_record(&missing_header_table, &missing_header_table.rows[1]),
+            PreviewOutcome::Blocked { row: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn cell_display_str_covers_booleans_and_dates() {
+        assert_eq!(
+            cell_display_str(&Cell::literal(CellValue::Boolean(true))),
+            Some("TRUE")
+        );
+        assert_eq!(
+            cell_display_str(&Cell::literal(CellValue::Boolean(false))),
+            Some("FALSE")
+        );
+        assert_eq!(
+            cell_display_str(&Cell::literal(CellValue::Date {
+                serial: Some("1".to_string()),
+                iso: "1900-01-01".to_string(),
+                system: Some(DateSystem::Excel1900),
+            })),
+            Some("1900-01-01")
+        );
+        assert_eq!(cell_display_str(&Cell::empty()), None);
+    }
+
+    #[test]
+    fn output_budget_blocks_recipient_and_overflow() {
+        let overflow = check_output_budget(2, usize::MAX, 1)
+            .expect_err("batch byte addition overflow must block");
+        assert_eq!(
+            overflow,
+            PreviewOutcome::Blocked {
+                row: 2,
+                diagnostics: vec![RowDiagnostic::OutputBudgetExceeded {
+                    bytes: usize::MAX,
+                    limit: MAX_BATCH_RENDERED_BYTES,
+                }],
+            }
+        );
+
+        let over_row = check_output_budget(2, 0, MAX_RENDERED_ROW_BYTES + 1)
+            .expect_err("row exceeding limit must block");
+        assert_eq!(
+            over_row,
+            PreviewOutcome::Blocked {
+                row: 2,
+                diagnostics: vec![RowDiagnostic::OutputBudgetExceeded {
+                    bytes: MAX_RENDERED_ROW_BYTES + 1,
+                    limit: MAX_RENDERED_ROW_BYTES,
+                }],
+            }
+        );
+
+        let mapping = MergeMapping::new("Hi", "email", vec![]).expect("mapping");
+        let table = make_table(
+            &["email"],
+            vec![DataRow {
+                row_index: 2,
+                cells: vec![Cell::literal_text("alice@example.com")],
+            }],
+        );
+        let mut seen = BTreeMap::new();
+        let mut diag_budget = DiagnosticBudget::new();
+        let mut out_budget = OutputBudget::new();
+        out_budget.used_bytes = MAX_BATCH_RENDERED_BYTES;
+        let outcome = mapping.evaluate_row(
+            &table,
+            &table.rows[0],
+            &mut seen,
+            &mut diag_budget,
+            &mut out_budget,
+        );
+        assert_eq!(
+            outcome,
+            PreviewOutcome::Blocked {
+                row: 2,
+                diagnostics: vec![RowDiagnostic::OutputBudgetExceeded {
+                    bytes: MAX_BATCH_RENDERED_BYTES + "alice@example.com".len(),
+                    limit: MAX_BATCH_RENDERED_BYTES,
+                }],
+            }
+        );
+
+        // Also cover formula-confirmed display value
+        let mapping_with_confirmed = MergeMapping::new(
+            "V={{val}}",
+            "email",
+            vec![FieldMapping::new("val", "Val", true)],
+        )
+        .expect("mapping");
+        let table = make_table(
+            &["email", "Val"],
+            vec![DataRow {
+                row_index: 2,
+                cells: vec![
+                    Cell::literal_text("bob@example.com"),
+                    Cell {
+                        value: CellValue::Boolean(true),
+                        formula: FormulaStatus::ConfirmedValue {
+                            formula: "TRUE()".to_string(),
+                            value: "TRUE".to_string(),
+                        },
+                    },
+                ],
+            }],
+        );
+        assert!(matches!(
+            mapping_with_confirmed.preview_batch(&table).as_slice(),
+            [PreviewOutcome::Preview(preview)] if preview.rendered == "V=TRUE"
+        ));
+    }
+
+    #[test]
+    fn email_validator_rejects_all_malformed_shapes() {
+        assert!(!is_valid_email_address(""));
+        assert!(!is_valid_email_address("ü@example.com"));
+        assert!(!is_valid_email_address("a@b@example.com"));
+        assert!(!is_valid_email_address(".a@example.com"));
+        assert!(!is_valid_email_address("a.@example.com"));
+        assert!(!is_valid_email_address("a..b@example.com"));
+        assert!(!is_valid_email_address("a b@example.com"));
+        assert!(!is_valid_email_address("a@localhost"));
+        assert!(!is_valid_email_address("a@.example.com"));
+        assert!(!is_valid_email_address("a@-bad.com"));
+        assert!(!is_valid_email_address("a@bad-.com"));
+        assert!(!is_valid_email_address("a@bad_domain.com"));
+        assert!(is_valid_email_address(
+            "a+tag!#$%&'*+-/=?^_`{|}~@sub.example.com"
+        ));
+    }
+}

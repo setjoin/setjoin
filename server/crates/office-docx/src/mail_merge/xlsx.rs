@@ -2454,3 +2454,1232 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let year = if month <= 2 { year + 1 } else { year };
     (year as i32, month as u32, day as u32)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use roxmltree::Document as XmlDocument;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    use super::{
+        apply_formula_ranges, build_cell, civil_from_days, classify_format, classify_format_code,
+        days_in_month, declared_entry_count, excel_serial_to_iso, excel_serial_to_time,
+        inspect_zip, is_valid_iso_date_or_datetime, parse_cell_reference, parse_date_cell,
+        parse_formula_range, parse_four_digits, parse_rels_dom, parse_shared_strings_dom,
+        parse_styles_dom, parse_time_cell, parse_two_digits, parse_u32_attr, parse_usize_attr,
+        parse_workbook_dom, parse_worksheet_dom, parse_xlsx, parse_xlsx_xml,
+        parse_zero_padded_format, resolve_workbook_target, try_format_zero_padded, CellContext,
+        FormulaPolicy, FormulaRange, MaterializedBudget, NumberFormatKind, RawCell, RawFormula,
+        SheetRow, Styles, XlsxOptions, OFFICE_REL_NS, RELS_NS, SPREADSHEETML_NS,
+    };
+    use crate::mail_merge::{
+        Cell, CellValue, DateSystem, FormulaStatus, MailMergeError, TableLimits,
+    };
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options = SimpleFileOptions::default();
+            for (name, bytes) in entries {
+                writer.start_file(*name, options).expect("start entry");
+                writer.write_all(bytes).expect("write entry");
+            }
+            writer.finish().expect("finish zip");
+        }
+        cursor.into_inner()
+    }
+
+    fn make_pkg(workbook_xml: &str, rels_xml: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("xl/workbook.xml", workbook_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+        ];
+        for (name, body) in extra {
+            entries.push((name, body.as_bytes()));
+        }
+        build_zip(&entries)
+    }
+
+    fn standard_workbook(sheet_name: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"{SPREADSHEETML_NS}\" xmlns:r=\"{OFFICE_REL_NS}\"><sheets><sheet name=\"{sheet_name}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+        )
+    }
+
+    fn standard_rels(rel_type: &str, target: &str, target_mode: Option<&str>) -> String {
+        let mode_attr = target_mode
+            .map(|mode| format!(" TargetMode=\"{mode}\""))
+            .unwrap_or_default();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"rId1\" Type=\"{rel_type}\" Target=\"{target}\"{mode_attr}/></Relationships>"
+        )
+    }
+
+    #[test]
+    fn parse_xlsx_rejects_bad_worksheet_relationships() {
+        let wb = standard_workbook("Data");
+        let opts = XlsxOptions::new("Data");
+
+        // Missing relationship
+        let rels_empty = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"{RELS_NS}\"/>"
+        );
+        let err = parse_xlsx(&make_pkg(&wb, &rels_empty, &[]), &opts)
+            .expect_err("missing worksheet relationship");
+        assert!(
+            matches!(err, MailMergeError::InvalidXlsx(ref msg) if msg.contains("is missing from xl/_rels/workbook.xml.rels")),
+            "unexpected error: {err:?}"
+        );
+
+        // Wrong relationship type
+        let rels_wrong_type = standard_rels(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+            "styles.xml",
+            None,
+        );
+        let err = parse_xlsx(&make_pkg(&wb, &rels_wrong_type, &[]), &opts)
+            .expect_err("wrong relationship type");
+        assert!(
+            matches!(err, MailMergeError::InvalidXlsx(ref msg) if msg.contains("has type")),
+            "unexpected error: {err:?}"
+        );
+
+        // External worksheet relationship
+        let rels_external = standard_rels(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+            "worksheets/sheet1.xml",
+            Some("External"),
+        );
+        let err = parse_xlsx(&make_pkg(&wb, &rels_external, &[]), &opts)
+            .expect_err("external worksheet relationship");
+        assert!(
+            matches!(err, MailMergeError::InvalidXlsx(ref msg) if msg.contains("is external")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_xlsx_validates_sheet_headers_and_row_limits() {
+        let wb = standard_workbook("Data");
+        let rels = standard_rels(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+            "worksheets/sheet1.xml",
+            Some("Internal"),
+        );
+        let opts = XlsxOptions::new("Data");
+
+        // Empty sheetData (no rows)
+        let empty_sheet =
+            format!("<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData/></worksheet>");
+        let err = parse_xlsx(
+            &make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &empty_sheet)]),
+            &opts,
+        )
+        .expect_err("empty sheet");
+        assert_eq!(err, MailMergeError::EmptySheet("Data".to_string()));
+
+        // Header row is row 2 instead of row 1
+        let row2_sheet = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>Name</t></is></c></row></sheetData></worksheet>"
+        );
+        let err = parse_xlsx(
+            &make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &row2_sheet)]),
+            &opts,
+        )
+        .expect_err("header row not 1");
+        assert!(
+            matches!(err, MailMergeError::InvalidXlsx(ref msg) if msg.contains("header row must be row 1, found row 2")),
+            "unexpected error: {err:?}"
+        );
+
+        // Header row with zero cells
+        let no_cells_sheet = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"/></sheetData></worksheet>"
+        );
+        let err = parse_xlsx(
+            &make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &no_cells_sheet)]),
+            &opts,
+        )
+        .expect_err("empty header row");
+        assert_eq!(err, MailMergeError::EmptySheet("Data".to_string()));
+
+        // Header row with gap before B1
+        let gap_sheet = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"><c r=\"B1\" t=\"inlineStr\"><is><t>Name</t></is></c></row></sheetData></worksheet>"
+        );
+        let err = parse_xlsx(
+            &make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &gap_sheet)]),
+            &opts,
+        )
+        .expect_err("header gap");
+        assert_eq!(err, MailMergeError::EmptyHeader { column: 1 });
+
+        // Header row with explicit empty literal cell
+        let empty_cell_sheet = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"><c r=\"A1\"/><c r=\"B1\" t=\"inlineStr\"><is><t>Name</t></is></c></row></sheetData></worksheet>"
+        );
+        let err = parse_xlsx(
+            &make_pkg(
+                &wb,
+                &rels,
+                &[("xl/worksheets/sheet1.xml", &empty_cell_sheet)],
+            ),
+            &opts,
+        )
+        .expect_err("empty literal header cell");
+        assert_eq!(err, MailMergeError::EmptyHeader { column: 1 });
+
+        // Header cell with unconfirmed formula
+        let formula_header = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"><c r=\"A1\"><f>1+1</f></c></row></sheetData></worksheet>"
+        );
+        let err = parse_xlsx(
+            &make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &formula_header)]),
+            &opts,
+        )
+        .expect_err("formula header cell");
+        assert!(
+            matches!(err, MailMergeError::InvalidXlsx(ref msg) if msg.contains("not a confirmed literal")),
+            "unexpected error: {err:?}"
+        );
+
+        // Header cell exceeding max_cell_bytes
+        let mut small_cell_opts = XlsxOptions::new("Data");
+        small_cell_opts.limits.max_cell_bytes = 2;
+        let long_header = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Name</t></is></c></row></sheetData></worksheet>"
+        );
+        let err = parse_xlsx(
+            &make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &long_header)]),
+            &small_cell_opts,
+        )
+        .expect_err("oversized header cell");
+        assert_eq!(
+            err,
+            MailMergeError::CellTooLarge {
+                row: 1,
+                column: 1,
+                bytes: 4,
+                limit: 2,
+            }
+        );
+
+        // TooManyRows caught in parse_xlsx post-check (header + 2 data rows when max_rows == 1)
+        let mut one_row_opts = XlsxOptions::new("Data");
+        one_row_opts.limits.max_rows = 1;
+        let two_data_rows = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Name</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>A</t></is></c></row><row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>B</t></is></c></row></sheetData></worksheet>"
+        );
+        let err = parse_xlsx(
+            &make_pkg(&wb, &rels, &[("xl/worksheets/sheet1.xml", &two_data_rows)]),
+            &one_row_opts,
+        )
+        .expect_err("too many rows");
+        assert_eq!(err, MailMergeError::TooManyRows { rows: 2, limit: 1 });
+    }
+
+    #[test]
+    fn styles_and_materialized_budget_error_paths() {
+        let empty = Styles::default();
+        assert_eq!(
+            empty.kind_for(0, "A1").expect("style 0"),
+            NumberFormatKind::General
+        );
+        let err = empty
+            .kind_for(2, "B1")
+            .expect_err("non-zero style on empty");
+        assert!(
+            matches!(err, MailMergeError::InvalidXlsx(ref msg) if msg.contains("define no cell formats")),
+            "unexpected error: {err:?}"
+        );
+
+        let one = Styles {
+            formats: vec![NumberFormatKind::General],
+        };
+        let err = one.kind_for(5, "C1").expect_err("out of bounds style");
+        assert!(
+            matches!(err, MailMergeError::InvalidXlsx(ref msg) if msg.contains("missing style index 5")),
+            "unexpected error: {err:?}"
+        );
+
+        let mut budget = MaterializedBudget::new(10);
+        let err = budget
+            .charge_capacity(None)
+            .expect_err("overflow capacity charge");
+        assert_eq!(
+            err,
+            MailMergeError::MaterializedTooLarge {
+                bytes: usize::MAX,
+                limit: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn xml_zip_and_attr_error_paths() {
+        let limits = TableLimits::default();
+        let err = parse_xlsx_xml("xl/test.xml", "<broken>", &limits).expect_err("bad xml");
+        assert!(matches!(err, MailMergeError::InvalidXml { part, .. } if part == "xl/test.xml"));
+
+        let err = parse_u32_attr("nope", "ctx").expect_err("bad u32");
+        assert_eq!(
+            err,
+            MailMergeError::InvalidXlsx("ctx: invalid unsigned integer \"nope\"".to_string())
+        );
+
+        let err = parse_usize_attr("nope", "ctx").expect_err("bad usize");
+        assert_eq!(
+            err,
+            MailMergeError::InvalidXlsx("ctx: invalid unsigned integer \"nope\"".to_string())
+        );
+
+        assert_eq!(declared_entry_count(b"not a zip"), None);
+
+        let err = inspect_zip(b"not a zip", &limits).expect_err("invalid zip");
+        assert!(matches!(err, MailMergeError::InvalidZip(_)));
+
+        let two_entries = build_zip(&[("a.xml", b"a"), ("b.xml", b"b")]);
+        let one_entry_limit = TableLimits {
+            max_zip_entries: 1,
+            ..TableLimits::default()
+        };
+        let err = inspect_zip(&two_entries, &one_entry_limit).expect_err("too many entries");
+        assert_eq!(
+            err,
+            MailMergeError::TooManyEntries {
+                declared: 2,
+                limit: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn workbook_rels_shared_strings_and_styles_dom_errors() {
+        // Workbook wrong root
+        let doc = XmlDocument::parse("<other/>").expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXml { .. })
+        ));
+
+        // Workbook invalid date1904, calcPr attributes, non-SpreadsheetML children, bad sheets
+        let bad_date1904 = format!(
+            "<workbook xmlns=\"{SPREADSHEETML_NS}\"><other:x xmlns:other=\"urn:x\"/><workbookPr date1904=\"maybe\"/></workbook>"
+        );
+        let doc = XmlDocument::parse(&bad_date1904).expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("date1904")
+        ));
+
+        let bad_calc_bool = format!(
+            "<workbook xmlns=\"{SPREADSHEETML_NS}\"><calcPr fullCalcOnLoad=\"maybe\"/></workbook>"
+        );
+        let doc = XmlDocument::parse(&bad_calc_bool).expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("fullCalcOnLoad")
+        ));
+
+        let bad_calc_completed = format!(
+            "<workbook xmlns=\"{SPREADSHEETML_NS}\"><calcPr calcCompleted=\"maybe\"/></workbook>"
+        );
+        let doc = XmlDocument::parse(&bad_calc_completed).expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("calcCompleted")
+        ));
+
+        let bad_calc_on_save = format!(
+            "<workbook xmlns=\"{SPREADSHEETML_NS}\"><calcPr calcOnSave=\"maybe\"/></workbook>"
+        );
+        let doc = XmlDocument::parse(&bad_calc_on_save).expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("calcOnSave")
+        ));
+
+        let no_name = format!(
+            "<workbook xmlns=\"{SPREADSHEETML_NS}\"><other/><sheets><other/><sheet sheetId=\"1\"/></sheets></workbook>"
+        );
+        let doc = XmlDocument::parse(&no_name).expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("without name")
+        ));
+
+        let empty_name = format!(
+            "<workbook xmlns=\"{SPREADSHEETML_NS}\"><sheets><sheet name=\"  \" sheetId=\"1\"/></sheets></workbook>"
+        );
+        let doc = XmlDocument::parse(&empty_name).expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("empty name")
+        ));
+
+        let missing_rid = format!(
+            "<workbook xmlns=\"{SPREADSHEETML_NS}\"><sheets><sheet name=\"S1\" sheetId=\"1\"/></sheets></workbook>"
+        );
+        let doc = XmlDocument::parse(&missing_rid).expect("xml");
+        assert!(matches!(
+            parse_workbook_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("missing r:id")
+        ));
+
+        // Rels wrong root & bad attributes
+        let doc = XmlDocument::parse("<other/>").expect("xml");
+        assert!(matches!(
+            parse_rels_dom(&doc),
+            Err(MailMergeError::InvalidXml { .. })
+        ));
+
+        for (xml, expected) in [
+            (
+                format!("<Relationships xmlns=\"{RELS_NS}\"><other/><Relationship Type=\"t\" Target=\"x\"/></Relationships>"),
+                "without Id",
+            ),
+            (
+                format!("<Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"r1\" Target=\"x\"/></Relationships>"),
+                "without Type",
+            ),
+            (
+                format!("<Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"r1\" Type=\"t\"/></Relationships>"),
+                "without Target",
+            ),
+        ] {
+            let doc = XmlDocument::parse(&xml).expect("xml");
+            assert!(matches!(
+                parse_rels_dom(&doc),
+                Err(MailMergeError::InvalidXml { detail, .. }) if detail.contains(expected)
+            ));
+        }
+
+        let bad_mode = format!(
+            "<Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"r1\" Type=\"t\" Target=\"x\" TargetMode=\"Weird\"/></Relationships>"
+        );
+        let doc = XmlDocument::parse(&bad_mode).expect("xml");
+        assert!(matches!(
+            parse_rels_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("unknown TargetMode")
+        ));
+
+        let dup_id = format!(
+            "<Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"r1\" Type=\"t\" Target=\"a.xml\"/><Relationship Id=\"r1\" Type=\"t\" Target=\"b.xml\"/></Relationships>"
+        );
+        let doc = XmlDocument::parse(&dup_id).expect("xml");
+        assert!(matches!(
+            parse_rels_dom(&doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("duplicate relationship id")
+        ));
+
+        // resolve_workbook_target edge cases
+        assert!(matches!(
+            resolve_workbook_target("sheet", "../../a.xml"),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("escapes the package root")
+        ));
+        assert!(matches!(
+            resolve_workbook_target("sheet", "../"),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("resolves to nothing")
+        ));
+        assert!(matches!(
+            resolve_workbook_target("sheet", "/docProps/app.xml"),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("resolves outside xl/*.xml")
+        ));
+        assert_eq!(
+            resolve_workbook_target("sheet", "worksheets/./sheet1.xml").expect("valid target"),
+            "xl/worksheets/sheet1.xml"
+        );
+
+        // Shared strings wrong root & phonetic nodes
+        let doc = XmlDocument::parse("<other/>").expect("xml");
+        assert!(matches!(
+            parse_shared_strings_dom("xl/sharedStrings.xml", &doc),
+            Err(MailMergeError::InvalidXml { .. })
+        ));
+        let sst = format!(
+            "<sst xmlns=\"{SPREADSHEETML_NS}\"><other/><si><t>Hello</t><rPh><t>skip</t></rPh><phoneticPr/><r><t> World</t></r><other/></si></sst>"
+        );
+        let doc = XmlDocument::parse(&sst).expect("xml");
+        assert_eq!(
+            parse_shared_strings_dom("xl/sharedStrings.xml", &doc).expect("sst"),
+            vec!["Hello World".to_string()]
+        );
+
+        // Styles wrong root, missing attrs, defaults, unknown elements
+        let doc = XmlDocument::parse("<other/>").expect("xml");
+        assert!(matches!(
+            parse_styles_dom("xl/styles.xml", &doc),
+            Err(MailMergeError::InvalidXml { .. })
+        ));
+        let missing_id = format!(
+            "<styleSheet xmlns=\"{SPREADSHEETML_NS}\"><numFmts><numFmt formatCode=\"00\"/></numFmts></styleSheet>"
+        );
+        let doc = XmlDocument::parse(&missing_id).expect("xml");
+        assert!(matches!(
+            parse_styles_dom("xl/styles.xml", &doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("without numFmtId")
+        ));
+        let missing_code = format!(
+            "<styleSheet xmlns=\"{SPREADSHEETML_NS}\"><numFmts><numFmt numFmtId=\"164\"/></numFmts></styleSheet>"
+        );
+        let doc = XmlDocument::parse(&missing_code).expect("xml");
+        assert!(matches!(
+            parse_styles_dom("xl/styles.xml", &doc),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("without formatCode")
+        ));
+        let valid_styles = format!(
+            "<styleSheet xmlns=\"{SPREADSHEETML_NS}\"><other:x xmlns:other=\"urn:x\"/><fonts/><numFmts><other/><numFmt numFmtId=\"164\" formatCode=\"000\"/></numFmts><cellXfs><other/><xf/></cellXfs></styleSheet>"
+        );
+        let doc = XmlDocument::parse(&valid_styles).expect("xml");
+        let parsed = parse_styles_dom("xl/styles.xml", &doc).expect("styles");
+        assert_eq!(parsed.formats, vec![NumberFormatKind::General]);
+    }
+
+    #[test]
+    fn number_format_classification_and_zero_padding_edge_cases() {
+        assert_eq!(classify_format(49, None), NumberFormatKind::Text);
+        assert_eq!(
+            classify_format_code("[h]:mm:ss"),
+            Some(NumberFormatKind::Duration)
+        );
+        assert_eq!(classify_format_code("hh:mm"), Some(NumberFormatKind::Time));
+        assert_eq!(classify_format_code("\\a\"d\"[Red]000"), None);
+        assert_eq!(
+            classify_format_code("000"),
+            Some(NumberFormatKind::ZeroPadded { width: 3 })
+        );
+        assert_eq!(parse_zero_padded_format("00;00;00;00;00"), None);
+        assert_eq!(parse_zero_padded_format("\"00\""), None);
+        assert_eq!(parse_zero_padded_format("\\00"), None);
+        assert_eq!(parse_zero_padded_format("[Red]00"), None);
+        assert_eq!(parse_zero_padded_format("00;-0"), None);
+        assert_eq!(parse_zero_padded_format("00;-00;0"), None);
+        assert_eq!(parse_zero_padded_format("00;-00;00;bad"), None);
+
+        let limits = TableLimits::default();
+        assert_eq!(
+            try_format_zero_padded("+42", 5, 2, 1, &limits).expect("plus sign"),
+            Some("00042".to_string())
+        );
+        assert_eq!(
+            try_format_zero_padded("12a", 5, 2, 1, &limits).expect("non digit"),
+            None
+        );
+        assert_eq!(
+            try_format_zero_padded("1e999", 5, 2, 1, &limits).expect("infinite sci"),
+            None
+        );
+        assert_eq!(
+            try_format_zero_padded("0e5", 4, 2, 1, &limits).expect("zero sci"),
+            Some("0000".to_string())
+        );
+        assert_eq!(
+            try_format_zero_padded("1.5e0", 4, 2, 1, &limits).expect("fractional sci"),
+            None
+        );
+        assert_eq!(
+            try_format_zero_padded("1e20", 4, 2, 1, &limits).expect("beyond 2^53"),
+            None
+        );
+    }
+
+    #[test]
+    fn worksheet_dom_and_formula_range_errors() {
+        let styles = Styles::default();
+        let limits = TableLimits::default();
+        fn make_ctx<'a>(styles: &'a Styles, lim: &'a TableLimits) -> CellContext<'a> {
+            CellContext {
+                shared_strings: None,
+                styles,
+                date_system: DateSystem::Excel1900,
+                workbook_stale: false,
+                sheet_stale: false,
+                policy: FormulaPolicy::AcceptFreshCachedValues,
+                limits: lim,
+                materialized: MaterializedBudget::new(lim.max_materialized_bytes),
+            }
+        }
+
+        // Wrong root
+        let doc = XmlDocument::parse("<other/>").expect("xml");
+        let mut ctx = make_ctx(&styles, &limits);
+        assert!(matches!(
+            parse_worksheet_dom("xl/worksheets/sheet1.xml", &doc, "S1", &mut ctx),
+            Err(MailMergeError::InvalidXml { .. })
+        ));
+
+        // Invalid sheetCalcPr/@fullCalcOnLoad
+        let xml = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetCalcPr fullCalcOnLoad=\"maybe\"/><sheetData/></worksheet>"
+        );
+        let doc = XmlDocument::parse(&xml).expect("xml");
+        let mut ctx = make_ctx(&styles, &limits);
+        assert!(matches!(
+            parse_worksheet_dom("xl/worksheets/sheet1.xml", &doc, "S1", &mut ctx),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("fullCalcOnLoad")
+        ));
+
+        // Missing sheetData
+        let xml = format!("<worksheet xmlns=\"{SPREADSHEETML_NS}\"/>");
+        let doc = XmlDocument::parse(&xml).expect("xml");
+        let mut ctx = make_ctx(&styles, &limits);
+        assert_eq!(
+            parse_worksheet_dom("xl/worksheets/sheet1.xml", &doc, "S1", &mut ctx).err(),
+            Some(MailMergeError::EmptySheet("S1".to_string()))
+        );
+
+        // Row 0, non-increasing row, wrong cell row, dup cell, dup <f>, unknown tags
+        for (body, expected) in [
+            ("<row r=\"0\"/>", "row index 0"),
+            ("<row r=\"2\"/><row r=\"2\"/>", "row numbers must increase"),
+            (
+                "<row r=\"1\"><c r=\"A2\"/></row>",
+                "is in row 2 but appears in row 1",
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\"/><c r=\"A1\"/></row>",
+                "duplicate cell reference A1",
+            ),
+            (
+                "<row r=\"1\"><c r=\"A1\"><f>1</f><f>2</f><other/></c></row>",
+                "duplicate f element",
+            ),
+        ] {
+            let xml = format!(
+                "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><other/>{body}</sheetData></worksheet>"
+            );
+            let doc = XmlDocument::parse(&xml).expect("xml");
+            let mut ctx = make_ctx(&styles, &limits);
+            assert!(
+                matches!(
+                    parse_worksheet_dom("xl/worksheets/sheet1.xml", &doc, "S1", &mut ctx),
+                    Err(MailMergeError::InvalidXlsx(ref msg)) if msg.contains(expected)
+                ),
+                "body={body} expected={expected}"
+            );
+        }
+
+        // Unknown child nodes inside row/cell are ignored
+        let xml = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><other/><row r=\"1\"><other/><c r=\"A1\"><other/></c></row></sheetData></worksheet>"
+        );
+        let doc = XmlDocument::parse(&xml).expect("xml");
+        let mut ctx = make_ctx(&styles, &limits);
+        assert_eq!(
+            parse_worksheet_dom("xl/worksheets/sheet1.xml", &doc, "S1", &mut ctx)
+                .expect("valid")
+                .len(),
+            1
+        );
+
+        // Too many rows inside parse_worksheet_dom
+        let row_limits = TableLimits {
+            max_rows: 0,
+            ..TableLimits::default()
+        };
+        let xml = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"/><row r=\"2\"/></sheetData></worksheet>"
+        );
+        let doc = XmlDocument::parse(&xml).expect("xml");
+        let mut ctx = make_ctx(&styles, &row_limits);
+        assert_eq!(
+            parse_worksheet_dom("xl/worksheets/sheet1.xml", &doc, "S1", &mut ctx).err(),
+            Some(MailMergeError::TooManyRows { rows: 1, limit: 0 })
+        );
+
+        // Too many columns inside parse_worksheet_dom
+        let col_limits = TableLimits {
+            max_columns: 1,
+            ..TableLimits::default()
+        };
+        let xml = format!(
+            "<worksheet xmlns=\"{SPREADSHEETML_NS}\"><sheetData><row r=\"1\"><c r=\"B1\"/></row></sheetData></worksheet>"
+        );
+        let doc = XmlDocument::parse(&xml).expect("xml");
+        let mut ctx = make_ctx(&styles, &col_limits);
+        assert_eq!(
+            parse_worksheet_dom("xl/worksheets/sheet1.xml", &doc, "S1", &mut ctx).err(),
+            Some(MailMergeError::TooManyColumns {
+                columns: 2,
+                limit: 1
+            })
+        );
+
+        // Cell reference errors
+        assert!(parse_cell_reference("ABCDEFGHI1").is_err());
+        assert!(parse_cell_reference("123").is_err());
+        assert!(parse_cell_reference("A1B").is_err());
+        assert!(parse_cell_reference("A99999999999999999999999").is_err());
+        assert!(parse_cell_reference("A0").is_err());
+
+        // Formula range errors and single-cell range
+        assert!(parse_formula_range("", "A1", "1", &limits).is_err());
+        let single = parse_formula_range("B2", "B2", "1", &limits).expect("single cell range");
+        assert_eq!(single.start_row, 2);
+        assert_eq!(single.end_col, 1);
+        assert!(parse_formula_range("bad:B2", "A1", "1", &limits).is_err());
+        assert!(parse_formula_range("A1:bad", "A1", "1", &limits).is_err());
+        assert!(parse_formula_range("B2:A1", "A1", "1", &limits).is_err());
+        let tiny = TableLimits {
+            max_rows: 1,
+            max_columns: 1,
+            ..TableLimits::default()
+        };
+        assert!(parse_formula_range("A1:C3", "A1", "1", &tiny).is_err());
+
+        // apply_formula_ranges: break after end_row, work budget exceeded, error cell demotion
+        let mut rows = vec![
+            SheetRow {
+                row_index: 1,
+                cells: [(0usize, Cell::literal(CellValue::Error("#N/A".to_string())))]
+                    .into_iter()
+                    .collect(),
+            },
+            SheetRow {
+                row_index: 2,
+                cells: Default::default(),
+            },
+        ];
+        let range = FormulaRange {
+            reference: "A1:A1".to_string(),
+            anchor_ref: "A1".to_string(),
+            start_row: 1,
+            start_col: 0,
+            end_row: 1,
+            end_col: 0,
+            formula: "1/0".to_string(),
+        };
+        let mut budget = MaterializedBudget::new(1024);
+        apply_formula_ranges(&mut rows, &[range], &limits, &mut budget).expect("apply range");
+        assert_eq!(
+            rows[0].cells.get(&0).map(|c| &c.formula),
+            Some(&FormulaStatus::FormulaError {
+                formula: "1/0".to_string(),
+                code: "#N/A".to_string(),
+            })
+        );
+
+        let range_work = FormulaRange {
+            reference: "A1:A2".to_string(),
+            anchor_ref: "A1".to_string(),
+            start_row: 1,
+            start_col: 0,
+            end_row: 2,
+            end_col: 0,
+            formula: "1".to_string(),
+        };
+        let tight_limits = TableLimits {
+            max_rows: 0,
+            max_columns: 1,
+            ..TableLimits::default()
+        };
+        let err = apply_formula_ranges(&mut rows, &[range_work], &tight_limits, &mut budget)
+            .expect_err("work budget exceeded");
+        assert!(matches!(err, MailMergeError::InvalidXlsx(msg) if msg.contains("work budget")));
+    }
+
+    #[test]
+    fn literal_and_formula_cell_variants() {
+        let styles = Styles {
+            formats: vec![
+                NumberFormatKind::General,
+                NumberFormatKind::Date,
+                NumberFormatKind::Time,
+                NumberFormatKind::Duration,
+                NumberFormatKind::ZeroPadded { width: 4 },
+            ],
+        };
+        let shared = vec!["Alpha".to_string()];
+        let limits = TableLimits::default();
+        let mut ctx = CellContext {
+            shared_strings: Some(&shared),
+            styles: &styles,
+            date_system: DateSystem::Excel1900,
+            workbook_stale: false,
+            sheet_stale: false,
+            policy: FormulaPolicy::AcceptFreshCachedValues,
+            limits: &limits,
+            materialized: MaterializedBudget::new(limits.max_materialized_bytes),
+        };
+
+        // Shared string bad index & out of range & empty
+        assert!(matches!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("s".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: Some("abc".to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            ),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("not an integer")
+        ));
+        assert!(matches!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("s".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: Some("5".to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            ),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("out of range")
+        ));
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("s".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: None,
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("empty s")
+            .value,
+            CellValue::Empty
+        );
+
+        // inlineStr None, str Some/None, b Some/invalid/None, e Some/None, d Some/invalid/None
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("inlineStr".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: None,
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("empty inlineStr")
+            .value,
+            CellValue::Empty
+        );
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("str".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: Some("raw".to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("str value")
+            .value,
+            CellValue::Text("raw".to_string())
+        );
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("str".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: None,
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("empty str")
+            .value,
+            CellValue::Empty
+        );
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("b".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: Some("1".to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("bool true")
+            .value,
+            CellValue::Boolean(true)
+        );
+        assert!(build_cell(
+            "A1",
+            1,
+            1,
+            RawCell {
+                cell_type: Some("b".to_string()),
+                style_index: 0,
+                formula: None,
+                cached: Some("2".to_string()),
+                inline: None,
+            },
+            &mut ctx,
+        )
+        .is_err());
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("b".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: None,
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("empty b")
+            .value,
+            CellValue::Empty
+        );
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("e".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: Some("#REF!".to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("literal error")
+            .value,
+            CellValue::Error("#REF!".to_string())
+        );
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("e".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: None,
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("empty e")
+            .value,
+            CellValue::Empty
+        );
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("d".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: Some("2026-12-23".to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("iso date")
+            .value,
+            CellValue::Date {
+                serial: None,
+                iso: "2026-12-23".to_string(),
+                system: None,
+            }
+        );
+        assert!(build_cell(
+            "A1",
+            1,
+            1,
+            RawCell {
+                cell_type: Some("d".to_string()),
+                style_index: 0,
+                formula: None,
+                cached: Some("2026-99-99".to_string()),
+                inline: None,
+            },
+            &mut ctx,
+        )
+        .is_err());
+        assert_eq!(
+            build_cell(
+                "A1",
+                1,
+                1,
+                RawCell {
+                    cell_type: Some("d".to_string()),
+                    style_index: 0,
+                    formula: None,
+                    cached: None,
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("empty d")
+            .value,
+            CellValue::Empty
+        );
+
+        // Formula cells: empty expression, error without code, Date, Time, Duration, ZeroPadded fallback, bool false/invalid, unsupported type
+        let empty_formula = build_cell(
+            "A2",
+            2,
+            1,
+            RawCell {
+                cell_type: None,
+                style_index: 0,
+                formula: Some(RawFormula {
+                    text: "   ".to_string(),
+                    kind: Some("normal".to_string()),
+                    calculate_cell: false,
+                    range: None,
+                }),
+                cached: Some("1".to_string()),
+                inline: None,
+            },
+            &mut ctx,
+        )
+        .expect("empty formula");
+        assert!(matches!(
+            empty_formula.formula,
+            FormulaStatus::UnconfirmedFormula { reason, .. } if reason.contains("empty")
+        ));
+
+        let err_no_code = build_cell(
+            "A2",
+            2,
+            1,
+            RawCell {
+                cell_type: Some("e".to_string()),
+                style_index: 0,
+                formula: Some(RawFormula {
+                    text: "1/0".to_string(),
+                    kind: None,
+                    calculate_cell: false,
+                    range: None,
+                }),
+                cached: None,
+                inline: None,
+            },
+            &mut ctx,
+        )
+        .expect("error formula without code");
+        assert!(matches!(
+            err_no_code.formula,
+            FormulaStatus::UnconfirmedFormula { reason, .. } if reason.contains("no cached error code")
+        ));
+
+        for (style_index, cached, expected_iso) in [
+            (1, "45000", "2023-03-15"),
+            (2, "0.5", "12:00:00"),
+            (3, "1.5", "36:00:00"),
+        ] {
+            let cell = build_cell(
+                "A2",
+                2,
+                1,
+                RawCell {
+                    cell_type: None,
+                    style_index,
+                    formula: Some(RawFormula {
+                        text: "A1".to_string(),
+                        kind: None,
+                        calculate_cell: false,
+                        range: None,
+                    }),
+                    cached: Some(cached.to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            )
+            .expect("confirmed temporal formula");
+            assert_eq!(
+                cell.formula,
+                FormulaStatus::ConfirmedValue {
+                    formula: "A1".to_string(),
+                    value: expected_iso.to_string(),
+                }
+            );
+        }
+
+        // Formula ZeroPadded fallback to raw number (fractional value)
+        let zp_fallback = build_cell(
+            "A2",
+            2,
+            1,
+            RawCell {
+                cell_type: Some("n".to_string()),
+                style_index: 4,
+                formula: Some(RawFormula {
+                    text: "1.5".to_string(),
+                    kind: None,
+                    calculate_cell: false,
+                    range: None,
+                }),
+                cached: Some("1.5".to_string()),
+                inline: None,
+            },
+            &mut ctx,
+        )
+        .expect("zero padded formula fallback");
+        assert_eq!(
+            zp_fallback.value,
+            CellValue::Number {
+                raw: "1.5".to_string()
+            }
+        );
+
+        // Formula boolean false and invalid boolean
+        let bool_false = build_cell(
+            "A2",
+            2,
+            1,
+            RawCell {
+                cell_type: Some("b".to_string()),
+                style_index: 0,
+                formula: Some(RawFormula {
+                    text: "FALSE()".to_string(),
+                    kind: None,
+                    calculate_cell: false,
+                    range: None,
+                }),
+                cached: Some("0".to_string()),
+                inline: None,
+            },
+            &mut ctx,
+        )
+        .expect("bool false formula");
+        assert_eq!(bool_false.value, CellValue::Boolean(false));
+        assert!(build_cell(
+            "A2",
+            2,
+            1,
+            RawCell {
+                cell_type: Some("b".to_string()),
+                style_index: 0,
+                formula: Some(RawFormula {
+                    text: "B()".to_string(),
+                    kind: None,
+                    calculate_cell: false,
+                    range: None,
+                }),
+                cached: Some("yes".to_string()),
+                inline: None,
+            },
+            &mut ctx,
+        )
+        .is_err());
+
+        // Formula unsupported result type
+        assert!(matches!(
+            build_cell(
+                "A2",
+                2,
+                1,
+                RawCell {
+                    cell_type: Some("z".to_string()),
+                    style_index: 0,
+                    formula: Some(RawFormula {
+                        text: "X()".to_string(),
+                        kind: None,
+                        calculate_cell: false,
+                        range: None,
+                    }),
+                    cached: Some("1".to_string()),
+                    inline: None,
+                },
+                &mut ctx,
+            ),
+            Err(MailMergeError::InvalidXlsx(msg)) if msg.contains("unsupported result type")
+        ));
+    }
+
+    #[test]
+    fn iso_date_and_excel_serial_helpers_edge_cases() {
+        assert!(!is_valid_iso_date_or_datetime("abcd-01-01"));
+        assert!(!is_valid_iso_date_or_datetime("2026-ab-01"));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-ab"));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-01Taa:00:00"));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:aa:00"));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:aa"));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00."));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00+aa:00"));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00+00:aa"));
+        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00X"));
+        assert!(is_valid_iso_date_or_datetime(
+            "2026-04-30T12:34:56.78+02:00"
+        ));
+
+        assert_eq!(parse_two_digits(b"a1", 0), None);
+        assert_eq!(parse_four_digits(b"12a4", 0), None);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert_eq!(days_in_month(2026, 13), 0);
+
+        let limits = TableLimits::default();
+        assert!(matches!(
+            parse_date_cell(2, 1, "bad", DateSystem::Excel1900, &limits),
+            Err(MailMergeError::InvalidDateSerial { serial, .. }) if serial == "bad"
+        ));
+        assert!(matches!(
+            parse_time_cell(2, 1, "bad", DateSystem::Excel1900, &limits, true),
+            Err(MailMergeError::InvalidDateSerial { serial, .. }) if serial == "bad"
+        ));
+        assert!(matches!(
+            parse_time_cell(2, 1, "-1", DateSystem::Excel1900, &limits, true),
+            Err(MailMergeError::InvalidDateSerial { serial, .. }) if serial == "-1"
+        ));
+
+        assert_eq!(excel_serial_to_iso(f64::NAN, DateSystem::Excel1900), None);
+        assert_eq!(
+            excel_serial_to_iso(5_000_000.0, DateSystem::Excel1900),
+            None
+        );
+        assert_eq!(
+            excel_serial_to_iso(30.0, DateSystem::Excel1900),
+            Some("1900-01-30".to_string())
+        );
+        assert_eq!(excel_serial_to_iso(-1.0, DateSystem::Excel1904), None);
+        assert_eq!(
+            excel_serial_to_iso(2_958_465.999999, DateSystem::Excel1900),
+            None
+        );
+
+        assert_eq!(excel_serial_to_time(f64::INFINITY, true), None);
+        assert_eq!(excel_serial_to_time(-0.5, false), None);
+
+        assert_eq!(civil_from_days(-719_469), (0, 2, 29));
+    }
+}
