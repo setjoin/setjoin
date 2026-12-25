@@ -1660,7 +1660,10 @@ fn pdf_sparse_large_area_fails_max_pages_before_materializing_chunks() {
     let elapsed = started.elapsed();
     match &error {
         PrintPdfError::LimitExceeded(message) => {
-            assert!(message.contains("may require up to"), "{message}");
+            assert!(
+                message.contains("more than 10 pages") && message.contains("limit is 10"),
+                "{message}"
+            );
         }
         other => panic!("expected LimitExceeded, got {other:?}"),
     }
@@ -1668,6 +1671,52 @@ fn pdf_sparse_large_area_fails_max_pages_before_materializing_chunks() {
         elapsed < std::time::Duration::from_secs(5),
         "sparse max_pages guard took {elapsed:?}"
     );
+}
+
+#[test]
+fn pdf_manual_break_and_fit_do_not_overestimate_max_pages() {
+    let mut workbook = Workbook::with_sheet_name("FitBreak").expect("workbook");
+    for row in 1..=10u32 {
+        let address = CellAddr::new(row, 1).expect("addr");
+        workbook
+            .set_cell_value(0, address, CellValue::Text(format!("R{row}")))
+            .expect("set row");
+    }
+    let settings = PrintSettings {
+        sheet_name: Some("FitBreak".to_owned()),
+        area: Some(CellRange::parse("A1:A10").expect("range")),
+        row_height: 150.0,
+        row_breaks: vec![6],
+        scaling: Scaling::fit_to_height(2),
+        max_pages: 2,
+        ..default_settings()
+    };
+    let result = export(&workbook, &settings);
+    assert_eq!(result.diagnostics.page_count, 2);
+    assert_eq!(result.diagnostics.printed_cells, 10);
+    assert_valid_pdf_structure(&result.bytes, 2);
+}
+
+#[test]
+fn pdf_max_printed_cells_uses_exact_rendered_cell_count() {
+    let mut workbook = Workbook::with_sheet_name("RenderedCells").expect("workbook");
+    for row in 1..=100u32 {
+        let address = CellAddr::new(row, 1).expect("addr");
+        workbook
+            .set_cell_value(0, address, CellValue::Number(f64::from(row)))
+            .expect("set cell");
+    }
+    let settings = PrintSettings {
+        sheet_name: Some("RenderedCells".to_owned()),
+        area: Some(CellRange::parse("A1:A100").expect("range")),
+        row_height: 12.8,
+        max_printed_cells: 100,
+        ..default_settings()
+    };
+    let result = export(&workbook, &settings);
+    assert_eq!(result.diagnostics.page_count, 2);
+    assert_eq!(result.diagnostics.printed_cells, 100);
+    assert_valid_pdf_structure(&result.bytes, 2);
 }
 
 #[test]

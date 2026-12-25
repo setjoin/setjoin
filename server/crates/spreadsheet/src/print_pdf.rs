@@ -2233,10 +2233,15 @@ fn chunk_items(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> Vec<Ve
     chunks
 }
 
-fn count_chunks(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> usize {
+fn count_chunks(
+    items: &[u32],
+    capacity: usize,
+    breaks: &BTreeSet<u32>,
+    limit: usize,
+) -> Option<usize> {
     let capacity = capacity.max(1);
     if items.is_empty() {
-        return 1;
+        return (limit >= 1).then_some(1);
     }
     let mut chunks = 0usize;
     let mut start = 0usize;
@@ -2246,10 +2251,14 @@ fn count_chunks(items: &[u32], capacity: usize, breaks: &BTreeSet<u32>) -> usize
         };
         let position = start + offset;
         chunks = chunks.saturating_add((position - start).div_ceil(capacity));
+        if chunks > limit {
+            return None;
+        }
         start = position;
     }
     chunks = chunks.saturating_add((items.len() - start).div_ceil(capacity));
-    chunks.max(1)
+    let chunks = chunks.max(1);
+    (chunks <= limit).then_some(chunks)
 }
 
 struct PaginationInput<'a> {
@@ -2339,11 +2348,8 @@ impl PaginationInput<'_> {
         } else {
             raw.floor() as usize
         };
-        Ok(count_chunks(
-            self.body_columns,
-            capacity,
-            self.column_breaks,
-        ))
+        count_chunks(self.body_columns, capacity, self.column_breaks, usize::MAX)
+            .ok_or_else(|| PrintPdfError::Layout("column page-chunk count overflow".to_owned()))
     }
 
     fn fit_row_chunks(&self, scale: f64) -> Result<usize, PrintPdfError> {
@@ -2374,7 +2380,8 @@ impl PaginationInput<'_> {
         } else {
             raw.floor() as usize
         };
-        Ok(count_chunks(self.body_rows, capacity, self.row_breaks))
+        count_chunks(self.body_rows, capacity, self.row_breaks, usize::MAX)
+            .ok_or_else(|| PrintPdfError::Layout("row page-chunk count overflow".to_owned()))
     }
 
     fn column_chunks(&self, scale: f64) -> Result<Vec<Vec<u32>>, PrintPdfError> {
@@ -3862,54 +3869,52 @@ pub fn export_workbook_pdf(
 
     let capacity_columns = pagination_input.column_capacity(scale)?;
     let capacity_rows = pagination_input.row_capacity(scale)?;
-    let auto_row_chunks = if body_rows_count == 0 {
-        1
-    } else {
-        body_rows_count.div_ceil(capacity_rows)
-    };
-    let auto_column_chunks = if body_columns_count == 0 {
-        1
-    } else {
-        body_columns_count.div_ceil(capacity_columns)
-    };
-    let max_row_chunks = auto_row_chunks.saturating_add(row_breaks.len());
-    let max_column_chunks = auto_column_chunks.saturating_add(column_breaks.len());
-    let max_pages_upper = max_row_chunks.saturating_mul(max_column_chunks);
-    if max_pages_upper > settings.max_pages {
-        return Err(PrintPdfError::LimitExceeded(format!(
-            "layout may require up to {max_pages_upper} pages; limit is {}",
-            settings.max_pages
-        )));
-    }
-    let max_page_rows =
-        repeat_visible_rows.saturating_add(capacity_rows.min(body_rows_count.max(1)));
-    let max_page_columns =
-        repeat_visible_columns.saturating_add(capacity_columns.min(body_columns_count.max(1)));
-    let max_grid_cells = max_pages_upper
-        .saturating_mul(max_page_rows)
-        .saturating_mul(max_page_columns);
-    if max_grid_cells > settings.max_printed_cells {
-        return Err(PrintPdfError::LimitExceeded(format!(
-            "layout may render up to {max_grid_cells} cells; limit is {}",
-            settings.max_printed_cells
-        )));
-    }
-
-    let row_chunk_count = count_chunks(
+    let Some(row_chunk_count) = count_chunks(
         pagination_input.body_rows,
         capacity_rows,
         pagination_input.row_breaks,
-    );
-    let column_chunk_count = count_chunks(
+        settings.max_pages,
+    ) else {
+        return Err(PrintPdfError::LimitExceeded(format!(
+            "layout requires more than {} pages; limit is {}",
+            settings.max_pages, settings.max_pages
+        )));
+    };
+    let Some(column_chunk_count) = count_chunks(
         pagination_input.body_columns,
         capacity_columns,
         pagination_input.column_breaks,
-    );
-    let page_count = row_chunk_count.saturating_mul(column_chunk_count);
+        settings.max_pages,
+    ) else {
+        return Err(PrintPdfError::LimitExceeded(format!(
+            "layout requires more than {} pages; limit is {}",
+            settings.max_pages, settings.max_pages
+        )));
+    };
+    let page_count = row_chunk_count
+        .checked_mul(column_chunk_count)
+        .ok_or_else(|| PrintPdfError::LimitExceeded("page count overflow".to_owned()))?;
     if page_count == 0 || page_count > settings.max_pages {
         return Err(PrintPdfError::LimitExceeded(format!(
             "layout requires {page_count} pages; limit is {}",
             settings.max_pages
+        )));
+    }
+    let rendered_rows = row_chunk_count
+        .checked_mul(repeat_visible_rows)
+        .and_then(|rows| rows.checked_add(body_rows_count))
+        .ok_or_else(|| PrintPdfError::LimitExceeded("rendered row count overflow".to_owned()))?;
+    let rendered_columns = column_chunk_count
+        .checked_mul(repeat_visible_columns)
+        .and_then(|columns| columns.checked_add(body_columns_count))
+        .ok_or_else(|| PrintPdfError::LimitExceeded("rendered column count overflow".to_owned()))?;
+    let rendered_cells = rendered_rows
+        .checked_mul(rendered_columns)
+        .ok_or_else(|| PrintPdfError::LimitExceeded("rendered cell count overflow".to_owned()))?;
+    if rendered_cells > settings.max_printed_cells {
+        return Err(PrintPdfError::LimitExceeded(format!(
+            "layout renders {rendered_cells} grid cells; limit is {}",
+            settings.max_printed_cells
         )));
     }
 

@@ -395,8 +395,9 @@ deterministic C08 capabilities:
   `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit. The feasibility
   search counts pages without allocating chunk vectors and requires repeated
   bands to fit the page extent even for all-repeated areas, and at least one
-  body item to fit when body content exists; `max_pages` limits are enforced
-  before chunk vectors are materialized.
+  body item to fit when body content exists; `max_pages` and
+  `max_printed_cells` are enforced against the exact, zero-allocation chunk
+  counts and rendered grid cells before chunk vectors are materialized.
 - **Source binding metadata** (`SourceBinding`, `PrintSettings::source_binding`,
   `PrintDiagnostics::source_binding`, `PdfExport::source_binding`): callers
   may supply `SourceBinding { label, revision, sha256 }` (label/revision are
@@ -442,7 +443,7 @@ embedding dependency/profile in a later slice.
   (`_xlnm.Print_Titles`), worksheet `pageSetup`/`pageMargins` and header/footer
   XML are not read; only the explicit `PrintSettings` fields above apply.
 
-Regression tests live in `tests/print_pdf_c08.rs` (50 tests: CSV quoting/BOM/
+Regression tests live in `tests/print_pdf_c08.rs` (52 tests: CSV quoting/BOM/
 formula safety/typing/bounds, print-area clipping, hidden row/column omission,
 repeat headers, scaling/fit-to-width, exact fit-to-width/fit-to-height
 capacity with repeats/manual breaks, page breaks, numbering, overflow
