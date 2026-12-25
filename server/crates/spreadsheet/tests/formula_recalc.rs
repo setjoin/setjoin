@@ -2552,3 +2552,115 @@ fn over_depth_defined_name_ring_fails_closed_in_both_orderings() {
         }
     }
 }
+
+fn build_diamond_cycle_names(sheet_name: &str, levels: usize) -> Workbook {
+    let mut workbook = Workbook::with_sheet_name(sheet_name).expect("workbook");
+    for index in 0..levels {
+        workbook
+            .set_defined_name(
+                &format!("N_{index}"),
+                &format!("N_{}+N_{}", index + 1, index + 1),
+            )
+            .unwrap_or_else(|error| panic!("N_{index}: {error}"));
+    }
+    workbook
+        .set_defined_name(&format!("N_{levels}"), "N_0")
+        .unwrap_or_else(|error| panic!("N_{levels}: {error}"));
+    workbook
+}
+
+#[test]
+fn cyclic_defined_name_diamond_is_order_independent() {
+    let expected_single = vec![CellLocation {
+        sheet_index: 0,
+        address: a1("A1"),
+    }];
+    let expected_pair = vec![
+        CellLocation {
+            sheet_index: 0,
+            address: a1("A1"),
+        },
+        CellLocation {
+            sheet_index: 0,
+            address: a1("A2"),
+        },
+    ];
+
+    let mut forward = build_diamond_cycle_names("DiamondCycle", 18);
+    forward
+        .set_formula(0, a1("A1"), "=N_18+N_0")
+        .expect("A1 forward");
+    let forward_report = forward.recalculate().expect("forward recalc");
+
+    let mut reversed = build_diamond_cycle_names("DiamondCycle", 18);
+    reversed
+        .set_formula(0, a1("A1"), "=N_0+N_18")
+        .expect("A1 reversed");
+    let reversed_report = reversed.recalculate().expect("reversed recalc");
+
+    for (workbook, report) in [(&forward, &forward_report), (&reversed, &reversed_report)] {
+        assert!(report.has_cycles());
+        assert_eq!(report.cycle_cells, expected_single);
+        cached_error(workbook, 0, "A1", "#VALUE!");
+    }
+    assert_eq!(forward_report.cycle_cells, reversed_report.cycle_cells);
+
+    let mut pair_a = build_diamond_cycle_names("DiamondCyclePair", 18);
+    pair_a.set_formula(0, a1("A1"), "=N_18+N_0").expect("A1");
+    pair_a.set_formula(0, a1("A2"), "=N_0+N_18").expect("A2");
+    let pair_a_report = pair_a.recalculate().expect("pair A recalc");
+
+    let mut pair_b = build_diamond_cycle_names("DiamondCyclePair", 18);
+    pair_b.set_formula(0, a1("A1"), "=N_0+N_18").expect("A1");
+    pair_b.set_formula(0, a1("A2"), "=N_18+N_0").expect("A2");
+    let pair_b_report = pair_b.recalculate().expect("pair B recalc");
+
+    for (workbook, report) in [(&pair_a, &pair_a_report), (&pair_b, &pair_b_report)] {
+        assert!(report.has_cycles());
+        assert_eq!(report.cycle_cells, expected_pair);
+        cached_error(workbook, 0, "A1", "#VALUE!");
+        cached_error(workbook, 0, "A2", "#VALUE!");
+    }
+    assert_eq!(pair_a_report.cycle_cells, pair_b_report.cycle_cells);
+}
+
+#[test]
+fn local_tainted_name_cache_respects_sibling_stack_overlap() {
+    let build = |entry_formula: &str| {
+        let mut workbook = Workbook::with_sheet_name("SiblingTaint").expect("workbook");
+        workbook
+            .set_defined_name("Root", entry_formula)
+            .expect("Root");
+        workbook.set_defined_name("Left", "Mid").expect("Left");
+        workbook.set_defined_name("Right", "Mid+B1").expect("Right");
+        workbook
+            .set_defined_name("Mid", "Bridge+Root")
+            .expect("Mid");
+        workbook
+            .set_defined_name("Bridge", "Right+C1")
+            .expect("Bridge");
+        workbook.set_formula(0, a1("A1"), "=Root").expect("A1");
+        workbook
+            .set_cell_value(0, a1("B1"), CellValue::Number(1.0))
+            .expect("B1");
+        workbook
+            .set_cell_value(0, a1("C1"), CellValue::Number(2.0))
+            .expect("C1");
+        workbook
+    };
+
+    let expected = vec![CellLocation {
+        sheet_index: 0,
+        address: a1("A1"),
+    }];
+    let mut left_first = build("Left+Right");
+    let left_report = left_first.recalculate().expect("left first recalc");
+    let mut right_first = build("Right+Left");
+    let right_report = right_first.recalculate().expect("right first recalc");
+
+    for (workbook, report) in [(&left_first, &left_report), (&right_first, &right_report)] {
+        assert!(report.has_cycles());
+        assert_eq!(report.cycle_cells, expected);
+        cached_error(workbook, 0, "A1", "#VALUE!");
+    }
+}

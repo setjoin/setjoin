@@ -415,10 +415,21 @@ fn charge_expression_ast(expression: &Expr, collector: &mut Collector) -> Result
     Ok(())
 }
 
+struct LocalTaintedExpansion {
+    expansion: Rc<NameExpansion>,
+    /// Active caller frames `(stack_index, name_id)` present when this
+    /// expansion ran that were short-circuited on (`used_names.contains`).
+    /// Reusing this entry requires every listed `(stack_index, name_id)` to
+    /// remain at the same stack slot and no other active frame to appear in
+    /// `expansion.used_names`.
+    stack_deps: Vec<(usize, u32)>,
+}
+
 struct ExpansionContext<'a> {
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     expansions: &'a mut BTreeMap<(usize, u32), Rc<NameExpansion>>,
+    local_tainted_cache: BTreeMap<(usize, u32), LocalTaintedExpansion>,
     interner: &'a mut NameInterner,
     name_stack: Vec<u32>,
     collector: &'a mut Collector,
@@ -600,24 +611,50 @@ impl ExpansionContext<'_> {
             return Ok(());
         }
         let key = (context_sheet, name_id);
+        // Check caller-tainted expansions scoped to the active root stack
+        // first, then the global memo. A caller-tainted entry is valid only
+        // when every recorded `(stack_index, name_id)` dependency still sits
+        // at the same stack slot and no other active frame appears in its
+        // `used_names` (so no new cycle short-circuit is introduced).
+        let mut reusable = None;
+        if !self.name_stack.is_empty() {
+            if let Some(cached) = self.local_tainted_cache.get(&key) {
+                self.collector.charge(self.name_stack.len().max(1))?;
+                let deps_match = cached
+                    .stack_deps
+                    .iter()
+                    .all(|(idx, id)| self.name_stack.get(*idx) == Some(id));
+                if deps_match {
+                    let overlap_count = self
+                        .name_stack
+                        .iter()
+                        .filter(|active| cached.expansion.used_names.contains(active))
+                        .count();
+                    if overlap_count == cached.stack_deps.len() {
+                        reusable = Some(Rc::clone(&cached.expansion));
+                    }
+                }
+            }
+        }
         // A cached cyclic expansion can reach a defined name that is active on
         // the current caller's stack. Reusing it there would hide the cycle
         // from the caller and charge the expansion's full depth again, so
         // fall through and re-expand against the active stack instead.
-        let cached_hit = self.expansions.get(&key).cloned();
-        let mut reusable = None;
-        if let Some(cached) = cached_hit {
-            if cached.name_cycle {
-                self.collector.charge(self.name_stack.len().max(1))?;
-                if !self
-                    .name_stack
-                    .iter()
-                    .any(|active| cached.used_names.contains(active))
-                {
+        if reusable.is_none() {
+            let cached_hit = self.expansions.get(&key).cloned();
+            if let Some(cached) = cached_hit {
+                if cached.name_cycle {
+                    self.collector.charge(self.name_stack.len().max(1))?;
+                    if !self
+                        .name_stack
+                        .iter()
+                        .any(|active| cached.used_names.contains(active))
+                    {
+                        reusable = Some(cached);
+                    }
+                } else {
                     reusable = Some(cached);
                 }
-            } else {
-                reusable = Some(cached);
             }
         }
         let expansion = if let Some(cached) = reusable {
@@ -653,10 +690,34 @@ impl ExpansionContext<'_> {
                 depth_exceeded: combined_depth_exceeded,
             });
             // Depth-truncated expansions stopped early and can differ across
-            // callers, so only depth-complete, self-contained expansions are
-            // memoized; caller-tainted cycles are likewise context-dependent.
-            if !combined_depth_exceeded && !caller_stack_tainted {
-                self.expansions.insert(key, Rc::clone(&expansion));
+            // callers, so only depth-complete expansions are memoized.
+            // Self-contained expansions go into the global cache;
+            // caller-tainted cyclic expansions go into the local per-root
+            // memo keyed by their exact active stack dependencies so diamond
+            // cycles stay linear instead of re-expanding exponentially.
+            if !combined_depth_exceeded {
+                if caller_stack_tainted {
+                    self.collector.charge(self.name_stack.len().max(1))?;
+                    let stack_deps = self
+                        .name_stack
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, id)| expansion.used_names.contains(id))
+                        .map(|(idx, id)| (idx, *id))
+                        .collect();
+                    self.local_tainted_cache.insert(
+                        key,
+                        LocalTaintedExpansion {
+                            expansion: Rc::clone(&expansion),
+                            stack_deps,
+                        },
+                    );
+                } else {
+                    self.expansions.insert(key, Rc::clone(&expansion));
+                }
+            }
+            if self.name_stack.is_empty() {
+                self.local_tainted_cache.clear();
             }
             expansion
         };
@@ -754,6 +815,7 @@ impl DependencyGraph {
                 workbook,
                 names: &names,
                 expansions: &mut expansions,
+                local_tainted_cache: BTreeMap::new(),
                 interner: &mut interner,
                 name_stack: Vec::new(),
                 collector: &mut collector,
@@ -1073,6 +1135,7 @@ impl DependencyGraph {
             workbook,
             names,
             expansions,
+            local_tainted_cache: BTreeMap::new(),
             interner,
             name_stack: Vec::new(),
             collector: &mut collector,
