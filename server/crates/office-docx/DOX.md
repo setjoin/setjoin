@@ -185,8 +185,10 @@ leading zeros. Numeric date-formatted cells keep their original serial text and
 format an ISO date/datetime using the workbook date system; invalid/fictitious
 serials (for example 1900 serial 60) error instead of inventing a date, and
 second rounding carries across midnight into the next day. Time-only and
-elapsed-duration cells preserve their serial and format as `HH:MM:SS`
-(including elapsed hours >= 24) without fabricating calendar dates. Formula
+elapsed-duration cells preserve their serial and format as `HH:MM:SS` without
+fabricating calendar dates: time-only formats wrap modulo 86,400 seconds
+(`0.999999` -> `00:00:00`, `46379.5` -> `12:00:00`) while elapsed-duration
+formats stay unwrapped (`1.5` -> `36:00:00`). Formula
 cells classify cached scalar values as `ConfirmedValue` only when fresh and
 non-error; missing/empty caches, `t="str"` cached strings and workbooks with
 `calcPr/@fullCalcOnLoad="1"` or `forceFullCalc="1"` are
@@ -195,8 +197,9 @@ non-error; missing/empty caches, `t="str"` cached strings and workbooks with
 `FormulaPolicy::RequireConfirmation` flags every formula. ZIP input/entry/
 uncompressed/part-size limits, duplicate/unsafe/encrypted entry checks, the
 shared actual-decompressed-byte budget, DTD rejection, XML node/depth limits
-and row/column/cell limits (including formula and date-serial cell text) mirror
-the B01 guard style.
+and row/column/cell limits (including formula and date-serial cell text) plus a
+cumulative materialized-cell-byte budget (shared/inline strings, formulas and
+raw text; default 64 MiB) mirror the B01 guard style.
 
 **Mapping and isolated preview.** One `MergeMapping` (template,
 `recipient_column`, `FieldMapping { placeholder, column, required }`) works
@@ -257,7 +260,8 @@ synthetic XLSX explicit/missing/ambiguous sheet selection, shared/inline/rich
 strings, text-format leading zeros, 1900/1904 date serials, confirmed/
 unconfirmed/error formulas, `fullCalcOnLoad`/`f/@ca` and confirmation policy,
 midnight rounding carry, time/duration formats, ZIP/size/depth/DTD guards and
-missing/unsafe parts; identical mapping output across
+shared-string materialized-budget rejection and missing/unsafe parts; identical
+mapping output across
 CSV and XLSX, record-switch isolation, single-pass substitution, per-row
 diagnostics excluding blocked rows from generation, mapping validation and
 SHA-256 provenance. `src/mail_merge/mod.rs` unit tests pin SHA-256 vectors and

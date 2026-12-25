@@ -1011,6 +1011,8 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
                 inline_cell("B1", "start"),
                 inline_cell("C1", "time"),
                 inline_cell("D1", "elapsed"),
+                inline_cell("E1", "wrap"),
+                inline_cell("F1", "datetime"),
             ],
         ),
         row_xml(
@@ -1020,6 +1022,8 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
                 "<c r=\"B2\" s=\"1\"><v>0</v></c>".to_string(),
                 "<c r=\"C2\" s=\"2\"><v>0.5</v></c>".to_string(),
                 "<c r=\"D2\" s=\"3\"><v>1.5</v></c>".to_string(),
+                "<c r=\"E2\" s=\"1\"><v>0.999999</v></c>".to_string(),
+                "<c r=\"F2\" s=\"2\"><v>46379.5</v></c>".to_string(),
             ],
         ),
     ];
@@ -1059,6 +1063,26 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
         table_1900.rows[0].cells[3].display_text().as_deref(),
         Some("36:00:00")
     );
+    assert_eq!(
+        table_1900.rows[0].cells[4].value,
+        CellValue::Date {
+            serial: Some("0.999999".to_string()),
+            iso: "00:00:00".to_string(),
+            system: Some(DateSystem::Excel1900),
+        }
+    );
+    assert_eq!(
+        table_1900.rows[0].cells[5].value,
+        CellValue::Date {
+            serial: Some("46379.5".to_string()),
+            iso: "12:00:00".to_string(),
+            system: Some(DateSystem::Excel1900),
+        }
+    );
+    assert_eq!(
+        table_1900.rows[0].cells[5].display_text().as_deref(),
+        Some("12:00:00")
+    );
 
     let rows_1904 = [
         row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "time")]),
@@ -1085,6 +1109,47 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
     assert_eq!(
         table_1904.rows[0].cells[1].display_text().as_deref(),
         Some("12:00:00")
+    );
+}
+
+#[test]
+fn xlsx_shared_string_amplification_is_bounded_by_materialized_budget() {
+    let shared_value = "A".repeat(1024);
+    let shared = shared_strings_xml(&[shared_value.as_str()]);
+    let rows = [
+        row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "note")]),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" t=\"s\"><v>0</v></c>".to_string(),
+                "<c r=\"C2\" t=\"s\"><v>0</v></c>".to_string(),
+                "<c r=\"D2\" t=\"s\"><v>0</v></c>".to_string(),
+                "<c r=\"E2\" t=\"s\"><v>0</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, Some(&shared), None);
+    let options = XlsxOptions {
+        limits: TableLimits {
+            max_materialized_bytes: 2 * 1024,
+            ..TableLimits::default()
+        },
+        ..XlsxOptions::new("Recipients")
+    };
+    let error = parse_xlsx(&bytes, &options).expect_err("shared string reuse exceeds budget");
+    assert_eq!(error.code(), "materialized_too_large");
+    assert!(matches!(
+        error,
+        MailMergeError::MaterializedTooLarge {
+            bytes,
+            limit: 2048
+        } if bytes > 2048
+    ));
+    assert_eq!(
+        TableLimits::default().max_materialized_bytes,
+        64 * 1024 * 1024
     );
 }
 

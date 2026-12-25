@@ -148,6 +148,10 @@ pub struct TableLimits {
     pub max_columns: usize,
     /// Maximum UTF-8 byte length of one cell value.
     pub max_cell_bytes: usize,
+    /// Maximum summed UTF-8 byte length of cell text materialized into the
+    /// parsed table (shared/inline strings, formulas and raw cell text),
+    /// bounding repeated-value amplification from shared strings.
+    pub max_materialized_bytes: usize,
     /// Maximum number of ZIP entries in an XLSX package.
     pub max_zip_entries: usize,
     /// Maximum summed declared uncompressed size and actual decompressed bytes
@@ -168,6 +172,7 @@ impl Default for TableLimits {
             max_rows: 10_000,
             max_columns: 256,
             max_cell_bytes: 32 * 1024,
+            max_materialized_bytes: 64 * 1024 * 1024,
             max_zip_entries: 256,
             max_uncompressed_bytes: 32 * 1024 * 1024,
             max_part_bytes: 16 * 1024 * 1024,
@@ -344,6 +349,9 @@ pub enum MailMergeError {
         bytes: usize,
         limit: usize,
     },
+    /// The cumulative cell text materialized into the parsed XLSX table
+    /// exceeds [`TableLimits::max_materialized_bytes`].
+    MaterializedTooLarge { bytes: usize, limit: usize },
     /// The source has no header row or no columns.
     EmptyHeaders,
     /// A header cell is empty or whitespace-only.
@@ -424,6 +432,7 @@ impl MailMergeError {
             Self::TooManyRows { .. } => "too_many_rows",
             Self::TooManyColumns { .. } => "too_many_columns",
             Self::CellTooLarge { .. } => "cell_too_large",
+            Self::MaterializedTooLarge { .. } => "materialized_too_large",
             Self::EmptyHeaders => "empty_headers",
             Self::EmptyHeader { .. } => "empty_header",
             Self::DuplicateHeader { .. } => "duplicate_header",
@@ -498,6 +507,10 @@ impl fmt::Display for MailMergeError {
             } => write!(
                 formatter,
                 "cell at row {row} column {column} is {bytes} bytes, limit is {limit}"
+            ),
+            Self::MaterializedTooLarge { bytes, limit } => write!(
+                formatter,
+                "materialized cell text is {bytes} bytes, limit is {limit}"
             ),
             Self::EmptyHeaders => write!(formatter, "source has no header row"),
             Self::EmptyHeader { column } => {

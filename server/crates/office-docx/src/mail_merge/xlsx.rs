@@ -136,7 +136,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
         let text = part_text(&worksheet_part, &sheet_bytes)?;
         let document = parse_xlsx_xml(&worksheet_part, text, limits)?;
         check_xml_depth(&worksheet_part, &document, limits.max_xml_depth)?;
-        let context = CellContext {
+        let mut context = CellContext {
             shared_strings: shared_strings.as_deref(),
             styles: &styles,
             date_system: if workbook_info.date1904 {
@@ -147,63 +147,71 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
             workbook_stale: workbook_info.stale,
             policy: options.formula_policy,
             limits,
+            materialized: MaterializedBudget::new(limits.max_materialized_bytes),
         };
-        parse_worksheet_dom(&worksheet_part, &document, &selected.name, &context)?
+        parse_worksheet_dom(&worksheet_part, &document, &selected.name, &mut context)?
     };
 
-    let Some(header_row) = rows.first() else {
-        return Err(MailMergeError::EmptySheet(selected.name.clone()));
-    };
-    if header_row.row_index != 1 {
-        return Err(MailMergeError::InvalidXlsx(format!(
-            "worksheet {:?} header row must be row 1, found row {}",
-            selected.name, header_row.row_index
-        )));
-    }
-    let header_width = header_row
-        .cells
-        .keys()
-        .next_back()
-        .map_or(0, |column| column.saturating_add(1));
-    if header_width == 0 {
-        return Err(MailMergeError::EmptySheet(selected.name.clone()));
-    }
-    let mut header_cells = Vec::with_capacity(header_width);
-    for column in 0..header_width {
-        let cell = header_row.cells.get(&column);
-        let header = match cell {
-            None => String::new(),
-            Some(cell) => match &cell.value {
-                CellValue::Empty if matches!(cell.formula, FormulaStatus::Literal) => String::new(),
-                _ => cell.display_text().ok_or_else(|| {
-                    MailMergeError::InvalidXlsx(format!(
-                        "worksheet {:?} header cell at column {} is not a confirmed literal",
-                        selected.name,
-                        column + 1
-                    ))
-                })?,
-            },
+    let headers = {
+        let Some(header_row) = rows.first() else {
+            return Err(MailMergeError::EmptySheet(selected.name.clone()));
         };
-        if header.len() > limits.max_cell_bytes {
-            return Err(MailMergeError::CellTooLarge {
-                row: 1,
-                column: column + 1,
-                bytes: header.len(),
-                limit: limits.max_cell_bytes,
-            });
+        if header_row.row_index != 1 {
+            return Err(MailMergeError::InvalidXlsx(format!(
+                "worksheet {:?} header row must be row 1, found row {}",
+                selected.name, header_row.row_index
+            )));
         }
-        header_cells.push(header);
-    }
-    let headers = validate_headers(header_cells, limits.max_columns)?;
+        let header_width = header_row
+            .cells
+            .keys()
+            .next_back()
+            .map_or(0, |column| column.saturating_add(1));
+        if header_width == 0 {
+            return Err(MailMergeError::EmptySheet(selected.name.clone()));
+        }
+        let mut header_cells = Vec::with_capacity(header_width);
+        for column in 0..header_width {
+            let cell = header_row.cells.get(&column);
+            let header = match cell {
+                None => String::new(),
+                Some(cell) => match &cell.value {
+                    CellValue::Empty if matches!(cell.formula, FormulaStatus::Literal) => {
+                        String::new()
+                    }
+                    _ => cell.display_text().ok_or_else(|| {
+                        MailMergeError::InvalidXlsx(format!(
+                            "worksheet {:?} header cell at column {} is not a confirmed literal",
+                            selected.name,
+                            column + 1
+                        ))
+                    })?,
+                },
+            };
+            if header.len() > limits.max_cell_bytes {
+                return Err(MailMergeError::CellTooLarge {
+                    row: 1,
+                    column: column + 1,
+                    bytes: header.len(),
+                    limit: limits.max_cell_bytes,
+                });
+            }
+            header_cells.push(header);
+        }
+        validate_headers(header_cells, limits.max_columns)?
+    };
 
-    if rows.len().saturating_sub(1) > limits.max_rows {
+    let data_row_count = rows.len().saturating_sub(1);
+    if data_row_count > limits.max_rows {
         return Err(MailMergeError::TooManyRows {
-            rows: rows.len().saturating_sub(1),
+            rows: data_row_count,
             limit: limits.max_rows,
         });
     }
-    let mut data_rows = Vec::with_capacity(rows.len().saturating_sub(1));
-    for row in rows.iter().skip(1) {
+    let mut data_rows = Vec::with_capacity(data_row_count);
+    let mut rows = rows.into_iter();
+    let _header_row = rows.next();
+    for mut row in rows {
         let row_width = row
             .cells
             .keys()
@@ -212,7 +220,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
         let width = headers.len().max(row_width);
         let mut cells = Vec::with_capacity(width);
         for column in 0..width {
-            cells.push(row.cells.get(&column).cloned().unwrap_or_else(Cell::empty));
+            cells.push(row.cells.remove(&column).unwrap_or_else(Cell::empty));
         }
         data_rows.push(DataRow {
             row_index: row.row_index,
@@ -294,6 +302,30 @@ struct CellContext<'a> {
     workbook_stale: bool,
     policy: FormulaPolicy,
     limits: &'a TableLimits,
+    materialized: MaterializedBudget,
+}
+
+struct MaterializedBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl MaterializedBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), MailMergeError> {
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            return Err(MailMergeError::MaterializedTooLarge {
+                bytes: next,
+                limit: self.limit,
+            });
+        }
+        self.used = next;
+        Ok(())
+    }
 }
 
 struct SheetRow {
@@ -920,7 +952,7 @@ fn parse_worksheet_dom(
     part: &str,
     document: &XmlDocument<'_>,
     sheet_name: &str,
-    context: &CellContext<'_>,
+    context: &mut CellContext<'_>,
 ) -> Result<Vec<SheetRow>, MailMergeError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(SPREADSHEETML_NS)
@@ -1141,7 +1173,7 @@ fn build_cell(
     row_index: usize,
     column_one_based: usize,
     raw: RawCell,
-    context: &CellContext<'_>,
+    context: &mut CellContext<'_>,
 ) -> Result<Cell, MailMergeError> {
     let style_kind = context.styles.kind_for(raw.style_index, cell_ref)?;
     let RawCell {
@@ -1172,20 +1204,56 @@ fn build_cell(
     let value = match cell_type.as_deref() {
         None | Some("n") => match trimmed_cached {
             Some(raw_number) => match style_kind {
-                NumberFormatKind::Date => parse_date_cell(
-                    row_index,
-                    column_one_based,
-                    raw_number,
-                    context.date_system,
-                    context.limits,
-                )?,
-                NumberFormatKind::Time | NumberFormatKind::Duration => parse_time_cell(
-                    row_index,
-                    column_one_based,
-                    raw_number,
-                    context.date_system,
-                    context.limits,
-                )?,
+                NumberFormatKind::Date => {
+                    check_cell_size(
+                        row_index,
+                        column_one_based,
+                        raw_number.len(),
+                        context.limits,
+                    )?;
+                    context.materialized.charge(raw_number.len())?;
+                    parse_date_cell(
+                        row_index,
+                        column_one_based,
+                        raw_number,
+                        context.date_system,
+                        context.limits,
+                    )?
+                }
+                NumberFormatKind::Time => {
+                    check_cell_size(
+                        row_index,
+                        column_one_based,
+                        raw_number.len(),
+                        context.limits,
+                    )?;
+                    context.materialized.charge(raw_number.len())?;
+                    parse_time_cell(
+                        row_index,
+                        column_one_based,
+                        raw_number,
+                        context.date_system,
+                        context.limits,
+                        true,
+                    )?
+                }
+                NumberFormatKind::Duration => {
+                    check_cell_size(
+                        row_index,
+                        column_one_based,
+                        raw_number.len(),
+                        context.limits,
+                    )?;
+                    context.materialized.charge(raw_number.len())?;
+                    parse_time_cell(
+                        row_index,
+                        column_one_based,
+                        raw_number,
+                        context.date_system,
+                        context.limits,
+                        false,
+                    )?
+                }
                 NumberFormatKind::Text => {
                     check_cell_size(
                         row_index,
@@ -1193,9 +1261,17 @@ fn build_cell(
                         raw_number.len(),
                         context.limits,
                     )?;
+                    context.materialized.charge(raw_number.len())?;
                     CellValue::Text(raw_number.to_string())
                 }
                 NumberFormatKind::General => {
+                    check_cell_size(
+                        row_index,
+                        column_one_based,
+                        raw_number.len(),
+                        context.limits,
+                    )?;
+                    context.materialized.charge(raw_number.len())?;
                     parse_numeric_number(row_index, column_one_based, raw_number, context.limits)?;
                     CellValue::Number {
                         raw: raw_number.to_string(),
@@ -1223,6 +1299,7 @@ fn build_cell(
                     ))
                 })?;
                 check_cell_size(row_index, column_one_based, text.len(), context.limits)?;
+                context.materialized.charge(text.len())?;
                 CellValue::Text(text.clone())
             }
             None => CellValue::Empty,
@@ -1230,6 +1307,7 @@ fn build_cell(
         Some("inlineStr") => match inline {
             Some(text) => {
                 check_cell_size(row_index, column_one_based, text.len(), context.limits)?;
+                context.materialized.charge(text.len())?;
                 CellValue::Text(text)
             }
             None => CellValue::Empty,
@@ -1237,6 +1315,7 @@ fn build_cell(
         Some("str") => match cached {
             Some(text) => {
                 check_cell_size(row_index, column_one_based, text.len(), context.limits)?;
+                context.materialized.charge(text.len())?;
                 CellValue::Text(text)
             }
             None => CellValue::Empty,
@@ -1254,6 +1333,7 @@ fn build_cell(
         Some("e") => match trimmed_cached {
             Some(code) => {
                 check_cell_size(row_index, column_one_based, code.len(), context.limits)?;
+                context.materialized.charge(code.len())?;
                 CellValue::Error(code.to_string())
             }
             None => CellValue::Empty,
@@ -1261,6 +1341,7 @@ fn build_cell(
         Some("d") => match trimmed_cached {
             Some(iso) => {
                 check_cell_size(row_index, column_one_based, iso.len(), context.limits)?;
+                context.materialized.charge(iso.len())?;
                 CellValue::Date {
                     serial: None,
                     iso: iso.to_string(),
@@ -1289,9 +1370,10 @@ fn build_formula_cell(
     formula_kind: Option<String>,
     calculate_cell: bool,
     cached: Option<String>,
-    context: &CellContext<'_>,
+    context: &mut CellContext<'_>,
 ) -> Result<Cell, MailMergeError> {
     check_cell_size(row_index, column_one_based, formula.len(), context.limits)?;
+    context.materialized.charge(formula.len())?;
     let unconfirmed = |reason: &str| Cell {
         value: CellValue::Empty,
         formula: FormulaStatus::UnconfirmedFormula {
@@ -1323,6 +1405,7 @@ fn build_formula_cell(
             cached_text.len(),
             context.limits,
         )?;
+        context.materialized.charge(cached_text.len())?;
         return Ok(Cell {
             value: CellValue::Empty,
             formula: FormulaStatus::FormulaError {
@@ -1355,6 +1438,13 @@ fn build_formula_cell(
     let (value, display) = match cell_type {
         None | Some("n") => match style_kind {
             NumberFormatKind::Date => {
+                check_cell_size(
+                    row_index,
+                    column_one_based,
+                    cached_text.len(),
+                    context.limits,
+                )?;
+                context.materialized.charge(cached_text.len())?;
                 let value = parse_date_cell(
                     row_index,
                     column_one_based,
@@ -1368,13 +1458,43 @@ fn build_formula_cell(
                 };
                 (value, iso)
             }
-            NumberFormatKind::Time | NumberFormatKind::Duration => {
+            NumberFormatKind::Time => {
+                check_cell_size(
+                    row_index,
+                    column_one_based,
+                    cached_text.len(),
+                    context.limits,
+                )?;
+                context.materialized.charge(cached_text.len())?;
                 let value = parse_time_cell(
                     row_index,
                     column_one_based,
                     cached_text,
                     context.date_system,
                     context.limits,
+                    true,
+                )?;
+                let iso = match &value {
+                    CellValue::Date { iso, .. } => iso.clone(),
+                    _ => String::new(),
+                };
+                (value, iso)
+            }
+            NumberFormatKind::Duration => {
+                check_cell_size(
+                    row_index,
+                    column_one_based,
+                    cached_text.len(),
+                    context.limits,
+                )?;
+                context.materialized.charge(cached_text.len())?;
+                let value = parse_time_cell(
+                    row_index,
+                    column_one_based,
+                    cached_text,
+                    context.date_system,
+                    context.limits,
+                    false,
                 )?;
                 let iso = match &value {
                     CellValue::Date { iso, .. } => iso.clone(),
@@ -1389,12 +1509,20 @@ fn build_formula_cell(
                     cached_text.len(),
                     context.limits,
                 )?;
+                context.materialized.charge(cached_text.len())?;
                 (
                     CellValue::Text(cached_text.to_string()),
                     cached_text.to_string(),
                 )
             }
             NumberFormatKind::General => {
+                check_cell_size(
+                    row_index,
+                    column_one_based,
+                    cached_text.len(),
+                    context.limits,
+                )?;
+                context.materialized.charge(cached_text.len())?;
                 parse_numeric_number(row_index, column_one_based, cached_text, context.limits)?;
                 (
                     CellValue::Number {
@@ -1426,6 +1554,7 @@ fn build_formula_cell(
                 cached_text.len(),
                 context.limits,
             )?;
+            context.materialized.charge(cached_text.len())?;
             (
                 CellValue::Date {
                     serial: None,
@@ -1504,6 +1633,7 @@ fn parse_time_cell(
     serial_text: &str,
     system: DateSystem,
     limits: &TableLimits,
+    wrap_day: bool,
 ) -> Result<CellValue, MailMergeError> {
     check_cell_size(row, column, serial_text.len(), limits)?;
     let serial = serial_text
@@ -1513,10 +1643,12 @@ fn parse_time_cell(
             column: column.to_string(),
             serial: serial_text.to_string(),
         })?;
-    let iso = excel_serial_to_time(serial).ok_or_else(|| MailMergeError::InvalidDateSerial {
-        row,
-        column: column.to_string(),
-        serial: serial_text.to_string(),
+    let iso = excel_serial_to_time(serial, wrap_day).ok_or_else(|| {
+        MailMergeError::InvalidDateSerial {
+            row,
+            column: column.to_string(),
+            serial: serial_text.to_string(),
+        }
     })?;
     Ok(CellValue::Date {
         serial: Some(serial_text.to_string()),
@@ -1577,7 +1709,7 @@ fn excel_serial_to_iso(serial: f64, system: DateSystem) -> Option<String> {
     }
 }
 
-fn excel_serial_to_time(serial: f64) -> Option<String> {
+fn excel_serial_to_time(serial: f64, wrap_day: bool) -> Option<String> {
     if !serial.is_finite() || !(0.0..=3_000_000.0).contains(&serial) {
         return None;
     }
@@ -1586,6 +1718,11 @@ fn excel_serial_to_time(serial: f64) -> Option<String> {
         return None;
     }
     let total_seconds = total_seconds as i64;
+    let total_seconds = if wrap_day {
+        total_seconds.rem_euclid(86_400)
+    } else {
+        total_seconds
+    };
     Some(format!(
         "{:02}:{:02}:{:02}",
         total_seconds / 3600,
