@@ -5214,3 +5214,145 @@ fn reapply_layout_unbinds_omitted_type_title_preserving_previous_layout_geometry
     assert_ne!(title.geometry, slide_bounds);
     assert_eq!(title.geometry_source, ResolutionSource::SlideElement);
 }
+
+#[test]
+fn extract_engine_preserves_explicit_slide_background_over_layout_and_master() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let layout_bg =
+        "<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"00FF00\"/></a:solidFill></p:bgPr></p:bg>";
+    let slide_bg =
+        "<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"123456\"/></a:solidFill></p:bgPr></p:bg>";
+
+    // Baseline: slide without p:bg inherits master background (#FFFFFF).
+    let base_doc = editable_document(base.clone());
+    let base_resolved = base_doc
+        .inheritance_engine()
+        .expect("base deck extracts")
+        .resolve_background(SlideId(fixture::SLIDE_ID))
+        .expect("base background resolves");
+    assert_eq!(base_resolved.source, ResolutionSource::Master);
+    assert_eq!(base_resolved.color.to_rgb(), RgbColor::WHITE);
+
+    // Layout with explicit p:bg overrides master for a slide without p:bg.
+    let layout1 = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:cSld name=\"Layout One\">",
+        &format!("<p:cSld name=\"Layout One\">{layout_bg}"),
+        1,
+    );
+    let with_layout_bg = fixture::with_part(&base, fixture::LAYOUT1_PART, &layout1);
+    let layout_doc = editable_document(with_layout_bg.clone());
+    let layout_resolved = layout_doc
+        .inheritance_engine()
+        .expect("layout-bg deck extracts")
+        .resolve_background(SlideId(fixture::SLIDE_ID))
+        .expect("layout background resolves");
+    assert_eq!(layout_resolved.source, ResolutionSource::Layout);
+    assert_eq!(
+        layout_resolved.color.to_rgb(),
+        RgbColor::new(0x00, 0xFF, 0x00)
+    );
+
+    // Slide with explicit p:bg overrides both layout and master backgrounds.
+    let slide = fixture::read_part(&with_layout_bg, fixture::SLIDE_PART).replacen(
+        "<p:cSld>",
+        &format!("<p:cSld>{slide_bg}"),
+        1,
+    );
+    let with_slide_bg = fixture::with_part(&with_layout_bg, fixture::SLIDE_PART, &slide);
+    let slide_doc = editable_document(with_slide_bg);
+    let slide_resolved = slide_doc
+        .inheritance_engine()
+        .expect("slide-bg deck extracts")
+        .resolve_background(SlideId(fixture::SLIDE_ID))
+        .expect("slide background resolves");
+    assert_eq!(slide_resolved.source, ResolutionSource::Slide);
+    assert_eq!(
+        slide_resolved.color.to_rgb(),
+        RgbColor::new(0x12, 0x34, 0x56)
+    );
+}
+
+#[test]
+fn reapply_layout_unbinds_same_kind_chrome_placeholders_by_exact_idx_geometry() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let date1_geom = geometry(500, 6_000, 2_000, 300);
+    let date2_geom = geometry(8_500, 6_000, 2_500, 350);
+    let slide_bounds = geometry(0, 0, 12_192_000, 6_858_000);
+    assert_ne!(date1_geom, date2_geom);
+    assert_ne!(date2_geom, slide_bounds);
+
+    let layout1 = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}</p:spTree>",
+            extra_placeholder_shape(
+                10,
+                "Date Placeholder 10",
+                "<p:ph type=\"dt\" idx=\"10\"/>",
+                Some(date1_geom),
+            ),
+            extra_placeholder_shape(
+                11,
+                "Date Placeholder 11",
+                "<p:ph type=\"dt\" idx=\"11\"/>",
+                Some(date2_geom),
+            ),
+        ),
+        1,
+    );
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}</p:spTree>",
+            extra_placeholder_shape(10, "Date 10", "<p:ph type=\"dt\" idx=\"10\"/>", None),
+            extra_placeholder_shape(11, "Date 11", "<p:ph type=\"dt\" idx=\"11\"/>", None),
+        ),
+        1,
+    );
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout1),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+
+    let mut document = editable_document(bytes);
+    let before_10 = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(10))
+        .expect("date 10 resolves before reapply");
+    let before_11 = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(11))
+        .expect("date 11 resolves before reapply");
+    assert_eq!(before_10.geometry, date1_geom);
+    assert_eq!(before_11.geometry, date2_geom);
+
+    // Target layout 2 defines no dt placeholders, so both must unbind keeping
+    // their own idx-matched geometry instead of copying the first dt's bounds.
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply layout lacking date placeholders");
+
+    let saved = document
+        .to_bytes()
+        .expect("save deck after unbinding two date placeholders");
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened deck extracts cleanly");
+
+    let after_10 = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(10))
+        .expect("unbound date 10 resolves after reopen");
+    let after_11 = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(11))
+        .expect("unbound date 11 resolves after reopen");
+    assert_eq!(after_10.placeholder, None);
+    assert_eq!(after_10.geometry, date1_geom);
+    assert_eq!(after_10.geometry_source, ResolutionSource::SlideElement);
+    assert_eq!(after_11.placeholder, None);
+    assert_eq!(after_11.geometry, date2_geom);
+    assert_eq!(after_11.geometry_source, ResolutionSource::SlideElement);
+}

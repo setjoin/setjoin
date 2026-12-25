@@ -595,9 +595,16 @@ struct ChromeRekey {
     synthetic: u32,
 }
 
+#[cfg(test)]
 fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, EditError> {
     let doc = parse_xml(part, xml).map_err(integrity_reason)?;
-    let root = doc.root_element();
+    parse_slide_elements_from_root(doc.root_element(), part)
+}
+
+fn parse_slide_elements_from_root(
+    root: Node<'_, '_>,
+    part: &str,
+) -> Result<Vec<SlideElement>, EditError> {
     let Some(sp_tree) = child(root, PM_NS, "cSld").and_then(|c| child(c, PM_NS, "spTree")) else {
         return Ok(Vec::new());
     };
@@ -1045,7 +1052,10 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         .ok_or_else(|| invalid_edit(format!("{}: unexpected layout target", slide_state.part)))?;
         let layout_key = LayoutId(layout_id);
         let xml = part_text(entries, &slide_state.part).map_err(integrity_reason)?;
-        let mut elements = parse_slide_elements(xml, &slide_state.part)?;
+        let slide_doc = parse_xml(&slide_state.part, xml).map_err(integrity_reason)?;
+        let slide_root = slide_doc.root_element();
+        let background = parse_background(slide_root)?;
+        let mut elements = parse_slide_elements_from_root(slide_root, &slide_state.part)?;
         for element in &mut elements {
             let element_id = element.id;
             let Some(reference) = element.placeholder.as_mut() else {
@@ -1116,6 +1126,9 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             LayoutId(layout_id),
         )
         .with_hidden(slide_state.hidden);
+        if let Some(background) = background {
+            slide = slide.with_background(background);
+        }
         for element in elements {
             slide = slide.with_element(element);
         }
@@ -1829,11 +1842,19 @@ pub(crate) fn reapply_layout(
                 PlaceholderRewrite::RebindIndex(target_idx)
             }
             None => {
-                let geometry = placeholder_geometry_for_kind(
+                let geometry = match placeholder_geometry_for_binding(
                     entries,
                     previous_layout_part.as_deref(),
-                    binding_kind,
-                )?
+                    binding_idx,
+                    Some(binding_kind),
+                )? {
+                    Some(geometry) => Some(geometry),
+                    None => placeholder_geometry_for_kind(
+                        entries,
+                        previous_layout_part.as_deref(),
+                        binding_kind,
+                    )?,
+                }
                 .unwrap_or(slide_bounds);
                 PlaceholderRewrite::Unbind { geometry }
             }
