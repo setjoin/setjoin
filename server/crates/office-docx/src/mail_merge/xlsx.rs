@@ -1599,6 +1599,11 @@ fn build_cell(
             Some(iso) => {
                 check_cell_size(row_index, column_one_based, iso.len(), context.limits)?;
                 context.materialized.charge(iso.len())?;
+                if !is_valid_iso_date_or_datetime(iso) {
+                    return Err(MailMergeError::InvalidXlsx(format!(
+                        "cell {cell_ref} date value {iso:?} is not a valid ISO 8601 date or datetime"
+                    )));
+                }
                 CellValue::Date {
                     serial: None,
                     iso: iso.to_string(),
@@ -1772,6 +1777,7 @@ fn build_formula_cell(
                     context.limits,
                 )?;
                 context.materialized.charge(cached_text.len())?;
+                parse_numeric_number(row_index, column_one_based, cached_text, context.limits)?;
                 (
                     CellValue::Text(cached_text.to_string()),
                     cached_text.to_string(),
@@ -1817,6 +1823,11 @@ fn build_formula_cell(
                 context.limits,
             )?;
             context.materialized.charge(cached_text.len())?;
+            if !is_valid_iso_date_or_datetime(cached_text) {
+                return Err(MailMergeError::InvalidXlsx(format!(
+                    "formula cell {cell_ref} date value {cached_text:?} is not a valid ISO 8601 date or datetime"
+                )));
+            }
             (
                 CellValue::Date {
                     serial: None,
@@ -1859,6 +1870,112 @@ fn parse_numeric_number(
         )));
     }
     Ok(())
+}
+
+fn is_valid_iso_date_or_datetime(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return false;
+    }
+    let Some(year) = parse_four_digits(bytes, 0) else {
+        return false;
+    };
+    let Some(month) = parse_two_digits(bytes, 5) else {
+        return false;
+    };
+    let Some(day) = parse_two_digits(bytes, 8) else {
+        return false;
+    };
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    if day == 0 || day > days_in_month(year, month) {
+        return false;
+    }
+    if bytes.len() == 10 {
+        return true;
+    }
+    if bytes.get(10) != Some(&b'T') {
+        return false;
+    }
+    let Some(hour) = parse_two_digits(bytes, 11) else {
+        return false;
+    };
+    if bytes.get(13) != Some(&b':') {
+        return false;
+    }
+    let Some(minute) = parse_two_digits(bytes, 14) else {
+        return false;
+    };
+    if bytes.get(16) != Some(&b':') {
+        return false;
+    }
+    let Some(second) = parse_two_digits(bytes, 17) else {
+        return false;
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let mut cursor = 19;
+    if bytes.get(cursor) == Some(&b'.') {
+        cursor += 1;
+        let fraction_start = cursor;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+            cursor += 1;
+        }
+        if cursor == fraction_start {
+            return false;
+        }
+    }
+    match bytes.get(cursor) {
+        None => true,
+        Some(b'Z') => cursor + 1 == bytes.len(),
+        Some(b'+') | Some(b'-') => {
+            if cursor + 6 != bytes.len() || bytes.get(cursor + 3) != Some(&b':') {
+                return false;
+            }
+            let Some(offset_hour) = parse_two_digits(bytes, cursor + 1) else {
+                return false;
+            };
+            let Some(offset_minute) = parse_two_digits(bytes, cursor + 4) else {
+                return false;
+            };
+            offset_hour <= 23 && offset_minute <= 59
+        }
+        Some(_) => false,
+    }
+}
+
+fn parse_two_digits(bytes: &[u8], offset: usize) -> Option<u32> {
+    let high = *bytes.get(offset)?;
+    let low = *bytes.get(offset + 1)?;
+    if !high.is_ascii_digit() || !low.is_ascii_digit() {
+        return None;
+    }
+    Some(u32::from(high - b'0') * 10 + u32::from(low - b'0'))
+}
+
+fn parse_four_digits(bytes: &[u8], offset: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for index in offset..offset + 4 {
+        let byte = *bytes.get(index)?;
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 fn parse_date_cell(

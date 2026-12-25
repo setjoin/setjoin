@@ -64,6 +64,13 @@ pub enum RowDiagnostic {
         formula: String,
         code: String,
     },
+    /// The supplied row is not present in the supplied data table (for
+    /// example a row from a different dataset that happens to share a
+    /// `row_index`). It is never rendered under the table's provenance.
+    ForeignRow { row_index: usize },
+    /// Further diagnostics for this row were omitted to keep retained
+    /// diagnostic memory bounded. The row remains blocked.
+    DiagnosticsTruncated { omitted: usize },
 }
 
 impl RowDiagnostic {
@@ -77,7 +84,82 @@ impl RowDiagnostic {
             Self::InvalidEmailAddress { .. } => "invalid_email_address",
             Self::UnconfirmedFormula { .. } => "unconfirmed_formula",
             Self::FormulaError { .. } => "formula_error",
+            Self::ForeignRow { .. } => "foreign_row",
+            Self::DiagnosticsTruncated { .. } => "diagnostics_truncated",
         }
+    }
+}
+
+/// Maximum retained diagnostics per row (including the truncation summary).
+const MAX_DIAGNOSTICS_PER_ROW: usize = 256;
+/// Maximum retained diagnostic bytes (fixed diagnostic slot plus heap text)
+/// per row.
+const MAX_DIAGNOSTIC_BYTES_PER_ROW: usize = 256 * 1024;
+/// Maximum retained diagnostics across one batch preview (excluding the
+/// per-row truncation summaries).
+const MAX_DIAGNOSTICS_PER_BATCH: usize = 16 * 1024;
+/// Maximum retained diagnostic bytes (fixed diagnostic slot plus heap text)
+/// across one batch preview.
+const MAX_DIAGNOSTIC_BYTES_PER_BATCH: usize = 2 * 1024 * 1024;
+
+struct DiagnosticBudget {
+    remaining_bytes: usize,
+    remaining_diagnostics: usize,
+}
+
+impl DiagnosticBudget {
+    fn new() -> Self {
+        Self {
+            remaining_bytes: MAX_DIAGNOSTIC_BYTES_PER_BATCH,
+            remaining_diagnostics: MAX_DIAGNOSTICS_PER_BATCH,
+        }
+    }
+}
+
+struct DiagnosticCollector<'a> {
+    diagnostics: Vec<RowDiagnostic>,
+    row_bytes: usize,
+    omitted: usize,
+    batch: &'a mut DiagnosticBudget,
+}
+
+impl<'a> DiagnosticCollector<'a> {
+    fn new(batch: &'a mut DiagnosticBudget) -> Self {
+        Self {
+            diagnostics: Vec::new(),
+            row_bytes: 0,
+            omitted: 0,
+            batch,
+        }
+    }
+
+    /// Retain one diagnostic only when its fixed slot and heap text fit the
+    /// per-row and per-batch budgets. `make` runs only when the diagnostic is
+    /// retained, so oversized headers/formulas are never cloned for dropped
+    /// diagnostics.
+    fn retain(&mut self, text_bytes: usize, make: impl FnOnce() -> RowDiagnostic) {
+        let cost = std::mem::size_of::<RowDiagnostic>().saturating_add(text_bytes);
+        let fits = self.diagnostics.len() < MAX_DIAGNOSTICS_PER_ROW.saturating_sub(1)
+            && self.batch.remaining_diagnostics > 0
+            && self.row_bytes.saturating_add(cost) <= MAX_DIAGNOSTIC_BYTES_PER_ROW
+            && cost <= self.batch.remaining_bytes;
+        if fits {
+            self.diagnostics.push(make());
+            self.row_bytes = self.row_bytes.saturating_add(cost);
+            self.batch.remaining_bytes -= cost;
+            self.batch.remaining_diagnostics -= 1;
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
+
+    fn finish(mut self) -> Vec<RowDiagnostic> {
+        if self.omitted > 0 {
+            self.diagnostics.push(RowDiagnostic::DiagnosticsTruncated {
+                omitted: self.omitted,
+            });
+        }
+        self.diagnostics
     }
 }
 
@@ -199,8 +281,9 @@ impl MergeMapping {
     pub fn preview_batch(&self, table: &DataTable) -> Vec<PreviewOutcome> {
         let mut seen_recipients: BTreeMap<String, usize> = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(table.rows.len());
+        let mut budget = DiagnosticBudget::new();
         for row in &table.rows {
-            outcomes.push(self.evaluate_row(table, row, &mut seen_recipients));
+            outcomes.push(self.evaluate_row(table, row, &mut seen_recipients, &mut budget));
         }
         outcomes
     }
@@ -208,24 +291,35 @@ impl MergeMapping {
     /// Preview one isolated record using the table's full duplicate-recipient
     /// context: the first valid occurrence of a recipient renders, while a
     /// later duplicate is blocked with the same diagnostic as
-    /// [`Self::preview_batch`].
+    /// [`Self::preview_batch`]. `row` must be an entry of `table` (either by
+    /// reference or an equal clone); a foreign row is blocked fail-closed
+    /// with [`RowDiagnostic::ForeignRow`] and never rendered under
+    /// `table.version`.
     pub fn preview_record(&self, table: &DataTable, row: &DataRow) -> PreviewOutcome {
-        let mut seen_recipients: BTreeMap<String, usize> = BTreeMap::new();
         let target_position = table
             .rows
             .iter()
             .position(|candidate| std::ptr::eq(candidate, row))
-            .or_else(|| {
-                table
-                    .rows
-                    .iter()
-                    .position(|candidate| candidate.row_index == row.row_index)
-            });
-        let prefix_end = target_position.unwrap_or(table.rows.len());
-        for candidate in &table.rows[..prefix_end] {
+            .or_else(|| table.rows.iter().position(|candidate| candidate == row));
+        let Some(target_position) = target_position else {
+            return PreviewOutcome::Blocked {
+                row: row.row_index,
+                diagnostics: vec![RowDiagnostic::ForeignRow {
+                    row_index: row.row_index,
+                }],
+            };
+        };
+        let mut seen_recipients: BTreeMap<String, usize> = BTreeMap::new();
+        for candidate in &table.rows[..target_position] {
             self.register_valid_recipient(table, candidate, &mut seen_recipients);
         }
-        self.evaluate_row(table, row, &mut seen_recipients)
+        let mut budget = DiagnosticBudget::new();
+        self.evaluate_row(
+            table,
+            &table.rows[target_position],
+            &mut seen_recipients,
+            &mut budget,
+        )
     }
 
     /// Render only rows with zero diagnostics. Blocked rows are never present
@@ -245,42 +339,53 @@ impl MergeMapping {
         table: &DataTable,
         row: &DataRow,
         seen_recipients: &mut BTreeMap<String, usize>,
+        budget: &mut DiagnosticBudget,
     ) -> PreviewOutcome {
-        let mut diagnostics: Vec<RowDiagnostic> = Vec::new();
+        let mut diagnostics = DiagnosticCollector::new(budget);
         if row.cells.len() != table.headers.len() {
-            diagnostics.push(RowDiagnostic::RaggedRow {
+            diagnostics.retain(0, || RowDiagnostic::RaggedRow {
                 expected: table.headers.len(),
                 found: row.cells.len(),
             });
         }
 
         for (index, cell) in row.cells.iter().enumerate() {
-            let column = table
-                .headers
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| format!("column_{}", index + 1));
             match &cell.formula {
                 FormulaStatus::UnconfirmedFormula { formula, reason } => {
-                    diagnostics.push(RowDiagnostic::UnconfirmedFormula {
-                        column,
-                        formula: formula.clone(),
-                        reason: reason.clone(),
-                    });
+                    let column_bytes = column_name_len(table, index);
+                    diagnostics.retain(
+                        column_bytes
+                            .saturating_add(formula.len())
+                            .saturating_add(reason.len()),
+                        || RowDiagnostic::UnconfirmedFormula {
+                            column: column_name(table, index),
+                            formula: formula.clone(),
+                            reason: reason.clone(),
+                        },
+                    );
                 }
                 FormulaStatus::FormulaError { formula, code } => {
-                    diagnostics.push(RowDiagnostic::FormulaError {
-                        column,
-                        formula: formula.clone(),
-                        code: code.clone(),
-                    });
+                    let column_bytes = column_name_len(table, index);
+                    diagnostics.retain(
+                        column_bytes
+                            .saturating_add(formula.len())
+                            .saturating_add(code.len()),
+                        || RowDiagnostic::FormulaError {
+                            column: column_name(table, index),
+                            formula: formula.clone(),
+                            code: code.clone(),
+                        },
+                    );
                 }
                 FormulaStatus::Literal => {
                     if let CellValue::Error(code) = &cell.value {
-                        diagnostics.push(RowDiagnostic::FormulaError {
-                            column,
-                            formula: String::new(),
-                            code: code.clone(),
+                        let column_bytes = column_name_len(table, index);
+                        diagnostics.retain(column_bytes.saturating_add(code.len()), || {
+                            RowDiagnostic::FormulaError {
+                                column: column_name(table, index),
+                                formula: String::new(),
+                                code: code.clone(),
+                            }
                         });
                     }
                 }
@@ -290,35 +395,58 @@ impl MergeMapping {
 
         let mut recipient: Option<String> = None;
         match table.header_index(&self.recipient_column) {
-            None => diagnostics.push(RowDiagnostic::MissingRequiredValue {
-                field: "recipient_email".to_string(),
-                column: self.recipient_column.clone(),
-            }),
-            Some(index) => match row.cells.get(index) {
-                None => diagnostics.push(RowDiagnostic::MissingRequiredValue {
+            None => diagnostics.retain(
+                "recipient_email"
+                    .len()
+                    .saturating_add(self.recipient_column.len()),
+                || RowDiagnostic::MissingRequiredValue {
                     field: "recipient_email".to_string(),
                     column: self.recipient_column.clone(),
-                }),
-                Some(cell) if cell_blocks_value(cell) => {}
-                Some(cell) => match cell.display_text() {
-                    None => diagnostics.push(RowDiagnostic::MissingRequiredValue {
+                },
+            ),
+            Some(index) => match row.cells.get(index) {
+                None => diagnostics.retain(
+                    "recipient_email"
+                        .len()
+                        .saturating_add(self.recipient_column.len()),
+                    || RowDiagnostic::MissingRequiredValue {
                         field: "recipient_email".to_string(),
                         column: self.recipient_column.clone(),
-                    }),
-                    Some(email) if email.trim().is_empty() => {
-                        diagnostics.push(RowDiagnostic::MissingRequiredValue {
+                    },
+                ),
+                Some(cell) if cell_blocks_value(cell) => {}
+                Some(cell) => match cell.display_text() {
+                    None => diagnostics.retain(
+                        "recipient_email"
+                            .len()
+                            .saturating_add(self.recipient_column.len()),
+                        || RowDiagnostic::MissingRequiredValue {
                             field: "recipient_email".to_string(),
                             column: self.recipient_column.clone(),
-                        });
+                        },
+                    ),
+                    Some(email) if email.trim().is_empty() => {
+                        diagnostics.retain(
+                            "recipient_email"
+                                .len()
+                                .saturating_add(self.recipient_column.len()),
+                            || RowDiagnostic::MissingRequiredValue {
+                                field: "recipient_email".to_string(),
+                                column: self.recipient_column.clone(),
+                            },
+                        );
                     }
                     Some(email) => {
                         if is_valid_email_address(&email) {
                             let normalized = email.to_ascii_lowercase();
                             match seen_recipients.get(&normalized) {
                                 Some(first_row) => {
-                                    diagnostics.push(RowDiagnostic::DuplicateRecipient {
-                                        email: email.clone(),
-                                        first_row: *first_row,
+                                    let first_row = *first_row;
+                                    diagnostics.retain(email.len(), || {
+                                        RowDiagnostic::DuplicateRecipient {
+                                            email: email.clone(),
+                                            first_row,
+                                        }
                                     });
                                 }
                                 None => {
@@ -327,10 +455,13 @@ impl MergeMapping {
                             }
                             recipient = Some(email);
                         } else {
-                            diagnostics.push(RowDiagnostic::InvalidEmailAddress {
-                                column: self.recipient_column.clone(),
-                                value: email,
-                            });
+                            diagnostics.retain(
+                                self.recipient_column.len().saturating_add(email.len()),
+                                || RowDiagnostic::InvalidEmailAddress {
+                                    column: self.recipient_column.clone(),
+                                    value: email.clone(),
+                                },
+                            );
                         }
                     }
                 },
@@ -340,10 +471,13 @@ impl MergeMapping {
         let mut snapshot: BTreeMap<String, String> = BTreeMap::new();
         for field in &self.fields {
             let Some(column_index) = table.header_index(&field.column) else {
-                diagnostics.push(RowDiagnostic::MissingPlaceholderField {
-                    placeholder: field.placeholder.clone(),
-                    column: Some(field.column.clone()),
-                });
+                diagnostics.retain(
+                    field.placeholder.len().saturating_add(field.column.len()),
+                    || RowDiagnostic::MissingPlaceholderField {
+                        placeholder: field.placeholder.clone(),
+                        column: Some(field.column.clone()),
+                    },
+                );
                 snapshot.insert(field.placeholder.clone(), String::new());
                 continue;
             };
@@ -356,10 +490,13 @@ impl MergeMapping {
                 }
                 None => {
                     if field.required && !blocked {
-                        diagnostics.push(RowDiagnostic::MissingRequiredValue {
-                            field: field.placeholder.clone(),
-                            column: field.column.clone(),
-                        });
+                        diagnostics.retain(
+                            field.placeholder.len().saturating_add(field.column.len()),
+                            || RowDiagnostic::MissingRequiredValue {
+                                field: field.placeholder.clone(),
+                                column: field.column.clone(),
+                            },
+                        );
                     }
                     snapshot.insert(field.placeholder.clone(), String::new());
                 }
@@ -371,20 +508,23 @@ impl MergeMapping {
             .iter()
             .map(|field| field.placeholder.as_str())
             .collect();
-        let mut reported_unknown: BTreeSet<String> = BTreeSet::new();
+        let mut reported_unknown: BTreeSet<&str> = BTreeSet::new();
         for part in &self.parts {
             if let TemplatePart::Placeholder(placeholder) = part {
                 if !mapped_placeholders.contains(placeholder.as_str())
-                    && reported_unknown.insert(placeholder.clone())
+                    && reported_unknown.insert(placeholder.as_str())
                 {
-                    diagnostics.push(RowDiagnostic::MissingPlaceholderField {
-                        placeholder: placeholder.clone(),
-                        column: None,
+                    diagnostics.retain(placeholder.len(), || {
+                        RowDiagnostic::MissingPlaceholderField {
+                            placeholder: placeholder.clone(),
+                            column: None,
+                        }
                     });
                 }
             }
         }
 
+        let diagnostics = diagnostics.finish();
         if !diagnostics.is_empty() {
             return PreviewOutcome::Blocked {
                 row: row.row_index,
@@ -451,6 +591,21 @@ impl MergeMapping {
 
 fn cell_blocks_value(cell: &Cell) -> bool {
     cell.formula.is_blocking() || matches!(cell.value, CellValue::Error(_))
+}
+
+fn column_name(table: &DataTable, index: usize) -> String {
+    table
+        .headers
+        .get(index)
+        .cloned()
+        .unwrap_or_else(|| format!("column_{}", index + 1))
+}
+
+fn column_name_len(table: &DataTable, index: usize) -> usize {
+    table
+        .headers
+        .get(index)
+        .map_or_else(|| format!("column_{}", index + 1).len(), String::len)
 }
 
 fn parse_template(template: &str) -> Result<Vec<TemplatePart>, MailMergeError> {

@@ -5,9 +5,9 @@
 use std::io::{Cursor, Write};
 
 use setjoin_office_docx::mail_merge::{
-    parse_csv, parse_xlsx, CellValue, CsvOptions, DataSourceFormat, DataVersion, DateSystem,
-    FieldMapping, FormulaPolicy, FormulaStatus, MailMergeError, MergeMapping, PreviewOutcome,
-    RowDiagnostic, SourceEncoding, TableLimits, XlsxOptions,
+    parse_csv, parse_xlsx, Cell, CellValue, CsvOptions, DataRow, DataSourceFormat, DataTable,
+    DataVersion, DateSystem, FieldMapping, FormulaPolicy, FormulaStatus, MailMergeError,
+    MergeMapping, PreviewOutcome, RowDiagnostic, SourceEncoding, TableLimits, XlsxOptions,
 };
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -1803,6 +1803,339 @@ fn preview_record_uses_dataset_duplicate_recipient_context() {
         PreviewOutcome::Preview(preview)
             if preview.row_index == 4 && preview.rendered == "Bob <bob@example.com>"
     ));
+}
+
+#[test]
+fn preview_record_blocks_foreign_row_with_matching_row_index() {
+    let table = parse_csv(
+        csv_bytes("email,name\nalice@example.com,Alice\nbob@example.com,Bob\n").as_slice(),
+        &CsvOptions::default(),
+    )
+    .expect("CSV parses");
+    let mapping = MergeMapping::new(
+        "{{name}} <{{email}}>",
+        "email",
+        vec![
+            FieldMapping::new("name", "name", true),
+            FieldMapping::new("email", "email", true),
+        ],
+    )
+    .expect("valid mapping");
+
+    let foreign = DataRow {
+        row_index: 2,
+        cells: vec![
+            Cell::literal_text("mallory@example.com"),
+            Cell::literal_text("Mallory"),
+        ],
+    };
+    let outcome = mapping.preview_record(&table, &foreign);
+    assert_eq!(
+        outcome,
+        PreviewOutcome::Blocked {
+            row: 2,
+            diagnostics: vec![RowDiagnostic::ForeignRow { row_index: 2 }],
+        }
+    );
+    assert!(matches!(
+        &outcome,
+        PreviewOutcome::Blocked { diagnostics, .. }
+            if diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                RowDiagnostic::ForeignRow { row_index } if *row_index == 2
+            ))
+    ));
+
+    let foreign_other_index = DataRow {
+        row_index: 99,
+        cells: table.rows[0].cells.clone(),
+    };
+    assert_eq!(
+        mapping.preview_record(&table, &foreign_other_index),
+        PreviewOutcome::Blocked {
+            row: 99,
+            diagnostics: vec![RowDiagnostic::ForeignRow { row_index: 99 }],
+        }
+    );
+
+    let cloned = table.rows[1].clone();
+    let cloned_outcome = mapping.preview_record(&table, &cloned);
+    assert!(matches!(
+        cloned_outcome,
+        PreviewOutcome::Preview(preview)
+            if preview.row_index == 3
+                && preview.data_version == table.version
+                && preview.recipient == "bob@example.com"
+                && preview.rendered == "Bob <bob@example.com>"
+    ));
+}
+
+#[test]
+fn xlsx_formula_cached_text_number_and_iso_date_are_strictly_validated() {
+    let styles = styles_xml(&[0, 49]);
+    let valid_rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "code"),
+                inline_cell("C1", "day"),
+                inline_cell("D1", "when"),
+                inline_cell("E1", "stamp"),
+                inline_cell("F1", "offset"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" s=\"1\"><f>1+2</f><v>00123</v></c>".to_string(),
+                "<c r=\"C2\" t=\"d\"><f>TODAY()</f><v>2026-12-23</v></c>".to_string(),
+                "<c r=\"D2\" t=\"d\"><f>NOW()</f><v>2026-12-23T12:30:45</v></c>".to_string(),
+                "<c r=\"E2\" t=\"d\"><f>NOW()</f><v>2024-02-29T12:30:45.123Z</v></c>".to_string(),
+                "<c r=\"F2\" t=\"d\"><f>NOW()</f><v>2026-12-23T12:30:45+08:00</v></c>".to_string(),
+            ],
+        ),
+    ];
+    let sheets = [("Recipients".to_string(), worksheet_xml(&valid_rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+        .expect("valid numeric and ISO date formula caches parse");
+    assert_eq!(
+        table.rows[0].cells[1].value,
+        CellValue::Text("00123".to_string())
+    );
+    assert_eq!(
+        table.rows[0].cells[1].formula,
+        FormulaStatus::ConfirmedValue {
+            formula: "1+2".to_string(),
+            value: "00123".to_string(),
+        }
+    );
+    for (index, expected_iso) in [
+        (2usize, "2026-12-23"),
+        (3, "2026-12-23T12:30:45"),
+        (4, "2024-02-29T12:30:45.123Z"),
+        (5, "2026-12-23T12:30:45+08:00"),
+    ] {
+        assert_eq!(
+            table.rows[0].cells[index].value,
+            CellValue::Date {
+                serial: None,
+                iso: expected_iso.to_string(),
+                system: None,
+            }
+        );
+        assert!(matches!(
+            &table.rows[0].cells[index].formula,
+            FormulaStatus::ConfirmedValue { value, .. } if value == expected_iso
+        ));
+    }
+
+    for bad_number in ["not-a-number", "NaN", "infinity", "1e999", "1,5", "0x10"] {
+        let rows = [
+            row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "code")]),
+            row_xml(
+                2,
+                &[
+                    inline_cell("A2", "alice@example.com"),
+                    format!("<c r=\"B2\" s=\"1\"><f>1+2</f><v>{bad_number}</v></c>"),
+                ],
+            ),
+        ];
+        let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+        let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+        let error = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect_err("text-formatted numeric formula cache must be numeric");
+        assert!(
+            matches!(error, MailMergeError::InvalidXlsx(_)),
+            "numeric formula cache {bad_number:?} must be rejected"
+        );
+    }
+
+    for bad_date in [
+        "not-a-date",
+        "2026-12-23T",
+        "2026-13-01",
+        "2026-02-30",
+        "2025-02-29",
+        "0000-01-01",
+        "2026-1-1",
+        "2026-12-23 12:00:00",
+        "2026-12-23Z",
+        "2026-12-23T24:00:00",
+        "2026-12-23T12:60:00",
+        "2026-12-23T12:00:60",
+        "2026-12-23T12:00:00.",
+        "2026-12-23T12:00:00+24:00",
+        "2026-12-23T12:00:00+08:60",
+        "2026-12-23T12:00:00z",
+    ] {
+        let rows = [
+            row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "when")]),
+            row_xml(
+                2,
+                &[
+                    inline_cell("A2", "alice@example.com"),
+                    format!("<c r=\"B2\" t=\"d\"><f>TODAY()</f><v>{bad_date}</v></c>"),
+                ],
+            ),
+        ];
+        let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+        let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+        let error = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect_err("malformed ISO formula cache must be rejected");
+        assert!(
+            matches!(error, MailMergeError::InvalidXlsx(_)),
+            "ISO date formula cache {bad_date:?} must be rejected"
+        );
+    }
+
+    for bad_literal_date in ["not-a-date", "2026-02-30"] {
+        let rows = [
+            row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "when")]),
+            row_xml(
+                2,
+                &[
+                    inline_cell("A2", "alice@example.com"),
+                    format!("<c r=\"B2\" t=\"d\"><v>{bad_literal_date}</v></c>"),
+                ],
+            ),
+        ];
+        let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+        let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+        let error = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect_err("malformed ISO literal date must be rejected");
+        assert!(
+            matches!(error, MailMergeError::InvalidXlsx(_)),
+            "ISO literal date {bad_literal_date:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn preview_batch_bounds_retained_diagnostics_for_long_headers() {
+    const COLUMN_COUNT: usize = 32;
+    const ROW_COUNT: usize = 200;
+    const LONG_HEADER_BYTES: usize = 16 * 1024;
+
+    let headers: Vec<String> = (0..COLUMN_COUNT)
+        .map(|column| {
+            if column == 0 {
+                "email".to_string()
+            } else {
+                let mut header = format!("h{column:02}");
+                header.push_str(&"H".repeat(LONG_HEADER_BYTES - header.len()));
+                header
+            }
+        })
+        .collect();
+    let mut rows = Vec::with_capacity(ROW_COUNT);
+    for row_offset in 0..ROW_COUNT {
+        let mut cells = Vec::with_capacity(COLUMN_COUNT);
+        cells.push(Cell::literal_text(format!("user{row_offset}@example.com")));
+        for _ in 1..COLUMN_COUNT {
+            cells.push(Cell {
+                value: CellValue::Empty,
+                formula: FormulaStatus::FormulaError {
+                    formula: "1/0".to_string(),
+                    code: "#DIV/0!".to_string(),
+                },
+            });
+        }
+        rows.push(DataRow {
+            row_index: row_offset + 2,
+            cells,
+        });
+    }
+    let table = DataTable {
+        format: DataSourceFormat::Xlsx,
+        version: DataVersion::from_bytes(b"bounded-diagnostics"),
+        encoding: SourceEncoding::Utf8,
+        sheet: Some("Recipients".to_string()),
+        headers,
+        rows,
+    };
+    let mapping = MergeMapping::new(
+        "{{email}}",
+        "email",
+        vec![FieldMapping::new("email", "email", true)],
+    )
+    .expect("valid mapping");
+
+    let outcomes = mapping.preview_batch(&table);
+    assert_eq!(outcomes.len(), ROW_COUNT);
+    let mut retained_string_bytes = 0usize;
+    let mut retained_diagnostics = 0usize;
+    let mut truncated = 0usize;
+    let mut first_column_exact = false;
+    for outcome in &outcomes {
+        let PreviewOutcome::Blocked { row, diagnostics } = outcome else {
+            panic!("row with formula errors must block");
+        };
+        for diagnostic in diagnostics {
+            retained_diagnostics += 1;
+            match diagnostic {
+                RowDiagnostic::FormulaError {
+                    column,
+                    formula,
+                    code,
+                } => {
+                    retained_string_bytes += column.len() + formula.len() + code.len();
+                    if *row == 2
+                        && column == &table.headers[1]
+                        && formula == "1/0"
+                        && code == "#DIV/0!"
+                    {
+                        first_column_exact = true;
+                    }
+                }
+                RowDiagnostic::UnconfirmedFormula {
+                    column,
+                    formula,
+                    reason,
+                } => {
+                    retained_string_bytes += column.len() + formula.len() + reason.len();
+                }
+                RowDiagnostic::MissingRequiredValue { field, column } => {
+                    retained_string_bytes += field.len() + column.len();
+                }
+                RowDiagnostic::MissingPlaceholderField {
+                    placeholder,
+                    column,
+                } => {
+                    retained_string_bytes +=
+                        placeholder.len() + column.as_ref().map_or(0, String::len);
+                }
+                RowDiagnostic::DuplicateRecipient { email, .. } => {
+                    retained_string_bytes += email.len();
+                }
+                RowDiagnostic::InvalidEmailAddress { column, value } => {
+                    retained_string_bytes += column.len() + value.len();
+                }
+                RowDiagnostic::RaggedRow { .. } | RowDiagnostic::ForeignRow { .. } => {}
+                RowDiagnostic::DiagnosticsTruncated { omitted } => {
+                    truncated += *omitted;
+                }
+            }
+        }
+    }
+    assert!(
+        truncated > 0,
+        "amplified diagnostics must be folded into truncation summaries"
+    );
+    assert!(
+        first_column_exact,
+        "diagnostics within budget must keep the exact column header"
+    );
+    assert!(
+        retained_string_bytes <= 2 * 1024 * 1024,
+        "retained diagnostic text must stay within the batch byte budget, got {retained_string_bytes}"
+    );
+    assert!(
+        retained_diagnostics <= 16 * 1024 + ROW_COUNT,
+        "retained diagnostic count must stay bounded, got {retained_diagnostics}"
+    );
 }
 
 #[test]

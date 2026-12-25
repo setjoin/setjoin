@@ -200,6 +200,11 @@ shared actual-decompressed-byte budget, DTD rejection, XML node/depth limits
 and row/column/cell limits (including formula and date-serial cell text) plus a
 cumulative materialized-cell-byte budget (shared/inline strings, formulas and
 raw text; default 64 MiB) mirror the B01 guard style.
+Numeric formula caches (including cells formatted as Text) must still be valid
+finite numbers, and ISO date cells (`t="d"`, literal or cached formula result)
+must be valid ISO 8601 dates or datetimes (valid Gregorian calendar date,
+optional `T` time with bounds and optional `Z`/`±HH:MM` offset); malformed
+values fail closed with `InvalidXlsx`.
 
 **Mapping and isolated preview.** One `MergeMapping` (template,
 `recipient_column`, `FieldMapping { placeholder, column, required }`) works
@@ -213,6 +218,14 @@ ASCII syntax), `UnconfirmedFormula` and `FormulaError`. Any diagnostic blocks
 the row: `PreviewOutcome::Blocked { row, diagnostics }` carries no generated
 text, and `preview_batch` / `render_valid_records` never emit a blocked row.
 Optional missing fields substitute an empty string; previews never send mail.
+`preview_record` accepts only a row present in the supplied table (by
+reference or exact value equality) and blocks any foreign row with
+`ForeignRow` instead of rendering it under the table's `DataVersion`/version.
+Diagnostic retention is bounded per row (at most 256 entries and 256 KiB) and
+per batch (at most 16,384 entries and 2 MiB), counting fixed diagnostic slots
+plus cloned text; diagnostics beyond the budget are omitted (their headers or
+formulas are never cloned) and folded into one `DiagnosticsTruncated`
+summary per affected row, which still blocks the row.
 
 ## Verification
 
@@ -264,8 +277,10 @@ shared-string materialized-budget rejection and missing/unsafe parts; identical
 mapping output across
 CSV and XLSX, record-switch isolation, single-pass substitution, per-row
 diagnostics excluding blocked rows from generation, mapping validation and
-SHA-256 provenance. `src/mail_merge/mod.rs` unit tests pin SHA-256 vectors and
-encoding labels.
+SHA-256 provenance, foreign-row `preview_record` rejection, strict text/numeric
+and ISO-date formula-cache validation, and bounded diagnostic retention under
+repeated long headers. `src/mail_merge/mod.rs` unit tests pin SHA-256 vectors
+and encoding labels.
 
 ## Not covered / unverified
 
