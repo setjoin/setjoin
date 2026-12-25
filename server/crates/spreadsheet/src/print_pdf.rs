@@ -4548,7 +4548,7 @@ mod coverage_tests {
         }
         assert!(!blocked.exists());
 
-        let long_name = format!("{}.pdf", "a".repeat(240));
+        let long_name = format!("{}.pdf", "a".repeat(250));
         let long_target = directory.path().join(long_name);
         #[cfg(windows)]
         let long_target = std::path::PathBuf::from(format!(r"\\?\{}", long_target.display()));
