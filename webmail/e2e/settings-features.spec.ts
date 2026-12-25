@@ -22,6 +22,11 @@ test.describe('Settings features smoke @user-parallel', () => {
     await page.getByLabel('Body').fill('E2E template body.');
     await page.getByRole('button', { name: 'Save', exact: true }).click();
 
-    await expect(page.getByText(name)).toBeVisible({ timeout: 10000 });
+    // The save toast also includes the name. Only a list row proves creation.
+    const row = page.locator('.sj-tpl-list').getByRole('listitem').filter({
+      has: page.getByText(name, { exact: true }),
+    });
+    await expect(row.getByText(name, { exact: true })).toBeVisible({ timeout: 10000 });
+    await expect(row.getByText('E2E template subject', { exact: true })).toBeVisible();
   });
 });
