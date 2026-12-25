@@ -44,7 +44,8 @@
 	import AvailabilityGrid from './AvailabilityGrid.svelte';
 	import { SchedulingStore } from '$lib/stores/scheduling.svelte';
 	import type { BusyInterval, MutualFreeSlot } from '$lib/types/scheduling';
-	import { ComposeStore, MAX_ATTACH_BYTES, SubmissionMarkerError } from '$lib/stores/composeStore.svelte';
+	import { ComposeStore, MAX_ATTACH_BYTES, SubmissionMarkerError, type RecipientSource, type RecipientVisibility } from '$lib/stores/composeStore.svelte';
+	import { emailDomain } from '$lib/utils/contactRanking';
 	import { mailDraftLease } from '$lib/mail/mailDraft';
 	import { directorySearch, setDirectoryAccountId, type DirectoryMember } from '$lib/stores/directory';
 
@@ -251,6 +252,43 @@
 
 	let showCc = $state(false);
 	let showBcc = $state(false);
+	let recipientConfirmation = $derived(compose.confirmationSnapshot());
+	let hasAnyRecipient = $derived(
+		recipientConfirmation.to.length > 0 ||
+		recipientConfirmation.cc.length > 0 ||
+		recipientConfirmation.bcc.length > 0
+	);
+
+	$effect(() => {
+		const domains: string[] = [];
+		for (const addr of [userEmail, ...aliases.map((a) => a.email)]) {
+			const d = emailDomain(addr);
+			if (d) domains.push(d);
+		}
+		compose.localDomains = domains;
+	});
+
+	function recipientSourceLabel(source: RecipientSource): string {
+		switch (source) {
+			case 'local': return t('compose.recipient_source.local');
+			case 'directory': return t('compose.recipient_source.directory');
+			case 'group': return t('compose.recipient_source.group');
+			case 'external': return t('compose.recipient_source.external');
+		}
+	}
+
+	function recipientVisibilityLabel(visibility: RecipientVisibility): string {
+		switch (visibility) {
+			case 'local': return t('compose.recipient_visibility.local');
+			case 'org': return t('compose.recipient_visibility.org');
+			case 'members': return t('compose.recipient_visibility.members');
+		}
+	}
+
+	function recipientBadgeText(source: RecipientSource, visibility: RecipientVisibility): string {
+		if (source === 'external') return recipientSourceLabel(source);
+		return `${recipientSourceLabel(source)} · ${recipientVisibilityLabel(visibility)}`;
+	}
 
 	// The attachment cap + upload state (compose.uploading/compose.uploadErrors) + handleFiles live
 	// in ComposeStore now; MAX_ATTACH_BYTES is imported for the over-cap indicator.
@@ -1611,18 +1649,35 @@
 						<div class="gal-dropdown" id={`cmp-gal-${target}`} role="listbox">
 							<!-- Personal contact groups (flat index 0..G) -->
 							{#each compose.groupSuggestions as g, gi (g)}
-								<button type="button" class="gal-item gal-item--group" id={`cmp-gal-${target}-${gi}`} role="option" aria-selected={compose.galActive === gi} class:gal-item--active={compose.galActive === gi} onclick={() => compose.pickGroup(g)}>
+								<button type="button" class="gal-item gal-item--group" id={`cmp-gal-${target}-${gi}`} role="option" aria-selected={compose.galActive === gi} class:gal-item--active={compose.galActive === gi} data-source="group" data-visibility="members" onclick={() => compose.pickGroup(g)}>
 									<span class="gal-group-mark"><Icon name="Users" size={14} /></span>
 									<strong>{g.name}</strong>
-									<span>{t('contacts.group.member_count', { count: String(g.memberCount) })}</span>
+									<span class="gal-item-meta">{t('contacts.group.member_count', { count: String(g.memberCount) })}</span>
+									<span class="recipient-badge recipient-badge--group">{recipientBadgeText('group', 'members')}</span>
 								</button>
 							{/each}
-							<!-- Cached past recipients (flat index G..G+C), each with a remove (X) -->
+							<!-- Personal contacts (flat index G..G+P) -->
+							{#each compose.personalResults as c, pi (c)}
+								{@const idx = compose.groupSuggestions.length + pi}
+								<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} data-source="local" data-visibility="local" onclick={() => compose.pickPersonalContact(c)}>
+									<span class="gal-item-row">
+										<strong>{c.displayName || `${c.firstName ?? ''} ${c.lastName ?? ''}`.trim()}</strong>
+										<span class="recipient-badge recipient-badge--local">{recipientBadgeText('local', 'local')}</span>
+									</span>
+									<span>{compose.contactPrimaryEmail(c)}</span>
+								</button>
+							{/each}
+							<!-- Cached past recipients (flat index G+P..G+P+C), each with a remove (X) -->
 							{#each compose.cacheSuggestions as s, ci (s)}
-								{@const idx = compose.groupSuggestions.length + ci}
-								<div class="gal-item gal-item--cache" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx}>
+								{@const idx = compose.groupSuggestions.length + compose.personalResults.length + ci}
+								{@const src = compose.cacheSuggestionSource(s)}
+								{@const vis = compose.cacheSuggestionVisibility(s)}
+								<div class="gal-item gal-item--cache" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} data-source={src} data-visibility={vis}>
 									<button type="button" class="gal-cache-pick" onclick={() => compose.pickCacheSuggestion(s)}>
-										<strong>{s.name || s.email}</strong>
+										<span class="gal-item-row">
+											<strong>{s.name || s.email}</strong>
+											<span class="recipient-badge" class:recipient-badge--directory={src === 'directory'} class:recipient-badge--local={src === 'local'} class:recipient-badge--external={src === 'external'}>{recipientBadgeText(src, vis)}</span>
+										</span>
 										{#if s.name}<span>{s.email}</span>{/if}
 									</button>
 									<button type="button" class="gal-cache-x" aria-label={t('compose.removeRecipient', { email: s.email })} onclick={(e) => compose.forgetSuggestion(s.email, e)}>
@@ -1630,15 +1685,20 @@
 									</button>
 								</div>
 							{/each}
-							<!-- GAL results (flat index G+C..end) -->
+							<!-- GAL results (flat index G+P+C..end) -->
 							{#if compose.galError}
 								<div class="gal-item gal-item-error">{t('compose.searchUnavailable')}</div>
 							{:else}
 								{#each compose.galResults as c, ri (c)}
-									{@const idx = compose.groupSuggestions.length + compose.cacheSuggestions.length + ri}
-									<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} onclick={() => compose.pickContact(c)}>
-										<strong>{c.displayName || c.firstName + ' ' + c.lastName}</strong>
-										<span>{c.email || c.emails?.[0]?.address}</span>
+									{@const idx = compose.groupSuggestions.length + compose.personalResults.length + compose.cacheSuggestions.length + ri}
+									{@const src = c.source === 'local' ? 'local' : 'directory'}
+									{@const vis = c.visibility === 'local' || c.visibility === 'org' ? c.visibility : src === 'directory' ? 'org' : 'local'}
+									<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} data-source={src} data-visibility={vis} onclick={() => compose.pickContact(c)}>
+										<span class="gal-item-row">
+											<strong>{c.displayName || `${c.firstName ?? ''} ${c.lastName ?? ''}`.trim()}</strong>
+											<span class="recipient-badge" class:recipient-badge--directory={src === 'directory'} class:recipient-badge--local={src === 'local'}>{recipientBadgeText(src, vis)}</span>
+										</span>
+										<span>{compose.contactPrimaryEmail(c)}</span>
 									</button>
 								{/each}
 							{/if}
@@ -1679,6 +1739,56 @@
 							oninput={(e) => compose.onGalInput('bcc', (e.target as HTMLInputElement).value)} onfocus={() => (compose.galTarget = 'bcc')} onkeydown={(e) => compose.onGalKeydown('bcc', e)} />
 						{@render galDropdown('bcc')}
 					</div>
+				{/if}
+
+				{#if hasAnyRecipient}
+					<section class="cp-confirm-summary" data-testid="recipient-confirmation" aria-label={t('compose.confirm_recipients')}>
+						{#if recipientConfirmation.to.length > 0}
+							<div class="cp-confirm-row" data-recipient-section="to">
+								<span class="cp-confirm-label">{t('compose.to')}</span>
+								<div class="cp-confirm-chips">
+									{#each recipientConfirmation.to as r, i (`to-${r.email}-${i}`)}
+										<span class="cp-confirm-chip" data-source={r.source} data-visibility={r.visibility}>
+											<span class="cp-confirm-name">{r.displayName}</span>
+											{#if r.displayName !== r.email}<span class="cp-confirm-email">{r.email}</span>{/if}
+											<span class="recipient-badge" class:recipient-badge--directory={r.source === 'directory'} class:recipient-badge--local={r.source === 'local'} class:recipient-badge--group={r.source === 'group'} class:recipient-badge--external={r.source === 'external'}>{recipientBadgeText(r.source, r.visibility)}</span>
+										</span>
+									{/each}
+								</div>
+							</div>
+						{/if}
+						{#if recipientConfirmation.cc.length > 0}
+							<div class="cp-confirm-row" data-recipient-section="cc">
+								<span class="cp-confirm-label">{t('compose.cc')}</span>
+								<div class="cp-confirm-chips">
+									{#each recipientConfirmation.cc as r, i (`cc-${r.email}-${i}`)}
+										<span class="cp-confirm-chip" data-source={r.source} data-visibility={r.visibility}>
+											<span class="cp-confirm-name">{r.displayName}</span>
+											{#if r.displayName !== r.email}<span class="cp-confirm-email">{r.email}</span>{/if}
+											<span class="recipient-badge" class:recipient-badge--directory={r.source === 'directory'} class:recipient-badge--local={r.source === 'local'} class:recipient-badge--group={r.source === 'group'} class:recipient-badge--external={r.source === 'external'}>{recipientBadgeText(r.source, r.visibility)}</span>
+										</span>
+									{/each}
+								</div>
+							</div>
+						{/if}
+						{#if recipientConfirmation.bcc.length > 0}
+							<div class="cp-confirm-bcc" data-recipient-section="bcc">
+								<div class="cp-confirm-row">
+									<span class="cp-confirm-label cp-confirm-label--bcc">{t('compose.bcc')}</span>
+									<div class="cp-confirm-chips">
+										{#each recipientConfirmation.bcc as r, i (`bcc-${r.email}-${i}`)}
+											<span class="cp-confirm-chip cp-confirm-chip--bcc" data-source={r.source} data-visibility={r.visibility}>
+												<span class="cp-confirm-name">{r.displayName}</span>
+												{#if r.displayName !== r.email}<span class="cp-confirm-email">{r.email}</span>{/if}
+												<span class="recipient-badge" class:recipient-badge--directory={r.source === 'directory'} class:recipient-badge--local={r.source === 'local'} class:recipient-badge--group={r.source === 'group'} class:recipient-badge--external={r.source === 'external'}>{recipientBadgeText(r.source, r.visibility)}</span>
+											</span>
+										{/each}
+									</div>
+								</div>
+								<span class="cp-confirm-bcc-note">{t('compose.confirm_bcc_note')}</span>
+							</div>
+						{/if}
+					</section>
 				{/if}
 
 				{#if otherWarnings.length > 0}
@@ -2160,6 +2270,9 @@
 	.gal-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.gal-item strong { font-size: var(--text-sm); color: var(--text-primary); }
 	.gal-item span { font-size: var(--text-xs); color: var(--text-secondary); }
+	.gal-item-row { display: inline-flex; align-items: center; gap: var(--space-2); width: 100%; }
+	.gal-item-row strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.gal-item-meta { font-size: var(--text-xs); color: var(--text-secondary); }
 	.gal-item-error { padding: 8px 12px; color: var(--text-secondary); font-style: italic; font-size: var(--text-sm); cursor: default; }
 	.gal-item--group { flex-direction: row; align-items: center; gap: 6px; }
 	.gal-item--group strong { flex: 1; min-width: 0; }
@@ -2171,6 +2284,23 @@
 	.gal-cache-x { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin-right: 6px; background: none; border: none; border-radius: var(--radius-sm); color: var(--text-tertiary); cursor: pointer; flex: none; }
 	.gal-cache-x:hover { background: var(--surface-hover); color: var(--text-primary); }
 	.gal-cache-x:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+	.recipient-badge { display: inline-flex; align-items: center; flex: none; padding: var(--space-0-5) var(--space-1); border-radius: var(--radius-sm); font-size: var(--text-2xs); font-weight: 500; line-height: 1.3; background: var(--surface-sidebar); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
+	.recipient-badge--directory { background: var(--accent-subtle); color: var(--accent-fg-on-subtle); border-color: var(--border-accent); }
+	.recipient-badge--local { background: var(--surface-sidebar); color: var(--text-secondary); }
+	.recipient-badge--group { background: var(--info-bg); color: var(--info-fg); border-color: transparent; }
+	.recipient-badge--external { background: var(--warning-bg); color: var(--warning-fg); border-color: transparent; }
+
+	.cp-confirm-summary { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-2) 0; border-bottom: 1px solid var(--border-subtle); }
+	.cp-confirm-row { display: flex; align-items: flex-start; gap: var(--space-2); }
+	.cp-confirm-label { width: var(--space-16); flex: none; font-size: var(--text-2xs); font-weight: 600; color: var(--text-caption); text-transform: uppercase; letter-spacing: var(--tracking-caps); padding-top: var(--space-0-5); }
+	.cp-confirm-label--bcc { color: var(--warning-fg); }
+	.cp-confirm-chips { display: flex; flex-wrap: wrap; gap: var(--space-1); flex: 1; min-width: 0; }
+	.cp-confirm-chip { display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-0-5) var(--space-2); border-radius: var(--radius-sm); background: var(--surface-sidebar); border: 1px solid var(--border-subtle); font-size: var(--text-xs); color: var(--text-primary); }
+	.cp-confirm-email { color: var(--text-secondary); }
+	.cp-confirm-bcc { display: flex; flex-direction: column; gap: var(--space-0-5); margin-top: var(--space-1); padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); border: 1px dashed var(--border-default); background: var(--warning-bg); }
+	.cp-confirm-chip--bcc { background: var(--surface-card); border-color: var(--border-default); }
+	.cp-confirm-bcc-note { margin-left: calc(var(--space-16) + var(--space-2)); font-size: var(--text-2xs); color: var(--warning-fg); }
 
 	.mailtips { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0; }
 	.mailtip-badge { font-size: var(--text-xs); padding: 2px 8px; border-radius: var(--radius-sm); line-height: 1.3; }

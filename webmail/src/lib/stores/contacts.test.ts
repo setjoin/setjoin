@@ -2,7 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 import { endMailLogin, rotateMailCredentials } from '$lib/offline/personalSession';
 
-vi.mock('$lib/jmap/client', () => ({
+vi.mock('$lib/jmap/client', async (original) => ({
+	...await original<typeof import('$lib/jmap/client')>(),
 	addressBookGet: vi.fn().mockResolvedValue([]),
 	contactQuery: vi.fn().mockResolvedValue({ ids: ['1'] }),
 	contactGet: vi.fn().mockResolvedValue([
@@ -37,6 +38,7 @@ import {
 	reset
 } from './contacts';
 import * as client from '$lib/jmap/client';
+import { recordSend, suggestRecipients, purgeContactFrequencies } from '$lib/utils/contactRanking';
 
 describe('contact changes', () => {
 	const respond = (response: unknown) =>
@@ -75,6 +77,69 @@ describe('contact changes', () => {
 		}
 		respond({ destroyed: [4] });
 		await expect(deleteContact('4')).resolves.toBeUndefined();
+	});
+
+	it('purges contactRanking cache entries on confirmed delete, rename, and email change', async () => {
+		purgeContactFrequencies();
+		contacts.set([
+			{
+				id: '10',
+				displayName: 'Old Name',
+				emails: [
+					{ type: 'work', address: 'work@personal.test' },
+					{ type: 'home', address: 'home@personal.test' }
+				]
+			},
+			{
+				id: '11',
+				displayName: 'Keep Me',
+				emails: [{ type: 'work', address: 'keep@personal.test' }]
+			}
+		]);
+		recordSend('work@personal.test', 'Old Name', 'local');
+		recordSend('home@personal.test', 'Old Name', 'local');
+		recordSend('keep@personal.test', 'Keep Me', 'local');
+
+		// Email change purges only the removed old email.
+		respond({ updated: ['10'] });
+		await updateContact('10', { emails: [{ type: 'work', address: 'work@personal.test' }] });
+		expect(suggestRecipients('home@personal.test')).toHaveLength(0);
+		expect(suggestRecipients('work@personal.test')).toHaveLength(1);
+
+		// Rename purges stale displayName entry for the contact's remaining email.
+		respond({ updated: ['10'] });
+		await updateContact('10', { displayName: 'New Name' });
+		expect(suggestRecipients('work@personal.test')).toHaveLength(0);
+		expect(suggestRecipients('keep@personal.test')).toHaveLength(1);
+
+		// Failed delete does NOT purge cache.
+		recordSend('keep@personal.test', 'Keep Me', 'local');
+		respond({ notDestroyed: { '11': { type: 'notFound', description: 'missing' } } });
+		await expect(deleteContact('11')).rejects.toThrow();
+		expect(suggestRecipients('keep@personal.test')).toHaveLength(1);
+
+		// Confirmed delete purges every email on the deleted contact.
+		contacts.update((list) => [
+			...list,
+			{ id: '12', displayName: 'Multi', emails: [{ type: 'work', address: 'm1@p.test' }, { type: 'home', address: 'm2@p.test' }] }
+		]);
+		recordSend('m1@p.test', 'Multi', 'local');
+		recordSend('m2@p.test', 'Multi', 'local');
+		respond({ destroyed: ['12'] });
+		await deleteContact('12');
+		expect(suggestRecipients('m1@p.test')).toHaveLength(0);
+		expect(suggestRecipients('m2@p.test')).toHaveLength(0);
+		expect(suggestRecipients('keep@personal.test')).toHaveLength(1);
+
+		// Confirmed edit A -> B updates the stored snapshot so subsequent delete before reload purges B.
+		contacts.set([{ id: '13', displayName: 'Renamed', emails: [{ type: 'work', address: 'old@p.test' }] }]);
+		respond({ updated: ['13'] });
+		await updateContact('13', { emails: [{ type: 'work', address: 'new@p.test' }] });
+		expect(get(contacts)[0].emails).toEqual([{ type: 'work', address: 'new@p.test' }]);
+		recordSend('new@p.test', 'Renamed', 'local');
+		respond({ destroyed: ['13'] });
+		await deleteContact('13');
+		expect(suggestRecipients('new@p.test')).toHaveLength(0);
 	});
 });
 

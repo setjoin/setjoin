@@ -645,6 +645,8 @@ export interface ContactCard {
   // ARCH-004: a GAL/directory person's full address set (primary ∪ aliases ∪ UPN).
   // Present only on GAL result cards, not on personal contacts.
   addresses?: DirectoryAddress[];
+  source?: "local" | "directory";
+  visibility?: "local" | "org";
 }
 
 // ── Personal contact groups (A4 — user-created distribution lists) ──

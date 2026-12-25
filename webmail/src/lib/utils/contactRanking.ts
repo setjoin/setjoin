@@ -5,11 +5,19 @@ const STORAGE_KEY_PREFIX = 'setjoin-contact-frequencies';
 // residue account scoping removes. Never read; evicted by purgeContactFrequencies.
 const LEGACY_STORAGE_KEY = 'setjoin-contact-frequencies';
 
+/** Origin recorded alongside a cached autocomplete recipient. */
+export type RecipientCacheSource = 'local' | 'directory' | 'external';
+
 // An entry is either the legacy bare count (number), the {count, name} shape, or
-// the bounded-retention {count, name, at} shape. load() tolerates all three so a
-// pre-existing store keeps working; anything it cannot interpret is dropped
-// rather than surfaced (attacker-controlled storage must not poison the cache).
-type Entry = number | { count: number; name?: string; at?: number };
+// the bounded-retention {count, name, at, source?} shape. load() tolerates all
+// three so a pre-existing store keeps working; anything it cannot interpret is
+// dropped rather than surfaced (attacker-controlled storage must not poison the
+// cache).
+type Entry = number | { count: number; name?: string; at?: number; source?: RecipientCacheSource };
+
+function isValidSource(value: unknown): value is RecipientCacheSource {
+  return value === 'local' || value === 'directory' || value === 'external';
+}
 
 // Bounded retention (UTIL-CACHE-ATTACKER-POISON hardening): attacker-chosen
 // display names must not persist indefinitely. Entries carry the instant they
@@ -129,27 +137,189 @@ function entryName(e: Entry | undefined): string {
   return e.name || '';
 }
 
+function entrySource(e: Entry | undefined): RecipientCacheSource | undefined {
+  if (e === undefined || typeof e === 'number') return undefined;
+  return isValidSource(e.source) ? e.source : undefined;
+}
+
 function normalizeEmail(email: string): string {
   return email.toLowerCase().trim();
 }
 
 /**
- * Record a send to the given email address. Increments the local frequency counter
- * and remembers the latest non-empty display name (used by the auto-complete cache).
- * Call this after every successful EmailSubmission.
+ * Return the lowercased domain portion of an email address, or '' if malformed.
+ * Unwraps `<addr-spec>` when angle brackets are present so quoted display names
+ * containing `@` (e.g. `"alex@corp.test" <e1@vendor.test>`) resolve to the real
+ * destination domain. Rejects whitespace, quotes, angle brackets, or extra `@`
+ * characters in the extracted addr-spec.
  */
-export function recordSend(email: string, name?: string): void {
+export function emailDomain(email: string): string {
+  const trimmed = email.trim();
+  if (!trimmed) return '';
+  let addr = trimmed;
+  if (trimmed.includes('<') || trimmed.includes('>')) {
+    const match = trimmed.match(/^[^<>]*<([^<>]+)>$/);
+    if (!match) return '';
+    addr = match[1].trim();
+  }
+  if (!addr || /[\s"<>]/.test(addr)) return '';
+  const at = addr.indexOf('@');
+  if (at <= 0 || at === addr.length - 1 || addr.indexOf('@', at + 1) !== -1) return '';
+  const domain = addr.slice(at + 1);
+  if (domain.includes("'")) return '';
+  return domain.toLowerCase();
+}
+
+/** Minimal card shape shared by directory and personal contact helpers. */
+export interface CardEmailSource {
+  email?: string;
+  emails?: Array<{ address?: string; is_primary?: boolean }>;
+  addresses?: Array<{ email?: string; isPrimary?: boolean }>;
+}
+
+/**
+ * Extract every normalized (trimmed, lowercased) email address from a card,
+ * covering bare `email`, personal `emails[]`, and GAL `addresses[]`.
+ */
+export function extractCardEmails(card: CardEmailSource): string[] {
+  const seen = new Set<string>();
+  const add = (raw?: string) => {
+    const norm = raw?.toLowerCase().trim();
+    if (norm) seen.add(norm);
+  };
+  add(card.email);
+  if (Array.isArray(card.emails)) {
+    for (const entry of card.emails) add(entry?.address);
+  }
+  if (Array.isArray(card.addresses)) {
+    for (const entry of card.addresses) add(entry?.email);
+  }
+  return [...seen];
+}
+
+/**
+ * Pick a card's preferred primary display/destination email: explicit `email`,
+ * then `is_primary` personal entry, then first personal entry, then primary
+ * GAL `addresses[]` entry, then first GAL `addresses[]` entry.
+ */
+export function cardPrimaryEmail(card: CardEmailSource): string {
+  const direct = card.email?.trim();
+  if (direct) return direct;
+  if (Array.isArray(card.emails)) {
+    const primary = card.emails.find((e) => e?.is_primary && e.address?.trim())?.address?.trim();
+    if (primary) return primary;
+    const first = card.emails.find((e) => e?.address?.trim())?.address?.trim();
+    if (first) return first;
+  }
+  if (Array.isArray(card.addresses)) {
+    const primary = card.addresses.find((a) => a?.isPrimary && a.email?.trim())?.email?.trim();
+    if (primary) return primary;
+    const first = card.addresses.find((a) => a?.email?.trim())?.email?.trim();
+    if (first) return first;
+  }
+  return '';
+}
+
+/**
+ * Collect lowercased org domains from configured domains, seed addresses
+ * (e.g. `fromEmail`, `userEmail`, aliases), and fresh GAL cards.
+ */
+export function collectLocalOrgDomains(
+  configuredDomains: Iterable<string>,
+  seedEmails: Iterable<string>,
+  galCards: CardEmailSource[]
+): Set<string> {
+  const domains = new Set<string>();
+  for (const d of configuredDomains) {
+    const norm = d.toLowerCase().trim();
+    if (norm) domains.add(norm);
+  }
+  for (const email of seedEmails) {
+    const domain = emailDomain(email);
+    if (domain) domains.add(domain);
+  }
+  for (const card of galCards) {
+    for (const addr of extractCardEmails(card)) {
+      const domain = emailDomain(addr);
+      if (domain) domains.add(domain);
+    }
+  }
+  return domains;
+}
+
+/** True when `email`'s parsed domain belongs to `domains`. */
+export function isEmailInDomainSet(email: string, domains: ReadonlySet<string>): boolean {
+  const domain = emailDomain(email);
+  return !!domain && domains.has(domain);
+}
+
+/** Build a normalized lowercased set of all email addresses across `cards`. */
+export function collectCardEmailSet(cards: CardEmailSource[]): Set<string> {
+  const emails = new Set<string>();
+  for (const card of cards) {
+    for (const addr of extractCardEmails(card)) emails.add(addr);
+  }
+  return emails;
+}
+
+/** Build a normalized lowercased set of only the primary email displayed per card. */
+export function collectCardPrimaryEmailSet(cards: CardEmailSource[]): Set<string> {
+  const emails = new Set<string>();
+  for (const card of cards) {
+    const primary = cardPrimaryEmail(card).toLowerCase().trim();
+    if (primary) emails.add(primary);
+  }
+  return emails;
+}
+
+/**
+ * True when a cached recipient must be re-validated against fresh GAL results
+ * before surfacing or allowing selection: explicit `source === 'directory'`
+ * entries and legacy un-sourced entries whose domain matches a known local org
+ * domain. External entries (and un-sourced entries on non-local domains)
+ * remain selectable without being promoted to `org` visibility.
+ */
+export function requiresDirectoryValidation(
+  entry: Pick<RecipientSuggestion, 'email' | 'source'>,
+  localDomains: Iterable<string>
+): boolean {
+  if (entry.source === 'directory') return true;
+  if (entry.source === 'local' || entry.source === 'external') return false;
+  const domain = emailDomain(entry.email);
+  if (!domain) return false;
+  for (const d of localDomains) {
+    if (d.toLowerCase().trim() === domain) return true;
+  }
+  return false;
+}
+
+/**
+ * Record a send to the given email address. Increments the local frequency counter
+ * and remembers the latest non-empty display name and validated source (used by
+ * the auto-complete cache). Call this after every successful EmailSubmission.
+ */
+export function recordSend(email: string, name?: string, source?: RecipientCacheSource): void {
   const norm = normalizeEmail(email);
   if (!norm) return;
   const map = load();
   const prev = map[norm];
   const count = entryCount(prev) + 1;
   const resolvedName = (name && name.trim()) || entryName(prev);
+  const prevSource = entrySource(prev);
+  const incomingSource = isValidSource(source) ? source : undefined;
+  // Once recorded as directory, keep it sticky until deleted/invalidated so
+  // neither untracked, external, nor local sends can downgrade org validation.
+  const resolvedSource =
+    prevSource === 'directory' ? 'directory' : (incomingSource ?? prevSource);
   // `at` restamps bounded retention on every reinforcement: a label survives
   // only while the user keeps sending to the address that learned it.
-  map[norm] = resolvedName
-    ? { count, name: resolvedName, at: nowMs() }
-    : { count, at: nowMs() };
+  const next: { count: number; name?: string; source?: RecipientCacheSource; at: number } = {
+    count,
+    at: nowMs()
+  };
+  if (resolvedName) next.name = resolvedName;
+  if (resolvedSource) next.source = resolvedSource;
+  map[norm] = next;
   save(map);
 }
 
@@ -180,6 +350,7 @@ export interface RecipientSuggestion {
   email: string;
   name: string;
   count: number;
+  source?: RecipientCacheSource;
 }
 
 /**
@@ -191,7 +362,16 @@ export function suggestRecipients(query: string, limit = 5): RecipientSuggestion
   const q = query.toLowerCase().trim();
   const map = load();
   return Object.entries(map)
-    .map(([email, v]) => ({ email, name: entryName(v), count: entryCount(v) }))
+    .map(([email, v]) => {
+      const source = entrySource(v);
+      const suggestion: RecipientSuggestion = {
+        email,
+        name: entryName(v),
+        count: entryCount(v)
+      };
+      if (source) suggestion.source = source;
+      return suggestion;
+    })
     .filter((s) => !q || s.email.toLowerCase().includes(q) || s.name.toLowerCase().includes(q))
     .sort((a, b) => b.count - a.count || a.email.localeCompare(b.email))
     .slice(0, limit);

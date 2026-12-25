@@ -41,15 +41,27 @@
 // store carries no editor lifecycle.
 
 import { get } from 'svelte/store';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
 import { captureMailLogin } from '$lib/offline/personalSession';
 import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
-import { isJmapMethodError, galSearch, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
+import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
-import { suggestRecipients, removeRecipient, recordSend } from '$lib/utils/contactRanking';
-import type { RecipientSuggestion } from '$lib/utils/contactRanking';
+import {
+	suggestRecipients,
+	removeRecipient,
+	recordSend,
+	requiresDirectoryValidation,
+	cardPrimaryEmail,
+	collectCardPrimaryEmailSet,
+	collectLocalOrgDomains,
+	extractCardEmails,
+	emailDomain,
+	isEmailInDomainSet
+} from '$lib/utils/contactRanking';
+import type { RecipientCacheSource, RecipientSuggestion } from '$lib/utils/contactRanking';
 import { contactGroups, expandGroup } from '$lib/stores/contactGroups';
 import type { Mailbox, EmailAddress, ContactCard, ContactGroup } from '$lib/types/jmap';
 
@@ -78,6 +90,22 @@ export interface ComposeSignature {
 	signature_text: string;
 	is_default: boolean;
 	default_for: 'new' | 'reply' | 'both' | 'none';
+}
+
+export type RecipientSource = 'local' | 'directory' | 'group' | 'external';
+export type RecipientVisibility = 'local' | 'org' | 'members';
+
+export interface RecipientConfirmationEntry {
+	displayName: string;
+	email: string;
+	source: RecipientSource;
+	visibility: RecipientVisibility;
+}
+
+export interface RecipientConfirmationSnapshot {
+	to: RecipientConfirmationEntry[];
+	cc: RecipientConfirmationEntry[];
+	bcc: RecipientConfirmationEntry[];
 }
 
 export interface ComposeHydrationTicket {
@@ -172,6 +200,10 @@ export class ComposeStore {
 	galError = $state(false);
 	galQuery = $state('');
 	galResults = $state<ContactCard[]>([]);
+	personalResults = $state<ContactCard[]>([]);
+	personalError = $state(false);
+	localDomains = $state<string[]>([]);
+	galValidated = $state(false);
 	galTarget = $state<'to' | 'cc' | 'bcc' | 'replyTo'>('to');
 	galShow = $state(false);
 	galActive = $state(-1);
@@ -182,6 +214,12 @@ export class ComposeStore {
 	dlpTip = $state<{ violated: boolean; policyId?: number; policyName?: string; action?: string; reasonKind?: string }>({ violated: false });
 	// Debounce handles — plain (non-reactive) fields; cleared in teardown().
 	#galTimer: ReturnType<typeof setTimeout> | null = null;
+	#galSeq = 0;
+	#ownerToken = 0;
+	#validatedDirectoryEmails = new SvelteSet<string>();
+	#observedOrgDomains = new SvelteSet<string>();
+	#recipientSources = new SvelteMap<string, RecipientCacheSource>();
+	#recipientMeta = new SvelteMap<string, { displayName: string; source: RecipientSource; visibility: RecipientVisibility }>();
 	#mailtipsTimer: ReturnType<typeof setTimeout> | null = null;
 	#dlpTimer: ReturnType<typeof setTimeout> | null = null;
 	#dlpSeq = 0;
@@ -352,23 +390,20 @@ export class ComposeStore {
 		return msg;
 	}
 
-	// Build the EmailSubmission/set create object for a sent email — the envelope +
-	// scheduled-send (sendAt), tag-on-send (onSuccessUpdateEmail keyword patch), and
-	// S/MIME sign/encrypt intents, from the draft fields. Pure logic (the most
-	// test-worthy part of the send path); the caller (handleSend, still in the
-	// component) owns the JMAP call + the undo-timer/toast/close view concerns.
+	// Build the EmailSubmission/set create object for a sent email — scheduled-send
+	// (sendAt), tag-on-send (onSuccessUpdateEmail keyword patch), and S/MIME
+	// sign/encrypt intents, from the draft fields. Deliberately omits `envelope`
+	// so `jmap_email_submission_set` preserves distinct to/cc/bcc columns on Sent,
+	// delivers to all three lists, and lets S/MIME encryption check Cc/Bcc certs.
 	buildSubmission(
 		emailId: string,
 		userEmail: string,
 		scheduleMode: string,
 		undoWindowSeconds: number
 	): Record<string, unknown> {
+		void userEmail;
 		const sub: Record<string, unknown> = {
 			emailId,
-			envelope: {
-				mailFrom: { email: this.fromEmail || userEmail || 'unknown@unknown' },
-				rcptTo: this.parseAddrList(this.to)
-			},
 			onSendUndoWindowSeconds: undoWindowSeconds
 		};
 		// B2: scheduled send
@@ -523,9 +558,14 @@ export class ComposeStore {
 			this.sharedDraftSession = null;
 			this.sharedDraftReadOnly = false;
 			this.sharedDraftConflict = false;
-			for (const addr of msg.to as EmailAddress[]) recordSend(addr.email, addr.name);
-			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordSend(addr.email, addr.name);
-			if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordSend(addr.email, addr.name);
+			const recordAddr = (addr: EmailAddress) => {
+				const norm = addr.email.toLowerCase().trim();
+				const tracked = this.#recipientSources.get(norm);
+				recordSend(addr.email, addr.name, tracked);
+			};
+			for (const addr of msg.to as EmailAddress[]) recordAddr(addr);
+			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordAddr(addr);
+			if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordAddr(addr);
 			return { emailId, held };
 		} catch (error) {
 			if (current() && error instanceof MailWriteIssue && (error.reason === 'unknown' || error.reason === 'draft')) {
@@ -542,48 +582,206 @@ export class ComposeStore {
 	// The recipient-writing methods target this.to/cc/bcc/replyTo (already owned
 	// by the store), so this logic naturally lives beside the fields it mutates.
 
+	contactPrimaryEmail(c: ContactCard): string {
+		return cardPrimaryEmail(c);
+	}
+
+	#contactDisplayName(c: ContactCard): string {
+		return c.displayName?.trim() || [c.firstName, c.lastName].filter(Boolean).join(' ').trim();
+	}
+
+	#metaKey(field: 'to' | 'cc' | 'bcc' | 'replyTo', email: string): string {
+		return `${field}\0${email.toLowerCase().trim()}`;
+	}
+
+	#localOrgDomains(): Set<string> {
+		return collectLocalOrgDomains(
+			[...this.localDomains, ...this.#observedOrgDomains],
+			[this.fromEmail],
+			this.galResults.filter((card) => card.source !== 'local')
+		);
+	}
+
+	#pruneFieldMeta(field: 'to' | 'cc' | 'bcc' | 'replyTo', raw: string) {
+		const present = this.parseAddrList(raw).map((addr) => addr.email.toLowerCase().trim());
+		const prefix = `${field}\0`;
+		for (const key of [...this.#recipientMeta.keys()]) {
+			if (key.startsWith(prefix) && !present.includes(key.slice(prefix.length))) {
+				this.#recipientMeta.delete(key);
+			}
+		}
+	}
+
+	#isLocalOrgDomain(email: string): boolean {
+		return isEmailInDomainSet(email, this.#localOrgDomains());
+	}
+
+	#isValidatedDirectoryEmail(email: string): boolean {
+		return this.galValidated && this.#validatedDirectoryEmails.has(email.toLowerCase().trim());
+	}
+
+	#recordRecipientSource(norm: string, source: RecipientCacheSource | undefined) {
+		if (!source) return;
+		if (this.#recipientSources.get(norm) === 'directory') return;
+		this.#recipientSources.set(norm, source);
+	}
+
+	cacheSuggestionSource(s: RecipientSuggestion): RecipientCacheSource {
+		if (s.source === 'local') return 'local';
+		if (s.source === 'directory') return 'directory';
+		if (s.source === 'external') return 'external';
+		return this.#isLocalOrgDomain(s.email) ? 'directory' : 'external';
+	}
+
+	cacheSuggestionVisibility(s: RecipientSuggestion): 'local' | 'org' {
+		return this.cacheSuggestionSource(s) === 'directory' ? 'org' : 'local';
+	}
+
+	confirmationSnapshot(): RecipientConfirmationSnapshot {
+		const mapList = (field: 'to' | 'cc' | 'bcc', raw: string): RecipientConfirmationEntry[] =>
+			this.parseAddrList(raw).map((addr) => {
+				const meta = this.#recipientMeta.get(this.#metaKey(field, addr.email));
+				if (meta) {
+					return {
+						displayName: addr.name || meta.displayName || addr.email,
+						email: addr.email,
+						source: meta.source,
+						visibility: meta.source === 'external' ? 'local' : meta.visibility
+					};
+				}
+				return {
+					displayName: addr.name || addr.email,
+					email: addr.email,
+					source: 'external',
+					visibility: 'local'
+				};
+			});
+		return {
+			to: mapList('to', this.to),
+			cc: mapList('cc', this.cc),
+			bcc: mapList('bcc', this.bcc)
+		};
+	}
+
 	onGalInput(target: 'to' | 'cc' | 'bcc' | 'replyTo', val: string) {
 		this.galTarget = target;
 		this.galQuery = val;
 		this.galActive = -1;
+		this.#pruneFieldMeta(target, val);
+		const seq = ++this.#galSeq;
 		if (this.#galTimer) clearTimeout(this.#galTimer);
+		// Any query change clears prior remote results and invalidates the previous
+		// GAL validation set so stale directory/personal entries cannot be picked
+		// while the replacement search is pending or debouncing.
+		this.galResults = [];
+		this.personalResults = [];
+		this.galError = false;
+		this.personalError = false;
+		this.galValidated = false;
+		this.#validatedDirectoryEmails.clear();
 		const q = val.trim();
 		// Cache + group suggestions resolve instantly (localStorage / in-memory),
-		// so surface them immediately ahead of the debounced GAL fetch.
+		// minus unvalidated directory / legacy local-org-domain entries.
 		this.refreshLocalSuggestions(q);
 		if (!q || q.length < 2) {
-			this.galResults = [];
 			this.galShow = this.cacheSuggestions.length > 0 || this.groupSuggestions.length > 0;
-			this.galError = false;
 			return;
 		}
 		this.galShow = true;
 		this.#galTimer = setTimeout(() => {
 			void (async () => {
-				try {
-					this.galResults = await galSearch(q, 10);
+				const [galRes, personalRes] = await Promise.allSettled([
+					galSearch(q, 10),
+					(async () => {
+						const queryRes = await contactQuery({ text: q }, null, 0, 10);
+						if (this.#closed || seq !== this.#galSeq || !queryRes.ids || queryRes.ids.length === 0) return [] as ContactCard[];
+						return contactGet(queryRes.ids);
+					})()
+				]);
+				if (this.#closed || seq !== this.#galSeq) return;
+				if (galRes.status === 'fulfilled') {
+					this.galResults = galRes.value;
 					this.galError = false;
-					this.galActive = -1;
-				} catch {
+					this.galValidated = true;
+					this.#validatedDirectoryEmails.clear();
+					for (const card of galRes.value) {
+						if (card.source === 'local') continue;
+						for (const addr of extractCardEmails(card)) {
+							this.#validatedDirectoryEmails.add(addr);
+							const domain = emailDomain(addr);
+							if (domain) this.#observedOrgDomains.add(domain);
+						}
+					}
+				} else {
+					this.galResults = [];
 					this.galError = true;
+					this.galValidated = false;
+					this.#validatedDirectoryEmails.clear();
 				}
-				this.galShow = this.galResults.length > 0 || this.cacheSuggestions.length > 0 || this.groupSuggestions.length > 0;
+				if (personalRes.status === 'fulfilled') {
+					this.personalResults = personalRes.value;
+					this.personalError = false;
+				} else {
+					this.personalResults = [];
+					this.personalError = true;
+				}
+				this.refreshLocalSuggestions(q);
+				this.galActive = -1;
+				this.galShow =
+					this.galError ||
+					this.galResults.length > 0 ||
+					this.personalResults.length > 0 ||
+					this.cacheSuggestions.length > 0 ||
+					this.groupSuggestions.length > 0;
 			})();
 		}, 200);
 	}
 
+	#dismissGalDropdown() {
+		if (this.#galTimer) {
+			clearTimeout(this.#galTimer);
+			this.#galTimer = null;
+		}
+		this.#galSeq += 1;
+		this.galShow = false;
+		this.galQuery = '';
+		this.galActive = -1;
+	}
+
 	// Recompute the instant (non-GAL) suggestion lists for the current query.
+	// Unvalidated directory entries (and legacy un-sourced entries on known local
+	// org domains) are withheld until a fresh galSearch confirms them.
 	refreshLocalSuggestions(q: string) {
 		const lower = q.toLowerCase();
 		this.groupSuggestions = q
 			? get(contactGroups).filter((g) => g.name.toLowerCase().includes(lower))
 			: [];
-		this.cacheSuggestions = suggestRecipients(q, 5);
+		const localDomains = this.#localOrgDomains();
+		const activeGalEmails = collectCardPrimaryEmailSet(
+			this.galValidated ? this.galResults.filter((card) => card.source !== 'local') : []
+		);
+		const activePersonalEmails = collectCardPrimaryEmailSet(this.personalResults);
+		const raw = suggestRecipients(q, 5);
+		this.cacheSuggestions = raw.filter((s) => {
+			const norm = s.email.toLowerCase().trim();
+			if (requiresDirectoryValidation(s, localDomains)) {
+				if (!this.#isValidatedDirectoryEmail(norm)) return false;
+				// Already surfaced directly by the fresh GAL result with org metadata.
+				if (activeGalEmails.has(norm)) return false;
+			}
+			if (s.source === 'local' && activePersonalEmails.has(norm)) return false;
+			return true;
+		});
 	}
 
-	// Total count of dropdown options (groups → cache → GAL) for keyboard nav.
+	// Total count of dropdown options (groups → personal contacts → cache → GAL) for keyboard nav.
 	suggestionCount(): number {
-		return this.groupSuggestions.length + this.cacheSuggestions.length + this.galResults.length;
+		return (
+			this.groupSuggestions.length +
+			this.personalResults.length +
+			this.cacheSuggestions.length +
+			this.galResults.length
+		);
 	}
 
 	// Activate the option at flat index `i` across the merged dropdown.
@@ -593,7 +791,12 @@ export class ComposeStore {
 			await this.pickGroup(this.groupSuggestions[i]);
 			return;
 		}
-		const ci = i - this.groupSuggestions.length;
+		const pi = i - this.groupSuggestions.length;
+		if (pi < this.personalResults.length) {
+			this.pickPersonalContact(this.personalResults[pi]);
+			return;
+		}
+		const ci = pi - this.personalResults.length;
 		if (ci < this.cacheSuggestions.length) {
 			this.pickCacheSuggestion(this.cacheSuggestions[ci]);
 			return;
@@ -602,11 +805,15 @@ export class ComposeStore {
 		if (gi < this.galResults.length) this.pickContact(this.galResults[gi]);
 	}
 
+	#appendRecipientTo(target: 'to' | 'cc' | 'bcc' | 'replyTo', display: string) {
+		if (target === 'to') this.to = this.to ? this.to + ', ' + display : display;
+		else if (target === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
+		else if (target === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
+		else if (target === 'replyTo') this.replyTo = display;
+	}
+
 	appendRecipient(display: string) {
-		if (this.galTarget === 'to') this.to = this.to ? this.to + ', ' + display : display;
-		else if (this.galTarget === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
-		else if (this.galTarget === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
-		else if (this.galTarget === 'replyTo') this.replyTo = display;
+		this.#appendRecipientTo(this.galTarget, display);
 	}
 
 	// A person picked from an @-mention in the body always goes to To. Force
@@ -620,23 +827,38 @@ export class ComposeStore {
 	}
 
 	pickCacheSuggestion(s: RecipientSuggestion) {
+		const norm = s.email.toLowerCase().trim();
+		if (requiresDirectoryValidation(s, this.#localOrgDomains()) && !this.#isValidatedDirectoryEmail(norm)) {
+			return;
+		}
+		const target = this.galTarget;
+		const source = this.cacheSuggestionSource(s);
+		const visibility = source === 'directory' ? 'org' : 'local';
 		const display = s.name ? `${s.name} <${s.email}>` : s.email;
-		if (this.galTarget === 'replyTo') this.replyTo = s.email;
-		else this.appendRecipient(display);
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		if (target === 'replyTo') this.replyTo = s.email;
+		else this.#appendRecipientTo(target, display);
+		const recordedSource = this.#isValidatedDirectoryEmail(s.email) ? 'directory' : s.source;
+		this.#recordRecipientSource(norm, recordedSource);
+		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: s.name || s.email, source, visibility });
+		this.#dismissGalDropdown();
 	}
 
 	// "Send to group" (Outlook behavior): expand the group and append every member.
 	async pickGroup(g: ContactGroup) {
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		const target = this.galTarget;
+		const owner = this.#ownerToken;
+		this.#dismissGalDropdown();
 		try {
 			const recipients = await expandGroup(g.id);
+			if (this.#closed || owner !== this.#ownerToken) return;
 			for (const r of recipients) {
-				this.appendRecipient(r.name ? `${r.name} <${r.email}>` : r.email);
+				const norm = r.email.toLowerCase().trim();
+				this.#recipientMeta.set(this.#metaKey(target, norm), {
+					displayName: r.name || r.email,
+					source: 'group',
+					visibility: 'members'
+				});
+				this.#appendRecipientTo(target, r.name ? `${r.name} <${r.email}>` : r.email);
 			}
 		} catch {
 			// Expansion failed — leave the field untouched rather than inserting a bad token.
@@ -674,17 +896,37 @@ export class ComposeStore {
 		}
 	}
 
+	pickPersonalContact(c: ContactCard) {
+		this.#pickCard(c, 'local', 'local');
+	}
+
 	pickContact(c: ContactCard) {
-		const addr = c.email || c.emails?.[0]?.address || '';
+		const source = c.source === 'local' ? 'local' : 'directory';
+		const visibility =
+			c.visibility === 'local' || c.visibility === 'org'
+				? c.visibility
+				: source === 'directory'
+					? 'org'
+					: 'local';
+		if (source === 'directory') {
+			const addr = this.contactPrimaryEmail(c);
+			if (!addr || !this.#isValidatedDirectoryEmail(addr)) return;
+		}
+		this.#pickCard(c, source, visibility);
+	}
+
+	#pickCard(c: ContactCard, source: 'local' | 'directory', visibility: 'local' | 'org') {
+		const addr = this.contactPrimaryEmail(c);
 		if (!addr) return;
-		const display = c.displayName ? `${c.displayName} <${addr}>` : addr;
-		if (this.galTarget === 'to') this.to = this.to ? this.to + ', ' + display : display;
-		if (this.galTarget === 'cc') this.cc = this.cc ? this.cc + ', ' + display : display;
-		if (this.galTarget === 'bcc') this.bcc = this.bcc ? this.bcc + ', ' + display : display;
-		if (this.galTarget === 'replyTo') this.replyTo = addr;
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		const target = this.galTarget;
+		const name = this.#contactDisplayName(c);
+		const display = name ? `${name} <${addr}>` : addr;
+		if (target === 'replyTo') this.replyTo = addr;
+		else this.#appendRecipientTo(target, display);
+		const norm = addr.toLowerCase().trim();
+		this.#recordRecipientSource(norm, source);
+		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: name || addr, source, visibility });
+		this.#dismissGalDropdown();
 	}
 
 	async fetchMailTips() {
@@ -976,7 +1218,26 @@ export class ComposeStore {
 		this.sharedDraftConflict = false;
 		this.sharedAccountId = null;
 		this.draftSaveError = false;
+		if (this.#galTimer) {
+			clearTimeout(this.#galTimer);
+			this.#galTimer = null;
+		}
 		this.galError = false;
+		this.personalError = false;
+		this.galShow = false;
+		this.galQuery = '';
+		this.galActive = -1;
+		this.galResults = [];
+		this.personalResults = [];
+		this.cacheSuggestions = [];
+		this.groupSuggestions = [];
+		this.galValidated = false;
+		this.#galSeq += 1;
+		this.#ownerToken += 1;
+		this.#validatedDirectoryEmails.clear();
+		this.#observedOrgDomains.clear();
+		this.#recipientSources.clear();
+		this.#recipientMeta.clear();
 		this.batchDone = 0;
 		this.batchTotal = 0;
 	}
