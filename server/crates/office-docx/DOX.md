@@ -275,6 +275,124 @@ section, page number, total-pages field and paragraph mapping. Geometry/
 configuration errors are structured `LayoutError` variants; malformed font
 metric text is `FontTableError`.
 
+## Dual-author review slice (B04 / #1025)
+
+`setjoin_office_docx::review` is a separate pure, deterministic model for
+dual-author Word review: it is **not** wired into `Document` (whose B01 package
+parser still marks comments and tracked changes read-only), the server, Drive
+or any runtime.
+
+- Threaded comments carry immutable `(author, timestamp_utc, id)` attribution,
+  multiline bodies, root-anchored text ranges, replies (which inherit the
+  thread anchor and resolved state), thread-wide resolve/reopen, and subtree
+  deletion. Comment range markers survive accept/reject; sibling comments are
+  never dropped, and a range whose text is removed collapses to an empty
+  anchor.
+- Comment threading and resolved state use the standard MS-DOCX extension
+  representation instead of auxiliary attributes on `w:comment`. Each
+  `w:comment`'s final `<w:p>` carries `w14:paraId`
+  (`http://schemas.microsoft.com/office/word/2010/wordml`), and a separate
+  `<w15:commentsEx>` fragment (`word/commentsExtended.xml` equivalent,
+  namespace `http://schemas.microsoft.com/office/word/2012/wordml`) carries
+  `<w15:commentEx w15:paraId="..." [w15:paraIdParent="..."] [w15:done="1"|"0"]/>`
+  (`w15:done` defaults to `0`). ParaIds are non-zero 31-bit values in
+  `0x00000001..=0x7FFFFFFF` assigned sequentially in sorted comment-id order,
+  decoupled from the raw `w:comment/@w:id`; ids `0` and above `0x7FFFFFFF`
+  round-trip, and serialization fails closed only if the comment count exceeds
+  `0x7FFFFFFF`.
+  Non-standard `w:parent`/`w:resolved` attributes on `w:comment` are rejected
+  fail-closed (`ReviewError::NonStandardCommentAttribute`). Every comment
+  including threaded replies emits a `w:commentReference` run anchored after
+  its thread root's range end, and parsing requires exactly one such reference
+  per comment. Parsing rejects malformed, zero or high-bit `w14:paraId` values,
+  duplicate `paraId`s, `w15:commentEx` entries naming unknown comments,
+  dangling `w15:paraIdParent` references, and invalid `w15:done` values.
+- All four tracked-change kinds carry revision ids, author and UTC timestamp
+  attribution: insertions (`w:ins`), deletions (`w:del`), formatting changes
+  (`w:rPrChange`/`w:pPrChange`), and moves (`w:moveFrom`/`w:moveTo` with
+  paired `w:moveFromRangeStart`/`End` and `w:moveToRangeStart`/`End` range
+  markers matched by `w:name`). Revision ranges must be contiguous in one
+  paragraph and disjoint-or-nested (laminar); crossing ranges are rejected
+  atomically. Inserting strictly inside an existing revision range is allowed
+  only when every enclosing revision has the same author; the new text inherits
+  only those same-author annotations, keeping nested revisions contiguous.
+  Inserting strictly inside another author's revision is rejected atomically
+  with `ReviewError::OverlappingRevisions` and leaves the document unchanged;
+  newly inserted text is never annotated with another author's insertion or
+  deletion revisions. Cross-author nested text revisions, including a deletion
+  covering or nested with another author's pending insertion, are rejected
+  atomically so accepting or rejecting one author's change can never orphan
+  another author's pending revision.
+- Formatting changes store the current canonical inner `w:rPr`/`w:pPr`
+  property XML on the target run range or paragraph and the previous snapshot
+  in the revision. Accepting keeps the current formatting and removes the
+  `*PrChange` element; rejecting restores the previous snapshot. Run-level
+  changes require uniform properties over one contiguous run; paragraph-level
+  changes target one paragraph. Malformed `w:rPrChange`/`w:pPrChange` markup,
+  invalid snapshots, mixed properties and overlapping formatting changes fail
+  closed. Run-level formatting changes maintain a strict 1-to-1 bijection with
+  OOXML `w:rPrChange` elements: each `FormatRun` keeps its exact `w:id` with no
+  continuation splitting or merging, and cannot span `w:ins`/`w:del`, move, or
+  comment anchor boundaries (apply separate format revisions per run segment
+  instead).
+  Formatting property
+  snapshots enforce a 32-level nesting bound and a 64 KiB canonical output cap
+  (including a pre-parse input byte check) instead of recursing or amplifying
+  memory without bound; run properties are shared across character tokens and
+  document fragments enforce a cumulative inline character token cap plus a
+  cumulative weighted revision-membership entry cap checked before cloning
+  revision sets or emitting tokens.
+- Move revisions preserve source and destination ranges and moved text, with
+  distinct deterministic OOXML annotation ids for the paired `w:moveFrom` /
+  `w:moveTo` elements and their range markers. Accepting keeps the destination
+  and removes the source (relocating wholly-contained comment anchors,
+  including strictly interior collapsed anchors, to the destination);
+  rejecting keeps the source and removes the
+  destination. `w:moveFrom` uses `w:t` per ECMA-376 (never `w:delText`, which
+  belongs only to `w:del`). Unpaired or mismatched move ranges, duplicate move
+  range ids,
+  duplicate revision ids, attribution mismatches and source/destination text
+  mismatches fail closed (`ReviewError::UnpairedMoveRange`,
+  `DuplicateMoveRangeId`, `MoveAttributionMismatch`, `MoveTextMismatch`).
+  Moving content to a destination position adjacent to a comment range start
+  places the moved text before that comment marker, keeping unrelated comment
+  anchors stable. Ordinary runs, `w:ins`/`w:del` and stray content between
+  move range markers outside `w:moveFrom`/`w:moveTo` fail closed as
+  `ReviewError::MalformedDocument`.
+- Accept/reject work per revision, per author, and for all revisions,
+  producing clean final text with no orphaned revision metadata or markers.
+  Author isolation is strict: rejecting author A's revision preserves author
+  B's disjoint revisions. A nested revision whose entire text disappears is
+  removed transparently and reported in `ApplyOutcome::cascade_removed`;
+  cross-author nested text revisions are rejected so cascades cannot discard
+  another author's pending decision.
+- `to_ooxml_fragments` / `from_ooxml_fragments` serialize and strictly parse
+  canonical `<w:body>`, `<w:comments>` and `<w15:commentsEx>` fragments with
+  escaped text and attributes; `from_ooxml_with_extended` accepts the third
+  fragment explicitly and `from_ooxml` parses without `w15:commentsEx`.
+  Parsing rejects malformed XML/DTD, unknown elements/attributes, duplicate
+  ids, empty revisions, missing/duplicate/misplaced comment ranges or
+  references, reply range markers, unknown parents/cycles, and
+  `w:ins`/`w:del` nesting deeper than 64 levels instead of silently dropping
+  revisions; serialization enforces the same 64-level nesting bound.
+
+`src/review/tests.rs` and `tests/review_b04.rs` cover validation, nested and
+crossing revisions, cross-author nested-insertion rejection, revision nesting
+depth bounds, comment/golden fragment escaping, malformed fragment rejection, a
+two-author contract-review relay, a fixed-seed mixed-operation round-trip
+sequence, `w15:commentsEx` threading/resolved round trips and fail-closed
+`w:parent`/`w:resolved`/paraId rejections, formatting-change
+round-trip/accept/reject and malformed snapshot rejection, and move
+round-trip/accept/reject plus unpaired-range and duplicate-id rejection.
+Regression coverage pins per-segment 1-to-1 `w:rPrChange` round trips,
+31-bit `w14:paraId` round trips for comment ids `0` and `u32::MAX`, property
+nesting/size caps, shared large run properties, the document token cap, linear
+chained-reply parse/serialize, weighted revision-membership amplification
+rejection, `w:moveFrom` `w:t` text, and threaded reply
+`w:commentReference` round trips.
+Native Microsoft Word LTSC 2024 reopen/rendering comparison of these review
+fragments and runtime/UI wiring remain **NOT** covered or verified.
+
 ## Mail merge slice (B09 / #1026, Refs only)
 
 `src/mail_merge/` is a pure-library CSV/XLSX data-table, mapping and
@@ -466,12 +584,14 @@ and encoding labels.
   `RunStyle` subset and drops unexposed raw properties; use `RunFormat::Keep`
   for lossless reuse of an existing run's raw `w:rPr`. Style references are not
   resolved against `word/styles.xml`.
-- No tracked-change creation or acceptance, fields, lists, page breaks, section
-  editing, or non-body parts in the B01 package slice
-  (headers/footers/comments/footnotes/tables remain read-only). The B02
-  layout model supports explicit paragraph `page_break_before`, sections,
-  headers/footers and page fields only in its own pure layout inputs, not as
-  DOCX package edits or saved WordprocessingML fields.
+- The B01 `Document` package parser still treats comments and tracked changes
+  (including formatting and move revisions) as read-only; only the separate
+  pure `review` model creates and accepts them. Fields, lists, page breaks,
+  section editing, and non-body parts (headers/footers/comments/footnotes/
+  tables) remain read-only in `Document`. The B02 layout model supports
+  explicit paragraph `page_break_before`, sections, headers/footers and page
+  fields only in its own pure layout inputs, not as DOCX package edits or saved
+  WordprocessingML fields.
 - No runtime/HTTP/Drive/version/conflict-copy/auth/tenant/migration/toggle/
   deployment wiring; no production data, real documents, credentials or logs.
 - No claim that a saved copy opens in Word without repair; only the synthetic
