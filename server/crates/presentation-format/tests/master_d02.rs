@@ -4566,3 +4566,177 @@ fn reapply_layout_to_title_only_unbinds_orphaned_body_losslessly() {
     assert_eq!(body.geometry, fixture::LOCAL_BODY);
     assert_eq!(body.geometry_source, ResolutionSource::SlideElement);
 }
+
+#[test]
+fn layout_duplicate_raw_placeholder_idx_is_rejected_fail_closed() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let content_chrome = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"body\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "</p:spTree>",
+            &format!(
+                "{}</p:spTree>",
+                extra_placeholder_shape(
+                    5,
+                    "Layout Date",
+                    "<p:ph type=\"dt\" idx=\"2\"/>",
+                    Some(geometry(10, 20, 30, 40)),
+                )
+            ),
+            1,
+        );
+    assert!(content_chrome.contains("<p:ph type=\"body\" idx=\"2\"/>"));
+    assert!(content_chrome.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+
+    let chrome_chrome = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}</p:spTree>",
+            extra_placeholder_shape(
+                5,
+                "Layout Date",
+                "<p:ph type=\"dt\" idx=\"10\"/>",
+                Some(geometry(10, 20, 30, 40)),
+            ),
+            extra_placeholder_shape(
+                6,
+                "Layout Footer",
+                "<p:ph type=\"ftr\" idx=\"10\"/>",
+                Some(geometry(11, 22, 33, 44)),
+            )
+        ),
+        1,
+    );
+    assert!(chrome_chrome.contains("<p:ph type=\"dt\" idx=\"10\"/>"));
+    assert!(chrome_chrome.contains("<p:ph type=\"ftr\" idx=\"10\"/>"));
+
+    for (label, layout) in [
+        ("content+chrome", content_chrome),
+        ("chrome+chrome", chrome_chrome),
+    ] {
+        let bytes = fixture::with_part(&base, fixture::LAYOUT1_PART, &layout);
+        let mut document = editable_document(bytes);
+        let error = document
+            .inheritance_engine()
+            .expect_err("duplicate layout raw idx must fail extraction");
+        assert!(
+            matches!(error, EditError::InvalidEdit(_)),
+            "expected InvalidEdit for {label}, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("duplicate placeholder"),
+            "error must report duplicate placeholder for {label}: {error}"
+        );
+
+        let before = document.snapshot();
+        let error = document
+            .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+            .expect_err("duplicate layout raw idx must fail reapply_layout");
+        assert!(
+            matches!(error, EditError::InvalidEdit(_)),
+            "expected InvalidEdit from reapply_layout for {label}, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("duplicate placeholder"),
+            "reapply error must report duplicate placeholder for {label}: {error}"
+        );
+        assert_eq!(
+            document.snapshot(),
+            before,
+            "a refused reapply must commit nothing for {label}"
+        );
+        let saved = document.to_bytes().expect("save after refused reapply");
+        assert_eq!(
+            fixture::read_part(&saved, fixture::LAYOUT1_PART),
+            layout,
+            "layout must stay byte-identical for {label}"
+        );
+        assert_eq!(
+            fixture::read_part(&saved, fixture::SLIDE_PART),
+            fixture::read_part(&base, fixture::SLIDE_PART),
+            "slide must stay byte-identical for {label}"
+        );
+        assert_eq!(
+            fixture::read_part(&saved, fixture::SLIDE_RELS_PART),
+            fixture::read_part(&base, fixture::SLIDE_RELS_PART),
+            "slide relationships must stay byte-identical for {label}"
+        );
+    }
+}
+
+#[test]
+fn reapply_layout_materializes_geometry_into_rotation_only_xfrm() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let layout = remove_shape_markup(
+        &remove_shape_markup(
+            &fixture::read_part(&base, fixture::LAYOUT2_PART),
+            "name=\"Layout Body\"",
+        ),
+        "name=\"Layout Subtitle\"",
+    );
+    assert!(layout.contains("<p:ph type=\"title\"/>"));
+    assert!(!layout.contains("<p:ph type=\"body\""));
+    assert!(!layout.contains("<p:ph type=\"subTitle\""));
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<a:xfrm><a:off x=\"999\" y=\"888\"/><a:ext cx=\"777\" cy=\"666\"/></a:xfrm>",
+        "<a:xfrm rot=\"5400000\"/>",
+        1,
+    );
+    assert!(slide.contains("<a:xfrm rot=\"5400000\"/>"));
+    assert!(!slide.contains("x=\"999\""));
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT2_PART, &layout),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply title-only layout materializes missing xfrm geometry");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 2);
+    assert_eq!(snapshot.slides[0].shapes[1].placeholder, None);
+    assert_eq!(snapshot.slides[0].shapes[1].paragraphs[0].text, "Body 文本");
+    let saved = document
+        .to_bytes()
+        .expect("save rotation-only xfrm reapply");
+    let saved_slide = fixture::read_part(&saved, fixture::SLIDE_PART);
+    assert!(
+        saved_slide.contains(
+            "<a:xfrm rot=\"5400000\"><a:off x=\"200\" y=\"450\"/><a:ext cx=\"900\" cy=\"580\"/></a:xfrm>"
+        ),
+        "missing off/ext must be materialized inside existing xfrm preserving rot: {saved_slide}"
+    );
+    assert_eq!(saved_slide.matches("<p:ph").count(), 1);
+    let reopened = editable_document(saved);
+    let engine = reopened
+        .inheritance_engine()
+        .expect("reopened rotation-only xfrm slide extracts cleanly");
+    let body = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("unbound rotation-only body resolves after reopen");
+    assert_eq!(body.placeholder, None);
+    assert_eq!(body.geometry, fixture::LAYOUT1_BODY);
+    assert_eq!(body.geometry_source, ResolutionSource::SlideElement);
+    let catalog = FontCatalog::new()
+        .with_family("Aptos")
+        .with_family("Microsoft YaHei");
+    let text_layout = engine
+        .layout_element(
+            SlideId(fixture::SLIDE_ID),
+            ObjectId(3),
+            "Body 文本",
+            &catalog,
+        )
+        .expect("rotation-only unbound body lays out after reopen");
+    assert_eq!(text_layout.box_width_emu, 900);
+    assert_eq!(text_layout.box_height_emu, 580);
+}

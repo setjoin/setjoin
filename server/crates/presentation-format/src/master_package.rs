@@ -804,6 +804,9 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
     // at 10..12), and master chrome ids are re-keyed in memory when they
     // collide with layout content ids. Nothing is rewritten in the package
     // parts.
+    for layout_draft in &layout_drafts {
+        ensure_unique_layout_placeholder_ids(layout_draft)?;
+    }
     for draft in &mut master_drafts {
         let original = draft.master.placeholders.clone();
         let mut original_ids = BTreeSet::new();
@@ -1111,6 +1114,35 @@ fn allocate_placeholder_id(
     }
 }
 
+fn ensure_unique_layout_placeholder_ids(layout: &SlideLayout) -> Result<(), EditError> {
+    let mut seen = BTreeSet::new();
+    for placeholder in &layout.placeholders {
+        if !seen.insert(placeholder.id.0) {
+            return Err(invalid_edit(format!(
+                "layout {} defines duplicate placeholder id {}",
+                layout.id, placeholder.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_unique_raw_layout_placeholder_ids(
+    layout_part: &str,
+    placeholders: &[ParsedPlaceholderShape],
+) -> Result<(), EditError> {
+    let mut seen = BTreeSet::new();
+    for placeholder in placeholders {
+        if !seen.insert(placeholder.idx) {
+            return Err(invalid_edit(format!(
+                "layout {layout_part} defines duplicate placeholder id {}",
+                PlaceholderId(placeholder.idx)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn escape_family(family: &str) -> Result<String, EditError> {
     validate_font_family(family).map_err(invalid_edit)?;
     Ok(xml_escape_attr(family))
@@ -1409,8 +1441,23 @@ fn ensure_slide_shape_geometry(
         .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} not found")))?;
     let xfrm = xfrm_markup(geometry);
     if let Some(sp_pr) = child(shape, PM_NS, "spPr") {
-        if child(sp_pr, A_NS, "xfrm").is_some() {
-            return Ok(slide_xml.to_owned());
+        if let Some(existing_xfrm) = child(sp_pr, A_NS, "xfrm") {
+            let off = child(existing_xfrm, A_NS, "off");
+            let ext = child(existing_xfrm, A_NS, "ext");
+            if off.is_some() && ext.is_some() {
+                return Ok(slide_xml.to_owned());
+            }
+            let xfrm_range = existing_xfrm.range();
+            let inner = complete_xfrm_inner(
+                slide_part,
+                slide_xml,
+                xfrm_range.clone(),
+                off.map(|node| node.range()),
+                ext.map(|node| node.range()),
+                geometry,
+            )?;
+            return replace_element_inner(slide_xml, xfrm_range, &inner)
+                .ok_or_else(|| invalid_edit(format!("{slide_part}: could not complete a:xfrm")));
         }
         let range = sp_pr.range();
         let raw = slide_xml
@@ -1445,6 +1492,68 @@ fn ensure_slide_shape_geometry(
         &format!("<p:spPr>{xfrm}</p:spPr>"),
     )
     .ok_or_else(|| invalid_edit(format!("{slide_part}: could not insert p:spPr")))
+}
+
+fn complete_xfrm_inner(
+    slide_part: &str,
+    slide_xml: &str,
+    xfrm_range: std::ops::Range<usize>,
+    off_range: Option<std::ops::Range<usize>>,
+    ext_range: Option<std::ops::Range<usize>>,
+    geometry: Geometry,
+) -> Result<String, EditError> {
+    let raw = slide_xml
+        .get(xfrm_range.clone())
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm")))?;
+    let open_end = crate::ooxml::find_unquoted_gt(raw)
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm start tag")))?;
+    let self_closing = raw
+        .get(..open_end)
+        .is_some_and(|open| open.trim_end().ends_with('/'));
+    let existing_inner = if self_closing {
+        ""
+    } else {
+        let close = raw
+            .rfind("</")
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm element")))?;
+        raw.get(open_end + 1..close)
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm range")))?
+    };
+    let off_markup = format!("<a:off x=\"{}\" y=\"{}\"/>", geometry.x, geometry.y);
+    let ext_markup = format!(
+        "<a:ext cx=\"{}\" cy=\"{}\"/>",
+        geometry.width, geometry.height
+    );
+    let inner_start = xfrm_range
+        .start
+        .checked_add(open_end)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm range")))?;
+    let splice_inner = |at: usize, markup: &str| -> Result<String, EditError> {
+        let before = existing_inner
+            .get(..at)
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm child range")))?;
+        let after = existing_inner
+            .get(at..)
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed a:xfrm child range")))?;
+        Ok(format!("{before}{markup}{after}"))
+    };
+    match (off_range, ext_range) {
+        (None, None) => Ok(format!("{off_markup}{ext_markup}{existing_inner}")),
+        (None, Some(ext)) => {
+            let at = ext.start.checked_sub(inner_start).ok_or_else(|| {
+                invalid_edit(format!("{slide_part}: malformed a:xfrm child range"))
+            })?;
+            splice_inner(at, &off_markup)
+        }
+        (Some(off), None) => {
+            let at = off.end.checked_sub(inner_start).ok_or_else(|| {
+                invalid_edit(format!("{slide_part}: malformed a:xfrm child range"))
+            })?;
+            splice_inner(at, &ext_markup)
+        }
+        (Some(_), Some(_)) => Ok(existing_inner.to_owned()),
+    }
 }
 
 fn unbind_shape_placeholder(
@@ -1558,6 +1667,8 @@ pub(crate) fn reapply_layout(
         )));
     }
     let layout_xml = require_part_root(entries, target_layout_part, PM_NS, "sldLayout")?;
+    let raw_layout_placeholders = parse_placeholder_shapes(&layout_xml, target_layout_part)?;
+    ensure_unique_raw_layout_placeholder_ids(target_layout_part, &raw_layout_placeholders)?;
     let seeds = slide::layout_text_placeholders(&layout_xml)
         .map_err(|reason| invalid_edit(format!("{target_layout_part}: {}", reason.detail)))?;
     let layout_chrome_seeds: Vec<(PlaceholderKind, u32)> = seeds
@@ -1747,7 +1858,23 @@ pub(crate) fn reapply_layout(
     if let Some(updated_rels) = updated_rels {
         candidate.insert(rels_part, updated_rels.into_bytes());
     }
-    extract_engine(&candidate)?;
+    let engine = extract_engine(&candidate)?;
+    let extracted_slide = engine.slide(slide.id).ok_or_else(|| {
+        invalid_edit(format!(
+            "{}: reapplied slide is missing from extracted package",
+            slide.part
+        ))
+    })?;
+    for element in &extracted_slide.elements {
+        engine
+            .resolve_element(slide.id, element.id)
+            .map_err(|diagnostic| {
+                invalid_edit(format!(
+                    "{}: element {} does not resolve after reapply: {}",
+                    slide.part, element.id, diagnostic
+                ))
+            })?;
+    }
     *entries = candidate;
     Ok(true)
 }
