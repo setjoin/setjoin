@@ -70,18 +70,38 @@
 //! outside this slice. Tables, images/drawings, headers/footers,
 //! footnotes/endnotes, comments, hyperlinks, fields, content controls,
 //! bookmarks, lists/numbering, tracked revisions, text boxes, equations,
-//! embedded objects, macros, custom XML, pagination/layout, font shaping,
-//! print and spreadsheet/presentation formats open read-only where they
-//! appear. This crate does **not** claim native Microsoft Word / Office LTSC
-//! 2024 reopen or rendering qualification; that real-machine comparison
-//! remains unverified and requires separately approved isolation. No runtime
-//! or Drive version integration is wired here.
+//! embedded objects, macros, custom XML, pagination/layout elements, font
+//! shaping, print and spreadsheet/presentation formats open read-only where
+//! they appear in the DOCX package subset. The separate layout engine below
+//! does not change that package contract. This crate does **not** claim native
+//! Microsoft Word / Office LTSC 2024 reopen or rendering qualification; that
+//! real-machine comparison remains unverified and requires separately approved
+//! isolation. No runtime or Drive version integration is wired here.
+//!
+//! # B02 deterministic pagination layout engine
+//!
+//! The [`pagination`] module adds a separate, pure fixed-font layout engine
+//! (issue `#1024`, unblocking Word layout work). It accepts an explicit
+//! [`pagination::LayoutDocument`] built from editable body paragraphs
+//! ([`pagination::LayoutDocument::from_document`]) or authored directly, plus a
+//! caller-supplied [`pagination::FontMetricsTable`]. It implements CJK/Latin
+//! mixed line breaking with Kinsoku shori, line/paragraph spacing, indents,
+//! widow/orphan control, keep-with-next/keep-lines-together, multi-section
+//! page size/orientation/margins, distinct first/even/odd headers and footers,
+//! and continuous or section-restarted page numbering with dynamic page/total
+//! fields. Requested font families absent from the metric table emit a
+//! structured [`pagination::MissingFont`] diagnostic and use an explicit
+//! fallback; pagination never inserts a manual page break instead. This module
+//! is not wired into runtime services and does not change the B01 package
+//! edit/read-only contract (header/footer parts, section-break paragraphs and
+//! manual page breaks in DOCX remain read-only for edits).
 
 #![forbid(unsafe_code)]
 
 mod error;
 mod model;
 mod package;
+pub mod pagination;
 pub mod review;
 mod save;
 mod wordml;

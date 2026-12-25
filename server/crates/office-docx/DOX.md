@@ -1,4 +1,4 @@
-# Office DOCX narrow slice (#993, B01)
+# Office DOCX slice (#993 B01, #1024 B02 pagination)
 
 `crates/office-docx` (`setjoin-office-docx`) is the first pure, independently
 testable slice of the native Office engine direction in accepted ADR-043
@@ -8,6 +8,12 @@ control plane, a feature toggle, or any runtime. It depends only on ZIP/XML/
 compression primitives (`zip`, `flate2`, `roxmltree`); there is no
 authentication, database, migration, network, or filesystem authority beyond
 Save As to an explicit new path.
+
+The crate has two pure layers: the B01 DOCX package/body slice below, and the
+separate B02 deterministic fixed-font pagination layout engine
+[`pagination`](#b02-deterministic-cjklatin-pagination-engine-1024). B02 does
+not change B01's package edit/read-only contract and is not wired into any
+runtime surface.
 
 ## Contract
 
@@ -140,6 +146,135 @@ forged declared size cannot expand past the budget; metadata buffers are
 dropped as soon as their XML is inspected. A rebuilt package must also fit the
 package limit.
 
+## B02 deterministic CJK/Latin pagination engine (#1024)
+
+`setjoin_office_docx::pagination` is a pure, deterministic, fixed-font layout
+engine for Word-family auto-pagination. It is **not** wired into any server
+binary, route, Drive flow, feature toggle or deployment, and does not parse or
+write DOCX pagination markup: B01 header/footer parts, section-break paragraphs
+and manual page breaks still open read-only for package edits. `LayoutDocument`
+is built from editable B01 body paragraphs with `from_document` (which
+preserves exposed run formatting and parses the allowlisted `w:pPr` properties
+`spacing`, `ind`, `keepNext`, `keepLines`, `widowControl`, `pageBreakBefore`,
+`jc`, `kinsoku` without changing raw XML preservation) or authored directly.
+Read-only B01 documents are refused with `LayoutError::ReadOnlyDocument`.
+
+**Font metrics.** `FontMetricsTable` maps exact family names to `FontMetrics`
+(design units per em, ascent, descent, line gap, default advance, explicit
+glyph advances), ordered in a `BTreeMap`. `FontMetricsTable::synthetic` loads
+`SYNTHETIC_LATIN_FONT` (proportional synthetic metrics) and
+`SYNTHETIC_CJK_FONT` (fixed full-width 1 em metrics); `FontMetricsTable::parse`
+loads a line-based deterministic metric table (`font <family> units <u32>
+ascent <u32> descent <u32> gap <u32> default <u32>` in any key order, plus
+`glyph <family> U+HEX <advance>`; malformed directives fail with a 1-based
+line number). Conversion to twips is deterministic integer ceiling arithmetic
+`ceil(font_units * size_half_points * 10 / units_per_em)`, clamped to `i32`
+for extreme generated input; zero `units_per_em` is normalized in `new` and
+rejected by `parse`. `LayoutConfig` supplies default font size, default
+Latin/East Asian requested families, optional fallback family and default tab
+stop; defaults use the synthetic families at 10.5 pt and zero diagnostics with
+`FontMetricsTable::synthetic`.
+
+**Line breaking and Kinsoku.** Wide CJK/full-width characters may break
+between characters; Latin/other words break at spaces and after explicit
+`-`/`U+2010`/`U+2013`/`/`; words wider than a line break at character
+boundaries and a single oversized glyph always advances. Kinsoku shori is
+enabled per paragraph (`kinsoku: bool`, default true) and exposed as
+`kinsoku_forbids_line_start` (no leading closing punctuation/brackets such as
+`。、，」）！？〉,.;:?!)]}`) and `kinsoku_forbids_line_end` (no trailing opening
+punctuation/brackets such as `（「《【“([{` plus full-width currency prefixes
+`＄￥`). Kinsoku line-start/line-end and ASCII closing/opening rules also apply
+immediately after a space so a break at a space never starts the next line with
+forbidden punctuation or strands opening punctuation at the line end. Trailing
+spaces hang outside measured line width; leading spaces count once content
+follows. `\n` forces a
+soft line break, `\t` advances by `LayoutConfig::default_tab_stop_twips`, and
+`\r` is ordinary text unless normalized by the caller. Alignment shifts line
+`x` (center/right) without expanding justified spaces.
+
+**Paragraph layout.** `LayoutParagraph` carries runs (`LayoutRun`), spacing
+before/after (negative rejected), left/right/first-line indents (hanging first
+line allowed; non-positive line width is `InvalidParagraph`), `LineSpacing`
+(`Percent` > 0, `AtLeastTwips` >= 0, `ExactTwips` > 0), `Alignment`,
+`keep_with_next`, `keep_lines_together`, `widow_orphan_control` (default true),
+`page_break_before` and `kinsoku`. Natural line height is the maximum scaled
+ascent+descent+gap over the line's glyphs; empty/hard-broken lines use the
+configured default Latin line metrics, including `LayoutConfig::fallback_font`
+when the default Latin family is absent from the table. Spacing before a
+paragraph is suppressed at page top and spacing after is dropped at page
+bottom; between two paragraphs on one page both previous after and current
+before apply.
+
+**Pagination invariants.** Break opportunities are legal unless: an internal
+break violates `keep_lines_together`; an internal break violates widow/orphan
+control (each page fragment keeps at least two lines and the remaining
+paragraph stays splittable across later pages without single-line fragments, so
+paragraphs of three or fewer lines stay together unless taller than a page); or
+a boundary break exits a paragraph whose `keep_with_next` is set. Explicit
+`page_break_before` forces a new page with `PageStartCause::PageBreakBefore`
+when not already at page top. Greedy page filling chooses the latest legal
+break that fits the body height; if no legal break exists on an otherwise
+empty page (for example a keep-with-next chain or kept paragraph taller than a
+page), the engine places as many fitting lines as possible (at least one) so
+pagination always terminates deterministically. Each section starts a new
+page (`SectionBreak` after the first) and occupies at least one page even when
+it has no paragraphs. `Layout` exposes `pages` (`PageLayout` with geometry,
+start cause, placed lines, rendered header/footer), `paragraphs`
+(`ParagraphPlacement` first/last page index and line count), `diagnostics`,
+and `page_count`/`paragraph_first_page`/`paragraph_page_range`/
+`lines_for_paragraph`/`missing_fonts`/`has_missing_fonts`/`text_by_page`.
+
+**Sections, orientation, margins, headers/footers.** `Section` holds
+`PaperSize` (`A4`, `Letter`, `Custom`), `Orientation` (`Portrait` resolves
+short x long twips, `Landscape` long x short), `Margins`, header/footer
+distances and reserved heights, `different_first_page`, `different_odd_even`,
+`HeaderFooterBinding { odd, even, first }`, and `PageNumbering`
+(`PageNumberStart::Continue` or `StartAt(n)` with zero rejected). Reserved
+header/footer heights shrink the body rectangle:
+`body_top = max(top_margin, header_distance + header_height)` and
+`body_bottom = min(page_height - bottom_margin, page_height - footer_distance -
+footer_height)`; non-positive body width/height is `InvalidSection`.
+`HeaderFooterContent` is ordered `HeaderFooterSegment::Text` and
+`PageField` (`PageNumber`, `TotalPages`, `SectionPageNumber`, `SectionPages`),
+rendered after final pagination. Selection uses `First` for the first page of
+a section when `different_first_page`, and `Even` for an even displayed page
+when `different_odd_even`. When the enabled distinct binding is absent, that
+first/even page intentionally renders blank (`None`) rather than falling back
+to `Odd`; the odd binding is the fallback only when the corresponding distinct
+flag is off. `HeaderFooterLayout` records the selected variant, rendered text and
+box `Rect`; `PageLayout` records physical dimensions, orientation, margins,
+body rect and header/footer boxes. Continuous numbering starts at the previous
+section's last displayed number plus one; restarted numbering starts at the
+configured value; section-relative page numbers are always one-based within
+the section.
+
+**Missing fonts and no manual page breaks.** Font selection uses the
+`eastAsia` slot (or `default_east_asian_font`) for wide CJK characters and
+`ascii`, then `hAnsi`, then `default_latin_font` for other characters. A
+requested family absent from the table emits one structured
+`LayoutDiagnostic::MissingFont(MissingFont { paragraph_index, run_index, slot,
+family, fallback })` per `(paragraph, run, slot, family)` in deterministic
+encounter order and measures that reference with `LayoutConfig::fallback_font`
+when present in the table, else built-in synthetic Latin/CJK metrics labeled
+`BUILTIN_FALLBACK_LABEL`. The engine **never** substitutes a synthesized
+manual page break for a missing font; tests compare a missing-font document
+against an identical reference document using the fallback metrics directly
+and require identical pages, lines and paragraph mappings with only
+diagnostics differing.
+
+**Determinism and edits.** Layout uses only integer twips arithmetic,
+`BTreeMap`/`BTreeSet` ordering, and full recomputation from the document
+model. Same document + same metric table + same section geometry yields
+identical page count, line breaks, paragraph-to-page mappings and rendered
+header/footer fields. `LayoutDocument::append_paragraph`,
+`append_paragraph_in_section`, `insert_paragraph`,
+`insert_paragraph_in_section` and `delete_paragraph` maintain nondecreasing
+section assignment (out-of-order assignment is `DocumentEditError::SectionOrder`
+and failed edits are atomic); calling `layout` after any edit reflows every
+section, page number, total-pages field and paragraph mapping. Geometry/
+configuration errors are structured `LayoutError` variants; malformed font
+metric text is `FontTableError`.
+
 ## Dual-author review slice (B04 / #1025)
 
 `setjoin_office_docx::review` is a separate pure, deterministic model for
@@ -210,7 +345,9 @@ or any runtime.
 - Move revisions preserve source and destination ranges and moved text, with
   distinct deterministic OOXML annotation ids for the paired `w:moveFrom` /
   `w:moveTo` elements and their range markers. Accepting keeps the destination
-  and removes the source; rejecting keeps the source and removes the
+  and removes the source (relocating wholly-contained comment anchors,
+  including strictly interior collapsed anchors, to the destination);
+  rejecting keeps the source and removes the
   destination. `w:moveFrom` uses `w:t` per ECMA-376 (never `w:delText`, which
   belongs only to `w:del`). Unpaired or mismatched move ranges, duplicate move
   range ids,
@@ -247,7 +384,7 @@ sequence, `w15:commentsEx` threading/resolved round trips and fail-closed
 `w:parent`/`w:resolved`/paraId rejections, formatting-change
 round-trip/accept/reject and malformed snapshot rejection, and move
 round-trip/accept/reject plus unpaired-range and duplicate-id rejection.
-Regression coverage pins split `w:rPrChange` round trips with unique ids,
+Regression coverage pins per-segment 1-to-1 `w:rPrChange` round trips,
 31-bit `w14:paraId` round trips for comment ids `0` and `u32::MAX`, property
 nesting/size caps, shared large run properties, the document token cap, linear
 chained-reply parse/serialize, weighted revision-membership amplification
@@ -295,14 +432,40 @@ shared decompression budget, and `src/proptest_test.rs` holds fixed-seed,
 packages never panic on open, accepted text edits round-trip through a saved
 copy, and inserted/deleted paragraphs plus mixed-run rewrites round-trip
 through a saved copy. The proptest admission guard lists this crate.
+`tests/pagination_b02.rs` covers Kinsoku closing/opening boundary cases and
+per-paragraph disabling, CJK/Latin mixed wraps and oversized word breaks,
+line/paragraph spacing, indents and alignment geometry, widow/orphan,
+keep-lines-together and keep-with-next behavior, exact widow/orphan boundary
+splits and linear-time large `ExactTwips(1)` paragraphs, missing-font
+diagnostics and identical pagination without substituted page breaks, loaded
+metric tables,
+multi-section orientation/margin/header/footer/page-number switches with
+distinct first/even/odd bindings and body/footer geometry, header/footer
+default fallback with distinct flags off and blank absent first/even
+bindings, Kinsoku space-adjacent closing punctuation and full-width currency
+prefixes, continuous and restarted numbering reflow after paragraph
+insert/delete, B01 contract save/reopen/reflow after mixed CJK/Latin paragraph
+insertion/deletion, and deterministic repeated layout. Pagination unit tests
+in `src/pagination/*` cover metric parsing, section orientation, line breaking,
+invalid geometry/configuration, and binding selection. `src/proptest_test.rs`
+adds fixed-seed `failure_persistence: None` properties: generated mixed
+documents lay out deterministically with well-formed placements, paragraph
+insert/delete reflows back to the identical layout, and extreme font sizes or
+page-number starts never panic.
 
 ## Not covered / unverified
 
 - No native Microsoft Word / Office LTSC 2024 reopen, rendering, pagination,
   spacing, font shaping, print, revision, comment, table, header/footer, field,
   hyperlink, footnote, list, equation, image, embedded object, macro or custom
-  XML behavior. Those inputs are marked read-only; no native-machine result is
-  claimed and no original-Word check has been run.
+  XML behavior in the B01 DOCX package slice. Those inputs are marked
+  read-only; no native-machine result is claimed and no original-Word check has
+  been run. The B02 engine is a synthetic fixed-font layout candidate only: its
+  page count, line breaks, font metrics, headers/footers, section switches and
+  print range have **not** been compared against real Word LTSC 2024. B02 does
+  not parse or write DOCX header/footer parts, section-break paragraphs,
+  manual page breaks or pagination fields into a package; callers supply the
+  `LayoutDocument`/`Section` model explicitly.
 - No paragraph or run moves/reordering, no style-definition/theme/numbering
   editing, no changes to an existing paragraph's properties (only the style
   reference of an inserted paragraph), and no in-place change of an existing
@@ -315,11 +478,14 @@ through a saved copy. The proptest admission guard lists this crate.
   (including formatting and move revisions) as read-only; only the separate
   pure `review` model creates and accepts them. Fields, lists, page breaks,
   section editing, and non-body parts (headers/footers/comments/footnotes/
-  tables remain read-only in `Document`).
+  tables) remain read-only in `Document`. The B02 layout model supports
+  explicit paragraph `page_break_before`, sections, headers/footers and page
+  fields only in its own pure layout inputs, not as DOCX package edits or saved
+  WordprocessingML fields.
 - No runtime/HTTP/Drive/version/conflict-copy/auth/tenant/migration/toggle/
   deployment wiring; no production data, real documents, credentials or logs.
 - No claim that a saved copy opens in Word without repair; only the synthetic
   package/XML checks above have been run. Real-machine comparison remains a
   separately approved verification item for the owning ticket.
-- Native Microsoft Word LTSC 2024 reopen/render comparison: **NOT RUN**
-  (separately approved isolation required).
+- Native Microsoft Word LTSC 2024 reopen/render and B02 pagination comparison:
+  **NOT RUN** (separately approved isolation required).
