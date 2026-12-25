@@ -1611,10 +1611,28 @@ impl ReviewDocument {
                 });
             }
         }
-        // Relocate wholly-contained comment anchors for pending moves before
-        // stripping move-source tokens; moves are mutually disjoint per validate().
+        // Relocate and drop each move source in sorted revision-ID order so
+        // adjacent moves under one comment match accept_by_author() and
+        // sequential sorted accept_revision().
         for move_id in move_ids {
             relocate_move_comment_anchors(&mut self.paragraphs, move_id);
+            for paragraph in &mut self.paragraphs {
+                paragraph.tokens.retain(|token| match token {
+                    Token::Char { deletions, .. } => !deletions.contains(&move_id),
+                    _ => true,
+                });
+                for token in &mut paragraph.tokens {
+                    if let Token::Char {
+                        insertions,
+                        deletions,
+                        ..
+                    } = token
+                    {
+                        insertions.remove(&move_id);
+                        deletions.remove(&move_id);
+                    }
+                }
+            }
         }
         for paragraph in &mut self.paragraphs {
             paragraph.ppr_change = None;

@@ -4113,3 +4113,59 @@ fn accept_all_and_accept_by_author_agree_when_comment_spans_delete_and_move() {
         assert_eq!(accepted_all, accepted_author);
     }
 }
+
+#[test]
+fn accept_all_and_accept_by_author_agree_when_comment_spans_adjacent_moves() {
+    let mut document = ReviewDocument::from_text("abX").expect("doc");
+    document
+        .add_comment(alice(10, "2026-12-23T09:00:00Z"), "on ab", 0, 0, 2)
+        .expect("comment ab");
+    document
+        .track_move(0, 0, 1, 0, 3, alice(1, "2026-12-23T09:01:00Z"))
+        .expect("move a to end");
+    // Raw text is now "abXa"; move "b" (1..2) after the moved "a" (4).
+    document
+        .track_move(0, 1, 2, 0, 4, alice(2, "2026-12-23T09:02:00Z"))
+        .expect("move b to end");
+
+    let mut accepted_all = document.clone();
+    let all_outcome = accepted_all.accept_all();
+    assert_eq!(all_outcome.applied(), &[1, 2]);
+    assert_eq!(all_outcome.cascade_removed(), &[] as &[u32]);
+
+    let mut accepted_author = document;
+    let author_outcome = accepted_author
+        .accept_by_author(&Author::new("Alice").expect("alice"))
+        .expect("accept Alice");
+    assert_eq!(author_outcome.applied(), &[1, 2]);
+    assert_eq!(author_outcome.cascade_removed(), &[] as &[u32]);
+
+    let expected_anchor = CommentAnchor {
+        paragraph: 0,
+        start: 2,
+        end: 3,
+    };
+    assert_eq!(accepted_all.raw_text(), "Xab");
+    assert_eq!(accepted_author.raw_text(), "Xab");
+    assert_eq!(
+        accepted_all.comment_anchor(10).expect("all anchor"),
+        expected_anchor
+    );
+    assert_eq!(
+        accepted_author.comment_anchor(10).expect("author anchor"),
+        expected_anchor
+    );
+    assert_eq!(
+        accepted_all
+            .comment_anchor_text(10)
+            .expect("all anchor text"),
+        "b"
+    );
+    assert_eq!(
+        accepted_author
+            .comment_anchor_text(10)
+            .expect("author anchor text"),
+        "b"
+    );
+    assert_eq!(accepted_all, accepted_author);
+}
