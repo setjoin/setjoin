@@ -55,7 +55,7 @@ test.describe('Admin provisioning journey @admin', () => {
     );
     await page.getByRole('dialog').getByRole('button', { name: /^(save|add|create)/i }).click();
     createdDomainId = ((await (await domainAck).json()) as { id: number }).id;
-    await expect(page.getByRole('cell', { name: DOMAIN })).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('cell', { name: DOMAIN, exact: true })).toBeVisible({ timeout: 10000 });
 
     // ── User: sad path first — a policy-rejected password must surface IN the
     // dialog (role=alert), not behind it. ──

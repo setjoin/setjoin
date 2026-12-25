@@ -1778,7 +1778,7 @@
 		font-weight: var(--weight-semibold);
 		text-transform: uppercase;
 		letter-spacing: var(--tracking-caps);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin-right: var(--space-1);
 	}
 	.sj-action-buttons {

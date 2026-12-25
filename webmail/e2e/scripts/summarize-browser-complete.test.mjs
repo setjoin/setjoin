@@ -115,7 +115,7 @@ test('a passing six-phase matrix leaves the workflow budget pending', () => {
 		assert.match(summary.markdown, /matrix.*20m 00s/i);
 		assertWorkflowPending(summary.markdown);
 		assert.match(summary.markdown, /- \[x\] Zero retry-flakes across all 6 phases \(0\)/);
-		assert.match(summary.markdown, /- \[ \] >= 7 consecutive green nightly runs on `main` & human approval \(#707\)/);
+		assert.match(summary.markdown, /- \[ \] 3 consecutive green dispatches on one revision or 7 qualifying nights on `main`, then administrator review \(#707\)/);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}

@@ -98,7 +98,7 @@ Webmail browser CI uses a two-tier posture:
 
 Promoting `browser-complete.yml` into the merge queue (`#707`) requires all four explicit graduation criteria:
 
-1. `>= 7` consecutive green nightly runs on `main`;
+1. Seven consecutive qualifying nights on `main` or [three consecutive full dispatches on one revision](#same-revision-candidate-review), all on their first attempt.
 2. Zero retry-flakes across all 6 phases (enforced by `check-complete-browser-evidence.mjs`);
 3. Total wall-clock runtime within the GitHub-hosted runner budget (`<= 35` minutes);
 4. Explicit human repository-administrator approval and GitHub ruleset update (`#707`).
@@ -171,7 +171,7 @@ to the same run. Keep the source-bound verdict from that revision.
   traces, credentials and screenshots. Keep the archive private.
 
 Only the first attempt of the scheduled `browser-complete.yml` workflow
-on Setjoin's `main` can count. The budget applies to the entire workflow,
+on Setjoin's `main` can count toward the nightly streak. The budget applies to the entire workflow,
 from `run_started_at` to the completed attempt's `updated_at`. The
 matrix time in `timing.json` is a separate value. A gap, ambiguous night,
 failed run, missing or mismatched report, retry or overrun resets the
@@ -189,6 +189,42 @@ Exit 0 means seven qualifying nights are ready for administrator review.
 The [dated W0 record](../../docs/verification/2026-12-20-browser-complete-w0.md)
 shows a week with a broken streak. The [local checks](#local-stack-checks)
 exercise the positive and negative cases before browser discovery.
+
+### Same-revision candidate review
+
+For [#707](https://github.com/setjoin/setjoin/issues/707), either a verified
+scheduled week or a batch of three consecutive full manual dispatches can
+go to a human administrator. The second route measures repeatability of a
+single revision. It contributes **zero nights** to the separate scheduled
+series. Keep the nightly trigger and continue collecting that evidence.
+
+Before starting a batch, record the candidate branch, full SHA and start
+time. Dispatch the existing hosted workflow on that branch once at a time.
+Wait for completion before starting the next run. Stop on any failure,
+retry, incomplete artifact, overrun or revision change. Preserve the failed
+attempt. A corrected revision starts its own batch. Never re-run a failed
+job for credit. A branch change after the batch requires fresh evidence for
+the new revision.
+
+From GitHub, export the **entire** batch in creation order, including
+unsuccessful runs. Check the workflow history for intervening runs on the
+candidate and account for gaps in workflow run numbers, which are shared
+across branches. Preserve the original numeric `run_number` as well as the
+index fields and verified files above. The offline tool cannot detect an
+omission from a hand-picked export. Use a trusted index and retain the links
+for independent verification.
+
+```sh
+npm run --silent test:e2e:nightlies -- --candidate "$FULL_SHA" /private/archive/candidate.json
+```
+
+The batch must contain exactly three distinct first attempts of
+`workflow_dispatch` for one branch and revision. Each must pass the same
+six-phase evidence checks and entire-workflow budget as a scheduled night.
+The output has `mode: candidate` and a list of runs, never a nightly streak.
+Only exit 0 permits administrator review. Record the human decision in
+[#707](https://github.com/setjoin/setjoin/issues/707) before any trigger
+or ruleset change. The checker cannot grant promotion.
 
 ## Project routing — tags, not skips
 

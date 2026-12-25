@@ -199,7 +199,7 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 		'### Merge-Queue Graduation Criteria (`#707`)',
 		`- [ ] Workflow runtime within ${formatDuration(TARGET_RUNTIME_MS)} budget (${budgetStatus})`,
 		`- [${zeroRetryFlakes ? 'x' : ' '}] Zero retry-flakes across all 6 phases (${totals.retryFlakes})`,
-		'- [ ] >= 7 consecutive green nightly runs on `main` & human approval (#707)',
+		'- [ ] 3 consecutive green dispatches on one revision or 7 qualifying nights on `main`, then administrator review (#707)',
 		'',
 	];
 

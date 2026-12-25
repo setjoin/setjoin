@@ -9,7 +9,10 @@
 # This workflow has NO pull_request and NO merge_group triggers until promoted.
 #
 # Explicit Merge-Queue Graduation Criteria (#707 / B7):
-#   1. >= 7 consecutive green nightly runs on `main`;
+#   1. Seven consecutive qualifying nights on main or three consecutive
+#      full workflow_dispatch runs on the same branch and exact revision.
+#      Manual runs never count as scheduled nights.
+#      Both paths require first attempts only.
 #   2. Zero retry-flakes across all 6 phases (check-complete-browser-evidence.mjs);
 #   3. Total wall-clock runtime within GitHub-hosted runner budget (<= 35 minutes);
 #   4. Explicit human repository-administrator approval and GitHub ruleset update (#707).

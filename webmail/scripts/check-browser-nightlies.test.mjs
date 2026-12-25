@@ -66,10 +66,10 @@ function week(t, dates) {
 		store(run, 'verdict', verdict);
 		runs.push(run);
 	}
-	function check(through = '2026-12-07') {
+	function check(through = '2026-12-07', ...args) {
 		const index = path.join(root, 'runs.json');
 		fs.writeFileSync(index, JSON.stringify(runs));
-		return spawnSync(process.execPath, [checker, through, index], { cwd: root, encoding: 'utf8' });
+		return spawnSync(process.execPath, [checker, through, ...args, index], { cwd: root, encoding: 'utf8' });
 	}
 	return { root, runs, store, check };
 }
@@ -360,4 +360,106 @@ test('incomplete runs break the streak even when no duration is available yet', 
 	}
 	assert.equal(nights[3].reason, 'unsuccessful');
 	assert.equal(nights[3].workflowSeconds, 2100);
+});
+
+// #707 and #797. Three independent dispatches can trigger review, never a
+// scheduled-night credit or an automatic merge-queue rule change.
+function candidate(t) {
+	const ctx = week(t);
+	ctx.runs.splice(3);
+	const numbers = [10, 14, 19]; // unrelated branches may interleave
+	for (const [i, run] of ctx.runs.entries()) {
+		run.event = 'workflow_dispatch';
+		run.head_branch = 'fix/candidate';
+		run.run_number = numbers[i];
+	}
+	return { ...ctx, review: (revision = 'a'.repeat(40)) => ctx.check('--candidate', revision) };
+}
+
+test('three first-attempt runs of one candidate on the same date permit only review', (t) => {
+	const { root, runs, store, review, check } = candidate(t);
+	for (const [i, run] of runs.entries()) {
+		const start = Date.parse('2026-12-01T04:00:00Z') + i * 35 * 60_000;
+		run.created_at = new Date(start).toISOString();
+		run.run_started_at = run.created_at;
+		run.updated_at = new Date(start + 35 * 60_000).toISOString();
+		for (const [p, phase] of phases.entries()) {
+			const file = path.join(root, String(run.id), phase + '.json');
+			const report = JSON.parse(fs.readFileSync(file, 'utf8'));
+			report.stats.startTime = new Date(start + (p + 1) * 60_000).toISOString();
+			store(run, phase, report);
+		}
+	}
+	const result = review();
+	assert.equal(result.status, 0, result.stderr);
+	const summary = JSON.parse(result.stdout);
+	assert.equal(summary.mode, 'candidate');
+	assert.equal(summary.revision, 'a'.repeat(40));
+	assert.equal(summary.branch, 'fix/candidate');
+	assert.equal(summary.status, 'administrator-review-required');
+	assert.equal(summary.streak, undefined);
+	assert.equal(summary.nights, undefined);
+	assert.deepEqual(summary.runs.map((run) => run.runNumber), [10, 14, 19]);
+	assert.equal(summary.runs[0].workflowSeconds, 2100);
+	assert.equal(summary.runs[0].matrixSeconds, 600);
+	assert.deepEqual(summary.runs[0].phases.main, { passed: 1, skipped: 1 });
+	held(check(), 0, 1, 'missing-first-attempt');
+});
+
+test('candidate cannot select around missing, reordered, mixed or rerun workflows', (t) => {
+	const { runs, review } = candidate(t);
+	const reject = (patch) => {
+		const original = runs[1];
+		runs[1] = { ...original, ...patch };
+		try {
+			assert.equal(review().status, 2, JSON.stringify(patch));
+		} finally {
+			runs[1] = original;
+		}
+	};
+	for (const patch of [
+		{ event: 'schedule' }, { run_attempt: 2 }, { head_sha: 'b'.repeat(40) },
+		{ head_branch: 'main' }, { path: '.github/workflows/other.yml' },
+		{ run_number: 10 }, { run_number: 22 }, { run_number: 13.5 }, { run_number: undefined },
+		{ created_at: 'invalid' }, { created_at: '2026-12-01T04:34:59Z', run_started_at: '2026-12-01T04:34:59Z' },
+	]) reject(patch);
+	assert.equal(review('b'.repeat(40)).status, 2);
+	assert.equal(review('a'.repeat(8)).status, 2);
+	runs.push({ ...runs[2], run_number: 20 });
+	assert.equal(review().status, 2);
+	runs.splice(2);
+	assert.equal(review().status, 2);
+});
+
+test('a candidate batch holds on failure, overrun, duplicated or altered evidence and retries', (t) => {
+	const { runs, store, root, review } = candidate(t);
+	const checkHold = (reason) => {
+		const result = review();
+		assert.equal(result.status, 1, result.stderr);
+		const summary = JSON.parse(result.stdout);
+		assert.equal(summary.status, 'hold');
+		assert.equal(summary.runs[1].reason, reason);
+	};
+	const run = runs[1];
+	for (const [field, value, reason] of [
+		['status', 'in_progress', 'unsuccessful'],
+		['conclusion', 'failure', 'unsuccessful'],
+		['updated_at', '2026-12-02T04:35:01Z', 'over-budget'],
+		['id', runs[0].id, 'invalid-artifact'],
+		['artifact_id', runs[0].artifact_id, 'invalid-artifact'],
+		['zip_sha256', runs[0].zip_sha256, 'invalid-artifact'],
+	]) {
+		runs[1] = { ...run, [field]: value };
+		checkHold(reason);
+	}
+	runs[1] = run;
+	const file = path.join(root, String(run.id), 'meet.json');
+	const report = JSON.parse(fs.readFileSync(file, 'utf8'));
+	report.suites[0].specs[0].tests[0].results = [{ status: 'failed', retry: 0 }, { status: 'passed', retry: 1 }];
+	store(run, 'meet', report);
+	checkHold('invalid-phase:meet');
+	fs.writeFileSync(file, '{}');
+	checkHold('invalid-artifact');
+	fs.unlinkSync(file);
+	checkHold('invalid-artifact');
 });

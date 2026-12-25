@@ -20,7 +20,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [Keyboard and touch](DOX.md#accessibility), [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui) and [input descriptions](src/lib/components/ui/DOX.md#forms)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
-  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly evidence](e2e/DOX.md#offline-nightly-review)
+  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly and candidate evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
   - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
   - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links

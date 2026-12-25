@@ -1,4 +1,4 @@
-import { test, expect } from './fixtures/test';
+import { test, expect, type Request } from './fixtures/test';
 import { loginAsAdmin } from './helpers';
 
 // Email Address Policies admin console (Task 12).
@@ -60,14 +60,13 @@ test.describe('Email Address Policies console @admin', () => {
     expect(policy).toMatchObject({ name: POLICY_NAME, condMailboxType: ['personal'] });
     await expect(dialog).toBeHidden({ timeout: 10000 });
 
-    // ── Appears in the list ── (.first(): the name can render in more than one
-    // cell/tooltip; strict mode would otherwise reject the multi-match.)
-    await expect(page.getByText(POLICY_NAME).first()).toBeVisible({ timeout: 10000 });
+    // Match only the name cell. The action buttons also announce the policy name.
+    await expect(page.getByRole('cell', { name: POLICY_NAME, exact: true })).toBeVisible({ timeout: 10000 });
 
     // ── Open it and trigger Preview ──
     const row = page.getByRole('row', { name: new RegExp(POLICY_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) });
-    await row.getByRole('button', { name: /^edit$/i }).click();
-    const editDialog = page.getByRole('dialog');
+    await row.getByRole('button', { name: `Edit ${POLICY_NAME}`, exact: true }).click();
+    const editDialog = page.getByRole('dialog', { name: 'Edit Policy', exact: true });
     await expect(editDialog).toBeVisible({ timeout: 10000 });
     // Preview section is present (sample-user search) once editing a saved policy.
     const sample = editDialog.getByPlaceholder(/sample user/i);
@@ -83,24 +82,43 @@ test.describe('Email Address Policies console @admin', () => {
     expect(await previewed.json()).toMatchObject({ primary: 'admin@test.local', collided: false });
     await expect(editDialog.getByText('admin@test.local', { exact: true })).toBeVisible();
 
-    // ── Apply now → job completes → done banner ──
+    // ── Review, cancel, then confirm exactly one apply job ──
     // The eapjobs worker ticks every 3s (slower on a cold stack), so a fixed-
     // timeout text assertion races it. Instead: capture the enqueue ACK's jobId,
     // poll the SAME status endpoint the page's own 1.5s poll uses until the job
     // settles, THEN assert the deterministic done-state banner.
-    const applyAck = page.waitForResponse(
-      (r) =>
-        new URL(r.url()).pathname === '/api/admin/email-address-policies/apply' &&
-        r.request().method() === 'POST',
-      { timeout: 10000 },
-    );
-    await editDialog.getByRole('button', { name: /apply now/i }).click();
+    const applyPath = '/api/admin/email-address-policies/apply';
+    const isApply = (request: Request) =>
+      new URL(request.url()).pathname === applyPath && request.method() === 'POST';
+    let applyPostCount = 0;
+    page.on('request', (request) => {
+      if (isApply(request)) applyPostCount++;
+    });
+    const review = page.getByRole('dialog', { name: 'Apply email address policy', exact: true });
+    const start = editDialog.getByRole('button', { name: 'Apply Now', exact: true });
+    const applyPrompt = `Apply the saved version of ${POLICY_NAME} to matching mailboxes?`;
+    await start.click();
+    await expect(review).toContainText(applyPrompt);
+    await expect(review).toContainText('Affected users:');
+    await review.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(review).toBeHidden();
+    await expect(editDialog).toBeVisible();
+    expect(applyPostCount).toBe(0);
+
+    await start.click();
+    await expect(review).toContainText(applyPrompt);
+    const confirmApply = review.getByRole('button', { name: 'Confirm apply', exact: true });
+    await expect(confirmApply).toBeEnabled();
+    expect(applyPostCount).toBe(0);
+    const applyAck = page.waitForResponse((r) => isApply(r.request()), { timeout: 10000 });
+    await confirmApply.click();
     const enqueued = await applyAck;
     expect(enqueued.status()).toBe(202);
     expect(enqueued.request().postDataJSON()).toEqual({ policyId: policy.id });
     const { jobId } = (await enqueued.json()) as { jobId: number };
     expect(jobId).toBeGreaterThan(0);
-    await editDialog.getByRole('button', { name: /^cancel$/i }).click();
+    await expect(review).toBeHidden();
+    await editDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(editDialog).toBeHidden({ timeout: 10000 });
     await expect
       .poll(
@@ -117,11 +135,11 @@ test.describe('Email Address Policies console @admin', () => {
       )
       .toMatch(/^(done|completed)$/);
     // The page's own poll flips the banner to the done state within ~1.5s.
-    await expect(page.getByText(/applied to \d+ mailbox/i).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('status').filter({ hasText: /applied to \d+ mailbox/i })).toBeVisible({ timeout: 10000 });
+    expect(applyPostCount).toBe(1);
 
     // ── Delete ──
-    const row2 = page.getByRole('row', { name: new RegExp(POLICY_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) });
-    await row2.getByRole('button', { name: /^delete$/i }).click();
+    await row.getByRole('button', { name: `Delete ${POLICY_NAME}`, exact: true }).click();
     const delDialog = page.getByRole('dialog');
     await expect(delDialog).toBeVisible({ timeout: 5000 });
     await expect(delDialog).toContainText(POLICY_NAME);

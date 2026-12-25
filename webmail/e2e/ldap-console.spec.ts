@@ -3,12 +3,8 @@ import { test, expect } from './fixtures/test';
 /**
  * e2e: custom (non-AD) LDAP directory sync console (WAVE-5 #15).
  *
- * No live LDAP server is available in CI, so the ERROR-path journey IS the
- * e2e per this program's scoping (mirrors AD's console pattern; unlike AD,
- * "Test connection" here is a true dry-run — it must never write to the
- * users table, proven separately by the Go suite in internal/ldapsync). The
- * happy path (a directory that actually answers) is covered by
- * internal/ldapsync's Go tests against the real test DB.
+ * The disposable stack exercises the Rust directory-sync dry run against
+ * an unreachable loopback port. The UI must retain its network classification.
  *
  * @admin — admin-chromium project supplies the admin storageState.
  */
@@ -38,12 +34,13 @@ test.describe('Custom LDAP sync console @admin', () => {
       (r) => r.url().includes('/api/admin/ldap/test-connection') && r.request().method() === 'POST',
     );
     await page.getByRole('button', { name: 'Test connection' }).click();
-    expect((await testAck).status()).toBe(500);
-
-    // The network error class, not the generic "could not connect" fallback
-    // and not a bind-credentials message — proves the classification reached
-    // the console (admin_ldap.go's ldapConnErrorMessage).
-    await expect(page.getByText(/reach the directory server/i)).toBeVisible({ timeout: 10000 });
+    const failure = await testAck;
+    expect(failure.status()).toBe(500);
+    const message = 'Could not reach the directory server. Check the host, port, and network path.';
+    expect(await failure.json()).toMatchObject({ status: 500, detail: message });
+    const result = page.getByRole('status').filter({ hasText: /reach the directory server/i });
+    await expect(result).toBeVisible({ timeout: 10000 });
+    await expect(result).toHaveText(message);
   });
 
   test('saved config redacts the password and the sync log renders', async ({ page, request }) => {

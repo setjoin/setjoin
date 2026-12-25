@@ -52,5 +52,4 @@ when preparing authorized evidence.
 The [W0 record](verification/2026-12-20-browser-complete-w0.md) separates
 scheduled first attempts from manual and local checks. Use the
 [offline review](../webmail/e2e/DOX.md#offline-nightly-review) to verify a
-retained week. After seven qualifying nights, the repository administrator
-records a decision in [#707](https://github.com/setjoin/setjoin/issues/707).
+retained week. Alternatively, verify [three consecutive full dispatches on one revision](../webmail/e2e/DOX.md#same-revision-candidate-review). Neither path grants automatic promotion. Keep the scheduled streak separate and record the human administrator decision in [#707](https://github.com/setjoin/setjoin/issues/707).
