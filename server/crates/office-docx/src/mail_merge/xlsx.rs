@@ -132,7 +132,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
     };
 
     let sheet_bytes = reader.read_required(&mut archive, &worksheet_part, limits.max_part_bytes)?;
-    let rows = {
+    let (rows, mut materialized) = {
         let text = part_text(&worksheet_part, &sheet_bytes)?;
         let document = parse_xlsx_xml(&worksheet_part, text, limits)?;
         check_xml_depth(&worksheet_part, &document, limits.max_xml_depth)?;
@@ -150,7 +150,8 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
             limits,
             materialized: MaterializedBudget::new(limits.max_materialized_bytes),
         };
-        parse_worksheet_dom(&worksheet_part, &document, &selected.name, &mut context)?
+        let rows = parse_worksheet_dom(&worksheet_part, &document, &selected.name, &mut context)?;
+        (rows, context.materialized)
     };
 
     let headers = {
@@ -209,6 +210,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
             limit: limits.max_rows,
         });
     }
+    materialized.charge_capacity(data_row_count.checked_mul(std::mem::size_of::<DataRow>()))?;
     let mut data_rows = Vec::with_capacity(data_row_count);
     let mut rows = rows.into_iter();
     let _header_row = rows.next();
@@ -219,6 +221,7 @@ pub fn parse_xlsx(bytes: &[u8], options: &XlsxOptions) -> Result<DataTable, Mail
             .next_back()
             .map_or(0, |column| column.saturating_add(1));
         let width = headers.len().max(row_width);
+        materialized.charge_capacity(width.checked_mul(std::mem::size_of::<Cell>()))?;
         let mut cells = Vec::with_capacity(width);
         for column in 0..width {
             cells.push(row.cells.remove(&column).unwrap_or_else(Cell::empty));
@@ -327,6 +330,16 @@ impl MaterializedBudget {
         }
         self.used = next;
         Ok(())
+    }
+
+    fn charge_capacity(&mut self, bytes: Option<usize>) -> Result<(), MailMergeError> {
+        match bytes {
+            Some(bytes) => self.charge(bytes),
+            None => Err(MailMergeError::MaterializedTooLarge {
+                bytes: usize::MAX,
+                limit: self.limit,
+            }),
+        }
     }
 }
 
@@ -628,6 +641,27 @@ fn parse_workbook_dom(document: &XmlDocument<'_>) -> Result<WorkbookInfo, MailMe
                         ))
                     })?;
                     if !completed {
+                        info.stale = true;
+                    }
+                }
+                if let Some(value) = child.attribute("calcMode") {
+                    match value.trim() {
+                        "auto" => {}
+                        "manual" | "autoNoTable" => info.stale = true,
+                        _ => {
+                            return Err(MailMergeError::InvalidXlsx(format!(
+                                "calcPr/@calcMode is not a recognized calculation mode: {value:?}"
+                            )));
+                        }
+                    }
+                }
+                if let Some(value) = child.attribute("calcOnSave") {
+                    let enabled = parse_bool_attr(value).ok_or_else(|| {
+                        MailMergeError::InvalidXlsx(format!(
+                            "calcPr/@calcOnSave is not a boolean: {value:?}"
+                        ))
+                    })?;
+                    if !enabled {
                         info.stale = true;
                     }
                 }
@@ -1045,7 +1079,11 @@ fn parse_worksheet_dom(
                 }
                 parsed
             }
-            None => previous_row.saturating_add(1),
+            None => previous_row.checked_add(1).ok_or_else(|| {
+                MailMergeError::InvalidXlsx(format!(
+                    "worksheet {sheet_name:?} row index overflow after {previous_row}"
+                ))
+            })?,
         };
         previous_row = row_index;
         if rows.len() > context.limits.max_rows {

@@ -2503,3 +2503,119 @@ fn data_version_is_sha256_provenance_of_exact_input_bytes() {
     assert_eq!(xlsx.version, DataVersion::from_bytes(&xlsx_bytes));
     assert_ne!(xlsx.version, first.version);
 }
+
+#[test]
+fn xlsx_dense_row_materialization_is_bounded_before_allocation() {
+    let header = row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "name")]);
+
+    let empty_rows = [header.clone(), "<row r=\"2\"/>".to_string()];
+    let bytes = custom_xlsx("", "", &empty_rows);
+    let options = XlsxOptions {
+        limits: TableLimits {
+            max_materialized_bytes: 64,
+            ..TableLimits::default()
+        },
+        ..XlsxOptions::new("Recipients")
+    };
+    let error = parse_xlsx(&bytes, &options).expect_err("dense empty row exceeds budget");
+    assert_eq!(error.code(), "materialized_too_large");
+    assert!(matches!(
+        error,
+        MailMergeError::MaterializedTooLarge {
+            bytes,
+            limit: 64
+        } if bytes > 64
+    ));
+
+    let sparse_rows = [header, "<row r=\"2\"><c r=\"CV2\"/></row>".to_string()];
+    let bytes = custom_xlsx("", "", &sparse_rows);
+    let options = XlsxOptions {
+        limits: TableLimits {
+            max_materialized_bytes: 1024,
+            ..TableLimits::default()
+        },
+        ..XlsxOptions::new("Recipients")
+    };
+    let error = parse_xlsx(&bytes, &options).expect_err("sparse wide row exceeds budget");
+    assert_eq!(error.code(), "materialized_too_large");
+    assert!(matches!(
+        error,
+        MailMergeError::MaterializedTooLarge {
+            bytes,
+            limit: 1024
+        } if bytes > 1024
+    ));
+}
+
+#[test]
+fn xlsx_calc_mode_and_calc_on_save_mark_formula_caches_stale() {
+    let rows = [
+        row_xml(
+            1,
+            &[inline_cell("A1", "email"), inline_cell("B1", "amount")],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\"><f>1+1</f><v>2</v></c>".to_string(),
+            ],
+        ),
+    ];
+
+    for (calc_pr, label) in [
+        ("<calcPr calcMode=\"manual\"/>", "calcMode=manual"),
+        ("<calcPr calcMode=\"autoNoTable\"/>", "calcMode=autoNoTable"),
+        ("<calcPr calcOnSave=\"0\"/>", "calcOnSave=0"),
+        ("<calcPr calcOnSave=\"false\"/>", "calcOnSave=false"),
+    ] {
+        let bytes = custom_xlsx(calc_pr, "", &rows);
+        let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect("parse workbook with stale calculation settings");
+        assert!(
+            matches!(
+                &table.rows[0].cells[1].formula,
+                FormulaStatus::UnconfirmedFormula { formula, reason }
+                    if formula == "1+1" && reason.contains("recalculation")
+            ),
+            "{label} must mark cached formulas unconfirmed under AcceptFreshCachedValues"
+        );
+    }
+
+    let fresh_bytes = custom_xlsx("<calcPr calcMode=\"auto\" calcOnSave=\"1\"/>", "", &rows);
+    let fresh =
+        parse_xlsx(&fresh_bytes, &XlsxOptions::new("Recipients")).expect("parse fresh workbook");
+    assert!(matches!(
+        &fresh.rows[0].cells[1].formula,
+        FormulaStatus::ConfirmedValue { formula, value }
+            if formula == "1+1" && value == "2"
+    ));
+
+    for calc_pr in [
+        "<calcPr calcMode=\"parallel\"/>",
+        "<calcPr calcOnSave=\"sometimes\"/>",
+    ] {
+        let bytes = custom_xlsx(calc_pr, "", &rows);
+        let error = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect_err("invalid calcPr attribute must fail closed");
+        assert_eq!(error.code(), "invalid_xlsx");
+        assert!(matches!(error, MailMergeError::InvalidXlsx(_)));
+    }
+}
+
+#[test]
+fn xlsx_row_index_increment_overflow_is_rejected() {
+    let rows = [
+        row_xml(1, &[inline_cell("A1", "email")]),
+        "<row r=\"18446744073709551615\"></row>".to_string(),
+        "<row></row>".to_string(),
+    ];
+    let bytes = custom_xlsx("", "", &rows);
+    let error = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+        .expect_err("row index overflow must fail closed");
+    assert_eq!(error.code(), "invalid_xlsx");
+    assert!(matches!(
+        error,
+        MailMergeError::InvalidXlsx(message) if message.contains("row index overflow")
+    ));
+}
