@@ -203,7 +203,12 @@ instead of silent fallbacks.
   subset (theme color/font schemes, text placeholders and level-1 default
   styles, slide bindings/geometry/first-run style) for verification after
   reopen. Extraction applies OOXML `CT_Placeholder` defaults (`obj`/`idx=0`) to
-  bare `p:ph`, matches title (`title`/`ctrTitle`) and body
+  bare `p:ph` on masters/layouts (an omitted layout `type` never becomes
+  `title`), lets an omitted slide `type` inherit the matched layout
+  placeholder's role at the same `idx`, and synthesizes absent master
+  placeholders with an empty text style and slide-bounds geometry instead of
+  borrowing any layout's local style or geometry. It matches title
+  (`title`/`ctrTitle`) and body
   (`body`/`subTitle`/`obj`) families separately while chrome (`dt`/`ftr`/
   `sldNum`/`hdr`) matches only by exact chrome kind instead of raw `idx`
   (standard Office Theme masters store chrome at idx 2..4 while layouts store
@@ -216,9 +221,13 @@ instead of silent fallbacks.
   target-layout content placeholders as structured empty `p:sp` placeholder
   shapes, and preserves every existing slide shape byte-for-byte (user text,
   bindings, local formatting and local geometry overrides). A slide binding
-  only counts as present when both its effective `idx` and placeholder family
-  match the layout role, so a slide `dt idx=2` or `body idx=0` never suppresses
-  materializing a layout `obj idx=2` or `title idx=0`. It never creates a
+  only counts as present when its effective `idx` matches and either its
+  omitted type inherits the layout role or its explicit type stays in the
+  layout placeholder's family, so a slide `dt idx=2` never suppresses
+  materializing a layout `obj idx=2`; an explicit incompatible content family
+  at the same `idx` (for example slide `body idx=0` against layout
+  `title idx=0`) fails closed as `InvalidEdit` instead of committing a
+  duplicate. It never creates a
   `p:pic` or whole-page image; non-text layout placeholders are skipped, and
   shapes absent from the new layout are preserved rather than deleted.
 

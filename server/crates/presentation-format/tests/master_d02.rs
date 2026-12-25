@@ -3292,6 +3292,16 @@ fn bare_placeholder_defaults_and_reapply_materialization_resolve_to_layout_id_ze
         "<p:ph/>",
         1,
     );
+    let bare_master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph/>",
+        1,
+    );
+    let bare_layout2 = fixture::read_part(&base, fixture::LAYOUT2_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph/>",
+        1,
+    );
     let slide_xml = fixture::read_part(&base, fixture::SLIDE_PART);
     let start = slide_xml
         .find("<p:sp><p:nvSpPr><p:cNvPr id=\"2\"")
@@ -3300,9 +3310,17 @@ fn bare_placeholder_defaults_and_reapply_materialization_resolve_to_layout_id_ze
         slide_xml[start..].find("</p:sp>").expect("title shape end") + start + "</p:sp>".len();
     let slide_without_title = format!("{}{}", &slide_xml[..start], &slide_xml[end..]);
     let bytes = fixture::with_part(
-        &fixture::with_part(&base, fixture::SLIDE_PART, &slide_without_title),
-        fixture::LAYOUT1_PART,
-        &bare_layout,
+        &fixture::with_part(
+            &fixture::with_part(
+                &fixture::with_part(&base, fixture::SLIDE_PART, &slide_without_title),
+                fixture::LAYOUT1_PART,
+                &bare_layout,
+            ),
+            fixture::LAYOUT2_PART,
+            &bare_layout2,
+        ),
+        fixture::MASTER_PART,
+        &bare_master,
     );
     let mut document = editable_document(bytes);
     document
@@ -3659,8 +3677,9 @@ fn reapply_layout_materializes_content_when_slide_binding_kind_differs() {
             })
     }));
 
-    // A slide `body idx=0` must not suppress materializing a target layout's
-    // `title idx=0`.
+    // A slide explicit `body idx=0` against a target layout `title idx=0`
+    // conflicts with the layout family; fail closed before committing so the
+    // saved package never becomes a reopen `InvalidEdit`.
     let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
         "<p:ph type=\"title\"/>",
         "<p:ph type=\"body\"/>",
@@ -3669,18 +3688,27 @@ fn reapply_layout_materializes_content_when_slide_binding_kind_differs() {
     assert!(slide.contains("<p:ph type=\"body\"/>"));
     let bytes = fixture::with_part(&base, fixture::SLIDE_PART, &slide);
     let mut document = editable_document(bytes);
-    document
+    let error = document
         .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
-        .expect("reapply layouts materializes title idx 0");
+        .expect_err("explicit body idx 0 must not be replayed onto title idx 0");
+    assert!(
+        matches!(error, EditError::InvalidEdit(_)),
+        "expected InvalidEdit, got {error:?}"
+    );
+    assert!(error.to_string().contains("placeholder-kind-mismatch"));
     let snapshot = document.snapshot();
-    assert_eq!(snapshot.slides[0].shapes.len(), 3);
-    assert!(snapshot.slides[0].shapes.iter().any(|shape| {
-        shape.placeholder
-            == Some(PlaceholderRef {
-                kind: Some(PlaceholderKind::Title),
-                idx: None,
-            })
-    }));
+    assert_eq!(snapshot.slides[0].shapes.len(), 2);
+    assert_eq!(
+        fixture::read_part(
+            &document.to_bytes().expect("save after refused reapply"),
+            fixture::SLIDE_PART
+        ),
+        fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"body\"/>",
+            1
+        )
+    );
 }
 
 #[test]
@@ -3717,4 +3745,278 @@ fn reapply_layout_rejects_malformed_layout_idx_without_committing() {
             "slide relationships must stay byte-identical for idx={bad_idx}"
         );
     }
+}
+
+#[test]
+fn synthesized_master_placeholder_does_not_leak_first_layout_style_or_geometry() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let slide_size = geometry(0, 0, 12_192_000, 6_858_000);
+    let master = fixture::read_part(&base, fixture::MASTER_PART)
+        .replace("<p:ph type=\"subTitle\" idx=\"2\"/>", "")
+        .replacen(
+            "</p:sldMaster>",
+            r#"<p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="4400" b="1"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr><a:defRPr sz="1800"><a:solidFill><a:srgbClr val="223344"/></a:solidFill></a:defRPr></a:lvl1pPr></p:bodyStyle><p:otherStyle><a:lvl1pPr/></p:otherStyle></p:txStyles></p:sldMaster>"#,
+            1,
+        );
+    assert!(!master.contains("<p:ph type=\"subTitle\" idx=\"2\"/>"));
+    assert!(master.contains("<p:bodyStyle>"));
+
+    // Layout A: content at idx 2 with local lstStyle and custom geometry.
+    let source_layout_a = fixture::read_part(&base, fixture::LAYOUT1_PART);
+    let body_start = source_layout_a
+        .find(r#"<p:cNvPr id="3" name="Layout Body"/>"#)
+        .and_then(|marker| source_layout_a[..marker].rfind("<p:sp>"))
+        .expect("layout A body shape start");
+    let body_end = source_layout_a[body_start..]
+        .find("</p:sp>")
+        .map(|offset| body_start + offset + "</p:sp>".len())
+        .expect("layout A body shape end");
+    let custom_body = r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="Layout Body"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="obj" idx="2"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="321" y="654"/><a:ext cx="111" cy="222"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="3700" b="1"><a:solidFill><a:srgbClr val="AA00FF"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>"#;
+    let layout_a = format!(
+        "{}{}{}",
+        &source_layout_a[..body_start],
+        custom_body,
+        &source_layout_a[body_end..]
+    );
+    assert!(layout_a.contains(r#"<a:srgbClr val="AA00FF"/>"#));
+
+    // Layout B: content at idx 2 with no local style or geometry override.
+    let layout_b = fixture::read_part(&base, fixture::LAYOUT2_PART)
+        .replacen(
+            r#"<p:ph type="subTitle" idx="2"/>"#,
+            r#"<p:ph type="obj" idx="2"/>"#,
+            1,
+        )
+        .replacen(
+            r#"<p:spPr><a:xfrm><a:off x="300" y="1200"/><a:ext cx="800" cy="250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>"#,
+            "<p:spPr/>",
+            1,
+        );
+    assert!(layout_b.contains(r#"<p:ph type="obj" idx="2"/>"#));
+    assert!(!layout_b.contains(r#"x="300" y="1200""#));
+
+    // Slide points at layout B and binds idx 2 with no local geometry or run
+    // style so every effective value comes through inheritance.
+    let source_slide = fixture::read_part(&base, fixture::SLIDE_PART);
+    let title_start = source_slide
+        .find(r#"<p:cNvPr id="2" name="Title 1"/>"#)
+        .and_then(|marker| source_slide[..marker].rfind("<p:sp>"))
+        .expect("slide title shape start");
+    let title_end = source_slide[title_start..]
+        .find("</p:sp>")
+        .map(|offset| title_start + offset + "</p:sp>".len())
+        .expect("slide title shape end");
+    let empty_idx_two = r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph idx="2"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>"#;
+    let slide = format!(
+        "{}{}{}",
+        &source_slide[..title_start],
+        empty_idx_two,
+        &source_slide[title_end..]
+    );
+    let slide_rels = fixture::read_part(&base, fixture::SLIDE_RELS_PART).replacen(
+        "../slideLayouts/slideLayout1.xml",
+        "../slideLayouts/slideLayout2.xml",
+        1,
+    );
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(
+                &fixture::with_part(
+                    &fixture::with_part(&base, fixture::MASTER_PART, &master),
+                    fixture::LAYOUT1_PART,
+                    &layout_a,
+                ),
+                fixture::LAYOUT2_PART,
+                &layout_b,
+            ),
+            fixture::SLIDE_PART,
+            &slide,
+        ),
+        fixture::SLIDE_RELS_PART,
+        &slide_rels,
+    );
+    let document = editable_document(bytes);
+    let engine = document
+        .inheritance_engine()
+        .expect("sibling layouts sharing synthesized idx 2 extract");
+    let stored_master = engine.master(MasterId(1)).expect("master 1");
+    let synthesized = stored_master
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.id == PlaceholderId(2))
+        .expect("synthesized master idx 2");
+    assert_eq!(synthesized.kind, PlaceholderKind::Object);
+    assert_eq!(synthesized.text_style, TextStyle::new());
+    assert_eq!(synthesized.geometry, slide_size);
+    let stored_layout_a = engine.layout(LayoutId(1)).expect("layout A");
+    let placeholder_a = stored_layout_a
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.id == PlaceholderId(2))
+        .expect("layout A idx 2");
+    assert_eq!(placeholder_a.kind, PlaceholderKind::Object);
+    assert_eq!(placeholder_a.geometry, Some(geometry(321, 654, 111, 222)));
+    assert_eq!(placeholder_a.text_style.size_hundredths_pt, Some(3700));
+    assert_eq!(placeholder_a.text_style.bold, Some(true));
+    let stored_layout_b = engine.layout(LayoutId(2)).expect("layout B");
+    let placeholder_b = stored_layout_b
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.id == PlaceholderId(2))
+        .expect("layout B idx 2");
+    assert_eq!(placeholder_b.kind, PlaceholderKind::Object);
+    assert_eq!(placeholder_b.geometry, None);
+    assert_eq!(placeholder_b.text_style, TextStyle::new());
+
+    let resolved = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("layout B idx 2 resolves");
+    assert_eq!(resolved.placeholder, Some(PlaceholderId(2)));
+    assert_eq!(resolved.geometry, slide_size);
+    assert_eq!(
+        resolved.geometry_source,
+        ResolutionSource::MasterPlaceholder
+    );
+    assert_eq!(resolved.color.to_rgb(), RgbColor::new(0x22, 0x33, 0x44));
+    assert_eq!(resolved.color_source, ResolutionSource::MasterDefaultStyle);
+    assert_eq!(resolved.size_hundredths_pt, Some(1800));
+    assert_eq!(resolved.size_source, ResolutionSource::MasterDefaultStyle);
+    assert!(!resolved.bold);
+    assert_eq!(resolved.bold_source, ResolutionSource::Default);
+}
+
+#[test]
+fn standard_master_bare_placeholders_reapply_and_reopen_consistently() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Standard master keeps `<p:ph type="title"/>` at idx 0 and body at idx 1;
+    // the layout body placeholder omits `type` (effective obj, Body family).
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:ph type=\"body\" idx=\"1\"/>",
+        "<p:ph idx=\"1\"/>",
+        1,
+    );
+    assert!(layout.contains("<p:ph type=\"title\"/>"));
+    assert!(layout.contains("<p:ph idx=\"1\"/>"));
+    assert!(fixture::read_part(&base, fixture::MASTER_PART).contains("<p:ph type=\"title\"/>"));
+
+    // An omitted-type slide placeholder inherits the matched layout role:
+    // bare `<p:ph/>` at idx 0 matches the layout title idx 0, and bare
+    // `<p:ph idx="1"/>` matches the layout body family at idx 1. Reapplying
+    // must not materialize duplicate idx 0/1 shapes and must survive reopen.
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART)
+        .replacen("<p:ph type=\"title\"/>", "<p:ph/>", 1)
+        .replacen("<p:ph type=\"body\" idx=\"1\"/>", "<p:ph idx=\"1\"/>", 1);
+    assert!(slide.contains("<p:ph/>"));
+    assert!(slide.contains("<p:ph idx=\"1\"/>"));
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply omitted-type placeholders");
+    assert_eq!(document.snapshot().slides[0].shapes.len(), 2);
+    let saved = document.to_bytes().expect("save omitted-type slide");
+    let saved_slide = fixture::read_part(&saved, fixture::SLIDE_PART);
+    assert_eq!(saved_slide.matches("<p:ph/>").count(), 1);
+    assert_eq!(saved_slide.matches("<p:ph idx=\"1\"/>").count(), 1);
+    assert!(!saved_slide.contains("<p:ph type=\"title\"/>"));
+    let reopened = editable_document(saved);
+    let engine = reopened
+        .inheritance_engine()
+        .expect("omitted-type placeholders reopen consistently");
+    let stored_slide = engine.slide(SlideId(fixture::SLIDE_ID)).expect("slide");
+    let stored_bindings: Vec<Option<PlaceholderRef>> = stored_slide
+        .elements
+        .iter()
+        .map(|element| element.placeholder)
+        .collect();
+    assert_eq!(
+        stored_bindings,
+        vec![
+            Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Title),
+                idx: Some(0),
+            }),
+            Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Body),
+                idx: Some(1),
+            }),
+        ]
+    );
+    let title = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("bare idx 0 resolves through layout title idx 0");
+    assert_eq!(title.placeholder, Some(PlaceholderId(0)));
+    assert_eq!(title.geometry, fixture::LAYOUT1_TITLE);
+    let body = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("bare type idx 1 resolves through layout body idx 1");
+    assert_eq!(body.placeholder, Some(PlaceholderId(1)));
+    assert_eq!(body.geometry, fixture::LOCAL_BODY);
+
+    // Explicit title/body slide placeholders match the same layout without
+    // duplicating any shape and reopen cleanly.
+    let explicit_bytes = fixture::with_part(&base, fixture::LAYOUT1_PART, &layout);
+    let mut explicit_document = editable_document(explicit_bytes);
+    explicit_document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply explicit title/body placeholders");
+    assert_eq!(explicit_document.snapshot().slides[0].shapes.len(), 2);
+    let explicit_reopened = editable_document(
+        explicit_document
+            .to_bytes()
+            .expect("save explicit title/body"),
+    );
+    explicit_reopened
+        .inheritance_engine()
+        .expect("explicit title/body reopen consistently");
+
+    // Explicit body idx 0 against title idx 0 is a placeholder-family mismatch:
+    // extraction and reapply_layout reject it consistently, and reapply leaves
+    // the slide and relationship parts byte-identical instead of committing a
+    // package that only fails on reopen.
+    let mismatched_slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph type=\"body\"/>",
+        1,
+    );
+    assert!(mismatched_slide.contains("<p:ph type=\"body\"/>"));
+    let mismatched_bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout),
+        fixture::SLIDE_PART,
+        &mismatched_slide,
+    );
+    let mut mismatched_document = editable_document(mismatched_bytes);
+    let extraction_error = mismatched_document
+        .inheritance_engine()
+        .expect_err("explicit body vs title idx 0 must fail extraction");
+    assert!(matches!(extraction_error, EditError::InvalidEdit(_)));
+    assert!(extraction_error
+        .to_string()
+        .contains("placeholder-kind-mismatch"));
+    let reapply_error = mismatched_document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect_err("explicit body vs title idx 0 must fail reapply");
+    assert!(matches!(reapply_error, EditError::InvalidEdit(_)));
+    assert!(reapply_error
+        .to_string()
+        .contains("placeholder-kind-mismatch"));
+    let saved_mismatch = mismatched_document
+        .to_bytes()
+        .expect("save after refused mismatched reapply");
+    assert_eq!(
+        fixture::read_part(&saved_mismatch, fixture::SLIDE_PART),
+        mismatched_slide
+    );
+    assert_eq!(
+        fixture::read_part(&saved_mismatch, fixture::SLIDE_RELS_PART),
+        fixture::read_part(&base, fixture::SLIDE_RELS_PART)
+    );
 }

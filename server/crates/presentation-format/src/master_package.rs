@@ -406,7 +406,6 @@ fn parse_background(root: Node<'_, '_>) -> Result<Option<Background>, EditError>
 struct ParsedPlaceholderShape {
     idx: u32,
     kind: PlaceholderKind,
-    type_explicit: bool,
     geometry: Option<Geometry>,
     text_style: TextStyle,
 }
@@ -476,7 +475,6 @@ fn parse_placeholder_shapes(
         let Some(kind) = effective_placeholder_kind(ph) else {
             continue;
         };
-        let type_explicit = ph.attribute("type").is_some();
         let geometry = parse_geometry_from_shape(candidate)?;
         let text_style = child(candidate, PM_NS, "txBody")
             .map(parse_lst_style)
@@ -485,7 +483,6 @@ fn parse_placeholder_shapes(
         placeholders.push(ParsedPlaceholderShape {
             idx,
             kind,
-            type_explicit,
             geometry,
             text_style,
         });
@@ -591,11 +588,6 @@ struct MasterDraft {
     master: SlideMaster,
 }
 
-struct LayoutDraft {
-    layout: SlideLayout,
-    implicit_types: Vec<bool>,
-}
-
 fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, EditError> {
     let doc = parse_xml(part, xml).map_err(integrity_reason)?;
     let root = doc.root_element();
@@ -622,8 +614,8 @@ fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, Edit
             match child(nv_sp, PM_NS, "nvPr").and_then(|nv_pr| child(nv_pr, PM_NS, "ph")) {
                 Some(ph) => {
                     let idx = parse_placeholder_idx(ph, part)?;
-                    // Keep an omitted `type` as `None` so the slide binding
-                    // resolves its role from the layout placeholder with the
+                    // Keep an omitted `type` as `None` so `extract_engine` can
+                    // inherit the matched layout placeholder's role at the
                     // same `idx`; a present unknown/non-text type stays
                     // unbound.
                     let kind = match ph.attribute("type") {
@@ -655,11 +647,14 @@ fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, Edit
 }
 
 /// Build a live [`InheritanceEngine`] from the current package parts. Missing
-/// master placeholders are synthesized from their layout placeholders (common
-/// in minimal or externally authored decks) so layout inheritance remains
-/// resolvable; compatible content roles sharing an `idx` across layouts under
-/// one master are aligned to the master role, while duplicate and genuinely
-/// incompatible placeholder identities are still rejected by the engine.
+/// master placeholders are synthesized as empty placeholders (common in
+/// minimal or externally authored decks) so layout inheritance remains
+/// resolvable without copying any one layout's local style or geometry onto
+/// sibling layouts; compatible content roles sharing an `idx` across layouts
+/// under one master are aligned to the master role, while duplicate and
+/// genuinely incompatible placeholder identities are still rejected by the
+/// engine. An omitted `type` on a master/layout placeholder is always `obj`
+/// (`Body` family).
 pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, EditError> {
     let state = parse_state(entries).map_err(integrity_reason)?;
 
@@ -692,7 +687,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
     }
 
     let mut master_drafts: Vec<MasterDraft> = Vec::new();
-    let mut layout_drafts: Vec<LayoutDraft> = Vec::new();
+    let mut layout_drafts: Vec<SlideLayout> = Vec::new();
 
     let master_parts: Vec<String> = entries
         .keys()
@@ -778,9 +773,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             layout = layout.with_background(background);
         }
         let parsed_placeholders = parse_placeholder_shapes(&xml, part)?;
-        let mut implicit_types = Vec::with_capacity(parsed_placeholders.len());
         for placeholder in parsed_placeholders {
-            implicit_types.push(!placeholder.type_explicit);
             let mut layout_placeholder =
                 LayoutPlaceholder::new(PlaceholderId(placeholder.idx), placeholder.kind)
                     .with_text_style(placeholder.text_style);
@@ -789,21 +782,20 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             }
             layout = layout.with_placeholder(layout_placeholder);
         }
-        layout_drafts.push(LayoutDraft {
-            layout,
-            implicit_types,
-        });
+        layout_drafts.push(layout);
     }
 
     // Reconcile layout placeholders with their master. Content roles bind by
     // idx and compatible family (title vs body); missing master content
-    // placeholders are synthesized from the first layout placeholder at each
-    // idx, while genuinely incompatible roles are left for the engine to reject
-    // explicitly. Chrome placeholders (`dt`/`ftr`/`sldNum`/`hdr`) bind by chrome
-    // kind instead of raw idx (standard Office Theme masters put chrome at idx
-    // 2..4 while layouts put content there and chrome at 10..12), and master
-    // chrome ids are re-keyed in memory when they collide with layout content
-    // ids. Nothing is rewritten in the package parts.
+    // placeholders are synthesized at each idx with an empty text style and
+    // default slide-bounds geometry so no sibling layout's local overrides leak
+    // across layouts, while genuinely incompatible roles are left for the
+    // engine to reject explicitly. Chrome placeholders (`dt`/`ftr`/`sldNum`/
+    // `hdr`) bind by chrome kind instead of raw idx (standard Office Theme
+    // masters put chrome at idx 2..4 while layouts put content there and chrome
+    // at 10..12), and master chrome ids are re-keyed in memory when they
+    // collide with layout content ids. Nothing is rewritten in the package
+    // parts.
     for draft in &mut master_drafts {
         let original = draft.master.placeholders.clone();
         let mut original_ids = BTreeSet::new();
@@ -823,23 +815,16 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
 
         // Content/title placeholders bind by idx and compatible family.
         for layout_draft in &mut layout_drafts {
-            if layout_draft.layout.master != draft.id {
+            if layout_draft.master != draft.id {
                 continue;
             }
-            for (position, placeholder) in layout_draft.layout.placeholders.iter_mut().enumerate() {
+            for placeholder in &mut layout_draft.placeholders {
                 if !placeholder.kind.is_content() {
                     continue;
                 }
-                let implicit_type = layout_draft
-                    .implicit_types
-                    .get(position)
-                    .copied()
-                    .unwrap_or(false);
                 let idx = placeholder.id.0;
                 if let Some(canonical) = final_master.get(&idx) {
-                    if placeholder_kinds_compatible(placeholder.kind, canonical.kind)
-                        || (implicit_type && canonical.kind.is_content())
-                    {
+                    if placeholder_kinds_compatible(placeholder.kind, canonical.kind) {
                         placeholder.kind = canonical.kind;
                     }
                 } else {
@@ -848,11 +833,8 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         MasterPlaceholder::new(
                             placeholder.id,
                             placeholder.kind,
-                            placeholder.geometry.unwrap_or_else(|| {
-                                Geometry::new(0, 0, state.slide_width, state.slide_height)
-                            }),
-                        )
-                        .with_text_style(placeholder.text_style.clone()),
+                            Geometry::new(0, 0, state.slide_width, state.slide_height),
+                        ),
                     );
                 }
             }
@@ -867,10 +849,9 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             .chain(
                 layout_drafts
                     .iter()
-                    .filter(|layout_draft| layout_draft.layout.master == draft.id)
+                    .filter(|layout_draft| layout_draft.master == draft.id)
                     .flat_map(|layout_draft| {
                         layout_draft
-                            .layout
                             .placeholders
                             .iter()
                             .map(|placeholder| placeholder.id.0)
@@ -891,8 +872,8 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                 .collect();
             let layout_placeholders: Vec<&LayoutPlaceholder> = layout_drafts
                 .iter()
-                .filter(|layout_draft| layout_draft.layout.master == draft.id)
-                .flat_map(|layout_draft| layout_draft.layout.placeholders.iter())
+                .filter(|layout_draft| layout_draft.master == draft.id)
+                .flat_map(|layout_draft| layout_draft.placeholders.iter())
                 .filter(|placeholder| placeholder.kind == kind)
                 .collect();
             let mut used_indices: Vec<u32> = Vec::new();
@@ -906,20 +887,11 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                     if final_master.contains_key(&idx) {
                         continue;
                     }
-                    let Some(layout_placeholder) = layout_placeholders
-                        .iter()
-                        .find(|placeholder| placeholder.id.0 == idx)
-                    else {
-                        continue;
-                    };
                     let synthesized = MasterPlaceholder::new(
                         PlaceholderId(idx),
                         kind,
-                        layout_placeholder.geometry.unwrap_or_else(|| {
-                            Geometry::new(0, 0, state.slide_width, state.slide_height)
-                        }),
-                    )
-                    .with_text_style(layout_placeholder.text_style.clone());
+                        Geometry::new(0, 0, state.slide_width, state.slide_height),
+                    );
                     final_master.insert(idx, synthesized);
                 }
                 continue;
@@ -974,7 +946,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
     }
     for draft in layout_drafts {
         engine
-            .insert_layout(draft.layout)
+            .insert_layout(draft)
             .map_err(|diagnostic| invalid_edit(diagnostic.to_string()))?;
     }
 
@@ -1018,11 +990,12 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             let Some(layout_kind) = layout_kind else {
                 continue;
             };
-            let Some(kind) = reference.kind else {
-                continue;
-            };
-            if placeholder_kinds_compatible(kind, layout_kind) {
-                reference.kind = Some(layout_kind);
+            match reference.kind {
+                None => reference.kind = Some(layout_kind),
+                Some(kind) if placeholder_kinds_compatible(kind, layout_kind) => {
+                    reference.kind = Some(layout_kind);
+                }
+                Some(_) => {}
             }
         }
         let mut slide = Slide::new(
@@ -1275,13 +1248,19 @@ fn slide_binding_matches(
     };
     // OOXML `CT_Placeholder` defaults: `idx` defaults to 0 and slide
     // placeholders inherit from the layout placeholder with the same effective
-    // `idx` (MS-OI29500 §2.1.1127). `type` defaults to `obj` and must also be
-    // compatible with the layout role, so a slide `dt` at idx 2 never
-    // suppresses materializing a layout `obj` at idx 2 and a slide `body` at
-    // idx 0 never suppresses materializing a layout `title` at idx 0.
-    let binding_kind = binding.kind.unwrap_or(PlaceholderKind::Object);
-    binding.idx.unwrap_or(0) == layout_idx
-        && placeholder_kinds_compatible(binding_kind, layout_kind)
+    // `idx` (MS-OI29500 §2.1.1127). An omitted slide `type` inherits the
+    // matched layout placeholder's role at the same `idx`; an explicit slide
+    // `type` must stay compatible with that role, so a slide `dt` at idx 2
+    // never suppresses materializing a layout `obj` at idx 2 and a slide
+    // `body` at idx 0 never suppresses materializing a layout `title` at
+    // idx 0.
+    if binding.idx.unwrap_or(0) != layout_idx {
+        return false;
+    }
+    match binding.kind {
+        None => true,
+        Some(kind) => placeholder_kinds_compatible(kind, layout_kind),
+    }
 }
 
 /// Reapply a layout to one slide purely through standard OOXML parts:
@@ -1339,6 +1318,24 @@ pub(crate) fn reapply_layout(
             .any(|shape| slide_binding_matches(shape.placeholder, layout_idx, kind));
         if present {
             continue;
+        }
+        if let Some(conflicting_kind) = parsed.shapes.iter().find_map(|shape| {
+            let binding = shape.placeholder?;
+            if binding.idx.unwrap_or(0) != layout_idx {
+                return None;
+            }
+            let binding_kind = binding.kind?;
+            (binding_kind.is_content() && !placeholder_kinds_compatible(binding_kind, kind))
+                .then_some(binding_kind)
+        }) {
+            return Err(invalid_edit(format!(
+                "{}: placeholder-kind-mismatch: slide placeholder idx {} binds as {}, but layout {} defines {}",
+                slide.part,
+                layout_idx,
+                conflicting_kind.as_str(),
+                target_layout_part,
+                kind.as_str()
+            )));
         }
         if next_id == 0 || next_id > 2_147_483_647 {
             return Err(EditError::SlideIdSpaceExhausted);
