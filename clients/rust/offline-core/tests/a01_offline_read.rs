@@ -695,13 +695,14 @@ fn coverage_gaps_never_report_bare_no_local_match_without_notice() {
     let set_status = |last_sync: Option<i64>,
                       incomplete: bool,
                       window_days: i64,
-                      window_start_at: Option<i64>| {
+                      window_start_at: Option<i64>,
+                      updated_at: i64| {
         let mut status = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", last_sync);
         status.last_complete_at = last_sync.map(|at| at + 1_000);
         status.window_days = window_days;
         status.window_start_at = window_start_at;
         status.incomplete = incomplete;
-        status.updated_at = last_sync.unwrap_or(SYNC_AT);
+        status.updated_at = updated_at;
         core.a01_set_sync_status(&status).unwrap();
     };
 
@@ -732,10 +733,21 @@ fn coverage_gaps_never_report_bare_no_local_match_without_notice() {
             "synced window",
         ),
     ];
-    for (label, last_sync, incomplete, window_days, window_start_at, reason) in cases {
-        set_status(last_sync, incomplete, window_days, window_start_at);
+    for (idx, (label, last_sync, incomplete, window_days, window_start_at, reason)) in
+        cases.into_iter().enumerate()
+    {
+        // Use strictly increasing updated_at past owner_with_inbox's initial SYNC_AT
+        // so incomplete=true from an earlier case does not stick on equal timestamps.
+        set_status(
+            last_sync,
+            incomplete,
+            window_days,
+            window_start_at,
+            SYNC_AT + idx as i64 + 1,
+        );
         let cov = session.coverage(now).unwrap();
         assert_eq!(cov.access, A01AccessState::Allowed, "{label}");
+        assert_eq!(cov.incomplete, incomplete, "{label}");
         assert_eq!(cov.metadata_only, 0, "{label}");
         assert_eq!(cov.not_downloaded, 0, "{label}");
         assert_eq!(cov.body_cached, 1, "{label}");
@@ -905,6 +917,16 @@ fn license_upserts_fence_on_updated_at_and_fail_closed_on_ties() {
     assert_eq!(restored.access, A01AccessState::Allowed);
     assert_eq!(restored.state, A01SearchState::Hits);
     assert_eq!(restored.hits.len(), 1);
+
+    // Reverse equal-timestamp tie (updated_at=3000): grant followed by revocation fails closed.
+    core.a01_set_offline_license(&owner, "7", expires_at, true, 3_000)
+        .unwrap();
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::LicenseRevoked);
+    assert!(!session.is_unlocked());
+    let revoked_tie = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(revoked_tie.access, A01AccessState::LicenseRevoked);
+    assert_eq!(revoked_tie.state, A01SearchState::Denied);
+    assert!(revoked_tie.hits.is_empty());
 }
 
 #[test]
