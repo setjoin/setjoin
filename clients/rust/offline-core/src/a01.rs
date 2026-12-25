@@ -637,7 +637,7 @@ pub struct A01BodyResult {
 // ── Write API ────────────────────────────────────────────────────────────────
 
 impl OfflineCore {
-    fn a01_with_conn<T>(
+    pub(crate) fn a01_with_conn<T>(
         &self,
         run: impl FnOnce(&Connection) -> Result<T, OfflineError>,
     ) -> Result<T, OfflineError> {
@@ -935,6 +935,11 @@ impl OfflineCore {
         self.a01_with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             for table in [
+                "a02_draft_attachments",
+                "a02_outbox_attachments",
+                "a02_drafts",
+                "a02_outbox_items",
+                "a02_send_rights",
                 "a01_bodies",
                 "a01_message_tags",
                 "a01_messages",
@@ -959,7 +964,7 @@ impl OfflineCore {
 
 // ── Access gate & session ────────────────────────────────────────────────────
 
-fn ensure_owner_account(
+pub(crate) fn ensure_owner_account(
     conn: &Connection,
     owner_id: &str,
     account_id: &str,
@@ -990,7 +995,7 @@ fn ensure_owner_account(
     }
 }
 
-fn evaluate_access(
+pub(crate) fn evaluate_access(
     conn: &Connection,
     owner_id: &str,
     account_id: &str,

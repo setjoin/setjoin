@@ -23,6 +23,7 @@ use crate::recalc::{
     self, remap_dirty_sheet_indices_for_move, shift_dirty_sheet_indices,
     transform_dirty_for_grid_edit, CalcState, RecalcMode, RecalcReport,
 };
+use crate::spill::{SpillDiagnostic, SpillRange};
 use crate::styles::StyleTable;
 use crate::value::{is_xml_safe_text, CellValue};
 use crate::xml::{strip_attr_in_elements, MAIN_NS, OFFICE_REL_NS};
@@ -693,6 +694,21 @@ impl Workbook {
         let insert_at = source + 1;
         self.sheets.insert(insert_at, copy);
         shift_dirty_sheet_indices(&mut self.calc, insert_at);
+        let source_array_anchors: Vec<(CellAddr, Option<CellAddr>)> = self
+            .calc
+            .array_anchors
+            .range(
+                (source, CellAddr::new(1, 1)?)
+                    ..=(
+                        source,
+                        CellAddr::new(CellAddr::MAX_ROW, CellAddr::MAX_COLUMN)?,
+                    ),
+            )
+            .map(|((_, addr), end)| (*addr, *end))
+            .collect();
+        for (addr, end) in source_array_anchors {
+            self.calc.array_anchors.insert((insert_at, addr), end);
+        }
         for address in copied_formula_cells {
             self.calc.mark_cell(insert_at, address);
         }
@@ -1143,6 +1159,7 @@ impl Workbook {
         cell.style = new_style;
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
+        self.calc.array_anchors.remove(&(sheet_index, addr));
         self.calc.mark_cell(sheet_index, addr);
         Ok(())
     }
@@ -1188,7 +1205,22 @@ impl Workbook {
         cell.style = existing_style;
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
+        self.calc.array_anchors.remove(&(sheet_index, addr));
         self.calc.mark_cell(sheet_index, addr);
+        Ok(())
+    }
+
+    /// Replace a cell with a dynamic array formula (written as `t="array"` in
+    /// OOXML). Semantics are identical to [`Workbook::set_formula`], plus
+    /// explicit array-formula metadata is preserved across XLSX round-trips.
+    pub fn set_array_formula(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        formula: &str,
+    ) -> Result<()> {
+        self.set_formula(sheet_index, addr, formula)?;
+        self.calc.array_anchors.insert((sheet_index, addr), None);
         Ok(())
     }
 
@@ -1222,6 +1254,7 @@ impl Workbook {
         if removed {
             self.drop_caches_on_save = true;
             self.full_calc_on_load = true;
+            self.calc.array_anchors.remove(&(sheet_index, addr));
             self.calc.mark_cell(sheet_index, addr);
         }
         Ok(())
@@ -1303,23 +1336,125 @@ impl Workbook {
 
     /// Evaluate one cell without trusting a cached `<v>` value.
     ///
-    /// Literal cells return their stored value. Formula cells are evaluated by
-    /// a full recalculation of a clone, so a deliberately stale XLSX cache is
-    /// never returned as a computed result.
+    /// Literal cells return their stored value. Formula cells (and live
+    /// spilled ghost cells) are evaluated by a full recalculation of a clone,
+    /// so a deliberately stale XLSX cache is never returned as a computed
+    /// result.
     pub fn evaluate_cell(&self, sheet_index: usize, addr: CellAddr) -> Result<CellValue> {
         self.ensure_sheet_index(sheet_index)?;
-        let Some(cell) = self.cell(sheet_index, addr) else {
+        let clean = self.calc.has_calculated
+            && self.calc.dirty_cells.is_empty()
+            && self.calc.dirty_names.is_empty()
+            && !self.calc.dirty_all;
+        if let Some(cell) = self.cell(sheet_index, addr) {
+            if cell.formula.is_none() {
+                if !cell.value.is_empty() {
+                    return Ok(cell.value.clone());
+                }
+                if clean {
+                    if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
+                        return Ok(ghost.clone());
+                    }
+                    return Ok(CellValue::Empty);
+                }
+            }
+        } else if clean {
+            if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
+                return Ok(ghost.clone());
+            }
             return Ok(CellValue::Empty);
-        };
-        if cell.formula.is_none() {
-            return Ok(cell.value.clone());
+        }
+        let has_formulas = self
+            .sheets
+            .iter()
+            .any(|sheet| sheet.cells().any(|(_, c)| c.formula.is_some()));
+        if !has_formulas {
+            return Ok(CellValue::Empty);
         }
         let mut clone = self.clone();
         recalc::recalculate(&mut clone, RecalcMode::Full)?;
+        if let Some(ghost) = clone.calc.spill.ghost_values.get(&(sheet_index, addr)) {
+            return Ok(ghost.clone());
+        }
         Ok(clone
             .cell(sheet_index, addr)
-            .and_then(|cell| cell.cached.clone())
+            .and_then(|cell| {
+                if cell.formula.is_some() {
+                    cell.cached.clone()
+                } else {
+                    Some(cell.value.clone())
+                }
+            })
             .unwrap_or(CellValue::Empty))
+    }
+
+    /// Live spill range anchored at `addr`, if `addr` is currently spilling
+    /// across multiple cells.
+    pub fn spill_range(&self, sheet_index: usize, anchor: CellAddr) -> Option<&SpillRange> {
+        self.calc.spill.ranges.get(&(sheet_index, anchor))
+    }
+
+    /// All live multi-cell spill ranges on `sheet_index`, ordered by anchor.
+    pub fn spill_ranges(&self, sheet_index: usize) -> Vec<&SpillRange> {
+        self.calc
+            .spill
+            .ranges
+            .iter()
+            .filter_map(|((sheet, _), range)| (*sheet == sheet_index).then_some(range))
+            .collect()
+    }
+
+    /// If `addr` is a spilled ghost cell owned by a live dynamic array anchor,
+    /// return that anchor address. Returns `None` for anchors and ordinary cells.
+    pub fn spill_anchor_of(&self, sheet_index: usize, addr: CellAddr) -> Option<CellAddr> {
+        self.calc
+            .spill
+            .ghost_to_anchor
+            .get(&(sheet_index, addr))
+            .copied()
+    }
+
+    /// True when `addr` is currently occupied by a spilled ghost cell.
+    pub fn is_spilled_cell(&self, sheet_index: usize, addr: CellAddr) -> bool {
+        self.spill_anchor_of(sheet_index, addr).is_some()
+    }
+
+    /// Obstruction diagnostic for a spill anchor currently evaluating to `#SPILL!`.
+    pub fn spill_diagnostic(
+        &self,
+        sheet_index: usize,
+        anchor: CellAddr,
+    ) -> Option<&SpillDiagnostic> {
+        self.calc.spill.blocked.get(&(sheet_index, anchor))
+    }
+
+    /// Live computed value for a spilled ghost cell (`None` for non-ghost cells).
+    pub fn spilled_value(&self, sheet_index: usize, addr: CellAddr) -> Option<&CellValue> {
+        self.calc.spill.ghost_values.get(&(sheet_index, addr))
+    }
+
+    /// Effective display/computed value of a cell: cached computed result for
+    /// formula anchors, non-empty literal value for authored cells, live ghost
+    /// value for spilled cells, or the explicit blank value.
+    pub fn effective_value(&self, sheet_index: usize, addr: CellAddr) -> Option<&CellValue> {
+        if let Some(cell) = self.cell(sheet_index, addr) {
+            if cell.formula.is_some() {
+                return cell.cached.as_ref();
+            }
+            if !cell.value.is_empty() {
+                return Some(&cell.value);
+            }
+        }
+        if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
+            return Some(ghost);
+        }
+        self.cell(sheet_index, addr).map(|cell| &cell.value)
+    }
+
+    /// True when `addr` is marked as an explicit dynamic array (`t="array"`)
+    /// formula cell.
+    pub fn is_array_formula(&self, sheet_index: usize, addr: CellAddr) -> bool {
+        self.calc.array_anchors.contains_key(&(sheet_index, addr))
     }
 
     /// Explicitly recalculate every formula cell in the workbook.
@@ -1520,7 +1655,9 @@ impl Workbook {
                 }
                 for column in to_clear {
                     if row.cells.remove(&column).is_some() {
-                        dirty.push(CellAddr::new(row_index, column)?);
+                        let cleared = CellAddr::new(row_index, column)?;
+                        candidate.calc.array_anchors.remove(&(dest_sheet, cleared));
+                        dirty.push(cleared);
                     }
                 }
                 if row.cells.is_empty() && row_has_no_attributes(&row.open) {
@@ -1532,8 +1669,16 @@ impl Workbook {
             }
         }
         for (rel_row, rel_column, mut cell) in source_cells {
+            let source_address = CellAddr::new(
+                source_first.row() + rel_row,
+                source_first.column() + rel_column,
+            )?;
             let dest_address =
                 CellAddr::new(dest_first.row() + rel_row, dest_first.column() + rel_column)?;
+            let source_is_array = self
+                .calc
+                .array_anchors
+                .contains_key(&(source_sheet, source_address));
             if let Some(formula) = &cell.formula {
                 let shifted = shift_formula_references(formula, row_offset, column_offset)?;
                 if shifted.chars().count() > MAX_FORMULA_CHARS {
@@ -1544,6 +1689,22 @@ impl Workbook {
                 }
                 cell.formula = Some(shifted);
                 cell.cached = None;
+                if source_is_array {
+                    candidate
+                        .calc
+                        .array_anchors
+                        .insert((dest_sheet, dest_address), None);
+                } else {
+                    candidate
+                        .calc
+                        .array_anchors
+                        .remove(&(dest_sheet, dest_address));
+                }
+            } else {
+                candidate
+                    .calc
+                    .array_anchors
+                    .remove(&(dest_sheet, dest_address));
             }
             let sheet = candidate.sheets.get_mut(dest_sheet).ok_or_else(|| {
                 Error::Conflict(format!("sheet index {dest_sheet} does not exist"))

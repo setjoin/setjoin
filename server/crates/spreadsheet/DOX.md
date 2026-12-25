@@ -44,18 +44,25 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   date number format), booleans, the supported error literals in `value.rs`,
   empty cells and explicit blanks. Rich-text runs, phonetic runs, ISO
   `t="d"` cells, the 1904 date system and unknown cell types are refused.
-- Formulas: plain `normal` `<f>` only (`shared`, `array`, `dataTable` are
-  refused). Sheet qualifiers may be unquoted or quoted (with `''` escaping);
-  quoted names may contain `!`. 3D (`Sheet1:Sheet3!A1`), external
-  (`[Book]Sheet!A1`), structured (`Table1[Col]`) and references to missing
-  sheets are refused. String literals and error literals are skipped by the
-  reference scanner. A row/column insert or delete translates cell, range,
-  whole-row and whole-column references (anchors preserved) as described under
-  [Row and column edits and reference semantics](#row-and-column-edits-and-reference-semantics);
-  copy-paste offsets use [Relative copy shifting](#relative-copy-shifting).
-  C02 parses and evaluates the supported expression profile described under
-  [Formula evaluation and recalculation](#formula-evaluation-and-recalculation-c02-1028);
-  cached `<v>` values from a file are never authoritative calculation inputs.
+- Formulas: plain `normal` `<f>` and single-anchor dynamic array
+  `<f t="array" ref="...">` formulas (`shared` and `dataTable` are refused;
+  non-anchor `ref` is refused as `Unsupported`, reversed/invalid `ref` as
+  `Invalid`). Sheet qualifiers may be unquoted or quoted (with `''` escaping);
+  quoted names may contain `!`. Single-cell spill references (`A1#`, `$A$1#`,
+  `Sheet1!A1#`, `'My Sheet'!A1#`) are supported; range spill syntax (`A1:B2#`,
+  `A:A#`, `1:1#`), 3D (`Sheet1:Sheet3!A1`), external (`[Book]Sheet!A1`),
+  structured (`Table1[Col]`) and references to missing sheets are refused.
+  String literals and error literals are skipped by the reference scanner. A
+  row/column insert or delete translates cell, range, single-cell spill
+  (`A1#`), whole-row and whole-column references (anchors preserved) as
+  described under [Row and column edits and reference
+  semantics](#row-and-column-edits-and-reference-semantics); copy-paste offsets
+  use [Relative copy shifting](#relative-copy-shifting). C02/C04 parse and
+  evaluate the supported expression profile described under [Formula evaluation
+  and recalculation](#formula-evaluation-and-recalculation-c02-1028) and
+  [Dynamic array spill and `#SPILL!` recovery
+  (C04, #1076)](#dynamic-array-spill-and-spill-recovery-c04-1076); cached `<v>`
+  values from a file are never authoritative calculation inputs.
 - Workbook-scoped `definedNames` are preserved verbatim (raw XML) for
   non-grid edits unless the explicit defined-name API rewrites them. A
   row/column edit rewrites explicitly sheet-qualified cell and range
@@ -741,6 +748,59 @@ deterministic bytes and fail-closed no-clobber save), plus the
 `print_pdf::tests::sha256_matches_known_vectors` unit test.
 Run the same crate commands listed under Verification.
 
+## Dynamic array spill and `#SPILL!` recovery (C04, #1076)
+
+`src/spill.rs` adds workbook-level dynamic array spill behavior on top of C02
+(individual Excel functions remain owned by the X series):
+
+- **Values and operators:** 2D array literals (`{1,2;3,4}`, empty `{}`),
+  range expressions (`=A1:B3`), element-wise unary (`-`, `+`, `%`) and binary
+  arithmetic/concat/comparison operators with `(1,1)`/`(1,C)`/`(R,1)`
+  broadcasting (`#N/A` on mismatched extents), explicit implicit intersection
+  (`@` prefix: row-match for single column, column-match for single row,
+  top-left for constant literals, `#VALUE!` for 2D ranges or out-of-range
+  callers), and spill-range references (`A1#`, `$A$1#`, `Sheet1!A1#`,
+  `'My Sheet'!A1#`). Empty inputs inside a spilled range evaluate to `0`;
+  empty arrays (`{}`) evaluate to `#CALC!` without inventing stale values.
+  Dense spill materialization is capped at `MAX_SPILL_CELLS` (65,536).
+- **SpillRange and ghost separation:** live spilled ghost cell values live in
+  `CalcState::spill` rather than as authored `Sheet::rows` entries, keeping
+  user values/formulas distinct from ghosts and ensuring XLSX saves never emit
+  ghosts as fake literal cells that could block their own anchor on reopen.
+  Read views on `Workbook` are `spill_range`, `spill_ranges`,
+  `spill_anchor_of`, `is_spilled_cell`, `spill_diagnostic`, `spilled_value`,
+  `effective_value` and `is_array_formula`; `set_array_formula` marks explicit
+  `t="array"` metadata.
+- **Obstructions (`#SPILL!`):** before populating a multi-cell target, the
+  recalculator checks `Boundary` (overflow past `MAX_ROW`/`MAX_COLUMN`, caught
+  without materializing full columns), `Merged` (overlap with `<mergeCells>`),
+  `Occupied` (non-empty literal value or formula; formatted blank cells do not
+  block), and `Overlap` (collision with another live spill range). On any
+  obstruction the anchor evaluates to `#SPILL!`, `spill_diagnostic` records
+  the `SpillBlockerKind`, target shape, concrete blocker coordinates and
+  message, and no blocking or target cell is overwritten.
+- **Recovery and propagation:** clearing blockers, modifying source ranges,
+  shrinking/expanding spills, clearing/overwriting live ghost cells, or
+  removing an overlapping spill anchor automatically clears stale ghosts and
+  propagates recalculation to downstream `A1#` dependents (including
+  cross-sheet `Sheet1!A1#`), direct ghost-cell consumers and recovered
+  blocked anchors.
+- **OOXML round-trip profile:** anchors with live spills write
+  `<f t="array" ref="A1:B2">`, blocked anchors write `<f t="array" ref="A1">`,
+  and explicit `array_anchors` preserve `t="array"` metadata. Cached `<v>`
+  values remain untrusted file caches (`has_calculated` starts `false` on
+  open); when opening a package whose `<f t="array" ref="A1:B2">` contains
+  formula-less follower cells inside `ref`, those follower literals are
+  cleared as cached outputs rather than treated as user-authored blockers
+  (cells carrying their own `<f>` formula or lying outside any imported `ref`
+  remain blockers). Reopening and recalculating reproduces identical live spill
+  ranges, ghost values, `#SPILL!` diagnostics and `A1#` dependents. Non-spilling
+  cells referenced with `#` return `#REF!` (only genuinely blocked spill
+  anchors propagate `#SPILL!`). External/3D/structured dynamic array formulas,
+  overlapping imported `t="array" ref="..."` ranges, `shared`/`dataTable`
+  formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
+  formulas and non-anchor `ref` ranges return `Error::Unsupported`.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
@@ -763,19 +823,23 @@ Run the same crate commands listed under Verification.
   literal is never written.
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
-- Refused outside this slice: shared/array formulas, sheet rename/delete,
+- Refused outside this slice: `shared`/`dataTable` formulas, sheet
+  rename/delete,
   defined-name copying (sheet copy), sheet-scoped defined names, rich text,
   comments, charts/drawings, tables/pivots, autofilters, data
   validation/conditional formatting, protection, macros, external links,
   `calcChain`, 1904 dates, custom XML/metadata parts, hidden sheets, templates
-  and non-canonical package layouts. Grid edits additionally refuse spill
-  (`A1#`) and R1C1-shaped references, ranges spanning different sheets on an
-  edited sheet, defined names with unqualified cell/range references,
-  `mergeCell` attributes beyond `ref`, and `<col>` definitions without valid
-  `min`/`max`; copy shifting refuses spill/R1C1 and mixed-sheet ranges. Each
-  refusal leaves the model and original untouched. Real Excel-authored files
-  usually contain some of the refused objects and are therefore refused until
-  a later slice explicitly adds them; the caller keeps the original.
+  and non-canonical package layouts. Grid edits additionally refuse range spill
+  syntax (`A1:B2#`, `A:A#`, `1:1#`) and R1C1-shaped references, ranges spanning
+  different sheets on an edited sheet, defined names with unqualified
+  cell/range references, `mergeCell` attributes beyond `ref`, and `<col>`
+  definitions without valid `min`/`max`; copy shifting refuses range spill/R1C1
+  and mixed-sheet ranges. Single-cell spill references (`A1#`, `$A$1#`,
+  `Sheet1!A1#`, `'My Sheet'!A1#`) translate in both grid edits and copy
+  shifting. Each refusal leaves the model and original untouched. Real
+  Excel-authored files usually contain some of the refused objects and are
+  therefore refused until a later slice explicitly adds them; the caller keeps
+  the original.
 - ZIP metadata/compression, `docProps`/theme bytes (except app stale-title
   guard) and unused shared strings are not preserved as authored; shared
   strings and `dimension` are regenerated, `spans` is dropped, and inline

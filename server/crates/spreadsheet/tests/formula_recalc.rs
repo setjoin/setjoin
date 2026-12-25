@@ -301,13 +301,13 @@ fn stale_caches_in_grid_fixture_are_ignored_and_incremental_matches_full_and_reo
         "E3 is a text branch"
     );
     cached_number(&workbook, 1, "A2", 280.0);
-    // `Data!B1` is the bare formula `Total`; a multi-cell range in scalar
-    // context is outside the dynamic-array profile and yields #VALUE!.
-    cached_error(&workbook, 1, "B1", "#VALUE!");
+    // `Data!B1` is the bare formula `Total` (`'Grid'!$B$2:$B$5`), a 4x1 spill
+    // blocked by `Data!B2:B4`, so it evaluates to `#SPILL!` and propagates to `A6`.
+    cached_error(&workbook, 1, "B1", "#SPILL!");
     cached_number(&workbook, 1, "B2", 200.0);
     cached_number(&workbook, 1, "C1", 390.0);
     cached_number(&workbook, 1, "A3", 280.0);
-    cached_error(&workbook, 1, "A6", "#VALUE!");
+    cached_error(&workbook, 1, "A6", "#SPILL!");
     // Untouched clean formula formulas keep their computed caches.
     cached_number(&workbook, 0, "E2", 1.0);
     cached_number(&workbook, 0, "E1", 0.0);
@@ -995,8 +995,8 @@ fn defined_names_evaluate_update_incrementally_and_validate() {
     );
     assert_eq!(
         grid.evaluate_cell(1, a1("B1")).expect("Data B1 bare Total"),
-        CellValue::Error("#VALUE!".to_owned()),
-        "a multi-cell range in scalar context is not a dynamic-array spill"
+        CellValue::Error("#SPILL!".to_owned()),
+        "Total (4x1) at Data!B1 is blocked by Data!B2:B4 and evaluates to #SPILL!"
     );
     assert_eq!(
         grid.evaluate_cell(1, a1("B2")).expect("Data B2 Single"),
@@ -1028,7 +1028,11 @@ fn defined_names_evaluate_update_incrementally_and_validate() {
         .expect("bare Range");
     named_range.recalculate().expect("named range recalc");
     cached_number(&named_range, 0, "B1", 30.0);
-    cached_error(&named_range, 0, "B2", "#VALUE!");
+    cached_number(&named_range, 0, "B2", 10.0);
+    assert_eq!(
+        named_range.spilled_value(0, a1("B3")),
+        Some(&CellValue::Number(20.0))
+    );
     let openpyxl = Workbook::open(fixture("openpyxl_workbook.xlsx")).expect("openpyxl fixture");
     assert_eq!(
         openpyxl.defined_name("Rate").expect("Rate"),

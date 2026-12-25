@@ -18,13 +18,17 @@ use std::rc::Rc;
 use crate::address::CellAddr;
 use crate::error::{Error, Result};
 use crate::eval::{
-    evaluate_to_cell_value_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
-    Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
+    evaluate_for_spill_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
+    EvalOutput, Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
     MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH, MAX_NAME_CACHE_BYTES, RECALC_EVAL_WORK_BUDGET,
 };
 use crate::grid::GridEdit;
 use crate::model::Workbook;
 use crate::names::parse_defined_names;
+use crate::spill::{
+    check_spill_obstruction, parse_merge_ranges, remap_array_anchors_for_move, shift_array_anchors,
+    SpillBlockerKind, SpillDiagnostic, SpillRange, SpillState,
+};
 use crate::value::CellValue;
 
 /// A cell location in the workbook (sheet index plus address).
@@ -75,6 +79,11 @@ pub(crate) struct CalcState {
     /// Conservative full-recalculation request (for example when pending dirty
     /// seeds cannot be shifted safely by a grid edit).
     pub(crate) dirty_all: bool,
+    /// Formula cells explicitly marked as dynamic array (`t="array"`) formulas
+    /// and their optional declared range end address from OOXML `ref`.
+    pub(crate) array_anchors: BTreeMap<(usize, CellAddr), Option<CellAddr>>,
+    /// Live dynamic array spill ranges, ghost cells and `#SPILL!` diagnostics.
+    pub(crate) spill: SpillState,
 }
 
 impl CalcState {
@@ -101,6 +110,8 @@ pub(crate) fn shift_dirty_sheet_indices(state: &mut CalcState, inserted_at: usiz
         updated.insert((shifted, address));
     }
     state.dirty_cells = updated;
+    shift_array_anchors(&mut state.array_anchors, inserted_at);
+    state.spill.shift_sheet_indices(inserted_at);
 }
 
 /// Remap pending dirty cell sheet indices after `move_sheet(from, to)`.
@@ -123,6 +134,44 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
         updated.insert((mapped, address));
     }
     state.dirty_cells = updated;
+    remap_array_anchors_for_move(&mut state.array_anchors, from, to);
+    state.spill.remap_sheet_indices_for_move(from, to);
+}
+
+fn transform_addr_for_grid_edit(addr: CellAddr, edit: GridEdit) -> Option<CellAddr> {
+    let mut row = addr.row();
+    let mut column = addr.column();
+    match edit {
+        GridEdit::InsertRows { at, count } => {
+            if row >= at {
+                row = row.checked_add(count).filter(|v| *v <= CellAddr::MAX_ROW)?;
+            }
+        }
+        GridEdit::DeleteRows { at, count } => {
+            let end = at.saturating_add(count).saturating_sub(1);
+            if row >= at && row <= end {
+                return None;
+            } else if row > end {
+                row -= count;
+            }
+        }
+        GridEdit::InsertColumns { at, count } => {
+            if column >= at {
+                column = column
+                    .checked_add(count)
+                    .filter(|v| *v <= CellAddr::MAX_COLUMN)?;
+            }
+        }
+        GridEdit::DeleteColumns { at, count } => {
+            let end = at.saturating_add(count).saturating_sub(1);
+            if column >= at && column <= end {
+                return None;
+            } else if column > end {
+                column -= count;
+            }
+        }
+    }
+    CellAddr::new(row, column).ok()
 }
 
 /// Move or remove pending dirty cells in the edited sheet according to a grid
@@ -133,6 +182,24 @@ pub(crate) fn transform_dirty_for_grid_edit(
     sheet_index: usize,
     edit: GridEdit,
 ) {
+    // Shift explicit array-anchor metadata with the grid edit and clear
+    // runtime spill coordinates (which must be recomputed after grid moves).
+    let old_anchors = std::mem::take(&mut state.array_anchors);
+    for ((sheet, anchor), end_opt) in old_anchors {
+        if sheet != sheet_index {
+            state.array_anchors.insert((sheet, anchor), end_opt);
+            continue;
+        }
+        if let Some(new_anchor) = transform_addr_for_grid_edit(anchor, edit) {
+            let new_end = end_opt.and_then(|end| transform_addr_for_grid_edit(end, edit));
+            state.array_anchors.insert((sheet, new_anchor), new_end);
+        }
+    }
+    if !state.spill.ranges.is_empty() || !state.spill.blocked.is_empty() {
+        state.spill.clear_all();
+        state.dirty_all = true;
+    }
+
     if state.dirty_all {
         return;
     }
@@ -272,6 +339,8 @@ const MAX_REVERSE_INDEX_ENTRIES: usize = MAX_GRAPH_EDGES;
 /// pass. Exceeding it falls back to a full recalculation instead of letting
 /// dirty-cell range scans run unbounded.
 const DIRTY_SCAN_BUDGET: usize = COLLECT_WORK_BUDGET;
+/// Hard cap on dynamic spill convergence waves per recalculation run.
+const MAX_SPILL_WAVES: usize = 32;
 /// Hard cumulative budget for cached formula results retained by one
 /// recalculation run, covering clean-cache seeding, the evaluation overlay and
 /// the pending assignments. Exceeding it fails closed before any cache commits.
@@ -398,13 +467,25 @@ fn charge_expression_ast(expression: &Expr, collector: &mut Collector) -> Result
                     collector.charge(sheet.len())?;
                 }
             }
+            Expr::SpillRef { sheet, .. } => {
+                if let Some(sheet) = sheet {
+                    collector.charge(sheet.len())?;
+                }
+            }
             Expr::Call { name, args } => {
                 collector.charge(name.len())?;
                 for argument in args {
                     stack.push(argument);
                 }
             }
-            Expr::Unary { operand, .. } | Expr::Percent(operand) => stack.push(operand),
+            Expr::Array { values, .. } => {
+                for value in values {
+                    stack.push(value);
+                }
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Percent(operand)
+            | Expr::ImplicitIntersect(operand) => stack.push(operand),
             Expr::Binary { left, right, .. } => {
                 stack.push(left);
                 stack.push(right);
@@ -564,8 +645,34 @@ impl ExpansionContext<'_> {
                 }
                 Ok(())
             }
+            Expr::SpillRef { sheet, row, column } => {
+                let target_sheet = match sheet {
+                    Some(name) => self.workbook.sheet_index(name),
+                    None => Some(context_sheet),
+                };
+                if let (Some(target_sheet), Ok(addr)) = (target_sheet, CellAddr::new(*row, *column))
+                {
+                    self.collector.charge(1)?;
+                    output.regions.insert(Region {
+                        sheet: target_sheet,
+                        row_start: addr.row(),
+                        row_end: addr.row(),
+                        column_start: addr.column(),
+                        column_end: addr.column(),
+                    });
+                }
+                Ok(())
+            }
+            Expr::Array { values, .. } => {
+                for value in values {
+                    self.collect_expression(value, context_sheet, depth + 1, output)?;
+                }
+                Ok(())
+            }
             Expr::Name(name) => self.collect_name(name, context_sheet, depth, output),
-            Expr::Unary { operand, .. } | Expr::Percent(operand) => {
+            Expr::Unary { operand, .. }
+            | Expr::Percent(operand)
+            | Expr::ImplicitIntersect(operand) => {
                 self.collect_expression(operand, context_sheet, depth + 1, output)
             }
             Expr::Binary { left, right, .. } => {
@@ -1015,6 +1122,11 @@ impl DependencyGraph {
                         seed(*id, &mut dirty, &mut queue);
                     }
                 }
+                for anchor in state.spill.anchors_overlapping_cell(sheet_index, address) {
+                    if let Some(id) = self.node_by_cell.get(&(sheet_index, anchor)) {
+                        seed(*id, &mut dirty, &mut queue);
+                    }
+                }
             }
             if let Some(ranges) = self.range_rev.get(&sheet_index) {
                 let comparisons = ranges.len().saturating_mul(addresses.len());
@@ -1055,9 +1167,28 @@ impl DependencyGraph {
     /// from the complete dependency graph keeps incremental recalculation in
     /// parity with full recalculation when a dirty node also depends on a
     /// clean cycle member.
-    fn cycle_blocked_nodes(&self) -> BTreeSet<usize> {
+    fn cycle_blocked_nodes(
+        &self,
+        dyn_forward: &[BTreeSet<usize>],
+        dyn_dependents: &[BTreeSet<usize>],
+    ) -> BTreeSet<usize> {
         let count = self.nodes.len();
-        let mut indegree: Vec<usize> = self.forward.iter().map(Vec::len).collect();
+        let mut indegree: Vec<usize> = self
+            .forward
+            .iter()
+            .enumerate()
+            .map(|(id, static_deps)| {
+                let mut total = static_deps.len();
+                if let Some(extra) = dyn_forward.get(id) {
+                    for dep in extra {
+                        if static_deps.binary_search(dep).is_err() {
+                            total += 1;
+                        }
+                    }
+                }
+                total
+            })
+            .collect();
         let mut ready: VecDeque<usize> = indegree
             .iter()
             .enumerate()
@@ -1076,6 +1207,20 @@ impl DependencyGraph {
                     }
                 }
             }
+            if let Some(extra_consumers) = dyn_dependents.get(id) {
+                for consumer in extra_consumers {
+                    let already_static = self
+                        .dependents
+                        .get(id)
+                        .is_some_and(|s| s.binary_search(consumer).is_ok());
+                    if !already_static && indegree[*consumer] > 0 {
+                        indegree[*consumer] -= 1;
+                        if indegree[*consumer] == 0 {
+                            ready.push_back(*consumer);
+                        }
+                    }
+                }
+            }
         }
         let mut blocked: BTreeSet<usize> = (0..count)
             .filter(|id| !processed[*id] || self.nodes[*id].name_cycle)
@@ -1084,6 +1229,13 @@ impl DependencyGraph {
         while let Some(id) = queue.pop_front() {
             if let Some(consumers) = self.dependents.get(id) {
                 for consumer in consumers {
+                    if blocked.insert(*consumer) {
+                        queue.push_back(*consumer);
+                    }
+                }
+            }
+            if let Some(extra_consumers) = dyn_dependents.get(id) {
+                for consumer in extra_consumers {
                     if blocked.insert(*consumer) {
                         queue.push_back(*consumer);
                     }
@@ -1225,6 +1377,97 @@ fn charge_cache_bytes(used: &mut usize, add: usize, limit: usize) -> Result<()> 
     Ok(())
 }
 
+fn charge_scan(scan_work: &mut usize, units: usize) -> Result<()> {
+    *scan_work = scan_work.saturating_add(units);
+    if *scan_work > DIRTY_SCAN_BUDGET {
+        return Err(Error::LimitExceeded(
+            "recalculation ghost dependency scan exceeded budget".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Collect every node transitively upstream of `start` via static or dynamic
+/// ghost-cell edges under the shared `DIRTY_SCAN_BUDGET`.
+fn collect_upstream_nodes(
+    start: usize,
+    static_forward: &[Vec<usize>],
+    dyn_forward: &[BTreeSet<usize>],
+    scan_work: &mut usize,
+) -> Result<BTreeSet<usize>> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(start);
+    visited.insert(start);
+    while let Some(node) = queue.pop_front() {
+        charge_scan(scan_work, 1)?;
+        if let Some(deps) = static_forward.get(node) {
+            for &dep in deps {
+                charge_scan(scan_work, 1)?;
+                if visited.insert(dep) {
+                    queue.push_back(dep);
+                }
+            }
+        }
+        if let Some(deps) = dyn_forward.get(node) {
+            for &dep in deps {
+                charge_scan(scan_work, 1)?;
+                if visited.insert(dep) {
+                    queue.push_back(dep);
+                }
+            }
+        }
+    }
+    Ok(visited)
+}
+
+/// Record dynamic `consumer -> anchor` edges for every formula referencing a
+/// spilled ghost cell directly or through a range. Returns true when at least
+/// one new dynamic edge was added.
+fn discover_ghost_edges(
+    graph: &DependencyGraph,
+    ghost_to_anchor: &BTreeMap<(usize, CellAddr), CellAddr>,
+    skip_anchors: Option<&BTreeSet<usize>>,
+    dyn_forward: &mut [BTreeSet<usize>],
+    dyn_dependents: &mut [BTreeSet<usize>],
+    scan_work: &mut usize,
+) -> Result<bool> {
+    let mut added = false;
+    for ((sheet_index, ghost_addr), anchor_addr) in ghost_to_anchor {
+        charge_scan(scan_work, 1)?;
+        let Some(&anchor_id) = graph.node_by_cell.get(&(*sheet_index, *anchor_addr)) else {
+            continue;
+        };
+        if skip_anchors.is_some_and(|dirty| dirty.contains(&anchor_id)) {
+            continue;
+        }
+        let mut record = |consumer_id: usize| {
+            let already_static = graph
+                .forward
+                .get(consumer_id)
+                .is_some_and(|s| s.binary_search(&anchor_id).is_ok());
+            if !already_static && dyn_forward[consumer_id].insert(anchor_id) {
+                dyn_dependents[anchor_id].insert(consumer_id);
+                added = true;
+            }
+        };
+        if let Some(ids) = graph.cell_rev.get(&(*sheet_index, *ghost_addr)) {
+            for &consumer_id in ids {
+                record(consumer_id);
+            }
+        }
+        if let Some(ranges) = graph.range_rev.get(sheet_index) {
+            charge_scan(scan_work, ranges.len())?;
+            for (region, consumer_id) in ranges {
+                if region.contains(*ghost_addr) {
+                    record(*consumer_id);
+                }
+            }
+        }
+    }
+    Ok(added)
+}
+
 /// Recalculate formulas on `workbook`.
 pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<RecalcReport> {
     recalculate_with_limits(workbook, mode, RecalcEvalLimits::DEFAULT)
@@ -1247,191 +1490,639 @@ fn recalculate_with_limits(
     }
     let full = matches!(mode, RecalcMode::Full);
     let total_formulas = graph.nodes.len();
-    let dirty = match graph.dirty_nodes(&workbook.calc, full) {
+    let merges_by_sheet: Vec<Vec<(CellAddr, CellAddr)>> =
+        workbook.sheets.iter().map(parse_merge_ranges).collect();
+
+    let mut base_dirty = match graph.dirty_nodes(&workbook.calc, full) {
         DirtyNodes::Selected(dirty) => dirty,
         DirtyNodes::All => (0..total_formulas).collect(),
     };
-    let blocked = graph.cycle_blocked_nodes();
-    let active_dirty: BTreeSet<usize> = dirty
-        .iter()
-        .copied()
-        .filter(|id| !blocked.contains(id))
-        .collect();
-    let has_active_dirty_consumer = |id: usize| {
-        graph
-            .dependents
-            .get(id)
-            .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
-    };
+    let is_full_selection = base_dirty.len() == total_formulas;
+    let max_waves = MAX_SPILL_WAVES.min(total_formulas.saturating_add(2)).max(1);
 
-    let mut overlay: ResultOverlay = BTreeMap::new();
-    let mut total_cache_bytes = 0usize;
-    // Only a workbook that has completed a valid calculation may reuse cached
-    // formula results as inputs, and only for clean (non-dirty) nodes during
-    // incremental work. Imported `<v>` caches start with `has_calculated ==
-    // false` and are never seeded into the overlay.
-    if workbook.calc.has_calculated && !full {
-        for (id, node) in graph.nodes.iter().enumerate() {
-            if dirty.contains(&id) {
-                continue;
-            }
-            if !has_active_dirty_consumer(id) {
-                continue;
-            }
-            let Some(cell) = workbook.cell(node.key.0, node.key.1) else {
-                continue;
-            };
-            if cell.formula.is_none() {
-                continue;
-            }
-            if let Some(cached) = &cell.cached {
-                charge_cache_bytes(
-                    &mut total_cache_bytes,
-                    cell_value_payload_bytes(cached),
-                    limits.total_cache_bytes,
-                )?;
-                overlay.insert(node.key, cached.clone());
-            }
-        }
-    }
-    let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
-    let mut cycle_keys: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
+    // Dynamic ghost-cell dependency edges discovered from live spill ranges.
+    // These persist across waves so full, reopen, and incremental runs all
+    // evaluate ghost-cell consumers strictly after their anchors and detect
+    // ghost-cell cycles deterministically.
+    let mut dyn_forward: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); total_formulas];
+    let mut dyn_dependents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); total_formulas];
+    let mut forced_overlap_losers: BTreeMap<(usize, CellAddr), SpillDiagnostic> = BTreeMap::new();
+    let mut scan_work = 0usize;
     let mut total_work = 0usize;
     let mut total_value_elements = 0usize;
 
-    let mut indegree: BTreeMap<usize, usize> = BTreeMap::new();
-    for id in &active_dirty {
-        let mut count = 0usize;
-        if let Some(dependencies) = graph.forward.get(*id) {
-            for dependency in dependencies {
-                if active_dirty.contains(dependency) {
-                    count += 1;
+    // Seed dynamic edges ONLY from clean, untouched live spills on incremental
+    // runs so dirty or removed anchors never inject stale cycle edges.
+    if workbook.calc.has_calculated && !full && !is_full_selection {
+        discover_ghost_edges(
+            &graph,
+            &workbook.calc.spill.ghost_to_anchor,
+            Some(&base_dirty),
+            &mut dyn_forward,
+            &mut dyn_dependents,
+            &mut scan_work,
+        )?;
+    }
+
+    let mut final_assignments: Vec<((usize, CellAddr), CellValue)> = Vec::new();
+    let mut final_cycle_cells: Vec<CellLocation> = Vec::new();
+    let mut final_dirty_count = 0usize;
+    let mut final_spill = SpillState::default();
+    let mut converged = false;
+
+    for _wave in 0..max_waves {
+        let blocked = graph.cycle_blocked_nodes(&dyn_forward, &dyn_dependents);
+        let dirty = base_dirty.clone();
+        let active_dirty: BTreeSet<usize> = dirty
+            .iter()
+            .copied()
+            .filter(|id| !blocked.contains(id))
+            .collect();
+        let has_active_dirty_consumer = |id: usize| {
+            graph
+                .dependents
+                .get(id)
+                .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+                || dyn_dependents
+                    .get(id)
+                    .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+        };
+
+        let mut overlay: ResultOverlay = BTreeMap::new();
+        let mut total_cache_bytes = 0usize;
+        let mut next_spill = if full || !workbook.calc.has_calculated || is_full_selection {
+            SpillState::default()
+        } else {
+            let mut state = workbook.calc.spill.clone();
+            for id in &dirty {
+                let key = graph.nodes[*id].key;
+                state.clear_anchor(key.0, key.1);
+            }
+            // Also clear any formerly live spill anchor whose formula cell was
+            // deleted or replaced with a literal since the previous run.
+            let stale_anchors: Vec<(usize, CellAddr)> = state
+                .ranges
+                .keys()
+                .copied()
+                .filter(|key| !graph.node_by_cell.contains_key(key))
+                .collect();
+            for (sheet_index, anchor) in stale_anchors {
+                state.clear_anchor(sheet_index, anchor);
+            }
+            let stale_blocked: Vec<(usize, CellAddr)> = state
+                .blocked
+                .keys()
+                .copied()
+                .filter(|key| !graph.node_by_cell.contains_key(key))
+                .collect();
+            for (sheet_index, anchor) in stale_blocked {
+                state.clear_anchor(sheet_index, anchor);
+            }
+            state
+        };
+
+        // Only a workbook that has completed a valid calculation may reuse cached
+        // formula results (and clean spilled ghost values) as inputs, and only for
+        // clean (non-dirty) nodes during incremental work. Imported `<v>` caches
+        // start with `has_calculated == false` and are never seeded into the
+        // overlay.
+        if workbook.calc.has_calculated && !full && !is_full_selection {
+            for (id, node) in graph.nodes.iter().enumerate() {
+                if dirty.contains(&id) {
+                    continue;
+                }
+                if !has_active_dirty_consumer(id) {
+                    continue;
+                }
+                let Some(cell) = workbook.cell(node.key.0, node.key.1) else {
+                    continue;
+                };
+                if cell.formula.is_none() {
+                    continue;
+                }
+                if let Some(cached) = &cell.cached {
+                    charge_cache_bytes(
+                        &mut total_cache_bytes,
+                        cell_value_payload_bytes(cached),
+                        limits.total_cache_bytes,
+                    )?;
+                    overlay.insert(node.key, cached.clone());
                 }
             }
+            // Seed clean spilled ghost values so dirty formulas referencing
+            // clean ghost cells (directly or via `A1#`) observe live values.
+            for ((sheet_index, ghost_addr), value) in &next_spill.ghost_values {
+                charge_cache_bytes(
+                    &mut total_cache_bytes,
+                    cell_value_payload_bytes(value),
+                    limits.total_cache_bytes,
+                )?;
+                overlay.insert((*sheet_index, *ghost_addr), value.clone());
+            }
         }
-        indegree.insert(*id, count);
-    }
-    let mut ready: BTreeSet<usize> = active_dirty
-        .iter()
-        .filter(|id| indegree.get(id) == Some(&0))
-        .copied()
-        .collect();
-    let mut evaluated: BTreeSet<usize> = BTreeSet::new();
 
-    while let Some(id) = ready.pop_first() {
-        let node = &graph.nodes[id];
-        let (result, is_cycle) = if node.name_cycle {
-            (CellValue::Error("#VALUE!".to_owned()), true)
-        } else if let Some(expression) = &node.expression {
-            let remaining_work = limits.total_work.saturating_sub(total_work);
-            let remaining_elements = limits
-                .total_value_elements
-                .saturating_sub(total_value_elements);
-            let node_work_limit = limits.node_work.min(remaining_work);
-            let node_element_limit = limits.node_value_elements.min(remaining_elements);
-            let mut node_budget = EvalBudget::with_value_limit(node_work_limit, node_element_limit);
-            let result = evaluate_to_cell_value_with_budget(
-                expression,
-                node.key.0,
-                workbook,
-                &graph.names,
-                &overlay,
-                &mut node_budget,
-            );
-            if node_budget.exhausted() {
-                let reason = if node_budget.remaining_name_cache_bytes() == 0 {
-                    "defined-name cache byte budget"
-                } else if node_budget.remaining_value_elements() == 0 {
-                    "materialized value element budget"
-                } else if node_budget.remaining() == 0 {
-                    "work budget"
-                } else if node_budget.is_truncated() {
-                    "formula depth limit"
-                } else {
-                    "evaluation budget"
-                };
-                return Err(Error::LimitExceeded(format!(
-                    "recalculation cell evaluation exhausted the {reason}"
-                )));
+        let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
+        let mut cycle_keys: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
+        let mut new_overlap_evictions: Vec<((usize, CellAddr), SpillDiagnostic)> = Vec::new();
+
+        let mut indegree: BTreeMap<usize, usize> = BTreeMap::new();
+        for id in &active_dirty {
+            let mut count = 0usize;
+            if let Some(dependencies) = graph.forward.get(*id) {
+                for dependency in dependencies {
+                    if active_dirty.contains(dependency) {
+                        count += 1;
+                    }
+                }
             }
-            let node_work = node_work_limit.saturating_sub(node_budget.remaining());
-            let node_value_elements =
-                node_element_limit.saturating_sub(node_budget.remaining_value_elements());
-            total_work = total_work.saturating_add(node_work);
-            total_value_elements = total_value_elements.saturating_add(node_value_elements);
-            if total_work > limits.total_work || total_value_elements > limits.total_value_elements
-            {
-                return Err(Error::LimitExceeded(format!(
-                    "recalculation exceeded {} work units or {} materialized value elements",
-                    limits.total_work, limits.total_value_elements
-                )));
+            if let Some(extra_deps) = dyn_forward.get(*id) {
+                for dependency in extra_deps {
+                    let already_static = graph
+                        .forward
+                        .get(*id)
+                        .is_some_and(|s| s.binary_search(dependency).is_ok());
+                    if !already_static && active_dirty.contains(dependency) {
+                        count += 1;
+                    }
+                }
             }
-            (result, false)
-        } else {
-            (CellValue::Error("#VALUE!".to_owned()), false)
-        };
-        if is_cycle {
-            cycle_keys.insert(node.key);
+            indegree.insert(*id, count);
         }
-        let payload_bytes = cell_value_payload_bytes(&result);
-        charge_cache_bytes(
-            &mut total_cache_bytes,
-            payload_bytes,
-            limits.total_cache_bytes,
-        )?;
-        if has_active_dirty_consumer(id) {
+        let mut ready: BTreeSet<usize> = active_dirty
+            .iter()
+            .filter(|id| indegree.get(id) == Some(&0))
+            .copied()
+            .collect();
+        let mut evaluated: BTreeSet<usize> = BTreeSet::new();
+
+        while let Some(id) = ready.pop_first() {
+            let node = &graph.nodes[id];
+            let (sheet_index, anchor) = node.key;
+            let (result, is_cycle) = if node.name_cycle {
+                next_spill.clear_anchor(sheet_index, anchor);
+                (CellValue::Error("#VALUE!".to_owned()), true)
+            } else if let Some(expression) = &node.expression {
+                let remaining_work = limits.total_work.saturating_sub(total_work);
+                let remaining_elements = limits
+                    .total_value_elements
+                    .saturating_sub(total_value_elements);
+                if remaining_work == 0 || remaining_elements == 0 {
+                    return Err(Error::LimitExceeded(format!(
+                        "recalculation exceeded {} work units or {} materialized value elements",
+                        limits.total_work, limits.total_value_elements
+                    )));
+                }
+                let node_work_limit = limits.node_work.min(remaining_work);
+                let node_element_limit = limits.node_value_elements.min(remaining_elements);
+                let mut node_budget =
+                    EvalBudget::with_value_limit(node_work_limit, node_element_limit);
+                let output = evaluate_for_spill_with_budget(
+                    expression,
+                    CellLocation {
+                        sheet_index,
+                        address: anchor,
+                    },
+                    workbook,
+                    &graph.names,
+                    &overlay,
+                    &next_spill.ranges,
+                    &next_spill.blocked,
+                    &mut node_budget,
+                );
+                if node_budget.exhausted() {
+                    let reason = if node_budget.remaining_name_cache_bytes() == 0 {
+                        "defined-name cache byte budget"
+                    } else if node_budget.remaining_value_elements() == 0 {
+                        "materialized value element budget"
+                    } else if node_budget.remaining() == 0 {
+                        "work budget"
+                    } else if node_budget.is_truncated() {
+                        "formula depth limit"
+                    } else {
+                        "evaluation budget"
+                    };
+                    return Err(Error::LimitExceeded(format!(
+                        "recalculation cell evaluation exhausted the {reason}"
+                    )));
+                }
+                let node_work = node_work_limit.saturating_sub(node_budget.remaining());
+                let node_value_elements =
+                    node_element_limit.saturating_sub(node_budget.remaining_value_elements());
+                total_work = total_work.saturating_add(node_work);
+                total_value_elements = total_value_elements.saturating_add(node_value_elements);
+                if total_work > limits.total_work
+                    || total_value_elements > limits.total_value_elements
+                {
+                    return Err(Error::LimitExceeded(format!(
+                        "recalculation exceeded {} work units or {} materialized value elements",
+                        limits.total_work, limits.total_value_elements
+                    )));
+                }
+                let anchor_value = match output {
+                    EvalOutput::Scalar(value) => {
+                        next_spill.clear_anchor(sheet_index, anchor);
+                        value
+                    }
+                    EvalOutput::EmptyArray => {
+                        next_spill.clear_anchor(sheet_index, anchor);
+                        CellValue::Error("#CALC!".to_owned())
+                    }
+                    EvalOutput::BoundaryOverflow { rows, cols } => {
+                        next_spill.record_blocked(SpillDiagnostic {
+                            anchor: CellLocation {
+                                sheet_index,
+                                address: anchor,
+                            },
+                            kind: SpillBlockerKind::Boundary,
+                            target_rows: rows,
+                            target_cols: cols,
+                            blockers: vec![anchor],
+                            message: format!(
+                                "spill from {} ({rows}x{cols}) overflows worksheet boundary ({} rows x {} cols)",
+                                anchor.to_a1(),
+                                CellAddr::MAX_ROW,
+                                CellAddr::MAX_COLUMN
+                            ),
+                        });
+                        CellValue::Error("#SPILL!".to_owned())
+                    }
+                    EvalOutput::Array { rows, cols, values } => {
+                        if let Some(forced_diag) = forced_overlap_losers.get(&(sheet_index, anchor))
+                        {
+                            next_spill.record_blocked(forced_diag.clone());
+                            CellValue::Error("#SPILL!".to_owned())
+                        } else {
+                            let merges = merges_by_sheet
+                                .get(sheet_index)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            if let Some(sheet) = workbook.sheet(sheet_index) {
+                                if let Some(diag) = check_spill_obstruction(
+                                    sheet_index,
+                                    sheet,
+                                    anchor,
+                                    rows,
+                                    cols,
+                                    merges,
+                                    &next_spill.ranges,
+                                ) {
+                                    // Deterministic workbook-order overlap resolution:
+                                    // only evict later-order overlapping spills when
+                                    // (a) no non-overlap blocker or earlier live spill
+                                    //     already blocks this anchor, and
+                                    // (b) this anchor does not transitively depend on
+                                    //     the overlapping live spill.
+                                    if diag.kind == SpillBlockerKind::Overlap {
+                                        if let Some(candidate_range) =
+                                            SpillRange::new(sheet_index, anchor, rows, cols)
+                                        {
+                                            let empty_live = BTreeMap::new();
+                                            let has_non_overlap_blocker = check_spill_obstruction(
+                                                sheet_index,
+                                                sheet,
+                                                anchor,
+                                                rows,
+                                                cols,
+                                                merges,
+                                                &empty_live,
+                                            )
+                                            .is_some();
+                                            let current_key = (sheet_index, anchor);
+                                            let has_earlier_overlap = next_spill.ranges.iter().any(
+                                                |((other_sheet, other_anchor), r)| {
+                                                    (*other_sheet, *other_anchor) < current_key
+                                                        && candidate_range.overlaps(r)
+                                                },
+                                            );
+                                            if !has_non_overlap_blocker && !has_earlier_overlap {
+                                                let later_overlaps: Vec<(
+                                                    usize,
+                                                    CellAddr,
+                                                    SpillRange,
+                                                )> = next_spill
+                                                    .ranges
+                                                    .iter()
+                                                    .filter(|((other_sheet, other_anchor), r)| {
+                                                        (*other_sheet, *other_anchor) > current_key
+                                                            && candidate_range.overlaps(r)
+                                                    })
+                                                    .map(|((os, oa), r)| (*os, *oa, r.clone()))
+                                                    .collect();
+                                                if !later_overlaps.is_empty() {
+                                                    let upstream = collect_upstream_nodes(
+                                                        id,
+                                                        &graph.forward,
+                                                        &dyn_forward,
+                                                        &mut scan_work,
+                                                    )?;
+                                                    // All-or-none dependency protection: if this
+                                                    // candidate depends on ANY overlapping live
+                                                    // spill, it is blocked itself and must evict
+                                                    // ZERO overlapping spills.
+                                                    let blocked_by_dep =
+                                                        later_overlaps.iter().any(|(os, oa, _)| {
+                                                            graph
+                                                                .node_by_cell
+                                                                .get(&(*os, *oa))
+                                                                .is_some_and(|loser_id| {
+                                                                    upstream.contains(loser_id)
+                                                                })
+                                                        });
+                                                    if !blocked_by_dep {
+                                                        for (os, oa, other_range) in later_overlaps
+                                                        {
+                                                            if !forced_overlap_losers
+                                                                .contains_key(&(os, oa))
+                                                            {
+                                                                let r_lo = other_range
+                                                                    .anchor
+                                                                    .row()
+                                                                    .max(anchor.row());
+                                                                let c_lo = other_range
+                                                                    .anchor
+                                                                    .column()
+                                                                    .max(anchor.column());
+                                                                let blocker_coord =
+                                                                    CellAddr::new(r_lo, c_lo)
+                                                                        .unwrap_or(
+                                                                            other_range.anchor,
+                                                                        );
+                                                                let loser_diag = SpillDiagnostic {
+                                                                    anchor: CellLocation {
+                                                                        sheet_index: os,
+                                                                        address: oa,
+                                                                    },
+                                                                    kind: SpillBlockerKind::Overlap,
+                                                                    target_rows: other_range.rows,
+                                                                    target_cols: other_range.cols,
+                                                                    blockers: vec![blocker_coord],
+                                                                    message: format!(
+                                                                        "spill from {} ({}:{}) overlaps another spill range at {}",
+                                                                        oa.to_a1(),
+                                                                        oa.to_a1(),
+                                                                        other_range.end.to_a1(),
+                                                                        blocker_coord.to_a1()
+                                                                    ),
+                                                                };
+                                                                new_overlap_evictions
+                                                                    .push(((os, oa), loser_diag));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    next_spill.record_blocked(diag);
+                                    CellValue::Error("#SPILL!".to_owned())
+                                } else if let Some(range) =
+                                    SpillRange::new(sheet_index, anchor, rows, cols)
+                                {
+                                    let first =
+                                        values.first().cloned().unwrap_or(CellValue::Number(0.0));
+                                    next_spill.record_range(range.clone(), values);
+                                    // Expose ghost values in the run overlay so both
+                                    // `A1#` and direct references to ghost cells see
+                                    // live results during this run.
+                                    for ghost in range.ghost_cells() {
+                                        if let Some(gval) =
+                                            next_spill.ghost_values.get(&(sheet_index, ghost))
+                                        {
+                                            charge_cache_bytes(
+                                                &mut total_cache_bytes,
+                                                cell_value_payload_bytes(gval),
+                                                limits.total_cache_bytes,
+                                            )?;
+                                            overlay.insert((sheet_index, ghost), gval.clone());
+                                        }
+                                    }
+                                    first
+                                } else {
+                                    next_spill.clear_anchor(sheet_index, anchor);
+                                    CellValue::Error("#SPILL!".to_owned())
+                                }
+                            } else {
+                                CellValue::Error("#REF!".to_owned())
+                            }
+                        }
+                    }
+                };
+                (anchor_value, false)
+            } else {
+                next_spill.clear_anchor(sheet_index, anchor);
+                (CellValue::Error("#VALUE!".to_owned()), false)
+            };
+            if is_cycle {
+                cycle_keys.insert(node.key);
+            }
+            let payload_bytes = cell_value_payload_bytes(&result);
             charge_cache_bytes(
                 &mut total_cache_bytes,
                 payload_bytes,
                 limits.total_cache_bytes,
             )?;
-            overlay.insert(node.key, result.clone());
-        }
-        assignments.push((node.key, result));
-        evaluated.insert(id);
-        if let Some(consumers) = graph.dependents.get(id) {
-            for consumer in consumers {
-                let Some(entry) = indegree.get_mut(consumer) else {
-                    continue;
-                };
-                if *entry > 0 {
-                    *entry -= 1;
-                    if *entry == 0 && active_dirty.contains(consumer) {
-                        ready.insert(*consumer);
+            if has_active_dirty_consumer(id) {
+                charge_cache_bytes(
+                    &mut total_cache_bytes,
+                    payload_bytes,
+                    limits.total_cache_bytes,
+                )?;
+                overlay.insert(node.key, result.clone());
+            }
+            assignments.push((node.key, result));
+            evaluated.insert(id);
+            if let Some(consumers) = graph.dependents.get(id) {
+                for consumer in consumers {
+                    let Some(entry) = indegree.get_mut(consumer) else {
+                        continue;
+                    };
+                    if *entry > 0 {
+                        *entry -= 1;
+                        if *entry == 0 && active_dirty.contains(consumer) {
+                            ready.insert(*consumer);
+                        }
+                    }
+                }
+            }
+            if let Some(extra_consumers) = dyn_dependents.get(id) {
+                for consumer in extra_consumers {
+                    let already_static = graph
+                        .dependents
+                        .get(id)
+                        .is_some_and(|s| s.binary_search(consumer).is_ok());
+                    if already_static {
+                        continue;
+                    }
+                    let Some(entry) = indegree.get_mut(consumer) else {
+                        continue;
+                    };
+                    if *entry > 0 {
+                        *entry -= 1;
+                        if *entry == 0 && active_dirty.contains(consumer) {
+                            ready.insert(*consumer);
+                        }
                     }
                 }
             }
         }
-    }
 
-    for id in &dirty {
-        if evaluated.contains(id) {
+        for id in &dirty {
+            if evaluated.contains(id) {
+                continue;
+            }
+            let key = graph.nodes[*id].key;
+            next_spill.clear_anchor(key.0, key.1);
+            let result = CellValue::Error("#VALUE!".to_owned());
+            cycle_keys.insert(key);
+            charge_cache_bytes(
+                &mut total_cache_bytes,
+                cell_value_payload_bytes(&result),
+                limits.total_cache_bytes,
+            )?;
+            assignments.push((key, result));
+        }
+
+        let mut extra_dirty: BTreeSet<usize> = BTreeSet::new();
+        let mut discovered_new_edge = false;
+
+        // Deterministic overlap eviction: force later-order overlapping spills
+        // into `#SPILL!` and re-run so the earlier anchor claims the range.
+        for ((os, oa), loser_diag) in new_overlap_evictions {
+            forced_overlap_losers.insert((os, oa), loser_diag);
+            if let Some(&loser_id) = graph.node_by_cell.get(&(os, oa)) {
+                extra_dirty.insert(loser_id);
+            }
+        }
+
+        // Rebuild dynamic ghost-cell dependency edges FRESH from this wave's
+        // live `SpillState` so provisional/evicted edges never accumulate or
+        // cause false cycles across waves. Preserve edges owned by anchors
+        // that were cycle-blocked in this wave (and thus not re-evaluated),
+        // preventing 2-wave oscillation on true ghost cycles like `A1={1,B1}`.
+        let mut next_dyn_forward: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); total_formulas];
+        let mut next_dyn_dependents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); total_formulas];
+        discover_ghost_edges(
+            &graph,
+            &next_spill.ghost_to_anchor,
+            None,
+            &mut next_dyn_forward,
+            &mut next_dyn_dependents,
+            &mut scan_work,
+        )?;
+        for (consumer_id, deps) in dyn_forward.iter().enumerate() {
+            for &anchor_id in deps {
+                if blocked.contains(&anchor_id) && next_dyn_forward[consumer_id].insert(anchor_id) {
+                    next_dyn_dependents[anchor_id].insert(consumer_id);
+                }
+            }
+        }
+        if next_dyn_forward != dyn_forward {
+            for node_id in 0..total_formulas {
+                if next_dyn_forward[node_id] != dyn_forward[node_id] {
+                    extra_dirty.insert(node_id);
+                    for &dep in
+                        next_dyn_forward[node_id].symmetric_difference(&dyn_forward[node_id])
+                    {
+                        extra_dirty.insert(dep);
+                    }
+                }
+            }
+            dyn_forward = next_dyn_forward;
+            dyn_dependents = next_dyn_dependents;
+            discovered_new_edge = true;
+        }
+
+        // If this incremental run changed any spilled ghost cell (expanded,
+        // shrank, became blocked, or cleared), wake any clean formula that
+        // references that ghost cell directly or any blocked anchor whose
+        // target overlapped it.
+        if !full && !is_full_selection {
+            let mut changed_ghosts: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
+            for (key, old_val) in &workbook.calc.spill.ghost_values {
+                if next_spill.ghost_values.get(key) != Some(old_val) {
+                    changed_ghosts.insert(*key);
+                }
+            }
+            for (key, new_val) in &next_spill.ghost_values {
+                if workbook.calc.spill.ghost_values.get(key) != Some(new_val) {
+                    changed_ghosts.insert(*key);
+                }
+            }
+            for (sheet_index, ghost_addr) in changed_ghosts {
+                charge_scan(&mut scan_work, 1)?;
+                if let Some(ids) = graph.cell_rev.get(&(sheet_index, ghost_addr)) {
+                    for id in ids {
+                        if !base_dirty.contains(id) {
+                            extra_dirty.insert(*id);
+                        }
+                    }
+                }
+                if let Some(ranges) = graph.range_rev.get(&sheet_index) {
+                    charge_scan(&mut scan_work, ranges.len())?;
+                    for (region, id) in ranges {
+                        if region.contains(ghost_addr) && !base_dirty.contains(id) {
+                            extra_dirty.insert(*id);
+                        }
+                    }
+                }
+                for blocked_anchor in next_spill.anchors_overlapping_cell(sheet_index, ghost_addr) {
+                    if let Some(id) = graph.node_by_cell.get(&(sheet_index, blocked_anchor)) {
+                        if !base_dirty.contains(id) {
+                            extra_dirty.insert(*id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if discovered_new_edge || !extra_dirty.is_empty() {
+            let mut queue: VecDeque<usize> = extra_dirty.iter().copied().collect();
+            while let Some(id) = queue.pop_front() {
+                if base_dirty.insert(id) {
+                    if let Some(consumers) = graph.dependents.get(id) {
+                        for consumer in consumers {
+                            if !base_dirty.contains(consumer) {
+                                queue.push_back(*consumer);
+                            }
+                        }
+                    }
+                    if let Some(extra_consumers) = dyn_dependents.get(id) {
+                        for consumer in extra_consumers {
+                            if !base_dirty.contains(consumer) {
+                                queue.push_back(*consumer);
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
-        let key = graph.nodes[*id].key;
-        let result = CellValue::Error("#VALUE!".to_owned());
-        cycle_keys.insert(key);
-        charge_cache_bytes(
-            &mut total_cache_bytes,
-            cell_value_payload_bytes(&result),
-            limits.total_cache_bytes,
-        )?;
-        assignments.push((key, result));
+
+        let mut cycle_cells: Vec<CellLocation> = cycle_keys
+            .into_iter()
+            .map(|(sheet_index, address)| CellLocation {
+                sheet_index,
+                address,
+            })
+            .collect();
+        cycle_cells.sort();
+
+        final_assignments = assignments;
+        final_cycle_cells = cycle_cells;
+        final_dirty_count = dirty.len();
+        final_spill = next_spill;
+        converged = true;
+        break;
     }
 
-    let mut cycle_cells: Vec<CellLocation> = cycle_keys
-        .into_iter()
-        .map(|(sheet_index, address)| CellLocation {
-            sheet_index,
-            address,
-        })
-        .collect();
-    cycle_cells.sort();
+    if !converged {
+        return Err(Error::LimitExceeded(
+            "recalculation exceeded dynamic spill wave limit".to_owned(),
+        ));
+    }
 
-    let recalculated = assignments.len();
-    let dirty_count = dirty.len();
-    drop(overlay);
-    for ((sheet_index, address), result) in assignments {
+    let recalculated = final_assignments.len();
+    for ((sheet_index, address), result) in final_assignments {
         let Some(sheet) = workbook.sheets.get_mut(sheet_index) else {
             continue;
         };
@@ -1446,6 +2137,7 @@ fn recalculate_with_limits(
         }
     }
 
+    workbook.calc.spill = final_spill;
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
     workbook.calc.dirty_names.clear();
@@ -1455,8 +2147,8 @@ fn recalculate_with_limits(
     Ok(RecalcReport {
         total_formulas,
         recalculated,
-        dirty: dirty_count,
-        cycle_cells,
+        dirty: final_dirty_count,
+        cycle_cells: final_cycle_cells,
     })
 }
 
